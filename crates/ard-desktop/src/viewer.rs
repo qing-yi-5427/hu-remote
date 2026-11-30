@@ -2,7 +2,8 @@ use std::time::{Duration, Instant};
 
 use ard_core::{Cursor, DesktopInfo, Event, Frame, Rect as Damage, SessionControl};
 use eframe::egui::{
-    self, Color32, ColorImage, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2, pos2, vec2,
+    self, Color32, ColorImage, PointerButton, Pos2, Rect, Sense, TextureFilter, TextureHandle,
+    TextureOptions, Vec2, pos2, vec2,
 };
 
 use crate::clipboard::Clipboard;
@@ -25,15 +26,15 @@ pub struct Viewer {
     info: DesktopInfo,
     profile: Profile,
     label: String,
-    texture: Option<TextureHandle>,
+    texture: Option<DesktopTexture>,
+    frame_ready: bool,
     cursor: Option<CursorImage>,
     cursor_icon: egui::CursorIcon,
     input: RemoteInput,
     clipboard: Clipboard,
     actual_size: bool,
     full_toolbar: bool,
-    pan: Vec2,
-    zoom_dragging: bool,
+    pan: Pan,
     text_entry: bool,
     text: String,
     notice: Option<(String, Instant)>,
@@ -44,6 +45,20 @@ pub struct Viewer {
 struct CursorImage {
     texture: Option<TextureHandle>,
     hotspot: Vec2,
+}
+
+struct DesktopTexture {
+    handle: TextureHandle,
+    options: TextureOptions,
+    first_pixel: Color32,
+}
+
+#[derive(Default)]
+struct Pan {
+    offset_px: Vec2,
+    last_pos_px: Option<Vec2>,
+    pixels_per_point: f32,
+    dragging: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -67,14 +82,14 @@ impl Viewer {
             profile,
             label,
             texture: None,
+            frame_ready: false,
             cursor: None,
             cursor_icon: egui::CursorIcon::Default,
             input: RemoteInput::default(),
             clipboard: Clipboard::new(hwnd),
             actual_size: false,
-            pan: Vec2::ZERO,
+            pan: Pan::default(),
             full_toolbar: false,
-            zoom_dragging: false,
             text_entry: false,
             text: String::new(),
             notice: None,
@@ -102,11 +117,7 @@ impl Viewer {
 
     pub fn event(&mut self, ctx: &egui::Context, event: Event) {
         match event {
-            Event::FrameReady => {
-                if let Some(frame) = self.control.take_frame() {
-                    self.update_frame(ctx, frame);
-                }
-            }
+            Event::FrameReady => self.frame_ready = true,
             Event::Clipboard(text) => self.receive_clipboard(ctx, Some(text)),
             Event::ClipboardUnavailable => self.receive_clipboard(ctx, None),
             Event::ClipboardChanged => {
@@ -138,66 +149,50 @@ impl Viewer {
         );
     }
 
-    fn update_frame(&mut self, ctx: &egui::Context, frame: Frame) {
+    fn next_frame(&mut self) -> Option<Frame> {
+        if !std::mem::take(&mut self.frame_ready) {
+            return None;
+        }
+        let frame = self.control.take_frame()?;
         let width = usize::from(frame.width);
         let height = usize::from(frame.height);
         if width == 0 || height == 0 || frame.bgra.len() != width * height * 4 {
-            return;
+            return None;
         }
-        let changed_size = self.info.width != frame.width || self.info.height != frame.height;
-        self.info.width = frame.width;
-        self.info.height = frame.height;
-        if changed_size {
-            self.pan = Vec2::ZERO;
+        if (self.info.width, self.info.height) != (frame.width, frame.height) {
+            self.info.width = frame.width;
+            self.info.height = frame.height;
+            self.pan = Pan::default();
         }
-        let options = TextureOptions::LINEAR;
-        let damage: Vec<_> = frame
-            .damage
-            .iter()
-            .filter(|rect| valid_damage(rect, width, height))
-            .collect();
-        let damaged_area: usize = damage
-            .iter()
-            .map(|rect| usize::from(rect.width) * usize::from(rect.height))
-            .sum();
-        if let Some(texture) = &mut self.texture {
-            if changed_size
-                || damage.is_empty()
-                || damage.len() > 24
-                || damaged_area > width * height / 2
-            {
-                texture.set(full_frame(&frame), options);
-            } else {
-                for rect in damage {
-                    let x = usize::from(rect.x);
-                    let y = usize::from(rect.y);
-                    let w = usize::from(rect.width);
-                    let h = usize::from(rect.height);
-                    let mut pixels = Vec::with_capacity(w * h);
-                    for row in y..y + h {
-                        let offset = (row * width + x) * 4;
-                        pixels.extend(
-                            frame.bgra[offset..offset + w * 4]
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .map(opaque),
-                        );
-                    }
-                    texture.set_partial([x, y], ColorImage::new([w, h], pixels), options);
-                }
+        Some(frame)
+    }
+
+    fn paint_frame(&mut self, ctx: &egui::Context, frame: Option<Frame>, options: TextureOptions) {
+        let Some(frame) = frame else {
+            if let Some(texture) = &mut self.texture {
+                texture.set_filter(options);
             }
-        } else {
-            self.texture = Some(ctx.load_texture("macdesk-desktop", full_frame(&frame), options));
+            return;
+        };
+        let first_pixel = opaque(frame.bgra.first_chunk::<4>().expect("validated frame"));
+        match &mut self.texture {
+            Some(texture) => texture.update(&frame, options, first_pixel),
+            None => {
+                self.texture = Some(DesktopTexture {
+                    handle: ctx.load_texture("macdesk-desktop", full_frame(&frame), options),
+                    options,
+                    first_pixel,
+                })
+            }
         }
         #[cfg(feature = "qa")]
         self.qa.observe(frame.width, frame.height);
         self.control.recycle_frame(frame);
     }
 
-    fn toggle_actual(&mut self) {
+    pub(crate) fn toggle_actual(&mut self) {
         self.actual_size = !self.actual_size;
-        self.pan = Vec2::ZERO;
+        self.pan = Pan::default();
     }
 
     pub fn can_type(&self) -> bool {
@@ -221,15 +216,14 @@ impl Viewer {
 
     pub fn ui(&mut self, ctx: &egui::Context, mode: Mode, modal_open: bool) -> Option<Action> {
         let mut action = None;
+        let frame = self.next_frame();
         let pointer = ctx.input(|input| input.pointer.hover_pos());
-        let show_toolbar = !mode.fullscreen || self.full_toolbar || self.text_entry || modal_open;
         if mode.fullscreen
             && ctx.input(|input| input.key_pressed(egui::Key::F10) && input.modifiers.is_none())
             && !modal_open
             && !self.text_entry
         {
             self.full_toolbar = !self.full_toolbar;
-            ctx.request_repaint();
         }
         if ctx.input(|input| input.key_pressed(egui::Key::F11) && input.modifiers.is_none())
             && !modal_open
@@ -237,12 +231,12 @@ impl Viewer {
         {
             action = Some(Action::Fullscreen);
         }
-        if show_toolbar {
+        if !mode.fullscreen || self.full_toolbar || self.text_entry || modal_open {
             self.toolbar(ctx, mode, &mut action);
         }
         let blocked = egui::Popup::is_any_open(ctx) || self.text_entry || modal_open;
         self.update_clipboard_focus(ctx);
-        self.canvas(ctx, blocked, pointer, mode.fullscreen);
+        self.canvas(ctx, blocked, pointer, mode.fullscreen, frame);
         if self.text_entry {
             self.text_window(ctx);
         }
@@ -392,13 +386,14 @@ impl Viewer {
         blocked: bool,
         pointer: Option<Pos2>,
         fullscreen: bool,
+        frame: Option<Frame>,
     ) {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::VIEW))
             .show(ctx, |ui| {
                 let (rect, _) =
                     ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-                let Some(texture) = &self.texture else {
+                if self.texture.is_none() && frame.is_none() {
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -407,46 +402,43 @@ impl Viewer {
                         Color32::WHITE,
                     );
                     return;
-                };
-                let size = vec2(f32::from(self.info.width), f32::from(self.info.height));
-                let zoom = if self.actual_size {
-                    ctx.pixels_per_point().recip()
-                } else {
-                    (rect.width() / size.x).min(rect.height() / size.y)
-                };
-                let pixel_size = size * zoom;
-                let excess = (pixel_size - rect.size()).max(Vec2::ZERO) / 2.0;
-                if self.actual_size {
-                    let pointer = ctx.input(|input| input.pointer.interact_pos());
-                    let alt_drag =
-                        ctx.input(|input| input.modifiers.alt && input.pointer.primary_down());
-                    if !alt_drag {
-                        self.zoom_dragging = false;
-                    } else if self.zoom_dragging || pointer.is_some_and(|pos| rect.contains(pos)) {
-                        self.zoom_dragging = true;
-                        self.pan += ctx.input(|input| input.pointer.delta());
-                    }
                 }
-                self.pan = self.pan.clamp(-excess, excess);
-                let image = Rect::from_center_size(rect.center() + self.pan, pixel_size);
-                let image = if self.actual_size {
-                    let pixels = ctx.pixels_per_point();
-                    let origin = (image.min.to_vec2() * pixels).round() / pixels;
-                    Rect::from_min_size(origin.to_pos2(), pixel_size)
+                let dimensions = [self.info.width, self.info.height];
+                let pixels_per_point = ctx.pixels_per_point();
+                let place = |pan_px: &mut Vec2| {
+                    Screen::place(rect, dimensions, pixels_per_point, self.actual_size, pan_px)
+                };
+                let Some(mut screen) = place(&mut self.pan.offset_px) else {
+                    let options = self
+                        .texture
+                        .as_ref()
+                        .map_or(TextureOptions::LINEAR, |tex| tex.options);
+                    self.paint_frame(ctx, frame, options);
+                    self.pan.cancel_drag();
+                    self.input
+                        .release(&self.control, self.profile.mac_shortcuts);
+                    return;
+                };
+                let mut panning = false;
+                if self.actual_size && !blocked {
+                    panning = ctx.input(|input| self.pan.update(input, &screen, pixels_per_point));
+                    if panning {
+                        screen = place(&mut self.pan.offset_px).expect("drawable canvas");
+                    }
                 } else {
-                    image
-                };
-                let visible = image.intersect(rect);
-                let painter = ui.painter().with_clip_rect(rect);
+                    self.pan.cancel_drag();
+                }
+                let scale = screen.scale();
+                self.paint_frame(
+                    ctx,
+                    frame,
+                    desktop_filter(self.actual_size, scale.min_elem() * pixels_per_point),
+                );
+                let Some(texture) = &self.texture else { return };
                 let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-                painter.image(texture.id(), image, uv, Color32::WHITE);
-                let screen = Screen {
-                    image,
-                    clip: visible,
-                    width: self.info.width,
-                    height: self.info.height,
-                };
-                let blocked = blocked || self.zoom_dragging;
+                let painter = ui.painter().with_clip_rect(screen.clip);
+                painter.image(texture.handle.id(), screen.image, uv, Color32::WHITE);
+                let blocked = blocked || panning;
                 if let Some(pos) = pointer
                     .filter(|&pos| !blocked && !self.profile.read_only && screen.contains(pos))
                 {
@@ -454,15 +446,10 @@ impl Viewer {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
                         if let Some(texture) = &cursor.texture {
                             let cursor_rect = Rect::from_min_size(
-                                pos - cursor.hotspot * zoom,
-                                texture.size_vec2() * zoom,
+                                pos - cursor.hotspot * scale,
+                                texture.size_vec2() * scale,
                             );
-                            painter.with_clip_rect(visible).image(
-                                texture.id(),
-                                cursor_rect,
-                                uv,
-                                Color32::WHITE,
-                            );
+                            painter.image(texture.id(), cursor_rect, uv, Color32::WHITE);
                         }
                     } else {
                         ctx.set_cursor_icon(self.cursor_icon);
@@ -616,6 +603,130 @@ impl Viewer {
     }
 }
 
+impl Pan {
+    fn cancel_drag(&mut self) {
+        self.dragging = false;
+        self.last_pos_px = None;
+    }
+
+    fn update(&mut self, input: &egui::InputState, screen: &Screen, pixels_per_point: f32) -> bool {
+        if !input.focused {
+            self.cancel_drag();
+            return false;
+        }
+        if self.pixels_per_point != pixels_per_point {
+            self.pixels_per_point = pixels_per_point;
+            self.last_pos_px = None;
+        }
+        let overflow = screen.clip.size() != screen.image.size();
+        let mut captured = self.dragging;
+        for event in &input.raw.events {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                } if overflow && modifiers.alt && screen.contains(*pos) => {
+                    self.dragging = true;
+                    self.last_pos_px = Some(pos.to_vec2() * pixels_per_point);
+                    captured = true;
+                }
+                egui::Event::PointerMoved(pos) if self.dragging => self.move_to(*pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } if self.dragging => {
+                    self.move_to(*pos);
+                    self.cancel_drag();
+                }
+                egui::Event::PointerGone => self.last_pos_px = None,
+                egui::Event::WindowFocused(false) => self.cancel_drag(),
+                _ => {}
+            }
+        }
+        captured
+    }
+
+    fn move_to(&mut self, pos: Pos2) {
+        let position_px = pos.to_vec2() * self.pixels_per_point;
+        if let Some(previous) = self.last_pos_px.replace(position_px) {
+            self.offset_px += position_px - previous;
+        }
+    }
+}
+
+fn desktop_filter(actual_size: bool, scale_px: f32) -> TextureOptions {
+    if actual_size {
+        TextureOptions::NEAREST
+    } else if scale_px < 0.5 {
+        TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear))
+    } else {
+        TextureOptions::LINEAR
+    }
+}
+
+impl DesktopTexture {
+    fn set_filter(&mut self, options: TextureOptions) {
+        if options != self.options {
+            // A resize can change the filter while the remote screen is idle. Reuse
+            // its current top-left pixel to set the sampler without a full upload.
+            self.handle.set_partial(
+                [0, 0],
+                ColorImage::filled([1, 1], self.first_pixel),
+                options,
+            );
+            self.options = options;
+        }
+    }
+
+    fn update(&mut self, frame: &Frame, options: TextureOptions, first_pixel: Color32) {
+        let size = [usize::from(frame.width), usize::from(frame.height)];
+        let damage = &frame.damage;
+        let area: usize = damage
+            .iter()
+            .map(|rect| usize::from(rect.width) * usize::from(rect.height))
+            .sum();
+        if self.handle.size() != size
+            || damage.is_empty()
+            || damage.len() > 24
+            || area > size[0] * size[1] / 2
+            || !damage
+                .iter()
+                .all(|rect| valid_damage(rect, size[0], size[1]))
+        {
+            self.handle.set(full_frame(frame), options);
+        } else {
+            for (index, rect) in damage.iter().enumerate() {
+                let [x, y, w, h] = [rect.x, rect.y, rect.width, rect.height].map(usize::from);
+                let mut pixels = Vec::with_capacity(w * h);
+                for row in y..y + h {
+                    let offset = (row * size[0] + x) * 4;
+                    pixels.extend(
+                        frame.bgra[offset..offset + w * 4]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(opaque),
+                    );
+                }
+                // Glow applies every patch before drawing. Rebuild mipmaps only after the final patch.
+                let patch_options = if index + 1 == damage.len() {
+                    options
+                } else {
+                    options.with_mipmap_mode(None)
+                };
+                self.handle
+                    .set_partial([x, y], ColorImage::new([w, h], pixels), patch_options);
+            }
+        }
+        self.options = options;
+        self.first_pixel = first_pixel;
+    }
+}
+
 fn opaque(pixel: &[u8; 4]) -> Color32 {
     Color32::from_rgb(pixel[2], pixel[1], pixel[0])
 }
@@ -675,5 +786,98 @@ fn standard_cursor(id: u8) -> egui::CursorIcon {
         10 => ResizeVertical,
         11 => ResizeHorizontal,
         _ => Default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_pan(pan: &mut Pan, events: Vec<egui::Event>, dpi: f32) -> bool {
+        let ctx = egui::Context::default();
+        let bounds = Rect::from_min_size(pos2(0.0, 70.0), vec2(800.0, 500.0));
+        let screen = Screen::place(bounds, [2560, 1440], dpi, true, &mut pan.offset_px).unwrap();
+        let mut captured = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                captured = ctx.input(|input| pan.update(input, &screen, dpi));
+            },
+        );
+        captured
+    }
+
+    fn primary(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::ALT,
+        }
+    }
+
+    #[test]
+    fn alt_drag_is_consumed_even_if_press_and_release_arrive_in_one_frame() {
+        let mut pan = Pan::default();
+        let outside = pos2(350.0, 60.0);
+        let inside = pos2(400.0, 300.0);
+        let end = pos2(420.0, 340.0);
+        assert!(!run_pan(
+            &mut pan,
+            vec![
+                primary(outside, true),
+                egui::Event::PointerMoved(inside),
+                primary(inside, false)
+            ],
+            1.5
+        ));
+        assert_eq!(pan.offset_px, Vec2::ZERO);
+        assert!(run_pan(
+            &mut pan,
+            vec![
+                primary(inside, true),
+                egui::Event::PointerMoved(end),
+                primary(end, false)
+            ],
+            1.5
+        ));
+        assert_eq!(pan.offset_px, vec2(30.0, 60.0));
+        assert!(!pan.dragging);
+        assert!(!run_pan(&mut pan, vec![], 1.5));
+    }
+
+    #[test]
+    fn dpi_change_reanchors_the_active_drag_without_moving_the_remote_crop() {
+        let mut pan = Pan::default();
+        assert!(run_pan(
+            &mut pan,
+            vec![primary(pos2(400.0, 300.0), true)],
+            1.0
+        ));
+        assert!(run_pan(
+            &mut pan,
+            vec![egui::Event::PointerMoved(pos2(300.0, 200.0))],
+            1.5
+        ));
+        assert_eq!(pan.offset_px, Vec2::ZERO);
+        assert!(run_pan(
+            &mut pan,
+            vec![primary(pos2(310.0, 210.0), false)],
+            1.5
+        ));
+        assert_eq!(pan.offset_px, vec2(15.0, 15.0));
+    }
+
+    #[test]
+    fn framebuffer_filter_uses_exact_pixels_or_averages_distant_samples() {
+        assert_eq!(desktop_filter(true, 1.0), TextureOptions::NEAREST);
+        assert_eq!(desktop_filter(false, 0.75), TextureOptions::LINEAR);
+        assert_eq!(
+            desktop_filter(false, 0.25).mipmap_mode,
+            Some(TextureFilter::Linear)
+        );
     }
 }

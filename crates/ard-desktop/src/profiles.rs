@@ -28,6 +28,45 @@ pub enum ScreenMode {
     Original,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VirtualResolution {
+    #[default]
+    Auto,
+    Physical,
+    Retina,
+    #[serde(rename = "4k")]
+    Fixed4k,
+}
+
+impl VirtualResolution {
+    pub fn studio_argument(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Physical => "physical",
+            Self::Retina => "retina",
+            Self::Fixed4k => "4k",
+        }
+    }
+}
+
+// Profiles before 0.2.5 stored only the fixed-4K checkbox.
+fn read_resolution<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<VirtualResolution, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Mode(VirtualResolution),
+        Fixed(bool),
+    }
+    Ok(match Stored::deserialize(input)? {
+        Stored::Mode(mode) => mode,
+        Stored::Fixed(true) => VirtualResolution::Fixed4k,
+        Stored::Fixed(false) => VirtualResolution::Auto,
+    })
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
@@ -39,7 +78,8 @@ pub struct Profile {
     pub username: String,
     pub auth: Auth,
     pub screen: ScreenMode,
-    pub fixed_4k: bool,
+    #[serde(alias = "fixed_4k", deserialize_with = "read_resolution")]
+    pub virtual_resolution: VirtualResolution,
     pub remember: bool,
     pub clipboard: bool,
     pub reconnect: bool,
@@ -66,7 +106,7 @@ impl Default for Profile {
             username: String::new(),
             auth: Auth::Mac,
             screen: ScreenMode::Dynamic,
-            fixed_4k: false,
+            virtual_resolution: VirtualResolution::Auto,
             remember: false,
             clipboard: true,
             reconnect: true,
@@ -251,4 +291,37 @@ pub fn delete_password(id: &str) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_saved_profiles_and_round_trips_the_selected_mode() {
+        for (json, expected) in [
+            ("{}", VirtualResolution::Auto),
+            (r#"{"fixed_4k":false}"#, VirtualResolution::Auto),
+            (r#"{"fixed_4k":true}"#, VirtualResolution::Fixed4k),
+            (
+                r#"{"virtual_resolution":"physical"}"#,
+                VirtualResolution::Physical,
+            ),
+            (
+                r#"{"virtual_resolution":"retina"}"#,
+                VirtualResolution::Retina,
+            ),
+        ] {
+            let profile: Profile = serde_json::from_str(json).unwrap();
+            assert_eq!(profile.virtual_resolution, expected);
+            let saved = serde_json::to_string(&profile).unwrap();
+            assert!(!saved.contains("fixed_4k"));
+            assert_eq!(
+                serde_json::from_str::<Profile>(&saved)
+                    .unwrap()
+                    .virtual_resolution,
+                expected
+            );
+        }
+    }
 }

@@ -83,6 +83,7 @@ pub struct Run {
     output: PathBuf,
     start: Instant,
     duration: Duration,
+    capture_after: Duration,
     needs_viewer: bool,
     save_png: bool,
     asked: bool,
@@ -149,6 +150,10 @@ impl Run {
                     output,
                     start: Instant::now(),
                     duration: Duration::from_secs_f64(seconds),
+                    capture_after: std::env::var("MACDESK_QA_CAPTURE_AFTER_MS")
+                        .ok()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .map_or(Duration::ZERO, Duration::from_millis),
                     needs_viewer: false,
                     save_png: std::env::var_os("MACDESK_QA_SCREENSHOT").is_some(),
                     asked: false,
@@ -340,7 +345,7 @@ impl Run {
         });
         let ready = (self.metrics.frame_batches_applied > 0 && !settling)
             || (!self.needs_viewer && update_ready && elapsed >= Duration::from_millis(400));
-        if !self.asked && ready {
+        if !self.asked && ready && elapsed >= self.capture_after {
             self.asked = true;
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::new("macdesk-qa")));
         }

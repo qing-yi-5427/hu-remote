@@ -516,8 +516,8 @@ impl App {
                 "share"
             })
             .arg("--density")
-            .arg(if high_performance && self.profile.fixed_4k {
-                "4k"
+            .arg(if high_performance {
+                self.profile.virtual_resolution.studio_argument()
             } else {
                 "physical"
             })
@@ -868,6 +868,12 @@ impl App {
                     if let Some(plan) = &self.plan {
                         let mut viewer =
                             Viewer::new(info, control, plan.profile.clone(), self.hwnd);
+                        #[cfg(feature = "qa")]
+                        if self.qa.is_some()
+                            && std::env::var_os("MACDESK_QA_NATIVE_ACTUAL").is_some()
+                        {
+                            viewer.toggle_actual();
+                        }
                         if let Some(error) = save_error {
                             viewer.show_notice(ctx, error);
                         }
@@ -1029,6 +1035,8 @@ impl eframe::App for App {
         if !self.locked {
             self.apply_startup(ctx);
         }
+        // Ctrl +/- and Ctrl+0 in the viewer belong to Mac, not egui's local UI zoom.
+        ctx.options_mut(|options| options.zoom_with_keyboard = self.viewer.is_none());
         if !self.mode.fullscreen {
             self.chrome(ctx);
         }

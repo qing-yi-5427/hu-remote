@@ -166,7 +166,7 @@ private struct SmallTextTile {
     let pixels: Data
     let image: CGImage
 
-    init?() {
+    init?(textScale: Int = 1, compareLogicalSizes: Bool = false) {
         let width = Self.width, height = Self.height
         let nonce = UInt64.random(in: UInt64.min...UInt64.max)
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -186,16 +186,18 @@ private struct SmallTextTile {
         }
 
         // Use the built-in macOS monospace font and draw a single reference raster.
-        let lines = ["fn parse_id(input: &[u8]) -> Option<u32> {",
-                     "    let id = 0x0f1; // l1I| o0O []{}() <>=!?",
-                     "    (input.len() > 2).then_some(id)"]
+        let lines = compareLogicalSizes ? ["fn parse_id() -> u32 {", "  0x01; // l1I| o0O"] :
+            ["fn parse_id(input: &[u8]) -> Option<u32> {",
+             "    let id = 0x0f1; // l1I| o0O []{}() <>=!?",
+             "    (input.len() > 2).then_some(id)"]
         context.setShouldSmoothFonts(false)
         context.textMatrix = .identity
-        for (group, size) in [9, 11, 13, 15].enumerated() {
+        for (group, logicalSize) in [9, 11, 13, 15].enumerated() {
+            let size = logicalSize * textScale
             let font = CTFontCreateWithName("Menlo-Regular" as CFString, CGFloat(size), nil)
             guard (CTFontCopyPostScriptName(font) as String) == "Menlo-Regular" else { return nil }
             for (row, text) in lines.enumerated() {
-                let baseline = 24 + group * 72 + 8 + size + row * (size + 4)
+                let baseline = 24 + group * 72 + (compareLogicalSizes ? 2 : 8) + size + row * (size + (compareLogicalSizes ? 3 : 4))
                 let attributed = NSAttributedString(string: text, attributes: [
                     NSAttributedString.Key(kCTFontAttributeName as String): font,
                     NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1),
@@ -256,6 +258,8 @@ private final class VisualFixture: NSView {
     private var officeArmedUntil: CFTimeInterval = 0
     private var mouseCount = 0, keyCount = 0
     private var clickX = -1, clickY = -1
+    private var dragCount = 0, wheelCount = 0
+    private var dragX = -1, dragY = -1, wheelX = -1, wheelY = -1
     private var modifiers = 0, modifierChanges = 0
     private var armedUntil: CFTimeInterval = 0
     private var shortcutCount = 0, shortcutModifiers = 0, shortcutDraw = 0
@@ -346,6 +350,29 @@ private final class VisualFixture: NSView {
         clickY = Int((point.y * ratio).rounded())
         mouseCount += 1
         needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard ownsKeyboard else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        dragX = Int((point.x * ratio).rounded())
+        dragY = Int((point.y * ratio).rounded())
+        dragCount += 1
+        needsDisplay = true
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard ownsKeyboard else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        wheelX = Int((point.x * ratio).rounded())
+        wheelY = Int((point.y * ratio).rounded())
+        wheelCount += 1
+        needsDisplay = true
+    }
+
+    func reportMotion() {
+        print("ARP_SCALE_MOTION \(dragCount) \(dragX) \(dragY) \(wheelCount) \(wheelX) \(wheelY)")
+        fflush(stdout)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -480,6 +507,10 @@ private final class VisualFixture: NSView {
             for bit in 0..<16 {
                 fill(word & (1 << bit) == 0 ? .black : .white, 600 + 24 * bit, 80, 24, 24)
             }
+            let motion = 0x5a | ((dragCount & 15) << 8) | ((wheelCount & 15) << 12)
+            for bit in 0..<16 {
+                fill(motion & (1 << bit) == 0 ? .black : .white, 600 + 24 * bit, 152, 24, 24)
+            }
             if shortcutCount > 0 && shortcutDraw == 0 { shortcutDraw = drawn }
             let event = shortcutCount | (shortcutModifiers << 8) | (shortcutCharacter == "c" ? 1 << 12 : 0)
             for (column, word) in [0xca4d, event, shortcutDraw].enumerated() {
@@ -507,13 +538,16 @@ func runFixture() {
     let ratio = display.backingScaleFactor
     let width = Int(screen.width * ratio)
     let height = Int(screen.height * ratio)
-    guard width == 3840 && height == 2160 else {
+    // The scale probe works at the negotiated window size. The other image probes use 4K.
+    let arguments = CommandLine.arguments.dropFirst()
+    let logicalProbe = arguments.dropLast().last == "scale-probe-logical"
+    let scaleProbe = logicalProbe || arguments.dropLast().last == "scale-probe"
+    guard (width == 3840 && height == 2160) || (scaleProbe && width >= 1240 && height >= 660) else {
         print("ARP_NATIVE_VIRTUAL_DISPLAY_WRONG_SIZE \(width) \(height)")
         exit(4)
     }
 
     // An optional workload name precedes the lifetime.
-    let arguments = CommandLine.arguments.dropFirst()
     let activeOffice = arguments.dropLast().last == "active-office"
     if activeOffice {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
@@ -533,9 +567,10 @@ func runFixture() {
         office = nil
     }
 
-    let inputMode = arguments.dropLast().last == "input"
-    let textMode = arguments.dropLast().last == "small-text"
-    let smallText = textMode ? SmallTextTile() : nil
+    let inputMode = arguments.dropLast().last == "input" || scaleProbe
+    let textMode = arguments.dropLast().last == "small-text" || scaleProbe
+    let smallText = textMode ? SmallTextTile(textScale: logicalProbe ? Int(ratio) : 1,
+                                           compareLogicalSizes: logicalProbe) : nil
     if textMode && smallText == nil {
         print("ARP_NATIVE_TEXT_CACHE_FAILED")
         exit(6)
@@ -593,8 +628,17 @@ func runFixture() {
                 DispatchQueue.main.async { view.report() }
             } else if command == "geometry" {
                 DispatchQueue.main.async { reportGeometry() }
+            } else if command == "scale-screen" && scaleProbe {
+                DispatchQueue.main.async {
+                    guard let active = window.screen else { return }
+                    let backing = active.backingScaleFactor
+                    print("ARP_SCALE_SCREEN \(Int(active.frame.width)) \(Int(active.frame.height)) \(backing)")
+                    fflush(stdout)
+                }
             } else if command == "input" && inputMode {
                 DispatchQueue.main.async { view.reportInput() }
+            } else if command == "motion" && scaleProbe {
+                DispatchQueue.main.async { view.reportMotion() }
             } else if inputMode && (command == "shortcut" || command == "shortcut-arm") {
                 DispatchQueue.main.async { view.reportShortcut(arm: command == "shortcut-arm") }
             } else if activeOffice && (command == "office" || command == "office-arm") {

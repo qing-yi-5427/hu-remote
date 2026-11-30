@@ -2,7 +2,7 @@ use eframe::egui::{self, Align, Color32, Layout, Sense, Stroke, Ui, Vec2, vec2};
 use zeroize::Zeroize;
 
 use crate::i18n::{self, Language, t, tf};
-use crate::profiles::{Auth, Profile, ScreenMode};
+use crate::profiles::{Auth, Profile, ScreenMode, VirtualResolution};
 use crate::theme::{
     self, ACCENT, APP, DANGER, GOOD, Glyph, HOVER, LINE, MUTED, RAIL, SURFACE, TEXT,
 };
@@ -467,7 +467,7 @@ impl App {
                         (
                             ScreenMode::Dynamic,
                             t("随窗口创建虚拟屏"),
-                            t("高性能，匹配窗口像素"),
+                            t("高性能，随窗口调整"),
                         ),
                         (
                             ScreenMode::Original,
@@ -487,8 +487,28 @@ impl App {
                 });
             });
         if self.profile.screen == ScreenMode::Dynamic {
-            ui.checkbox(&mut self.profile.fixed_4k, t("固定 4K 分辨率"))
-                .on_hover_text(t("使用 3840 × 2160，窗口缩放只影响显示比例。"));
+            let label = |mode| match mode {
+                VirtualResolution::Auto => t("跟随 Windows 缩放"),
+                VirtualResolution::Physical => t("匹配窗口物理像素"),
+                VirtualResolution::Retina => t("Retina（2×）"),
+                VirtualResolution::Fixed4k => t("固定 4K 分辨率"),
+            };
+            egui::ComboBox::from_label(t("虚拟屏分辨率"))
+                .selected_text(label(self.profile.virtual_resolution))
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        VirtualResolution::Auto,
+                        VirtualResolution::Physical,
+                        VirtualResolution::Retina,
+                        VirtualResolution::Fixed4k,
+                    ] {
+                        ui.selectable_value(
+                            &mut self.profile.virtual_resolution,
+                            mode,
+                            label(mode),
+                        );
+                    }
+                });
         }
     }
 

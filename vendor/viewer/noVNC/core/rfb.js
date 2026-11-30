@@ -1113,8 +1113,7 @@ export default class RFB extends EventTargetMixin {
             return;
         }
 
-        let pos = clientToElement(ev.clientX, ev.clientY,
-                                  this._canvas);
+        let pos = this._pointerOffset(ev.clientX, ev.clientY);
 
         let bmask = RFB._convertButtonMask(ev.buttons);
 
@@ -1220,14 +1219,21 @@ export default class RFB extends EventTargetMixin {
         }
 
         let extendedMouseButtons = mask & 0x7f80;
+        const position = this._pointerPosition(x, y);
 
         if (this._extendedPointerEventSupported && extendedMouseButtons) {
-            RFB.messages.extendedPointerEvent(this._sock, this._display.absX(x),
-                                              this._display.absY(y), mask);
+            RFB.messages.extendedPointerEvent(this._sock, position.x, position.y, mask);
         } else {
-            RFB.messages.pointerEvent(this._sock, this._display.absX(x),
-                                      this._display.absY(y), mask);
+            RFB.messages.pointerEvent(this._sock, position.x, position.y, mask);
         }
+    }
+
+    _pointerOffset(x, y) {
+        return clientToElement(x, y, this._canvas);
+    }
+
+    _pointerPosition(x, y) {
+        return { x: this._display.absX(x), y: this._display.absY(y) };
     }
 
     _handleWheel(ev) {
@@ -1237,8 +1243,7 @@ export default class RFB extends EventTargetMixin {
         ev.stopPropagation();
         ev.preventDefault();
 
-        let pos = clientToElement(ev.clientX, ev.clientY,
-                                  this._canvas);
+        let pos = this._pointerOffset(ev.clientX, ev.clientY);
 
         let bmask = RFB._convertButtonMask(ev.buttons);
         let dX = ev.deltaX;
@@ -1293,8 +1298,7 @@ export default class RFB extends EventTargetMixin {
     }
 
     _handleTapEvent(ev, bmask) {
-        let pos = clientToElement(ev.detail.clientX, ev.detail.clientY,
-                                  this._canvas);
+        let pos = this._pointerOffset(ev.detail.clientX, ev.detail.clientY);
 
         // If the user quickly taps multiple times we assume they meant to
         // hit the same spot, so slightly adjust coordinates
@@ -1307,9 +1311,8 @@ export default class RFB extends EventTargetMixin {
             let distance = Math.hypot(dx, dy);
 
             if (distance < DOUBLE_TAP_THRESHOLD) {
-                pos = clientToElement(this._gestureFirstDoubleTapEv.detail.clientX,
-                                      this._gestureFirstDoubleTapEv.detail.clientY,
-                                      this._canvas);
+                pos = this._pointerOffset(this._gestureFirstDoubleTapEv.detail.clientX,
+                                          this._gestureFirstDoubleTapEv.detail.clientY);
             } else {
                 this._gestureFirstDoubleTapEv = ev;
             }
@@ -1326,8 +1329,7 @@ export default class RFB extends EventTargetMixin {
     _handleGesture(ev) {
         let magnitude;
 
-        let pos = clientToElement(ev.detail.clientX, ev.detail.clientY,
-                                  this._canvas);
+        let pos = this._pointerOffset(ev.detail.clientX, ev.detail.clientY);
         switch (ev.type) {
             case 'gesturestart':
                 switch (ev.detail.type) {

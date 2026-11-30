@@ -4,12 +4,12 @@ async () => {
     const scratch = document.createElement('canvas');
     const context = scratch.getContext('2d', {willReadFrequently: true, colorSpace: 'srgb'});
 
-    window.qaReadSmallText = ({nonce, region, capture}) => {
+    window.qaReadSmallText = ({nonce, region, capture, frameSize = [3840, 2160]}) => {
         const src = document.querySelector('.noVNC_ard_hp_overlay');
         const rfb = ui.rfb;
         if (!ui.connected || !rfb?._ardEncryptionEnabled || !rfb.ardOnVirtualDisplay() || !rfb.viewOnly ||
             new URLSearchParams(location.search).get('deskClipboard') !== '0' ||
-            src?.width !== 3840 || src.height !== 2160) return null;
+            src?.width !== frameSize[0] || src.height !== frameSize[1]) return null;
         const [left, top, width, height] = region;
         if (width !== 592 || height !== 336) return null;
 

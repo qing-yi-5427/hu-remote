@@ -48,7 +48,7 @@
         import { displayMenuEntries } from './ard/display-info.js';
         import { VideoSink } from './ard/hp/video-sink.js';
         import { MEDIA_SUBPROTOCOL } from './ard/hp/session.js';
-        import { parseDisplayRequest } from './ard/hp/virtual-display.js';
+        import { parseDisplayRequest, windowModeChanged } from './ard/hp/virtual-display.js';
         import { reconnectDelay } from './ard/reconnect-delay.js';
         import { configureConsent } from './ard/mirra-consent.js';
         import { installWindowsUi } from './ard/mirra-win-ui.js';
@@ -222,17 +222,14 @@
         // ardResolution (also ardHpResolution): the size of the virtual
         // display to ask for, in a virtual display login of either quality.
         // In points: 1920x1080 (at 2 pixels to the point), 2560x1440@1
-        // (with the scale), window (this window's size, at 1) or window@2.
+        // (with the scale), window (this window's size, at 1), window@2,
+        // or window@auto (this window's logical size, choosing 1× or 2×).
         // Default: nothing asked in Standard; in High Performance the
         // display Apple's viewer asks for, 1920x1080 at 2.
         const ardHpResolution = getParamCI('ardResolution') || getParamCI('ardHpResolution');
         function ardHpDisplay() {
             if (!ardHpResolution) return null;
-            const box = document.getElementById('noVNC_container');
-            const display = parseDisplayRequest(ardHpResolution, {
-                width: box ? box.clientWidth : window.innerWidth,
-                height: box ? box.clientHeight : window.innerHeight,
-            });
+            const display = parseDisplayRequest(ardHpResolution);
             if (!display) {
                 Log.Warn('ARD: ardResolution not understood: ' + ardHpResolution);
                 return null;
@@ -240,111 +237,77 @@
             return display;
         }
 
-        // ardResolution of the form "window" or "window@2" follows the
+        // ardResolution of the form "window", "window@2" or "window@auto" follows the
         // browser window: while High Performance is streaming, a resize of
         // the window asks the Mac for a display of the new size, on the open
         // connection, without reconnecting.
         // Resize to window: in High Performance the Mac's display follows the
         // browser window, sharp at any size. On by default unless the URL
         // asked for a fixed size; the session dialog turns it on or off.
-        const ardWindowFormUrl = /^window(@[12])?$/i.test(ardHpResolution || '');
+        const ardWindowFormUrl = /^window(@([12]|auto))?$/i.test(ardHpResolution || '');
         // Match parseDisplayRequest for an explicit form: window@2 is 2,
         // window@1 and bare "window" are 1. With no size asked at all, the
         // dialog's Resize to window defaults to HiDPI (2).
         let ardWindowScale =
-            /@2$/i.test(ardHpResolution || '') ? 2 :
-            /@1$/i.test(ardHpResolution || '') ? 1 :
-            ardWindowFormUrl ? 1 : 2;
+            /@auto$/i.test(ardHpResolution || '') ? 'auto' :
+            /@2$/i.test(ardHpResolution || '') ? '2' :
+            /@1$/i.test(ardHpResolution || '') || ardWindowFormUrl ? '1' : '2';
         let ardResizeToWindow = ardWindowFormUrl || !ardHpResolution;
+        const ardPhysicalWindow = getParamCI('deskPhysical') === '1';
 
         function ardWindowDisplay() {
             const box = document.getElementById('noVNC_container');
-            const factor = getParamCI('deskPhysical') === '1' ? window.devicePixelRatio || 1 : 1;
+            const bounds = box?.getBoundingClientRect();
             return parseDisplayRequest('window@' + ardWindowScale, {
-                width: Math.round((box ? box.clientWidth : window.innerWidth)*factor),
-                height: Math.round((box ? box.clientHeight : window.innerHeight)*factor),
+                width: bounds?.width ?? window.innerWidth,
+                height: bounds?.height ?? window.innerHeight,
+                dpr: window.devicePixelRatio,
+                physical: ardPhysicalWindow,
             });
         }
         // A web page cannot see the mouse button of an OS window resize: the
         // drag is on the window frame, not the document, so there is no
         // release event to wait for. We commit once the size has been still
-        // this long, and sooner if a pointer release does reach the page.
+        // this long. Leave the current image sharp during the drag and
+        // while the remote display prepares its replacement.
         const ARD_FOLLOW_DEBOUNCE_MS = 250;   // after the size stops changing
         const ARD_FOLLOW_MIN_CHANGE = 24;     // points; ignore smaller jitters
         let ardFollowTimer = null;
-        let ardFollowLast = null;             // { width, height } last asked for
-        let ardFollowBlurred = false;         // the drag softened the picture
-
-        function ardFollowClearBlur() {
-            if (ardFollowBlurred && UI.rfb && UI.rfb._ardHpResizeVisual) {
-                UI.rfb._ardHpResizeVisual(false);
-            }
-            ardFollowBlurred = false;
-        }
 
         function ardFollowStop() {
             if (ardFollowTimer) { clearTimeout(ardFollowTimer); ardFollowTimer = null; }
-            ardFollowClearBlur();
-            ardFollowLast = null;
         }
 
-        // The drag has stopped: ask for the new size, or, if it did not
-        // really change, just take the softening back off.
         function ardFollowResize() {
             const rfb = UI.rfb;
-            if (!ardResizeToWindow || !rfb || !rfb.ardHighPerformanceActive) { ardFollowClearBlur(); return; }
+            if (!ardResizeToWindow || document.hidden || !rfb?.ardHighPerformanceActive ||
+                !rfb.ardOnVirtualDisplay()) return;
             const display = ardWindowDisplay();
-            if (!display) { ardFollowClearBlur(); return; }
-            if (ardFollowLast &&
-                Math.abs(display.width - ardFollowLast.width) < ARD_FOLLOW_MIN_CHANGE &&
-                Math.abs(display.height - ardFollowLast.height) < ARD_FOLLOW_MIN_CHANGE) {
-                ardFollowClearBlur();
-                return;
-            }
-            if (rfb._ardHpResize(display)) {
-                ardFollowLast = { width: display.width, height: display.height };
-                // The session now owns the softening and clears it when the
-                // new picture arrives.
-                ardFollowBlurred = false;
-            } else {
-                // A re-offer is still in flight: keep the blur and try the
-                // new size again once it settles.
-                if (ardFollowTimer) clearTimeout(ardFollowTimer);
-                ardFollowTimer = setTimeout(() => { ardFollowTimer = null; ardFollowResize(); },
-                                            ARD_FOLLOW_DEBOUNCE_MS);
-            }
+            if (!windowModeChanged(rfb._ardHpRequestedDisplay, display, ARD_FOLLOW_MIN_CHANGE)) return;
+            // Retry the current viewport after a re-offer or remote drag ends.
+            if (!rfb._ardHpResize(display)) ardFollowSchedule();
         }
 
         function ardFollowSchedule() {
             if (!ardResizeToWindow) return;
-            const rfb = UI.rfb;
-            // Soften the picture as the drag begins; the resize itself waits
-            // until the drag stops (the debounce below).
-            if (rfb && rfb.ardHighPerformanceActive && !ardFollowBlurred && rfb._ardHpResizeVisual) {
-                rfb._ardHpResizeVisual(true);
-                ardFollowBlurred = true;
-            }
-            if (ardFollowTimer) clearTimeout(ardFollowTimer);
+            ardFollowStop();
             ardFollowTimer = setTimeout(() => { ardFollowTimer = null; ardFollowResize(); },
                                         ARD_FOLLOW_DEBOUNCE_MS);
         }
 
-        if (typeof ResizeObserver !== 'undefined') {
-            const box = document.getElementById('noVNC_container');
-            if (box) new ResizeObserver(() => ardFollowSchedule()).observe(box);
-            window.addEventListener('resize', ardFollowSchedule);
-            // If the release lands in the page, commit the new size at once
-            // instead of waiting out the settle.
-            const commitNow = () => {
-                if (ardFollowBlurred && ardFollowTimer) {
-                    clearTimeout(ardFollowTimer);
-                    ardFollowTimer = null;
-                    ardFollowResize();
-                }
-            };
-            window.addEventListener('pointerup', commitNow, true);
-            window.addEventListener('mouseup', commitNow, true);
+        const ardViewport = document.getElementById('noVNC_container');
+        if (ardViewport && typeof ResizeObserver !== 'undefined') {
+            new ResizeObserver(ardFollowSchedule).observe(ardViewport);
         }
+        window.addEventListener('resize', ardFollowSchedule);
+        document.addEventListener('visibilitychange', ardFollowSchedule);
+        // Moving between monitors can change DPI without resizing the CSS
+        // viewport. Re-arm the query at each new ratio.
+        function ardWatchDpi() {
+            const query = window.matchMedia?.(`(resolution: ${window.devicePixelRatio}dppx)`);
+            query?.addEventListener('change', () => { ardWatchDpi(); ardFollowSchedule(); }, { once: true });
+        }
+        ardWatchDpi();
 
         // ardHpAudio: false leaves the Mac's sound unplayed
         const ardHpAudio = getParamCI('ardHpAudio') !== 'false';
@@ -490,11 +453,8 @@
             if (d.state === 'streaming') {
                 const v = d.video;
                 ardNotice(t('高性能模式') + (v ? ' · ' + v.width + '×' + v.height : ''), 'normal', 3000);
-                // The size now on screen is the baseline the follower measures from.
-                if (ardResizeToWindow) {
-                    const display = ardWindowDisplay();
-                    ardFollowLast = display ? { width: display.width, height: display.height } : null;
-                }
+                // The window may have moved after sending the initial mode.
+                ardFollowSchedule();
                 if (ardHpAttempt) ardHpAttempt.streamingSince = performance.now();
                 ardShowAudioButton(ardHpAudio);
                 ardStartHpInfo();
@@ -537,9 +497,14 @@
         // Once a second while High Performance runs: what is arriving.
         function ardStartHpInfo() {
             let last = null;
+            let lastDpr = window.devicePixelRatio;
             const update = () => {
                 const s = UI.rfb && UI.rfb._ardHp;
                 if (!s || !s.video) return;
+                if (ardResizeToWindow && !document.hidden && window.devicePixelRatio !== lastDpr) {
+                    lastDpr = window.devicePixelRatio;
+                    ardFollowSchedule();
+                }
                 const now = performance.now();
                 let rate = '';
                 let akbit = '';
@@ -734,7 +699,7 @@
             const dlg = document.getElementById('noVNC_ard_type_dlg');
             if (e.target.name === 'ard_quality') dlg.dataset.wantHp = String(e.target.value === 'highperf');
             if (e.target.id === 'noVNC_ard_type_resize') ardResizeToWindow = e.target.checked;
-            if (e.target.id === 'noVNC_ard_type_scale') ardWindowScale = Number(e.target.value);
+            if (e.target.id === 'noVNC_ard_type_scale') ardWindowScale = e.target.value;
             if (e.target.id === 'noVNC_ard_type_codec') ardCodecChoice = e.target.value;
             ardSyncTypeDialog();
         });
@@ -2170,7 +2135,7 @@
         </div>
         <div class="mirraDisplaySettings">
             <label data-studio-text="显示比例">Scale
-                <select id="noVNC_ard_type_scale"><option value="1">1×</option><option value="2">2× (HiDPI)</option></select>
+                <select id="noVNC_ard_type_scale"><option value="auto" data-studio-text="跟随 Windows 缩放">跟随 Windows 缩放</option><option value="1">1×</option><option value="2">2× (HiDPI)</option></select>
             </label>
             <label data-studio-text="视频格式">Codec
                 <select id="noVNC_ard_type_codec"><option value="auto" data-studio-text="自动">Auto</option><option value="h264">H.264</option><option value="hevc">HEVC</option></select>

@@ -82,7 +82,7 @@ read -r ignored
 
 @contextmanager
 def mac_native_fixture(lifetime=90, workload='pattern'):
-    if workload not in ('pattern', 'office', 'active-office', 'input', 'small-text'):
+    if workload not in ('pattern', 'office', 'active-office', 'input', 'small-text', 'scale-probe', 'scale-probe-logical'):
         raise ValueError('Unknown AppKit fixture workload')
     script = Path(__file__).with_name('visual_fixture.swift').read_bytes()
     source = b64encode(script)
@@ -99,7 +99,8 @@ printf '%s' "$source" | /usr/bin/base64 -D > "$folder/fixture.swift" || exit 1
         process.stdin.write(source + b'\n')
         process.stdin.flush()
         ready = process.stdout.readline().strip()
-        if ready != b'ARP_NATIVE_READY 3840 2160':
+        flex_size = re.fullmatch(rb'ARP_NATIVE_READY [1-9][0-9]* [1-9][0-9]*', ready) if workload.startswith('scale-probe') else None
+        if ready != b'ARP_NATIVE_READY 3840 2160' and not flex_size:
             _, errors = process.communicate(timeout=15)
             if ready.startswith((b'ARP_NATIVE_VIRTUAL_DISPLAY_', b'ARP_NATIVE_OFFICE_CACHE_', b'ARP_NATIVE_TEXT_CACHE_')):
                 raise RuntimeError(ready.decode('ascii'))
@@ -132,6 +133,22 @@ class AppKitFixture:
         self.process.stdin.write(b'geometry\n')
         self.process.stdin.flush()
         return self.read_geometry()
+
+    def motion_state(self):
+        self.process.stdin.write(b'motion\n')
+        self.process.stdin.flush()
+        fields = self.process.stdout.readline().decode('ascii').split()
+        if len(fields) != 7 or fields[0] != 'ARP_SCALE_MOTION':
+            raise RuntimeError('The AppKit fixture did not report drag and wheel coordinates')
+        return dict(zip(('dragCount', 'dragX', 'dragY', 'wheelCount', 'wheelX', 'wheelY'), map(int, fields[1:])))
+
+    def scale_screen(self):
+        self.process.stdin.write(b'scale-screen\n')
+        self.process.stdin.flush()
+        fields = self.process.stdout.readline().decode('ascii').split()
+        if len(fields) != 4 or fields[0] != 'ARP_SCALE_SCREEN':
+            raise RuntimeError('The disposable fixture did not report its Mac display backing scale')
+        return {'logicalPoints': [int(fields[1]), int(fields[2])], 'backingScale': float(fields[3])}
 
     def sample(self):
         self.process.stdin.write(b'sample\n')

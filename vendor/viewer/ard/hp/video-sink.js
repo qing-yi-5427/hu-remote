@@ -59,6 +59,19 @@ export function overlayGeometry(box, view) {
     };
 }
 
+function targetBox(target, parent) {
+    if (!parent) return { left: target.offsetLeft, top: target.offsetTop, width: target.clientWidth, height: target.clientHeight };
+    // Match the same fractional CSS rectangle noVNC uses for mouse input.
+    const bounds = target.getBoundingClientRect();
+    const origin = parent.getBoundingClientRect();
+    return {
+        left: bounds.left - origin.left - parent.clientLeft + parent.scrollLeft,
+        top: bounds.top - origin.top - parent.clientTop + parent.scrollTop,
+        width: bounds.width,
+        height: bounds.height,
+    };
+}
+
 export class VideoSink {
     // Whether this browser can decode the streams the server sends.
     static async supportedCodecs() {
@@ -90,18 +103,19 @@ export class VideoSink {
      * view():  optional; the part of the framebuffer the canvas shows, as
      *          overlayGeometry takes it
      * width, height:  picture size from the server's answer
-     * onFirstFrame():  the first decoded stripe has been painted
-     * onFirstPicture(): a whole first picture has been painted and shown on
-     *                   screen (the next animation frame after its last
-     *                   stripe); used to lift a resize blur only once the
-     *                   new size is actually drawn
+     * beforeReveal(): apply the new input geometry immediately before display
+     * waitForFullPicture: reveal a replacement only after all stripes paint
+     * onFirstFrame(): this canvas became visible
+     * onFirstPicture(): a whole first picture has been painted and made visible
      * stripes:  how many stripes make one picture
      * onError(reason):  the decoder failed; the sink is unusable afterwards
      */
-    constructor({ target, view, width, height, stripes, onFirstFrame, onFirstPicture, onError }) {
+    constructor({ target, view, width, height, stripes, waitForFullPicture, beforeReveal, onFirstFrame, onFirstPicture, onError }) {
         this._target = target;
         this._view = view || (() => null);
         this._viewKey = '';
+        this._waitForFullPicture = waitForFullPicture;
+        this._beforeReveal = beforeReveal;
         this._onFirstFrame = onFirstFrame || (() => {});
         this._onFirstPicture = onFirstPicture || (() => {});
         this._stripes = stripes || 1;
@@ -163,9 +177,7 @@ export class VideoSink {
     _align() {
         const t = this._target;
         this._viewKey = this._currentViewKey();
-        const g = overlayGeometry(
-            { left: t.offsetLeft, top: t.offsetTop, width: t.clientWidth, height: t.clientHeight },
-            this._view());
+        const g = overlayGeometry(targetBox(t, this._canvas.offsetParent), this._view());
         const c = g.clip;
         Object.assign(this._canvas.style, {
             left: g.left + 'px',
@@ -231,19 +243,21 @@ export class VideoSink {
         }
         this._pending.clear();
         this.stats.commits++;
-        if (!this._painted) {
+        const fullPicture = this._firstStripes.size >= this._stripes;
+        if (!this._painted && (!this._waitForFullPicture || fullPicture)) {
             this._painted = true;
-            this._canvas.style.visibility = 'visible';
+            this._beforeReveal?.();
+            // Present above the held canvas before it is disposed next frame.
+            this._canvas.parentElement?.append(this._canvas);
             this._align();
+            this._canvas.style.visibility = 'visible';
             this._onFirstFrame();
         }
-        // The first whole picture: tell the caller once the browser has had
-        // a frame to composite it, so a resize blur lifts on a real redraw.
-        if (!this._fullShown) {
-            if (this._firstStripes.size >= this._stripes) {
-                this._fullShown = true;
-                requestAnimationFrame(() => { if (!this._closed) this._onFirstPicture(); });
-            }
+        if (!this._fullShown && fullPicture) {
+            this._fullShown = true;
+            // Commit before yielding to the compositor. A hidden view may
+            // pause animation frames even when the decoder has finished.
+            this._onFirstPicture();
         }
     }
 

@@ -87,7 +87,8 @@ import { openStudioLicenses } from './ard/studio-licenses.js';
     const ssh=q.get('ssh')==='1';
     if (ssh) session.querySelector('[value=highperf]').remove();
     if(['highperf','share','virtual'].includes(q.get('session'))) session.value=ssh && q.get('session')==='highperf'?'virtual':q.get('session');
-    if(['physical','retina','4k'].includes(q.get('density'))) density.value=q.get('density');
+    const resolutions={auto:'window@auto',physical:'window',retina:'window@2','4k':'3840x2160@1'};
+    if(Object.hasOwn(resolutions,q.get('density'))) density.value=q.get('density');
     if (['control','observe'].includes(q.get('consent'))) mode.value=q.get('consent');
     requester.value=q.get('requester')||'';
     function update(){
@@ -103,7 +104,7 @@ import { openStudioLicenses } from './ard/studio-licenses.js';
         }
         const path=location.pathname.slice(1,location.pathname.lastIndexOf('/')+1);
         const params=new URLSearchParams({autoconnect:'true',resize:'scale',path:'/'+path+'wire',
-            ardMediaPath:path+'media',ardResolution:({physical:'window',retina:'window@2','4k':'3840x2160@1'})[density.value],deskPhysical:density.value==='physical'?'1':'0',ardEncryption:'2',theme:'perchdesk',
+            ardMediaPath:path+'media',ardResolution:resolutions[density.value],deskPhysical:density.value==='physical'?'1':'0',ardEncryption:'2',theme:'perchdesk',
             ardSessionType:mode.value?'share':session.value,consent:mode.value,requester:requester.value.trim()});
         params.set('deskReadOnly',q.get('readOnly')==='1'?'1':'0');
         params.set('deskClipboard',q.get('clipboard')==='0'?'0':'1');

@@ -36,15 +36,16 @@ def reference_crop(nonce, region, raw):
     return b"".join(gray[y * width + 12:y * width + 12 + CROP_WIDTH] for y in range(24, 24 + CROP_HEIGHT))
 
 
-def metrics(reference, observed, black, white):
-    if len(reference) != CROP_WIDTH * CROP_HEIGHT or len(observed) != len(reference):
+def metrics(reference, observed, black, white, *, width=CROP_WIDTH, height=CROP_HEIGHT):
+    if len(reference) != width * height or len(observed) != len(reference):
         raise RuntimeError("The decoded synthetic crop has an unexpected length")
     threshold = (white + black) / 2
     bands = []
     for group, size in enumerate(FONT_SIZES):
-        line_height = CROP_HEIGHT // len(FONT_SIZES)
-        begin = group * line_height * CROP_WIDTH
-        end = begin + line_height * CROP_WIDTH
+        start_row = group * height // len(FONT_SIZES)
+        end_row = (group + 1) * height // len(FONT_SIZES)
+        line_height = end_row - start_row
+        begin, end = start_row * width, end_row * width
         source, decoded = reference[begin:end], observed[begin:end]
         glyph = [i for i, value in enumerate(source) if value < 128]
         if not glyph:
@@ -52,8 +53,8 @@ def metrics(reference, observed, black, white):
         true_black = sum(decoded[i] < threshold for i in glyph)
         observed_black = sum(value < threshold for value in decoded)
         # Error is measured in and immediately around glyphs, excluding blank margins.
-        region = {i + dx + dy * CROP_WIDTH for i in glyph for dx in (-1, 0, 1) for dy in (-1, 0, 1)
-                  if 0 <= i % CROP_WIDTH + dx < CROP_WIDTH and 0 <= i // CROP_WIDTH + dy < line_height}
+        region = {i + dx + dy * width for i in glyph for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                  if 0 <= i % width + dx < width and 0 <= i // width + dy < line_height}
         source_contrast = 255 - median(source[i] for i in glyph)
         decoded_contrast = white - median(decoded[i] for i in glyph)
         bands.append({"fontPx": size, "referenceStrokePixels": len(glyph),

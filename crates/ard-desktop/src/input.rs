@@ -288,24 +288,89 @@ pub struct InputOptions {
 pub struct Screen {
     pub image: Rect,
     pub clip: Rect,
-    pub width: u16,
-    pub height: u16,
+    image_px: Rect,
+    clip_px: Rect,
+    pixels_per_point: f32,
+    source: [u16; 2],
 }
 
 impl Screen {
+    pub fn place(
+        canvas: Rect,
+        [width, height]: [u16; 2],
+        pixels_per_point: f32,
+        actual_size: bool,
+        pan_px: &mut Vec2,
+    ) -> Option<Self> {
+        // Glow rounds its clip edges to device pixels. Fit and hit-test the same area.
+        let origin_px = (canvas.min.to_vec2() * pixels_per_point).round();
+        let end_px = (canvas.max.to_vec2() * pixels_per_point).round();
+        let available_px = end_px - origin_px;
+        if available_px.x <= 0.0 || available_px.y <= 0.0 || width == 0 || height == 0 {
+            return None;
+        }
+        let source = egui::vec2(f32::from(width), f32::from(height));
+        let size_px = if actual_size {
+            source
+        } else {
+            let fit = (available_px.x / source.x).min(available_px.y / source.y);
+            (source * fit).round().clamp(Vec2::splat(1.0), available_px)
+        };
+        let excess = (size_px - available_px).max(Vec2::ZERO) * 0.5;
+        *pan_px = pan_px.clamp(-excess, excess);
+        let image_origin = origin_px + ((available_px - size_px) * 0.5 + *pan_px).round();
+        let image_px = Rect::from_min_size(image_origin.to_pos2(), size_px);
+        let clip_px = image_px.intersect(Rect::from_min_max(origin_px.to_pos2(), end_px.to_pos2()));
+        let to_points = |rect: Rect| {
+            Rect::from_min_max(
+                (rect.min.to_vec2() / pixels_per_point).to_pos2(),
+                (rect.max.to_vec2() / pixels_per_point).to_pos2(),
+            )
+        };
+        Some(Self {
+            image: to_points(image_px),
+            clip: to_points(clip_px),
+            image_px,
+            clip_px,
+            pixels_per_point,
+            source: [width, height],
+        })
+    }
+
+    pub fn scale(&self) -> Vec2 {
+        let [width, height] = self.source.map(f32::from);
+        self.image_px.size() / egui::vec2(width, height) / self.pixels_per_point
+    }
+
+    fn pointer_px(&self, pos: Pos2) -> Pos2 {
+        // Windows mouse events start at integer device positions. Recover them after egui's DPI conversion.
+        (pos.to_vec2() * self.pixels_per_point).round().to_pos2()
+    }
+
     pub fn contains(&self, pos: Pos2) -> bool {
-        self.clip.contains(pos)
+        let pos = self.pointer_px(pos);
+        pos.x >= self.clip_px.min.x
+            && pos.y >= self.clip_px.min.y
+            && pos.x < self.clip_px.max.x
+            && pos.y < self.clip_px.max.y
     }
 
     pub fn map(&self, pos: Pos2) -> (u16, u16) {
-        let relative = (pos - self.image.min) / self.image.size();
+        let closest = self
+            .pointer_px(pos)
+            .clamp(self.clip_px.min, self.clip_px.max - Vec2::splat(1.0));
+        let local_px = closest - self.image_px.min;
+        let extent = self.image_px.size();
+        let to_remote = |offset: f32, display: f32, source: u16| {
+            // A source's last pixel is still clickable when several source pixels share an output pixel.
+            let last_output = display as u64 - 1;
+            (offset as u64 * u64::from(source - 1) + last_output / 2)
+                .checked_div(last_output)
+                .map_or(source / 2, |index| index as u16)
+        };
         (
-            (relative.x * f32::from(self.width))
-                .floor()
-                .clamp(0.0, f32::from(self.width.saturating_sub(1))) as u16,
-            (relative.y * f32::from(self.height))
-                .floor()
-                .clamp(0.0, f32::from(self.height.saturating_sub(1))) as u16,
+            to_remote(local_px.x, extent.x, self.source[0]),
+            to_remote(local_px.y, extent.y, self.source[1]),
         )
     }
 }
@@ -393,4 +458,80 @@ fn keysym(key: Key, shift: bool) -> Option<u32> {
         _ => return None,
     };
     Some(ascii as u32)
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+    use eframe::egui::{pos2, vec2};
+
+    #[test]
+    fn fit_centers_and_snaps_the_shared_draw_and_mouse_rect_at_fractional_dpi() {
+        let canvas = Rect::from_min_size(pos2(0.0, 65.25), vec2(791.37, 464.18));
+        for dpi in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let mut pan = Vec2::splat(40.0);
+            let screen = Screen::place(canvas, [3840, 2160], dpi, false, &mut pan).unwrap();
+            assert_eq!(pan, Vec2::ZERO);
+            assert_eq!(screen.clip, screen.image);
+            for edge in [
+                screen.image.min.x,
+                screen.image.min.y,
+                screen.image.max.x,
+                screen.image.max.y,
+            ] {
+                let physical = edge * dpi;
+                assert!((physical - physical.round()).abs() < 0.001);
+            }
+            let displayed_px = screen.image.size() * dpi;
+            assert!((displayed_px.x * 2160.0 / 3840.0 - displayed_px.y).abs() <= 0.51);
+            assert!(screen.contains(screen.image.min));
+            assert_eq!(screen.map(screen.image.min), (0, 0));
+            let (center_x, center_y) = screen.map(screen.image.center() - Vec2::splat(0.5 / dpi));
+            assert!(center_x.abs_diff(1920) <= 3 && center_y.abs_diff(1080) <= 3);
+            assert!(!screen.contains(screen.image.max));
+            let last_pixel = screen.image.max - Vec2::splat(dpi.recip());
+            assert!(screen.contains(last_pixel));
+            assert_eq!(screen.map(last_pixel), (3839, 2159));
+        }
+    }
+
+    #[test]
+    fn actual_pixels_and_pan_limits_survive_dpi_and_canvas_changes() {
+        let dimensions = [2560, 1440];
+        let mut pan = vec2(70.0, 45.0);
+        for (dpi, canvas_width) in [(1.0, 801.0), (1.25, 802.0), (1.5, 802.0), (2.0, 814.0)] {
+            let canvas = Rect::from_min_size(pos2(0.0, 66.2), vec2(canvas_width, 503.0));
+            let screen = Screen::place(canvas, dimensions, dpi, true, &mut pan).unwrap();
+            assert_eq!(pan, vec2(70.0, 45.0));
+            assert!((screen.image.size() * dpi - vec2(2560.0, 1440.0)).length() < 0.001);
+            let point = screen.clip.center();
+            let source = screen.pointer_px(point) - screen.image_px.min;
+            let (x, y) = screen.map(point);
+            assert_eq!((x, y), (source.x as u16, source.y as u16));
+
+            let mut limit = Vec2::splat(-10_000.0);
+            let corner = Screen::place(canvas, dimensions, dpi, true, &mut limit).unwrap();
+            assert_eq!(corner.clip.max, corner.image.max);
+            assert_eq!(corner.map(corner.clip.max), (2559, 1439));
+        }
+        assert!(Screen::place(Rect::ZERO, dimensions, 1.5, false, &mut pan).is_none());
+    }
+
+    #[test]
+    fn remote_edges_remain_clickable_at_quarter_scale_and_drags_stop_at_the_crop() {
+        let dimensions = [3840, 2160];
+        let canvas = Rect::from_min_size(pos2(0.0, 72.0), vec2(640.0, 360.0));
+        let mut pan = Vec2::ZERO;
+        let fit = Screen::place(canvas, dimensions, 1.5, false, &mut pan).unwrap();
+        let last = fit.clip.max - Vec2::splat(1.5_f32.recip());
+        assert!(fit.contains(last));
+        assert_eq!(fit.map(last), (3839, 2159));
+        assert!(!fit.contains(fit.clip.max));
+        assert!(!fit.contains(pos2(400.0, 71.0)));
+        assert_eq!(fit.map(pos2(-100.0, 650.0)), (0, 2159));
+
+        let actual = Screen::place(canvas, dimensions, 1.5, true, &mut pan).unwrap();
+        assert_eq!(actual.map(pos2(-100.0, 71.0)), (1440, 810));
+        assert_eq!(actual.map(pos2(700.0, 450.0)), (2399, 1349));
+    }
 }

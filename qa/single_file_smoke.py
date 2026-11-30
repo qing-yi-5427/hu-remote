@@ -25,7 +25,7 @@ from studio_smoke import run as studio_smoke
 
 
 @contextmanager
-def native_window(executable, profile=None):
+def native_window(executable, profile=None, password='fixture'):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as appdata:
         arguments = [str(executable)]
         target = None
@@ -35,7 +35,7 @@ def native_window(executable, profile=None):
             folder = Path(appdata) / 'PerchDesk'
             folder.mkdir()
             (folder / 'profiles.json').write_text(json.dumps([{**profile, 'id': profile_id}]), encoding='utf-8')
-            session_credential(target, 'fixture')
+            session_credential(target, password)
             arguments += ['--profile', profile_id]
         try:
             process = subprocess.Popen(arguments, env={**os.environ, 'LOCALAPPDATA': appdata})

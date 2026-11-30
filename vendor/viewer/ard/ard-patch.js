@@ -17,7 +17,6 @@ import { t } from '../locale/studio.js';
 import RFB from '../noVNC/core/rfb.js';
 import Websock from '../noVNC/core/websock.js';
 import * as Log from '../noVNC/core/util/logging.js';
-import { clientToElement } from '../noVNC/core/util/element.js';
 import { encodeUTF8, decodeUTF8 } from '../noVNC/core/util/strings.js';
 import { encodings } from '../noVNC/core/encodings.js';
 import legacyCrypto from '../noVNC/core/crypto/crypto.js';
@@ -39,7 +38,7 @@ import { sessionCommand, sessionSelectAction } from './session-select.js';
 import { ardKeysym } from './keysyms.js';
 import { HpSession } from './hp/session.js';
 import { VideoSink } from './hp/video-sink.js';
-import { buildVirtualDisplayMessage, virtualDisplayFor } from './hp/virtual-display.js';
+import { buildVirtualDisplayMessage, retinaPointerPosition, virtualDisplayFor } from './hp/virtual-display.js';
 import { offersHighPerformance } from './hp/capability.js';
 import { readTransferMessage, completeImageRequest, checkClipboardSizes, findImage } from './mirra-transfer.js';
 
@@ -110,6 +109,8 @@ const _origIsSupportedSecurityType = RFB.prototype._isSupportedSecurityType;
 const _origNegotiateAuthentication = RFB.prototype._negotiateAuthentication;
 
 const _origSendMouse = RFB.prototype._sendMouse;
+const _origPointerOffset = RFB.prototype._pointerOffset;
+const _origPointerPosition = RFB.prototype._pointerPosition;
 const _origHandleWheel = RFB.prototype._handleWheel;
 const _origClipboardPasteFrom = RFB.prototype.clipboardPasteFrom;
 
@@ -1131,7 +1132,11 @@ RFB.prototype._ardApplyDisplayInfo2 = function (info, rectW, rectH) {
     }
     const resized = newW > 0 && newH > 0 &&
                     (newW !== this._fbWidth || newH !== this._fbHeight);
-    if (resized) {
+    if (newW > 0 && newH > 0 && this._ardHpPendingResize) {
+        // The Mac can announce new input geometry before its replacement
+        // video arrives. Keep the old position and size until that picture.
+        this._ardHpPendingResize.reportedSize = { width: newW, height: newH };
+    } else if (resized) {
         Log.Info("ARD: DisplayInfo2 resize " +
                  this._fbWidth + "x" + this._fbHeight +
                  " → " + newW + "x" + newH);
@@ -1148,10 +1153,12 @@ RFB.prototype._ardApplyDisplayInfo2 = function (info, rectW, rectH) {
     if (!this._ardDeferredFBURequest &&
         this._rfbConnectionState === 'connected' &&
         this._fbWidth > 0 && this._fbHeight > 0) {
+        const width = resized ? newW : this._fbWidth;
+        const height = resized ? newH : this._fbHeight;
         RFB.messages.fbUpdateRequest(this._sock, false, 0, 0,
-                                     this._fbWidth, this._fbHeight);
+                                     width, height);
         RFB.messages.ardAutoFBUpdate(this._sock, 1, 0, 0,
-                                     this._fbWidth, this._fbHeight);
+                                     width, height);
         this._sock.flush();
     }
 
@@ -1625,6 +1632,7 @@ RFB.prototype._ardHpRequestVirtualDisplay = function () {
     }
     RFB.messages.ardVirtualDisplay(this._sock, buildVirtualDisplayMessage(display ? [display] : undefined));
     this._ardVirtualDisplayAsked = true;
+    this._ardHpRequestedDisplay = this._ardHpDisplay;
 };
 
 // Ask the server, on the open connection, for a new picture size: send a
@@ -1639,7 +1647,7 @@ RFB.prototype._ardHpResize = function (display) {
     // One size change at a time: sending 0x1d for a new size while the last
     // is still being negotiated would move the server's display out from
     // under the stream the viewer is finishing.
-    if (this._ardHp.reoffering()) return false;
+    if (this._ardHp.reoffering() || this._mouseButtonMask) return false;
     const vd = virtualDisplayFor(display);
     const m = vd.modes[0];
     const clamped = (m.width !== display.width || m.height !== display.height);
@@ -1650,21 +1658,29 @@ RFB.prototype._ardHpResize = function (display) {
              (clamped ? " (CLAMPED from window)" : "") +
              " [" + (m.pixelWidth * m.pixelHeight * 60 / 1e6).toFixed(0) + " Mpx/s]");
     this._ardHpDisplay = display;
+    this._ardHpPendingResize ??= { reportedSize: null };
     RFB.messages.ardVirtualDisplay(this._sock, buildVirtualDisplayMessage([vd]));
+    this._ardHpRequestedDisplay = display;
     this._ardHp.reoffer();
     return true;
 };
 
-// Soften the held picture while the new size is on its way, the way Apple's
-// viewer does, and clear it when the new picture arrives.
-RFB.prototype._ardHpResizeVisual = function (active) {
-    // The picture is drawn into an overlay canvas over noVNC's own, so the
-    // filter goes on the element that holds both (noVNC's _screen div).
-    const canvas = this._canvas;
-    const box = (canvas && canvas.parentElement) || canvas;
-    if (!box) return;
-    box.style.transition = 'filter 0.18s ease';
-    box.style.filter = active ? 'blur(8px) brightness(0.72)' : '';
+RFB.prototype._ardHpReveal = function (pixelWidth, pixelHeight) {
+    const pending = this._ardHpPendingResize;
+    let size = pending?.reportedSize;
+    // Macs can accept the new mode without sending another DisplayInfo2.
+    // Use the confirmed mode in points, including for a 2x Retina display.
+    if (this._ardHpRequestedDisplay) {
+        const mode = virtualDisplayFor(this._ardHpRequestedDisplay).modes[0];
+        if (pixelWidth === mode.pixelWidth && pixelHeight === mode.pixelHeight) size = mode;
+    }
+    if (size && (size.width !== this._fbWidth || size.height !== this._fbHeight)) {
+        this._resize(size.width, size.height);
+    }
+    this._ardHpPointerBacking = this.ardOnVirtualDisplay() &&
+        pixelWidth === 2 * this._fbWidth && pixelHeight === 2 * this._fbHeight
+        ? { width: pixelWidth, height: pixelHeight } : null;
+    this._ardHpPendingResize = null;
 };
 
 // The session is on a virtual display: one this viewer asked the server to
@@ -1697,25 +1713,25 @@ RFB.prototype._ardHpStart = function () {
         videoCodecs: this._ardVideoCodecs,
         endpoint: this._ardHpEndpoint,
         sendOffer: bytes => RFB.messages.ardMediaStreamNegotiation(this._sock, bytes),
-        createSink: opts => {
-            // Macs can accept the new media size without sending another
-            // DisplayInfo2. Map mouse coordinates against the confirmed mode
-            // in points, including the 2x scale of a Retina virtual display.
-            if (this._ardVirtualDisplayAsked && this._ardHpDisplay) {
-                const mode = virtualDisplayFor(this._ardHpDisplay).modes[0];
-                if (opts.width === mode.pixelWidth && opts.height === mode.pixelHeight &&
-                    (this._fbWidth !== mode.width || this._fbHeight !== mode.height)) {
-                    this._resize(mode.width, mode.height);
-                }
-            }
-            return new VideoSink({...opts, target:this._canvas, view:()=>this._ardHpView()});
-        },
+        createSink: opts => new VideoSink({
+            ...opts,
+            target: this._canvas,
+            view: () => this._ardHpView(),
+            beforeReveal: () => this._ardHpReveal(opts.width, opts.height),
+        }),
         audioMuted: !!this._ardAudioMuted,
         // Loaded only when wanted: it brings a WebAssembly decoder with it.
         createAudio: this._ardHpAudio === false ? null
             : () => import('./hp/audio.js').then(m => m.AudioPipeline.create()),
         onState: (state, reason) => this._ardHpOnState(state, reason),
-        onResize: active => this._ardHpResizeVisual(active),
+        geometryAwaitingPicture: () => {
+            const size = this._ardHpPendingResize?.reportedSize;
+            return !!size && (size.width !== this._fbWidth || size.height !== this._fbHeight);
+        },
+        onResize: active => {
+            const size = this._ardHpPendingResize?.reportedSize;
+            if (!active && (!size || (size.width === this._fbWidth && size.height === this._fbHeight))) this._ardHpPendingResize = null;
+        },
         log: msg => Log.Info("ARD HP: " + msg),
         warn: msg => Log.Warn("ARD HP: " + msg),
     });
@@ -1743,6 +1759,10 @@ RFB.prototype._ardHpOnState = function (state, reason) {
     // let the subscription lapse after ~3s and froze the cursor.
     this._sock._ardHpQuiet = state === 'waiting' || state === 'streaming';
 
+    if (state === 'failed' || state === 'closed') {
+        this._ardHpPendingResize = null;
+        this._ardHpPointerBacking = null;
+    }
     if (state === 'failed') {
         // Not again on this connection.
         this._ardHpFailed = true;
@@ -1943,6 +1963,12 @@ RFB.prototype.sendKey = function (keysym, code, down) {
 // macOS/ARD: bit0=left, bit1=right, bit2=middle
 RFB.prototype._sendMouse = function (x, y, mask) {
     if (this._mirraWindowsViewer && this._rfbAppleARD && !this._ardEncryptionEnabled) return;
+    // A click during an unconfirmed size change must not start a drag at
+    // the new coordinates after the replacement image appears.
+    if (this._ardHpPendingResize || this._ardHpSkipHeldClick) {
+        this._ardHpSkipHeldClick = mask !== 0;
+        return;
+    }
     if (this._rfbAppleARD) {
         // Swap middle (VNC bit1) and right (VNC bit2) to macOS ordering
         const ardMask = (mask & ~0x06)
@@ -1951,6 +1977,21 @@ RFB.prototype._sendMouse = function (x, y, mask) {
         return _origSendMouse.call(this, x, y, ardMask);
     }
     return _origSendMouse.call(this, x, y, mask);
+};
+
+RFB.prototype._pointerOffset = function (x, y) {
+    if (!this._ardHpPointerBacking) return _origPointerOffset.call(this, x, y);
+    const bounds = this._canvas.getBoundingClientRect();
+    return {
+        x: Math.min(bounds.width, Math.max(0, x - bounds.left)),
+        y: Math.min(bounds.height, Math.max(0, y - bounds.top)),
+    };
+};
+
+RFB.prototype._pointerPosition = function (x, y) {
+    const backing = this._ardHpPointerBacking;
+    if (!backing) return _origPointerPosition.call(this, x, y);
+    return retinaPointerPosition(x, y, this._display.scale, this._display._viewportLoc, backing);
 };
 
 // Pixels of wheel delta per scroll line. Purely a feel knob — raise it to
@@ -1970,11 +2011,11 @@ RFB.prototype._handleWheel = function (ev) {
 
     ev.stopPropagation();
     ev.preventDefault();
+    if (this._ardHpPendingResize) return;
 
     // Convert DOM coordinates → element-relative → server framebuffer
-    const pos = clientToElement(ev.clientX, ev.clientY, this._canvas);
-    const serverX = this._display.absX(pos.x);
-    const serverY = this._display.absY(pos.y);
+    const pos = this._pointerOffset(ev.clientX, ev.clientY);
+    const { x: serverX, y: serverY } = this._pointerPosition(pos.x, pos.y);
 
     // Normalize pixel deltas from deltaMode
     let dX = ev.deltaX;

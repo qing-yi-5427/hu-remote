@@ -165,7 +165,7 @@ def run(codec,seconds,size,workload,console,report,appkit,executable,fullscreen,
 
 if __name__=='__main__':
     args=argparse.ArgumentParser();args.add_argument('--codec',choices=['auto','h264','hevc'],default='auto');args.add_argument('--seconds',type=int,default=10)
-    args.add_argument('--size',choices=['physical','retina','4k'])
+    args.add_argument('--size',choices=['auto','physical','retina','4k'])
     args.add_argument('--workload',type=int,default=0);args.add_argument('--console-fixture',action='store_true')
     args.add_argument('--appkit-fixture',action='store_true')
     args.add_argument('--appkit-workload',choices=['pattern','office'],default='pattern',

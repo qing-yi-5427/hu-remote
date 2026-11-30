@@ -18,7 +18,7 @@ import { splitKeyBlock } from '../hp/negotiation.js';
 import { pictureAck } from '../hp/feedback.js';
 import { HpSession, CHANNEL_AUDIO, CHANNEL_VIDEO } from '../hp/session.js';
 import { codecFromAnnexB, splitAnnexB, DEFAULT_CODEC } from '../hp/hevc.js';
-import { overlayGeometry } from '../hp/video-sink.js';
+import { overlayGeometry, VideoSink } from '../hp/video-sink.js';
 
 const SERVER_AUDIO_SSRC = 0x579aea87;
 const SERVER_VIDEO_SSRC = 0x12671595;
@@ -234,6 +234,56 @@ describe('Overlay geometry', () => {
         const g = overlayGeometry(box, view);
         strictEqual(g.clip.right, 0);
         strictEqual(g.clip.bottom, 0);
+    });
+
+    it('reveals a full replacement at the same fractional position as pointer input', (t) => {
+        const animation = [];
+        const events = [];
+        const parent = {
+            clientLeft: 1, clientTop: 2, scrollLeft: 20, scrollTop: 10,
+            getBoundingClientRect: () => ({ left: 3.5, top: 24 }),
+            append: () => events.push('raise'),
+        };
+        let bounds = { left: 10.125, top: 33.375, width: 400.5, height: 300.25 };
+        const target = { getBoundingClientRect: () => bounds, parentElement: parent, insertAdjacentElement() {} };
+        const canvas = { style: {}, offsetParent: parent, parentElement: parent,
+                         getContext: () => ({ drawImage() {} }), remove() {} };
+        const fixtures = {
+            window: { addEventListener() {}, removeEventListener() {} },
+            document: { createElement: () => canvas },
+            ResizeObserver: class { observe() {} disconnect() {} },
+            requestAnimationFrame: callback => animation.push(callback),
+            cancelAnimationFrame() {},
+        };
+        for (const [key, value] of Object.entries(fixtures)) {
+            const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+            Object.defineProperty(globalThis, key, { configurable: true, value });
+            t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
+        }
+        const sink = new VideoSink({
+            target, width: 3840, height: 2160, stripes: 2, waitForFullPicture: true,
+            beforeReveal() {
+                strictEqual(canvas.style.visibility, 'hidden');
+                bounds = { ...bounds, width: 435.625 };
+                events.push('geometry');
+            },
+            onFirstFrame() { events.push('visible'); },
+            onFirstPicture() { events.push('complete'); },
+        });
+        t.after(() => sink.close());
+        deepStrictEqual([canvas.style.left, canvas.style.top], ['25.625px', '17.375px']);
+        const paint = stripe => { sink._pending.set(stripe, { close() {} }); sink._present(); };
+        paint(0);
+        strictEqual(canvas.style.visibility, 'hidden');
+        deepStrictEqual(events, []);
+        paint(1);
+        strictEqual(canvas.style.visibility, 'visible');
+        strictEqual(canvas.style.width, '435.625px');
+        deepStrictEqual(events, ['geometry', 'raise', 'visible', 'complete']);
+        // A hidden WebView can postpone every animation frame even after the
+        // decoder has finished. Only the rendering statistics wait for rAF.
+        strictEqual(animation.length, 1);
+        sink.close();
     });
 });
 
@@ -724,8 +774,8 @@ describe('High Performance session', () => {
     // ----- resize without reconnecting -----
 
     // Bring a session to 'streaming'.
-    async function stream() {
-        const keys = await negotiate();
+    async function stream(options) {
+        const keys = await negotiate(options);
         sinks[0].opts.onFirstFrame();
         strictEqual(session.state, 'streaming');
         return keys;
@@ -783,13 +833,13 @@ describe('High Performance session', () => {
         await stream();
         session.reoffer();
         await until(() => offers.length === 2, 'the second offer');
-        deepStrictEqual(resizes, [true]);          // dim on
+        deepStrictEqual(resizes, [true]);
         session.handleAnswer(await answerWith({
             audioSsrc: 0x11112222, videoSsrc: 0x33334444, width: 2560, height: 1440, stripes: 4 }));
         await until(() => sinks.length === 2, 'the new sink');
-        deepStrictEqual(resizes, [true]);          // still dimmed: no picture yet
+        deepStrictEqual(resizes, [true]);
         sinks[1].opts.onFirstPicture();
-        deepStrictEqual(resizes, [true, false]);   // dim off when the picture shows
+        deepStrictEqual(resizes, [true, false]);
     });
 
     it('clears the resize signal if the re-offer is abandoned', async () => {
@@ -816,7 +866,7 @@ describe('High Performance session', () => {
         ok(sinks[1].closed, 'the new sink is closed too');
     });
 
-    it('does not start a second re-offer while one is in flight', async () => {
+    it('holds further re-offers until the new picture has been presented', async () => {
         await stream();
         session.reoffer();
         await until(() => offers.length === 2, 'the second offer');
@@ -824,13 +874,84 @@ describe('High Performance session', () => {
         session.reoffer();                 // ignored: one is already going
         await settle();
         strictEqual(offers.length, 2);
-        // Once it completes, a new one can go.
-        session.handleAnswer(await answerWith({
-            audioSsrc: 0x11112222, videoSsrc: 0x33334444, width: 2560, height: 1440, stripes: 4 }));
+        const resized = await answerWith({
+            audioSsrc: 0x11112222, videoSsrc: 0x33334444, width: 2560, height: 1440, stripes: 4 });
+        session.handleAnswer(resized);
+        session.handleAnswer(resized);
         await until(() => sinks.length === 2, 'the new sink');
+        strictEqual(sinks[1].opts.waitForFullPicture, true);
+        strictEqual(session.reoffering(), true);
+        session.reoffer();
+        await settle();
+        strictEqual(offers.length, 2);
+        strictEqual(sinks.length, 2);
+        sinks[1].opts.onFirstPicture();
         strictEqual(session.reoffering(), false);
         session.reoffer();
         await until(() => offers.length === 3, 'the third offer');
+    });
+
+    it('retains the displayed picture when the replacement misses its deadline', async () => {
+        await stream();
+        session.reoffer();
+        await until(() => offers.length === 2, 'the second offer');
+        const resized = await answerWith({ audioSsrc: 0x1111, videoSsrc: 0x2222, width: 2560, height: 1440, stripes: 4 });
+        session.handleAnswer(resized);
+        await until(() => sinks.length === 2, 'the incomplete sink');
+        mock.timers.tick(2500);
+        await until(() => offers.length === 3, 'the recovery offer');
+        ok(!sinks[0].closed, 'keep the old image');
+        ok(sinks[1].closed, 'close the incomplete image');
+        session.handleAnswer(resized);
+        await until(() => sinks.length === 3, 'the next sink');
+        sinks[1].opts.onFirstPicture();
+        ok(!sinks[0].closed, 'ignore late completion of the discarded image');
+        sinks[2].opts.onFirstPicture();
+        ok(sinks[0].closed, 'release the old image when recovery succeeds');
+    });
+
+    it('recovers after an unanswered re-offer if the server already changed geometry', async () => {
+        await stream({ geometryAwaitingPicture: () => true });
+        session.reoffer();
+        await until(() => offers.length === 2, 'the second offer');
+        mock.timers.tick(5000);
+        await until(() => offers.length === 3, 'the recovery offer');
+        strictEqual(session.state, 'streaming');
+        ok(!sinks[0].closed, 'keep displaying the last picture');
+    });
+
+    it('pauses replacement and recovery deadlines while hidden, then resumes visibly', async () => {
+        const visibility = Object.assign(new EventTarget(), { hidden: false });
+        const show = visible => {
+            visibility.hidden = !visible;
+            visibility.dispatchEvent(new Event('visibilitychange'));
+        };
+        await stream({ visibility });
+        session.reoffer();
+        await until(() => offers.length === 2, 'the second offer');
+        session.handleAnswer(await answerWith({ audioSsrc: 0x1111, videoSsrc: 0x2222, width: 2560, height: 1440, stripes: 4 }));
+        await until(() => sinks.length === 2, 'the incomplete sink');
+
+        show(false);
+        mock.timers.tick(20000);
+        strictEqual(offers.length, 2);
+        ok(!sinks[0].closed && !sinks[1].closed);
+        strictEqual(session.state, 'streaming');
+
+        show(true);
+        mock.timers.tick(2450);
+        strictEqual(offers.length, 2);
+        mock.timers.tick(100);
+        await until(() => offers.length === 3, 'the visible recovery offer');
+        ok(!sinks[0].closed && sinks[1].closed);
+
+        show(false);
+        mock.timers.tick(20000);
+        strictEqual(session.state, 'streaming');
+        strictEqual(offers.length, 3);
+        show(true);
+        mock.timers.tick(5050);
+        strictEqual(session.state, 'failed');
     });
 
     it('does not call the media silent during a resize switch', async () => {

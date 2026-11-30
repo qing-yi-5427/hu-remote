@@ -9,6 +9,7 @@ import { strictEqual, deepStrictEqual, throws } from 'node:assert';
 
 import {
     buildVirtualDisplayMessage, DEFAULT_VIRTUAL_DISPLAY, virtualDisplayFor, parseDisplayRequest,
+    retinaPointerPosition, windowModeChanged,
 } from '../hp/virtual-display.js';
 
 // The message Apple's viewer sends for one virtual display.
@@ -55,6 +56,30 @@ describe('Virtual display request', () => {
         throws(() => buildVirtualDisplayMessage([{ name: 'A', modes: [] }]));
         throws(() => buildVirtualDisplayMessage([{ name: 'x'.repeat(128), modes: DEFAULT_VIRTUAL_DISPLAY.modes }]));
         throws(() => buildVirtualDisplayMessage([{ name: 'café', modes: DEFAULT_VIRTUAL_DISPLAY.modes }]));
+    });
+});
+
+describe('Retina virtual screen wire coordinates', () => {
+    const backing = { width: 1920, height: 1280 };
+    const whole = { x: 0, y: 0, w: 960, h: 640 };
+
+    it('preserves the backing pixel within a logical point', () => {
+        deepStrictEqual(retinaPointerPosition(313.5, 327.5, 1, whole, backing), { x: 627, y: 655 });
+        deepStrictEqual(retinaPointerPosition(817.5, 327.5, 1, whole, backing), { x: 1635, y: 655 });
+    });
+
+    it('maps fractional fits and dragging beyond each edge', () => {
+        const fit = 2 / 3;
+        deepStrictEqual(retinaPointerPosition(480 * fit, 320 * fit, fit, whole, backing), { x: 960, y: 640 });
+        deepStrictEqual(retinaPointerPosition(-8, -5, fit, whole, backing), { x: 0, y: 0 });
+        deepStrictEqual(retinaPointerPosition(960 * fit, 640 * fit, fit, whole, backing), { x: 1919, y: 1279 });
+    });
+
+    it('uses the panned viewport for the wheel and edge positions', () => {
+        const view = { x: 90, y: 70, w: 600, h: 400 };
+        deepStrictEqual(retinaPointerPosition(0, 0, 1, view, backing), { x: 180, y: 140 });
+        deepStrictEqual(retinaPointerPosition(60.5, 40.5, 1, view, backing), { x: 301, y: 221 });
+        deepStrictEqual(retinaPointerPosition(600, 400, 1, view, backing), { x: 1379, y: 939 });
     });
 });
 
@@ -193,6 +218,50 @@ describe('Display size as text', () => {
         strictEqual(parseDisplayRequest('window@', viewport), null);
     });
 
+    it('keeps the Windows logical size at 100%, 150% and 200% scaling', () => {
+        for (const [dpr, scale] of [[1, 1], [1.000001, 1], [1.25, 2], [1.5, 2], [2, 2]]) {
+            const request = parseDisplayRequest('window@auto', { ...viewport, dpr });
+            const mode = virtualDisplayFor(request).modes[0];
+            deepStrictEqual([mode.width, mode.height], [1512, 862]);
+            deepStrictEqual([mode.pixelWidth, mode.pixelHeight], [1512 * scale, 862 * scale]);
+        }
+    });
+
+    it('preserves the 4K Windows logical work area when Retina would shrink it', () => {
+        const at150 = parseDisplayRequest('window@auto', { width: 2560, height: 1440, dpr: 1.5 });
+        deepStrictEqual(virtualDisplayFor(at150).modes[0], {
+            width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refresh: 60,
+        });
+        const at200 = parseDisplayRequest('window@auto', { width: 1920, height: 1080, dpr: 2 });
+        deepStrictEqual(virtualDisplayFor(at200).modes[0], {
+            width: 1920, height: 1080, pixelWidth: 3840, pixelHeight: 2160, refresh: 60,
+        });
+        const wide = parseDisplayRequest('window@auto', { width: 3440, height: 1440, dpr: 1.5 });
+        strictEqual(wide.scale, 1);
+        strictEqual(virtualDisplayFor(wide).modes[0].width, 3440);
+    });
+
+    it('preserves explicit physical-pixel and fixed 4K presets', () => {
+        for (const dpr of [1.5, 2]) {
+            const physical = parseDisplayRequest('window', { width: 3840 / dpr, height: 2160 / dpr, dpr, physical: true });
+            deepStrictEqual(physical, { width: 3840, height: 2160, scale: 1 });
+        }
+        deepStrictEqual(parseDisplayRequest('3840x2160@1', { ...viewport, dpr: 2 }), {
+            width: 3840, height: 2160, scale: 1,
+        });
+    });
+
+    it('compares with the mode sent before startup and ignores near-cap jitter', () => {
+        const request = (width, height, dpr) => parseDisplayRequest('window@auto', { width, height, dpr });
+        const sent = request(1920, 1080, 1.5);
+        strictEqual(windowModeChanged(sent, null, 24), false);
+        strictEqual(windowModeChanged(sent, request(1922, 1082, 1.5), 24), false);
+        strictEqual(windowModeChanged(sent, request(2010, 1100, 1.5), 24), true);
+        strictEqual(windowModeChanged(sent, request(1920, 1080, 1), 24), true);
+        const clamped = (width, height) => parseDisplayRequest('window@2', { width, height });
+        strictEqual(windowModeChanged(clamped(2560, 1440), clamped(3840, 2160), 24), false);
+    });
+
     it('returns null for anything else', () => {
         for (const text of ['', '1920', '1920x', 'x1080', '1920x1080@3', '1920x1080@', '19x10',
                             '1920*1080', ' 1920x1080', '1920x1080 ', 'auto', '1e3x1e3']) {
@@ -202,5 +271,6 @@ describe('Display size as text', () => {
         strictEqual(parseDisplayRequest(undefined, viewport), null);
         strictEqual(parseDisplayRequest('window'), null);
         strictEqual(parseDisplayRequest('window', { width: 0, height: 700, scale: 2 }), null);
+        strictEqual(parseDisplayRequest('window@auto', { width: 0.4, height: 0.4, dpr: 2 }), null);
     });
 });

@@ -119,9 +119,9 @@ export function virtualDisplayFor({ width, height, scale = 2 }) {
 /*
  * What a person asks for, as text: "1920x1080" (points, at 2 pixels to the
  * point), "2560x1440@1" (with the scale), "window" (the size given as
- * `viewport`: { width, height }, at one pixel to the point) or "window@2"
- * (that size at two). Returns { width, height, scale }, or null when the
- * text is none of these.
+ * `viewport`: { width, height }, at one pixel to the point), "window@2"
+ * (that size at two), or "window@auto" (logical size, with a scale chosen
+ * from `viewport.dpr`). `viewport.physical` opts into physical pixels at 1×.
  *
  * "window" asks for one pixel to the point whatever the screen, because
  * that is the request servers have honoured every time; at two they have
@@ -129,18 +129,52 @@ export function virtualDisplayFor({ width, height, scale = 2 }) {
  */
 export function parseDisplayRequest(text, viewport) {
     if (typeof text !== 'string') return null;
-    const w = /^window(?:@([12]))?$/i.exec(text);
+    const w = /^window(?:@([12]|auto))?$/i.exec(text);
     if (w) {
-        if (!viewport || !(viewport.width > 0 && viewport.height > 0)) return null;
-        return {
-            width: Math.round(viewport.width),
-            height: Math.round(viewport.height),
-            scale: w[1] ? Number(w[1]) : 1,
-        };
+        if (!viewport || !Number.isFinite(viewport.width) || !Number.isFinite(viewport.height) ||
+            Math.round(viewport.width) < 1 || Math.round(viewport.height) < 1) return null;
+        const factor = viewport.physical && (w[1] === '1' || !w[1]) ? viewport.dpr || 1 : 1;
+        const width = Math.round(viewport.width * factor);
+        const height = Math.round(viewport.height * factor);
+        if (w[1]?.toLowerCase() === 'auto') {
+            // Keep the Mac work area in Windows logical pixels. Use Retina
+            // when the higher pixel count fits the encoder's picture limit.
+            // The threshold sits between normal Windows steps (100%, 125%).
+            const highDpi = viewport.dpr >= 1.125;
+            const retina = highDpi ? virtualDisplayFor({ width, height, scale: 2 }).modes[0] : null;
+            const scale = retina && retina.width >= width - 1 && retina.height >= height - 1 ? 2 : 1;
+            return { width, height, scale, highDpi };
+        }
+        return { width, height, scale: Number(w[1] || 1) };
     }
     const m = /^(\d{3,5})x(\d{3,5})(?:@([12]))?$/i.exec(text);
     if (!m) return null;
     return { width: Number(m[1]), height: Number(m[2]), scale: m[3] ? Number(m[3]) : 2 };
+}
+
+// Compare what ARD would actually get, including dimension/area caps and
+// video rounding. Scale changes matter even if the window has not moved.
+export function windowModeChanged(previous, next, minimumChange) {
+    if (!next) return false;
+    if (!previous) return true;
+    if (previous.scale !== next.scale &&
+        (previous.highDpi === undefined || previous.highDpi !== next.highDpi)) return true;
+    const before = virtualDisplayFor(previous).modes[0];
+    const after = virtualDisplayFor(next).modes[0];
+    return Math.abs(after.width - before.width) >= minimumChange ||
+           Math.abs(after.height - before.height) >= minimumChange;
+}
+
+// An ARD Retina virtual screen draws and lays out in points, but its mouse
+// and scroll messages address backing pixels. Quantize after doubling, so
+// the event can reach both pixels of each point, including the far edge.
+export function retinaPointerPosition(x, y, scale, view, backing) {
+    if (!(scale > 0)) return { x: 0, y: 0 };
+    const edge = (value, origin, length, limit) => Math.min(
+        limit - 1, (origin + length) * 2 - 1,
+        Math.max(origin * 2, Math.floor((origin + value / scale) * 2)),
+    );
+    return { x: edge(x, view.x, view.w, backing.width), y: edge(y, view.y, view.h, backing.height) };
 }
 
 function displayRecord(display) {

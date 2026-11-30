@@ -58,9 +58,8 @@ const MEDIA_SILENCE_MS = 3000;
 // full byte stream (seen at the largest sizes, with sound masking it).
 const PICTURE_STALL_MS = 3000;
 
-// After a resize, how long to keep the old picture (blurred) waiting for the
-// new one to be fully drawn before showing the new stream regardless.
-const RESIZE_SHOW_MS = 2500;
+// Time for a replacement stream to draw a complete picture before recovery.
+const RESIZE_PICTURE_MS = 2500;
 
 // When the stream glitches (a lost picture, a silence, a backlog) the viewer
 // re-offers on the live connection to restart the media instead of tearing
@@ -104,7 +103,8 @@ export class HpSession {
      * endpoint:        how the viewer describes itself in the offer
      */
     constructor({ mediaUrl, sendOffer, holdOffer, createSink, createAudio, audioMuted, onState,
-                  onResize, feedback, endpoint, videoCodecs = ['hevc'], WebSocketImpl, now, log, warn }) {
+                  onResize, geometryAwaitingPicture, feedback, endpoint, videoCodecs = ['hevc'],
+                  visibility = globalThis.document, WebSocketImpl, now, log, warn }) {
         this._mediaUrl = mediaUrl;
         this._sendOffer = sendOffer;
         this._offerHeld = !!holdOffer;
@@ -114,6 +114,10 @@ export class HpSession {
         this._audioMuted = !!audioMuted;
         this._onState = onState || (() => {});
         this._onResize = onResize || (() => {});
+        this._geometryAwaitingPicture = geometryAwaitingPicture || (() => false);
+        this._visibility = visibility;
+        this._onVisibilityChange = () => this._resumeVisibleWatchdogs();
+        this._presentationDeadline = null;
         this._feedback = Object.assign({ reports: true, acks: true, rateControl: true }, feedback);
         this._endpoint = endpoint;
         this._videoCodecs = [...new Set(videoCodecs)].filter(c => c === 'hevc' || c === 'h264');
@@ -139,7 +143,8 @@ export class HpSession {
         this._ctx = null;           // { audioIn, audioOut, videoIn, videoOut }
         this._assembler = null;
         this._sink = null;
-        this._reoffering = false;   // a resize re-offer is in flight
+        this._reoffering = false;   // a re-offer is waiting for its answer
+        this._answeringReoffer = false;
         this._pendingSecrets = null;
         this._resizeSignalled = false;  // onResize(true) sent, onResize(false) owed
         this._resizeOldSink = null;     // kept alive until the new picture shows
@@ -188,6 +193,7 @@ export class HpSession {
         }
         ws.binaryType = 'arraybuffer';
         this._ws = ws;
+        this._visibility?.addEventListener('visibilitychange', this._onVisibilityChange);
         ws.onopen = () => {
             // A plain TCP proxy accepts any path and would hand us the
             // server's RFB greeting here. Only a relay's media endpoint
@@ -228,6 +234,8 @@ export class HpSession {
     }
 
     _teardown() {
+        this._visibility?.removeEventListener('visibilitychange', this._onVisibilityChange);
+        this._presentationDeadline = null;
         for (const t of this._timers) clearTimeout(t);
         for (const t of this._intervals) clearInterval(t);
         this._timers.clear();
@@ -286,6 +294,20 @@ export class HpSession {
         const t = setInterval(fn, ms);
         this._intervals.add(t);
         return t;
+    }
+
+    _watchPresentation(duration, onElapsed) {
+        this._presentationDeadline = { duration, at: this._now() + duration, onElapsed };
+    }
+
+    _resumeVisibleWatchdogs() {
+        if (this._visibility?.hidden) return;
+        const now = this._now();
+        const deadline = this._presentationDeadline;
+        if (deadline) deadline.at = now + deadline.duration;
+        if (this._lastMediaAt !== null) this._lastMediaAt = now;
+        if (this._lastPictureAt !== null) this._lastPictureAt = now;
+        this._overloadedSince = null;
     }
 
     // ----- negotiation -----
@@ -356,12 +378,14 @@ export class HpSession {
         // without disturbing the picture on screen. Its failure is not the
         // session's; the old stream stays.
         if (this._reoffering && this.state === 'streaming') {
-            this._swapMedia(payload).catch((e) => {
-                const recovery = this._recovering;
-                this._log('re-offer answer failed: ' + (e && e.message ? e.message : e));
-                this._endReoffer();
-                this._resizeDone();
-                if (recovery) this._fail('bad-answer', e && e.message ? e.message : String(e));
+            if (this._answeringReoffer) return;
+            this._answeringReoffer = true;
+            const gen = this._reofferGen;
+            this._swapMedia(payload, gen).catch((e) => {
+                if (!this._reoffering || this._reofferGen !== gen) return;
+                const detail = e && e.message ? e.message : String(e);
+                this._log('re-offer answer failed: ' + detail);
+                this._rejectReoffer('bad-answer', detail);
             });
             return;
         }
@@ -381,7 +405,7 @@ export class HpSession {
     // fresh offer. The RFB layer has already sent the new VirtualDisplay
     // (0x1d). The picture on screen stays until the new one is ready.
     reoffer() {
-        if (this.state !== 'streaming' || this._reoffering) return;
+        if (this.state !== 'streaming' || this.reoffering()) return;
         this._reoffering = true;
         const gen = ++this._reofferGen;
         // The switch gap is not silence and not a freeze.
@@ -392,28 +416,36 @@ export class HpSession {
         this._prepareOffer(this._pendingSecrets).then((offer) => {
             if (this._reofferGen !== gen || !this._reoffering) return;
             this._sendOffer(offer);
-            this._timeout(ANSWER_MS, () => {
+            this._watchPresentation(ANSWER_MS, () => {
                 // Only this re-offer's own timer acts; a later one has a new gen.
                 if (this._reofferGen !== gen || !this._reoffering) return;
-                const recovery = this._recovering;
-                this._log((recovery ? 'recovery' : 'resize') + ': no answer');
-                this._endReoffer();
-                this._resizeDone();
-                if (recovery) this._fail('media-stopped', 'recovery got no answer');
+                this._log((this._recovering ? 'recovery' : 'resize') + ': no answer');
+                this._rejectReoffer('media-stopped', 're-offer got no answer');
             });
         }, (e) => {
-            if (this._reofferGen !== gen) return;
-            const recovery = this._recovering;
+            if (!this._reoffering || this._reofferGen !== gen) return;
             this._log('re-offer failed: ' + e.message);
-            this._endReoffer();
-            this._resizeDone();
-            if (recovery) this._fail('offer', e.message);
+            this._rejectReoffer('offer', e.message);
         });
+    }
+
+    _rejectReoffer(reason, detail) {
+        if (this._visibility?.hidden) {
+            this._watchPresentation(0, () => this._rejectReoffer(reason, detail));
+            return;
+        }
+        const recovery = this._recovering;
+        this._presentationDeadline = null;
+        this._endReoffer();
+        this._resizeDone();
+        if (recovery) this._fail(reason, detail);
+        else if (this._geometryAwaitingPicture()) this._streamingFail('stalled', detail);
+        else this._resumeVisibleWatchdogs();
     }
 
     // A glitch while streaming: re-offer to restart the media on the open
     // connection rather than end High Performance, up to the cap. The old
-    // picture stays, blurred, until the new stream has one.
+    // picture stays until the new stream has one.
     // Where the video pipeline is, for diagnosing why it stopped.
     _diagLine() {
         const a = (this._assembler && this._assembler.diag) || {};
@@ -433,7 +465,7 @@ export class HpSession {
         // will replace the stream; a glitch from the old one meanwhile — the
         // old assembler stalling, say — is its to resolve, not a reason to end,
         // and not worth warning about.
-        if (this._reoffering) return;
+        if (this._visibility?.hidden || this.reoffering()) return;
         // Log the pipeline state at the moment of trouble, to show the stage.
         this._warn('glitch ' + reason + (detail ? ' (' + detail + ')' : '') + ' — ' + this._diagLine());
         const now = this._now();
@@ -451,19 +483,20 @@ export class HpSession {
         this._fail(reason, detail);
     }
 
-    // A resize re-offer is in flight: a second one must wait for it.
+    // A new offer must wait for both the answer and its first whole picture.
     reoffering() {
-        return this._reoffering;
+        return this._resizeSignalled;
     }
 
     _endReoffer() {
         this._reoffering = false;
+        this._answeringReoffer = false;
         this._recovering = false;
         this._pendingSecrets = null;
         this._nativeMedia?.abandon();
     }
 
-    // The resize is over, by a new picture or by giving up: clear the dim.
+    // The resize is over, by a new picture or by giving up.
     _resizeDone() {
         if (this._resizeSignalled) { this._resizeSignalled = false; this._onResize(false); }
     }
@@ -483,44 +516,55 @@ export class HpSession {
 
     // The server's answer to a resize re-offer: build the new stream and put
     // it in place. The old sink stays until the new one has a picture.
-    async _swapMedia(payload) {
-        const answer = await parseAnswer(payload);
+    async _swapMedia(payload, gen) {
         const secrets = this._pendingSecrets;
-        if (!secrets) { this._endReoffer(); this._resizeDone(); return; }
+        const answer = await parseAnswer(payload);
         const ctx = await this._streamContexts(secrets);
-        if (!this._reoffering || this.state !== 'streaming') return;
+        if (!this._reoffering || this._reofferGen !== gen || this.state !== 'streaming') return;
 
-        const oldSink = this._sink;
+        const oldSink = this._resizeOldSink || this._sink;
         const assembler = new VideoAssembler({
             baseSsrc: answer.video.ssrc,
             stripes: answer.video.stripes,
             onPicture: p => this._onPicture(p),
             onStall: s => this._log('resize: waiting for picture ' + s.expectedDon),
         });
-        // The old picture stays, blurred, until the new size is really on
-        // screen: a whole first picture painted and composited. A safety
-        // timer lifts it even if that first picture never completes.
-        let shown = false;
+        let settled = false;
+        const finish = () => {
+            if (settled) return false;
+            settled = true;
+            this._presentationDeadline = null;
+            return true;
+        };
         const showNew = () => {
-            if (shown) return;
-            shown = true;
-            clearTimeout(showTimer);
+            if (!finish()) return;
             if (oldSink && oldSink !== sink) oldSink.close();
             this._resizeOldSink = null;
             this._resizeDone();
+        };
+        const recover = reason => {
+            if (this._sink !== sink) return;
+            if (this._visibility?.hidden) {
+                this._watchPresentation(0, () => recover(reason));
+                return;
+            }
+            if (finish()) {
+                sink.close();
+                this._sink = null;
+                this._resizeDone();
+            }
+            // Keep the last complete image while the normal recovery budget
+            // handles a failed decoder or a replacement that never paints.
+            this._streamingFail('stalled', reason);
         };
         const sink = this._createSink({
             width: answer.video.width,
             height: answer.video.height,
             stripes: answer.video.stripes,
-            onFirstPicture: () => showNew(),
-            onError: reason => { this._log('resize sink error: ' + reason); showNew(); },
+            waitForFullPicture: true,
+            onFirstPicture: showNew,
+            onError: recover,
         });
-        const showTimer = this._timeout(RESIZE_SHOW_MS, () => {
-            this._log('resize: first picture slow; showing anyway');
-            showNew();
-        });
-
         // From here the new keys, streams and sink are the session's.
         this._secrets = secrets;
         this._ctx = ctx;
@@ -541,6 +585,7 @@ export class HpSession {
         // The audio stream restarts with a new SSRC and sequence; let its
         // reorder take the new numbers, or every packet reads as late.
         if (this._audio && this._audio.resetStream) this._audio.resetStream();
+        this._watchPresentation(RESIZE_PICTURE_MS, () => recover('replacement picture not ready'));
         this._nativeMedia?.activate(this._deliverNative);
         this._endReoffer();
         this._log('resized to ' + answer.video.width + 'x' + answer.video.height +
@@ -566,6 +611,7 @@ export class HpSession {
             stripes: answer.video.stripes,
             onFirstFrame: () => {
                 if (this.state === 'waiting') {
+                    this._presentationDeadline = null;
                     this._lastPictureAt = this._now();
                     this._setState('streaming');
                 }
@@ -574,6 +620,9 @@ export class HpSession {
         });
         this._log('answer: ' + answer.video.width + 'x' + answer.video.height +
                   ', ' + answer.video.stripes + ' stripes');
+        this._watchPresentation(FIRST_FRAME_MS, () => {
+            if (this.state === 'waiting') this._fail('no-picture');
+        });
         this._setState('waiting');
 
         // Sound is a bonus: the picture does not wait for it, and its
@@ -595,9 +644,6 @@ export class HpSession {
         this._early = null;
         for (const data of early) this._onMedia(data);
 
-        this._timeout(FIRST_FRAME_MS, () => {
-            if (this.state === 'waiting') this._fail('no-picture');
-        });
         this._interval(RATE_CONTROL_MS, () => this._tick());
         this._interval(REPORT_MS, () => this._sendReports());
     }
@@ -725,7 +771,7 @@ export class HpSession {
 
     // End the session when the machine has been behind for too long.
     _checkLoad(now) {
-        if (this._reoffering) { this._overloadedSince = null; return; }
+        if (this.reoffering()) { this._overloadedSince = null; return; }
         const backlog = (this._sink && this._sink.backlog) || 0;
         if (backlog <= OVERLOAD_PICTURES && this._decrypting <= OVERLOAD_PACKETS) {
             this._overloadedSince = null;
@@ -738,20 +784,7 @@ export class HpSession {
 
     _tick() {
         const now = this._now();
-        if (this._assembler) this._assembler.tick(now);
-        this._checkLoad(now);
-        // A re-offer (resize) makes the server stop its media, reconfigure
-        // the display and start again; that gap is not the server going
-        // away, so the silence watchdog pauses until the new stream is in.
-        if (this.state === 'streaming' && !this._reoffering && this._lastMediaAt !== null &&
-            now - this._lastMediaAt > MEDIA_SILENCE_MS) {
-            this._streamingFail('media-stopped');
-        }
-        // No finished picture for a while — frozen, even if bytes still flow.
-        if (this.state === 'streaming' && !this._reoffering && this._lastPictureAt !== null &&
-            now - this._lastPictureAt > PICTURE_STALL_MS) {
-            this._streamingFail('stalled', 'no new picture');
-        }
+        if (!this._visibility?.hidden) this._checkWatchdogs(now);
         if (!this._feedback.rateControl || this.state === 'failed') return;
         const sinceLast = this._lastVideoPacketAt === null ? 0 : now - this._lastVideoPacketAt;
         this._sendRtcp(CHANNEL_VIDEO, rateControl({
@@ -761,6 +794,24 @@ export class HpSession {
             c: this.stats.videoPackets,
             d: IDLE_BANDWIDTH_KBIT,
         }));
+    }
+
+    _checkWatchdogs(now) {
+        const deadline = this._presentationDeadline;
+        if (deadline && now >= deadline.at) {
+            this._presentationDeadline = null;
+            deadline.onElapsed();
+            return;
+        }
+        if (this._assembler) this._assembler.tick(now);
+        this._checkLoad(now);
+        // A re-offer allows the server to stop media while changing modes.
+        if (this.state !== 'streaming' || this.reoffering()) return;
+        if (this._lastMediaAt !== null && now - this._lastMediaAt > MEDIA_SILENCE_MS) {
+            this._streamingFail('media-stopped');
+        } else if (this._lastPictureAt !== null && now - this._lastPictureAt > PICTURE_STALL_MS) {
+            this._streamingFail('stalled', 'no new picture');
+        }
     }
 
     _sendReports() {
