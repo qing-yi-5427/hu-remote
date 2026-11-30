@@ -27,7 +27,7 @@ node --test (Get-ChildItem vendor/viewer/ard/tests/test.*.js).FullName
 python tools/package.py
 ```
 
-主程序和高级查看器需放在同一目录。发布包在 `dist/`。展示站源码在 `showcase/`。
+主程序和高级查看器需放在同一目录。发布包在 `dist/`。
 
 ## 开源组件
 

@@ -95,7 +95,9 @@ def main():
     archive(binary,[(p,p.relative_to(APP)) for p in included])
 
     sources=[ROOT/"Cargo.toml",ROOT/"Cargo.lock",ROOT/"README.md",ROOT/".gitignore"]
-    for d in ["crates","vendor","tools","design/selected"]:
+    for name in ["package.py", "generate_license_catalog.py", "windows_resource.rs"]:
+        sources.append(ROOT / "tools" / name)
+    for d in ["crates","vendor","design/selected"]:
         sources.extend(files(ROOT/d))
     for p in files(ROOT/"qa"):
         if p.relative_to(ROOT/"qa").parts[0] in {"desktop","results"}:
