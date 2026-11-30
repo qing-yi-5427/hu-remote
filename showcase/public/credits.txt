@@ -1,0 +1,12 @@
+互 · 展示站素材与许可
+
+React Bits · Copyright (c) 2025 David Haz
+本网站使用原样引入的 FadeContent 和 SpotlightCard。来源为 DavidHDev/react-bits 官方仓库固定提交 4731fcb3ae0d5bf760ff989c5dd12b7fc4520241。
+提交：https://github.com/DavidHDev/react-bits/tree/4731fcb3ae0d5bf760ff989c5dd12b7fc4520241
+许可证：licenses/react-bits.md（该提交的 MIT 条款与 Commons Clause 限制）
+
+React 运行时 MIT 许可见 licenses/react.txt、licenses/react-dom.txt 和 licenses/scheduler.txt。
+
+站点品牌使用浅蓝色 D。截图来自 0.2.1 的公开 QA 素材（qa/results/brand-0.2.1/），保留实测时的界面和图标。连接首页的地址与凭据为空，原屏查看器显示的是本机回环与合成测试画面，会话设置仅使用本机回环地址。
+0.2.0 的三分钟逐秒帧数来自 qa/results/hp-4k-office-release-180s.json 的 visual.wholeFrameSummary.observedViewerFramesBySecond。
+0.2.0 的十分钟主动办公和无输入数据分别来自 qa/results/hp-4k-office-active-release-600s.json 和 qa/results/hp-4k-office-release-600s.json。

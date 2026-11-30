@@ -1,0 +1,254 @@
+use std::fs;
+use std::io::{self, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Security::Credentials::{
+    CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW,
+    CredDeleteW, CredFree, CredReadW, CredWriteW,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
+use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Auth {
+    #[default]
+    Mac,
+    Vnc,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScreenMode {
+    #[default]
+    Dynamic,
+    Original,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: String,
+    pub fallback: String,
+    pub username: String,
+    pub auth: Auth,
+    pub screen: ScreenMode,
+    pub fixed_4k: bool,
+    pub remember: bool,
+    pub clipboard: bool,
+    pub reconnect: bool,
+    pub mac_shortcuts: bool,
+    pub read_only: bool,
+    pub virtual_display: bool,
+    pub reduced_color: bool,
+    pub ssh: bool,
+    pub ssh_host: String,
+    pub ssh_port: String,
+    pub ssh_user: String,
+    pub ssh_identity: String,
+    pub wake_mac: String,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            host: String::new(),
+            port: "5900".into(),
+            fallback: String::new(),
+            username: String::new(),
+            auth: Auth::Mac,
+            screen: ScreenMode::Dynamic,
+            fixed_4k: false,
+            remember: false,
+            clipboard: true,
+            reconnect: true,
+            mac_shortcuts: true,
+            read_only: false,
+            virtual_display: false,
+            reduced_color: false,
+            ssh: false,
+            ssh_host: String::new(),
+            ssh_port: "22".into(),
+            ssh_user: String::new(),
+            ssh_identity: String::new(),
+            wake_mac: String::new(),
+        }
+    }
+}
+
+impl Profile {
+    pub fn title(&self) -> &str {
+        if self.name.trim().is_empty() {
+            self.host.trim()
+        } else {
+            self.name.trim()
+        }
+    }
+
+    pub fn matches_credential(&self, original: &Self) -> bool {
+        self.host.trim().eq_ignore_ascii_case(original.host.trim())
+            && self.port.trim() == original.port.trim()
+            && self.fallback.trim() == original.fallback.trim()
+            && self.username == original.username
+            && self.auth == original.auth
+            && self.ssh == original.ssh
+            && (!self.ssh
+                || (self.ssh_host.trim() == original.ssh_host.trim()
+                    && self.ssh_port.trim() == original.ssh_port.trim()
+                    && self.ssh_user.trim() == original.ssh_user.trim()
+                    && self.ssh_identity.trim() == original.ssh_identity.trim()))
+    }
+}
+
+pub fn new_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{nanos:x}-{:x}", std::process::id())
+}
+
+pub fn path() -> io::Result<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|directory| {
+            PathBuf::from(directory)
+                .join("PerchDesk")
+                .join("profiles.json")
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA"))
+}
+
+pub fn load(path: &Path) -> io::Result<Vec<Profile>> {
+    match fs::read(path) {
+        Ok(contents) => serde_json::from_slice(&contents).map_err(io::Error::from),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn lock_store(path: &Path) -> io::Result<fs::File> {
+    let directory = path.parent().expect("profile directory");
+    fs::create_dir_all(directory)?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("profiles.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub fn store(path: &Path, value: &(impl Serialize + ?Sized)) -> io::Result<()> {
+    let directory = path.parent().expect("profile directory");
+    fs::create_dir_all(directory)?;
+    let temporary = directory.join(format!("profiles-{}.tmp", new_id()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        serde_json::to_writer_pretty(&mut file, value)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        let source = wide_path(&temporary);
+        let destination = wide_path(path);
+        let moved = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+fn target(id: &str) -> Vec<u16> {
+    format!("PerchDesk/Profile/{id}")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect()
+}
+
+pub fn read_password(id: &str) -> io::Result<Zeroizing<String>> {
+    let target = target(id);
+    let mut credential = std::ptr::null_mut();
+    // CredReadW owns the returned credential and blob until CredFree.
+    if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let result = unsafe {
+        let credential_ref = &*credential;
+        if credential_ref.CredentialBlobSize == 0 {
+            Ok(Zeroizing::new(String::new()))
+        } else {
+            let blob = std::slice::from_raw_parts_mut(
+                credential_ref.CredentialBlob,
+                credential_ref.CredentialBlobSize as usize,
+            );
+            let result = std::str::from_utf8(blob)
+                .map(|password| Zeroizing::new(password.to_owned()))
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+            blob.zeroize();
+            result
+        }
+    };
+    unsafe { CredFree(credential.cast()) };
+    result
+}
+
+pub fn save_password(id: &str, password: &str) -> io::Result<()> {
+    if password.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "密码超出凭据管理器长度限制",
+        ));
+    }
+    let mut target = target(id);
+    let mut username: Vec<_> = "PerchDesk".encode_utf16().chain(Some(0)).collect();
+    let mut blob = Zeroizing::new(password.as_bytes().to_vec());
+    let credential = CREDENTIALW {
+        Type: CRED_TYPE_GENERIC,
+        TargetName: target.as_mut_ptr(),
+        CredentialBlobSize: blob.len() as u32,
+        CredentialBlob: blob.as_mut_ptr(),
+        Persist: CRED_PERSIST_LOCAL_MACHINE,
+        UserName: username.as_mut_ptr(),
+        ..Default::default()
+    };
+    if unsafe { CredWriteW(&credential, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn delete_password(id: &str) -> io::Result<()> {
+    let target = target(id);
+    if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(1168) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}

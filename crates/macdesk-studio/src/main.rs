@@ -1,0 +1,316 @@
+#![windows_subsystem = "windows"]
+mod avc;
+mod bridge;
+mod clipboard;
+mod image_clipboard;
+mod locale;
+mod settings;
+mod srtp;
+use std::io::Read;
+use std::{
+    collections::HashMap,
+    error::Error,
+    net::{SocketAddr, ToSocketAddrs},
+    path::PathBuf,
+    rc::Rc,
+};
+use tao::{
+    dpi::LogicalSize,
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder},
+    platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
+    window::{Fullscreen, Icon, WindowBuilder},
+};
+use wry::{WebViewBuilder, WebViewBuilderExtWindows};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+#[derive(serde::Deserialize, serde::Serialize, ZeroizeOnDrop)]
+struct SignIn {
+    username: String,
+    password: String,
+}
+
+fn main() {
+    let locale = locale::StudioLocale::selected();
+    if let Err(e) = run(&locale) {
+        rfd::MessageDialog::new()
+            .set_title(locale.text("互 · 高级共享"))
+            .set_description(e.to_string())
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+    }
+}
+fn run(locale: &locale::StudioLocale) -> Result<(), Box<dyn Error>> {
+    let mut args = std::env::args().skip(1);
+    let mut options = HashMap::new();
+    while let Some(key) = args.next() {
+        options.insert(key, args.next().ok_or(locale.text("参数缺少值"))?);
+    }
+    let mut signin: Option<SignIn> = None;
+    if options.get("--credentials-stdin").is_some_and(|s| s == "1") {
+        let mut input = Zeroizing::new(Vec::new());
+        std::io::stdin()
+            .lock()
+            .take(16385)
+            .read_to_end(&mut input)
+            .map_err(|_| locale.text("无法读取账户信息"))?;
+        if input.len() > 16384 {
+            return Err(locale.text("账户信息过长").into());
+        }
+        signin = Some(serde_json::from_slice(&input).map_err(|_| locale.text("无法读取账户信息"))?);
+    }
+    let host = options
+        .get("--host")
+        .ok_or(locale.text("请从互的连接页面打开高级共享。"))?
+        .trim_matches(['[', ']']);
+    let port: u16 = options
+        .get("--port")
+        .map(String::as_str)
+        .unwrap_or("5900")
+        .parse()
+        .map_err(|_| locale.text("请输入有效的 Mac 端口。"))?;
+    let tunnel = if let Some(ssh) = options.get("--ssh-host") {
+        let config = ard_links::SshConfig {
+            host: ssh.clone(),
+            port: options
+                .get("--ssh-port")
+                .map(String::as_str)
+                .unwrap_or("22")
+                .parse()
+                .map_err(|_| locale.text("请输入有效的 SSH 端口。"))?,
+            user: options
+                .get("--ssh-user")
+                .ok_or(locale.text("请输入 SSH 用户名"))?
+                .clone(),
+            identity: options
+                .get("--ssh-key")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            rfb_port: port,
+        };
+        Some(
+            ard_links::Tunnel::open(&config)
+                .map_err(|error| locale.error("无法打开 SSH 隧道：{error}", error))?,
+        )
+    } else {
+        None
+    };
+    let mac = match &tunnel {
+        Some(t) => SocketAddr::from(([127, 0, 0, 1], t.port())),
+        None => (host, port)
+            .to_socket_addrs()
+            .map_err(|error| locale.error("无法解析 Mac 地址：{error}", error))?
+            .min_by_key(|a| a.is_ipv6())
+            .ok_or(locale.text("无法解析 Mac 地址"))?,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let read_only = options.get("--view-only").is_some_and(|value| value == "1")
+        || options
+            .get("--consent")
+            .is_some_and(|value| value == "observe");
+    let events = EventLoopBuilder::<String>::with_user_event().build();
+    let proxy = events.create_proxy();
+    let image = image::load_from_memory_with_format(
+        include_bytes!("../../../vendor/viewer/perchdesk.png"),
+        image::ImageFormat::Png,
+    )?
+    .into_rgba8();
+    let (width, height) = image.dimensions();
+    let icon = Icon::from_rgba(image.into_raw(), width, height)?;
+    let window = Rc::new(
+        WindowBuilder::new()
+            .with_title(locale.text("互 · 高级共享"))
+            .with_window_icon(Some(icon.clone()))
+            .with_taskbar_icon(Some(icon))
+            .with_decorations(false)
+            .with_inner_size(LogicalSize::new(1120., 720.))
+            .with_min_inner_size(LogicalSize::new(440., 320.))
+            .build(&events)?,
+    );
+    let clipboard_owner = window.hwnd();
+    let prefix = runtime
+        .block_on(bridge::start(
+            mac,
+            tunnel.is_none(),
+            !read_only,
+            clipboard_owner,
+        ))
+        .map_err(|error| locale.error("无法打开高级共享：{error}", error))?;
+    let reduced_color = tunnel.is_some()
+        || ard_links::prefers_reduced_color(mac.ip())
+        || options
+            .get("--reduced-color")
+            .is_some_and(|value| value == "1");
+    let mut url = url::Url::parse(&format!("{prefix}start.html"))?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("mac", host);
+        if tunnel.is_some() {
+            q.append_pair("ssh", "1");
+        }
+        if reduced_color {
+            q.append_pair("reducedColor", "1");
+        }
+        for (cli, param) in [
+            ("--consent", "consent"),
+            ("--requester", "requester"),
+            ("--session", "session"),
+            ("--density", "density"),
+            ("--autostart", "start"),
+            ("--view-only", "readOnly"),
+            ("--clipboard", "clipboard"),
+            ("--ctrl-command", "ctrlCommand"),
+            ("--reconnect", "reconnect"),
+        ] {
+            if let Some(v) = options.get(cli) {
+                q.append_pair(param, v);
+            }
+        }
+    }
+    let blob_origin = format!("blob:{}/", url.origin().ascii_serialization());
+    let profile = PathBuf::from(
+        std::env::var_os("LOCALAPPDATA").ok_or(locale.text("无法定位 Windows 用户目录"))?,
+    )
+    .join("PerchDesk")
+    .join("WebView");
+    let preferences = profile.with_file_name("studio-controls.json");
+    let initial = settings::load(&preferences);
+    let clipboard_page = format!("{prefix}ard.html?");
+    let mut clipboard = clipboard::Clipboard::new(clipboard_owner);
+    #[cfg(feature = "qa")]
+    let observe_clipboard = options
+        .get("--qa-clipboard-observer")
+        .is_some_and(|value| value == "1");
+    let js_locale = serde_json::to_string(locale)?;
+    let initial_script =
+        format!("window.macdeskSettings = {initial}; window.perchDeskLocale = {js_locale};");
+    let save_title = locale.text("另存到 Windows").to_owned();
+    let settings_error = locale.text("无法保存输入设置：{error}").to_owned();
+    #[cfg(feature = "qa")]
+    let initial_script =
+        format!("{initial_script} window.perchDeskQaObserveClipboard = {observe_clipboard};");
+    let mut context = wry::WebContext::new(Some(profile));
+    let view = WebViewBuilder::new_with_web_context(&mut context)
+        .with_url(url.as_str())
+        .with_initialization_script(initial_script)
+        .with_devtools(false)
+        .with_incognito(true)
+        .with_general_autofill_enabled(false)
+        .with_browser_accelerator_keys(false)
+        .with_clipboard(true)
+        .with_navigation_handler(move |u| u.starts_with(&prefix))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_download_started_handler(move |u, path| {
+            if !u.starts_with(&blob_origin) {
+                return false;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Mac-file");
+            if let Some(chosen) = rfd::FileDialog::new()
+                .set_title(&save_title)
+                .set_file_name(name)
+                .save_file()
+            {
+                *path = chosen;
+                true
+            } else {
+                false
+            }
+        })
+        .with_ipc_handler(move |msg| {
+            if msg.body().starts_with("text-clipboard:")
+                && (read_only || !msg.uri().to_string().starts_with(&clipboard_page))
+            {
+                return;
+            }
+            let _ = proxy.send_event(msg.into_body());
+        })
+        .build(&*window)?;
+    let mut mini = None;
+    events.run(move |event, _, flow| {
+        let _keep = (&view, &runtime, &tunnel);
+        *flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => *flow = ControlFlow::Exit,
+            Event::UserEvent(action) => match action.as_str() {
+                "close" => *flow = ControlFlow::Exit,
+                "signin" => {
+                    if let Some(value)=signin.take()
+                        && let Ok(data)=serde_json::to_string(&value) {
+                            let data=Zeroizing::new(data);
+                            let script=Zeroizing::new(format!("(()=>{{if(!document.querySelector('#noVNC_credentials_dlg.noVNC_open'))return;const v={};document.querySelector('#noVNC_username_input').value=v.username;document.querySelector('#noVNC_password_input').value=v.password;document.querySelector('#noVNC_credentials_button').click();}})()",data.as_str()));
+                            let _=view.evaluate_script(&script);
+                    }
+                }
+                "keyboard" => {
+                    if let Some(root) = std::env::var_os("SystemRoot") {
+                        let _ = std::process::Command::new(
+                            PathBuf::from(root).join("System32").join("osk.exe"),
+                        )
+                        .spawn();
+                    }
+                }
+                value if value.starts_with("text-clipboard:") => {
+                    #[cfg(feature = "qa")]
+                    if observe_clipboard {
+                        clipboard::observe(&view, &value[15..]);
+                        return;
+                    }
+                    clipboard.handle(&view, &value[15..]);
+                }
+                value if value.starts_with("prefs:") => {
+                    if let Err(err) = settings::save(&preferences, &value[6..]) {
+                        rfd::MessageDialog::new()
+                            .set_title("互")
+                            .set_description(settings_error.replace("{error}", &err.to_string()))
+                            .show();
+                    }
+                }
+                "drag" => {
+                    let _ = window.drag_window();
+                }
+                "minimize" => window.set_minimized(true),
+                "maximize" => window.set_maximized(!window.is_maximized()),
+                "fullscreen" | "window-state" => {
+                    let mut fullscreen = window.fullscreen().is_some();
+                    if action == "fullscreen" {
+                        fullscreen = !fullscreen;
+                        window.set_fullscreen(fullscreen.then(|| Fullscreen::Borderless(window.current_monitor())));
+                    }
+                    let _ = view.evaluate_script(&format!(
+                        "document.documentElement.classList.toggle('deskFullscreen', {fullscreen})"
+                    ));
+                }
+                "mini" if window.fullscreen().is_none() => {
+                    if let Some((size, pos, maximized)) = mini.take() {
+                        window.set_always_on_top(false);
+                        window.set_inner_size(size);
+                        if let Some(pos) = pos {
+                            window.set_outer_position(pos);
+                        }
+                        window.set_maximized(maximized);
+                    } else {
+                        mini = Some((
+                            window.inner_size(),
+                            window.outer_position().ok(),
+                            window.is_maximized(),
+                        ));
+                        window.set_maximized(false);
+                        window.set_inner_size(LogicalSize::new(480., 330.));
+                        window.set_always_on_top(true);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    })
+}

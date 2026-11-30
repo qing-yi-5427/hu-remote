@@ -1,0 +1,2205 @@
+<!DOCTYPE html>
+<html lang="en" class="noVNC_loading">
+<head>
+
+    <!--
+    noVNC-ARD: noVNC with Apple Remote Desktop protocol support
+    Uses upstream noVNC as an untouched submodule; ARD extensions
+    are applied via monkey-patching in ard/ard-patch.js.
+    -->
+    <meta charset="utf-8">
+    <title data-studio-text="互 · 高级共享">互 · 高级共享</title>
+    <script type="module" src="studio.js"></script>
+
+    <link rel="icon" href="perchdesk.png">
+    <meta name="theme-color" content="#313131">
+
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+
+    <!-- Upstream noVNC stylesheets -->
+    <link rel="stylesheet" href="noVNC/app/styles/constants.css">
+    <link rel="stylesheet" href="noVNC/app/styles/base.css">
+    <link rel="stylesheet" href="noVNC/app/styles/input.css">
+
+    <!-- ARD-specific styles (Layer 2+) -->
+    <link rel="stylesheet" href="ard.css">
+    <link rel="stylesheet" href="studio.css">
+
+    <!-- Images that will later appear via CSS -->
+    <link rel="preload" as="image" href="noVNC/app/images/info.svg">
+    <link rel="preload" as="image" href="noVNC/app/images/error.svg">
+    <link rel="preload" as="image" href="noVNC/app/images/warning.svg">
+
+    <script type="module" crossorigin="anonymous" src="noVNC/app/error-handler.js"></script>
+
+    <script type="module">
+        // Import and apply the ARD patch BEFORE anything creates RFB instances.
+        // The patch modifies RFB.prototype, so all future instances get ARD support.
+        import './ard/ard-patch.js';
+        import './ard/msgport-transport.js';
+
+        import UI from "./noVNC/app/ui.js";
+        import novncText from "./noVNC/app/localization.js";
+        import { applyStaticTranslations, t, upstreamLanguage, upstreamFallback } from "./locale/studio.js";
+        import * as Log from './noVNC/core/util/logging.js';
+        import { encodingArdHalftone, encodingArdGray16, encodingArdThousands } from './ard/ard-constants.js';
+        import { displayMenuEntries } from './ard/display-info.js';
+        import { VideoSink } from './ard/hp/video-sink.js';
+        import { MEDIA_SUBPROTOCOL } from './ard/hp/session.js';
+        import { parseDisplayRequest } from './ard/hp/virtual-display.js';
+        import { reconnectDelay } from './ard/reconnect-delay.js';
+        import { configureConsent } from './ard/mirra-consent.js';
+        import { installWindowsUi } from './ard/mirra-win-ui.js';
+        import { installStudioText } from './ard/studio-text.js';
+
+        const mirraHost = window.ipc ? { postMessage() {} } : null;
+        const launch = new URLSearchParams(location.search);
+        const requestMode = mirraHost && ['observe', 'control'].includes(launch.get('consent')) ? launch.get('consent') : '';
+        const readOnly = requestMode === 'observe' || launch.get('deskReadOnly') === '1';
+        const requestName = requestMode ? launch.get('requester') : '';
+
+        let response;
+
+        let defaults = {};
+        let mandatory = {};
+
+        if (!mirraHost) try {
+            response = await fetch('./noVNC/defaults.json');
+            if (!response.ok) {
+                throw Error("" + response.status + " " + response.statusText);
+            }
+
+            defaults = await response.json();
+        } catch (err) {
+            Log.Error("Couldn't fetch defaults.json: " + err);
+        }
+
+        if (!mirraHost) try {
+            response = await fetch('./noVNC/mandatory.json');
+            if (!response.ok) {
+                throw Error("" + response.status + " " + response.statusText);
+            }
+
+            mandatory = await response.json();
+        } catch (err) {
+            Log.Error("Couldn't fetch mandatory.json: " + err);
+        }
+
+        // Default to local scaling
+        if (defaults.resize === undefined) defaults.resize = 'scale';
+
+        // ── ARD sidebar feature toggles ──────────────────────
+        // Set any to false to hide that control from the sidebar.
+        // All overridable via URL params (e.g. ?showArdQuality=false)
+        const _ardUrlParams = new URLSearchParams(window.location.search);
+        function _ardToggle(name, dflt) {
+            const v = _ardUrlParams.get(name);
+            return v === 'false' ? false : v === 'true' ? true : dflt;
+        }
+        const showArdUserAvatar    = _ardToggle('showArdUserAvatar',    true);
+        const showArdClipboard     = _ardToggle('showArdClipboard',     true);
+        const showArdScreenLock    = _ardToggle('showArdScreenLock',    true);
+        const showArdQuality       = _ardToggle('showArdQuality',       true);
+        const showArdDisplaySelect = _ardToggle('showArdDisplaySelect', true);
+        const ardAutoSelectDisplay = _ardToggle('ardAutoSelectDisplay', true);
+        // ── Theme system ──────────────────────────────────
+        // ?theme=novnc (default), ?theme=novnc-ard, ?theme=noard (case-insensitive)
+        const _ardThemes = {
+            'perchdesk': {
+                title: t('互 · 高级共享'), favicon: 'perchdesk.png',
+                cssVars: { '--novnc-blue': '#005fb8', '--novnc-darkblue': '#004c94' },
+                cssClass: 'deskViewer', toolbarLogo: '',
+                connectLogo: '<img class="deskReconnectMark" alt="" src="perchdesk.png">' + t('互'),
+                connectButtonHTML: t('连接到 Mac'),
+            },
+            'novnc-ard': {
+                title: 'noVNC-ARD',
+                favicon: 'ard/images/noARD.ico',
+                cssVars: {
+                    '--novnc-blue': 'rgb(130, 130, 130)',
+                    '--novnc-darkblue': 'rgb(100, 100, 100)',
+                },
+                cssClass: 'noVNC_theme_ard',
+                toolbarLogo: '<input type="image" alt="noVNC-ARD" src="ard/images/binoculars.svg"'
+                    + ' class="noVNC_button" id="noVNC_ard_logo"'
+                    + ' style="pointer-events:none; opacity:0.8; padding:4px;'
+                    + ' background-color:rgb(145,145,145); border-radius:6px">',
+                connectLogo: '<span>n<i class="noVNC_logo_o">'
+                    + '<img alt="" src="ard/images/binoculars.svg"></i></span>VNC',
+                connectButtonHTML: 'Connect',
+            },
+            'noard': {
+                title: 'noARD',
+                favicon: 'ard/images/noARD.ico',
+                cssVars: {
+                    '--novnc-blue': 'rgb(130, 130, 130)',
+                    '--novnc-darkblue': 'rgb(100, 100, 100)',
+                },
+                cssClass: 'noVNC_theme_ard',
+                toolbarLogo: '<input type="image" alt="noARD" src="ard/images/binoculars.svg"'
+                    + ' class="noVNC_button" id="noVNC_ard_logo"'
+                    + ' style="pointer-events:none; padding:4px;'
+                    + ' background-color:rgb(145,145,145); border-radius:6px">',
+                connectLogo: '<span style="margin-right:5px">n<i class="noVNC_logo_o">'
+                    + '<img alt="" src="ard/images/binoculars.svg"></i></span>'
+                    + '<span style="color:rgb(214,214,214)">ARD</span>',
+                connectButtonHTML: 'Connect',
+            },
+            'novnc': {
+                title: 'noVNC',
+                favicon: 'noVNC/app/images/icons/novnc.ico',
+                cssVars: {},
+                cssClass: 'noVNC_theme_classic',
+                toolbarLogo: '<h1 class="noVNC_logo" translate="no">'
+                    + '<span>no</span><br>VNC</h1>',
+                connectLogo: '<span>no</span>VNC',
+                connectButtonHTML: '<img alt="" src="noVNC/app/images/connect.svg"> Connect',
+            },
+        };
+        const _ardThemeName = (_ardUrlParams.get('theme') || 'novnc').toLowerCase();
+
+        function _ardApplyTheme(theme) {
+            document.documentElement.classList.add(theme.cssClass);
+            for (const [prop, val] of Object.entries(theme.cssVars))
+                document.documentElement.style.setProperty(prop, val);
+            document.title = theme.title;
+            document.querySelector('link[rel="icon"]').href = theme.favicon;
+            document.getElementById('noVNC_toolbar_logo_slot').innerHTML = theme.toolbarLogo;
+            document.getElementById('noVNC_connect_logo').innerHTML = theme.connectLogo;
+            document.getElementById('noVNC_connect_button').innerHTML = theme.connectButtonHTML;
+        }
+
+        _ardApplyTheme(_ardThemes[_ardThemeName] || _ardThemes['novnc']);
+        // ────────────────────────────────────────────────────
+
+        if (!mirraHost) UI.start({ settings: { defaults: defaults,
+                               mandatory: mandatory } });
+
+        // Pre-set ARD encryption dropdown from URL param (?ardEncryption=1|2)
+        const urlParams = new URLSearchParams(window.location.search);
+        const ardEncParam = urlParams.get('ardEncryption');
+        if (ardEncParam === '1' || ardEncParam === '2') {
+            document.getElementById('noVNC_setting_ardEncryption').value = ardEncParam;
+        }
+
+        // Case-insensitive URL param helper
+        function getParamCI(name) {
+            const lower = name.toLowerCase();
+            for (const [k, v] of urlParams) {
+                if (k.toLowerCase() === lower) return v;
+            }
+            return null;
+        }
+
+        // virtualLogin: 0=always share display, 1=show picker (default), 2=always virtual
+        const virtualLoginParam = parseInt(getParamCI('virtualLogin'), 10);
+        const ardVirtualLogin = (virtualLoginParam === 0 || virtualLoginParam === 2)
+            ? virtualLoginParam : 1;
+
+        // ardQuality: halftone, gray, thousands, millions, adaptive (default),
+        // highperf (High Performance: HEVC over a media channel on the relay)
+        const ardQualityParam = getParamCI('ardQuality');
+        const ardInitialQuality = ['halftone', 'gray', 'thousands', 'millions', 'adaptive', 'highperf'].includes(ardQualityParam)
+            ? ardQualityParam : 'adaptive';
+
+        // High Performance needs a browser that decodes the server's HEVC
+        // and a relay with a media endpoint. When it fails, the next
+        // connection is an ordinary 'adaptive' one.
+        const ardMediaPath = (getParamCI('ardMediaPath') || 'media').replace(/^\/+/, '');
+        // ardHpFeedback: which RTCP the viewer sends, for testing what the
+        // server needs. Comma list of rr, ack, rctl; default all.
+        const ardHpFeedbackParam = getParamCI('ardHpFeedback');
+        const ardHpFeedback = ardHpFeedbackParam === null || ardHpFeedbackParam === undefined ? undefined : {
+            reports: ardHpFeedbackParam.split(',').includes('rr'),
+            acks: ardHpFeedbackParam.split(',').includes('ack'),
+            rateControl: ardHpFeedbackParam.split(',').includes('rctl'),
+        };
+        // ardHpVirtualDisplay: false shows the Mac's real displays instead of
+        // a virtual display created for the viewer
+        const ardHpVirtualDisplay = getParamCI('ardHpVirtualDisplay') !== 'false';
+        // ardResolution (also ardHpResolution): the size of the virtual
+        // display to ask for, in a virtual display login of either quality.
+        // In points: 1920x1080 (at 2 pixels to the point), 2560x1440@1
+        // (with the scale), window (this window's size, at 1) or window@2.
+        // Default: nothing asked in Standard; in High Performance the
+        // display Apple's viewer asks for, 1920x1080 at 2.
+        const ardHpResolution = getParamCI('ardResolution') || getParamCI('ardHpResolution');
+        function ardHpDisplay() {
+            if (!ardHpResolution) return null;
+            const box = document.getElementById('noVNC_container');
+            const display = parseDisplayRequest(ardHpResolution, {
+                width: box ? box.clientWidth : window.innerWidth,
+                height: box ? box.clientHeight : window.innerHeight,
+            });
+            if (!display) {
+                Log.Warn('ARD: ardResolution not understood: ' + ardHpResolution);
+                return null;
+            }
+            return display;
+        }
+
+        // ardResolution of the form "window" or "window@2" follows the
+        // browser window: while High Performance is streaming, a resize of
+        // the window asks the Mac for a display of the new size, on the open
+        // connection, without reconnecting.
+        // Resize to window: in High Performance the Mac's display follows the
+        // browser window, sharp at any size. On by default unless the URL
+        // asked for a fixed size; the session dialog turns it on or off.
+        const ardWindowFormUrl = /^window(@[12])?$/i.test(ardHpResolution || '');
+        // Match parseDisplayRequest for an explicit form: window@2 is 2,
+        // window@1 and bare "window" are 1. With no size asked at all, the
+        // dialog's Resize to window defaults to HiDPI (2).
+        let ardWindowScale =
+            /@2$/i.test(ardHpResolution || '') ? 2 :
+            /@1$/i.test(ardHpResolution || '') ? 1 :
+            ardWindowFormUrl ? 1 : 2;
+        let ardResizeToWindow = ardWindowFormUrl || !ardHpResolution;
+
+        function ardWindowDisplay() {
+            const box = document.getElementById('noVNC_container');
+            const factor = getParamCI('deskPhysical') === '1' ? window.devicePixelRatio || 1 : 1;
+            return parseDisplayRequest('window@' + ardWindowScale, {
+                width: Math.round((box ? box.clientWidth : window.innerWidth)*factor),
+                height: Math.round((box ? box.clientHeight : window.innerHeight)*factor),
+            });
+        }
+        // A web page cannot see the mouse button of an OS window resize: the
+        // drag is on the window frame, not the document, so there is no
+        // release event to wait for. We commit once the size has been still
+        // this long, and sooner if a pointer release does reach the page.
+        const ARD_FOLLOW_DEBOUNCE_MS = 250;   // after the size stops changing
+        const ARD_FOLLOW_MIN_CHANGE = 24;     // points; ignore smaller jitters
+        let ardFollowTimer = null;
+        let ardFollowLast = null;             // { width, height } last asked for
+        let ardFollowBlurred = false;         // the drag softened the picture
+
+        function ardFollowClearBlur() {
+            if (ardFollowBlurred && UI.rfb && UI.rfb._ardHpResizeVisual) {
+                UI.rfb._ardHpResizeVisual(false);
+            }
+            ardFollowBlurred = false;
+        }
+
+        function ardFollowStop() {
+            if (ardFollowTimer) { clearTimeout(ardFollowTimer); ardFollowTimer = null; }
+            ardFollowClearBlur();
+            ardFollowLast = null;
+        }
+
+        // The drag has stopped: ask for the new size, or, if it did not
+        // really change, just take the softening back off.
+        function ardFollowResize() {
+            const rfb = UI.rfb;
+            if (!ardResizeToWindow || !rfb || !rfb.ardHighPerformanceActive) { ardFollowClearBlur(); return; }
+            const display = ardWindowDisplay();
+            if (!display) { ardFollowClearBlur(); return; }
+            if (ardFollowLast &&
+                Math.abs(display.width - ardFollowLast.width) < ARD_FOLLOW_MIN_CHANGE &&
+                Math.abs(display.height - ardFollowLast.height) < ARD_FOLLOW_MIN_CHANGE) {
+                ardFollowClearBlur();
+                return;
+            }
+            if (rfb._ardHpResize(display)) {
+                ardFollowLast = { width: display.width, height: display.height };
+                // The session now owns the softening and clears it when the
+                // new picture arrives.
+                ardFollowBlurred = false;
+            } else {
+                // A re-offer is still in flight: keep the blur and try the
+                // new size again once it settles.
+                if (ardFollowTimer) clearTimeout(ardFollowTimer);
+                ardFollowTimer = setTimeout(() => { ardFollowTimer = null; ardFollowResize(); },
+                                            ARD_FOLLOW_DEBOUNCE_MS);
+            }
+        }
+
+        function ardFollowSchedule() {
+            if (!ardResizeToWindow) return;
+            const rfb = UI.rfb;
+            // Soften the picture as the drag begins; the resize itself waits
+            // until the drag stops (the debounce below).
+            if (rfb && rfb.ardHighPerformanceActive && !ardFollowBlurred && rfb._ardHpResizeVisual) {
+                rfb._ardHpResizeVisual(true);
+                ardFollowBlurred = true;
+            }
+            if (ardFollowTimer) clearTimeout(ardFollowTimer);
+            ardFollowTimer = setTimeout(() => { ardFollowTimer = null; ardFollowResize(); },
+                                        ARD_FOLLOW_DEBOUNCE_MS);
+        }
+
+        if (typeof ResizeObserver !== 'undefined') {
+            const box = document.getElementById('noVNC_container');
+            if (box) new ResizeObserver(() => ardFollowSchedule()).observe(box);
+            window.addEventListener('resize', ardFollowSchedule);
+            // If the release lands in the page, commit the new size at once
+            // instead of waiting out the settle.
+            const commitNow = () => {
+                if (ardFollowBlurred && ardFollowTimer) {
+                    clearTimeout(ardFollowTimer);
+                    ardFollowTimer = null;
+                    ardFollowResize();
+                }
+            };
+            window.addEventListener('pointerup', commitNow, true);
+            window.addEventListener('mouseup', commitNow, true);
+        }
+
+        // ardHpAudio: false leaves the Mac's sound unplayed
+        const ardHpAudio = getParamCI('ardHpAudio') !== 'false';
+        // ardHpShowLocalCursor: High Performance bakes the cursor into the video
+        // on a virtual display. Apple's own viewer also draws the smooth local
+        // cursor on top, so by DEFAULT we show both (the baked video cursor plus
+        // the responsive client cursor). The advanced "Show local cursor"
+        // checkbox — or ?ardHpShowLocalCursor=1/0 — overrides; only an explicit
+        // '0' hides the local cursor. Persisted in localStorage.
+        const ardHpShowLocalCursorParam = getParamCI('ardHpShowLocalCursor');
+        function ardHpShowLocalCursor() {
+            if (ardHpShowLocalCursorParam === '1') return true;
+            if (ardHpShowLocalCursorParam === '0') return false;
+            const el = document.getElementById('noVNC_setting_ardHpShowLocalCursor');
+            if (el) return !!el.checked;
+            // No checkbox yet (early call): default ON unless explicitly stored '0'.
+            try { return localStorage.getItem('ardHpShowLocalCursor') !== '0'; } catch (e) { return true; }
+        }
+        let ardAvailableCodecs = [];
+        let ardCodecChoice = 'auto';
+        const activeVideoCodecs = () => ardCodecChoice === 'auto' ? ardAvailableCodecs : ardAvailableCodecs.filter(c => c === ardCodecChoice);
+        let ardHpDisabled = false;
+        // The connection in progress asked for High Performance:
+        // { streamingSince }, null once it has failed or was not asked for
+        let ardHpAttempt = null;
+        const ardHpEarlyMs = 60000;
+        const ardCodecProbe = VideoSink.supportedCodecs().then((codecs) => {
+            ardAvailableCodecs = codecs;
+            if (!codecs.length) Log.Info('ARD: this browser cannot decode High Performance video');
+            if (UI.rfb && UI.rfb._rfbConnectionState === 'connecting') ardApplySessionChoice();
+            if (ardPendingQuestion) ardSyncTypeDialog();
+        });
+
+        function ardHpMediaUrl() {
+            if (UI.getSetting('path') === 'msgport') return null;   // no media channel there yet
+            const host = UI.getSetting('host') || window.location.hostname;
+            const port = UI.getSetting('port') || window.location.port;
+            const scheme = UI.getSetting('encrypt') ? 'wss' : 'ws';
+            return scheme + '://' + host + (port ? ':' + port : '') + '/' + ardMediaPath;
+        }
+
+        // ---------------------------------------------------------------
+        //  Session choice: Share Display, or Virtual Display in High
+        //  Performance or Standard quality
+        // ---------------------------------------------------------------
+        // ardSessionType=share|virtual|highperf forces the choice and skips
+        // the dialog, as does ardQuality=highperf. Otherwise the dialog is
+        // shown when the user clicks Connect or the page first autoconnects,
+        // with the last choice selected.
+        const ardSessionTypeParam = requestMode ? 'share' : (getParamCI('ardSessionType') || '').toLowerCase();
+        const ardForcedChoice =
+            ardSessionTypeParam === 'share' ? { display: 'share', quality: 'standard' } :
+            ardSessionTypeParam === 'virtual' ? { display: 'virtual', quality: 'standard' } :
+            (ardSessionTypeParam === 'highperf' || ardQualityParam === 'highperf')
+                ? { display: 'virtual', quality: 'highperf' } : null;
+        let ardSessionChoice = ardForcedChoice;     // null: nothing chosen, behave as before
+        let ardAskOnThisConnect = false;            // show the dialog once signed in
+        let ardPendingQuestion = null;              // what the open dialog is answering
+        let ardMediaOk = null;                      // does the relay have a media channel: null = not known
+        let ardMediaBusy = false;                   // is another viewer using it
+        let ardAudioMuted = false;
+        let ardHpInfoTimer = null;
+
+        function ardStoredChoice() {
+            try {
+                const c = JSON.parse(localStorage.getItem('ard_session_choice'));
+                if (c && ['share', 'virtual'].includes(c.display) &&
+                    ['highperf', 'standard'].includes(c.quality)) return c;
+            } catch (e) { /* no storage, or nothing stored */ }
+            return { display: 'share', quality: 'highperf' };
+        }
+
+        // Why High Performance cannot be offered, or null if it can.
+        function ardHpUnusableReason() {
+            if (!activeVideoCodecs().length) return t('本机没有兼容的视频解码器');
+            if (ardHpMediaUrl() === null || ardMediaOk === false) {
+                return t('此连接没有媒体通道');
+            }
+            if (ardMediaBusy) return t('另一个查看器正在使用此中继的媒体通道');
+            // Known once signed in: the Mac's ServerInit says whether to ask
+            if (UI.rfb && UI.rfb._ardServerInitSeen && !UI.rfb._ardHpOffered()) {
+                return t('这台 Mac 不支持高性能模式');
+            }
+            if (ardHpDisabled) return t('上次连接失败（请重新连接以重试）');
+            return null;
+        }
+
+        function ardNotice(text, type = 'normal', time = 6000) {
+            UI.showStatus(text, type, time);
+        }
+
+        const ardHpFailureText = {
+            'media-connect': t('中继没有媒体通道'),
+            'media-closed': t('媒体通道已关闭'),
+            'no-message1': t('Mac 未提供高性能模式'),
+            'no-encryption': t('未能及时启用连接加密'),
+            'no-answer': t('Mac 没有响应'),
+            'no-picture': t('未收到画面'),
+            'decoder': t('视频无法解码'),
+            'overloaded': t('本机处理速度不足'),
+            'media-stopped': t('Mac 停止发送画面'),
+            'unsupported-video': t('Mac 发送了不受支持的视频格式'),
+            'stalled': t('部分画面未收到'),
+            'bad-message1': t('Mac 返回了意外的数据'),
+            'bad-answer': t('Mac 返回了意外的数据'),
+        };
+
+        // Put the current choice into effect on the connection being made.
+        function ardApplySessionChoice() {
+            const rfb = UI.rfb;
+            if (!rfb) return;
+            const choice = ardSessionChoice;
+            const wantHp = !!choice && choice.display === 'virtual' && choice.quality === 'highperf';
+            const hp = wantHp && ardHpUnusableReason() === null;
+            // The same choice answers the Mac's own question about which
+            // session to open, unless the URL decides that. Not while the
+            // dialog is still to come: an earlier choice must not answer
+            // for the one about to be made.
+            rfb._ardVirtualLogin = (choice && !ardAskOnThisConnect && isNaN(virtualLoginParam))
+                ? (choice.display === 'virtual' ? 2 : 0) : ardVirtualLogin;
+            rfb._ardQualityPreset = hp ? 'highperf'
+                : (ardInitialQuality === 'highperf' ? 'adaptive' : ardInitialQuality);
+            rfb._ardHpAllowed = hp;
+            if (!hp) ardHpAttempt = null;
+            else if (!ardHpAttempt) ardHpAttempt = { streamingSince: null };
+            rfb._ardHpMediaUrl = hp ? ardHpMediaUrl() : null;
+            rfb._ardHpFeedback = ardHpFeedback;
+            rfb._ardVideoCodecs = activeVideoCodecs();
+            rfb._ardHpVirtualDisplay = ardHpVirtualDisplay;
+            // In High Performance with resize-to-window, the display is the
+            // browser window (and follows it); otherwise the URL size, if any.
+            rfb._ardHpDisplay = (ardWindowFormUrl || (hp && ardResizeToWindow)) ? ardWindowDisplay() : ardHpDisplay();
+            rfb._ardHpAudio = ardHpAudio;
+            rfb._ardHpShowLocalCursor = ardHpShowLocalCursor();
+            rfb.ardAudioMuted = ardAudioMuted;
+            // Virtual Display in Standard quality is the ordinary virtual
+            // login: nothing more is asked of the Mac.
+            return { wantHp, hp };
+        }
+
+        function ardOnHpState(e) {
+            const d = e.detail;
+            if (d.state === 'streaming') {
+                const v = d.video;
+                ardNotice(t('高性能模式') + (v ? ' · ' + v.width + '×' + v.height : ''), 'normal', 3000);
+                // The size now on screen is the baseline the follower measures from.
+                if (ardResizeToWindow) {
+                    const display = ardWindowDisplay();
+                    ardFollowLast = display ? { width: display.width, height: display.height } : null;
+                }
+                if (ardHpAttempt) ardHpAttempt.streamingSince = performance.now();
+                ardShowAudioButton(ardHpAudio);
+                ardStartHpInfo();
+            } else if (d.state === 'failed') {
+                const why = ardHpFailureText[d.reason] || t('未知');
+                Log.Warn('ARD: High Performance failed (' + d.failure + ')');
+                ardNotice(t('高性能模式已停止（{reason}）。已切换到标准模式。', {reason: why}), 'warn', 8000);
+                ardHpDisabled = true;
+                ardHpAttempt = null;
+                ardHpUiReset();
+                // The Mac never started the negotiation: the session is an
+                // ordinary one and carries on. Otherwise start again without.
+                if (d.reason !== 'no-message1' && UI.rfb) {
+                    UI.rfb.disconnect();
+                }
+            } else if (d.state === 'closed') {
+                ardHpUiReset();
+                ardFollowStop();
+            }
+        }
+
+        function ardShowAudioButton(show) {
+            const btn = document.getElementById('noVNC_audio_button');
+            btn.classList.toggle('noVNC_hidden', !show);
+            btn.classList.toggle('noVNC_muted', ardAudioMuted);
+            btn.title = ardAudioMuted ? t('恢复 Mac 声音') : t('静音 Mac 声音');
+        }
+
+        function ardHpUiReset() {
+            ardShowAudioButton(false);
+            if (ardHpInfoTimer) {
+                clearInterval(ardHpInfoTimer);
+                ardHpInfoTimer = null;
+            }
+            for (const id of ['ard_info_video_row', 'ard_info_audio_row']) {
+                document.getElementById(id).classList.add('noVNC_hidden');
+            }
+        }
+
+        // Once a second while High Performance runs: what is arriving.
+        function ardStartHpInfo() {
+            let last = null;
+            const update = () => {
+                const s = UI.rfb && UI.rfb._ardHp;
+                if (!s || !s.video) return;
+                const now = performance.now();
+                let rate = '';
+                let akbit = '';
+                if (last) {
+                    const dt = (now - last.at) / 1000;
+                    const mbit = Math.max(0, (s.stats.videoBytes - last.bytes)) * 8 / 1e6 / dt;
+                    const draws = s._sink?.stats?.decoded || 0;
+                    const sets = Math.max(0, draws - last.draws) / dt;
+                    rate = ' · ' + mbit.toFixed(1) + ' Mbit/s · ' + t('{rate} 条带/秒', {rate: Math.round(sets)});
+                    const akb = Math.max(0, (s.stats.audioBytes - last.audioBytes)) * 8 / 1e3 / dt;
+                    akbit = ' · ' + Math.round(akb) + ' kbit/s';
+                }
+                last = { at: now, bytes: s.stats.videoBytes, draws: s._sink?.stats?.decoded || 0,
+                         audioBytes: s.stats.audioBytes };
+                document.getElementById('ard_info_video').textContent =
+                    (s.video.codec === 'h264' ? 'H.264 ' : 'HEVC ') + s.video.width + '×' + s.video.height + rate;
+                document.getElementById('ard_info_audio').textContent =
+                    !ardHpAudio ? t('关闭状态') : !s.audioReady ? t('不可用') :
+                    (ardAudioMuted ? t('已静音') : t('开启')) + akbit;
+            };
+            for (const id of ['ard_info_video_row', 'ard_info_audio_row']) {
+                document.getElementById(id).classList.remove('noVNC_hidden');
+            }
+            if (ardHpInfoTimer) clearInterval(ardHpInfoTimer);
+            ardHpInfoTimer = setInterval(update, 1000);
+            update();
+        }
+
+        // ----- the dialog, shown once signed in -----
+
+        // Is there a relay with a media endpoint behind this connection,
+        // and is it free? A plain TCP proxy accepts the WebSocket but not
+        // the subprotocol. The relay has one media channel, which goes to
+        // whoever connects to it last, so this only asks (?probe): the
+        // relay answers in its close reason and attaches nothing.
+        function ardProbeMedia() {
+            const url = ardHpMediaUrl();
+            ardMediaOk = null;
+            ardMediaBusy = false;
+            if (url === null) {
+                ardMediaOk = false;
+                return Promise.resolve(false);
+            }
+            return new Promise((resolve) => {
+                let ws, opened = false, done = false;
+                const finish = (ok, busy = false) => {
+                    if (done) return;
+                    done = true;
+                    ardMediaOk = ok;
+                    ardMediaBusy = ok && busy;
+                    try { ws.close(); } catch (e) { /* never opened */ }
+                    resolve(ok);
+                };
+                try {
+                    ws = new WebSocket(url + '?probe', MEDIA_SUBPROTOCOL);
+                } catch (e) {
+                    finish(false);
+                    return;
+                }
+                ws.onopen = () => {
+                    if (ws.protocol !== MEDIA_SUBPROTOCOL) {
+                        finish(false);
+                        return;
+                    }
+                    opened = true;
+                    // A relay that does not know the question keeps the
+                    // socket open: it has the endpoint, more is not known.
+                    setTimeout(() => finish(true), 1000);
+                };
+                ws.onerror = () => finish(false);
+                ws.onclose = e => finish(opened, e.reason === 'busy');
+                setTimeout(() => finish(false), 3000);
+            });
+        }
+
+        function ardSyncTypeDialog() {
+            const dlg = document.getElementById('noVNC_ard_type_dlg');
+            const virtual = dlg.querySelector('input[name="ard_display"][value="virtual"]').checked;
+            const hpInput = dlg.querySelector('input[name="ard_quality"][value="highperf"]');
+            const stdInput = dlg.querySelector('input[name="ard_quality"][value="standard"]');
+            const checking = activeVideoCodecs().length > 0 && ardMediaOk === null;
+            const reason = checking ? t('正在检查连接…') : ardHpUnusableReason();
+            document.getElementById('noVNC_ard_type_quality').classList.toggle('noVNC_ard_type_off', !virtual);
+            stdInput.disabled = !virtual;
+            hpInput.disabled = !virtual || reason !== null;
+            // What was wanted comes back if the check turns out well.
+            if (reason === null && dlg.dataset.wantHp === 'true') hpInput.checked = true;
+            else if (reason !== null && hpInput.checked) stdInput.checked = true;
+            hpInput.closest('label').classList.toggle('noVNC_ard_type_off', reason !== null);
+            document.getElementById('noVNC_ard_type_hp_note').textContent = reason === null
+                ? t('高画质，支持声音，需要高速网络')
+                : checking ? t('正在检查连接…') : t('不可用：{reason}', {reason});
+            // Resize to window applies to High Performance only.
+            const hpChosen = virtual && hpInput.checked && reason === null;
+            const resizeRow = document.getElementById('noVNC_ard_type_resize_row');
+            const resizeInput = document.getElementById('noVNC_ard_type_resize');
+            resizeRow.classList.toggle('noVNC_ard_type_off', !hpChosen);
+            resizeInput.disabled = !hpChosen;
+            resizeInput.checked = ardResizeToWindow;
+            const scale = document.getElementById('noVNC_ard_type_scale');
+            scale.parentElement.hidden = !virtual;
+            scale.value = String(ardWindowScale);
+            const codec = document.getElementById('noVNC_ard_type_codec');
+            codec.parentElement.hidden = !virtual;
+            for (const option of codec.options) option.disabled = option.value !== 'auto' && !ardAvailableCodecs.includes(option.value);
+            codec.value = ardCodecChoice;
+        }
+
+        // The connection is waiting for an answer. ctx.mode says to what:
+        // 'select' — the Mac asks, because someone else is using its display
+        // 'choice' — our own pause after sign-in
+        async function ardOnSessionQuestion(ctx) {
+            if (ardForcedChoice?.quality === 'highperf') {
+                const rfb = UI.rfb;
+                await ardCodecProbe;
+                if (rfb !== UI.rfb) return;
+            }
+            // Nothing to ask on a reconnect or when the URL has decided,
+            // unless someone is using the Mac's display and nobody has
+            // said yet what to do about that.
+            if (!ardAskOnThisConnect &&
+                (ctx.mode === 'choice' || ardSessionChoice || !ctx.username)) {
+                ardAnswerSession(ctx);
+                return;
+            }
+            ardOpenTypeDialog(ctx);
+        }
+
+        function ardAnswerSession(ctx) {
+            if (!UI.rfb) return;
+            const applied = ardApplySessionChoice();
+            if (applied.wantHp && !applied.hp) {
+                ardNotice(t('高性能模式不可用（{reason}）。已切换到标准模式。', {reason: ardHpUnusableReason()}), 'warn');
+            }
+            if (ctx.mode === 'select') {
+                const virtual = ardSessionChoice && ardSessionChoice.display === 'virtual';
+                UI.rfb.selectSessionType(virtual ? 2 : 1);
+            } else {
+                UI.rfb.ardContinueSession();
+            }
+        }
+
+        function ardSessionText(element, key, values) {
+            element.replaceChildren(...t(key).split(/(\{[A-Za-z]+\})/).map(part => {
+                const field = part.slice(1, -1);
+                if (!part.startsWith('{') || !Object.hasOwn(values, field)) return part;
+                const emphasis = document.createElement('strong');
+                emphasis.textContent = values[field];
+                return emphasis;
+            }));
+        }
+
+        function ardOpenTypeDialog(ctx) {
+            const dlg = document.getElementById('noVNC_ard_type_dlg');
+            const c = ardSessionChoice || ardStoredChoice();
+            ardPendingQuestion = ctx;
+
+            const infoEl = dlg.querySelector('.noVNC_session_info');
+            if (ctx.mode === 'select' && ctx.username) {
+                ardSessionText(infoEl, '{user} 正在使用 {host} 的显示器。',
+                               {user: ctx.username, host: UI.desktopName || ''});
+                infoEl.style.display = '';
+            } else {
+                infoEl.style.display = 'none';
+            }
+            const authEl = dlg.querySelector('.noVNC_session_auth');
+            if (ardReconnectCredentials && ardReconnectCredentials.username) {
+                ardSessionText(authEl, '已登录为 {user}', {user: ardReconnectCredentials.username});
+                authEl.style.display = '';
+            } else {
+                authEl.style.display = 'none';
+            }
+
+            dlg.querySelector('input[name="ard_display"][value="' + c.display + '"]').checked = true;
+            dlg.querySelector('input[name="ard_quality"][value="' + c.quality + '"]').checked = true;
+            dlg.dataset.wantHp = String(c.quality === 'highperf');
+            ardHpDisabled = false;      // asking again gives it another chance
+            ardProbeMedia().then(() => {
+                if (ardPendingQuestion === ctx) ardSyncTypeDialog();
+            });
+            ardSyncTypeDialog();
+            dlg.classList.add('noVNC_open');
+            document.getElementById('noVNC_ard_type_continue').focus();
+        }
+
+        function ardCloseTypeDialog() {
+            document.getElementById('noVNC_ard_type_dlg').classList.remove('noVNC_open');
+            ardPendingQuestion = null;
+        }
+
+        document.getElementById('noVNC_ard_type_dlg').addEventListener('change', (e) => {
+            const dlg = document.getElementById('noVNC_ard_type_dlg');
+            if (e.target.name === 'ard_quality') dlg.dataset.wantHp = String(e.target.value === 'highperf');
+            if (e.target.id === 'noVNC_ard_type_resize') ardResizeToWindow = e.target.checked;
+            if (e.target.id === 'noVNC_ard_type_scale') ardWindowScale = Number(e.target.value);
+            if (e.target.id === 'noVNC_ard_type_codec') ardCodecChoice = e.target.value;
+            ardSyncTypeDialog();
+        });
+        // While the dialog is open, Enter means Continue and Escape means
+        // Disconnect, wherever the focus is (it need not be in the dialog).
+        document.addEventListener('keydown', (e) => {
+            const dlg = document.getElementById('noVNC_ard_type_dlg');
+            if (!dlg.classList.contains('noVNC_open')) return;
+            if (e.key === 'Enter') {
+                // Let a focused button activate itself (e.g. Disconnect); only
+                // default to Continue when focus is not on a button.
+                const a = document.activeElement;
+                if (a && a.tagName === 'BUTTON') return;
+                e.preventDefault();
+                document.getElementById('noVNC_ard_type_continue').click();
+            } else if (e.key === 'Escape') {
+                e.preventDefault();
+                document.getElementById('noVNC_ard_type_cancel').click();
+            }
+        });
+        for (const id of ['noVNC_ard_type_cancel', 'noVNC_ard_type_disconnect']) {
+            document.getElementById(id).addEventListener('click', (e) => {
+                e.preventDefault();
+                ardCloseTypeDialog();
+                UI.disconnect();
+            });
+        }
+        document.getElementById('noVNC_ard_type_continue').addEventListener('click', () => {
+            const dlg = document.getElementById('noVNC_ard_type_dlg');
+            const ctx = ardPendingQuestion;
+            ardSessionChoice = {
+                display: dlg.querySelector('input[name="ard_display"]:checked').value,
+                quality: dlg.querySelector('input[name="ard_quality"]:checked').value,
+            };
+            ardResizeToWindow = document.getElementById('noVNC_ard_type_resize').checked;
+            try {
+                localStorage.setItem('ard_session_choice', JSON.stringify({
+                    display: ardSessionChoice.display,
+                    // Remember High Performance as the wish even when this
+                    // connection could not offer it.
+                    quality: dlg.dataset.wantHp === 'true' ? 'highperf' : ardSessionChoice.quality,
+                }));
+            } catch (e) { /* not remembered, then */ }
+            ardCloseTypeDialog();
+            ardAskOnThisConnect = false;    // reconnects of this session do not ask
+            if (ctx) ardAnswerSession(ctx);
+        });
+        document.getElementById('noVNC_audio_button').addEventListener('click', () => {
+            ardAudioMuted = !ardAudioMuted;
+            if (UI.rfb) UI.rfb.ardAudioMuted = ardAudioMuted;
+            ardShowAudioButton(true);
+        });
+
+        // ardControlMode: 0=observe, 1=shared control (default), 2=exclusive
+        const ardControlModeParam = parseInt(getParamCI('ardControlMode'), 10);
+        const ardInitialControlMode = readOnly ? 0 : ([0, 1, 2].includes(ardControlModeParam) ? ardControlModeParam : 1);
+
+        // ARD info panel toggle — use noVNC's class-based panel system
+        const ardInfoBtn = document.getElementById('ard_info_button');
+        const ardInfoPanel = document.getElementById('ard_info_panel');
+        if (ardInfoBtn && ardInfoPanel) {
+            ardInfoBtn.addEventListener('click', () => {
+                if (ardInfoPanel.classList.contains('noVNC_open')) {
+                    ardInfoPanel.classList.remove('noVNC_open');
+                    ardInfoBtn.classList.remove('noVNC_selected');
+                } else {
+                    ardInfoPanel.classList.add('noVNC_open');
+                    ardInfoBtn.classList.add('noVNC_selected');
+                }
+            });
+        }
+
+        // =============================================================
+        //  ARD Session Select UI
+        // =============================================================
+
+
+        // =============================================================
+        //  ARD Clipboard Buttons
+        // =============================================================
+
+        let ardClipboardSyncEnabled = !readOnly && launch.get('deskClipboard') !== '0'; // matches init default (AutoPasteboard ON)
+        const studioText = mirraHost ? installStudioText({
+            current: () => UI.rfb,
+            sync: () => ardClipboardSyncEnabled,
+            ctrlCommand: launch.get('deskCtrlCommand') !== '0',
+            notify: message => UI.showStatus(message, 'normal', 3500),
+        }) : null;
+
+        function ardUpdateClipboardButtons(connected) {
+            const isARD = connected && UI.rfb && UI.rfb._rfbAppleARD;
+            const showClip = isARD && showArdClipboard;
+            const syncBtn = document.getElementById('noVNC_clipboard_sync_button');
+            const sendBtn = document.getElementById('noVNC_clipboard_send_button');
+            const getBtn  = document.getElementById('noVNC_clipboard_get_button');
+
+            // Show ARD buttons, hide legacy clipboard panel button
+            syncBtn.classList.toggle('noVNC_hidden', !showClip);
+            sendBtn.classList.toggle('noVNC_hidden', !showClip);
+            getBtn.classList.toggle('noVNC_hidden', !showClip);
+            document.getElementById('noVNC_clipboard_button')
+                .classList.toggle('noVNC_hidden', !!isARD);
+
+            syncBtn.disabled = !isARD || readOnly;
+            if (isARD) {
+                syncBtn.classList.toggle('noVNC_selected', ardClipboardSyncEnabled);
+            }
+            const sendGetEnabled = isARD && !readOnly;
+            sendBtn.disabled = !sendGetEnabled;
+            getBtn.disabled = !sendGetEnabled;
+            if (!connected) {
+                ardClipboardSyncEnabled = !readOnly && launch.get('deskClipboard') !== '0';
+                syncBtn.classList.remove('noVNC_selected');
+            }
+        }
+
+        function ardToggleClipboardSync() {
+            if (readOnly) return;
+            ardClipboardSyncEnabled = !ardClipboardSyncEnabled;
+            const syncActive = ardClipboardSyncEnabled;
+            const btn = document.getElementById('noVNC_clipboard_sync_button');
+            btn.classList.toggle('noVNC_selected', syncActive);
+            btn.title = syncActive ? t('暂停剪贴板自动同步') : t('开启剪贴板自动同步');
+            if (UI.rfb) {
+                UI.rfb.enableClipboardSync(syncActive);
+                if (!syncActive) UI.rfb._ardClipboardOutgoing = null;
+            }
+            if (studioText) UI.showStatus(syncActive ? t('剪贴板同步已开启。') : t('剪贴板同步已暂停。'), 'normal', 3000);
+        }
+
+        // Clipboard button event handlers
+        document.getElementById('noVNC_clipboard_send_button')
+            .addEventListener('click', async () => {
+                if (!UI.rfb || readOnly) return;
+                if (studioText) {
+                    const sent = await studioText.sendLocal(true, UI.rfb, false);
+                    UI.showStatus(sent ? t('已发送 Windows 剪贴板文本。') : t('Windows 剪贴板暂无可发送的文本。'), 'normal', 3500);
+                    return;
+                }
+                let text;
+                try {
+                    text = await navigator.clipboard.readText();
+                } catch (e) {
+                    // Clipboard API unavailable — fall back to textarea
+                    text = document.getElementById('noVNC_clipboard_text').value;
+                }
+                UI.rfb.forceClipboardPaste(text);
+            });
+        document.getElementById('noVNC_clipboard_get_button')
+            .addEventListener('click', () => {
+                if (!readOnly && UI.rfb) {
+                    if (studioText) studioText.requestRemote();
+                    else UI.rfb.requestRemoteClipboard();
+                }
+            });
+        document.getElementById('noVNC_clipboard_sync_button')
+            .addEventListener('click', ardToggleClipboardSync);
+
+        // =============================================================
+        //  ARD Remote User Avatar
+        // =============================================================
+
+        function ardShowAvatar(src, title) {
+            const div = document.getElementById('noVNC_ard_user_avatar');
+            const img = document.getElementById('noVNC_ard_user_avatar_img');
+            img.src = src;
+            div.title = title;
+            div.classList.remove('noVNC_hidden');
+        }
+
+        function ardHideAvatar() {
+            const div = document.getElementById('noVNC_ard_user_avatar');
+            const img = document.getElementById('noVNC_ard_user_avatar_img');
+            div.classList.add('noVNC_hidden');
+            img.removeAttribute('src');
+            div.title = '';
+        }
+
+        function ardHandleUserInfo() {
+            if (!showArdUserAvatar || !UI.rfb) {
+                ardHideAvatar();
+                return;
+            }
+
+            const username = UI.rfb._ardRemoteUser || '';
+            const useGenericIcon = !username ||
+                username.toLowerCase() === 'system administrator';
+
+            if (useGenericIcon) {
+                ardShowAvatar('ard/images/user.svg', username || t('登录界面'));
+                return;
+            }
+
+            if (UI.rfb._ardUserAvatarPng) {
+                const data = UI.rfb._ardUserAvatarPng;
+
+                // Check PNG signature: 89 50 4E 47
+                const isPNG = data.length > 8 &&
+                    data[0] === 0x89 && data[1] === 0x50 &&
+                    data[2] === 0x4E && data[3] === 0x47;
+
+                if (isPNG) {
+                    // ARD sends PNG with BGRA channel order — decode to canvas,
+                    // swap R↔B, then export as corrected PNG for display.
+                    const blob = new Blob([data], { type: 'image/png' });
+                    const url = URL.createObjectURL(blob);
+                    const tmpImg = new Image();
+                    tmpImg.onload = function () {
+                        URL.revokeObjectURL(url);
+                        const canvas = document.createElement('canvas');
+                        canvas.width = tmpImg.width;
+                        canvas.height = tmpImg.height;
+                        const ctx = canvas.getContext('2d');
+                        ctx.drawImage(tmpImg, 0, 0);
+                        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                        const px = imgData.data;
+                        for (let i = 0; i < px.length; i += 4) {
+                            const tmp = px[i];
+                            px[i] = px[i + 2];
+                            px[i + 2] = tmp;
+                        }
+                        ctx.putImageData(imgData, 0, 0);
+                        ardShowAvatar(canvas.toDataURL('image/png'),
+                            username + ' is signed in');
+                    };
+                    tmpImg.onerror = function () {
+                        URL.revokeObjectURL(url);
+                        ardShowAvatar('ard/images/user.svg', username + ' is signed in');
+                    };
+                    tmpImg.src = url;
+                } else {
+                    // Raw pixel data — BGRA (alpha=0xFF) or RGBA
+                    const isBGRA = data[3] === 0xFF;
+                    const size = Math.sqrt(data.length / 4);
+                    if (size % 1 === 0) {
+                        const canvas = document.createElement('canvas');
+                        canvas.width = size;
+                        canvas.height = size;
+                        const ctx = canvas.getContext('2d', { alpha: false });
+                        const imageData = ctx.createImageData(size, size);
+                        for (let i = 0; i < data.length; i += 4) {
+                            imageData.data[i]     = data[i + (isBGRA ? 2 : 0)];
+                            imageData.data[i + 1] = data[i + 1];
+                            imageData.data[i + 2] = data[i + (isBGRA ? 0 : 2)];
+                            imageData.data[i + 3] = 255;
+                        }
+                        ctx.putImageData(imageData, 0, 0);
+                        ardShowAvatar(canvas.toDataURL('image/png'),
+                            username + ' is signed in');
+                    } else {
+                        ardShowAvatar('ard/images/user.svg', username + ' is signed in');
+                    }
+                }
+            } else {
+                // Real user but no avatar data — show generic icon
+                ardShowAvatar('ard/images/user.svg', username + ' is signed in');
+            }
+        }
+
+        // =============================================================
+        //  ARD Auto-Reconnect State
+        // =============================================================
+
+        let ardReconnectAttempt = 0;
+        const ardReconnectMaxAttempts = 10;
+        let ardReconnectCallback = null;
+        let ardReconnectCredentials = null; // { username, password }
+        let ardLastDisconnectTime = 0;
+        let ardInhibitReconnect = true;
+
+        // =============================================================
+        //  Wrap UI.setCredentials — capture username+password for reconnect
+        // =============================================================
+
+        const _origSetCredentials = UI.setCredentials;
+        UI.setCredentials = function (e) {
+            const username = document.getElementById('noVNC_username_input').value;
+            const password = document.getElementById('noVNC_password_input').value;
+            if (username || password) {
+                ardReconnectCredentials = { username, password };
+            }
+            _origSetCredentials.call(UI, e);
+        };
+
+        // =============================================================
+        //  Wrap UI.credentials — auto-submit cached credentials on reconnect
+        // =============================================================
+
+        const _origCredentials = UI.credentials;
+        UI.credentials = function (e) {
+            if (ardReconnectAttempt > 0 && ardReconnectCredentials) {
+                UI.rfb.sendCredentials(ardReconnectCredentials);
+                return;
+            }
+            _origCredentials.call(UI, e);
+        };
+
+        // =============================================================
+        //  ARD Control Mode UI
+        // =============================================================
+
+        function ardSetControlModeUI(mode) {
+            if(readOnly)mode=0;
+            document.getElementById('noVNC_setting_shared').checked = (mode === 1);
+            document.getElementById('noVNC_setting_view_only').checked = (mode === 0);
+            document.getElementById('noVNC_setting_exclusive_control').checked = (mode === 2);
+            if (UI.rfb && UI.rfb._rfbAppleARD) {
+                UI.rfb.ardControlMode = mode;
+                UI.rfb.viewOnly = (mode === 0);
+            }
+            // Hide keyboard + extra keys buttons in Observe mode
+            document.getElementById('noVNC_keyboard_button')
+                .classList.toggle('noVNC_hidden', mode === 0);
+            document.getElementById('noVNC_toggle_extra_keys_button')
+                .classList.toggle('noVNC_hidden', mode === 0);
+        }
+
+        function ardUpdateControlSettings() {
+            if (UI.rfb && UI.rfb._rfbAppleARD) {
+                document.getElementById('noVNC_ard_exclusive_row')
+                    .classList.remove('noVNC_hidden');
+                // Re-enable shared checkbox (upstream disables it on connect)
+                document.getElementById('noVNC_setting_shared').disabled = false;
+                ardSetControlModeUI(ardInitialControlMode);
+                document.getElementById('noVNC_setting_shared').disabled = readOnly;
+                document.getElementById('noVNC_setting_view_only').disabled = readOnly;
+                document.getElementById('noVNC_setting_exclusive_control').disabled = readOnly;
+            }
+        }
+
+        // Exclusive control checkbox
+        document.getElementById('noVNC_setting_exclusive_control')
+            .addEventListener('change', () => {
+                if (!UI.rfb || !UI.rfb._rfbAppleARD) return;
+                const checked = document.getElementById('noVNC_setting_exclusive_control').checked;
+                ardSetControlModeUI(checked ? 2 : 1);
+            });
+
+        // Wrap upstream View Only handler — intercept for ARD control modes
+        const _origUpdateViewOnly = UI.updateViewOnly;
+        UI.updateViewOnly = function () {
+            if (UI.rfb && UI.rfb._rfbAppleARD) {
+                const viewOnly = document.getElementById('noVNC_setting_view_only').checked;
+                ardSetControlModeUI(viewOnly ? 0 : 1);
+                return;
+            }
+            _origUpdateViewOnly.call(UI);
+        };
+
+        // Shared mode checkbox — when checked, switch to mode 1
+        document.getElementById('noVNC_setting_shared')
+            .addEventListener('change', () => {
+                if (!UI.rfb || !UI.rfb._rfbAppleARD) return;
+                const checked = document.getElementById('noVNC_setting_shared').checked;
+                if (checked) {
+                    ardSetControlModeUI(1);
+                }
+            });
+
+        // Show local cursor (High Performance): shown by default (both the
+        // baked video cursor and the local one, like Apple). Persist the choice
+        // and apply it to a live session on toggle.
+        (function () {
+            const el = document.getElementById('noVNC_setting_ardHpShowLocalCursor');
+            if (!el) return;
+            try {
+                if (ardHpShowLocalCursorParam === '1' || ardHpShowLocalCursorParam === '0') {
+                    el.checked = ardHpShowLocalCursorParam === '1';
+                } else {
+                    // Default ON — only an explicit stored '0' turns it off.
+                    el.checked = localStorage.getItem('ardHpShowLocalCursor') !== '0';
+                }
+            } catch (e) { el.checked = true; /* storage blocked — default ON */ }
+            el.addEventListener('change', () => {
+                try {
+                    localStorage.setItem('ardHpShowLocalCursor', el.checked ? '1' : '0');
+                } catch (e) { /* ignore */ }
+                if (UI.rfb) UI.rfb._ardHpShowLocalCursor = el.checked;
+            });
+        })();
+
+        // Display selector — button toggles panel, entries switch display
+        function ardCloseDisplayPanel() {
+            document.getElementById('noVNC_display_panel').classList.remove('noVNC_open');
+            document.getElementById('noVNC_display_button').classList.remove('noVNC_selected');
+        }
+
+        function displayCaption(index, display) {
+            if (index === null) return t('所有显示器');
+            return t('显示器 {number}', {number: index}) + ' · ' +
+                display.w + ' × ' + display.h + (display.main ? ' · ' + t('主显示器') : '');
+        }
+
+        // Rebuild the menu from the server's display list. The button only
+        // shows when there is more than one display to choose from.
+        function ardUpdateDisplayMenu() {
+            const rfb = UI.rfb;
+            const entries = (showArdDisplaySelect && rfb && rfb._rfbAppleARD)
+                ? displayMenuEntries(rfb._ardDisplays, displayCaption) : [];
+            document.getElementById('noVNC_display_button')
+                .classList.toggle('noVNC_hidden', entries.length === 0);
+            if (entries.length === 0) {
+                ardCloseDisplayPanel();
+            }
+            document.getElementById('noVNC_display_list').replaceChildren(
+                ...entries.map((entry) => {
+                    const option = document.createElement('button');
+                    option.type = 'button';
+                    option.className = 'noVNC_display_option';
+                    option.classList.toggle('noVNC_selected',
+                                            entry.id === rfb.ardSelectedDisplay);
+                    option.textContent = entry.label;
+                    option.addEventListener('click', () => {
+                        if (!UI.rfb) return;
+                        UI.rfb.ardSelectedDisplay = entry.id;
+                        ardUpdateDisplayMenu();
+                        ardCloseDisplayPanel();
+                        UI.rfb.focus();
+                    });
+                    return option;
+                }));
+        }
+
+        document.getElementById('noVNC_display_button')
+            .addEventListener('click', () => {
+                const panel = document.getElementById('noVNC_display_panel');
+                if (panel.classList.contains('noVNC_open')) {
+                    ardCloseDisplayPanel();
+                } else {
+                    panel.classList.add('noVNC_open');
+                    document.getElementById('noVNC_display_button')
+                        .classList.add('noVNC_selected');
+                }
+            });
+
+        // Quality selector — button toggles panel, track handles drag
+        document.getElementById('noVNC_quality_button')
+            .addEventListener('click', () => {
+                const panel = document.getElementById('noVNC_quality_panel');
+                const btn = document.getElementById('noVNC_quality_button');
+                if (panel.classList.contains('noVNC_open')) {
+                    panel.classList.remove('noVNC_open');
+                    btn.classList.remove('noVNC_selected');
+                } else {
+                    panel.classList.add('noVNC_open');
+                    btn.classList.add('noVNC_selected');
+                    ardSyncQualityStops();
+                }
+            });
+
+        function ardSyncQualityStops() {
+            const preset = (UI.rfb && UI.rfb._rfbAppleARD)
+                ? UI.rfb.ardQualityPreset : ardInitialQuality;
+            ardShowQualityPreview(preset);
+        }
+
+        function ardShowQualityPreview(preset) {
+            document.querySelectorAll('.noVNC_quality_stop')
+                .forEach((s) => {
+                    s.classList.toggle('noVNC_active',
+                                       s.dataset.preset === preset);
+                });
+        }
+
+        function ardQualityFromY(track, clientY) {
+            const rect = track.getBoundingClientRect();
+            const ratio = (clientY - rect.top) / rect.height;
+            const clamped = Math.max(0, Math.min(1, ratio));
+            const presets = ['adaptive', 'millions', 'thousands', 'gray', 'halftone'];
+            const idx = Math.min(presets.length - 1,
+                                  Math.floor(clamped * presets.length));
+            return presets[idx];
+        }
+
+        // Label the stop under the pointer while hovering or dragging
+        function ardShowQualityHint(preset) {
+            document.querySelectorAll('.noVNC_quality_stop')
+                .forEach((s) => {
+                    s.classList.toggle('noVNC_hint',
+                                       s.dataset.preset === preset);
+                });
+        }
+        ['pointerdown', 'pointermove'].forEach((type) => {
+            document.getElementById('noVNC_quality_track')
+                .addEventListener(type, (e) => {
+                    ardShowQualityHint(ardQualityFromY(e.currentTarget, e.clientY));
+                });
+        });
+        document.getElementById('noVNC_quality_track')
+            .addEventListener('pointerleave', () => ardShowQualityHint(null));
+
+        document.getElementById('noVNC_quality_track')
+            .addEventListener('pointerdown', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const track = document.getElementById('noVNC_quality_track');
+                track.setPointerCapture(e.pointerId);
+
+                let pending = ardQualityFromY(track, e.clientY);
+                ardShowQualityPreview(pending);
+
+                const onMove = (ev) => {
+                    ev.preventDefault();
+                    pending = ardQualityFromY(track, ev.clientY);
+                    ardShowQualityPreview(pending);
+                };
+                const onUp = (ev) => {
+                    pending = ardQualityFromY(track, ev.clientY);
+                    if (UI.rfb && UI.rfb._rfbAppleARD) {
+                        UI.rfb.ardQualityPreset = pending;
+                    }
+                    ardSyncQualityStops();
+                    track.releasePointerCapture(ev.pointerId);
+                    track.removeEventListener('pointermove', onMove);
+                    track.removeEventListener('pointerup', onUp);
+                    track.removeEventListener('lostpointercapture', onUp);
+                };
+
+                track.addEventListener('pointermove', onMove);
+                track.addEventListener('pointerup', onUp);
+                track.addEventListener('lostpointercapture', onUp);
+            });
+
+        // =============================================================
+        //  Double-backtick → full framebuffer refresh
+        // =============================================================
+        // First tap passes through normally; second tap within 300 ms
+        // is intercepted (not forwarded to the remote) and fires
+        // requestFullUpdate.
+
+        let lastBacktickMs = 0;
+        document.addEventListener('keydown', (e) => {
+            if (e.key !== '`' || e.target.closest?.('#deskLicenses')) return;
+            const now = Date.now();
+            const elapsed = now - lastBacktickMs;
+            lastBacktickMs = now;
+            if (elapsed < 300 && UI.rfb) {
+                e.stopPropagation();
+                e.preventDefault();
+                lastBacktickMs = 0; // reset so triple-tap doesn't re-fire
+                UI.rfb.requestFullUpdate();
+            }
+        }, true); // capture phase — fires before rfb canvas handler
+
+        // =============================================================
+        //  ARD Curtain (screen lock)
+        // =============================================================
+
+        let ardCurtainMessage = ''; // persists across lock/unlock cycles
+
+        document.getElementById('noVNC_curtain_button')
+            .addEventListener('click', () => {
+                if (!UI.rfb) return;
+                if (UI.rfb.ardCurtainActive) {
+                    UI.rfb.ardCurtainUnlock();
+                } else {
+                    ardToggleCurtainPanel();
+                }
+            });
+
+        document.getElementById('noVNC_curtain_lock_button')
+            .addEventListener('click', ardEngageCurtain);
+
+        document.getElementById('noVNC_curtain_message')
+            .addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') { e.preventDefault(); ardEngageCurtain(); }
+                if (e.key === 'Escape') { ardCloseCurtainPanel(); }
+            });
+
+        function ardOpenCurtainPanel() {
+            const input = document.getElementById('noVNC_curtain_message');
+            input.value = ardCurtainMessage;
+            document.getElementById('noVNC_curtain_panel').classList.add('noVNC_open');
+            document.getElementById('noVNC_curtain_button').classList.add('noVNC_selected');
+        }
+
+        function ardCloseCurtainPanel() {
+            document.getElementById('noVNC_curtain_panel').classList.remove('noVNC_open');
+            document.getElementById('noVNC_curtain_button').classList.remove('noVNC_selected');
+        }
+
+        function ardToggleCurtainPanel() {
+            if (document.getElementById('noVNC_curtain_panel')
+                    .classList.contains('noVNC_open')) {
+                ardCloseCurtainPanel();
+            } else {
+                ardOpenCurtainPanel();
+            }
+        }
+
+        function ardEngageCurtain() {
+            if (!UI.rfb) return;
+            const input = document.getElementById('noVNC_curtain_message');
+            const typed = input.value.trim();
+            if (typed) ardCurtainMessage = typed;
+            ardCloseCurtainPanel();
+            UI.rfb.ardCurtainLock(ardCurtainMessage || undefined);
+        }
+
+        function ardUpdateCurtainButton() {
+            const isARD = !!(UI.rfb && UI.rfb._rfbAppleARD);
+            const btn = document.getElementById('noVNC_curtain_button');
+            btn.classList.toggle('noVNC_hidden', !isARD || !showArdScreenLock);
+            if (!isARD || !showArdScreenLock) {
+                btn.disabled = true;
+                ardCloseCurtainPanel();
+                return;
+            }
+            btn.disabled = false;
+            const active = UI.rfb && UI.rfb.ardCurtainActive;
+            const svgOpen = '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>';
+            const svgLock = '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>';
+            btn.querySelector('svg').innerHTML = active ? svgLock : svgOpen;
+            btn.classList.toggle('noVNC_selected', !!active);
+            btn.title = active ? t('解锁远程屏幕') : t('锁定远程屏幕');
+        }
+
+        // =============================================================
+        //  Wrap UI.connect — add ARD event listeners
+        // =============================================================
+
+        const _origUIConnect = UI.connect;
+        let ardConnectedBefore = false;             // has this page connected yet
+        UI.connect = function (evt, password) {
+            // The user clicked Connect, or the page is autoconnecting for
+            // the first time: once signed in, ask what kind of session to
+            // open, unless the URL has decided. Reconnects come without an
+            // event and reuse the choice made.
+            const firstConnect = !ardConnectedBefore;
+            ardConnectedBefore = true;
+            if (evt instanceof Event || firstConnect) {
+                ardAskOnThisConnect = !ardForcedChoice;
+                // Connecting by hand gives High Performance another chance.
+                // With the session decided by the URL no dialog would.
+                ardHpDisabled = false;
+            }
+            ardHpAttempt = null;
+
+            _origUIConnect.call(UI, evt, password);
+            ardInhibitReconnect = false;
+            if (UI.rfb) {
+                // Apply the session choice, initial quality and control mode
+                UI.rfb._ardControlMode = ardInitialControlMode;
+                if(readOnly) UI.rfb.viewOnly=true;
+                UI.rfb._mirraWindowsViewer = !!mirraHost;
+                studioText?.attach(UI.rfb);
+                // What is already known (a reconnect, or the URL) is in
+                // place from the start; the question after sign-in can
+                // still change it.
+                ardApplySessionChoice();
+                UI.rfb._ardAskSessionChoice = !requestMode;
+                if (requestMode) {
+                    const rfb = UI.rfb;
+                    rfb.addEventListener('mirraconsent', ({ detail }) => {
+                        if (detail.state === 'waiting') UI.showStatus(t('等待 Mac 前的人点按允许…'), 'normal', 120000);
+                        if (detail.state === 'denied' || detail.state === 'unsupported' || detail.state === 'error') ardInhibitReconnect = true;
+                    });
+                    configureConsent(rfb, { mode: requestMode, name: requestName });
+                }
+                UI.rfb.addEventListener('ardhpstate', ardOnHpState);
+                // Without the selector there would be no way back to
+                // the other displays, so stay on all of them
+                UI.rfb._ardAutoSelectDisplay = ardAutoSelectDisplay && showArdDisplaySelect;
+
+                // The Mac asks which session, or the connection has
+                // paused after sign-in for the choice: one dialog for both
+                UI.rfb.addEventListener('ardsessionselect', (e) => {
+                    ardOnSessionQuestion({ mode: 'select', username: e.detail.username });
+                });
+                UI.rfb.addEventListener('ardsessionchoice', (e) => {
+                    ardOnSessionQuestion({ mode: 'choice', username: e.detail.username });
+                });
+
+                // Remote user avatar
+                UI.rfb.addEventListener('arduserinfo', ardHandleUserInfo);
+
+                // Curtain state changes
+                UI.rfb.addEventListener('ardcurtainchange', ardUpdateCurtainButton);
+
+                // Display list arrived or changed
+                UI.rfb.addEventListener('arddisplayinfo', ardUpdateDisplayMenu);
+
+                // Update status bar when full encryption activates
+                UI.rfb.addEventListener('ardencryptionstate', () => {
+                    if (UI.connected) {
+                        UI.showStatus(ardConnectionStatusMessage());
+                    }
+                });
+            }
+        };
+
+        // =============================================================
+        //  ARD encryption-aware status message
+        // =============================================================
+
+        function ardConnectionStatusMessage() {
+            if (UI.rfb && UI.rfb._rfbAppleARD) {
+                if (UI.rfb._ardEncryptionEnabled) {
+                    return t('已连接至 {host}（已加密）', {host: UI.desktopName});
+                }
+                if (UI.rfb._ardAuthKey) {
+                    return t('已连接至 {host}（按键已加密）', {host: UI.desktopName});
+                }
+                return t('已连接至 {host}（未加密）', {host: UI.desktopName});
+            }
+            if (UI.getSetting('encrypt')) {
+                return t('已连接至 {host}（已加密）', {host: UI.desktopName});
+            }
+            return t('已连接至 {host}（未加密）', {host: UI.desktopName});
+        }
+
+        // =============================================================
+        //  Wrap UI.connectFinished — reset reconnect counter + fix status
+        // =============================================================
+
+        // =============================================================
+        //  Mac Key Labels — swap Alt→Opt, Windows→Cmd on ARD
+        // =============================================================
+
+        function ardApplyMacKeyLabels() {
+            const altBtn = document.getElementById('noVNC_toggle_alt_button');
+            altBtn.src = "ard/images/opt.svg";
+            altBtn.alt = "Opt";
+            altBtn.title = t('切换 Option');
+
+            const winBtn = document.getElementById('noVNC_toggle_windows_button');
+            winBtn.src = "ard/images/cmd.svg";
+            winBtn.alt = "Cmd";
+            winBtn.title = t('切换 Command');
+        }
+
+        // =============================================================
+        //  Control bar: stay open if cursor is hovering, auto-close on leave
+        // =============================================================
+
+        // If the 2s auto-close timer fires while the cursor is on the
+        // control bar, cancel the close and leave the bar pinned open
+        // (as if the user clicked the handle to open it).
+        let ardControlbarHovered = false;
+        const controlBar = document.getElementById('noVNC_control_bar');
+        controlBar.addEventListener('mouseenter', () => { ardControlbarHovered = true; });
+        controlBar.addEventListener('mouseleave', () => { ardControlbarHovered = false; });
+
+        const _origCloseControlbar = UI.closeControlbar;
+        UI.closeControlbar = function () {
+            if (ardControlbarHovered && UI.closeControlbarTimeout) {
+                clearTimeout(UI.closeControlbarTimeout);
+                UI.closeControlbarTimeout = null;
+                return;
+            }
+            // Close ARD panels when control bar closes
+            if (ardInfoPanel) {
+                ardInfoPanel.classList.remove('noVNC_open');
+                ardInfoBtn.classList.remove('noVNC_selected');
+            }
+            document.getElementById('noVNC_quality_panel').classList.remove('noVNC_open');
+            document.getElementById('noVNC_quality_button').classList.remove('noVNC_selected');
+            ardCloseCurtainPanel();
+            ardCloseDisplayPanel();
+            _origCloseControlbar.call(UI);
+        };
+
+        const _origConnectFinished = UI.connectFinished;
+        UI.connectFinished = function (e) {
+            ardReconnectAttempt = 0;
+            ardInhibitReconnect = false;
+            _origConnectFinished.call(UI, e);
+            if (mirraHost) {
+                const rfb = UI.rfb;
+                const container = document.getElementById('noVNC_container');
+                if (rfb?._rfbAppleARD && !rfb._ardEncryptionEnabled) {
+                    container.classList.add('mirraAwaitingEncryption');
+                    const timer = setTimeout(() => {
+                        if (UI.rfb !== rfb || rfb._ardEncryptionEnabled) return;
+                        ardInhibitReconnect = true;
+                        rfb.disconnect();
+                        UI.showStatus(t('Mac 未启用完整的会话加密，已断开连接。'), 'error', 0);
+                    }, 12000);
+                    rfb.addEventListener('ardencryptionstate', () => {
+                        clearTimeout(timer);
+                        if (UI.rfb === rfb) {
+                            container.classList.remove('mirraAwaitingEncryption');
+                            if (!rfb.viewOnly) rfb.enableClipboardSync(ardClipboardSyncEnabled);
+                            mirraHost.postMessage('mirraWin:ready');
+                        }
+                    }, { once: true });
+                    rfb.addEventListener('disconnect', () => clearTimeout(timer), { once: true });
+                } else {
+                    container.classList.remove('mirraAwaitingEncryption');
+                    mirraHost.postMessage(rfb?._rfbAppleARD ? 'mirraWin:ready' : 'mirraWin:connected');
+                }
+            }
+            // Override upstream's wrong "unencrypted" status with ARD-aware message
+            UI.showStatus(ardConnectionStatusMessage());
+            if (UI.rfb && UI.rfb._rfbAppleARD) {
+                ardApplyMacKeyLabels();
+                ardUpdateClipboardButtons(true);
+                ardUpdateControlSettings();
+                if (showArdQuality) {
+                    document.getElementById('noVNC_quality_button').classList.remove('noVNC_hidden');
+                }
+                ardSyncQualityStops();
+                ardUpdateCurtainButton();
+                ardUpdateDisplayMenu();
+            }
+        };
+
+        // =============================================================
+        //  Wrap UI.disconnect — inhibit on manual disconnect
+        // =============================================================
+
+        const _origDisconnect = UI.disconnect;
+        UI.disconnect = function () {
+            ardInhibitReconnect = true;
+            ardReconnectCredentials = null;
+            ardReconnectAttempt = 0;
+            // Leaving the session clears any High Performance block it left:
+            // the next connection is a fresh start and tries it again.
+            ardHpDisabled = false;
+            if (ardReconnectCallback) {
+                clearTimeout(ardReconnectCallback);
+                ardReconnectCallback = null;
+            }
+            _origDisconnect.call(UI);
+        };
+
+        // =============================================================
+        //  Wrap UI.disconnectFinished — ARD auto-reconnect with backoff
+        // =============================================================
+
+        const _origDisconnectFinished = UI.disconnectFinished;
+        UI.disconnectFinished = function (e) {
+            mirraHost?.postMessage('mirraWin:ended');
+            ardHideAvatar();
+            ardUpdateClipboardButtons(false);
+            // Reset exclusive control UI
+            document.getElementById('noVNC_ard_exclusive_row').classList.add('noVNC_hidden');
+            document.getElementById('noVNC_setting_exclusive_control').checked = false;
+            document.getElementById('noVNC_quality_button').classList.add('noVNC_hidden');
+            document.getElementById('noVNC_quality_panel').classList.remove('noVNC_open');
+            document.getElementById('noVNC_quality_button').classList.remove('noVNC_selected');
+            document.getElementById('noVNC_curtain_button').classList.add('noVNC_hidden');
+            document.getElementById('noVNC_curtain_button').disabled = true;
+            ardCloseCurtainPanel();
+            ardHpUiReset();
+            ardCloseTypeDialog();
+            document.getElementById('noVNC_display_button').classList.add('noVNC_hidden');
+            document.getElementById('noVNC_display_list').replaceChildren();
+            ardCloseDisplayPanel();
+            const wasConnected = UI.connected;
+            const isARD = !requestMode && wasConnected && ardReconnectCredentials !== null;
+            if (launch.get('deskReconnect') === '0') ardInhibitReconnect = true;
+            const onVirtualDisplay = !!(UI.rfb && UI.rfb.ardOnVirtualDisplay && UI.rfb.ardOnVirtualDisplay());
+
+            // The connection was lost before High Performance had a
+            // picture, or soon after. The Mac may not know the mode and
+            // hang up on what it is sent, or end such sessions itself:
+            // either way the next connection must not go the same way.
+            const attempt = ardHpAttempt;
+            ardHpAttempt = null;
+            if (attempt && wasConnected && !ardInhibitReconnect &&
+                (attempt.streamingSince === null ||
+                 performance.now() - attempt.streamingSince < ardHpEarlyMs)) {
+                ardHpDisabled = true;
+                Log.Warn('ARD: connection lost ' + (attempt.streamingSince === null
+                    ? 'before High Performance started' : 'soon after High Performance started'));
+                ardNotice(t('高性能连接已中断。已切换到标准模式。'), 'warn', 8000);
+            }
+
+            if (isARD && !ardInhibitReconnect) {
+                // Circuit breaker: rapid disconnect loop detection
+                const now = Date.now();
+                if ((now - ardLastDisconnectTime) < 2000 && ardReconnectAttempt > 0) {
+                    ardReconnectAttempt = 0;
+                    ardReconnectCredentials = null;
+                    _origDisconnectFinished.call(UI, e);
+                    return;
+                }
+                ardLastDisconnectTime = now;
+                ardReconnectAttempt++;
+
+                if (ardReconnectAttempt > ardReconnectMaxAttempts) {
+                    ardReconnectAttempt = 0;
+                    ardReconnectCredentials = null;
+                    _origDisconnectFinished.call(UI, e);
+                    return;
+                }
+
+                // Backs off; longer after a session on a virtual display,
+                // which a Mac needs time to take down
+                const delay = reconnectDelay(ardReconnectAttempt, onVirtualDisplay);
+
+                // Show reconnecting UI
+                UI.connected = false;
+                UI.rfb = undefined;
+                document.getElementById('noVNC_transition_text').textContent =
+                    novncText('Reconnecting...');
+                UI.updateVisualState('reconnecting');
+
+                ardReconnectCallback = setTimeout(() => {
+                    ardReconnectCallback = null;
+                    if (ardInhibitReconnect) return;
+                    UI.connect(null, ardReconnectCredentials && ardReconnectCredentials.password);
+                }, delay);
+                return;
+            }
+
+            _origDisconnectFinished.call(UI, e);
+        };
+
+        // =============================================================
+        //  Cancel reconnect button
+        // =============================================================
+
+        document.getElementById('noVNC_cancel_reconnect_button')
+            .addEventListener('click', () => {
+                ardInhibitReconnect = true;
+                if (ardReconnectCallback) {
+                    clearTimeout(ardReconnectCallback);
+                    ardReconnectCallback = null;
+                }
+                ardReconnectAttempt = 0;
+                ardReconnectCredentials = null;
+                UI.updateVisualState('disconnected');
+                UI.openControlbar();
+                UI.openConnectPanel();
+            });
+        if (mirraHost) {
+            installWindowsUi(UI, readOnly, studioText);
+            UI.start({
+                settings: { defaults, mandatory },
+                language: upstreamLanguage,
+                pageTitle: t('互 · 高级共享'),
+                localePath: 'noVNC/app/locale/',
+                translationFallback: upstreamFallback,
+                translate: localizer => {
+                    // Only these bundled controls contain upstream static text. User
+                    // and session data are assigned after startup, outside this pass.
+                    for (const id of [
+                        'noVNC_control_bar', 'noVNC_connect_dlg', 'noVNC_verify_server_dlg',
+                        'noVNC_credentials_dlg', 'noVNC_ard_type_dlg', 'noVNC_transition',
+                        'noVNC_fallback_error',
+                    ]) localizer.translateDOM(document.getElementById(id));
+                    applyStaticTranslations();
+                },
+            });
+        }
+    </script>
+</head>
+
+<body>
+
+    <div id="noVNC_fallback_error" class="noVNC_center">
+        <div>
+            <div>noVNC encountered an error:</div>
+            <br>
+            <div id="noVNC_fallback_errormsg"></div>
+        </div>
+    </div>
+
+    <!-- noVNC control bar -->
+    <div id="noVNC_control_bar_anchor" class="noVNC_vcenter">
+
+        <div id="noVNC_control_bar">
+            <div id="noVNC_control_bar_handle" title="Hide/Show the control bar"><div></div></div>
+
+            <div class="noVNC_scroll">
+
+            <div id="noVNC_toolbar_logo_slot"></div>
+
+            <hr>
+
+            <!-- Remote user avatar -->
+            <div id="noVNC_ard_user_avatar" class="noVNC_button noVNC_hidden" title="">
+                <img id="noVNC_ard_user_avatar_img" alt="">
+            </div>
+
+            <!-- Drag/Pan the viewport -->
+            <input type="image" alt="Drag" src="noVNC/app/images/drag.svg"
+                id="noVNC_view_drag_button" class="noVNC_button noVNC_hidden"
+                title="Move/Drag viewport">
+
+            <!--noVNC touch device only buttons-->
+            <div id="noVNC_mobile_buttons">
+                <input type="image" alt="Keyboard" data-studio-alt="键盘" src="noVNC/app/images/keyboard.svg"
+                    id="noVNC_keyboard_button" class="noVNC_button" title="Show keyboard">
+            </div>
+
+            <!-- Extra manual keys -->
+            <input type="image" alt="Extra keys" src="noVNC/app/images/toggleextrakeys.svg"
+                id="noVNC_toggle_extra_keys_button" class="noVNC_button"
+                title="Show extra keys">
+            <div class="noVNC_vcenter">
+            <div id="noVNC_modifiers" class="noVNC_panel">
+                <input type="image" alt="Ctrl" src="noVNC/app/images/ctrl.svg"
+                    id="noVNC_toggle_ctrl_button" class="noVNC_button"
+                    title="Toggle Ctrl">
+                <input type="image" alt="Alt" src="noVNC/app/images/alt.svg"
+                    id="noVNC_toggle_alt_button" class="noVNC_button"
+                    title="Toggle Alt">
+                <input type="image" alt="Windows" src="noVNC/app/images/windows.svg"
+                    id="noVNC_toggle_windows_button" class="noVNC_button"
+                    title="Toggle Windows">
+                <input type="image" alt="Tab" src="noVNC/app/images/tab.svg"
+                    id="noVNC_send_tab_button" class="noVNC_button"
+                    title="Send Tab">
+                <input type="image" alt="Esc" src="noVNC/app/images/esc.svg"
+                    id="noVNC_send_esc_button" class="noVNC_button"
+                    title="Send Escape">
+                <input type="image" alt="Ctrl+Alt+Del" src="noVNC/app/images/ctrlaltdel.svg"
+                    id="noVNC_send_ctrl_alt_del_button" class="noVNC_button"
+                    title="Send Ctrl-Alt-Del">
+            </div>
+            </div>
+
+            <!-- Shutdown/Reboot -->
+            <input type="image" alt="Shutdown/Reboot" src="noVNC/app/images/power.svg"
+                id="noVNC_power_button" class="noVNC_button"
+                title="Shutdown/Reboot...">
+            <div class="noVNC_vcenter">
+            <div id="noVNC_power" class="noVNC_panel">
+                <div class="noVNC_heading">
+                    <img alt="" src="noVNC/app/images/power.svg"> Power
+                </div>
+                <input type="button" id="noVNC_shutdown_button" value="Shutdown">
+                <input type="button" id="noVNC_reboot_button" value="Reboot">
+                <input type="button" id="noVNC_reset_button" value="Reset">
+            </div>
+            </div>
+
+            <!-- Clipboard -->
+            <input type="image" alt="Clipboard" data-studio-alt="剪贴板" src="noVNC/app/images/clipboard.svg"
+                id="noVNC_clipboard_button" class="noVNC_button"
+                title="Clipboard" data-studio-title="剪贴板">
+            <div class="noVNC_vcenter">
+            <div id="noVNC_clipboard" class="noVNC_panel">
+                <div class="noVNC_heading">
+                    <img alt="" src="noVNC/app/images/clipboard.svg"> Clipboard
+                </div>
+                <p class="noVNC_subheading">
+                    Edit clipboard content in the textarea below.
+                </p>
+                <textarea id="noVNC_clipboard_text" rows=5></textarea>
+            </div>
+            </div>
+
+            <!-- ARD clipboard buttons (replace legacy panel on ARD connections) -->
+            <button id="noVNC_clipboard_sync_button" class="noVNC_button noVNC_icon_btn noVNC_hidden"
+                    disabled title="Toggle clipboard auto-sync" data-studio-title="切换剪贴板自动同步">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><g transform="translate(6.5,8.5) scale(0.458)" stroke-width="3.5"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></g>
+                </svg>
+            </button>
+            <button id="noVNC_clipboard_get_button" class="noVNC_button noVNC_icon_btn noVNC_hidden"
+                    disabled title="Get remote clipboard" data-studio-title="读取远程剪贴板">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/><path d="M16 4h2a2 2 0 0 1 2 2v4"/><path d="M21 14H11"/><path d="m15 10-4 4 4 4"/>
+                </svg>
+            </button>
+            <button id="noVNC_clipboard_send_button" class="noVNC_button noVNC_icon_btn noVNC_hidden"
+                    disabled title="Send local clipboard to remote" data-studio-title="发送本机剪贴板到 Mac">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M11 14h10"/><path d="M16 4h2a2 2 0 0 1 2 2v1.344"/><path d="m17 18 4-4-4-4"/><path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 1.793-1.113"/><rect x="8" y="2" width="8" height="4" rx="1"/>
+                </svg>
+            </button>
+
+            <!-- ARD curtain / screen lock -->
+            <button id="noVNC_curtain_button" class="noVNC_button noVNC_icon_btn noVNC_hidden"
+                    disabled title="Lock remote screen" data-studio-title="锁定远程屏幕">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>
+                </svg>
+            </button>
+            <div class="noVNC_vcenter">
+            <div id="noVNC_curtain_panel" class="noVNC_panel">
+                <div class="noVNC_heading" data-studio-text="锁定远程屏幕">
+                    <svg class="noVNC_heading_icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Lock Remote Screen
+                </div>
+                <p class="noVNC_subheading" data-studio-text="远程屏幕上显示的消息：">Message shown on the remote screen:</p>
+                <input type="text" id="noVNC_curtain_message"
+                       placeholder="Custom message..." data-studio-placeholder="自定义消息…">
+                <input type="button" id="noVNC_curtain_lock_button" value="Lock Screen" data-studio-value="锁屏">
+            </div>
+            </div>
+
+            <!-- ARD quality selector -->
+            <input type="image" alt="Image quality" data-studio-alt="画质" src="ard/images/quality.svg"
+                id="noVNC_quality_button" class="noVNC_button noVNC_hidden"
+                title="Image quality" data-studio-title="画质">
+            <div class="noVNC_vcenter">
+            <div id="noVNC_quality_panel" class="noVNC_panel">
+                <div id="noVNC_quality_wrap">
+                    <img src="ard/images/quality-high.svg" alt="High" data-studio-alt="高"
+                        class="noVNC_quality_icon">
+                    <div id="noVNC_quality_track">
+                        <div class="noVNC_quality_stop" data-preset="adaptive" data-hint="Adaptive · 24-bit, lossy (MVS)" data-studio-hint="自适应 · 24 位，有损 (MVS)"></div>
+                        <div class="noVNC_quality_stop" data-preset="millions" data-hint="Full Color · 24-bit, lossless" data-studio-hint="全彩 · 24 位，无损"></div>
+                        <div class="noVNC_quality_stop" data-preset="thousands" data-hint="Thousands · 16-bit color" data-studio-hint="数千色 · 16 位"></div>
+                        <div class="noVNC_quality_stop" data-preset="gray" data-hint="Grayscale · 16 grays" data-studio-hint="灰度 · 16 阶"></div>
+                        <div class="noVNC_quality_stop" data-preset="halftone" data-hint="Black &amp; White · 1-bit" data-studio-hint="黑白 · 1 位"></div>
+                    </div>
+                    <img src="ard/images/quality-low.svg" alt="Low" data-studio-alt="低"
+                        class="noVNC_quality_icon">
+                </div>
+            </div>
+            </div>
+
+            <!-- ARD sound (High Performance) -->
+            <button id="noVNC_audio_button" class="noVNC_button noVNC_icon_btn noVNC_hidden"
+                    title="Mute the Mac's sound" data-studio-title="静音 Mac 声音">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                    <path class="noVNC_audio_on" d="M15.5 8.5a5 5 0 0 1 0 7"/>
+                    <path class="noVNC_audio_on" d="M18.5 5.5a9 9 0 0 1 0 13"/>
+                    <path class="noVNC_audio_off" d="M22 9l-6 6"/>
+                    <path class="noVNC_audio_off" d="M16 9l6 6"/>
+                </svg>
+            </button>
+
+            <!-- ARD display selector -->
+            <button id="noVNC_display_button" class="noVNC_button noVNC_icon_btn noVNC_hidden"
+                    title="Displays" data-studio-title="显示器">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>
+                </svg>
+            </button>
+            <div class="noVNC_vcenter">
+            <div id="noVNC_display_panel" class="noVNC_panel">
+                <div class="noVNC_heading" data-studio-text="显示器">
+                    <svg class="noVNC_heading_icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>Displays
+                </div>
+                <div id="noVNC_display_list"></div>
+            </div>
+            </div>
+
+            <!-- Toggle fullscreen -->
+            <input type="image" alt="Full screen" src="noVNC/app/images/fullscreen.svg"
+                id="noVNC_fullscreen_button" class="noVNC_button noVNC_hidden"
+                title="Full screen">
+
+            <!-- Settings -->
+            <input type="image" alt="Settings" src="noVNC/app/images/settings.svg"
+                id="noVNC_settings_button" class="noVNC_button"
+                title="Settings">
+            <div class="noVNC_vcenter">
+            <div id="noVNC_settings" class="noVNC_panel">
+                <div class="noVNC_heading">
+                    <img alt="" src="noVNC/app/images/settings.svg"> Settings
+                </div>
+                <ul>
+                    <li>
+                        <label>
+                            <input id="noVNC_setting_shared" type="checkbox"
+                                   class="toggle">
+                            Shared mode
+                        </label>
+                    </li>
+                    <li>
+                        <label>
+                            <input id="noVNC_setting_view_only" type="checkbox"
+                                   class="toggle">
+                            View only
+                        </label>
+                    </li>
+                    <li id="noVNC_ard_exclusive_row" class="noVNC_hidden">
+                        <label data-studio-text="独占控制">
+                            <input id="noVNC_setting_exclusive_control" type="checkbox"
+                                   class="toggle">
+                            Exclusive control
+                        </label>
+                    </li>
+                    <li><hr></li>
+                    <li>
+                        <label>
+                            <input id="noVNC_setting_view_clip" type="checkbox"
+                                   class="toggle">
+                            Clip to window
+                        </label>
+                    </li>
+                    <li>
+                        <label for="noVNC_setting_resize">Scaling mode:</label>
+                        <select id="noVNC_setting_resize" name="vncResize">
+                            <option value="off" data-studio-text="无">None</option>
+                            <option value="scale" selected>Local scaling</option>
+                            <option value="remote">Remote resizing</option>
+                        </select>
+                    </li>
+                    <li><hr></li>
+                    <li>
+                        <label data-studio-text="自然滚动">
+                            <input id="noVNC_setting_natural_scrolling" type="checkbox"
+                                   class="toggle" checked>
+                            Natural scrolling
+                        </label>
+                    </li>
+                    <li><hr></li>
+                    <li>
+                        <div class="noVNC_expander">Advanced</div>
+                        <div><ul>
+                            <li>
+                                <label for="noVNC_setting_quality">Quality:</label>
+                                <input id="noVNC_setting_quality" type="range" min="0" max="9" value="6">
+                            </li>
+                            <li>
+                                <label for="noVNC_setting_compression">Compression level:</label>
+                                <input id="noVNC_setting_compression" type="range" min="0" max="9" value="2">
+                            </li>
+                            <li>
+                                <label for="noVNC_setting_ardEncryption" data-studio-text="ARD 加密：">ARD encryption:</label>
+                                <select id="noVNC_setting_ardEncryption" name="ardEncryption">
+                                    <option value="2" data-studio-text="完整加密（默认）">Full tunnel (default)</option>
+                                    <option value="1" data-studio-text="仅加密按键">Keystroke only</option>
+                                </select>
+                            </li>
+                            <li>
+                                <label data-studio-text="显示本机光标（高性能模式）">
+                                    <input id="noVNC_setting_ardHpShowLocalCursor" type="checkbox"
+                                           class="toggle">
+                                    Show local cursor (High Performance)
+                                </label>
+                            </li>
+                            <li><hr></li>
+                            <li>
+                                <label for="noVNC_setting_repeaterID">Repeater ID:</label>
+                                <input id="noVNC_setting_repeaterID" type="text" value="">
+                            </li>
+                            <li>
+                                <div class="noVNC_expander">WebSocket</div>
+                                <div><ul>
+                                    <li>
+                                        <label>
+                                            <input id="noVNC_setting_encrypt" type="checkbox"
+                                                   class="toggle">
+                                            Encrypt
+                                        </label>
+                                    </li>
+                                    <li>
+                                        <label for="noVNC_setting_host">Host:</label>
+                                        <input id="noVNC_setting_host">
+                                    </li>
+                                    <li>
+                                        <label for="noVNC_setting_port">Port:</label>
+                                        <input id="noVNC_setting_port" type="number">
+                                    </li>
+                                    <li>
+                                        <label for="noVNC_setting_path">Path:</label>
+                                        <input id="noVNC_setting_path" type="text" value="websockify">
+                                    </li>
+                                </ul></div>
+                            </li>
+                            <li><hr></li>
+                            <li>
+                                <label>
+                                    <input id="noVNC_setting_reconnect" type="checkbox"
+                                           class="toggle">
+                                    Automatic reconnect
+                                </label>
+                            </li>
+                            <li>
+                                <label for="noVNC_setting_reconnect_delay">Reconnect delay (ms):</label>
+                                <input id="noVNC_setting_reconnect_delay" type="number">
+                            </li>
+                            <li><hr></li>
+                            <li>
+                                <label>
+                                    <input id="noVNC_setting_show_dot" type="checkbox"
+                                           class="toggle">
+                                    Show dot when no cursor
+                                </label>
+                            </li>
+                            <li>
+                                <label data-studio-text="连接时保持本机屏幕常亮">
+                                    <input id="noVNC_setting_keep_device_awake" type="checkbox"
+                                            class="toggle">
+                                    Keep client display awake while connected
+                                </label>
+                            </li>
+                            <li><hr></li>
+                            <!-- Logging selection dropdown -->
+                            <li>
+                                <label>Logging:
+                                    <select id="noVNC_setting_logging" name="vncLogging">
+                                    </select>
+                                </label>
+                            </li>
+                        </ul></div>
+                    </li>
+                    <li class="noVNC_version_separator"><hr></li>
+                    <li class="noVNC_version_wrapper">
+                        <span>Version:</span>
+                        <span class="noVNC_version"></span>
+                    </li>
+                </ul>
+            </div>
+            </div>
+
+            <!-- ARD Connection Info -->
+            <input type="image" alt="Info" data-studio-alt="连接信息" src="noVNC/app/images/info.svg"
+                id="ard_info_button" class="noVNC_button"
+                title="Connection info" data-studio-title="连接信息">
+            <div class="noVNC_vcenter">
+            <div id="ard_info_panel" class="noVNC_panel">
+                <div class="noVNC_heading" data-studio-text="连接信息">
+                    <img alt="" src="noVNC/app/images/info.svg"> Connection Info
+                </div>
+                <table class="ard_info_table">
+                    <tr><td data-studio-text="服务器">Server</td><td id="ard_info_server">—</td></tr>
+                    <tr><td data-studio-text="分辨率">Resolution</td><td id="ard_info_resolution">—</td></tr>
+                    <tr><td data-studio-text="显示器">Displays</td><td id="ard_info_displays">—</td></tr>
+                    <tr><td data-studio-text="加密">Encryption</td><td id="ard_info_encryption">—</td></tr>
+                    <tr><td data-studio-text="质量">Quality</td><td id="ard_info_quality">—</td></tr>
+                    <tr id="ard_info_video_row" class="noVNC_hidden"><td data-studio-text="视频">Video</td><td id="ard_info_video">—</td></tr>
+                    <tr id="ard_info_audio_row" class="noVNC_hidden"><td data-studio-text="声音">Sound</td><td id="ard_info_audio">—</td></tr>
+                    <tr><td data-studio-text="模式">Mode</td><td id="ard_info_mode">—</td></tr>
+                    <tr><td data-studio-text="会话">Session</td><td id="ard_info_session">—</td></tr>
+                    <tr><td data-studio-text="远程用户">Remote User</td><td id="ard_info_user">—</td></tr>
+                    <tr><td data-studio-text="键盘">Keyboard</td><td id="ard_info_keyboard">—</td></tr>
+                    <tr><td data-studio-text="协议">Protocol</td><td id="ard_info_protocol">—</td></tr>
+                </table>
+            </div>
+            </div>
+
+            <!-- Connection controls -->
+            <input type="image" alt="Disconnect" data-studio-alt="断开连接" src="ard/images/disconnect.svg"
+                id="noVNC_disconnect_button" class="noVNC_button"
+                title="Disconnect" data-studio-title="断开连接">
+
+            </div>
+        </div>
+
+    </div> <!-- End of noVNC_control_bar -->
+
+    <div id="noVNC_hint_anchor" class="noVNC_vcenter">
+        <div id="noVNC_control_bar_hint">
+        </div>
+    </div>
+
+    <!-- Status dialog -->
+    <div id="noVNC_status"></div>
+
+    <!-- Connect button -->
+    <div class="noVNC_center">
+        <div id="noVNC_connect_dlg">
+            <p id="noVNC_connect_logo" class="noVNC_logo" translate="no"></p>
+            <div>
+                <button id="noVNC_connect_button"></button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Server key verification dialog -->
+    <div class="noVNC_center noVNC_connect_layer">
+    <div id="noVNC_verify_server_dlg" class="noVNC_panel"><form>
+        <div class="noVNC_heading">
+            Server identity
+        </div>
+        <div>
+            The server has provided the following identifying information:
+        </div>
+        <div id="noVNC_fingerprint_block">
+            Fingerprint:
+            <span id="noVNC_fingerprint"></span>
+        </div>
+        <div>
+            Please verify that the information is correct and press
+            "Approve". Otherwise press "Reject".
+        </div>
+        <div class="button_row">
+            <input id="noVNC_approve_server_button" type="submit" value="Approve">
+            <input id="noVNC_reject_server_button" type="button" value="Reject">
+        </div>
+    </form></div>
+    </div>
+
+    <!-- Password dialog -->
+    <div class="noVNC_center noVNC_connect_layer">
+    <div id="noVNC_credentials_dlg" class="noVNC_panel"><form>
+        <div class="noVNC_heading">
+            Credentials
+        </div>
+        <div id="noVNC_username_block">
+            <label for="noVNC_username_input">Username:</label>
+            <input id="noVNC_username_input">
+        </div>
+        <div id="noVNC_password_block">
+            <label for="noVNC_password_input">Password:</label>
+            <input id="noVNC_password_input" type="password">
+        </div>
+        <div class="button_row">
+            <input id="noVNC_credentials_button" type="submit" value="Send credentials">
+        </div>
+    </form></div>
+    </div>
+
+    <!-- ARD Session Choice Dialog -->
+    <div id="noVNC_ard_type_dlg" class="noVNC_panel">
+        <div class="noVNC_heading" data-studio-text="选择会话类型" style="display:flex;justify-content:space-between;align-items:center">
+            Choose Session Type
+            <a href="#" id="noVNC_ard_type_disconnect"
+                style="color:rgba(255,255,255,0.7);text-decoration:none;font-size:1.1em;
+                       line-height:1;padding:0 2px"
+                title="Disconnect" data-studio-title="断开连接">&times;</a>
+        </div>
+        <p class="noVNC_session_info" translate="no"></p>
+        <p class="noVNC_session_auth" translate="no" style="margin:0;font-size:0.85em;color:#666;text-align:right"></p>
+        <label class="noVNC_ard_type_row">
+            <input type="radio" name="ard_display" value="share">
+            <span><strong data-studio-text="共享 Mac 的屏幕">Share Display</strong>
+                <small data-studio-text="查看或操作 Mac 现有显示器上的桌面">See and control what is on the Mac's own screens</small></span>
+        </label>
+        <label class="noVNC_ard_type_row">
+            <input type="radio" name="ard_display" value="virtual">
+            <span><strong data-studio-text="专用虚拟显示器">Virtual Display</strong>
+                <small data-studio-text="由 Mac 为这次会话生成新的桌面">A display the Mac makes for this session</small></span>
+        </label>
+        <div id="noVNC_ard_type_quality">
+            <label class="noVNC_ard_type_row">
+                <input type="radio" name="ard_quality" value="highperf">
+                <span><strong data-studio-text="高性能模式">High Performance</strong>
+                    <small id="noVNC_ard_type_hp_note"></small></span>
+            </label>
+            <label class="noVNC_ard_type_row" id="noVNC_ard_type_resize_row"
+                   style="margin-left:1.6em">
+                <input type="checkbox" id="noVNC_ard_type_resize">
+                <span><strong data-studio-text="随窗口调整显示器">Resize to window</strong>
+                    <small data-studio-text="改变窗口大小时调整 Mac 的虚拟显示器">Display follows the window, sharp at any size</small></span>
+            </label>
+            <label class="noVNC_ard_type_row">
+                <input type="radio" name="ard_quality" value="standard">
+                <span><strong data-studio-text="标准模式">Standard</strong>
+                    <small data-studio-text="适合大多数网络环境">Works with most network conditions</small></span>
+            </label>
+        </div>
+        <div class="mirraDisplaySettings">
+            <label data-studio-text="显示比例">Scale
+                <select id="noVNC_ard_type_scale"><option value="1">1×</option><option value="2">2× (HiDPI)</option></select>
+            </label>
+            <label data-studio-text="视频格式">Codec
+                <select id="noVNC_ard_type_codec"><option value="auto" data-studio-text="自动">Auto</option><option value="h264">H.264</option><option value="hevc">HEVC</option></select>
+            </label>
+        </div>
+        <div class="button_row">
+            <button id="noVNC_ard_type_cancel" data-studio-text="断开连接">Disconnect</button>
+            <button id="noVNC_ard_type_continue" class="noVNC_submit" data-studio-text="继续">Continue</button>
+        </div>
+    </div>
+
+    <!-- Transition screens -->
+    <div id="noVNC_transition">
+        <div id="noVNC_transition_text"></div>
+        <div>
+        <input type="button" id="noVNC_cancel_reconnect_button" value="Cancel" data-studio-value="取消">
+        </div>
+        <div class="noVNC_spinner"></div>
+    </div>
+
+    <!-- This is where the RFB elements will attach -->
+    <div id="noVNC_container">
+        <textarea id="noVNC_keyboardinput" autocapitalize="off"
+            autocomplete="off" spellcheck="false" tabindex="-1"></textarea>
+    </div>
+
+    <audio id="noVNC_bell">
+        <source src="noVNC/app/sounds/bell.oga" type="audio/ogg">
+        <source src="noVNC/app/sounds/bell.mp3" type="audio/mpeg">
+    </audio>
+ </body>
+</html>

@@ -1,0 +1,854 @@
+use eframe::egui::{self, Align, Color32, Layout, Sense, Stroke, Ui, Vec2, vec2};
+use zeroize::Zeroize;
+
+use crate::i18n::{self, Language, t, tf};
+use crate::profiles::{Auth, Profile, ScreenMode};
+use crate::theme::{
+    self, ACCENT, APP, DANGER, GOOD, Glyph, HOVER, LINE, MUTED, RAIL, SURFACE, TEXT,
+};
+use crate::{App, Notice, Verification};
+
+#[derive(Default)]
+enum FormAction {
+    #[default]
+    None,
+    Connect,
+    Compatibility,
+    Cancel,
+    Wake,
+    Studio,
+}
+
+impl App {
+    pub fn home(&mut self, ctx: &egui::Context) {
+        let connecting = self.task.is_some() || self.retry_at.is_some();
+        let busy = connecting || self.verify.is_some() || self.studio.is_some();
+        self.home_commands(ctx, busy);
+        self.sidebar(ctx, busy);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(APP))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(30, 14))
+                            .show(ui, |ui| {
+                                self.connection_form(ui, ctx, busy, connecting);
+                            });
+                    });
+            });
+        if self.delete_confirmation {
+            let result = egui::Modal::new(egui::Id::new("delete-connection")).show(ctx, |ui| {
+                ui.set_width(340.0);
+                theme::heading(ui, t("删除连接配置？"), 19.0);
+                theme::hint(
+                    ui,
+                    tf("将删除「{}」及为它记住的密码。", &[&self.profile.title()]),
+                );
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let delete = theme::button(ui, t("删除配置"), true).clicked();
+                    let cancel = theme::button(ui, t("取消"), false).clicked();
+                    (delete, cancel)
+                })
+                .inner
+            });
+            if result.inner.0 {
+                self.delete_profile();
+            }
+            if result.inner.0 || result.inner.1 || result.should_close() {
+                self.delete_confirmation = false;
+            }
+        }
+    }
+
+    fn home_commands(&mut self, ctx: &egui::Context, busy: bool) {
+        egui::TopBottomPanel::top("home-commands")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(APP)
+                    .inner_margin(egui::Margin::symmetric(13, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let current = i18n::current();
+                    let mut language = current;
+                    let _language_control = egui::ComboBox::from_id_salt("app-language")
+                        .selected_text(t("语言"))
+                        .width(72.0)
+                        .show_ui(ui, |ui| {
+                            for choice in Language::ALL {
+                                ui.selectable_value(&mut language, choice, choice.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text(current.label());
+                    #[cfg(feature = "qa")]
+                    if let Some(qa) = &mut self.qa {
+                        qa.home_language_control(&_language_control, ui.clip_rect());
+                    }
+                    self.choose_language(ctx, language);
+                    let caption = if self.lock_enabled {
+                        t("已启用启动保护")
+                    } else {
+                        t("启动保护")
+                    };
+                    if ui
+                        .add_enabled_ui(!busy, |ui| theme::command(ui, Glyph::Lock, caption))
+                        .inner
+                        .on_hover_text(t("启动时通过 Windows Hello 验证身份"))
+                        .clicked()
+                    {
+                        self.verify(
+                            ctx,
+                            if self.lock_enabled {
+                                Verification::DisableAppLock
+                            } else {
+                                Verification::EnableAppLock
+                            },
+                        );
+                    }
+                    ui.with_layout(
+                        Layout::left_to_right(Align::Center).with_main_wrap(true),
+                        |ui| {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                if theme::command(ui, Glyph::Add, t("新建连接")).clicked() {
+                                    self.select_profile(Profile::default());
+                                }
+                                if ui
+                                    .add_enabled_ui(self.scanning.is_none(), |ui| {
+                                        theme::command(ui, Glyph::Search, t("查找设备"))
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    self.scan(ctx);
+                                }
+                                if theme::command(ui, Glyph::Save, t("保存配置")).clicked() {
+                                    self.save_profile();
+                                }
+                                theme::command_menu(ui, Glyph::More, "", |ui| {
+                                    let exists = !self.profile.id.is_empty();
+                                    if ui
+                                        .add_enabled(
+                                            exists,
+                                            egui::Button::new(t("创建桌面快捷方式")),
+                                        )
+                                        .clicked()
+                                    {
+                                        match ard_links::create_named_shortcut(
+                                            self.profile.title(),
+                                            &self.profile.id,
+                                        ) {
+                                            Ok(_) => {
+                                                self.inform(t("已在 Windows 桌面创建快捷方式。"))
+                                            }
+                                            Err(error) => {
+                                                self.fail(tf("无法创建桌面快捷方式。{}", &[&error]))
+                                            }
+                                        }
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            exists,
+                                            egui::Button::new(
+                                                egui::RichText::new(t("删除配置…")).color(DANGER),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.delete_confirmation = true;
+                                        ui.close();
+                                    }
+                                })
+                                .response
+                                .on_hover_text(t("连接操作"));
+                            });
+                        },
+                    );
+                });
+            });
+    }
+
+    fn sidebar(&mut self, ctx: &egui::Context, busy: bool) {
+        egui::SidePanel::left("saved-connections")
+            .exact_width(207.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(RAIL)
+                    .inner_margin(egui::Margin::symmetric(12, 17)),
+            )
+            .show(ctx, |ui| {
+                egui::TopBottomPanel::bottom("home-license-entry")
+                    .frame(egui::Frame::new().fill(RAIL))
+                    .show_separator_line(false)
+                    .show_inside(ui, |ui| {
+                        let entry = ui
+                            .add_enabled_ui(!busy, |ui| {
+                                theme::command(ui, Glyph::Info, t("开源许可"))
+                            })
+                            .inner;
+                        #[cfg(feature = "qa")]
+                        let show_longest = self
+                            .qa
+                            .as_mut()
+                            .is_some_and(|qa| qa.open_licenses(&entry, ui.clip_rect()));
+                        #[cfg(not(feature = "qa"))]
+                        let show_longest = false;
+                        if entry.clicked() || show_longest {
+                            self.licenses = Some(crate::licenses::Page::new(show_longest));
+                            ctx.request_repaint();
+                        }
+                    });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let known_device = self.discovered.iter().any(|device| {
+                            self.profile.host.eq_ignore_ascii_case(&device.host)
+                                || self
+                                    .profile
+                                    .host
+                                    .eq_ignore_ascii_case(device.hostname.trim_end_matches('.'))
+                        });
+                        if device_row(
+                            ui,
+                            t("手动连接"),
+                            "",
+                            self.profile.id.is_empty() && !known_device,
+                            !busy,
+                        )
+                        .clicked()
+                        {
+                            self.select_profile(Profile::default());
+                        }
+                        ui.add_space(17.0);
+                        section(ui, t("已保存"));
+                        if self.profiles.is_empty() {
+                            theme::hint(ui, t("暂无连接"));
+                        }
+                        let mut profile_selected = None;
+                        for profile in &self.profiles {
+                            let response = device_row(
+                                ui,
+                                profile.title(),
+                                &profile.host,
+                                profile.id == self.profile.id,
+                                !busy,
+                            );
+                            if response.clicked() {
+                                profile_selected =
+                                    Some((profile.clone(), response.double_clicked()));
+                            }
+                        }
+                        if let Some((profile, double)) = profile_selected {
+                            self.select_profile(profile);
+                            if double && !self.password.is_empty() {
+                                self.connect(ctx);
+                            }
+                        }
+                        ui.add_space(17.0);
+                        section(ui, t("局域网"));
+                        if self.scanning.is_some() {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                theme::hint(ui, t("正在查找…"));
+                            });
+                        } else if !self.discovery_message.is_empty() {
+                            theme::hint(ui, &self.discovery_message);
+                        } else if self.discovered.is_empty() {
+                            theme::hint(
+                                ui,
+                                if self.discovery_started {
+                                    t("未发现设备")
+                                } else {
+                                    t("选择「查找设备」开始")
+                                },
+                            );
+                        }
+                        let mut discovered_selected = None;
+                        for (index, device) in self.discovered.iter().enumerate() {
+                            let selected = self.profile.id.is_empty()
+                                && (self.profile.host.eq_ignore_ascii_case(&device.host)
+                                    || self.profile.host.eq_ignore_ascii_case(
+                                        device.hostname.trim_end_matches('.'),
+                                    ));
+                            if device_row(ui, &device.name, &device.host, selected, !busy).clicked()
+                            {
+                                discovered_selected = Some(index);
+                            }
+                        }
+                        if let Some(index) = discovered_selected {
+                            self.select_discovered(index);
+                        }
+                    });
+            });
+    }
+
+    fn connection_form(&mut self, ui: &mut Ui, ctx: &egui::Context, busy: bool, connecting: bool) {
+        ui.set_max_width(ui.available_width().min(655.0));
+        let heading = if self.profile.id.is_empty() {
+            t("连接到 Mac")
+        } else {
+            self.profile.title()
+        };
+        theme::heading(ui, heading, 29.0);
+        ui.add_space(9.0);
+        let mut action = FormAction::None;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add_enabled_ui(!busy, |ui| {
+                self.mode_picker(ui);
+                ui.add_space(8.0);
+                field_label(ui, t("Mac 地址"));
+                field(ui, &mut self.profile.host, t("IP 地址或主机名"), 255);
+                ui.add_space(5.0);
+                if self.profile.screen == ScreenMode::Original {
+                    ui.horizontal(|ui| {
+                        field_label(ui, t("登录方式"));
+                        ui.selectable_value(&mut self.profile.auth, Auth::Mac, t("Mac 账户"));
+                        ui.selectable_value(&mut self.profile.auth, Auth::Vnc, t("VNC 密码"));
+                    });
+                    ui.add_space(5.0);
+                }
+                if self.profile.auth == Auth::Mac {
+                    let available = ui.available_width();
+                    row(
+                        ui,
+                        t("账户"),
+                        t("密码"),
+                        ((available - 12.0) * 0.51).max(154.0),
+                        |ui| {
+                            field(ui, &mut self.profile.username, t("Mac 账户名称"), 256);
+                        },
+                        |ui| {
+                            if password_field(ui, &mut self.password, &mut self.password_visible) {
+                                self.credential_source = None;
+                            }
+                        },
+                    );
+                } else if password_field_labeled(ui, &mut self.password, &mut self.password_visible)
+                {
+                    self.credential_source = None;
+                }
+                ui.checkbox(&mut self.profile.remember, t("记住密码"));
+                if self.advanced {
+                    self.advanced_fields(ui, &mut action);
+                    ui.add_space(9.0);
+                }
+            });
+            ui.add_space(2.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if connecting {
+                    ui.spinner();
+                    let text = if self.retry_at.is_some() {
+                        tf("等待重连（{}/{}）", &[&self.retries, &crate::MAX_RETRIES])
+                    } else {
+                        tf("正在连接 {}", &[&self.label])
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(text).color(MUTED)).truncate());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::button(ui, t("取消"), false).clicked() {
+                            action = FormAction::Cancel;
+                        }
+                    });
+                } else if self.studio.is_some() {
+                    ui.spinner();
+                    theme::hint(ui, t("正在打开会话…"));
+                } else {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        let chevron = if self.advanced {
+                            Glyph::ChevronUp
+                        } else {
+                            Glyph::ChevronDown
+                        };
+                        if theme::command(ui, chevron, t("高级设置")).clicked() {
+                            self.advanced = !self.advanced;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let connect = theme::button(ui, t("连接"), true);
+                            #[cfg(feature = "qa")]
+                            if let Some(qa) = &mut self.qa {
+                                qa.home_connect_control(&connect, ui.clip_rect());
+                            }
+                            if connect.clicked() {
+                                action = FormAction::Connect;
+                            }
+                            if self.profile.screen == ScreenMode::Dynamic {
+                                if ui
+                                    .add(
+                                        egui::Button::new(t("兼容连接")).frame_when_inactive(false),
+                                    )
+                                    .on_hover_text(t("使用标准屏幕共享协议"))
+                                    .clicked()
+                                {
+                                    action = FormAction::Compatibility;
+                                }
+                            } else if theme::command(ui, Glyph::Folder, t("文件工具"))
+                                .on_hover_text(t("打开原屏会话的文件发送与接收工具"))
+                                .clicked()
+                            {
+                                action = FormAction::Studio;
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        if self
+            .credential_source
+            .as_ref()
+            .is_some_and(|source| !self.profile.matches_credential(source))
+        {
+            self.password.zeroize();
+            self.password_visible = false;
+            self.credential_source = None;
+            self.inform(t("连接地址或验证方式已更改，请重新输入密码。"));
+        }
+        if matches!(action, FormAction::None)
+            && !busy
+            && ctx.input(|input| input.key_pressed(egui::Key::Enter))
+            && !egui::Popup::is_any_open(ctx)
+            && !self.password.is_empty()
+        {
+            action = FormAction::Connect;
+        }
+        match action {
+            FormAction::None => {}
+            FormAction::Connect => self.connect(ctx),
+            FormAction::Compatibility => self.connect_native(ctx, true),
+            FormAction::Cancel => {
+                self.stop(ctx);
+                self.inform(t("连接已取消。"));
+            }
+            FormAction::Wake => self.wake_mac(ctx),
+            FormAction::Studio => self.launch_studio(ctx, false),
+        }
+        if let Some(status) = &self.status {
+            ui.add_space(12.0);
+            show_notice(ui, status);
+        }
+    }
+
+    fn mode_picker(&mut self, ui: &mut Ui) {
+        field_label(ui, t("显示方式"));
+        egui::Frame::new()
+            .fill(APP)
+            .corner_radius(6)
+            .inner_margin(3)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 3.0) / 2.0;
+                    for (value, label, description) in [
+                        (
+                            ScreenMode::Dynamic,
+                            t("随窗口创建虚拟屏"),
+                            t("高性能，匹配窗口像素"),
+                        ),
+                        (
+                            ScreenMode::Original,
+                            t("使用 Mac 原屏"),
+                            t("保持 Mac 分辨率"),
+                        ),
+                    ] {
+                        if mode_tile(ui, width, self.profile.screen == value, label, description)
+                            .clicked()
+                        {
+                            self.profile.screen = value;
+                            if value == ScreenMode::Dynamic {
+                                self.profile.auth = Auth::Mac;
+                            }
+                        }
+                    }
+                });
+            });
+        if self.profile.screen == ScreenMode::Dynamic {
+            ui.checkbox(&mut self.profile.fixed_4k, t("固定 4K 分辨率"))
+                .on_hover_text(t("使用 3840 × 2160，窗口缩放只影响显示比例。"));
+        }
+    }
+
+    fn advanced_fields(&mut self, ui: &mut Ui, action: &mut FormAction) {
+        ui.add_space(5.0);
+        row(
+            ui,
+            t("连接名称"),
+            t("端口"),
+            100.0,
+            |ui| {
+                field(ui, &mut self.profile.name, t("可选"), 80);
+            },
+            |ui| {
+                field(ui, &mut self.profile.port, "5900", 5);
+            },
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.profile.clipboard, t("同步剪贴板"));
+            ui.checkbox(&mut self.profile.reconnect, t("自动重连"));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.profile.mac_shortcuts, t("Ctrl 发送 ⌘"));
+            ui.checkbox(&mut self.profile.read_only, t("仅查看"));
+            ui.add_enabled_ui(self.profile.auth == Auth::Mac, |ui| {
+                if self.profile.screen == ScreenMode::Dynamic {
+                    ui.checkbox(&mut self.profile.virtual_display, t("兼容连接使用独立会话"))
+                        .on_hover_text(t("以标准协议请求 Mac 提供独立的登录会话。"));
+                }
+                ui.checkbox(&mut self.profile.reduced_color, t("降低色彩带宽"))
+                    .on_hover_text(t("在 Mac 支持时请求较低色深，以减少画面传输流量。"));
+            });
+        });
+        field_label(ui, t("备用地址"));
+        field(
+            ui,
+            &mut self.profile.fallback,
+            t("可选，主机名或地址:端口"),
+            320,
+        );
+        ui.checkbox(&mut self.profile.ssh, t("通过 SSH 隧道连接"));
+        if self.profile.ssh {
+            row(
+                ui,
+                t("SSH 主机"),
+                t("SSH 端口"),
+                100.0,
+                |ui| {
+                    field(ui, &mut self.profile.ssh_host, t("留空时使用主机地址"), 255);
+                },
+                |ui| {
+                    field(ui, &mut self.profile.ssh_port, "22", 5);
+                },
+            );
+            field_label(ui, t("SSH 用户"));
+            field(ui, &mut self.profile.ssh_user, t("远程登录的用户名"), 256);
+            field_label(ui, t("SSH 私钥"));
+            field(
+                ui,
+                &mut self.profile.ssh_identity,
+                t("可选，使用 OpenSSH 默认私钥或 ssh-agent"),
+                2048,
+            );
+            theme::hint(
+                ui,
+                t("使用 Windows OpenSSH 建立隧道，并保留已记录的 SSH 主机密钥。"),
+            );
+        }
+        field_label(ui, t("局域网唤醒"));
+        ui.horizontal(|ui| {
+            let available = (ui.available_width() - 115.0).max(170.0);
+            ui.allocate_ui_with_layout(
+                vec2(available, 33.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    field(
+                        ui,
+                        &mut self.profile.wake_mac,
+                        t("网卡 MAC 地址，例如 00:11:22:33:44:55"),
+                        32,
+                    );
+                },
+            );
+            let enabled = self.wake.is_none() && !self.profile.wake_mac.trim().is_empty();
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(if self.wake.is_some() {
+                        t("发送中…")
+                    } else {
+                        t("唤醒 Mac")
+                    }),
+                )
+                .clicked()
+            {
+                *action = FormAction::Wake;
+            }
+        });
+        if let Some(status) = &self.wake_status {
+            show_notice(ui, status);
+        }
+    }
+
+    pub fn locked_ui(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(APP))
+            .show(ctx, |_| {});
+        egui::Area::new(egui::Id::new("locked"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                theme::card().show(ui, |ui| {
+                    ui.set_width(359.0);
+                    theme::heading(ui, t("互已锁定"), 26.0);
+                    theme::hint(ui, t("使用 Windows Hello 验证身份，打开已保存的连接。"));
+                    ui.add_space(13.0);
+                    if ui
+                        .add_enabled_ui(self.verify.is_none(), |ui| {
+                            theme::button(ui, t("通过 Windows Hello 解锁"), true)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.verify(ctx, Verification::UnlockApp);
+                    }
+                    if let Some(status) = &self.status {
+                        ui.add_space(8.0);
+                        show_notice(ui, status);
+                    }
+                });
+            });
+    }
+
+    pub fn unlock_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm_type {
+            return;
+        }
+        if let Some(viewer) = &mut self.viewer {
+            viewer.prepare_dialog();
+        }
+        let dialog = egui::Modal::new(egui::Id::new("verified-type")).show(ctx, |ui| {
+            ui.set_width(350.0);
+            theme::heading(ui, t("在 Mac 上输入密码"), 20.0);
+            theme::hint(ui, t("先在 Mac 画面中选中密码输入框。通过 Windows Hello 后，互会把本次连接使用的 Mac 账户密码输入到当前焦点位置。"));
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let confirm = theme::button(ui, t("验证并输入"), true).clicked();
+                let cancel = theme::button(ui, t("取消"), false).clicked();
+                (confirm, cancel)
+            }).inner
+        });
+        if dialog.inner.0 {
+            self.verify(ctx, Verification::TypePassword);
+        }
+        if dialog.inner.0 || dialog.inner.1 || dialog.should_close() {
+            self.confirm_type = false;
+        }
+    }
+}
+
+fn mode_tile(
+    ui: &mut Ui,
+    width: f32,
+    active: bool,
+    label: &str,
+    description: &str,
+) -> egui::Response {
+    let wrap = (width - 34.0).max(1.0);
+    let title = ui.painter().layout(
+        label.to_owned(),
+        egui::FontId::proportional(14.0),
+        TEXT,
+        wrap,
+    );
+    let body = ui.painter().layout(
+        description.to_owned(),
+        egui::FontId::proportional(12.0),
+        MUTED,
+        wrap,
+    );
+    let text_height = title.size().y + 3.0 + body.size().y;
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, (text_height + 16.0).max(53.0)), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, active, label)
+    });
+    let fill = if active {
+        SURFACE
+    } else if response.hovered() {
+        HOVER
+    } else {
+        APP
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, 4, fill);
+    if active || response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            4,
+            Stroke::new(1.0_f32, if response.has_focus() { ACCENT } else { LINE }),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let text_top = rect.center().y - text_height / 2.0;
+    let radio = egui::pos2(rect.min.x + 15.0, text_top + 8.0);
+    painter.circle_stroke(
+        radio,
+        4.5,
+        Stroke::new(1.0_f32, if active { ACCENT } else { MUTED }),
+    );
+    if active {
+        painter.circle_filled(radio, 2.5, ACCENT);
+    }
+    let origin = egui::pos2(rect.min.x + 27.0, text_top);
+    let body_offset = title.size().y + 3.0;
+    painter.galley(origin, title, TEXT);
+    painter.galley(origin + vec2(0.0, body_offset), body, MUTED);
+    response
+}
+
+fn device_row(
+    ui: &mut Ui,
+    name: &str,
+    address: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let height = if address.is_empty() { 38.0 } else { 48.0 };
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), height),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, name)
+    });
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 5, HOVER);
+    }
+    if selected {
+        let mark =
+            egui::Rect::from_center_size(rect.left_center() + vec2(2.0, 0.0), vec2(3.0, 17.0));
+        ui.painter().rect_filled(mark, 2, ACCENT);
+    }
+    theme::draw_glyph(
+        ui,
+        Glyph::Monitor,
+        rect.left_center() + vec2(22.0, 0.0),
+        if selected { ACCENT } else { MUTED },
+    );
+    let painter = ui.painter().with_clip_rect(rect.shrink(5.0));
+    let offset = if address.is_empty() { 0.0 } else { -9.0 };
+    painter.text(
+        rect.left_center() + vec2(39.0, offset),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(14.0),
+        TEXT,
+    );
+    if !address.is_empty() {
+        painter.text(
+            rect.left_center() + vec2(39.0, 10.0),
+            egui::Align2::LEFT_CENTER,
+            address,
+            egui::FontId::proportional(12.0),
+            MUTED,
+        );
+    }
+    response
+}
+
+fn section(ui: &mut Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(13.0).strong().color(MUTED));
+}
+
+fn field_label(ui: &mut Ui, name: &str) {
+    ui.label(egui::RichText::new(name).color(TEXT).size(13.0).strong());
+}
+
+fn field(ui: &mut Ui, value: &mut String, hint: &str, max: usize) {
+    let response = ui.add_sized(
+        [ui.available_width(), 34.0],
+        egui::TextEdit::singleline(value)
+            .hint_text(egui::RichText::new(hint).color(MUTED))
+            .char_limit(max)
+            .margin(egui::Margin::symmetric(10, 6)),
+    );
+    underline(ui, &response);
+}
+
+fn underline(ui: &Ui, response: &egui::Response) {
+    let line = response.rect.shrink2(vec2(3.5, 0.8));
+    let stroke = if response.has_focus() {
+        Stroke::new(2.0_f32, ACCENT)
+    } else {
+        Stroke::new(1.0_f32, Color32::from_gray(172))
+    };
+    ui.painter()
+        .line_segment([line.left_bottom(), line.right_bottom()], stroke);
+}
+
+fn password_field_labeled(ui: &mut Ui, password: &mut String, visible: &mut bool) -> bool {
+    field_label(ui, t("VNC 密码"));
+    password_field(ui, password, visible)
+}
+
+fn password_field(ui: &mut Ui, password: &mut String, visible: &mut bool) -> bool {
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 46.0).max(80.0);
+        let response = ui.add_sized(
+            [width, 34.0],
+            egui::TextEdit::singleline(password)
+                .hint_text(egui::RichText::new(t("输入密码")).color(MUTED))
+                .margin(egui::Margin::symmetric(10, 6))
+                .password(!*visible)
+                .char_limit(512),
+        );
+        underline(ui, &response);
+        let glyph = if *visible { Glyph::EyeOff } else { Glyph::Eye };
+        if theme::command(ui, glyph, "")
+            .on_hover_text(if *visible {
+                t("隐藏密码")
+            } else {
+                t("显示密码")
+            })
+            .clicked()
+        {
+            *visible = !*visible;
+        }
+        response.changed()
+    })
+    .inner
+}
+
+fn row(
+    ui: &mut Ui,
+    left_label: &str,
+    right_label: &str,
+    right_width: f32,
+    left: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) {
+    ui.horizontal_top(|ui| {
+        let left_width =
+            (ui.available_width() - right_width - ui.spacing().item_spacing.x).max(105.0);
+        ui.allocate_ui_with_layout(vec2(left_width, 60.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(left_width);
+            field_label(ui, left_label);
+            left(ui);
+        });
+        ui.allocate_ui_with_layout(
+            vec2(right_width, 60.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_width(right_width);
+                field_label(ui, right_label);
+                right(ui);
+            },
+        );
+    });
+}
+
+fn show_notice(ui: &mut Ui, notice: &Notice) {
+    let accent = if notice.error { DANGER } else { GOOD };
+    let pale = if notice.error {
+        Color32::from_rgb(253, 239, 240)
+    } else {
+        Color32::from_rgb(231, 246, 240)
+    };
+    egui::Frame::new()
+        .fill(pale)
+        .corner_radius(7.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new(&notice.text).size(13.0).color(accent));
+        });
+}

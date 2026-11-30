@@ -1,0 +1,367 @@
+use std::net::Ipv6Addr;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::Duration;
+
+use crate::i18n::{connection_error, t, tf};
+use ard_core::{
+    Authentication, ConnectCancellation, ConnectionOptions, DesktopInfo, DisplayMode, Event,
+    FrameQuality, Session, SessionControl,
+};
+use ard_links::{SshConfig, Tunnel};
+use eframe::egui;
+use zeroize::Zeroizing;
+
+use crate::profiles::{Auth, Profile};
+
+#[derive(Clone)]
+pub struct Endpoint {
+    pub host: String,
+    pub port: u16,
+}
+
+impl Endpoint {
+    pub fn label(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+fn host(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    let address = value
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(value);
+    if address.is_empty()
+        || address.len() > 255
+        || address.starts_with('-')
+        || address
+            .contains(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '\\' | '@' | '[' | ']'))
+        || (address.contains(':') && !valid_ipv6(address))
+    {
+        Err(t("请输入有效的主机名或 IP 地址。").to_owned())
+    } else {
+        Ok(address.to_owned())
+    }
+}
+
+fn valid_ipv6(address: &str) -> bool {
+    match address.rsplit_once('%') {
+        Some((ip, scope)) => {
+            ip.parse::<Ipv6Addr>().is_ok() && scope.parse::<u32>().is_ok_and(|scope| scope != 0)
+        }
+        None => address.parse::<Ipv6Addr>().is_ok(),
+    }
+}
+
+fn port(value: &str) -> Result<u16, String> {
+    value
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&port| port != 0)
+        .ok_or_else(|| t("端口应在 1–65535 之间。").to_owned())
+}
+
+pub fn endpoint(profile: &Profile) -> Result<Endpoint, String> {
+    Ok(Endpoint {
+        host: host(&profile.host)?,
+        port: port(&profile.port)?,
+    })
+}
+
+fn parse_fallback(address: &str, default_port: u16) -> Result<Endpoint, String> {
+    let address = address.trim();
+    let with_port = if address.starts_with('[') {
+        address
+            .split_once("]:")
+            .map(|(host, port)| (&host[1..], port))
+    } else if address.bytes().filter(|&byte| byte == b':').count() == 1 {
+        address.split_once(':')
+    } else {
+        None
+    };
+    match with_port {
+        Some((address, number)) => Ok(Endpoint {
+            host: host(address)?,
+            port: port(number)?,
+        }),
+        None => Ok(Endpoint {
+            host: host(address)?,
+            port: default_port,
+        }),
+    }
+}
+
+pub fn ssh_config(profile: &Profile, endpoint: &Endpoint) -> Result<Option<SshConfig>, String> {
+    if !profile.ssh {
+        return Ok(None);
+    }
+    let user = profile.ssh_user.trim();
+    if user.is_empty() || user.contains(char::is_whitespace) {
+        return Err(t("请输入 SSH 登录用户名。").to_owned());
+    }
+    let host = if profile.ssh_host.trim().is_empty() {
+        endpoint.host.clone()
+    } else {
+        host(&profile.ssh_host)?
+    };
+    let identity = profile.ssh_identity.trim();
+    Ok(Some(SshConfig {
+        host,
+        port: port(&profile.ssh_port)?,
+        user: user.to_owned(),
+        identity: (!identity.is_empty()).then(|| PathBuf::from(identity)),
+        rfb_port: endpoint.port,
+    }))
+}
+
+pub struct Plan {
+    pub profile: Profile,
+    pub main: Endpoint,
+    fallback: Option<Endpoint>,
+    pub password: Zeroizing<String>,
+    pub discovered_endpoint: Option<Endpoint>,
+}
+
+impl Plan {
+    pub fn new(profile: &Profile, password: &str) -> Result<Self, String> {
+        let main = endpoint(profile)?;
+        let fallback = if profile.fallback.trim().is_empty() {
+            None
+        } else {
+            Some(parse_fallback(&profile.fallback, main.port)?)
+        };
+        ssh_config(profile, &main)?;
+        if profile.auth == Auth::Mac && profile.username.trim().is_empty() {
+            return Err(t("请输入 Mac 账户名称。").into());
+        }
+        if password.is_empty() {
+            return Err(t("请输入连接密码。").into());
+        }
+        Ok(Self {
+            profile: profile.clone(),
+            main,
+            fallback,
+            password: Zeroizing::new(password.to_owned()),
+            discovered_endpoint: None,
+        })
+    }
+
+    fn authentication(&self) -> Authentication {
+        match self.profile.auth {
+            Auth::Mac => Authentication::MacAccount {
+                username: self.profile.username.trim().to_owned(),
+                password: self.password.to_string(),
+            },
+            Auth::Vnc => Authentication::VncPassword(self.password.to_string()),
+        }
+    }
+}
+
+pub enum Update {
+    Attempting(String),
+    Connected(DesktopInfo, SessionControl),
+    Event(Event),
+    Ended {
+        reason: String,
+        established: bool,
+        retryable: bool,
+    },
+}
+
+pub struct Task {
+    cancel: ConnectCancellation,
+    pub updates: Receiver<Update>,
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Debug)]
+struct ConnectError {
+    message: String,
+    fallback: bool,
+}
+
+pub fn start(plan: &Plan, ctx: &egui::Context) -> std::io::Result<Task> {
+    let (sender, updates) = mpsc::sync_channel(64);
+    let cancel = ConnectCancellation::default();
+    let worker_cancel = cancel.clone();
+    let worker_plan = Plan {
+        profile: plan.profile.clone(),
+        main: plan.main.clone(),
+        fallback: plan.fallback.clone(),
+        password: plan.password.clone(),
+        discovered_endpoint: plan.discovered_endpoint.clone(),
+    };
+    let context = ctx.clone();
+    std::thread::Builder::new()
+        .name("perchdesk-session".into())
+        .spawn(move || {
+            run(worker_plan, worker_cancel, sender, context);
+        })?;
+    Ok(Task { cancel, updates })
+}
+
+fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egui::Context) {
+    let publish = |update| {
+        let sent = tx.send(update).is_ok();
+        if sent {
+            ctx.request_repaint();
+        }
+        sent
+    };
+    if !plan.profile.wake_mac.trim().is_empty() {
+        publish(Update::Attempting(tf(
+            "{}（唤醒 Mac）",
+            &[&plan.main.label()],
+        )));
+        if ard_links::wake(plan.profile.wake_mac.trim()).is_ok() {
+            for _ in 0..20 {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    let try_endpoint = |endpoint: &Endpoint| {
+        publish(Update::Attempting(endpoint.label()));
+        open(&plan, endpoint, &cancel)
+    };
+    let result = match try_endpoint(&plan.main) {
+        Err(error) if error.fallback => match &plan.fallback {
+            Some(fallback) => try_endpoint(fallback).map_err(|fallback_error| ConnectError {
+                message: format!(
+                    "{}\n{}",
+                    tf("主要地址：{}", &[&error.message]),
+                    tf("备用地址：{}", &[&fallback_error.message]),
+                ),
+                fallback: fallback_error.fallback,
+            }),
+            None => Err(error),
+        },
+        result => result,
+    };
+    let (session, _tunnel) = match result {
+        Ok(connection) => connection,
+        Err(error) => {
+            publish(Update::Ended {
+                reason: error.message,
+                established: false,
+                retryable: error.fallback,
+            });
+            return;
+        }
+    };
+    drop(plan);
+    if !publish(Update::Connected(session.info, session.control.clone())) {
+        session.control.disconnect();
+        return;
+    }
+    loop {
+        match session.events.recv_timeout(Duration::from_millis(250)) {
+            Ok(Event::Disconnected(reason)) => {
+                publish(Update::Ended {
+                    reason,
+                    established: true,
+                    retryable: true,
+                });
+                return;
+            }
+            Ok(event) => {
+                if !publish(Update::Event(event)) {
+                    session.control.disconnect();
+                    return;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.is_cancelled() {
+                    session.control.disconnect();
+                    return;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                publish(Update::Ended {
+                    reason: t("连接已关闭。").into(),
+                    established: true,
+                    retryable: true,
+                });
+                return;
+            }
+        }
+    }
+}
+
+fn open(
+    plan: &Plan,
+    endpoint: &Endpoint,
+    cancel: &ConnectCancellation,
+) -> Result<(Session, Option<Tunnel>), ConnectError> {
+    let ssh = ssh_config(&plan.profile, endpoint).map_err(|message| ConnectError {
+        message,
+        fallback: false,
+    })?;
+    if cancel.is_cancelled() {
+        return Err(ConnectError {
+            message: t("连接已取消。").into(),
+            fallback: false,
+        });
+    }
+    let tunnel = match ssh {
+        Some(ref config) => Some(Tunnel::open(config).map_err(|error| ConnectError {
+            message: tf("SSH 隧道无法打开。{}", &[&error]),
+            fallback: false,
+        })?),
+        None => None,
+    };
+    let (host, port) = match &tunnel {
+        Some(tunnel) => ("127.0.0.1".to_owned(), tunnel.port()),
+        None => {
+            let host = resolve_local(plan, endpoint);
+            (host, endpoint.port)
+        }
+    };
+    let options = ConnectionOptions {
+        host,
+        port,
+        auth: plan.authentication(),
+    };
+    let apple_mode = plan.profile.auth == Auth::Mac;
+    let display = if apple_mode && plan.profile.virtual_display {
+        DisplayMode::Virtual
+    } else {
+        DisplayMode::Shared
+    };
+    let force_reduced = plan.profile.reduced_color || tunnel.is_some();
+    ard_core::connect_with_quality_by_peer(options, cancel, display, |peer| {
+        if apple_mode && (force_reduced || ard_links::prefers_reduced_color(peer)) {
+            FrameQuality::ReducedColor
+        } else {
+            FrameQuality::FullColor
+        }
+    })
+    .map(|session| (session, tunnel))
+    .map_err(|error| ConnectError {
+        message: connection_error(&error),
+        fallback: error.allows_address_fallback(),
+    })
+}
+
+fn resolve_local(plan: &Plan, endpoint: &Endpoint) -> String {
+    if let Some(known) = &plan.discovered_endpoint
+        && endpoint.host == plan.main.host
+        && endpoint.port == known.port
+    {
+        return known.host.clone();
+    }
+    endpoint.host.clone()
+}

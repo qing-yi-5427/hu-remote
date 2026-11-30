@@ -1,0 +1,613 @@
+import AppKit
+import CoreGraphics
+import CoreText
+import Darwin
+import QuartzCore
+
+private struct OfficePanel {
+    let x: Int
+    let y: Int
+    let height: Int
+    let speed: Int
+    let raster: CGImage
+
+    func draw(in context: CGContext, tick: Int, ratio: CGFloat) {
+        let left = CGFloat(x) / ratio
+        let top = CGFloat(y) / ratio
+        let width = CGFloat(raster.width) / ratio
+        let span = CGFloat(raster.height) / ratio
+        let visibleHeight = CGFloat(height) / ratio
+        let offset = CGFloat(tick * speed % raster.height) / ratio
+        context.saveGState()
+        context.clip(to: CGRect(x: left, y: top, width: width, height: visibleHeight))
+        context.interpolationQuality = .none
+        context.translateBy(x: left, y: top - offset + span)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(raster, in: CGRect(x: 0, y: 0, width: width, height: span))
+        if offset + visibleHeight > span {
+            context.draw(raster, in: CGRect(x: 0, y: -span, width: width, height: span))
+        }
+        context.restoreGState()
+    }
+}
+
+private struct OfficeWorkspace {
+    private let panels: [OfficePanel]
+
+    init?(width: Int, height: Int) {
+        let left = 428, top = 192, margin = 24, gap = 20
+        let usableWidth = width - left - 236
+        let editorWidth = usableWidth * 3 / 5
+        let sideWidth = usableWidth - editorWidth - gap
+        let sideX = left + editorWidth + gap
+        let visibleHeight = height - top - margin
+        let consoleHeight = visibleHeight * 48 / 100
+        guard let code = Self.makeStrip(width: editorWidth, style: .code),
+              let console = Self.makeStrip(width: sideWidth, style: .console),
+              let report = Self.makeStrip(width: sideWidth, style: .report) else { return nil }
+        panels = [
+            OfficePanel(x: left, y: top, height: visibleHeight, speed: 3, raster: code),
+            OfficePanel(x: sideX, y: top, height: consoleHeight, speed: 5, raster: console),
+            OfficePanel(x: sideX, y: top + consoleHeight + gap,
+                        height: visibleHeight - consoleHeight - gap, speed: 2, raster: report),
+        ]
+    }
+
+    func draw(in context: CGContext, tick: Int, ratio: CGFloat) {
+        for panel in panels { panel.draw(in: context, tick: tick, ratio: ratio) }
+    }
+
+    private enum Style { case code, console, report }
+
+    private static func makeStrip(width: Int, style: Style) -> CGImage? {
+        let height = 3072
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        let base = CGColor(red: 0.07, green: 0.10, blue: 0.15, alpha: 1)
+        let alternate = CGColor(red: 0.11, green: 0.14, blue: 0.20, alpha: 1)
+        let text = CGColor(red: 0.86, green: 0.90, blue: 0.96, alpha: 1)
+        let dim = CGColor(red: 0.45, green: 0.54, blue: 0.67, alpha: 1)
+        let purple = CGColor(red: 0.77, green: 0.66, blue: 0.98, alpha: 1)
+        let teal = CGColor(red: 0.30, green: 0.86, blue: 0.74, alpha: 1)
+        let amber = CGColor(red: 1, green: 0.76, blue: 0.37, alpha: 1)
+        let font = CTFontCreateWithName("Menlo-Regular" as CFString, 23, nil)
+        context.textMatrix = .identity
+
+        // Rasterize all text and graphics before the timed draw loop.
+        func fill(_ color: CGColor, _ x: Int, _ y: Int, _ w: Int, _ h: Int) {
+            context.setFillColor(color)
+            context.fill(CGRect(x: x, y: height - y - h, width: w, height: h))
+        }
+        func line(_ value: String, _ x: Int, _ baseline: Int, _ color: CGColor) {
+            let attributed = NSAttributedString(string: value, attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): color,
+            ])
+            context.textPosition = CGPoint(x: x, y: height - baseline)
+            CTLineDraw(CTLineCreateWithAttributedString(attributed as CFAttributedString), context)
+        }
+        fill(base, 0, 0, width, height)
+
+        switch style {
+        case .code:
+            let sample = [
+                "// Synthetic editor fixture · graphics refresh queue",
+                "pub fn publish(source: &Frame, options: &Options) -> RenderResult {",
+                "    let mut dirty = Region::new(options.viewport);",
+                "    let timestamp = source.capture_time();",
+                "    for tile in source.updated_tiles() {",
+                "        let bounds = tile.bounds().intersect(options.viewport);",
+                "        if !bounds.is_empty() {",
+                "            dirty.include(bounds);",
+                "            source.copy_pixels(bounds, &mut target);",
+                "        }",
+                "    }",
+                "    let frame = Frame::from_pixels(target, dirty, timestamp);",
+                "    queue.publish(frame).map_err(RenderError::Queue)?;",
+                "    Ok(RenderResult::Presented)",
+                "}",
+                "",
+            ]
+            fill(alternate, 0, 0, 88, height)
+            for row in 0..<(height / 32) {
+                let item = row % sample.count
+                if row % 11 == 4 { fill(alternate, 88, row * 32, width - 88, 32) }
+                line(String(format: "%03d", row + 1), 22, row * 32 + 25, dim)
+                let color = item == 0 ? teal : [1, 4, 6, 13].contains(item) ? purple : text
+                line(sample[item], 113, row * 32 + 25, color)
+            }
+        case .console:
+            let steps = ["compile renderer", "queue input events", "process image patch",
+                         "cache text glyphs", "update data view", "render report sheet"]
+            for row in 0..<(height / 32) {
+                let step = steps[row % steps.count]
+                let section = row / steps.count + 1
+                let caption = String(format: "CASE-%03d  %5.1f ms  ", section, Double((row * 53) % 1780) / 10)
+                if row % steps.count == 0 { fill(alternate, 0, row * 32, width, 32) }
+                line(caption + step, 26, row * 32 + 25, text)
+                line(row % 17 == 0 ? "NOTE" : "PASS", width - 100, row * 32 + 25, row % 17 == 0 ? amber : teal)
+            }
+        case .report:
+            for section in 0..<6 {
+                let top = section * 512
+                fill(alternate, 18, top + 12, width - 36, 480)
+                line(String(format: "SYNTHETIC REPORT %02d · FRAME ACTIVITY", section + 1), 42, top + 49, text)
+                for row in 0..<5 { fill(dim, 48, top + 76 + row * 42, width - 96, 1) }
+                for (series, color) in [teal, purple, amber].enumerated() {
+                    context.setStrokeColor(color)
+                    context.setLineWidth(4)
+                    context.beginPath()
+                    for point in 0..<27 {
+                        let x = 48 + (width - 96) * point / 26
+                        let wave = (point * (31 + series * 26) + point * point * 3 + section * 37) % 157
+                        let y = height - top - 87 - wave
+                        let position = CGPoint(x: x, y: y)
+                        if point == 0 { context.move(to: position) } else { context.addLine(to: position) }
+                    }
+                    context.strokePath()
+                }
+                for row in 0..<6 {
+                    let y = top + 286 + row * 31
+                    line(String(format: "ROW %02d    RUN %03d    %4d events", row + 1, section * 6 + row + 1,
+                                401 + (section * 163 + row * 67) % 945), 49, y + 22, text)
+                    fill(teal, width - 296, y + 11, 81 + (section * 53 + row * 29) % 153, 9)
+                }
+            }
+        }
+        return context.makeImage()
+    }
+}
+
+private struct SmallTextTile {
+    static let x = 640, y = 320, width = 592, height = 336
+    let nonce: UInt64
+    let pixels: Data
+    let image: CGImage
+
+    init?() {
+        let width = Self.width, height = Self.height
+        let nonce = UInt64.random(in: UInt64.min...UInt64.max)
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(gray: 0, alpha: 1)
+        for y in [8, height - 16] {
+            context.fill(CGRect(x: 8, y: height - y - 8, width: 8, height: 8))
+            for bit in 0..<64 {
+                let one = nonce & (UInt64(1) << (63 - bit)) != 0
+                if one == (y == 8) {
+                    context.fill(CGRect(x: 40 + bit * 8, y: height - y - 8, width: 8, height: 8))
+                }
+            }
+        }
+
+        // Use the built-in macOS monospace font and draw a single reference raster.
+        let lines = ["fn parse_id(input: &[u8]) -> Option<u32> {",
+                     "    let id = 0x0f1; // l1I| o0O []{}() <>=!?",
+                     "    (input.len() > 2).then_some(id)"]
+        context.setShouldSmoothFonts(false)
+        context.textMatrix = .identity
+        for (group, size) in [9, 11, 13, 15].enumerated() {
+            let font = CTFontCreateWithName("Menlo-Regular" as CFString, CGFloat(size), nil)
+            guard (CTFontCopyPostScriptName(font) as String) == "Menlo-Regular" else { return nil }
+            for (row, text) in lines.enumerated() {
+                let baseline = 24 + group * 72 + 8 + size + row * (size + 4)
+                let attributed = NSAttributedString(string: text, attributes: [
+                    NSAttributedString.Key(kCTFontAttributeName as String): font,
+                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1),
+                ])
+                context.textPosition = CGPoint(x: 16, y: height - baseline)
+                CTLineDraw(CTLineCreateWithAttributedString(attributed as CFAttributedString), context)
+            }
+        }
+        guard let data = context.data, let raster = context.makeImage() else { return nil }
+        self.nonce = nonce
+        pixels = Data(bytes: data, count: width * height)
+        image = raster
+    }
+
+    func draw(in context: CGContext, ratio: CGFloat) {
+        let left = CGFloat(Self.x) / ratio, top = CGFloat(Self.y) / ratio
+        let width = CGFloat(Self.width) / ratio, height = CGFloat(Self.height) / ratio
+        context.saveGState()
+        context.interpolationQuality = .none
+        context.translateBy(x: left, y: top + height)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        context.restoreGState()
+    }
+
+    func reportReference() {
+        print("ARP_TEXT_REFERENCE \(String(format: "%016llx", nonce)) \(Self.x) \(Self.y) \(Self.width) \(Self.height) \(pixels.base64EncodedString())")
+        fflush(stdout)
+    }
+}
+
+@MainActor
+private final class InputWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if let view = contentView as? VisualFixture,
+           view.interceptOfficeInput(event) || view.interceptTestShortcut(event, route: "keyEquivalent") {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+private final class VisualFixture: NSView {
+    override var isFlipped: Bool { true }
+    private var started = CACurrentMediaTime()
+    private var tick = 0
+    private var drawn = 0
+    private let ratio: CGFloat
+    private let rowCode: CGPath
+    private let office: OfficeWorkspace?
+    private let smallText: SmallTextTile?
+    private let inputMode: Bool
+    private let activeOffice: Bool
+    private let officeNonce = Int(UInt16.random(in: 1...UInt16.max))
+    private var officeActions = 0, officeDraw = 0
+    private var officeArmedUntil: CFTimeInterval = 0
+    private var mouseCount = 0, keyCount = 0
+    private var clickX = -1, clickY = -1
+    private var modifiers = 0, modifierChanges = 0
+    private var armedUntil: CFTimeInterval = 0
+    private var shortcutCount = 0, shortcutModifiers = 0, shortcutDraw = 0
+    private var shortcutCharacter = "-", shortcutRoute = "-"
+    override var acceptsFirstResponder: Bool { inputMode || smallText != nil || activeOffice }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { inputMode }
+
+    private var isForegroundKeyWindow: Bool {
+        guard let window else { return false }
+        return NSApp.isActive && NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() &&
+            window.isVisible && window.isKeyWindow && NSApp.keyWindow === window &&
+            window.isOnActiveSpace && window.firstResponder === self
+    }
+
+    private var ownsKeyboard: Bool { inputMode && isForegroundKeyWindow }
+
+    private var ownsOfficeKeyboard: Bool {
+        guard activeOffice, isForegroundKeyWindow, let window, let display = window.screen,
+              display.frame == window.frame,
+              display.localizedName.localizedCaseInsensitiveContains("Screen Sharing Virtual Display"),
+              let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return session["CGSSessionScreenIsLocked"] as? Bool != true
+    }
+
+    func reportOffice(arm: Bool) {
+        let owner = ownsOfficeKeyboard
+        let now = CACurrentMediaTime()
+        if arm { officeArmedUntil = owner ? now + 0.60 : 0 }
+        print("ARP_OFFICE_ACTION \(owner ? 1 : 0) \(now < officeArmedUntil ? 1 : 0) \(officeNonce) \(officeActions) \(officeDraw)")
+        fflush(stdout)
+    }
+
+    func interceptOfficeInput(_ event: NSEvent) -> Bool {
+        guard activeOffice, event.type == .keyDown, event.keyCode == 0x5a else { return false } // F20
+        if ownsOfficeKeyboard, CACurrentMediaTime() < officeArmedUntil, !event.isARepeat,
+           modifierMask(event.modifierFlags) == 0 {
+            officeArmedUntil = 0
+            officeActions += 1
+            officeDraw = 0
+            needsDisplay = true
+        }
+        return true
+    }
+
+    func reportText(reference: Bool) {
+        let focused = isForegroundKeyWindow && window?.screen?.frame == window?.frame
+        if reference && focused, let smallText {
+            smallText.reportReference()
+        } else {
+            print("ARP_TEXT_FOCUS \(focused ? 1 : 0)")
+            fflush(stdout)
+        }
+    }
+
+    private func modifierMask(_ flags: NSEvent.ModifierFlags) -> Int {
+        (flags.contains(.command) ? 1 : 0) | (flags.contains(.control) ? 2 : 0) |
+            (flags.contains(.option) ? 4 : 0) | (flags.contains(.shift) ? 8 : 0)
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        guard ownsKeyboard else { return }
+        modifiers = modifierMask(event.modifierFlags)
+        modifierChanges += 1
+    }
+
+    func interceptTestShortcut(_ event: NSEvent, route: String) -> Bool {
+        let mask = modifierMask(event.modifierFlags)
+        guard inputMode, event.type == .keyDown, mask & 3 != 0 else { return false }
+        let character = event.charactersIgnoringModifiers?.lowercased()
+        // Also consume the ANSI C key if the input source reports a control character.
+        guard character == "c" || event.keyCode == 8 else { return false }
+        if ownsKeyboard, CACurrentMediaTime() < armedUntil, !event.isARepeat, shortcutCount == 0 {
+            armedUntil = 0
+            shortcutCount += 1
+            shortcutModifiers = mask
+            shortcutDraw = 0
+            shortcutCharacter = character == "c" ? "c" : "ansi-c"
+            shortcutRoute = route
+            needsDisplay = true
+        }
+        return true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard inputMode else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        clickX = Int((point.x * ratio).rounded())
+        clickY = Int((point.y * ratio).rounded())
+        mouseCount += 1
+        needsDisplay = true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if interceptOfficeInput(event) { return }
+        if interceptTestShortcut(event, route: "keyDown") { return }
+        guard inputMode, event.charactersIgnoringModifiers?.lowercased() == "q" else { return }
+        keyCount += 1
+        needsDisplay = true
+    }
+
+    func reportShortcut(arm: Bool) {
+        let owner = ownsKeyboard
+        let now = CACurrentMediaTime()
+        if arm { armedUntil = owner && (modifiers == 1 || modifiers == 2) && shortcutCount == 0 ? now + 0.65 : 0 }
+        print("ARP_SHORTCUT \(owner ? 1 : 0) \(now < armedUntil ? 1 : 0) \(modifiers) \(modifierChanges) \(shortcutCount) \(shortcutCharacter) \(shortcutModifiers) \(shortcutDraw) \(shortcutRoute)")
+        fflush(stdout)
+    }
+
+    func reportInput() {
+        print("ARP_INPUT \(window?.isKeyWindow == true ? 1 : 0) \(mouseCount) \(keyCount) \(clickX) \(clickY)")
+        fflush(stdout)
+    }
+    private let palette = [
+        NSColor(srgbRed: 0.89, green: 0.14, blue: 0.40, alpha: 1),
+        NSColor(srgbRed: 0.14, green: 0.82, blue: 0.48, alpha: 1),
+        NSColor(srgbRed: 0.97, green: 0.70, blue: 0.13, alpha: 1),
+        NSColor(srgbRed: 0.35, green: 0.17, blue: 0.88, alpha: 1),
+    ]
+
+    init(frame: NSRect, ratio: CGFloat, office: OfficeWorkspace?, smallText: SmallTextTile?,
+         inputMode: Bool, activeOffice: Bool) {
+        self.ratio = ratio
+        self.office = office
+        self.smallText = smallText
+        self.inputMode = inputMode
+        self.activeOffice = activeOffice
+        let rows = CGMutablePath()
+        let width = Int(frame.width * ratio), height = Int(frame.height * ratio)
+        for bit in 0..<12 {
+            var firstWhite: Int?
+            for y in 50...height {
+                let gray = y ^ (y >> 1)
+                if y < height && gray & (1 << bit) != 0 {
+                    if firstWhite == nil { firstWhite = y }
+                } else if let from = firstWhite {
+                    rows.addRect(CGRect(x: CGFloat(width - 216 + bit * 16) / ratio,
+                                        y: CGFloat(from) / ratio, width: 14 / ratio,
+                                        height: CGFloat(y - from) / ratio))
+                    firstWhite = nil
+                }
+            }
+        }
+        rowCode = rows
+        super.init(frame: frame)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    @objc func refresh() {
+        let next = Int((CACurrentMediaTime() - started) * 60)
+        if next > tick {
+            tick = next
+            needsDisplay = true
+        }
+    }
+
+    func report() {
+        let elapsed = Int((CACurrentMediaTime() - started) * 1000)
+        print("ARP_NATIVE_SOURCE \(elapsed) \(tick) \(drawn)")
+        fflush(stdout)
+    }
+
+    private func fill(_ color: NSColor, _ x: Int, _ y: Int, _ width: Int, _ height: Int) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        context.setFillColor(color.cgColor)
+        context.fill(CGRect(x: CGFloat(x) / ratio, y: CGFloat(y) / ratio,
+                            width: CGFloat(width) / ratio, height: CGFloat(height) / ratio))
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        drawn += 1
+        let pixelsWide = Int(bounds.width * ratio)
+        let pixelsHigh = Int(bounds.height * ratio)
+        fill(NSColor(srgbRed: 0.44, green: 0.31, blue: 0.57, alpha: 1), 0, 0, pixelsWide, pixelsHigh)
+        fill(NSColor(srgbRed: 0.98, green: 0.02, blue: 0.78, alpha: 1), 0, 0, pixelsWide, 32)
+        for (band, size) in [1, 2, 4, 8].enumerated() {
+            let left = 32 + band * 128
+            fill(.black, left, 64, 110, 100)
+            for x in stride(from: 0, to: 110, by: 2 * size) {
+                fill(.white, left + x, 64, min(size, 110 - x), 100)
+            }
+        }
+        if let office, let context = NSGraphicsContext.current?.cgContext {
+            office.draw(in: context, tick: tick, ratio: ratio)
+            if activeOffice {
+                let row = 192 + (officeActions % 8) * 32
+                fill(NSColor(srgbRed: 0.14, green: 0.82, blue: 0.96, alpha: 0.35), 448, row, 1660, 32)
+                fill(NSColor(srgbRed: 0.14, green: 0.82, blue: 0.96, alpha: 1), 448, row, 24, 32)
+                if officeActions > 0 && officeDraw == 0 { officeDraw = drawn }
+                for (column, word) in [officeNonce, officeActions, officeDraw].enumerated() {
+                    for bit in 0..<16 {
+                        fill(word & (1 << bit) == 0 ? .black : .white,
+                             600 + 24 * (16 * column + bit), 128, 24, 24)
+                    }
+                }
+            }
+        } else {
+            let block = 128
+            for x in stride(from: 0, to: pixelsWide, by: block) {
+                fill(palette[(tick + x / block) % palette.count], x, pixelsHigh * 2 / 3, block, pixelsHigh / 3)
+            }
+        }
+        for region in 0..<4 {
+            let top = region * 540
+            for bit in 0..<16 {
+                let x = 32 + bit * 21
+                fill(tick & (1 << bit) == 0 ? .black : .white, x, top + 230, 17, 31)
+                fill(drawn & (1 << bit) == 0 ? .black : .white, x, top + 268, 17, 31)
+            }
+        }
+        fill(.black, pixelsWide - 216, 50, 192, pixelsHigh - 50)
+        if let context = NSGraphicsContext.current?.cgContext {
+            context.setFillColor(NSColor.white.cgColor)
+            context.addPath(rowCode)
+            context.fillPath()
+            smallText?.draw(in: context, ratio: ratio)
+        }
+        if inputMode {
+            let word = 0xa5 | ((mouseCount & 15) << 8) | ((keyCount & 15) << 12)
+            for bit in 0..<16 {
+                fill(word & (1 << bit) == 0 ? .black : .white, 600 + 24 * bit, 80, 24, 24)
+            }
+            if shortcutCount > 0 && shortcutDraw == 0 { shortcutDraw = drawn }
+            let event = shortcutCount | (shortcutModifiers << 8) | (shortcutCharacter == "c" ? 1 << 12 : 0)
+            for (column, word) in [0xca4d, event, shortcutDraw].enumerated() {
+                for bit in 0..<16 {
+                    fill(word & (1 << bit) == 0 ? .black : .white, 600 + 24 * (16 * column + bit), 128, 24, 24)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+func runFixture() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let display = NSScreen.screens.first { screen in
+        screen.localizedName.localizedCaseInsensitiveContains("Screen Sharing Virtual Display")
+    }
+    guard let display else {
+        print("ARP_NATIVE_VIRTUAL_DISPLAY_MISSING \(NSScreen.screens.count)")
+        exit(3)
+    }
+
+    let screen = display.frame
+    let ratio = display.backingScaleFactor
+    let width = Int(screen.width * ratio)
+    let height = Int(screen.height * ratio)
+    guard width == 3840 && height == 2160 else {
+        print("ARP_NATIVE_VIRTUAL_DISPLAY_WRONG_SIZE \(width) \(height)")
+        exit(4)
+    }
+
+    // An optional workload name precedes the lifetime.
+    let arguments = CommandLine.arguments.dropFirst()
+    let activeOffice = arguments.dropLast().last == "active-office"
+    if activeOffice {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session["CGSSessionScreenIsLocked"] as? Bool != true else {
+            print("ARP_NATIVE_OFFICE_CACHE_SESSION_LOCKED")
+            exit(7)
+        }
+    }
+    let office: OfficeWorkspace?
+    if arguments.dropLast().last == "office" || activeOffice {
+        guard let cached = OfficeWorkspace(width: width, height: height) else {
+            print("ARP_NATIVE_OFFICE_CACHE_FAILED")
+            exit(5)
+        }
+        office = cached
+    } else {
+        office = nil
+    }
+
+    let inputMode = arguments.dropLast().last == "input"
+    let textMode = arguments.dropLast().last == "small-text"
+    let smallText = textMode ? SmallTextTile() : nil
+    if textMode && smallText == nil {
+        print("ARP_NATIVE_TEXT_CACHE_FAILED")
+        exit(6)
+    }
+    let activate = inputMode || textMode || activeOffice
+    let previous = activate ? NSWorkspace.shared.frontmostApplication : nil
+    let window = activate
+        ? InputWindow(contentRect: screen, styleMask: [.borderless], backing: .buffered, defer: false, screen: display)
+        : NSWindow(contentRect: screen, styleMask: [.borderless], backing: .buffered, defer: false, screen: display)
+    window.title = "ARP 60 Hz test"
+    window.hasShadow = false
+    window.ignoresMouseEvents = !inputMode
+    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    window.level = .statusBar
+    let view = VisualFixture(frame: NSRect(origin: .zero, size: screen.size), ratio: ratio,
+                             office: office, smallText: smallText, inputMode: inputMode,
+                             activeOffice: activeOffice)
+    window.contentView = view
+    window.setFrame(screen, display: true)
+    window.orderFrontRegardless()
+    if activate {
+        app.mainMenu = NSMenu()
+        app.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(view)
+    }
+    let timer = Timer(timeInterval: 1 / 60, target: view, selector: #selector(VisualFixture.refresh), userInfo: nil, repeats: true)
+    timer.tolerance = 0
+    RunLoop.main.add(timer, forMode: .common)
+
+    print("ARP_NATIVE_READY \(width) \(height)")
+    func reportGeometry() {
+        let id = CGWindowID(window.windowNumber)
+        let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first
+        let bounds = info?[kCGWindowBounds as String] as? [String: NSNumber] ?? [:]
+        let originX = bounds["X"]?.intValue ?? 0
+        let originY = bounds["Y"]?.intValue ?? 0
+        let actualWidth = bounds["Width"]?.intValue ?? 0
+        let actualHeight = bounds["Height"]?.intValue ?? 0
+        let number = window.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        let onScreen = (info?[kCGWindowIsOnscreen as String] as? Bool).map { $0 ? 1 : 0 } ?? -1
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        let locked = (session?["CGSSessionScreenIsLocked"] as? Bool).map { $0 ? 1 : 0 } ?? -1
+        print("ARP_NATIVE_GEOMETRY \(number?.intValue ?? -1) \(Int(id)) \(originX) \(originY) \(actualWidth) \(actualHeight) \(onScreen) \(locked) \(window.isOnActiveSpace ? 1 : 0)")
+        fflush(stdout)
+    }
+    reportGeometry()
+    @MainActor func finish() {
+        if activate && window.isKeyWindow { _ = previous?.activate(options: []) }
+        NSApplication.shared.terminate(nil)
+    }
+    DispatchQueue.global().async {
+        while let command = readLine(), command != "done" {
+            if command == "sample" {
+                DispatchQueue.main.async { view.report() }
+            } else if command == "geometry" {
+                DispatchQueue.main.async { reportGeometry() }
+            } else if command == "input" && inputMode {
+                DispatchQueue.main.async { view.reportInput() }
+            } else if inputMode && (command == "shortcut" || command == "shortcut-arm") {
+                DispatchQueue.main.async { view.reportShortcut(arm: command == "shortcut-arm") }
+            } else if activeOffice && (command == "office" || command == "office-arm") {
+                DispatchQueue.main.async { view.reportOffice(arm: command == "office-arm") }
+            } else if textMode && (command == "text-focus" || command == "text-reference") {
+                DispatchQueue.main.async { view.reportText(reference: command == "text-reference") }
+            }
+        }
+        DispatchQueue.main.async { finish() }
+    }
+    let lifetime = Double(arguments.last ?? "60") ?? 60
+    DispatchQueue.main.asyncAfter(deadline: .now() + lifetime) { finish() }
+    app.run()
+}
+
+MainActor.assumeIsolated { runFixture() }

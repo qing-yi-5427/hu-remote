@@ -1,0 +1,116 @@
+"""Build the Windows release and assemble allowlisted binary and source archives."""
+from __future__ import annotations
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "dist"
+APP = OUT / "互-Windows-x64"
+TARGET = "x86_64-pc-windows-msvc"
+
+
+def run(*args, output=False):
+    return subprocess.run(args, cwd=ROOT, check=True, stdout=subprocess.PIPE if output else None).stdout
+
+
+def archive(destination, entries):
+    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for path, member in sorted(entries, key=lambda e: str(e[1])):
+            z.write(path, str(member).replace("\\", "/"))
+
+
+def files(root):
+    excluded={"__pycache__","target",".git","node_modules"}
+    return (p for p in root.rglob("*") if p.is_file() and not excluded.intersection(p.parts)
+            and not p.name.endswith(".pyc"))
+
+
+def licenses(metadata):
+    texts = {}
+    listing = []
+    for pkg in sorted(metadata["packages"], key=lambda p:(p["name"],p["version"])):
+        if not pkg["source"]:
+            continue
+        folder = Path(pkg["manifest_path"]).parent
+        candidates = {p for p in folder.iterdir() if p.is_file() and p.name.upper().startswith(("LICENSE","LICENCE","COPYING","NOTICE","UNLICENSE"))}
+        if pkg.get("license_file"):
+            candidates.add(folder / pkg["license_file"])
+        if pkg["name"]=="openh264-sys2":
+            candidates.update((folder / "upstream").glob("LICENSE*"))
+        refs=[]
+        for p in sorted(candidates):
+            if not p.is_file():
+                continue
+            data=p.read_bytes()
+            digest=hashlib.sha256(data).hexdigest()[:16]
+            name="text/"+digest+".txt"
+            texts[name]=data
+            refs.append(name)
+        listing.append({"crate":pkg["name"],"version":pkg["version"],"license":pkg["license"],"repository":pkg["repository"],"notices":refs})
+    with zipfile.ZipFile(APP/"ThirdParty.zip","w",zipfile.ZIP_DEFLATED) as z:
+        z.writestr("crates.json",json.dumps(listing,ensure_ascii=False,indent=2))
+        z.write(ROOT/"vendor/viewer/licenses/catalog.json", "licenses/catalog.json")
+        z.write(ROOT/"vendor/viewer/ard/hp/h264.js", "vendor/viewer/ard/hp/h264.js")
+        z.writestr("viewer-origins.txt", (
+            "Advanced viewer: noVNC-ARD by peetinc, with local changes.\n"
+            "https://github.com/peetinc/noVNC-ARD/tree/d699293635083c9e0c30c8f9480993865653772a\n"
+            "The H.264 RTP fragmentation and Apple parameter-set routines in "
+            "vendor/viewer/ard/hp/h264.js are adapted from Mirra 0.21's disclosed "
+            "HpVideoAssembler.kt (MPL-2.0). The corresponding JavaScript is included here.\n"
+            "https://mirra.qust.me/en/licenses/\n"
+            "https://mirra.qust.me/licenses/HpVideoAssembler.kt\n"
+            "File and clipboard transfer code in vendor/viewer/ard/mirra-transfer.js "
+            "credits the MIT-licensed OpenScreens / rootshell-vnc interoperability reference.\n"
+            "https://github.com/burakgon/OpenScreens/tree/main/Vendor/rootshell-vnc\n"))
+        z.write(ROOT/"vendor/viewer/ard/mirra-transfer.js", "vendor/viewer/ard/mirra-transfer.js")
+        for name,data in texts.items():
+            z.writestr(name,data)
+        for p in [ROOT/"vendor/viewer/LICENSE",ROOT/"vendor/viewer/noVNC/LICENSE.txt",ROOT/"vendor/viewer/noVNC/AUTHORS",*(ROOT/"vendor/viewer/noVNC/docs").glob("LICENSE*"),*(ROOT/"vendor/viewer/noVNC/vendor").rglob("LICENSE*"),*(ROOT/"vendor/viewer/ard/hp/vendor/libav/sources").glob("*.tar.xz"),ROOT/"vendor/viewer/tools/build-libav.sh"]:
+            if p.is_file():
+                z.write(p,p.relative_to(ROOT))
+
+
+def main():
+    info=run("rustc","-vV",output=True).decode()
+    if f"host: {TARGET}" not in info:
+        raise SystemExit("This release script requires the Windows x64 MSVC host toolchain.")
+    run("cargo","build","--workspace","--release","--locked")
+    metadata=json.loads(run("cargo","metadata","--locked","--format-version","1","--filter-platform",TARGET,output=True))
+    APP.mkdir(parents=True,exist_ok=True)
+    included=[]
+    for filename, published_name in [("PerchDesk.exe","互.exe"), ("PerchDesk.exe","PerchDesk.exe"),
+                                     ("perchdesk-studio.exe","perchdesk-studio.exe")]:
+        dst=APP/published_name
+        shutil.copy2(Path(metadata["target_directory"])/"release"/filename,dst)
+        included.append(dst)
+    readme = APP / "README.md"
+    shutil.copy2(ROOT / "README.md", readme)
+    included.append(readme)
+    licenses(metadata);included.append(APP/"ThirdParty.zip")
+    binary=OUT/"互-Windows-x64.zip"
+    archive(binary,[(p,p.relative_to(APP)) for p in included])
+
+    sources=[ROOT/"Cargo.toml",ROOT/"Cargo.lock",ROOT/"README.md",ROOT/".gitignore"]
+    for d in ["crates","vendor","tools","design/selected"]:
+        sources.extend(files(ROOT/d))
+    for p in files(ROOT/"qa"):
+        if p.relative_to(ROOT/"qa").parts[0] in {"desktop","results"}:
+            continue
+        if p.suffix in {".py",".ps1",".rs",".toml",".lock",".js",".html",".swift",".m"}:
+            sources.append(p)
+    source=OUT/"互-源码.zip"
+    archive(source,[(p,p.relative_to(ROOT)) for p in sources])
+    aliases = (OUT/"PerchDesk-win-x64.zip", OUT/"PerchDesk-source.zip")
+    for artifact, alias in zip((binary,source),aliases):
+        shutil.copy2(artifact, alias)
+    sums="".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in (binary,source,*aliases))
+    (OUT/"SHA256SUMS.txt").write_text(sums,encoding="utf-8")
+    print(sums,end="")
+
+
+if __name__=="__main__":
+    main()

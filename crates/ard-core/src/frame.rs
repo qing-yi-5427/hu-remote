@@ -1,0 +1,673 @@
+use std::io::{self, Read};
+use std::time::Instant;
+
+use flate2::{Decompress, FlushDecompress, Status};
+
+use crate::FrameDecodeStats;
+use crate::wire::{ReadWire, invalid};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Rect {
+    pub(crate) fn read(reader: &mut impl Read) -> io::Result<Self> {
+        Ok(Self {
+            x: reader.u16()?,
+            y: reader.u16()?,
+            width: reader.u16()?,
+            height: reader.u16()?,
+        })
+    }
+
+    fn area(self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    fn right(self) -> usize {
+        self.x as usize + self.width as usize
+    }
+
+    fn bottom(self) -> usize {
+        self.y as usize + self.height as usize
+    }
+
+    fn intersect_or_touch(self, other: Self) -> bool {
+        (self.x as usize) <= other.right()
+            && (other.x as usize) <= self.right()
+            && (self.y as usize) <= other.bottom()
+            && (other.y as usize) <= self.bottom()
+    }
+
+    fn bbox(self, other: Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Self {
+            x,
+            y,
+            width: (self.right().max(other.right()) - x as usize) as u16,
+            height: (self.bottom().max(other.bottom()) - y as usize) as u16,
+        }
+    }
+}
+
+pub struct Frame {
+    pub width: u16,
+    pub height: u16,
+    pub bgra: Vec<u8>,
+    pub damage: Vec<Rect>,
+    pub(crate) generation: u64,
+}
+
+#[derive(Clone)]
+pub struct Cursor {
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub bgra: Vec<u8>,
+}
+
+impl Cursor {
+    pub(crate) fn hidden() -> Self {
+        Self {
+            hotspot_x: 0,
+            hotspot_y: 0,
+            width: 0,
+            height: 0,
+            bgra: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn add_damage(damage: &mut Vec<Rect>, mut rect: Rect) {
+    if damage.len() >= 32 {
+        rect = damage.drain(..).fold(rect, Rect::bbox);
+    } else {
+        damage.retain(|other| {
+            if rect.intersect_or_touch(*other) {
+                rect = rect.bbox(*other);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    damage.push(rect);
+}
+
+pub(crate) struct Pixels {
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) data: Vec<u8>,
+}
+
+impl Pixels {
+    pub(crate) fn new(width: u16, height: u16) -> io::Result<Self> {
+        let mut pixels = Self {
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+        };
+        if width != 0 || height != 0 {
+            pixels.resize(width, height)?;
+        }
+        Ok(pixels)
+    }
+
+    pub(crate) fn resize(&mut self, width: u16, height: u16) -> io::Result<bool> {
+        let count = width as usize * height as usize;
+        if width == 0 || height == 0 || width > 16_384 || height > 16_384 || count > 36_000_000 {
+            return Err(invalid("远端屏幕尺寸不受支持。"));
+        }
+        if self.width == width && self.height == height {
+            return Ok(false);
+        }
+        self.width = width;
+        self.height = height;
+        self.data.clear();
+        self.data.resize(count * 4, 0);
+        self.data[3..]
+            .iter_mut()
+            .step_by(4)
+            .for_each(|alpha| *alpha = 255);
+        Ok(true)
+    }
+
+    pub(crate) fn full(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    fn check(&self, rect: Rect) -> io::Result<()> {
+        if rect.width == 0
+            || rect.height == 0
+            || rect.right() > self.width as usize
+            || rect.bottom() > self.height as usize
+        {
+            return Err(invalid("收到超出屏幕边界的图像。"));
+        }
+        Ok(())
+    }
+
+    fn at(&self, x: u16, y: u16) -> usize {
+        (y as usize * self.width as usize + x as usize) * 4
+    }
+
+    pub(crate) fn copy_damage_to(&self, output: &mut [u8], rect: Rect) {
+        let row_bytes = rect.width as usize * 4;
+        for offset in 0..rect.height {
+            let start = self.at(rect.x, rect.y + offset);
+            output[start..start + row_bytes].copy_from_slice(&self.data[start..start + row_bytes]);
+        }
+    }
+
+    pub(crate) fn decode(
+        &mut self,
+        reader: &mut impl Read,
+        rect: Rect,
+        encoding: i32,
+        codecs: &mut Codecs,
+    ) -> io::Result<()> {
+        self.check(rect)?;
+        match encoding {
+            0 => self.raw(reader, rect)?,
+            1 => self.copy(reader, rect)?,
+            2 => self.rre(reader, rect)?,
+            5 => self.hextile(reader, rect)?,
+            6 | 16 | 1002 => {
+                let length = reader.u32()? as usize;
+                let limit = (1024 * 1024 + 8 * rect.area()).min(160 * 1024 * 1024);
+                if length == 0 || length > limit {
+                    return Err(invalid("压缩图像大小不受支持。"));
+                }
+                codecs.compressed.resize(length, 0);
+                reader.read_exact(&mut codecs.compressed)?;
+                let started = Instant::now();
+                let area = rect.area();
+                let tiles =
+                    (rect.width as usize).div_ceil(64) * (rect.height as usize).div_ceil(64);
+                let (inflater, maximum) = match encoding {
+                    6 => (&mut codecs.zlib, area * 4),
+                    1002 => (&mut codecs.reduced_color, area * 2),
+                    _ => (&mut codecs.zrle, area * 4 + tiles * 382),
+                };
+                inflater.expand(&codecs.compressed, maximum)?;
+                let mut plain = inflater.output();
+                match encoding {
+                    6 => self.raw(&mut plain, rect)?,
+                    1002 => self.rgb555(&mut plain, rect)?,
+                    _ => self.zrle(&mut plain, rect)?,
+                }
+                if !plain.is_empty() {
+                    return Err(invalid("解压后的图像包含多余数据。"));
+                }
+                codecs.stats.compressed_bytes += length as u64;
+                codecs.stats.decode_micros += started.elapsed().as_micros() as u64;
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Mac 发送了未协商的图像格式（{encoding}）。"),
+                ));
+            }
+        }
+        let count = match encoding {
+            0 => &mut codecs.stats.raw_rectangles,
+            6 => &mut codecs.stats.zlib_rectangles,
+            16 => &mut codecs.stats.zrle_rectangles,
+            1002 => &mut codecs.stats.reduced_color_rectangles,
+            _ => &mut codecs.stats.other_rectangles,
+        };
+        *count += 1;
+        codecs.stats.pixels += rect.area() as u64;
+        Ok(())
+    }
+
+    fn raw(&mut self, reader: &mut impl Read, rect: Rect) -> io::Result<()> {
+        let row_bytes = rect.width as usize * 4;
+        if rect.width == self.width {
+            let start = self.at(0, rect.y);
+            return read_bgrx(reader, &mut self.data[start..start + rect.area() * 4]);
+        }
+        for dy in 0..rect.height {
+            let start = self.at(rect.x, rect.y + dy);
+            read_bgrx(reader, &mut self.data[start..start + row_bytes])?;
+        }
+        Ok(())
+    }
+
+    fn rgb555(&mut self, source: &mut &[u8], rect: Rect) -> io::Result<()> {
+        let count = rect.area() * 2;
+        let bytes = source
+            .get(..count)
+            .ok_or_else(|| invalid("彩色图块的像素数据不完整。"))?;
+        *source = &source[count..];
+        let input_stride = rect.width as usize * 2;
+        for (dy, row) in bytes.chunks_exact(input_stride).enumerate() {
+            let start = self.at(rect.x, rect.y + dy as u16);
+            let out = &mut self.data[start..start + input_stride * 2];
+            for (&[high, low], pixel) in row
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0)
+            {
+                let word = u16::from_be_bytes([high, low]);
+                let expand = |part| ((part << 3) | (part >> 2)) as u8;
+                *pixel = [
+                    expand(word & 31),
+                    expand((word >> 5) & 31),
+                    expand((word >> 10) & 31),
+                    255,
+                ];
+            }
+        }
+        Ok(())
+    }
+
+    fn copy(&mut self, reader: &mut impl Read, rect: Rect) -> io::Result<()> {
+        let src = Rect {
+            x: reader.u16()?,
+            y: reader.u16()?,
+            ..rect
+        };
+        self.check(src)?;
+        let bottom_up = src.y < rect.y;
+        for i in 0..rect.height {
+            let row = if bottom_up { rect.height - 1 - i } else { i };
+            let start = self.at(src.x, src.y + row);
+            let dest = self.at(rect.x, rect.y + row);
+            self.data
+                .copy_within(start..start + rect.width as usize * 4, dest);
+        }
+        Ok(())
+    }
+
+    fn fill(&mut self, rect: Rect, color: [u8; 4]) {
+        let row_bytes = rect.width as usize * 4;
+        for dy in 0..rect.height {
+            let start = self.at(rect.x, rect.y + dy);
+            for pixel in self.data[start..start + row_bytes].as_chunks_mut::<4>().0 {
+                pixel.copy_from_slice(&color);
+            }
+        }
+    }
+
+    fn rre(&mut self, reader: &mut impl Read, rect: Rect) -> io::Result<()> {
+        let count = reader.u32()? as usize;
+        if count > rect.area() {
+            return Err(invalid("RRE 图块包含过多子区域。"));
+        }
+        self.fill(rect, full_color(reader)?);
+        for _ in 0..count {
+            let color = full_color(reader)?;
+            let mut sub = Rect::read(reader)?;
+            if sub.width == 0
+                || sub.height == 0
+                || sub.right() > rect.width as usize
+                || sub.bottom() > rect.height as usize
+            {
+                return Err(invalid("RRE 子区域超出边界。"));
+            }
+            sub.x += rect.x;
+            sub.y += rect.y;
+            self.fill(sub, color);
+        }
+        Ok(())
+    }
+
+    fn hextile(&mut self, reader: &mut impl Read, rect: Rect) -> io::Result<()> {
+        let mut bg = [0, 0, 0, 255];
+        let mut fg = bg;
+        for dy in (0..rect.height).step_by(16) {
+            for dx in (0..rect.width).step_by(16) {
+                let tile = Rect {
+                    x: rect.x + dx,
+                    y: rect.y + dy,
+                    width: (rect.width - dx).min(16),
+                    height: (rect.height - dy).min(16),
+                };
+                let flags = reader.u8()?;
+                if flags & !31 != 0 {
+                    return Err(invalid("无效的 Hextile 图块。"));
+                }
+                if flags & 1 != 0 {
+                    self.raw(reader, tile)?;
+                    continue;
+                }
+                if flags & 2 != 0 {
+                    bg = full_color(reader)?;
+                }
+                if flags & 4 != 0 {
+                    fg = full_color(reader)?;
+                }
+                self.fill(tile, bg);
+                if flags & 8 == 0 {
+                    continue;
+                }
+                for _ in 0..reader.u8()? {
+                    let color = if flags & 16 == 0 {
+                        fg
+                    } else {
+                        full_color(reader)?
+                    };
+                    let pos = reader.u8()? as u16;
+                    let extent = reader.u8()? as u16;
+                    let (x, y) = (pos >> 4, pos & 15);
+                    let (width, height) = ((extent >> 4) + 1, (extent & 15) + 1);
+                    if x + width > tile.width || y + height > tile.height {
+                        return Err(invalid("Hextile 子区域超出边界。"));
+                    }
+                    self.fill(
+                        Rect {
+                            x: tile.x + x,
+                            y: tile.y + y,
+                            width,
+                            height,
+                        },
+                        color,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn zrle(&mut self, reader: &mut &[u8], rect: Rect) -> io::Result<()> {
+        let mut palette = [[0; 4]; 127];
+        let mut tile = [0; 64 * 64 * 4];
+        for dy in (0..rect.height).step_by(64) {
+            for dx in (0..rect.width).step_by(64) {
+                let bounds = Rect {
+                    x: rect.x + dx,
+                    y: rect.y + dy,
+                    width: (rect.width - dx).min(64),
+                    height: (rect.height - dy).min(64),
+                };
+                let count = bounds.area();
+                let mode = reader.u8()?;
+                if mode == 0 {
+                    let (input, rest) = reader
+                        .split_at_checked(count * 3)
+                        .ok_or_else(|| invalid("ZRLE 原始图块的像素数据不完整。"))?;
+                    *reader = rest;
+                    let stride = bounds.width as usize * 3;
+                    for (dy, row) in input.chunks_exact(stride).enumerate() {
+                        let start = self.at(bounds.x, bounds.y + dy as u16);
+                        let output = &mut self.data[start..start + bounds.width as usize * 4];
+                        expand_bgr(row, output);
+                    }
+                    continue;
+                } else {
+                    let colors = (mode & 127) as usize;
+                    let rle = mode & 128 != 0;
+                    if (rle && colors == 1) || (!rle && colors > 16) {
+                        return Err(invalid("无效的 ZRLE 调色板。"));
+                    }
+                    for color in &mut palette[..colors] {
+                        *color = compact_color(reader)?;
+                    }
+                    if mode == 1 {
+                        self.fill(bounds, palette[0]);
+                        continue;
+                    }
+                    if rle {
+                        let mut pos = 0;
+                        while pos < count {
+                            let (color, repeated) = if colors == 0 {
+                                (compact_color(reader)?, true)
+                            } else {
+                                let index = reader.u8()?;
+                                (
+                                    palette_color(&palette[..colors], index & 127)?,
+                                    index & 128 != 0,
+                                )
+                            };
+                            let end = pos
+                                + if repeated {
+                                    run(reader, count - pos)?
+                                } else {
+                                    1
+                                };
+                            for pixel in tile[pos * 4..end * 4].as_chunks_mut::<4>().0 {
+                                pixel.copy_from_slice(&color);
+                            }
+                            pos = end;
+                        }
+                    } else {
+                        let bits = match colors {
+                            2 => 1,
+                            3..=4 => 2,
+                            _ => 4,
+                        };
+                        let mask = (1 << bits) - 1;
+                        for row in tile[..count * 4].chunks_exact_mut(bounds.width as usize * 4) {
+                            for group in row.chunks_mut(32 / bits) {
+                                let packed = reader.u8()?;
+                                for (index, pixel) in
+                                    group.as_chunks_mut::<4>().0.iter_mut().enumerate()
+                                {
+                                    let id = (packed >> (8 - bits * (index + 1))) & mask;
+                                    pixel.copy_from_slice(&palette_color(&palette[..colors], id)?);
+                                }
+                            }
+                        }
+                    }
+                }
+                for (dy, row) in tile[..count * 4]
+                    .chunks_exact(bounds.width as usize * 4)
+                    .enumerate()
+                {
+                    let start = self.at(bounds.x, bounds.y + dy as u16);
+                    self.data[start..start + row.len()].copy_from_slice(row);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_bgrx(reader: &mut impl Read, output: &mut [u8]) -> io::Result<()> {
+    reader.read_exact(output)?;
+    output[3..]
+        .iter_mut()
+        .step_by(4)
+        .for_each(|alpha| *alpha = 255);
+    Ok(())
+}
+
+fn expand_bgr(input: &[u8], output: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        // `expand_bgr_ssse3` checks the length of each unaligned vector load.
+        unsafe { expand_bgr_ssse3(input, output) };
+        return;
+    }
+    expand_bgr_scalar(input, output);
+}
+
+fn expand_bgr_scalar(input: &[u8], output: &mut [u8]) {
+    for (&[b, g, r], pixel) in input
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(output.as_chunks_mut::<4>().0)
+    {
+        *pixel = [b, g, r, 255];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn expand_bgr_ssse3(input: &[u8], output: &mut [u8]) {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_setr_epi8, _mm_shuffle_epi8,
+        _mm_storeu_si128,
+    };
+
+    let order = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
+    let alpha = _mm_set1_epi32(i32::from_le_bytes([0, 0, 0, 255]));
+    let groups = (input.len().saturating_sub(4) / 12).min(output.len() / 16);
+    for i in 0..groups {
+        // The source has four extra bytes for the wide load. The destination is exactly 16 bytes.
+        unsafe {
+            let rgb = _mm_loadu_si128(input.as_ptr().add(i * 12).cast());
+            let rgba = _mm_or_si128(_mm_shuffle_epi8(rgb, order), alpha);
+            _mm_storeu_si128(output.as_mut_ptr().add(i * 16).cast(), rgba);
+        }
+    }
+    expand_bgr_scalar(&input[groups * 12..], &mut output[groups * 16..]);
+}
+
+fn full_color(reader: &mut impl Read) -> io::Result<[u8; 4]> {
+    let mut color = reader.array::<4>()?;
+    color[3] = 255;
+    Ok(color)
+}
+
+fn compact_color(reader: &mut impl Read) -> io::Result<[u8; 4]> {
+    let [b, g, r] = reader.array::<3>()?;
+    Ok([b, g, r, 255])
+}
+
+fn palette_color(palette: &[[u8; 4]], index: u8) -> io::Result<[u8; 4]> {
+    palette
+        .get(index as usize)
+        .copied()
+        .ok_or_else(|| invalid("ZRLE 颜色索引无效。"))
+}
+
+fn run(reader: &mut impl Read, max: usize) -> io::Result<usize> {
+    let mut count = 1;
+    loop {
+        let delta = reader.u8()? as usize;
+        count += delta;
+        if count > max {
+            return Err(invalid("ZRLE 游程超出边界。"));
+        }
+        if delta < 255 {
+            return Ok(count);
+        }
+    }
+}
+
+pub(crate) struct Codecs {
+    compressed: Vec<u8>,
+    zrle: Inflate,
+    zlib: Inflate,
+    reduced_color: Inflate,
+    pub(crate) stats: FrameDecodeStats,
+}
+
+impl Codecs {
+    pub(crate) fn new() -> Self {
+        Self {
+            compressed: Vec::new(),
+            zrle: Inflate::new(),
+            zlib: Inflate::new(),
+            reduced_color: Inflate::new(),
+            stats: FrameDecodeStats::default(),
+        }
+    }
+}
+
+pub(crate) struct Inflate {
+    decoder: Decompress,
+    output: Vec<u8>,
+    written: usize,
+}
+
+impl Inflate {
+    pub(crate) fn new() -> Self {
+        Self {
+            decoder: Decompress::new(true),
+            output: Vec::new(),
+            written: 0,
+        }
+    }
+
+    pub(crate) fn output(&self) -> &[u8] {
+        &self.output[..self.written]
+    }
+
+    pub(crate) fn into_output(mut self) -> Vec<u8> {
+        self.output.truncate(self.written);
+        self.output
+    }
+
+    pub(crate) fn expand(&mut self, compressed: &[u8], max: usize) -> io::Result<()> {
+        self.written = 0;
+        let ceiling = max + 1;
+        let mut offset = 0;
+        let mut available = self.output.len().max(64 * 1024).min(ceiling);
+        loop {
+            if self.output.len() < available {
+                self.output
+                    .try_reserve(available - self.output.len())
+                    .map_err(io::Error::other)?;
+                self.output.resize(available, 0);
+            }
+            let input_before = self.decoder.total_in();
+            let output_before = self.decoder.total_out();
+            let status = self
+                .decoder
+                .decompress(
+                    &compressed[offset..],
+                    &mut self.output[self.written..available],
+                    FlushDecompress::Sync,
+                )
+                .map_err(|_| invalid("无法解压 Mac 发送的数据。"))?;
+            let consumed = (self.decoder.total_in() - input_before) as usize;
+            let produced = (self.decoder.total_out() - output_before) as usize;
+            offset += consumed;
+            self.written += produced;
+            if self.written > max {
+                return Err(invalid("Mac 发送的数据解压后超出允许的大小。"));
+            }
+            if status == Status::StreamEnd {
+                self.decoder.reset(true);
+                if offset != compressed.len() {
+                    return Err(invalid("压缩数据包含多余字节。"));
+                }
+                return Ok(());
+            }
+            if offset == compressed.len() && self.written < available {
+                return Ok(());
+            }
+            if consumed == 0 && produced == 0 {
+                return Err(invalid("Mac 发送了不完整的压缩数据。"));
+            }
+            if self.written == available {
+                available = (available * 2).min(ceiling);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgr_expansion_preserves_every_pixel_including_odd_tail_widths() {
+        for width in 0..=64 {
+            let input = (0..width * 3)
+                .map(|index| (index * 17) as u8)
+                .collect::<Vec<_>>();
+            let mut actual = vec![0; width * 4];
+            let mut expected = actual.clone();
+            expand_bgr(&input, &mut actual);
+            expand_bgr_scalar(&input, &mut expected);
+            assert_eq!(actual, expected, "width {width}");
+        }
+    }
+}

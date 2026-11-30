@@ -1,0 +1,310 @@
+/* noVNC-ARD: Custom styles (Layer 2+) */
+#noVNC_container.mirraAwaitingEncryption { visibility: hidden; }
+#mirraWinPanel { color: #edf4fb; background: #202a3b; border: 1px solid #52637a; border-radius: 12px; padding: 22px; width: min(90vw, 510px); font: 14px 'Segoe UI', sans-serif; }
+#mirraWinPanel::backdrop { background: rgb(0 0 0 / .56); }
+#mirraWinPanel h2 { margin: 0 0 15px; font-size: 19px; }
+#mirraWinPanel label { display: block; padding: 4px 0 12px; }
+#mirraWinPanel input, #mirraWinPanel textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 6px; padding: 7px; color: inherit; background: #172132; border: 1px solid #52637a; border-radius: 5px; font: inherit; }
+#mirraWinPanel button { margin: 3px 6px 3px 0; padding: 7px 10px; border: 1px solid #597796; border-radius: 5px; color: #edf4fb; background: #264867; font: inherit; cursor: pointer; }
+#mirraWinPanel button:disabled { opacity: .5; cursor: default; }
+#mirraWinPanel p[role=status] { overflow-wrap: anywhere; }
+#mirraWinPanel .mirraWinButtons { display: flex; gap: 3px; flex-wrap: wrap; }
+
+/* Hide exclusive control row when not connected */
+#noVNC_ard_exclusive_row.noVNC_hidden {
+    display: none !important;
+}
+
+/* ── ARD theme: monochrome branding ─────────────── */
+.noVNC_theme_ard {
+    --novnc-blue: rgb(130, 130, 130);
+    --novnc-darkblue: rgb(100, 100, 100);
+}
+.noVNC_theme_ard .noVNC_logo {
+    color: rgb(214, 214, 214);
+    text-shadow: 0.04em 0.04em 0 black;
+}
+.noVNC_theme_ard .noVNC_logo span {
+    color: rgb(145, 145, 145);
+}
+/* Solid "o" replacing Orbitron's cut glyph */
+.noVNC_logo_o {
+    display: inline-block;
+    position: relative;
+    width: 0.58em;
+    height: 0.62em;
+    background: rgb(145, 145, 145);
+    border-radius: 0.12em;
+    vertical-align: baseline;
+    margin-left: 0.05em;
+    box-shadow: 0.04em 0.04em 0 black;
+}
+.noVNC_logo_o img {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 69%;
+    height: 69%;
+}
+
+/* Session Select Dialog — centered overlay, above transition screen (z-index 50) */
+.noVNC_session_info {
+    margin: 1em 0;
+    max-width: 290px;
+}
+/* Session choice dialog */
+#noVNC_ard_type_dlg {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 100;
+    max-width: 360px;
+}
+#noVNC_ard_type_dlg.noVNC_open {
+    visibility: visible;
+    opacity: 1;
+    transform: translate(-50%, -50%);
+}
+.noVNC_ard_type_row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin: 12px 0;
+    text-align: left;
+    cursor: pointer;
+}
+.noVNC_ard_type_row input {
+    margin-top: 3px;
+    flex: none;
+}
+/* Let the text column shrink inside the flex row so long notes wrap. */
+.noVNC_ard_type_row > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.noVNC_ard_type_row small {
+    display: block;
+    color: #666;
+    font-size: 0.85em;
+    margin-top: 2px;
+}
+#noVNC_ard_type_quality {
+    margin-left: 26px;
+    padding-left: 12px;
+    border-left: 2px solid rgba(0, 0, 0, 0.12);
+}
+.noVNC_ard_type_off {
+    opacity: 0.45;
+}
+.noVNC_ard_type_off .noVNC_ard_type_row,
+label.noVNC_ard_type_off {
+    cursor: default;
+}
+#noVNC_ard_type_dlg .button_row {
+    justify-content: flex-end;
+    gap: 14px;
+}
+
+/* Sound button (High Performance) */
+#noVNC_audio_button .noVNC_audio_off { display: none; }
+#noVNC_audio_button.noVNC_muted .noVNC_audio_on { display: none; }
+#noVNC_audio_button.noVNC_muted .noVNC_audio_off { display: inline; }
+
+/* Remote User Avatar */
+#noVNC_ard_user_avatar {
+    padding: 4px;
+    overflow: hidden;
+}
+#noVNC_ard_user_avatar_img {
+    width: 25px;
+    height: 25px;
+    border-radius: 50%;
+    display: block;
+    margin: 0 auto;
+}
+
+/* ARD toolbar icon buttons (clipboard) */
+.noVNC_icon_btn {
+    background: none;
+    border: none;
+    cursor: pointer;
+    padding: 4px;
+    color: rgba(255, 255, 255, 0.8);
+    line-height: 0;
+}
+.noVNC_icon_btn svg {
+    width: 24px;
+    height: 24px;
+    display: block;
+}
+.noVNC_icon_btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+}
+#noVNC_clipboard_sync_button:not(.noVNC_selected):not(:disabled) {
+    opacity: 0.4;
+}
+.noVNC_icon_btn:not(:disabled):hover {
+    color: #fff;
+    opacity: 1;
+}
+
+/* ARD curtain panel */
+.noVNC_heading_icon {
+    width: 1em;
+    height: 1em;
+    vertical-align: middle;
+    margin-right: 0.3em;
+}
+#noVNC_curtain_message {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+/* Display selector (ARD, more than one display) */
+#noVNC_display_list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 8px;
+}
+.noVNC_display_option {
+    background: none;
+    border: none;
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.noVNC_display_option:hover {
+    background-color: rgba(128, 128, 128, 0.25);
+}
+.noVNC_display_option.noVNC_selected {
+    background-color: var(--novnc-blue);
+    color: white;
+}
+
+/* Quality selector (ARD quality presets) */
+#noVNC_quality_button.noVNC_hidden {
+    display: none !important;
+}
+#noVNC_quality_panel {
+    background-color: #313131;
+    border: none;
+    padding: 12px 10px;
+    /* the hover label sits outside the panel */
+    overflow: visible;
+}
+#noVNC_quality_wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+}
+.noVNC_quality_icon {
+    width: 30px;
+    height: 30px;
+    opacity: 0.7;
+}
+#noVNC_quality_track {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    height: 120px;
+    width: 36px;
+    padding: 6px 0;
+    position: relative;
+    touch-action: none;
+    user-select: none;
+    cursor: pointer;
+}
+/* Vertical rail connecting the stops */
+#noVNC_quality_track::before {
+    content: '';
+    position: absolute;
+    left: 50%;
+    top: 6px;
+    bottom: 6px;
+    width: 2px;
+    margin-left: -1px;
+    background: rgba(255, 255, 255, 0.2);
+    border-radius: 1px;
+}
+/* Each stop — visual tick mark (pointer events pass through to track) */
+.noVNC_quality_stop {
+    width: 36px;
+    height: 20px;
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+}
+.noVNC_quality_stop::after {
+    content: '';
+    width: 10px;
+    height: 2px;
+    background: rgba(255, 255, 255, 0.35);
+    border-radius: 1px;
+}
+/* Label for the stop under the pointer, shown outside the panel */
+.noVNC_quality_stop.noVNC_hint::before {
+    content: attr(data-hint);
+    position: absolute;
+    left: calc(100% + 18px);
+    top: 0;
+    padding: 0 8px;
+    line-height: 20px;
+    font-size: 12px;
+    white-space: nowrap;
+    color: #e0e0e0;
+    background-color: #313131;
+    border-radius: 4px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+.noVNC_right .noVNC_quality_stop.noVNC_hint::before {
+    left: auto;
+    right: calc(100% + 18px);
+}
+/* Active stop — pill-shaped indicator */
+.noVNC_quality_stop.noVNC_active::after {
+    width: 20px;
+    height: 4px;
+    background: #e0e0e0;
+    border-radius: 2px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+
+/* Connection Info Panel */
+#ard_info_panel {
+    width: max-content;
+    max-width: 350px;
+    padding: 10px;
+}
+
+.ard_info_table {
+    border-collapse: collapse;
+    font-size: 13px;
+    table-layout: fixed;
+    width: 100%;
+}
+
+.ard_info_table td {
+    padding: 3px 6px;
+    vertical-align: top;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ard_info_table td:first-child {
+    font-weight: bold;
+    color: #888;
+}

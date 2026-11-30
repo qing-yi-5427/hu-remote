@@ -1,0 +1,742 @@
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+
+use aes::Aes128;
+use aes::cipher::{Block, BlockDecrypt, KeyInit};
+use flate2::{Compression, write::ZlibEncoder};
+use zeroize::Zeroizing;
+
+use crate::frame::{Codecs, Inflate, Pixels, add_damage};
+use crate::session::Shared;
+use crate::wire::{Inbound, MAX_TEXT, Outbound, ReadWire, Tunnel, invalid};
+use crate::{Cursor, Error, Event, FrameQuality, Rect};
+
+const PIXEL_FORMAT: [u8; 20] = [
+    0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
+];
+const STANDARD_ENCODINGS: &[i32] = &[1, 16, 6, 5, 2, 0, -223, -224, -239];
+const APPLE_ENCODINGS: &[i32] = &[
+    16, 6, 0, 1, 5, 2, 1100, 1101, 1103, 1104, 1105, -223, -224, -239,
+];
+const ARD_ENCRYPTION_REQUEST: [u8; 12] = [0x12, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1];
+const ARD_ENCRYPTION_ACK: [u8; 8] = [0x12, 0, 0, 2, 0, 1, 0, 0];
+const PASTEBOARD_TEXT: &[u8] = b"public.utf8-plain-text";
+
+type TunnelMaterial = (Zeroizing<[u8; 16]>, Zeroizing<[u8; 16]>);
+
+fn send(writer: &Mutex<Outbound<impl Write>>, data: &[u8]) -> io::Result<()> {
+    writer.lock().unwrap().send(data)
+}
+
+fn full_request(width: u16, height: u16, incremental: bool) -> [u8; 10] {
+    let mut data = [3, u8::from(incremental), 0, 0, 0, 0, 0, 0, 0, 0];
+    data[6..8].copy_from_slice(&width.to_be_bytes());
+    data[8..10].copy_from_slice(&height.to_be_bytes());
+    data
+}
+
+fn auto_update(width: u16, height: u16) -> [u8; 16] {
+    let mut data = [9, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    data[12..14].copy_from_slice(&width.to_be_bytes());
+    data[14..16].copy_from_slice(&height.to_be_bytes());
+    data
+}
+
+fn request_update(
+    writer: &Mutex<Outbound<impl Write>>,
+    width: u16,
+    height: u16,
+    native: bool,
+) -> io::Result<()> {
+    if width > 0 && height > 0 {
+        let mut outbound = writer.lock().unwrap();
+        outbound.send(&full_request(width, height, false))?;
+        if native {
+            outbound.send(&auto_update(width, height))?;
+        }
+    }
+    Ok(())
+}
+
+fn set_encodings(encodings: &[i32]) -> Vec<u8> {
+    let mut data = vec![2, 0];
+    data.extend_from_slice(&(encodings.len() as u16).to_be_bytes());
+    for encoding in encodings {
+        data.extend_from_slice(&encoding.to_be_bytes());
+    }
+    data
+}
+
+pub(crate) fn setup(
+    shared: &Shared,
+    writer: &Mutex<Outbound<impl Write>>,
+    width: u16,
+    height: u16,
+    quality: FrameQuality,
+) -> io::Result<()> {
+    if shared.native {
+        let mut viewer = [0; 66];
+        viewer[..10].copy_from_slice(&[0x21, 0, 0, 62, 0, 1, 0, 0, 0, 2]);
+        viewer[13] = 6;
+        viewer[17] = 1;
+        viewer[25] = 15;
+        viewer[34..45].copy_from_slice(&[0xb0, 0, 0x0c, 0x03, 0x90, 0, 0, 0, 0, 0, 0x40]);
+        let encodings = if quality == FrameQuality::ReducedColor {
+            let mut list = vec![1002];
+            list.extend_from_slice(APPLE_ENCODINGS);
+            set_encodings(&list)
+        } else {
+            set_encodings(APPLE_ENCODINGS)
+        };
+        send(writer, &viewer)?;
+        send(writer, &[0x0a, 0, 0, 1])?;
+        send(writer, &[0x0d, 1, 0, 0, 0, 0, 0, 0])?;
+        send(writer, &clipboard_sync(false))?;
+        send(writer, &encodings)?;
+        send(writer, &PIXEL_FORMAT)?;
+        send(writer, &encodings)?;
+        send(writer, &ARD_ENCRYPTION_REQUEST)?;
+    } else {
+        send(writer, &PIXEL_FORMAT)?;
+        send(writer, &set_encodings(STANDARD_ENCODINGS))?;
+    }
+    request_update(writer, width, height, shared.native)
+}
+
+pub(crate) enum Input {
+    Pointer {
+        x: u16,
+        y: u16,
+        buttons: u8,
+    },
+    Key {
+        keysym: u32,
+        pressed: bool,
+    },
+    Scroll {
+        x: u16,
+        y: u16,
+        delta_x: i16,
+        delta_y: i16,
+    },
+    TypeText(Zeroizing<String>),
+    Clipboard(Zeroizing<String>),
+    ClipboardSync {
+        enabled: bool,
+        caller_requests: bool,
+    },
+    RequestClipboard,
+    Refresh,
+}
+
+impl Input {
+    pub(crate) fn send(
+        self,
+        writer: &Mutex<Outbound<impl Write>>,
+        shared: &Shared,
+        buttons: &mut u8,
+    ) -> Result<(), Error> {
+        let (width, height) = shared.dimensions();
+        match self {
+            Self::Pointer {
+                x,
+                y,
+                buttons: mask,
+            } if width > 0 && height > 0 => {
+                let mask = if shared.native {
+                    (mask & !6) | (mask & 2) << 1 | (mask & 4) >> 1
+                } else {
+                    mask
+                };
+                *buttons = mask;
+                send(writer, &pointer(x.min(width - 1), y.min(height - 1), mask))?;
+            }
+            Self::Pointer { .. } => (),
+            Self::Key { keysym, pressed } => {
+                send(writer, &key_event(keysym, pressed))?;
+            }
+            Self::TypeText(text) => {
+                let mut data = Zeroizing::new(Vec::with_capacity(text.len() * 16));
+                let mut chars = text.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    if ch == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    let symbol = match ch {
+                        '\r' | '\n' => 0xff0d,
+                        '\t' => 0xff09,
+                        ch if ch.is_control() => continue,
+                        ch if ch <= '\u{ff}' => ch as u32,
+                        ch => 0x01000000 | ch as u32,
+                    };
+                    data.extend_from_slice(&key_event(symbol, true));
+                    data.extend_from_slice(&key_event(symbol, false));
+                }
+                send(writer, &data)?;
+            }
+            Self::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } if width > 0 && height > 0 => {
+                let (x, y) = (x.min(width - 1), y.min(height - 1));
+                if shared.native {
+                    send(writer, &scroll(x, y, delta_x, -delta_y))?;
+                } else {
+                    let mut writer = writer.lock().unwrap();
+                    for (amount, negative, positive) in [(delta_y, 16, 8), (delta_x, 32, 64)] {
+                        let wheel = if amount >= 0 { positive } else { negative };
+                        for _ in 0..amount.unsigned_abs() {
+                            writer.send(&pointer(x, y, *buttons | wheel))?;
+                            writer.send(&pointer(x, y, *buttons))?;
+                        }
+                    }
+                }
+            }
+            Self::Scroll { .. } => (),
+            Self::Clipboard(text) => {
+                if shared.native {
+                    send(
+                        writer,
+                        &native_clipboard(shared.clipboard_id.load(Ordering::Acquire), &text)?,
+                    )?;
+                } else {
+                    let mut data = Zeroizing::new(vec![6, 0, 0, 0]);
+                    data.extend_from_slice(&(text.chars().count() as u32).to_be_bytes());
+                    data.extend(text.chars().map(|ch| ch as u8));
+                    send(writer, &data)?;
+                }
+            }
+            Self::RequestClipboard => send(
+                writer,
+                &clipboard_request(shared.clipboard_id.load(Ordering::Acquire)),
+            )?,
+            Self::ClipboardSync {
+                enabled,
+                caller_requests,
+            } => {
+                shared
+                    .clipboard_caller_requests
+                    .store(caller_requests, Ordering::Release);
+                shared.clipboard_sync.store(enabled, Ordering::Release);
+                send(writer, &clipboard_sync(enabled))?;
+            }
+            Self::Refresh => request_update(writer, width, height, shared.native)?,
+        }
+        Ok(())
+    }
+}
+
+fn pointer(x: u16, y: u16, mask: u8) -> [u8; 6] {
+    let [x1, x2] = x.to_be_bytes();
+    let [y1, y2] = y.to_be_bytes();
+    [5, mask, x1, x2, y1, y2]
+}
+
+fn key_event(keysym: u32, pressed: bool) -> [u8; 8] {
+    let [a, b, c, d] = keysym.to_be_bytes();
+    [4, u8::from(pressed), 0, 0, a, b, c, d]
+}
+
+fn scroll(x: u16, y: u16, dx: i16, dy: i16) -> [u8; 94] {
+    let mut data = [0; 94];
+    data[..8].copy_from_slice(&[0x17, 0, 0, 32, 0, 2, 0, 8]);
+    data[8..12].copy_from_slice(&f32::from(dx).to_be_bytes());
+    data[12..16].copy_from_slice(&f32::from(dy).to_be_bytes());
+    data[23] = 1;
+    data[32..34].copy_from_slice(&x.to_be_bytes());
+    data[34..36].copy_from_slice(&y.to_be_bytes());
+    data[36..44].copy_from_slice(&[0x17, 0, 0, 54, 0, 1, 0, 11]);
+    data[44..46].copy_from_slice(&dx.to_be_bytes());
+    data[46..48].copy_from_slice(&dy.to_be_bytes());
+    data[50..54].copy_from_slice(&(i32::from(dx) << 16).to_be_bytes());
+    data[54..58].copy_from_slice(&(i32::from(dy) << 16).to_be_bytes());
+    data[62..66].copy_from_slice(&(i32::from(dx) * 45).to_be_bytes());
+    data[66..70].copy_from_slice(&(i32::from(dy) * 45).to_be_bytes());
+    data[90..92].copy_from_slice(&x.to_be_bytes());
+    data[92..94].copy_from_slice(&y.to_be_bytes());
+    data
+}
+
+fn clipboard_request(id: u32) -> [u8; 8] {
+    let [a, b, c, d] = id.to_be_bytes();
+    [0x0b, 0, 0, 0, a, b, c, d]
+}
+
+fn clipboard_sync(enabled: bool) -> [u8; 8] {
+    [0x15, 0, 0, u8::from(enabled), 0, 0, 0, 0]
+}
+
+fn native_clipboard(id: u32, text: &str) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut board = Zeroizing::new(Vec::with_capacity(20 + PASTEBOARD_TEXT.len() + text.len()));
+    board.extend_from_slice(&1_u32.to_be_bytes());
+    board.extend_from_slice(&(PASTEBOARD_TEXT.len() as u32).to_be_bytes());
+    board.extend_from_slice(PASTEBOARD_TEXT);
+    board.extend_from_slice(&[0; 8]);
+    board.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    board.extend_from_slice(text.as_bytes());
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(&board)?;
+    let payload = Zeroizing::new(encoder.finish()?);
+    let mut message = Zeroizing::new(vec![0x1f, 0, 0, 0]);
+    message.extend_from_slice(&id.to_be_bytes());
+    message.extend_from_slice(&(board.len() as u32).to_be_bytes());
+    message.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    message.extend_from_slice(&payload);
+    Ok(message)
+}
+
+fn parse_pasteboard(mut value: &[u8]) -> io::Result<Option<String>> {
+    let types = value.u32()?;
+    for _ in 0..types {
+        let name_len = value.u32()? as usize;
+        let name = value
+            .get(..name_len)
+            .ok_or_else(|| invalid("Mac 剪贴板格式无效。"))?;
+        value = &value[name_len..];
+        value.skip(4)?;
+        let properties = value.u32()?;
+        for _ in 0..properties {
+            let key = value.u32()? as usize;
+            value.skip(key)?;
+            let data = value.u32()? as usize;
+            value.skip(data)?;
+        }
+        let length = value.u32()? as usize;
+        if name == PASTEBOARD_TEXT {
+            let text = value
+                .get(..length)
+                .ok_or_else(|| invalid("Mac 剪贴板格式无效。"))?;
+            return Ok(Some(String::from_utf8_lossy(text).into_owned()));
+        }
+        value.skip(length)?;
+    }
+    Ok(None)
+}
+
+pub(crate) struct Protocol {
+    pixels: Pixels,
+    codecs: Codecs,
+    auth_key: Option<Zeroizing<[u8; 16]>>,
+    cursor_cache: VecDeque<(u32, Cursor)>,
+    cursor: Option<Cursor>,
+    system_cursor: Option<u8>,
+    cursor_visible: bool,
+    damage: Vec<Rect>,
+}
+
+impl Protocol {
+    pub(crate) fn new(
+        width: u16,
+        height: u16,
+        auth_key: Option<Zeroizing<[u8; 16]>>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            pixels: Pixels::new(width, height)?,
+            codecs: Codecs::new(),
+            auth_key,
+            cursor_cache: VecDeque::new(),
+            cursor: None,
+            system_cursor: None,
+            cursor_visible: true,
+            damage: Vec::new(),
+        })
+    }
+
+    pub(crate) fn read_message(
+        &mut self,
+        reader: &mut Inbound<impl Read>,
+        writer: &Mutex<Outbound<impl Write>>,
+        shared: &Shared,
+    ) -> Result<(), Error> {
+        let kind = reader.u8()?;
+        match kind {
+            0 => self.update(reader, writer, shared)?,
+            1 => {
+                reader.skip(3)?;
+                let count = reader.u16()? as usize;
+                reader.skip(count * 6)?;
+            }
+            2 => shared.send_event(Event::Bell),
+            3 => {
+                reader.skip(3)?;
+                let data = reader.text()?;
+                if !shared.native || reader.tunnel.is_some() {
+                    shared.send_event(Event::Clipboard(data.into_iter().map(char::from).collect()));
+                }
+            }
+            4 | 7 if shared.native => (),
+            0x14 if shared.native => self.state_change(reader, writer, shared)?,
+            0x1f if shared.native => self.receive_clipboard(reader, shared)?,
+            0x1e | 0x20 | 0x22 if shared.native => skip_transfer(reader, kind)?,
+            0x51 if shared.native => {
+                if self.display_info2(reader, 0, 0)? {
+                    shared.set_dimensions(self.pixels.width, self.pixels.height);
+                }
+                request_update(writer, self.pixels.width, self.pixels.height, true)?;
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("不支持的远端消息（{kind}）。"),
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        reader: &mut Inbound<impl Read>,
+        writer: &Mutex<Outbound<impl Write>>,
+        shared: &Shared,
+    ) -> io::Result<()> {
+        reader.skip(1)?;
+        let count = reader.u16()? as usize;
+        let mut area = 0usize;
+        let mut refresh = false;
+        let mut encryption = None;
+        for i in 0..count {
+            if i >= 16_384 {
+                return Err(invalid("单帧包含过多更新区域。"));
+            }
+            let rect = Rect::read(reader)?;
+            let encoding = reader.u32()? as i32;
+            match encoding {
+                -224 => break,
+                -223 => refresh |= self.resize(rect.width, rect.height)?,
+                -239 => self.rich_cursor(reader, rect, shared)?,
+                1100 if shared.native => (),
+                1101 if shared.native => {
+                    let (width, height, count, _) =
+                        (reader.u16()?, reader.u16()?, reader.u16()?, reader.u16()?);
+                    reader.skip(count as usize * 28)?;
+                    refresh |= self.resize(width, height)?;
+                }
+                1102 if shared.native => {
+                    let name_len = reader.u16()? as usize;
+                    reader.skip(name_len)?;
+                    let image_len = reader.u32()? as usize;
+                    if image_len > MAX_TEXT {
+                        return Err(invalid("Mac 用户信息超过允许的大小。"));
+                    }
+                    reader.skip(4 + image_len)?;
+                }
+                1103 if shared.native => {
+                    if encryption.is_some() || reader.tunnel.is_some() {
+                        return Err(invalid("Mac 重复协商会话加密。"));
+                    }
+                    encryption = Some(self.decrypt_transport(receiver_material(reader)?)?);
+                }
+                1104 if shared.native => self.alpha_cursor(reader, rect, shared)?,
+                1105 if shared.native => {
+                    self.display_info2(reader, rect.width, rect.height)?;
+                    refresh = true;
+                }
+                1107 | 1109 if shared.native => {
+                    let size = reader.u16()? as usize;
+                    reader.skip(size)?;
+                }
+                _ => {
+                    area += rect.width as usize * rect.height as usize;
+                    if area > 180_000_000 {
+                        return Err(invalid("单帧更新过大。"));
+                    }
+                    self.pixels
+                        .decode(reader, rect, encoding, &mut self.codecs)?;
+                    add_damage(&mut self.damage, rect);
+                }
+            }
+        }
+        if let Some((key, iv)) = encryption {
+            let mut outbound = writer.lock().unwrap();
+            outbound.send(&ARD_ENCRYPTION_ACK)?;
+            outbound.tunnel = Some(Tunnel::new(&key, *iv));
+            reader.tunnel = Some(Tunnel::new(&key, *iv));
+            self.publish_cursor(shared);
+        }
+        shared.set_dimensions(self.pixels.width, self.pixels.height);
+        if self.codecs.stats.pixels != 0 {
+            shared.record_framebuffer(std::mem::take(&mut self.codecs.stats));
+        }
+        if !shared.native || reader.tunnel.is_some() {
+            shared.publish(&self.pixels, std::mem::take(&mut self.damage));
+        }
+        if refresh {
+            request_update(writer, self.pixels.width, self.pixels.height, shared.native)?;
+        } else if !shared.native {
+            send(
+                writer,
+                &full_request(self.pixels.width, self.pixels.height, true),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn resize(&mut self, width: u16, height: u16) -> io::Result<bool> {
+        if width == 0 && height == 0 {
+            return Ok(false);
+        }
+        if self.pixels.resize(width, height)? {
+            self.damage.clear();
+            self.damage.push(self.pixels.full());
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn display_info2(
+        &mut self,
+        reader: &mut impl Read,
+        width: u16,
+        height: u16,
+    ) -> io::Result<bool> {
+        let size = reader.u16()? as usize;
+        let content = reader.read_bytes(size, u16::MAX as usize)?;
+        if size < 20 {
+            return Err(invalid("Mac 显示器信息不完整。"));
+        }
+        let raw_width = u16::from_be_bytes([content[6], content[7]]);
+        let raw_height = u16::from_be_bytes([content[8], content[9]]);
+        let (width, height) = if width > 0 && height > 0 {
+            (width, height)
+        } else {
+            (raw_width, raw_height)
+        };
+        self.resize(width, height)
+    }
+
+    fn decrypt_transport(&mut self, mut data: Zeroizing<[u8; 32]>) -> io::Result<TunnelMaterial> {
+        let key = self
+            .auth_key
+            .take()
+            .ok_or_else(|| invalid("Mac 会话加密缺少登录密钥。"))?;
+        let cipher = Aes128::new((&*key).into());
+        for block in data.as_chunks_mut::<16>().0 {
+            cipher.decrypt_block(Block::<Aes128>::from_mut_slice(block));
+        }
+        Ok((
+            Zeroizing::new(data[..16].try_into().unwrap()),
+            Zeroizing::new(data[16..].try_into().unwrap()),
+        ))
+    }
+
+    fn state_change(
+        &mut self,
+        reader: &mut Inbound<impl Read>,
+        writer: &Mutex<Outbound<impl Write>>,
+        shared: &Shared,
+    ) -> Result<(), Error> {
+        reader.skip(1)?;
+        let len = reader.u16()? as usize;
+        let data = reader.read_bytes(len, u16::MAX as usize)?;
+        if data.len() < 4 {
+            return Ok(());
+        }
+        let status = u16::from_be_bytes([data[2], data[3]]);
+        match status {
+            1 => return Err(Error::Protocol("Mac 上的用户结束了屏幕共享。")),
+            2 if reader.tunnel.is_some() && shared.clipboard_sync.load(Ordering::Acquire) => {
+                if shared.clipboard_caller_requests.load(Ordering::Acquire) {
+                    shared.send_event(Event::ClipboardChanged);
+                } else {
+                    send(
+                        writer,
+                        &clipboard_request(shared.clipboard_id.load(Ordering::Acquire)),
+                    )?;
+                }
+            }
+            4 if self.pixels.width > 0 && self.pixels.height > 0 => {
+                send(writer, &auto_update(self.pixels.width, self.pixels.height))?
+            }
+            6 if reader.tunnel.is_some() => {
+                request_update(writer, self.pixels.width, self.pixels.height, true)?
+            }
+            11 | 12 => {
+                self.cursor_visible = status == 12;
+                if reader.tunnel.is_some() {
+                    self.publish_cursor(shared);
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn receive_clipboard(
+        &mut self,
+        reader: &mut Inbound<impl Read>,
+        shared: &Shared,
+    ) -> io::Result<()> {
+        reader.skip(3)?;
+        let id = reader.u32()?;
+        let plain = reader.u32()? as usize;
+        let size = reader.u32()? as usize;
+        if plain > 8 * MAX_TEXT || size > 8 * MAX_TEXT {
+            return Err(invalid("Mac 剪贴板超过允许的大小。"));
+        }
+        let payload = Zeroizing::new(reader.read_bytes(size, 8 * MAX_TEXT)?);
+        if reader.tunnel.is_none() {
+            return Ok(());
+        }
+        shared.clipboard_id.store(id, Ordering::Release);
+        if size != 0 {
+            let mut inflater = Inflate::new();
+            inflater.expand(&payload, plain)?;
+            let output = Zeroizing::new(inflater.into_output());
+            if output.len() != plain {
+                return Err(invalid("Mac 剪贴板解压长度不匹配。"));
+            }
+            if let Ok(Some(text)) = parse_pasteboard(&output) {
+                shared.send_event(Event::Clipboard(text));
+                return Ok(());
+            }
+        }
+        if shared.clipboard_caller_requests.load(Ordering::Acquire) {
+            shared.send_event(Event::ClipboardUnavailable);
+        }
+        Ok(())
+    }
+
+    fn publish_cursor(&self, shared: &Shared) {
+        if self.cursor_visible {
+            if let Some(cursor) = &self.cursor {
+                shared.send_event(Event::Cursor(cursor.clone()));
+            } else if let Some(id) = self.system_cursor {
+                shared.send_event(Event::SystemCursor(id));
+            }
+        } else {
+            shared.send_event(Event::Cursor(Cursor::hidden()));
+        }
+    }
+
+    fn rich_cursor(
+        &mut self,
+        reader: &mut Inbound<impl Read>,
+        rect: Rect,
+        shared: &Shared,
+    ) -> io::Result<()> {
+        let count = cursor_area(rect)?;
+        let mut bgra = reader.read_bytes(count * 4, 256 * 256 * 4)?;
+        let stride = (rect.width as usize).div_ceil(8);
+        let mask = reader.read_bytes(stride * rect.height as usize, 256 * 32)?;
+        for y in 0..rect.height as usize {
+            for x in 0..rect.width as usize {
+                bgra[(y * rect.width as usize + x) * 4 + 3] =
+                    if mask[y * stride + x / 8] & (128 >> (x % 8)) == 0 {
+                        0
+                    } else {
+                        255
+                    };
+            }
+        }
+        self.cursor = Some(cursor(rect, bgra));
+        self.system_cursor = None;
+        if !shared.native || reader.tunnel.is_some() {
+            self.publish_cursor(shared);
+        }
+        Ok(())
+    }
+
+    fn alpha_cursor(
+        &mut self,
+        reader: &mut Inbound<impl Read>,
+        rect: Rect,
+        shared: &Shared,
+    ) -> io::Result<()> {
+        let id = reader.u32()?;
+        let size = reader.u32()? as usize;
+        let data = reader.read_bytes(size, MAX_TEXT)?;
+        if id < 1000 {
+            self.cursor = None;
+            self.system_cursor = Some(
+                u8::try_from(id)
+                    .ok()
+                    .filter(|&id| id <= 11)
+                    .unwrap_or_default(),
+            );
+            if reader.tunnel.is_some() {
+                self.publish_cursor(shared);
+            }
+            return Ok(());
+        }
+        self.system_cursor = Some(0);
+        if size != 0 {
+            let count = cursor_area(rect)?;
+            let mut inflater = Inflate::new();
+            inflater.expand(&data, count * 5)?;
+            if inflater.output().len() != count * 5 {
+                return Err(invalid("Mac 光标解压长度不匹配。"));
+            }
+            let source = inflater.output();
+            let mut bgra = source[..count * 4].to_vec();
+            for (pixel, alpha) in bgra
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&source[count * 4..])
+            {
+                pixel[3] = *alpha;
+            }
+            self.cursor = Some(cursor(rect, bgra));
+            self.cursor_cache.retain(|(previous, _)| *previous != id);
+            if self.cursor_cache.len() == 16 {
+                self.cursor_cache.pop_front();
+            }
+            self.cursor_cache
+                .push_back((id, self.cursor.as_ref().unwrap().clone()));
+        } else {
+            self.cursor = self
+                .cursor_cache
+                .iter()
+                .find(|(prev, _)| *prev == id)
+                .map(|(_, cursor)| cursor.clone());
+        }
+        if reader.tunnel.is_some() {
+            self.publish_cursor(shared);
+        }
+        Ok(())
+    }
+}
+
+fn receiver_material(reader: &mut impl Read) -> io::Result<Zeroizing<[u8; 32]>> {
+    if reader.u32()? != 1 {
+        return Err(invalid("Mac 请求的会话加密方式不受支持。"));
+    }
+    Ok(Zeroizing::new(reader.array()?))
+}
+
+fn cursor_area(rect: Rect) -> io::Result<usize> {
+    if rect.width > 256 || rect.height > 256 {
+        return Err(invalid("远端光标尺寸不受支持。"));
+    }
+    Ok(rect.width as usize * rect.height as usize)
+}
+
+fn cursor(rect: Rect, bgra: Vec<u8>) -> Cursor {
+    Cursor {
+        hotspot_x: rect.x.min(rect.width.saturating_sub(1)),
+        hotspot_y: rect.y.min(rect.height.saturating_sub(1)),
+        width: rect.width,
+        height: rect.height,
+        bgra,
+    }
+}
+
+fn skip_transfer(reader: &mut impl Read, kind: u8) -> io::Result<()> {
+    let prefix = match kind {
+        0x1e => 7,
+        0x20 => 4,
+        _ => 1,
+    };
+    reader.skip(prefix)?;
+    let size = reader.u32()? as usize;
+    if size > 16 * MAX_TEXT {
+        return Err(invalid("Mac 传输消息超过允许的大小。"));
+    }
+    reader.skip(size)
+}

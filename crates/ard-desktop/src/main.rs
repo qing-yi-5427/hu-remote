@@ -1,0 +1,1089 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod clipboard;
+mod connection;
+mod home;
+mod i18n;
+mod input;
+mod licenses;
+mod profiles;
+#[cfg(feature = "qa")]
+mod qa;
+mod theme;
+mod viewer;
+
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use ard_links::Discovered;
+use connection::{Plan, Task, Update};
+use eframe::egui::{self, Color32, Sense, Vec2, ViewportCommand, WindowLevel, vec2};
+use i18n::{Language, t, tf};
+use profiles::{Auth, Profile, ScreenMode};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use theme::{APP, LINE, TitleIcon};
+use viewer::{Action, Mode, Viewer};
+use zeroize::{Zeroize, Zeroizing};
+
+const HOME_MIN: Vec2 = Vec2::new(740.0, 530.0);
+const MINI_MIN: Vec2 = Vec2::new(440.0, 270.0);
+const MAX_RETRIES: u8 = 4;
+
+#[derive(Default)]
+struct Startup {
+    profile: Option<String>,
+    host: Option<String>,
+    port: Option<String>,
+}
+
+impl Startup {
+    fn from_args() -> Self {
+        let mut launch = Self::default();
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--profile" => launch.profile = args.next(),
+                "--host" => launch.host = args.next(),
+                "--port" => launch.port = args.next(),
+                _ => {}
+            }
+        }
+        launch
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Verification {
+    UnlockApp,
+    EnableAppLock,
+    DisableAppLock,
+    TypePassword,
+}
+
+struct Notice {
+    text: String,
+    error: bool,
+}
+
+struct StudioLaunch {
+    command: Command,
+    host: String,
+    announced_ip: Option<String>,
+    credentials: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl StudioLaunch {
+    fn open(mut self) -> Result<(), String> {
+        let host = self.announced_ip.unwrap_or(self.host);
+        self.command.arg("--host").arg(host);
+        let mut child = self.command.spawn().map_err(|error| error.to_string())?;
+        if let Some(credentials) = self.credentials {
+            let mut stdin = child.stdin.take().ok_or(t("无法打开专用登录通道。"))?;
+            stdin
+                .write_all(&credentials)
+                .map_err(|error| error.to_string())?;
+        }
+        std::thread::sleep(Duration::from_millis(220));
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())?
+            && !status.success()
+        {
+            return Err(tf("屏幕共享进程已退出（{}）。", &[&status]));
+        }
+        Ok(())
+    }
+}
+
+struct App {
+    brand_icon: egui::TextureHandle,
+    licenses: Option<licenses::Page>,
+    path: Option<PathBuf>,
+    profiles: Vec<Profile>,
+    discovered: Vec<Discovered>,
+    scanning: Option<Receiver<Result<Vec<Discovered>, String>>>,
+    discovery_started: bool,
+    discovery_message: String,
+    profile: Profile,
+    password: Zeroizing<String>,
+    password_visible: bool,
+    credential_source: Option<Profile>,
+    advanced: bool,
+    delete_confirmation: bool,
+    wake: Option<Receiver<Result<(), String>>>,
+    studio: Option<Receiver<Result<(), String>>>,
+    status: Option<Notice>,
+    wake_status: Option<Notice>,
+    launch: Option<Startup>,
+    plan: Option<Plan>,
+    task: Option<Task>,
+    viewer: Option<Viewer>,
+    label: String,
+    retry_at: Option<Instant>,
+    retries: u8,
+    mode: Mode,
+    restore_size: Option<Vec2>,
+    restore_maximized: bool,
+    hwnd: isize,
+    lock_enabled: bool,
+    locked: bool,
+    verify: Option<(Verification, Receiver<Result<(), String>>)>,
+    confirm_type: bool,
+    #[cfg(feature = "qa")]
+    qa: Option<qa::Run>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, icon: &egui::IconData) -> Self {
+        let path = profiles::path().ok();
+        i18n::load(path.as_deref());
+        theme::install(&cc.egui_ctx);
+        let hwnd = cc
+            .window_handle()
+            .ok()
+            .and_then(|handle| match handle.as_raw() {
+                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if hwnd != 0 {
+            theme::set_taskbar_icon(hwnd);
+        }
+        let locked = path
+            .as_ref()
+            .is_some_and(|path| path.with_file_name("hello.lock").is_file());
+        let mut app = Self {
+            brand_icon: cc.egui_ctx.load_texture(
+                "PerchDesk",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                ),
+                egui::TextureOptions::LINEAR,
+            ),
+            licenses: None,
+            path,
+            profiles: Vec::new(),
+            discovered: Vec::new(),
+            scanning: None,
+            discovery_started: false,
+            discovery_message: String::new(),
+            profile: Profile::default(),
+            password: Zeroizing::new(String::new()),
+            password_visible: false,
+            credential_source: None,
+            advanced: false,
+            delete_confirmation: false,
+            wake: None,
+            studio: None,
+            status: None,
+            wake_status: None,
+            launch: Some(Startup::from_args()),
+            plan: None,
+            task: None,
+            viewer: None,
+            label: String::new(),
+            retry_at: None,
+            retries: 0,
+            mode: Mode::default(),
+            restore_size: None,
+            restore_maximized: false,
+            hwnd,
+            lock_enabled: locked,
+            locked,
+            verify: None,
+            confirm_type: false,
+            #[cfg(feature = "qa")]
+            qa: qa::Run::from_args(),
+        };
+        if !locked {
+            app.load_profiles();
+        }
+        app
+    }
+
+    fn choose_language(&mut self, ctx: &egui::Context, language: Language) {
+        if language == i18n::current() {
+            return;
+        }
+        let result = i18n::select(self.path.as_deref(), language);
+        theme::install_fonts(ctx);
+        self.status = None;
+        self.wake_status = None;
+        self.discovery_message.clear();
+        if let Err(error) = result {
+            self.fail(tf("无法保存语言偏好。{}", &[&error]));
+        }
+        ctx.request_repaint();
+    }
+
+    fn load_profiles(&mut self) {
+        if let Some(path) = &self.path {
+            match profiles::load(path) {
+                Ok(profiles) => self.profiles = profiles,
+                Err(error) => self.fail(tf("无法读取已保存的连接。{}", &[&error])),
+            }
+        }
+    }
+
+    fn select_profile(&mut self, profile: Profile) {
+        self.profile = profile;
+        self.password.zeroize();
+        self.password_visible = false;
+        self.credential_source = None;
+        self.advanced = self.profile.ssh
+            || self.profile.virtual_display
+            || self.profile.reduced_color
+            || !self.profile.fallback.is_empty()
+            || !self.profile.wake_mac.is_empty();
+        self.status = None;
+        self.wake_status = None;
+        if self.profile.remember {
+            match profiles::read_password(&self.profile.id) {
+                Ok(password) => {
+                    self.credential_source = Some(self.profile.clone());
+                    self.password = password;
+                }
+                Err(error) => self.fail(tf("无法加载保存的密码，请重新输入。{}", &[&error])),
+            }
+        }
+    }
+
+    fn select_discovered(&mut self, index: usize) {
+        let found = &self.discovered[index];
+        let hostname = found.hostname.trim_end_matches('.');
+        let preferred_host = if hostname.is_empty() {
+            &found.host
+        } else {
+            hostname
+        };
+        let existing = self.profiles.iter().find(|profile| {
+            (profile.host.eq_ignore_ascii_case(&found.host)
+                || profile.host.eq_ignore_ascii_case(preferred_host))
+                && profile.port == found.port.to_string()
+        });
+        let profile = existing.cloned().unwrap_or_else(|| Profile {
+            name: found.name.clone(),
+            host: preferred_host.to_owned(),
+            port: found.port.to_string(),
+            ..Profile::default()
+        });
+        self.select_profile(profile);
+    }
+
+    fn apply_startup(&mut self, ctx: &egui::Context) {
+        let Some(startup) = self.launch.take() else {
+            return;
+        };
+        if let Some(key) = startup.profile {
+            let by_id = self.profiles.iter().find(|p| p.id == key);
+            let by_name = || self.profiles.iter().find(|p| p.title() == key);
+            if let Some(profile) = by_id.or_else(by_name).cloned() {
+                self.select_profile(profile);
+                if !self.password.is_empty() {
+                    self.connect(ctx);
+                }
+            } else {
+                self.fail(t("找不到快捷方式指定的连接配置。"));
+            }
+        } else if let Some(host) = startup.host {
+            self.profile.host = host;
+            if let Some(port) = startup.port {
+                self.profile.port = port;
+            }
+            #[cfg(feature = "qa")]
+            if let Some(qa) = &mut self.qa {
+                self.profile.username = std::env::var("MACDESK_QA_USERNAME").unwrap_or_default();
+                self.profile.auth = match std::env::var("MACDESK_QA_AUTH").as_deref() {
+                    Ok("vnc") => Auth::Vnc,
+                    _ => Auth::Mac,
+                };
+                self.profile.clipboard = false;
+                self.profile.reconnect = false;
+                let studio = std::env::var_os("MACDESK_QA_STUDIO").is_some();
+                self.profile.screen = if studio {
+                    ScreenMode::Dynamic
+                } else {
+                    ScreenMode::Original
+                };
+                self.profile.reduced_color = std::env::var_os("MACDESK_QA_REDUCED_COLOR").is_some();
+                self.password =
+                    Zeroizing::new(std::env::var("MACDESK_QA_PASSWORD").unwrap_or_default());
+                if !studio {
+                    qa.wait_for_connection();
+                }
+                self.connect(ctx);
+            }
+        }
+    }
+
+    fn fail(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.status = Some(Notice {
+            text: t(&text).to_owned(),
+            error: true,
+        });
+    }
+
+    fn inform(&mut self, text: impl Into<String>) {
+        self.status = Some(Notice {
+            text: text.into(),
+            error: false,
+        });
+    }
+
+    fn save_profile(&mut self) {
+        if let Err(error) = self.save_profile_inner() {
+            self.fail(error);
+        } else {
+            self.inform(t("连接配置已保存。"));
+        }
+    }
+
+    fn save_profile_inner(&mut self) -> Result<(), String> {
+        connection::endpoint(&self.profile)?;
+        let path = self
+            .path
+            .as_ref()
+            .ok_or(t("找不到 Windows 本地数据目录。"))?;
+        let _lock =
+            profiles::lock_store(path).map_err(|error| tf("无法锁定配置文件。{}", &[&error]))?;
+        let mut latest =
+            profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
+        let mut profile = self.profile.clone();
+        if profile.id.is_empty() {
+            profile.id = profiles::new_id();
+        }
+        profile.name = profile.title().to_owned();
+        profile.username = profile.username.trim().to_owned();
+        if profile.remember && self.password.is_empty() {
+            return Err(t("请输入要保存的密码，或取消选中「记住密码」。").to_owned());
+        }
+        let previous_password = if profile.remember {
+            let previous = profiles::read_password(&profile.id).ok();
+            profiles::save_password(&profile.id, &self.password)
+                .map_err(|error| tf("无法将密码保存到 Windows 凭据管理器。{}", &[&error]))?;
+            previous
+        } else {
+            None
+        };
+        if let Some(existing) = latest.iter_mut().find(|existing| existing.id == profile.id) {
+            *existing = profile.clone();
+        } else {
+            latest.push(profile.clone());
+        }
+        if let Err(error) = profiles::store(path, &latest) {
+            if profile.remember {
+                match previous_password {
+                    Some(ref password) => {
+                        let _ = profiles::save_password(&profile.id, password);
+                    }
+                    None => {
+                        let _ = profiles::delete_password(&profile.id);
+                    }
+                }
+            }
+            return Err(tf("无法保存连接配置。{}", &[&error]));
+        }
+        self.profile = profile;
+        self.profiles = latest;
+        self.credential_source = self.profile.remember.then(|| self.profile.clone());
+        if !self.profile.remember {
+            profiles::delete_password(&self.profile.id)
+                .map_err(|error| tf("配置已保存，但无法删除旧密码。{}", &[&error]))?;
+        }
+        Ok(())
+    }
+
+    fn delete_profile(&mut self) {
+        let Some(path) = &self.path else { return };
+        let id = self.profile.id.clone();
+        let result = (|| -> std::io::Result<_> {
+            let _lock = profiles::lock_store(path)?;
+            let mut rows = profiles::load(path)?;
+            rows.retain(|profile| profile.id != id);
+            profiles::store(path, &rows)?;
+            Ok(rows)
+        })();
+        match result {
+            Ok(rows) => {
+                self.profiles = rows;
+                self.select_profile(Profile::default());
+                match profiles::delete_password(&id) {
+                    Ok(()) => self.inform(t("连接配置已删除。")),
+                    Err(error) => self.fail(tf(
+                        "配置已删除，但无法删除 Windows 中保存的密码。{}",
+                        &[&error],
+                    )),
+                }
+            }
+            Err(error) => self.fail(tf("无法删除连接配置。{}", &[&error])),
+        }
+    }
+
+    fn scan(&mut self, ctx: &egui::Context) {
+        if self.scanning.is_some() {
+            return;
+        }
+        self.discovery_message.clear();
+        self.discovery_started = true;
+        self.scanning = Some(background(ctx, || {
+            ard_links::discover(Duration::from_secs(3)).map_err(|error| error.to_string())
+        }));
+    }
+
+    fn wake_mac(&mut self, ctx: &egui::Context) {
+        if self.wake.is_some() || self.profile.wake_mac.trim().is_empty() {
+            return;
+        }
+        let mac = self.profile.wake_mac.trim().to_owned();
+        self.wake_status = None;
+        self.wake = Some(background(ctx, move || {
+            ard_links::wake(&mac).map_err(|error| error.to_string())
+        }));
+    }
+
+    fn launch_studio(&mut self, ctx: &egui::Context, high_performance: bool) {
+        if self.studio.is_some() {
+            return;
+        }
+        let result = self.studio_command(high_performance);
+        match result {
+            Ok(launch) => {
+                if self.profile.remember
+                    && self.credential_source.is_none()
+                    && launch.credentials.is_some()
+                    && let Err(error) = self.save_profile_inner()
+                {
+                    self.fail(error);
+                    return;
+                }
+                let wake = self.profile.wake_mac.trim().to_owned();
+                self.status = None;
+                self.password_visible = false;
+                self.studio = Some(background(ctx, move || {
+                    if !wake.is_empty() && ard_links::wake(&wake).is_ok() {
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                    launch.open()
+                }));
+            }
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn studio_command(&self, high_performance: bool) -> Result<StudioLaunch, String> {
+        let destination = connection::endpoint(&self.profile)?;
+        let ssh = connection::ssh_config(&self.profile, &destination)?;
+        let program = std::env::current_exe()
+            .map_err(|error| error.to_string())?
+            .with_file_name("perchdesk-studio.exe");
+        let mut command = Command::new(program);
+        command.env("PERCHDESK_LANGUAGE", i18n::current().tag());
+        let direct = ssh.is_none();
+        let announced_ip = self
+            .discovered
+            .iter()
+            .find(|device| {
+                device
+                    .hostname
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(destination.host.trim_end_matches('.'))
+            })
+            .filter(|_| direct)
+            .map(|device| device.host.clone());
+        command
+            .arg("--port")
+            .arg(destination.port.to_string())
+            .arg("--session")
+            .arg(if high_performance {
+                "highperf"
+            } else {
+                "share"
+            })
+            .arg("--density")
+            .arg(if high_performance && self.profile.fixed_4k {
+                "4k"
+            } else {
+                "physical"
+            })
+            .arg("--autostart")
+            .arg("1");
+        if self.profile.read_only {
+            command.arg("--view-only").arg("1");
+        }
+        if !self.profile.clipboard || self.profile.read_only {
+            command.arg("--clipboard").arg("0");
+        }
+        if !self.profile.mac_shortcuts {
+            command.arg("--ctrl-command").arg("0");
+        }
+        if !self.profile.reconnect {
+            command.arg("--reconnect").arg("0");
+        }
+        if self.profile.reduced_color {
+            command.arg("--reduced-color").arg("1");
+        }
+        if let Some(ssh) = ssh {
+            command
+                .arg("--ssh-host")
+                .arg(ssh.host)
+                .arg("--ssh-port")
+                .arg(ssh.port.to_string())
+                .arg("--ssh-user")
+                .arg(ssh.user);
+            if let Some(identity) = ssh.identity {
+                command.arg("--ssh-key").arg(identity);
+            }
+        }
+        let auth = self.profile.auth == Auth::Mac
+            && !self.profile.username.trim().is_empty()
+            && !self.password.is_empty();
+        let credentials = if auth {
+            #[derive(serde::Serialize)]
+            struct Credentials<'a> {
+                username: &'a str,
+                password: &'a str,
+            }
+            let contents = Zeroizing::new(
+                serde_json::to_vec(&Credentials {
+                    username: self.profile.username.trim(),
+                    password: &self.password,
+                })
+                .map_err(|error| error.to_string())?,
+            );
+            if contents.len() >= 16 * 1024 {
+                return Err(t("登录资料长度超过限制。").into());
+            }
+            command
+                .arg("--credentials-stdin")
+                .arg("1")
+                .stdin(Stdio::piped());
+            Some(contents)
+        } else {
+            command.stdin(Stdio::null());
+            None
+        };
+        Ok(StudioLaunch {
+            command,
+            host: destination.host,
+            announced_ip,
+            credentials,
+        })
+    }
+
+    fn connect(&mut self, ctx: &egui::Context) {
+        if self.profile.screen == ScreenMode::Dynamic {
+            if self.profile.auth == Auth::Vnc {
+                self.fail(t("高性能虚拟屏需要 Mac 账户。"));
+            } else {
+                self.launch_studio(ctx, true);
+            }
+            return;
+        }
+        self.connect_native(ctx, false);
+    }
+
+    fn connect_native(&mut self, ctx: &egui::Context, compatibility: bool) {
+        self.status = None;
+        match Plan::new(&self.profile, &self.password) {
+            Ok(mut plan) => {
+                if !compatibility {
+                    plan.profile.virtual_display = false;
+                }
+                let main_host = plan.main.host.trim_end_matches('.');
+                plan.discovered_endpoint = self
+                    .discovered
+                    .iter()
+                    .find(|device| {
+                        device
+                            .hostname
+                            .trim_end_matches('.')
+                            .eq_ignore_ascii_case(main_host)
+                    })
+                    .map(|device| connection::Endpoint {
+                        host: device.host.clone(),
+                        port: plan.main.port,
+                    });
+                self.plan = Some(plan);
+                self.retries = 0;
+                self.start_task(ctx);
+            }
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn start_task(&mut self, ctx: &egui::Context) {
+        let Some(plan) = &self.plan else { return };
+        self.label = plan.main.label();
+        self.retry_at = None;
+        match connection::start(plan, ctx) {
+            Ok(task) => self.task = Some(task),
+            Err(error) => {
+                self.fail(tf("无法启动连接。{}", &[&error]));
+                self.plan = None;
+            }
+        }
+    }
+
+    fn stop(&mut self, ctx: &egui::Context) {
+        if let Some(mut viewer) = self.viewer.take() {
+            viewer.stop();
+        }
+        self.task = None;
+        self.plan = None;
+        self.retry_at = None;
+        self.confirm_type = false;
+        if matches!(&self.verify, Some((Verification::TypePassword, _))) {
+            self.verify = None;
+        }
+        self.reset_mode(ctx);
+    }
+
+    fn reset_mode(&mut self, ctx: &egui::Context) {
+        if self.mode.fullscreen {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
+        if self.mode.mini {
+            self.set_mini(ctx, false);
+        }
+        if self.mode.pin {
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
+        }
+        self.mode = Mode::default();
+    }
+
+    fn set_mini(&mut self, ctx: &egui::Context, enable: bool) {
+        self.mode.mini = enable;
+        if enable {
+            self.restore_size = Some(ctx.content_rect().size());
+            self.restore_maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+            if self.restore_maximized {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+            }
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MINI_MIN));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(550.0, 367.0)));
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(HOME_MIN));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(
+                self.restore_size.take().unwrap_or(vec2(1040.0, 720.0)),
+            ));
+            if self.restore_maximized {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+        }
+        let level = if self.mode.pin || enable {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        };
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+    }
+
+    fn viewer_action(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Return => self.stop(ctx),
+            Action::Fullscreen => {
+                self.mode.fullscreen = !self.mode.fullscreen;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.mode.fullscreen));
+                if let Some(viewer) = &mut self.viewer {
+                    viewer.fullscreen_changed(ctx, self.mode.fullscreen);
+                }
+            }
+            Action::Mini => {
+                if self.mode.fullscreen {
+                    self.mode.fullscreen = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                }
+                self.set_mini(ctx, !self.mode.mini);
+            }
+            Action::Pin => {
+                self.mode.pin = !self.mode.pin;
+                let level = if self.mode.mini || self.mode.pin {
+                    WindowLevel::AlwaysOnTop
+                } else {
+                    WindowLevel::Normal
+                };
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+            }
+            Action::Unlock => {
+                if self
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.profile.auth == Auth::Mac)
+                    && self.viewer.as_ref().is_some_and(Viewer::can_type)
+                {
+                    self.confirm_type = true;
+                }
+            }
+            Action::Studio => self.launch_studio(ctx, false),
+        }
+    }
+
+    fn verify(&mut self, ctx: &egui::Context, action: Verification) {
+        if self.verify.is_some() {
+            return;
+        }
+        let message = match action {
+            Verification::TypePassword => t("验证身份以在 Mac 中输入密码"),
+            Verification::UnlockApp => t("验证身份以解锁互"),
+            _ => t("验证身份以更改互的启动保护"),
+        };
+        let hwnd = self.hwnd;
+        self.verify = Some((
+            action,
+            background(ctx, move || ard_links::verify_user(hwnd, message)),
+        ));
+    }
+
+    fn set_lock(&mut self, enable: bool) -> Result<(), String> {
+        let path = self
+            .path
+            .as_ref()
+            .ok_or(t("找不到 Windows 本地数据目录。"))?
+            .with_file_name("hello.lock");
+        if enable {
+            fs::create_dir_all(path.parent().expect("profile directory"))
+                .and_then(|()| fs::write(path, b"1"))
+                .map_err(|error| tf("无法启用启动保护。{}", &[&error]))?;
+        } else {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(tf("无法关闭启动保护。{}", &[&error])),
+            }
+        }
+        self.lock_enabled = enable;
+        Ok(())
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.studio.as_ref().and_then(poll_background) {
+            self.studio = None;
+            if let Some(viewer) = &mut self.viewer {
+                if let Err(error) = result {
+                    viewer.show_notice(ctx, tf("无法打开文件工具。{}", &[&error]));
+                }
+            } else {
+                match result {
+                    Ok(()) => self.inform(t("屏幕共享窗口已打开。")),
+                    Err(error) => self.fail(tf("无法打开屏幕共享窗口。{}", &[&error])),
+                }
+            }
+        }
+        if let Some(result) = self.scanning.as_ref().and_then(poll_background) {
+            self.scanning = None;
+            match result {
+                Ok(devices) => self.discovered = devices,
+                Err(error) => self.discovery_message = tf("局域网查找失败。{}", &[&error]),
+            }
+        }
+        if let Some(result) = self.wake.as_ref().and_then(poll_background) {
+            self.wake = None;
+            self.wake_status = Some(match result {
+                Ok(()) => Notice {
+                    text: t("唤醒请求已发送，可稍后尝试连接。").into(),
+                    error: false,
+                },
+                Err(error) => Notice {
+                    text: tf("无法发送唤醒请求。{}", &[&error]),
+                    error: true,
+                },
+            });
+        }
+        if let Some((action, result)) = self.verify.as_ref().and_then(|(action, receiver)| {
+            poll_background(receiver).map(|result| (*action, result))
+        }) {
+            self.verify = None;
+            match (action, result) {
+                (Verification::UnlockApp, Ok(())) => {
+                    self.locked = false;
+                    self.status = None;
+                    self.load_profiles();
+                }
+                (Verification::EnableAppLock, Ok(())) => match self.set_lock(true) {
+                    Ok(()) => self.inform(t("下次打开互时将要求 Windows Hello 验证。")),
+                    Err(error) => self.fail(error),
+                },
+                (Verification::DisableAppLock, Ok(())) => match self.set_lock(false) {
+                    Ok(()) => self.inform(t("已关闭启动保护。")),
+                    Err(error) => self.fail(error),
+                },
+                (Verification::TypePassword, Ok(())) => {
+                    if let (Some(viewer), Some(plan)) = (&mut self.viewer, &self.plan)
+                        && viewer.can_type()
+                        && plan.profile.auth == Auth::Mac
+                    {
+                        viewer.type_verified_password(&plan.password);
+                    }
+                }
+                (_, Err(error)) => {
+                    if let Some(viewer) = &mut self.viewer {
+                        viewer.show_notice(ctx, error);
+                    } else {
+                        self.fail(error);
+                    }
+                }
+            }
+        }
+        let updates: Vec<_> = self
+            .task
+            .as_ref()
+            .map(|task| task.updates.try_iter().take(48).collect())
+            .unwrap_or_default();
+        if updates.len() == 48 {
+            ctx.request_repaint();
+        }
+        for update in updates {
+            match update {
+                Update::Attempting(label) => self.label = label,
+                Update::Connected(info, control) => {
+                    #[cfg(feature = "qa")]
+                    if let Some(qa) = &mut self.qa {
+                        qa.session_connected();
+                    }
+                    #[cfg(feature = "qa")]
+                    if self.qa.is_some() && std::env::var_os("MACDESK_QA_MINI").is_some() {
+                        self.set_mini(ctx, true);
+                    }
+                    let save_error = if self.profile.remember && self.credential_source.is_none() {
+                        self.save_profile_inner().err()
+                    } else {
+                        None
+                    };
+                    if let Some(plan) = &self.plan {
+                        let mut viewer =
+                            Viewer::new(info, control, plan.profile.clone(), self.hwnd);
+                        if let Some(error) = save_error {
+                            viewer.show_notice(ctx, error);
+                        }
+                        self.viewer = Some(viewer);
+                        self.retries = 0;
+                    }
+                    self.password_visible = false;
+                }
+                Update::Event(event) => {
+                    if let Some(viewer) = &mut self.viewer {
+                        viewer.event(ctx, event);
+                    }
+                }
+                Update::Ended {
+                    reason,
+                    established,
+                    retryable,
+                } => {
+                    self.task = None;
+                    self.viewer = None;
+                    self.confirm_type = false;
+                    if matches!(&self.verify, Some((Verification::TypePassword, _))) {
+                        self.verify = None;
+                    }
+                    self.reset_mode(ctx);
+                    let reconnect = self
+                        .plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.profile.reconnect);
+                    if reconnect
+                        && retryable
+                        && (established || self.retries > 0)
+                        && self.retries < MAX_RETRIES
+                    {
+                        let wait = Duration::from_secs(1 << self.retries);
+                        self.retries += 1;
+                        self.retry_at = Some(Instant::now() + wait);
+                        self.inform(tf(
+                            "连接中断，正在准备重新连接（{}/{}）。",
+                            &[&self.retries, &MAX_RETRIES],
+                        ));
+                        ctx.request_repaint_after(wait);
+                    } else {
+                        self.plan = None;
+                        self.fail(reason);
+                    }
+                }
+            }
+        }
+        if let Some(when) = self.retry_at {
+            let now = Instant::now();
+            if now >= when {
+                self.start_task(ctx);
+            } else {
+                ctx.request_repaint_after(when - now);
+            }
+        }
+    }
+
+    fn chrome(&self, ctx: &egui::Context) {
+        let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+        egui::TopBottomPanel::top("window-title")
+            .frame(egui::Frame::new().fill(APP))
+            .exact_height(38.0)
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                let height = 38.0;
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 138.0).max(100.0);
+                    let (drag, response) =
+                        ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
+                    let badge = egui::Rect::from_center_size(
+                        drag.left_center() + vec2(23.0, 0.0),
+                        vec2(23.0, 23.0),
+                    );
+                    ui.painter().image(
+                        self.brand_icon.id(),
+                        badge,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    ui.painter().text(
+                        drag.left_center() + vec2(43.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        "互",
+                        egui::FontId::proportional(13.0),
+                        theme::TEXT,
+                    );
+                    if response.double_clicked() {
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                    } else if response.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    for (icon, label, command) in [
+                        (
+                            TitleIcon::Min,
+                            t("最小化"),
+                            ViewportCommand::Minimized(true),
+                        ),
+                        (
+                            if maximized {
+                                TitleIcon::Restore
+                            } else {
+                                TitleIcon::Max
+                            },
+                            if maximized {
+                                t("还原窗口")
+                            } else {
+                                t("最大化")
+                            },
+                            ViewportCommand::Maximized(!maximized),
+                        ),
+                        (TitleIcon::Close, t("关闭"), ViewportCommand::Close),
+                    ] {
+                        if theme::chromebutton(ui, icon, label, vec2(46.0, height)).clicked() {
+                            ctx.send_viewport_cmd(command);
+                        }
+                    }
+                });
+            });
+    }
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        LINE.to_normalized_gamma_f32()
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(feature = "qa")]
+        if let Some(qa) = &mut self.qa {
+            qa::apply_scale(ctx);
+            if let Some(language) = qa.language_to_select() {
+                self.choose_language(ctx, language);
+            }
+        }
+        self.poll(ctx);
+        if !self.locked {
+            self.apply_startup(ctx);
+        }
+        if !self.mode.fullscreen {
+            self.chrome(ctx);
+        }
+        if self.locked {
+            self.locked_ui(ctx);
+        } else if let Some(viewer) = &mut self.viewer {
+            let modal = self.confirm_type || self.verify.is_some();
+            if let Some(action) = viewer.ui(ctx, self.mode, modal) {
+                self.viewer_action(ctx, action);
+            }
+            self.unlock_dialog(ctx);
+        } else if let Some(licenses) = &mut self.licenses {
+            let state = licenses.show(ctx);
+            if state.back_clicked {
+                self.licenses = None;
+                ctx.request_repaint();
+            }
+            #[cfg(feature = "qa")]
+            if let Some(qa) = &mut self.qa {
+                qa.licenses_view(&state);
+            }
+        } else {
+            self.home(ctx);
+        }
+        #[cfg(feature = "qa")]
+        if let Some(qa) = &mut self.qa {
+            qa.update(ctx, self.viewer.as_ref());
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(viewer) = &mut self.viewer {
+            viewer.stop();
+        }
+    }
+}
+
+fn background<T: Send + 'static>(
+    ctx: &egui::Context,
+    run: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Receiver<Result<T, String>> {
+    let (sender, receiver) = mpsc::channel();
+    let worker_sender = sender.clone();
+    let ctx = ctx.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("perchdesk-operation".into())
+        .spawn(move || {
+            let _ = worker_sender.send(run());
+            ctx.request_repaint();
+        })
+    {
+        let _ = sender.send(Err(error.to_string()));
+    }
+    receiver
+}
+
+fn poll_background<T>(receiver: &Receiver<Result<T, String>>) -> Option<Result<T, String>> {
+    match receiver.try_recv() {
+        Ok(result) => Some(result),
+        Err(mpsc::TryRecvError::Disconnected) => Some(Err(t("后台操作已中止。").into())),
+        Err(mpsc::TryRecvError::Empty) => None,
+    }
+}
+
+fn main() -> eframe::Result {
+    let initial_size = vec2(1000.0, 650.0);
+    let min_size = HOME_MIN;
+    #[cfg(feature = "qa")]
+    let (initial_size, min_size) =
+        qa::window_size().map_or((initial_size, min_size), |size| (size, min_size.min(size)));
+    let icon = std::sync::Arc::new(theme::icon());
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("PerchDesk")
+            .with_inner_size(initial_size)
+            .with_min_inner_size(min_size)
+            .with_decorations(false)
+            .with_drag_and_drop(false)
+            .with_icon(icon.clone()),
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "互",
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, &icon)))),
+    )
+}

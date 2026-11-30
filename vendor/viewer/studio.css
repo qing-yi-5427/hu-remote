@@ -1,0 +1,119 @@
+:root {
+    color-scheme:light dark;
+    --text:light-dark(#202020,#f3f3f3); --muted:light-dark(#606060,#c1c1c1);
+    --base:light-dark(#f3f3f3,#202020); --surface:light-dark(#fdfdfd,#2c2c2c);
+    --stroke:light-dark(#dfdfdf,#454545); --hover:light-dark(#eaeaea,#393939);
+    --accent:light-dark(#005fb8,#72baff); --on-accent:light-dark(white,#101820);
+    --shadow:0 8px 24px #0002,0 2px 5px #0001;
+    --ui:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",sans-serif;
+    font-family:var(--ui);
+}
+.launcher {margin:0; min-height:100vh; display:grid; place-items:center; color:var(--text);
+    background:radial-gradient(ellipse at 18% 10%,light-dark(#e7eff8,#25303b),transparent 54%),var(--base)}
+.launcher main {box-sizing:border-box; width:min(92vw,486px); margin:66px auto 32px; background:var(--surface);
+    border:1px solid var(--stroke); border-radius:10px; box-shadow:0 2px 7px #0000000d; overflow:hidden}
+.deskHeading {padding:26px 30px 20px; display:grid; grid-template-columns:48px 1fr; gap:0 15px; align-items:center}
+.deskHeadingMark {grid-row:span 2;display:block;width:48px;height:48px}
+.deskHeading h1 {font:600 23px/1.3 var(--ui);margin:0}
+.deskHeading p {color:var(--muted);margin:3px 0 0;font:13px var(--ui);overflow-wrap:anywhere}
+.launcher form {padding:0 30px 24px}
+.launcher label {display:grid;gap:7px;margin:0 0 16px;font:14px var(--ui)}
+.launcher [hidden], #deskTools[hidden] {display:none!important}
+.launcher select,.launcher input, #mirraWinPanel :is(input,select,textarea), #noVNC_credentials_dlg :is(input:not([type=submit])) {
+    appearance:auto; box-sizing:border-box; font:14px var(--ui); color:var(--text); background:var(--surface);
+    padding:7px 10px; min-height:33px; border:1px solid var(--stroke);border-bottom-color:light-dark(#989898,#727272);border-radius:4px}
+.launcher :is(input,select):focus-visible,#mirraWinPanel :is(input,textarea,select):focus-visible {
+    outline:0;border-bottom:2px solid var(--accent);padding-bottom:6px}
+.launcher .primary,#noVNC_credentials_button {border:0;border-radius:4px;min-height:34px;padding:6px 22px;
+    font:600 14px var(--ui);color:var(--on-accent);background:var(--accent);cursor:pointer}
+.launcher .primary {display:block;margin:22px 0 0 auto}
+.launcherActions {display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap;margin-top:22px}
+.launcherActions .primary {margin:0 0 0 auto}
+#deskLicenseOpen, #deskLicenses button {min-height:34px;padding:6px 12px;color:var(--text);background:var(--surface);
+    border:1px solid var(--stroke);border-radius:4px;font:14px var(--ui);cursor:pointer}
+#deskLicenseOpen:hover, #deskLicenses button:hover {background:var(--hover)}
+#deskBar {box-sizing:border-box;height:38px;position:fixed;inset:0 0 auto;display:flex;align-items:center;gap:7px;
+    padding-left:12px;border-bottom:1px solid var(--stroke);z-index:9999;background:var(--base);color:var(--text);
+    user-select:none;font:13px var(--ui)}
+#deskBar strong {font-weight:600}
+#deskBar i,#deskTools i {font-family:"Segoe Fluent Icons","Segoe MDL2 Assets";font-style:normal;font-weight:400}
+.deskMark {display:block;width:23px;height:23px;flex:none}
+#deskBar nav {margin-left:auto;display:flex;gap:2px}
+#deskBar button,#deskTools button {appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:8px;
+    color:inherit;background:transparent;border:0;border-radius:4px;cursor:pointer;font:13px var(--ui);height:30px;min-width:34px;padding:0 9px}
+#deskBar button:hover,#deskTools button:hover {background:var(--hover)}
+.deskCaption {height:100%;display:flex;align-items:stretch;margin-left:6px}
+#deskBar .deskCaption button {height:100%;width:43px;border-radius:0;font-size:10px}
+#deskBar .deskClose:hover {background:#c42b1c;color:#fff}
+#deskTools {position:fixed;z-index:10000;top:41px;right:142px;padding:4px;min-width:196px;max-height:calc(100vh - 58px);overflow:auto;
+    border:1px solid var(--stroke);border-radius:7px;color:var(--text);background:var(--surface);box-shadow:var(--shadow)}
+#deskTools button {display:flex;width:100%;justify-content:flex-start;height:32px;text-align:left;gap:12px;padding:0 12px}
+#deskTools i {font-size:16px;width:18px} #deskTools hr {border:0;border-top:1px solid var(--stroke);margin:4px 2px}
+#noVNC_container {top:38px!important;height:calc(100% - 38px)!important}
+.deskViewer #noVNC_container {border-radius:0;background:var(--base)}
+.deskViewer.noVNC_connected #noVNC_container {background:#111317}
+body:not(.deskShowControls) #noVNC_control_bar_anchor {visibility:hidden}
+#noVNC_control_bar_anchor {margin-top:19px}
+#mirraWinPanel, #noVNC_credentials_dlg, #noVNC_ard_type_dlg, #noVNC_verify_server_dlg {
+    box-sizing:border-box;color:var(--text);background:var(--surface);border:1px solid var(--stroke);
+    box-shadow:var(--shadow);border-radius:8px;text-shadow:none;font:14px var(--ui)}
+#mirraWinPanel {padding:24px;width:min(92vw,490px);max-height:calc(100vh - 72px);overflow:auto}
+#mirraWinPanel::backdrop {background:rgb(0 0 0 / .33)}
+#mirraWinPanel h2 {margin:0 0 20px;font:600 21px var(--ui)}
+#mirraWinPanel label {padding:2px 0 10px;color:var(--text)}
+#mirraWinPanel :is(input,textarea,select) {width:100%;margin-top:6px}
+#mirraWinPanel input[type=checkbox] {width:auto;min-height:unset;accent-color:var(--accent)}
+#mirraWinPanel button {margin:3px 5px 3px 0;min-height:32px;padding:5px 12px;font:14px var(--ui);
+    border:1px solid var(--stroke);border-bottom-color:light-dark(#c2c2c2,#545454);border-radius:4px;color:var(--text);background:var(--surface)}
+#mirraWinPanel button:hover {background:var(--hover)} #mirraWinPanel :disabled {opacity:.5;cursor:default}
+#mirraWinPanel footer {text-align:right;padding-top:8px;border-top:1px solid var(--stroke)}
+#desk-clipboard-compose {margin:9px 0;padding:7px 9px;border:1px solid var(--stroke);border-radius:4px}
+#desk-clipboard-compose summary {cursor:pointer;font-weight:600}
+#desk-clipboard-compose textarea, #desk-clipboard-preview {display:block;resize:vertical}
+#desk-clipboard-compose:not([open]) textarea, #desk-clipboard-compose:not([open]) button {display:none}
+.mirraClipboardReceived {margin:5px 0}
+#mirraWinPanel pre {white-space:pre-wrap;overflow-wrap:anywhere;max-height:48vh;overflow:auto;color:var(--muted);font:12px/1.55 Consolas,monospace}
+#deskLicenses {box-sizing:border-box;width:min(92vw,706px);height:min(75vh,630px);min-height:min(335px,90vh);
+    max-height:calc(100vh - 20px);padding:0;overflow:hidden;color:var(--text);background:var(--surface);
+    border:1px solid var(--stroke);border-radius:8px;box-shadow:var(--shadow);font:14px var(--ui)}
+#deskLicenses[open] {display:grid;grid-template-rows:auto auto minmax(0,1fr)}
+#deskLicenses::backdrop {background:rgb(0 0 0 / .33)}
+#deskLicenses header {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 20px 12px}
+#deskLicenses h2 {margin:0;font:600 21px var(--ui)}
+.deskLicenseSearch {display:grid;gap:5px;padding:0 20px 12px;color:var(--muted)}
+#deskLicenses input {box-sizing:border-box;width:100%;min-height:34px;padding:6px 9px;color:var(--text);
+    background:var(--surface);border:1px solid var(--stroke);border-radius:4px;font:14px var(--ui)}
+.deskLicenseContent {overflow:auto;overscroll-behavior:contain;padding:3px 20px 16px;border-top:1px solid var(--stroke)}
+.deskLicenseStatus {margin:12px 0;color:var(--muted)}
+.deskLicenseEntry {border-bottom:1px solid var(--stroke)}
+.deskLicenseEntry summary {cursor:pointer;padding:11px 7px;overflow-wrap:anywhere}
+.deskLicenseEntry summary::marker {color:var(--accent)}
+.deskLicenseEntry summary strong {font-weight:600;margin-inline-start:5px}
+.deskLicenseEntry summary span {display:inline-block;color:var(--muted);font-size:12px;margin-inline-start:8px}
+.deskLicenseEntry summary:hover {background:var(--hover)}
+.deskLicenseText {padding:0 8px 10px;overflow-wrap:anywhere}
+.deskLicenseText h3 {font:600 13px var(--ui);margin:12px 0 5px}
+.deskLicenseText p {margin:7px 0}
+.deskLicenseText pre {margin:0;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text);font:12px/1.55 Consolas,monospace}
+#deskLicenseOpen:focus-visible, #deskLicenses :focus-visible {outline:2px solid var(--accent);outline-offset:1px}
+#noVNC_credentials_dlg {padding:24px;width:min(90vw,360px)} #noVNC_credentials_dlg input {width:100%}
+#noVNC_credentials_dlg .noVNC_heading,#noVNC_ard_type_dlg .noVNC_heading {background:transparent;color:var(--text);border:0;text-shadow:none;font:600 20px var(--ui)}
+#noVNC_ard_type_dlg :is(strong,label),#noVNC_credentials_dlg label {color:var(--text)}
+#noVNC_ard_type_dlg :is(small,.noVNC_session_info) {color:var(--muted)}
+#noVNC_ard_type_disconnect {color:var(--muted)!important}
+@media(max-width:565px){#deskTools{right:6px}.deskCaption{margin-left:0}#deskBar .deskCaption button{width:34px}}
+.deskViewer body {background:var(--base);font-family:var(--ui)}
+.deskViewer #noVNC_transition {top:38px;color:var(--text);background:var(--base);transition:none}
+.deskViewer #noVNC_transition_text {font:600 16px var(--ui);text-shadow:none}
+.deskViewer #noVNC_connect_dlg {transition:none;padding:24px 32px;background:var(--surface);border:1px solid var(--stroke);border-radius:8px;box-shadow:var(--shadow)}
+.deskViewer #noVNC_connect_dlg .noVNC_logo {font:600 25px var(--ui);color:var(--text);text-shadow:none;letter-spacing:0}
+.deskReconnectMark {width:35px;height:35px;margin-inline-end:8px;vertical-align:middle}
+.deskViewer #noVNC_connect_dlg div {box-shadow:none;background:transparent;padding:6px}
+.deskViewer #noVNC_connect_button {font:600 14px var(--ui);border-radius:4px;background:var(--accent);color:var(--on-accent)}
+.deskViewer:is(.noVNC_connecting,.noVNC_reconnecting,.noVNC_loading,.noVNC_disconnecting) #noVNC_connect_dlg {display:none}
+.deskViewer:has(#noVNC_credentials_dlg.noVNC_open,#noVNC_ard_type_dlg.noVNC_open,#noVNC_verify_server_dlg.noVNC_open) #noVNC_transition>* {visibility:hidden}
+.deskFullscreen #noVNC_container {top:0!important;height:100%!important}
+.deskFullscreen #deskBar {transform:translateY(calc(-100% + 2px));transition:transform .12s}
+.deskFullscreen #deskBar:hover,.deskFullscreen #deskBar:has(:focus-visible),
+.deskFullscreen:has(#deskTools:not([hidden])) #deskBar {transform:none}
+.deskFullscreen #noVNC_transition {top:0}
