@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "dist"
 APP = OUT / "互-便携版"
 TARGET = "x86_64-pc-windows-msvc"
+EXECUTABLE = "hu-remote.exe"
 
 
 def run(*args, output=False):
@@ -81,10 +82,14 @@ def main():
     run("cargo","build","-p","ard-desktop","--release","--locked")
     metadata=json.loads(run("cargo","metadata","--locked","--format-version","1","--filter-platform",TARGET,output=True))
     APP.mkdir(parents=True,exist_ok=True)
-    executable = APP / "互.exe"
-    shutil.copy2(Path(metadata["target_directory"]) / "release" / "PerchDesk.exe", executable)
-    public_executable = OUT / "Hu.exe"
+    executable = APP / EXECUTABLE
+    shutil.copy2(Path(metadata["target_directory"]) / "release" / EXECUTABLE, executable)
+    public_executable = OUT / EXECUTABLE
     shutil.copy2(executable, public_executable)
+    version = next(pkg["version"] for pkg in metadata["packages"] if pkg["name"] == "ard-desktop")
+    update = {"version": version, "size": public_executable.stat().st_size,
+              "sha256": hashlib.sha256(public_executable.read_bytes()).hexdigest()}
+    (OUT / "update.json").write_text(json.dumps(update, indent=2) + "\n", encoding="utf-8")
     included = [executable]
     readme = APP / "README.md"
     shutil.copy2(ROOT / "README.md", readme)

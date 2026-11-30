@@ -70,7 +70,7 @@ def run(executable, *, require_single=False):
         folder = Path(directory)
         profile = folder / "PerchDesk" / "profiles.json"
         profile.parent.mkdir()
-        language = "zh-TW"
+        language = "en"
         profile.with_name("language.json").write_text(json.dumps(language), encoding="utf-8")
         profile.write_text(json.dumps([{"id":identifier, "host":mac["Host"], "port":str(mac["Port"]),
                                        "username":user, "remember":True, "clipboard":False,

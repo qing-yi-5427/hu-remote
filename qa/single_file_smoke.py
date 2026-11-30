@@ -126,7 +126,7 @@ def check_original(executable):
 
 def run(executable, live_mac):
     with tempfile.TemporaryDirectory(prefix='perchdesk-single-file-', ignore_cleanup_errors=True) as scratch:
-        binary = Path(scratch) / '互.exe'
+        binary = Path(scratch) / 'hu-remote.exe'
         shutil.copyfile(executable, binary)
         assert list(binary.parent.iterdir()) == [binary]
         with binary.open('rb') as stream:

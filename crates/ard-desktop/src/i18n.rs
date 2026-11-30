@@ -11,83 +11,42 @@ use std::sync::atomic::{AtomicU8, Ordering};
 pub enum Language {
     #[default]
     SimplifiedChinese,
-    TraditionalChinese,
     English,
-    German,
-    French,
-    Spanish,
-    Japanese,
-    Korean,
 }
 
 impl Language {
-    pub const ALL: [Self; 8] = [
-        Self::SimplifiedChinese,
-        Self::TraditionalChinese,
-        Self::English,
-        Self::German,
-        Self::French,
-        Self::Spanish,
-        Self::Japanese,
-        Self::Korean,
-    ];
+    pub const ALL: [Self; 2] = [Self::SimplifiedChinese, Self::English];
 
     pub fn tag(self) -> &'static str {
-        ["zh-CN", "zh-TW", "en", "de", "fr", "es", "ja", "ko"][self as usize]
+        ["zh-CN", "en"][self as usize]
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Japanese => t("日语"),
-            Self::Korean => t("韩语"),
-            _ => [
-                "简体中文",
-                "繁體中文",
-                "English",
-                "Deutsch",
-                "Français",
-                "Español",
-            ][self as usize],
-        }
-    }
-
-    pub fn extra_font(self) -> Option<&'static str> {
-        match self {
-            Self::TraditionalChinese => Some("msjh.ttc"),
-            Self::Japanese => Some("YuGothM.ttc"),
-            Self::Korean => Some("malgun.ttf"),
-            _ => None,
-        }
+        ["简体中文", "English"][self as usize]
     }
 
     pub fn from_tag(tag: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|language| language.tag() == tag)
+        match tag.split(['-', '_']).next()?.to_ascii_lowercase().as_str() {
+            "zh" => Some(Self::SimplifiedChinese),
+            "en" | "de" | "fr" | "es" | "ja" | "ko" => Some(Self::English),
+            _ => None,
+        }
     }
 
     fn text(self, source: &str) -> &str {
         if self == Self::SimplifiedChinese {
             return source;
         }
-        CATALOG
-            .get(source)
-            .map_or(source, |entries| entries[self as usize - 1])
+        CATALOG.get(source).copied().unwrap_or(source)
     }
 }
 
 static CURRENT: AtomicU8 = AtomicU8::new(Language::SimplifiedChinese as u8);
-static CATALOG: LazyLock<HashMap<&'static str, [&'static str; 7]>> = LazyLock::new(|| {
+static CATALOG: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
     include_str!("../locales/ui.tsv")
         .lines()
         .skip(1)
-        .filter_map(|line| {
-            let (source, translations) = line.split_once('\t')?;
-            let translations: [&str; 7] = translations
-                .split('\t')
-                .collect::<Vec<_>>()
-                .try_into()
-                .ok()?;
-            Some((source, translations))
-        })
+        .filter_map(|line| line.split_once('\t'))
         .collect()
 });
 
@@ -151,15 +110,9 @@ mod tests {
     fn catalog_is_complete_for_each_entry() {
         let lines = include_str!("../locales/ui.tsv").lines().skip(1);
         assert_eq!(lines.clone().count(), CATALOG.len());
-        for (source, localized) in CATALOG.iter() {
-            assert!(localized.iter().all(|line| !line.is_empty()));
-            let slots = source.matches("{}").count();
-            assert!(
-                localized
-                    .iter()
-                    .all(|line| line.matches("{}").count() == slots),
-                "{source}"
-            );
+        for (source, english) in CATALOG.iter() {
+            assert!(!english.is_empty() && !english.contains('\t'), "{source}");
+            assert_eq!(source.matches("{}").count(), english.matches("{}").count());
         }
         for language in Language::ALL {
             assert_eq!(Language::from_tag(language.tag()), Some(language));
@@ -169,6 +122,15 @@ mod tests {
         assert_eq!(Language::from_tag("unsupported"), None);
     }
 
+    #[test]
+    fn saved_legacy_languages_map_to_supported_languages() {
+        for tag in ["zh", "zh-TW", "zh-HK", "zh-Hant-HK", "zh_CN"] {
+            assert_eq!(Language::from_tag(tag), Some(Language::SimplifiedChinese));
+        }
+        for tag in ["en-GB", "de", "fr", "es", "ja", "ko"] {
+            assert_eq!(Language::from_tag(tag), Some(Language::English));
+        }
+    }
     #[test]
     fn template_arguments_remain_unchanged() {
         assert_eq!(

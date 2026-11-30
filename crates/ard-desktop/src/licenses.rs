@@ -35,6 +35,7 @@ static OVERVIEW: LazyLock<Result<Vec<Summary>, serde_json::Error>> = LazyLock::n
 
 pub struct Page {
     complete: Option<Complete>,
+    from_settings: bool,
 }
 
 struct Complete {
@@ -64,6 +65,14 @@ impl Page {
     pub fn new(show_longest: bool) -> Self {
         Self {
             complete: show_longest.then(|| Complete::new(true)),
+            from_settings: false,
+        }
+    }
+
+    pub fn from_settings() -> Self {
+        Self {
+            complete: None,
+            from_settings: true,
         }
     }
 
@@ -86,6 +95,8 @@ impl Page {
                         Glyph::Back,
                         if complete {
                             t("返回许可摘要")
+                        } else if self.from_settings {
+                            t("返回设置")
                         } else {
                             t("返回主页")
                         },

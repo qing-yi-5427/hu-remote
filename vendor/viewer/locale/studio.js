@@ -1,4 +1,3 @@
-const languages = ['zh-CN', 'zh-TW', 'en', 'de', 'fr', 'es', 'ja', 'ko'];
 const upstreamMessages = new Map([
     ['Are you sure you want to disconnect the session?', '确定要断开此会话吗？'],
     ['Credentials are required', '需要输入登录凭据'],
@@ -13,13 +12,13 @@ const upstreamMessages = new Map([
 ]);
 const settings = globalThis.window?.perchDeskLocale;
 
-export const language = languages.includes(settings?.language) ? settings.language : 'zh-CN';
+export const language = settings?.language === 'en' ? 'en' : 'zh-CN';
 export const upstreamLanguage = language.replace('-', '_');
 
 export function t(key, variables = {}) {
     const own = (dict) => dict && Object.hasOwn(dict, key) && dict[key];
     const phrase = language === 'zh-CN' ? key :
-        own(settings?.phrases) || own(settings?.english) || key;
+        own(settings?.english) || key;
     return phrase.replace(/\{([A-Za-z][A-Za-z0-9]*)\}/g,
         (token, name) => Object.hasOwn(variables, name) ? String(variables[name]) : token);
 }

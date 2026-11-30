@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 
-DEFAULT_EXE = Path(__file__).resolve().parents[1] / 'target' / 'release' / 'PerchDesk.exe'
+DEFAULT_EXE = Path(__file__).resolve().parents[1] / 'target' / 'release' / 'hu-remote.exe'
 STANDALONE_STUDIO = {'perchdesk-studio.exe', 'macdesk-studio.exe'}
 
 

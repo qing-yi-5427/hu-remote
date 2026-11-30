@@ -188,6 +188,22 @@ impl App {
                     .frame(egui::Frame::new().fill(RAIL))
                     .show_separator_line(false)
                     .show_inside(ui, |ui| {
+                        let settings = ui
+                            .add_enabled_ui(!busy, |ui| {
+                                theme::command(ui, Glyph::Settings, t("设置"))
+                            })
+                            .inner;
+                        #[cfg(feature = "qa")]
+                        let open_for_qa = self
+                            .qa
+                            .as_mut()
+                            .is_some_and(|qa| qa.open_update_settings(&settings, ui.clip_rect()));
+                        #[cfg(not(feature = "qa"))]
+                        let open_for_qa = false;
+                        if settings.clicked() || open_for_qa {
+                            self.settings_open = true;
+                            ctx.request_repaint();
+                        }
                         let entry = ui
                             .add_enabled_ui(!busy, |ui| {
                                 theme::command(ui, Glyph::Info, t("开源许可"))

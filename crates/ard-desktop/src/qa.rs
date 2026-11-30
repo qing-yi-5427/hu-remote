@@ -88,7 +88,48 @@ pub struct Run {
     asked: bool,
     select_language: Option<crate::i18n::Language>,
     licenses_request: Option<bool>,
+    update: Option<UpdateProbe>,
     metrics: Metrics,
+}
+
+#[derive(PartialEq, Eq)]
+enum UpdateMode {
+    Show,
+    Check,
+    Install,
+}
+
+struct UpdateProbe {
+    mode: UpdateMode,
+    opened: bool,
+    checked: bool,
+    installed: bool,
+    events: Vec<UpdateEvent>,
+}
+
+#[derive(Serialize)]
+struct UpdateEvent {
+    phase: &'static str,
+    version: Option<String>,
+    elapsed_ms: u64,
+}
+
+impl UpdateProbe {
+    fn from_env() -> Option<Self> {
+        let mode = match std::env::var("MACDESK_QA_UPDATE").ok()?.as_str() {
+            "show" => UpdateMode::Show,
+            "check" => UpdateMode::Check,
+            "install" => UpdateMode::Install,
+            _ => return None,
+        };
+        Some(Self {
+            mode,
+            opened: false,
+            checked: false,
+            installed: false,
+            events: Vec::new(),
+        })
+    }
 }
 
 impl Run {
@@ -117,6 +158,7 @@ impl Run {
                     licenses_request: std::env::var("MACDESK_QA_LICENSES")
                         .ok()
                         .map(|mode| mode == "complete"),
+                    update: UpdateProbe::from_env(),
                     metrics: Metrics::default(),
                 });
             }
@@ -157,6 +199,75 @@ impl Run {
         } else {
             self.metrics.license_overview_items = Some(view.overview_items);
             self.metrics.license_complete_visible = Some(view.complete_visible);
+        }
+    }
+
+    pub fn open_update_settings(&mut self, response: &egui::Response, clip: egui::Rect) -> bool {
+        let Some(probe) = &mut self.update else {
+            return false;
+        };
+        if probe.opened || !response.enabled() || !clip.contains_rect(response.rect) {
+            return false;
+        }
+        probe.opened = true;
+        self.update_phase(("settings_entry", None));
+        true
+    }
+
+    pub fn update_action(
+        &mut self,
+        view: &crate::settings::View,
+    ) -> Option<crate::settings::Action> {
+        use crate::settings::Action;
+
+        let probe = self.update.as_mut()?;
+        if !probe.opened || probe.mode == UpdateMode::Show {
+            return None;
+        }
+        if view.check_visible && !probe.checked {
+            probe.checked = true;
+            self.update_phase(("check_clicked", None));
+            return Some(Action::Check);
+        }
+        if view.install_visible && probe.mode == UpdateMode::Install && !probe.installed {
+            probe.installed = true;
+            self.update_phase(("install_clicked", None));
+            return Some(Action::Install);
+        }
+        None
+    }
+
+    pub fn update_phase(&mut self, (phase, version): (&'static str, Option<&str>)) {
+        let Some(probe) = &mut self.update else {
+            return;
+        };
+        if phase == "interrupted" {
+            probe.opened = true;
+        }
+        if !probe.opened
+            || probe
+                .events
+                .last()
+                .is_some_and(|event| event.phase == phase && event.version.as_deref() == version)
+        {
+            return;
+        }
+        probe.events.push(UpdateEvent {
+            phase,
+            version: version.map(str::to_owned),
+            elapsed_ms: self.start.elapsed().as_millis() as u64,
+        });
+        #[derive(Serialize)]
+        struct UpdateReport<'a> {
+            current_version: &'static str,
+            events: &'a [UpdateEvent],
+        }
+        let report = UpdateReport {
+            current_version: crate::settings::VERSION,
+            events: &probe.events,
+        };
+        if let Err(error) = crate::profiles::store(&self.output.join("update.json"), &report) {
+            eprintln!("QA update report could not be written: {error}");
         }
     }
 
@@ -220,8 +331,15 @@ impl Run {
         }
         let settling =
             std::env::var_os("MACDESK_QA_MINI").is_some() && elapsed < Duration::from_millis(600);
+        let update_ready = self.update.as_ref().is_none_or(|probe| match probe.mode {
+            UpdateMode::Show => probe.opened,
+            UpdateMode::Check => probe.events.last().is_some_and(|event| {
+                matches!(event.phase, "current" | "available" | "check_failed")
+            }),
+            UpdateMode::Install => false,
+        });
         let ready = (self.metrics.frame_batches_applied > 0 && !settling)
-            || (!self.needs_viewer && elapsed >= Duration::from_millis(400));
+            || (!self.needs_viewer && update_ready && elapsed >= Duration::from_millis(400));
         if !self.asked && ready {
             self.asked = true;
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::new("macdesk-qa")));

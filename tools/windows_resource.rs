@@ -4,7 +4,7 @@ fn main() -> std::io::Result<()> {
     winresource::WindowsResource::new()
         .set_icon(icon)
         .set("ProductName", "互")
-        .set("OriginalFilename", "互.exe")
+        .set("OriginalFilename", "hu-remote.exe")
         .set("FileDescription", "互")
         .set("InternalName", "互")
         .compile()

@@ -1,12 +1,9 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-const LANGUAGES: [&str; 8] = ["zh-CN", "zh-TW", "en", "de", "fr", "es", "ja", "ko"];
-
 #[derive(Serialize)]
 pub struct StudioLocale {
     language: &'static str,
-    phrases: BTreeMap<String, String>,
     english: BTreeMap<String, String>,
 }
 
@@ -16,41 +13,26 @@ impl StudioLocale {
     }
 
     fn load(requested: &str) -> Self {
-        let language = LANGUAGES
-            .into_iter()
-            .find(|candidate| *candidate == requested)
-            .unwrap_or("zh-CN");
-        let english = if language == "zh-CN" {
-            BTreeMap::new()
+        let primary = requested.split(['-', '_']).next().unwrap_or("");
+        let language = if primary.is_empty() || primary.eq_ignore_ascii_case("zh") {
+            "zh-CN"
         } else {
-            Self::phrases("en")
+            "en"
         };
-        let phrases = match language {
-            "zh-CN" | "en" => BTreeMap::new(),
-            _ => Self::phrases(language),
+        let english = if language == "en" {
+            serde_json::from_str(include_str!("../../../vendor/viewer/locale/studio-en.json"))
+                .expect("bundled English translations must be valid")
+        } else {
+            BTreeMap::new()
         };
-        Self {
-            language,
-            phrases,
-            english,
-        }
-    }
-
-    fn phrases(language: &str) -> BTreeMap<String, String> {
-        crate::bridge::Assets::get(&format!("locale/studio-{language}.json"))
-            .and_then(|asset| serde_json::from_slice(&asset.data).ok())
-            .unwrap_or_default()
+        Self { language, english }
     }
 
     pub fn text<'a>(&'a self, key: &'a str) -> &'a str {
         if self.language == "zh-CN" {
             return key;
         }
-        self.phrases
-            .get(key)
-            .or_else(|| self.english.get(key))
-            .map(String::as_str)
-            .unwrap_or(key)
+        self.english.get(key).map(String::as_str).unwrap_or(key)
     }
 
     pub fn error(&self, key: &str, error: impl std::fmt::Display) -> String {
@@ -65,8 +47,8 @@ mod tests {
     #[test]
     fn launcher_uses_the_explicit_language() {
         assert_eq!(StudioLocale::load("en").text("连接"), "Connect");
-        assert_eq!(StudioLocale::load("zh-TW").text("连接"), "連線");
-        assert_eq!(StudioLocale::load("../en").text("连接"), "连接");
+        assert_eq!(StudioLocale::load("zh-TW").text("连接"), "连接");
+        assert_eq!(StudioLocale::load("fr").text("连接"), "Connect");
         assert_eq!(StudioLocale::load("").text("连接"), "连接");
     }
 }

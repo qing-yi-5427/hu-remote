@@ -1,6 +1,6 @@
 [package]
 name = "ard-desktop"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 build = "../../tools/windows_resource.rs"
 
@@ -8,7 +8,7 @@ build = "../../tools/windows_resource.rs"
 winresource = {version = "0.1.34", default-features = false}
 
 [[bin]]
-name = "PerchDesk"
+name = "hu-remote"
 path = "src/main.rs"
 
 [features]
@@ -22,6 +22,9 @@ eframe = { version = "0.33.3", default-features = false, features = ["accesskit"
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 macdesk-studio = { path = "../macdesk-studio" }
 raw-window-handle = "0.6"
+semver = "1"
+sha2 = "0.10"
+tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows-sys = { version = "0.61", features = [

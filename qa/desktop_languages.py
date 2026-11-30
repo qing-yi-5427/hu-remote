@@ -9,8 +9,8 @@ import subprocess
 import tempfile
 
 
-TAGS = ('zh-CN', 'zh-TW', 'en', 'de', 'fr', 'es', 'ja', 'ko')
-CAPTURE = {'de', 'fr', 'ja', 'ko'}
+TAGS = ('zh-CN', 'en')
+CAPTURE = {'zh-CN', 'en'}
 
 
 def launch(executable, data, output, language=None, screenshot=False, size='740x530', scale='1.5'):
@@ -50,7 +50,14 @@ def verify(executable, output):
                            'languageAvailable': restarted['home_language_available'],
                            'connectAvailable': restarted['home_connect_available']})
         assert not preference.with_name('profiles.json').exists()
-        report = {'default': default, 'homeSizePoints': [740, 530], 'scale': 1.5, 'checks': checks}
+        migrated = {}
+        for legacy, expected in [('zh-TW', 'zh-CN'), ('fr', 'en')]:
+            preference.write_text(json.dumps(legacy), encoding='utf-8')
+            actual = launch(executable, data, scratch / f'migrate-{legacy}')['language']
+            assert actual == expected, (legacy, actual)
+            migrated[legacy] = actual
+        report = {'default': default, 'homeSizePoints': [740, 530], 'scale': 1.5,
+                  'checks': checks, 'legacyPreferences': migrated}
         (output / 'preferences.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
         print(json.dumps(report))
 
@@ -77,7 +84,7 @@ def capture_default_home(executable, output):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--exe', type=Path, default=Path('target/debug/PerchDesk.exe'))
+    parser.add_argument('--exe', type=Path, default=Path('target/debug/hu-remote.exe'))
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--default-home', type=Path)
     args = parser.parse_args()

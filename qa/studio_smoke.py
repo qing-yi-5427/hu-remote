@@ -143,7 +143,7 @@ if __name__=='__main__':
     args=parser.parse_args()
     binary = args.exe or args.binary
     if args.check_languages:
-        languages = ("zh-CN", "zh-TW", "en", "de", "fr", "es", "ja", "ko")
+        languages = ("zh-CN", "en")
         result = [run(binary, args.captures if tag == "zh-CN" else None, tag, True, args.check_licenses)
                   for tag in languages]
     else:

@@ -9,7 +9,10 @@ mod licenses;
 mod profiles;
 #[cfg(feature = "qa")]
 mod qa;
+mod settings;
 mod theme;
+mod update_install;
+mod updates;
 mod viewer;
 
 use std::fs;
@@ -38,6 +41,7 @@ struct Startup {
     profile: Option<String>,
     host: Option<String>,
     port: Option<String>,
+    update_failed: bool,
 }
 
 impl Startup {
@@ -49,6 +53,7 @@ impl Startup {
                 "--profile" => launch.profile = args.next(),
                 "--host" => launch.host = args.next(),
                 "--port" => launch.port = args.next(),
+                "--update-failed" => launch.update_failed = true,
                 _ => {}
             }
         }
@@ -100,6 +105,8 @@ impl StudioLaunch {
 struct App {
     brand_icon: egui::TextureHandle,
     licenses: Option<licenses::Page>,
+    settings_open: bool,
+    settings: settings::Settings,
     path: Option<PathBuf>,
     profiles: Vec<Profile>,
     discovered: Vec<Discovered>,
@@ -164,6 +171,8 @@ impl App {
                 egui::TextureOptions::LINEAR,
             ),
             licenses: None,
+            settings_open: false,
+            settings: settings::Settings::default(),
             path,
             profiles: Vec::new(),
             discovered: Vec::new(),
@@ -209,7 +218,6 @@ impl App {
             return;
         }
         let result = i18n::select(self.path.as_deref(), language);
-        theme::install_fonts(ctx);
         self.status = None;
         self.wake_status = None;
         self.discovery_message.clear();
@@ -277,6 +285,11 @@ impl App {
         let Some(startup) = self.launch.take() else {
             return;
         };
+        if startup.update_failed {
+            self.settings_open = true;
+            self.settings.interrupted();
+            return;
+        }
         if let Some(key) = startup.profile {
             let by_id = self.profiles.iter().find(|p| p.id == key);
             let by_name = || self.profiles.iter().find(|p| p.title() == key);
@@ -914,7 +927,7 @@ impl App {
         }
     }
 
-    fn chrome(&self, ctx: &egui::Context) {
+    fn chrome(&mut self, ctx: &egui::Context) {
         let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
         egui::TopBottomPanel::top("window-title")
             .frame(egui::Frame::new().fill(APP))
@@ -971,7 +984,13 @@ impl App {
                         (TitleIcon::Close, t("关闭"), ViewportCommand::Close),
                     ] {
                         if theme::chromebutton(ui, icon, label, vec2(46.0, height)).clicked() {
-                            ctx.send_viewport_cmd(command);
+                            if matches!(command, ViewportCommand::Close)
+                                && self.settings.defer_close()
+                            {
+                                ctx.request_repaint();
+                            } else {
+                                ctx.send_viewport_cmd(command);
+                            }
                         }
                     }
                 });
@@ -991,6 +1010,20 @@ impl eframe::App for App {
             if let Some(language) = qa.language_to_select() {
                 self.choose_language(ctx, language);
             }
+        }
+        if ctx.input(|input| input.viewport().close_requested()) && self.settings.defer_close() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        let close = self.settings.poll(ctx);
+        #[cfg(feature = "qa")]
+        if self.settings_open
+            && let Some(qa) = &mut self.qa
+        {
+            qa.update_phase(self.settings.phase());
+        }
+        if close {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
         }
         self.poll(ctx);
         if !self.locked {
@@ -1016,6 +1049,27 @@ impl eframe::App for App {
             #[cfg(feature = "qa")]
             if let Some(qa) = &mut self.qa {
                 qa.licenses_view(&state);
+            }
+        } else if self.settings_open {
+            let view = self.settings.show(ctx, &self.brand_icon);
+            #[cfg(feature = "qa")]
+            let action = self
+                .qa
+                .as_mut()
+                .and_then(|qa| qa.update_action(&view))
+                .unwrap_or(view.action);
+            #[cfg(not(feature = "qa"))]
+            let action = view.action;
+            match action {
+                settings::Action::None => {}
+                settings::Action::Back => self.settings_open = false,
+                settings::Action::Licenses => self.licenses = Some(licenses::Page::from_settings()),
+                settings::Action::Check => self.settings.check(ctx),
+                settings::Action::Install => self.settings.install(ctx),
+            }
+            #[cfg(feature = "qa")]
+            if let Some(qa) = &mut self.qa {
+                qa.update_phase(self.settings.phase());
             }
         } else {
             self.home(ctx);

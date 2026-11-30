@@ -3,6 +3,7 @@
 !/Cargo.toml
 !/Cargo.lock
 !/README.md
+!/update.json
 !/crates/
 !/vendor/
 !/tools/

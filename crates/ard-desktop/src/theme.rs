@@ -22,15 +22,12 @@ pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let windows = std::env::var_os("WINDIR").map(std::path::PathBuf::from);
     if let Some(directory) = windows {
-        let files = [("Segoe", "segoeui.ttf"), ("Segoe Symbol", "seguisym.ttf")];
-        let localized = crate::i18n::current()
-            .extra_font()
-            .map(|file| ("Locale", file));
-        for (name, file) in files
-            .into_iter()
-            .chain(localized)
-            .chain([("YaHei", "msyh.ttc")])
-        {
+        let files = [
+            ("Segoe", "segoeui.ttf"),
+            ("Segoe Symbol", "seguisym.ttf"),
+            ("YaHei", "msyh.ttc"),
+        ];
+        for (name, file) in files {
             if let Ok(bytes) = std::fs::read(directory.join("Fonts").join(file)) {
                 fonts
                     .font_data
@@ -155,6 +152,7 @@ pub enum Glyph {
     Monitor,
     Back,
     Info,
+    Settings,
     Folder,
     Clipboard,
     Keyboard,
@@ -178,6 +176,7 @@ impl Glyph {
             Self::Monitor => '\u{e7f4}',
             Self::Back => '\u{e72b}',
             Self::Info => '\u{e946}',
+            Self::Settings => '\u{e713}',
             Self::Folder => '\u{e8b7}',
             Self::Clipboard => '\u{e77f}',
             Self::Keyboard => '\u{e765}',
