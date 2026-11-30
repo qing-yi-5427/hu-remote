@@ -1,4 +1,3 @@
-#![windows_subsystem = "windows"]
 mod avc;
 mod bridge;
 mod clipboard;
@@ -30,9 +29,12 @@ struct SignIn {
     password: String,
 }
 
-fn main() {
+/// Run the Studio window on its process's main thread.
+///
+/// The caller has already removed the executable name and the mode switch.
+pub fn run_cli(args: impl IntoIterator<Item = String>) {
     let locale = locale::StudioLocale::selected();
-    if let Err(e) = run(&locale) {
+    if let Err(e) = run(args.into_iter(), &locale) {
         rfd::MessageDialog::new()
             .set_title(locale.text("互 · 高级共享"))
             .set_description(e.to_string())
@@ -40,8 +42,10 @@ fn main() {
             .show();
     }
 }
-fn run(locale: &locale::StudioLocale) -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args().skip(1);
+fn run(
+    mut args: impl Iterator<Item = String>,
+    locale: &locale::StudioLocale,
+) -> Result<(), Box<dyn Error>> {
     let mut options = HashMap::new();
     while let Some(key) = args.next() {
         options.insert(key, args.next().ok_or(locale.text("参数缺少值"))?);

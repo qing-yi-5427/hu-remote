@@ -13,7 +13,7 @@ from time import sleep
 
 from legacy_session import wait_for
 from mac_fixture import mac_native_fixture
-from studio_display import viewer, window_handle
+from studio_display import studio_release_hash, viewer, window_handle
 from studio_reconnect import click, connection, guard_minimized
 
 
@@ -109,9 +109,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
-    with Path("target/release/perchdesk-studio.exe").open("rb") as executable:
-        sha256 = hashlib.file_digest(executable, "sha256").hexdigest()
-    report = {"releaseSha256": sha256, "resolution": [3840, 2160], "font": "macOS Menlo Regular",
+    report = {"releaseSha256": studio_release_hash(), "resolution": [3840, 2160], "font": "macOS Menlo Regular",
               "source": "One lossless grayscale raster generated and drawn by the foreground AppKit fixture",
               "clipboardEnabled": False, "systemPixelsSaved": False, "measurementValid": False}
     try:

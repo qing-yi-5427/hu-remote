@@ -1,0 +1,32 @@
+[
+  {
+    "name": "noVNC / noVNC-ARD",
+    "usage": "屏幕共享协议与 RTP 组帧",
+    "license": "MPL-2.0"
+  },
+  {
+    "name": "Mirra HpVideoAssembler.kt",
+    "usage": "公开代码仅用于 H.264 RTP 组帧与参数集处理",
+    "license": "MPL-2.0"
+  },
+  {
+    "name": "OpenScreens / rootshell-vnc",
+    "usage": "剪贴板与文件传输协议参考",
+    "license": "MIT"
+  },
+  {
+    "name": "OpenH264",
+    "usage": "H.264 视频备用解码",
+    "license": "BSD-2-Clause"
+  },
+  {
+    "name": "libav.js / FFmpeg",
+    "usage": "AAC-ELD 音频解码",
+    "license": "0BSD AND LGPL-2.1-or-later"
+  },
+  {
+    "name": "egui / eframe",
+    "usage": "Windows 原生界面",
+    "license": "MIT OR Apache-2.0"
+  }
+]

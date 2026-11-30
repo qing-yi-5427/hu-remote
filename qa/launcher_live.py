@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import tempfile
@@ -13,7 +14,9 @@ import uuid
 
 import win32cred
 import win32gui
+from win32com.client import GetObject
 from websockets.sync.client import connect
+from app_executable import app_executable, STANDALONE_STUDIO
 from legacy_session import DevTools, viewer_endpoint, wait_for
 from mac_fixture import credential_file, saved_mac
 from studio_display import snapshot, window_handle
@@ -40,8 +43,22 @@ def session_credential(target, password):
         ctypes.memset(native, 0, len(data))
 
 
-def run(executable):
-    executable = executable.resolve(strict=True)
+def studio_child(parent, launcher):
+    children = GetObject("winmgmts:").ExecQuery(
+        f"SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE ParentProcessId={parent}")
+    for child in children:
+        if not child.ExecutablePath:
+            continue
+        image = Path(child.ExecutablePath)
+        if image.resolve() == launcher and re.search(r'(?:^|\s)--studio(?:\s|$)', child.CommandLine or ''):
+            return {"sameExecutablePath": True, "studioFlag": True}
+        if image.name.casefold() in STANDALONE_STUDIO and image.parent.resolve() == launcher.parent:
+            return {"sameExecutablePath": False, "studioFlag": False}
+    raise RuntimeError("The viewer was not opened by a recognized Studio child of the release launcher")
+
+
+def run(executable, *, require_single=False):
+    executable = app_executable(executable)
     identifier = "qa-" + uuid.uuid4().hex
     credential_target = "PerchDesk/Profile/" + identifier
     mac = saved_mac()
@@ -56,7 +73,8 @@ def run(executable):
         language = "zh-TW"
         profile.with_name("language.json").write_text(json.dumps(language), encoding="utf-8")
         profile.write_text(json.dumps([{"id":identifier, "host":mac["Host"], "port":str(mac["Port"]),
-                                       "username":user, "remember":True, "clipboard":False, "reconnect":False}]),
+                                       "username":user, "remember":True, "clipboard":False,
+                                       "reconnect":False, "read_only":True}]),
                            encoding="utf-8")
         env = {**os.environ, "LOCALAPPDATA":directory, "WEBVIEW2_USER_DATA_FOLDER":str(folder/"web"),
                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS":f"--remote-debugging-port={port} --remote-debugging-address=127.0.0.1"}
@@ -76,10 +94,11 @@ def run(executable):
                         result["viewerLanguage"] = dev.js("document.documentElement.lang")
                         if result["viewerLanguage"] != language:
                             raise RuntimeError("The real viewer did not inherit the launcher's saved language")
-                        result["releaseSha256"] = {
-                            name: hashlib.sha256((executable.parent / name).read_bytes()).hexdigest()
-                            for name in (executable.name, "perchdesk-studio.exe")
-                        }
+                        result.update(studio_child(child.pid, executable))
+                        if require_single and not result['sameExecutablePath']:
+                            raise RuntimeError("The high-performance child did not use the isolated release executable")
+                        with executable.open('rb') as binary:
+                            result["releaseSha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
                     finally:
                         dev.js("window.ipc.postMessage('close')")
             finally:
@@ -98,9 +117,10 @@ def run(executable):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--report", type=Path)
-    parser.add_argument("--exe", type=Path, default=Path("target/release/PerchDesk.exe"))
+    parser.add_argument("--exe", type=Path)
+    parser.add_argument("--require-single", action="store_true")
     args = parser.parse_args()
-    output = json.dumps(run(args.exe), indent=2)
+    output = json.dumps(run(args.exe, require_single=args.require_single), indent=2)
     if args.report:
         args.report.write_text(output + "\n", encoding="utf-8")
     print(output)

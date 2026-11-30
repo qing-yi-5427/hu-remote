@@ -61,6 +61,10 @@ struct Metrics {
     #[serde(skip_serializing_if = "Option::is_none")]
     licenses_back_visible: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    license_overview_items: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    license_complete_visible: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     licenses_components: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     licenses_text_scrollable: Option<bool>,
@@ -83,7 +87,7 @@ pub struct Run {
     save_png: bool,
     asked: bool,
     select_language: Option<crate::i18n::Language>,
-    open_licenses: bool,
+    licenses_request: Option<bool>,
     metrics: Metrics,
 }
 
@@ -110,7 +114,9 @@ impl Run {
                     select_language: std::env::var("MACDESK_QA_SELECT_LANGUAGE")
                         .ok()
                         .and_then(|tag| crate::i18n::Language::from_tag(&tag)),
-                    open_licenses: std::env::var_os("MACDESK_QA_LICENSES").is_some(),
+                    licenses_request: std::env::var("MACDESK_QA_LICENSES")
+                        .ok()
+                        .map(|mode| mode == "complete"),
                     metrics: Metrics::default(),
                 });
             }
@@ -132,22 +138,26 @@ impl Run {
             Some(response.enabled() && clip.contains_rect(response.rect));
     }
 
-    pub fn open_licenses(&mut self, response: &egui::Response, clip: egui::Rect) -> bool {
-        if self.open_licenses {
-            let visible = response.enabled() && clip.contains_rect(response.rect);
-            self.metrics.licenses_entry_visible = Some(visible);
-            if visible {
-                self.open_licenses = false;
-                return true;
-            }
+    pub fn open_licenses(&mut self, response: &egui::Response, clip: egui::Rect) -> Option<bool> {
+        self.licenses_request?;
+        let visible = response.enabled() && clip.contains_rect(response.rect);
+        self.metrics.licenses_entry_visible = Some(visible);
+        if visible {
+            self.licenses_request.take()
+        } else {
+            None
         }
-        false
     }
 
     pub fn licenses_view(&mut self, view: &crate::licenses::ViewState) {
         self.metrics.licenses_back_visible = Some(view.back_visible);
-        self.metrics.licenses_components = Some(view.components);
-        self.metrics.licenses_text_scrollable = Some(view.text_scrollable);
+        if view.showing_complete {
+            self.metrics.licenses_components = Some(view.components);
+            self.metrics.licenses_text_scrollable = Some(view.text_scrollable);
+        } else {
+            self.metrics.license_overview_items = Some(view.overview_items);
+            self.metrics.license_complete_visible = Some(view.complete_visible);
+        }
     }
 
     pub fn wait_for_connection(&mut self) {

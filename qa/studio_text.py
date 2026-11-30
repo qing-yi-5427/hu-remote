@@ -22,6 +22,7 @@ import pywintypes
 from websockets.sync.client import connect
 
 from legacy_session import DevTools, viewer_endpoint, wait_for
+from app_executable import studio_command
 from mac_fixture import credential_file, saved_mac
 from studio_transfers import SSH
 
@@ -259,7 +260,7 @@ def test(binary):
         original = windows_signature()
         with preserve_windows() as windows_write:
             child = subprocess.Popen(
-                [str(binary), '--host', target['Host'], '--port', str(target['Port']),
+                [*studio_command(binary), '--host', target['Host'], '--port', str(target['Port']),
                  '--session', 'highperf', '--density', 'physical', '--autostart', '1', '--credentials-stdin', '1',
                  '--clipboard', '0'],
                 env=env, stdin=subprocess.PIPE,
@@ -342,7 +343,7 @@ def observe_remote(binary):
         env = {**os.environ, 'WEBVIEW2_USER_DATA_FOLDER': str(folder/'profile'),
                'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS': f'--remote-debugging-port={debug} --remote-debugging-address=127.0.0.1'}
         child = subprocess.Popen(
-            [str(binary), '--host', target['Host'], '--port', str(target['Port']),
+            [*studio_command(binary), '--host', target['Host'], '--port', str(target['Port']),
              '--session', 'highperf', '--density', 'physical', '--autostart', '1',
              '--credentials-stdin', '1', '--clipboard', '0', '--qa-clipboard-observer', '1'],
             env=env, stdin=subprocess.PIPE,
@@ -414,7 +415,7 @@ def observe_remote(binary):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--binary', type=Path, default=Path('target/release/perchdesk-studio.exe'))
+    parser.add_argument('--exe', '--binary', dest='binary', type=Path)
     parser.add_argument('--observe-remote', action='store_true')
     args = parser.parse_args()
     print(json.dumps((observe_remote if args.observe_remote else test)(args.binary), ensure_ascii=False, indent=2))

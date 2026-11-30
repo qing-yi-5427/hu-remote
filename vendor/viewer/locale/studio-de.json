@@ -305,5 +305,12 @@
   "版本 {version}": "Version {version}",
   "返回": "Zurück",
   "版权声明": "Urheberrechtshinweise",
-  "许可证正文": "Lizenztext"
+  "许可证正文": "Lizenztext",
+  "完整许可": "Vollständige Lizenzen",
+  "屏幕共享协议与 RTP 组帧": "Protokolle zur Bildschirmfreigabe und RTP-Zusammensetzung",
+  "公开代码仅用于 H.264 RTP 组帧与参数集处理": "Veröffentlichter Code nur für H.264-RTP-Zusammensetzung und Parametersätze",
+  "剪贴板与文件传输协议参考": "Protokollreferenz für Zwischenablage und Dateiübertragung",
+  "H.264 视频备用解码": "Ersatzdecoder für H.264-Video",
+  "AAC-ELD 音频解码": "AAC-ELD-Audiodekodierung",
+  "Windows 原生界面": "Native Windows-Oberfläche"
 }

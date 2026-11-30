@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.request import build_opener,ProxyHandler
 from PIL import Image
 from websockets.sync.client import connect
+from app_executable import studio_command
 from legacy_session import DevTools,wait_for
 from mac_fixture import saved_mac,credential_file
 from studio_display import studio_release_hash
@@ -99,7 +100,7 @@ def test(mode, report, mebibytes=0, files_only=False):
         env={**os.environ,'WEBVIEW2_USER_DATA_FOLDER':str(folder/'profile'),'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS':f'--remote-debugging-port={debug} --remote-debugging-address=127.0.0.1'}
         ssh=SSH(folder)
         creds=credential_file().read_text(encoding='utf-8-sig').splitlines()
-        child=subprocess.Popen(['target/release/perchdesk-studio.exe','--host',target['Host'],'--port',str(target['Port']),'--clipboard','0'],env=env)
+        child=subprocess.Popen([*studio_command(),'--host',target['Host'],'--port',str(target['Port']),'--clipboard','0'],env=env)
         http=build_opener(ProxyHandler({}))
         try:
             def page():

@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 
+from app_executable import app_executable
 from mac_fixture import credential_file, mac_fixture, saved_mac
 from process_resources import difference, snapshot
 
@@ -66,5 +67,6 @@ if __name__ == '__main__':
     parser.add_argument('--visual', action='store_true')
     parser.add_argument('--exe', type=Path)
     args = parser.parse_args()
-    executable = 'PerchDesk.exe' if args.desktop else 'arp-qa-core-probe.exe'
-    run((args.exe or Path('target/release', executable)).resolve(strict=True), args.desktop, args.visual)
+    executable = (app_executable(args.exe) if args.desktop else
+                  (args.exe or Path('target/release/arp-qa-core-probe.exe')).resolve(strict=True))
+    run(executable, args.desktop, args.visual)

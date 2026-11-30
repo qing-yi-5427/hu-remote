@@ -477,10 +477,9 @@ impl App {
     fn studio_command(&self, high_performance: bool) -> Result<StudioLaunch, String> {
         let destination = connection::endpoint(&self.profile)?;
         let ssh = connection::ssh_config(&self.profile, &destination)?;
-        let program = std::env::current_exe()
-            .map_err(|error| error.to_string())?
-            .with_file_name("perchdesk-studio.exe");
+        let program = std::env::current_exe().map_err(|error| error.to_string())?;
         let mut command = Command::new(program);
+        command.arg("--studio");
         command.env("PERCHDESK_LANGUAGE", i18n::current().tag());
         let direct = ssh.is_none();
         let announced_ip = self
@@ -1064,6 +1063,11 @@ fn poll_background<T>(receiver: &Receiver<Result<T, String>>) -> Option<Result<T
 }
 
 fn main() -> eframe::Result {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--studio") {
+        macdesk_studio::run_cli(args);
+        return Ok(());
+    }
     let initial_size = vec2(1000.0, 650.0);
     let min_size = HOME_MIN;
     #[cfg(feature = "qa")]

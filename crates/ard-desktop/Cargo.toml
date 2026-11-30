@@ -1,6 +1,6 @@
 [package]
 name = "ard-desktop"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 build = "../../tools/windows_resource.rs"
 
@@ -12,7 +12,7 @@ name = "PerchDesk"
 path = "src/main.rs"
 
 [features]
-qa = ["dep:image"]
+qa = ["dep:image", "macdesk-studio/qa"]
 
 [dependencies]
 ard-core = { path = "../ard-core" }
@@ -20,6 +20,7 @@ ard-links = { path = "../ard-links" }
 clipboard-win = "5.4"
 eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+macdesk-studio = { path = "../macdesk-studio" }
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

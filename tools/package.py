@@ -9,7 +9,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "dist"
-APP = OUT / "互-Windows-x64"
+APP = OUT / "互-便携版"
 TARGET = "x86_64-pc-windows-msvc"
 
 
@@ -78,15 +78,14 @@ def main():
     info=run("rustc","-vV",output=True).decode()
     if f"host: {TARGET}" not in info:
         raise SystemExit("This release script requires the Windows x64 MSVC host toolchain.")
-    run("cargo","build","--workspace","--release","--locked")
+    run("cargo","build","-p","ard-desktop","--release","--locked")
     metadata=json.loads(run("cargo","metadata","--locked","--format-version","1","--filter-platform",TARGET,output=True))
     APP.mkdir(parents=True,exist_ok=True)
-    included=[]
-    for filename, published_name in [("PerchDesk.exe","互.exe"), ("PerchDesk.exe","PerchDesk.exe"),
-                                     ("perchdesk-studio.exe","perchdesk-studio.exe")]:
-        dst=APP/published_name
-        shutil.copy2(Path(metadata["target_directory"])/"release"/filename,dst)
-        included.append(dst)
+    executable = APP / "互.exe"
+    shutil.copy2(Path(metadata["target_directory"]) / "release" / "PerchDesk.exe", executable)
+    public_executable = OUT / "Hu.exe"
+    shutil.copy2(executable, public_executable)
+    included = [executable]
     readme = APP / "README.md"
     shutil.copy2(ROOT / "README.md", readme)
     included.append(readme)
@@ -109,7 +108,7 @@ def main():
     aliases = (OUT/"PerchDesk-win-x64.zip", OUT/"PerchDesk-source.zip")
     for artifact, alias in zip((binary,source),aliases):
         shutil.copy2(artifact, alias)
-    sums="".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in (binary,source,*aliases))
+    sums="".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in (public_executable,binary,source,*aliases))
     (OUT/"SHA256SUMS.txt").write_text(sums,encoding="utf-8")
     print(sums,end="")
 

@@ -73,24 +73,31 @@ body:not(.deskShowControls) #noVNC_control_bar_anchor {visibility:hidden}
 #desk-clipboard-compose:not([open]) textarea, #desk-clipboard-compose:not([open]) button {display:none}
 .mirraClipboardReceived {margin:5px 0}
 #mirraWinPanel pre {white-space:pre-wrap;overflow-wrap:anywhere;max-height:48vh;overflow:auto;color:var(--muted);font:12px/1.55 Consolas,monospace}
-#deskLicenses {box-sizing:border-box;width:min(92vw,706px);height:min(75vh,630px);min-height:min(335px,90vh);
-    max-height:calc(100vh - 20px);padding:0;overflow:hidden;color:var(--text);background:var(--surface);
+#deskLicenses {box-sizing:border-box;width:min(92vw,706px);max-height:min(80vh,630px);
+    padding:0;overflow:hidden;color:var(--text);background:var(--surface);
     border:1px solid var(--stroke);border-radius:8px;box-shadow:var(--shadow);font:14px var(--ui)}
-#deskLicenses[open] {display:grid;grid-template-rows:auto auto minmax(0,1fr)}
+#deskLicenses.deskLicenseFullView {height:min(75vh,630px)}
+#deskLicenses[open] {display:grid;grid-template-rows:auto auto minmax(0,1fr) auto}
+#deskLicenses [hidden] {display:none}
 #deskLicenses::backdrop {background:rgb(0 0 0 / .33)}
 #deskLicenses header {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 20px 12px}
-#deskLicenses h2 {margin:0;font:600 21px var(--ui)}
-.deskLicenseSearch {display:grid;gap:5px;padding:0 20px 12px;color:var(--muted)}
+#deskLicenses h2 {margin:0;min-width:0;overflow-wrap:anywhere;font:600 21px var(--ui)}
+#deskLicenses footer {grid-row:4;display:flex;justify-content:flex-end;padding:10px 20px;border-top:1px solid var(--stroke)}
+.deskLicenseSearch {grid-row:2;display:grid;gap:5px;padding:0 20px 12px;color:var(--muted)}
 #deskLicenses input {box-sizing:border-box;width:100%;min-height:34px;padding:6px 9px;color:var(--text);
     background:var(--surface);border:1px solid var(--stroke);border-radius:4px;font:14px var(--ui)}
-.deskLicenseContent {overflow:auto;overscroll-behavior:contain;padding:3px 20px 16px;border-top:1px solid var(--stroke)}
+.deskLicenseContent {grid-row:3;overflow:auto;overscroll-behavior:contain;padding:3px 20px 16px;border-top:1px solid var(--stroke)}
 .deskLicenseStatus {margin:12px 0;color:var(--muted)}
-.deskLicenseEntry {border-bottom:1px solid var(--stroke)}
-.deskLicenseEntry summary {cursor:pointer;padding:11px 7px;overflow-wrap:anywhere}
-.deskLicenseEntry summary::marker {color:var(--accent)}
-.deskLicenseEntry summary strong {font-weight:600;margin-inline-start:5px}
-.deskLicenseEntry summary span {display:inline-block;color:var(--muted);font-size:12px;margin-inline-start:8px}
-.deskLicenseEntry summary:hover {background:var(--hover)}
+.deskLicenseOverview {margin:0;padding:0;list-style:none}
+.deskLicenseOverview li {padding:10px 0;border-bottom:1px solid var(--stroke);overflow-wrap:anywhere}
+.deskLicenseOverview li:last-child {border-bottom:0;padding-bottom:0}
+.deskLicenseOverviewLabel {display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 16px}
+.deskLicenseOverviewLabel span,.deskLicenseOverview p,.deskLicenseVersion {color:var(--muted)}
+.deskLicenseOverview p {margin:4px 0 0}
+#deskLicenses .deskLicenseEntry {display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 8px;width:100%;text-align:start;
+    border:0;border-bottom:1px solid var(--stroke);border-radius:0;padding:11px 7px;overflow-wrap:anywhere}
+.deskLicenseEntry strong {font-weight:600}
+.deskLicenseEntry span {color:var(--muted);font-size:12px}
 .deskLicenseText {padding:0 8px 10px;overflow-wrap:anywhere}
 .deskLicenseText h3 {font:600 13px var(--ui);margin:12px 0 5px}
 .deskLicenseText p {margin:7px 0}

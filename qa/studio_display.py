@@ -13,17 +13,18 @@ import tempfile
 import time
 
 from websockets.sync.client import connect
+from app_executable import app_executable, studio_command
 from legacy_session import DevTools, viewer_endpoint, wait_for
 from mac_fixture import credential_file, saved_mac
 
 
-def studio_release_hash():
-    with Path("target/release/perchdesk-studio.exe").open("rb") as binary:
+def studio_release_hash(executable=None):
+    with app_executable(executable).open("rb") as binary:
         return hashlib.file_digest(binary, "sha256").hexdigest()
 
 
 @contextmanager
-def viewer(session, density, control=False, *, mute_audio=False, ctrl_command=None, autostart=True):
+def viewer(session, density, control=False, *, mute_audio=False, ctrl_command=None, autostart=True, executable=None):
     target = saved_mac()
     user, password = credential_file().read_text(encoding="utf-8-sig").splitlines()[:2]
     with socket.socket() as reserve:
@@ -35,7 +36,7 @@ def viewer(session, density, control=False, *, mute_audio=False, ctrl_command=No
             browser_args += " --mute-audio --disable-audio-output"
         env = {**os.environ, "WEBVIEW2_USER_DATA_FOLDER": folder,
                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": browser_args}
-        arguments = ["target/release/perchdesk-studio.exe", "--host", target["Host"],
+        arguments = [*studio_command(executable), "--host", target["Host"],
             "--port", str(target["Port"]), "--autostart", "1" if autostart else "0", "--session", session, "--density", density,
             "--credentials-stdin", "1", "--view-only", "0" if control else "1", "--clipboard", "0"]
         if ctrl_command is not None:
@@ -66,7 +67,9 @@ def window_handle(pid):
         owner = wintypes.DWORD()
         api.GetWindowThreadProcessId(window, ctypes.byref(owner))
         if owner.value == pid and api.IsWindowVisible(window):
-            found.append(window)
+            bounds = wintypes.RECT()
+            if api.GetClientRect(window, ctypes.byref(bounds)) and bounds.right > 0 and bounds.bottom > 0:
+                found.append(window)
         return True
     api.EnumWindows(check, 0)
     if not found:
@@ -86,8 +89,8 @@ def snapshot(dev):
     })()""")
 
 
-def check(mode):
-    with viewer(mode, "physical") as (dev, pid):
+def check(mode, executable=None):
+    with viewer(mode, "physical", executable=executable) as (dev, pid):
         def ready():
             s = snapshot(dev)
             return s if s["encrypted"] and s["connected"] and (s["decoded"] > 0 if mode == "highperf" else s["framebuffer"][0] > 0) else None
@@ -109,7 +112,7 @@ def check(mode):
         def physical_match(s):
             return s["framebuffer"] == s["media"] and all(abs(p - css * s["dpi"]) <= 2 for p,css in zip(s["media"],s["viewport"]))
         passed = (physical_match(first) and physical_match(second)) if mode == "highperf" else first["framebuffer"] == second["framebuffer"]
-        return {"mode": mode, "releaseSha256": studio_release_hash(), "defaultCredentialPipe": True,
+        return {"mode": mode, "releaseSha256": studio_release_hash(executable), "defaultCredentialPipe": True,
                 "before": first, "after": second, "pass": passed}
 
 
@@ -117,9 +120,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode",choices=["highperf","share"],required=True)
     parser.add_argument("--report",type=Path)
+    parser.add_argument("--exe",type=Path)
     options = parser.parse_args()
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    result = check(options.mode)
+    result = check(options.mode, options.exe)
     output = json.dumps(result, ensure_ascii=False, indent=2)
     if options.report:
         options.report.write_text(output, encoding="utf-8")

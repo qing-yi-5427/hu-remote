@@ -2,14 +2,13 @@
 
 import argparse
 import ctypes
-import hashlib
 import json
 from pathlib import Path
 from time import monotonic, sleep
 
 from legacy_session import wait_for
 from mac_fixture import credential_file
-from studio_display import viewer, window_handle
+from studio_display import studio_release_hash, viewer, window_handle
 
 
 STATE = """(async () => {
@@ -143,9 +142,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
-    with Path("target/release/perchdesk-studio.exe").open("rb") as exe:
-        digest = hashlib.file_digest(exe, "sha256").hexdigest()
-    report = {"releaseSha256": digest, "flow": "Start, Connect, Disconnect, Connect in the same viewer",
+    report = {"releaseSha256": studio_release_hash(), "flow": "Start, Connect, Disconnect, Connect in the same viewer",
               "capturedRemotePixels": False, "passed": False}
     try:
         run(report)

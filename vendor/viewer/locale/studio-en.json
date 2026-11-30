@@ -305,5 +305,12 @@
   "版本 {version}": "Version {version}",
   "返回": "Back",
   "版权声明": "Copyright notices",
-  "许可证正文": "License text"
+  "许可证正文": "License text",
+  "完整许可": "Full licenses",
+  "屏幕共享协议与 RTP 组帧": "Screen sharing protocols and RTP assembly",
+  "公开代码仅用于 H.264 RTP 组帧与参数集处理": "Public code used only for H.264 RTP assembly and parameter sets",
+  "剪贴板与文件传输协议参考": "Clipboard and file transfer protocol reference",
+  "H.264 视频备用解码": "Fallback H.264 video decoding",
+  "AAC-ELD 音频解码": "AAC-ELD audio decoding",
+  "Windows 原生界面": "Native Windows interface"
 }

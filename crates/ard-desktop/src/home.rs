@@ -194,14 +194,15 @@ impl App {
                             })
                             .inner;
                         #[cfg(feature = "qa")]
-                        let show_longest = self
+                        let capture_view = self
                             .qa
                             .as_mut()
-                            .is_some_and(|qa| qa.open_licenses(&entry, ui.clip_rect()));
+                            .and_then(|qa| qa.open_licenses(&entry, ui.clip_rect()));
                         #[cfg(not(feature = "qa"))]
-                        let show_longest = false;
-                        if entry.clicked() || show_longest {
-                            self.licenses = Some(crate::licenses::Page::new(show_longest));
+                        let capture_view = None;
+                        if entry.clicked() || capture_view.is_some() {
+                            self.licenses =
+                                Some(crate::licenses::Page::new(capture_view == Some(true)));
                             ctx.request_repaint();
                         }
                     });

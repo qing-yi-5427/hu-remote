@@ -21,6 +21,16 @@ test('every Studio catalog contains the same keys and translation placeholders',
     }
 });
 
+test('the shared license overview uses translated usage keys in every Studio locale', () => {
+    const overview = JSON.parse(read('../../licenses/overview.json'));
+    for (const language of supported.filter(tag => tag !== 'zh-CN')) {
+        const phrases = catalog(language);
+        for (const key of ['完整许可', ...overview.map(({ usage }) => usage)]) {
+            assert.ok(phrases[key]?.trim(), language + ': ' + key);
+        }
+    }
+});
+
 test('marked text, literal UI calls and upstream fallbacks use real catalog keys', () => {
     const cases = [
         ['../../ard.html', /data-studio-[a-z-]+="([^"]+)"/g],

@@ -3,7 +3,6 @@
 import argparse
 from contextlib import contextmanager
 import datetime
-import hashlib
 import json
 from pathlib import Path
 import queue
@@ -13,12 +12,11 @@ import tempfile
 from threading import Thread
 
 from legacy_session import wait_for
-from studio_display import snapshot, viewer
+from studio_display import snapshot, studio_release_hash, viewer
 from studio_transfers import SSH
 
 
 HERE = Path(__file__).resolve().parent
-STABLE_EXE = HERE.parent / "target" / "release" / "perchdesk-studio.exe"
 
 
 @contextmanager
@@ -121,10 +119,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
-    with STABLE_EXE.open("rb") as exe:
-        digest = hashlib.file_digest(exe, "sha256").hexdigest()
     report = {"timestampUTC": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-              "releaseSha256": digest, "clipboardEnabled": False, "viewOnly": True,
+              "releaseSha256": studio_release_hash(), "clipboardEnabled": False, "viewOnly": True,
               "windowsBrowserOutputDisabled": True, "syntheticToneSent": False,
               "macDefaultOutputChangedByTest": False, "recordedAudio": False}
     try:

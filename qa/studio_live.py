@@ -3,6 +3,7 @@ import argparse,hashlib,json,os,socket,subprocess,tempfile,time
 from pathlib import Path
 from urllib.request import build_opener,ProxyHandler
 from websockets.sync.client import connect
+from app_executable import app_executable, studio_command
 from legacy_session import DevTools,wait_for
 from mac_fixture import credential_file,saved_mac
 
@@ -15,10 +16,10 @@ def run(codec,seconds,size,workload,console,report,appkit,executable,fullscreen,
         tmp.bind(('127.0.0.1',0));debug=tmp.getsockname()[1]
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as data:
         scratch=Path(data)
-        test_binary=executable.resolve(strict=True)
+        test_binary=app_executable(executable)
         build_digest=hashlib.sha256(test_binary.read_bytes()).hexdigest()
         env={**os.environ,'WEBVIEW2_USER_DATA_FOLDER':str(scratch/'profile'),'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS':f'--remote-debugging-port={debug} --remote-debugging-address=127.0.0.1'}
-        child=subprocess.Popen([str(test_binary),'--host',target['Host'],'--port',str(target['Port']),'--clipboard','0'],env=env)
+        child=subprocess.Popen([*studio_command(test_binary),'--host',target['Host'],'--port',str(target['Port']),'--clipboard','0'],env=env)
         http=build_opener(ProxyHandler({}))
         try:
             def page():
@@ -171,7 +172,7 @@ if __name__=='__main__':
                       help='Use the AppKit pattern or cached scrolling office workload')
     args.add_argument('--active-office', action='store_true',
                       help='Select editor rows in the dedicated 4K office fixture over normal ARD input')
-    args.add_argument('--exe',type=Path,default=Path('target/release/perchdesk-studio.exe'))
+    args.add_argument('--exe',type=Path)
     args.add_argument('--client-fullscreen',action='store_true')
     args.add_argument('--report',type=Path)
     opt=args.parse_args()
