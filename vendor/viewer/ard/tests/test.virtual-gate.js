@@ -90,6 +90,142 @@ function resizingClient(t) {
     return {...h, original, settle(presented) { rfb._ardHp.busy = false; rfb._ardHpOnResizeDone(presented); }};
 }
 
+it('requests a cursorless virtual capture for controllers while respecting read-only and stored remote-cursor choices', t => {
+    const {rfb} = wireClient(t, {highPerformance:true});
+    strictEqual(rfb._ardHpWantsLocalCursor(),false);
+    rfb._ardVirtualDisplayAsked = true;
+    strictEqual(rfb._ardHpWantsLocalCursor(),true);
+    rfb._ardHpShowLocalCursor = false;
+    strictEqual(rfb._ardHpWantsLocalCursor(),false);
+    rfb._ardHpShowLocalCursor = true;
+    rfb._viewOnly = true;
+    strictEqual(rfb._ardHpWantsLocalCursor(),false);
+    rfb._ardVirtualMediaPending = true;
+    rfb._ardVirtualReadOnly = false;
+    strictEqual(rfb._ardHpWantsLocalCursor(),true);
+    rfb._ardVirtualReadOnly = true;
+    strictEqual(rfb._ardHpWantsLocalCursor(),false);
+    rfb._ardVirtualReadOnly = false;
+    rfb._ardControlMode = 0;
+    strictEqual(rfb._ardHpWantsLocalCursor(),false);
+});
+
+it('keeps the old cursor policy through media handoff and relies on local movement in cursorless HP', async t => {
+    const {rfb,settle} = resizingClient(t);
+    const moves = [], images = [];
+    rfb._ardCursorVisible = true;
+    rfb._cursor = {
+        clear() { rfb._canvas.style.cursor = 'none'; images.push('clear'); },
+        change(...args) { rfb._canvas.style.cursor = 'shape'; images.push(args[0]); },
+        move(...args) { moves.push(args); },
+    };
+    const shape = Uint8Array.of(9,8,7,255);
+    rfb._updateCursor(shape,0,0,1,1);
+    rfb._FBU = {encoding:1100, x:900, y:700};
+    rfb._handleRect();
+    deepStrictEqual(moves,[[900,700]]);
+
+    rfb._ardHpPresentCursor(true);
+    rfb._handleRect();
+    deepStrictEqual(moves,[[900,700]]);
+    rfb._ardSetHpLocalCursor(false);
+    strictEqual(rfb._ardHp.busy,true);
+    strictEqual(rfb._canvas.style.cursor,'shape');
+
+    // Actual picture activation, rather than setting changes, hides both
+    // cursor outputs. A new shape is still stored while they are hidden.
+    rfb._ardHpPresentCursor(false);
+    strictEqual(rfb._canvas.style.cursor,'none');
+    const updated = Uint8Array.of(6,5,4,255);
+    rfb._updateCursor(updated,0,0,1,1);
+    rfb._ardRestoreCursor();
+    strictEqual(rfb._canvas.style.cursor,'none');
+    rfb._handleRect();
+    deepStrictEqual(moves,[[900,700],[900,700]]);
+
+    // Another toggle while negotiation is in progress queues one follow-up
+    // only once the currently requested picture has actually shown.
+    rfb._ardSetHpLocalCursor(true);
+    settle(true);
+    await Promise.resolve();
+    strictEqual(rfb._ardHp.busy,true);
+    rfb._ardHpOnState('closed');
+    strictEqual(rfb._canvas.style.cursor,'shape');
+    strictEqual(images.at(-1),updated);
+});
+
+it('changes cursor ownership only when a picture with the new display layout is visible', async t => {
+    const {rfb,settle} = resizingClient(t);
+    const moves = [];
+    rfb._cursor = {
+        clear() { rfb._canvas.style.cursor = 'none'; },
+        change() { rfb._canvas.style.cursor = 'shape'; },
+        move(x,y) { moves.push([x,y]); },
+    };
+    const layout = (flags) => rfb._ardApplyDisplayInfo2({version:5,flags,width:1280,height:720,displays:[]},0,0);
+    rfb._updateCursor(Uint8Array.of(9,8,7,255),0,0,1,1);
+    layout(5);
+    rfb._ardHpPresentCursor(false);
+    strictEqual(rfb._canvas.style.cursor,'none');
+
+    layout(4);
+    // The server has moved to a physical display. The visible old virtual
+    // picture still contains a pointer of its own.
+    rfb._ardRestoreCursor();
+    strictEqual(rfb._canvas.style.cursor,'none');
+    rfb._ardHpPresentCursor(false);
+    strictEqual(rfb._canvas.style.cursor,'shape');
+    settle(true);
+    await Promise.resolve();
+    strictEqual(rfb._ardHp.busy,false);
+
+    layout(5);
+    rfb._FBU = {encoding:1100,x:500,y:400};
+    rfb._handleRect();
+    deepStrictEqual(moves,[[500,400]]);
+    rfb._ardHpPresentCursor(true);
+    layout(4);
+    rfb._handleRect();
+    deepStrictEqual(moves,[[500,400]]);
+    rfb._ardHpPresentCursor(false);
+    rfb._handleRect();
+    deepStrictEqual(moves,[[500,400],[500,400]]);
+    settle(true);
+    await Promise.resolve();
+    strictEqual(rfb._ardHp.busy,false);
+});
+
+it('removes a predefined system cursor when the fallback layer takes a new bitmap', t => {
+    const {rfb} = resizingClient(t);
+    const shape = Uint8Array.of(9,8,7,255);
+    const bitmaps = [];
+    rfb._cursor = {
+        clear() { rfb._canvas.style.cursor = 'none'; },
+        change(rgba) { bitmaps.push(rgba); }, // Software layer leaves CSS alone.
+    };
+    rfb._ardCurrentCursorId = 1;
+    rfb._refreshCursor();
+    strictEqual(rfb._canvas.style.cursor,'text');
+    rfb._updateCursor(shape,0,0,1,1);
+    strictEqual(rfb._canvas.style.cursor,'none');
+    deepStrictEqual(bitmaps,[shape]);
+});
+
+it('keeps a visible local shape on the original display and after an observe cursor is hidden and restored', t => {
+    const {rfb} = wireClient(t, {requireVirtual:false});
+    rfb._rfbConnectionState = 'connected';
+    const images = [];
+    rfb._cursor = {clear() { images.push('clear'); }, change(rgba) { images.push(rgba); }};
+    rfb._ardHpCursorCaptureWithout = false;
+    const image = Uint8Array.of(2,3,4,255);
+    rfb._updateCursor(image,0,0,1,1);
+    rfb._ardCursorVisible = false;
+    rfb._ardSetEmptyCursor();
+    rfb._ardCursorVisible = true;
+    rfb._ardRestoreCursor();
+    deepStrictEqual(images,[image,'clear',image]);
+});
+
 it('refreshes the displayed fit and schedules viewport follow once per DPI change across sinks', t => {
     const {rfb} = resizingClient(t);
     const events = [];

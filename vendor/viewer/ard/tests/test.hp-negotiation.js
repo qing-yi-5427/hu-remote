@@ -145,7 +145,7 @@ describe('Offer (message 0x1c)', () => {
         strictEqual(msg[1], 0);
         strictEqual(view.getUint16(2), msg.length - 4);
         strictEqual(view.getUint16(4), 3);
-        deepStrictEqual([...msg.subarray(6, 10)], [1, 0, 0, 0]);
+        deepStrictEqual([...msg.subarray(6, 10)], [0, 0, 0, 1]);
         const audioSize = view.getUint16(10);
         const videoSize = view.getUint16(12);
         deepStrictEqual([view.getUint16(14), view.getUint16(16), view.getUint16(18)], [0, 0, 0]);
@@ -182,6 +182,15 @@ describe('Offer (message 0x1c)', () => {
         strictEqual(protobuf.getAll(blob, 9).length, 10);
         strictEqual(protobuf.get(blob, 13), ntpTime);
         strictEqual(protobuf.get(blob, 18), 1);
+    });
+
+    it('sets only the cursor-suppression bit in the network-order offer flags', async () => {
+        const secrets = fixedSecrets();
+        const ordinary = await buildOffer(secrets, {ntpTime});
+        const cursorless = await buildOffer(secrets, {ntpTime,captureWithoutCursor:true});
+        deepStrictEqual([...cursorless.subarray(6,10)], [0,0,0,5]);
+        cursorless[9] = 1;
+        deepStrictEqual(cursorless,ordinary);
     });
 
     it('C5 lists only the selected decoder in the Apple video offer', async () => {

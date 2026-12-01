@@ -107,7 +107,7 @@ export class HpSession {
      */
     constructor({ mediaUrl, sendOffer, holdOffer, createSink, createAudio, audioMuted, onState,
                   onResize, geometryAwaitingPicture, feedback, endpoint, videoCodecs = ['hevc'], requestedStripes = 4,
-                  allowStripeFallback = false, autoHevcFallback = false, prepareHevc,
+                  allowStripeFallback = false, autoHevcFallback = false, prepareHevc, captureWithoutCursor,
                   visibility = globalThis.document, WebSocketImpl, now, log, warn }) {
         this._mediaUrl = mediaUrl;
         this._sendOffer = sendOffer;
@@ -133,6 +133,7 @@ export class HpSession {
         this._avcIdrRequested = false;
         this._feedback = Object.assign({ reports: true, acks: true, rateControl: true, fullIntra: true }, feedback);
         this._endpoint = endpoint;
+        this._captureWithoutCursor = captureWithoutCursor || (() => false);
         this._requestedStripes = requestedStripes;
         this._allowStripeFallback = allowStripeFallback;
         this._videoCodecs = [...new Set(videoCodecs)].filter(c => c === 'h264' || (c === 'hevc' && requestedStripes !== 1));
@@ -416,9 +417,11 @@ export class HpSession {
 
     async _prepareOffer(secrets) {
         this._takePreparedHevc()?.close();
+        secrets.captureWithoutCursor = this._captureWithoutCursor();
         const [offer] = await Promise.all([
             buildOffer(secrets, {
                 endpoint: this._endpoint, videoCodecs: this._videoCodecs, requestedStripes: this._requestedStripes,
+                captureWithoutCursor: secrets.captureWithoutCursor,
             }),
             this._nativeMedia?.prepare(secrets),
             this._videoCodecs[0] === 'hevc' && this._prepareHevc?.(this._requestedStripes)?.then(socket => {
@@ -781,6 +784,7 @@ export class HpSession {
             width: answer.video.width,
             height: answer.video.height,
             stripes: answer.video.stripes,
+            captureWithoutCursor: secrets.captureWithoutCursor,
             waitForFullPicture: true,
             blocksSparse: frame => assembler.blocksSparse(frame),
             allowNativeAvc: true,
@@ -832,6 +836,7 @@ export class HpSession {
             width: answer.video.width,
             height: answer.video.height,
             stripes: answer.video.stripes,
+            captureWithoutCursor: secrets.captureWithoutCursor,
             waitForFullPicture: true,
             blocksSparse: frame => assembler.blocksSparse(frame),
             allowNativeAvc: false,

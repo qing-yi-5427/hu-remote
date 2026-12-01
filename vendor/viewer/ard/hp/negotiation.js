@@ -17,8 +17,10 @@ import {
 
 export const MSG_MEDIA_STREAM_NEGOTIATION = 0x1c;
 export const OFFER_VERSION = 3;
-// One video stream, with a 60 Hz receiver. Keep the server's cursor support.
+// A 60 Hz receiver. Bit 2 omits the pointer from video while RFB keeps
+// sending its cursor metadata (remotex Apple RFB 003.889 measurements).
 export const OFFER_FLAGS = 1;
+const OFFER_WITHOUT_VIDEO_CURSOR = 0x4;
 export const KEY_BLOCK_LENGTH = 92;
 
 const KEY_BLOB = 'avcMediaStreamNegotiatorMediaBlob';
@@ -137,7 +139,8 @@ async function buildStreamOffer(mode, blobFields, callId, endpoint) {
  * The complete 0x1c message: header, session id, then for audio and for
  * video a key block followed by that stream's offer.
  */
-export async function buildOffer(secrets, { ntpTime, endpoint = DEFAULT_ENDPOINT, videoCodecs, requestedStripes } = {}) {
+export async function buildOffer(secrets, { ntpTime, endpoint = DEFAULT_ENDPOINT, videoCodecs, requestedStripes,
+                                            captureWithoutCursor = false } = {}) {
     if (ntpTime === undefined) ntpTime = ntpFromUnixMs(Date.now());
     if (secrets.audioKeys.length !== KEY_BLOCK_LENGTH ||
         secrets.videoKeys.length !== KEY_BLOCK_LENGTH ||
@@ -162,8 +165,8 @@ export async function buildOffer(secrets, { ntpTime, endpoint = DEFAULT_ENDPOINT
     msg[0] = MSG_MEDIA_STREAM_NEGOTIATION;
     view.setUint16(2, total - 4);
     view.setUint16(4, OFFER_VERSION);
-    // The flags word is host-endian on the Mac. The surrounding lengths are big-endian.
-    view.setUint32(6, OFFER_FLAGS, true);
+    // macOS 27.3 honors the flags in network byte order, like the lengths.
+    view.setUint32(6, OFFER_FLAGS | (captureWithoutCursor ? OFFER_WITHOUT_VIDEO_CURSOR : 0));
     view.setUint16(10, audio.length);
     view.setUint16(12, video.length);
     // Three further stream sizes stay 0.

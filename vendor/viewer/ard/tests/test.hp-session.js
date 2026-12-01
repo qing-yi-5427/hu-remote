@@ -363,6 +363,31 @@ describe('High Performance session', () => {
         strictEqual(session.state, 'idle');
     });
 
+    it('uses the cursor preference sent with each offer even if the preference changes before the answer', async () => {
+        let withoutCursor = true;
+        create({captureWithoutCursor:() => withoutCursor});
+        ws.open();
+        session.handleMessage1(message1());
+        await until(() => offers.length === 1, 'the cursorless offer');
+        deepStrictEqual([...offers[0].subarray(6,10)], [0,0,0,5]);
+        withoutCursor = false;
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 1, 'the first sink');
+        strictEqual(sinks[0].opts.captureWithoutCursor,true);
+        sinks[0].opts.onFirstFrame();
+
+        session.reoffer();
+        await until(() => offers.length === 2, 'the offer with a baked cursor');
+        deepStrictEqual([...offers[1].subarray(6,10)], [0,0,0,1]);
+        withoutCursor = true;
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2, 'the replacement sink');
+        strictEqual(sinks[1].opts.captureWithoutCursor,false);
+        strictEqual(sinks[0].closed,false);
+        sinks[1].opts.onFirstPicture();
+        strictEqual(sinks[0].closed,true);
+    });
+
     it('sends the offer only when the server has asked and the media channel is open', async () => {
         create();
         session.handleMessage1(message1());

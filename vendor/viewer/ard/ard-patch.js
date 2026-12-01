@@ -103,6 +103,8 @@ const _origSendEncodings = RFB.prototype._sendEncodings;
 const _origNormalMsg = RFB.prototype._normalMsg;
 const _origHandleRect = RFB.prototype._handleRect;
 const _origUpdateConnectionState = RFB.prototype._updateConnectionState;
+const _origUpdateCursor = RFB.prototype._updateCursor;
+const _origRefreshCursor = RFB.prototype._refreshCursor;
 const _origHandleSecurityResult = RFB.prototype._handleSecurityResult;
 const _origSendKey = RFB.prototype.sendKey;
 const _origIsSupportedSecurityType = RFB.prototype._isSupportedSecurityType;
@@ -1169,6 +1171,9 @@ RFB.prototype._ardApplyDisplayInfo2 = function (info, rectW, rectH) {
     }
 
     if (info === null) return;
+    if (info.version === 5 && (info.flags & 5)) {
+        this._ardCursorVirtualDisplay = Boolean(info.flags & 1);
+    }
 
     // Ask for the whole picture after every DisplayInfo2, as Apple's viewer
     // does. The server sends one whenever what it shows changes (another
@@ -1209,15 +1214,33 @@ RFB.prototype._ardApplyDisplayInfo2 = function (info, rectW, rectH) {
 };
 
 // CursorAlpha (1104): [u32be cursorId][u32be dataSize][zlib data if dataSize>0]
-// In High Performance the server bakes the cursor into the HEVC picture on a
-// virtual display (a real/shared display does not), so drawing the client's own
-// cursor too would show a double — as Apple's own viewer does. The client cursor
-// is therefore hidden by default while HP media is on screen; the page's
-// "Show local cursor" advanced setting (rfb._ardHpShowLocalCursor) draws it
-// anyway. Only High Performance is affected; a standard session always draws it.
+// On a virtual display the offer controls whether the video carries the
+// remote pointer. Use the policy of the picture that is actually visible.
 RFB.prototype._ardHideLocalCursorInHp = function () {
-    if (!this._ardHp) return false;
-    return !this._ardHpShowLocalCursor;
+    return this._ardHpCursorVirtual && this._ardHpCursorCaptureWithout === false;
+};
+
+RFB.prototype._updateCursor = function (...args) {
+    if (this._rfbAppleARD) this._ardCurrentCursorId = -1;
+    return _origUpdateCursor.apply(this, args);
+};
+
+RFB.prototype._refreshCursor = function () {
+    if (this._rfbAppleARD && (this._rfbConnectionState === 'connecting' || this._rfbConnectionState === 'connected')) {
+        if (this._ardCursorVisible === false || this._ardHideLocalCursorInHp()) {
+            this._cursor.clear();
+            return;
+        }
+        if (this._ardCurrentCursorId >= 0 && this._ardCurrentCursorId < 1000) {
+            this._cursor.clear();
+            this._ardSetPredefinedCursor(this._ardCurrentCursorId);
+            return;
+        }
+        // A software cursor draws only into its separate layer. Remove a
+        // preceding predefined system cursor before drawing a bitmap.
+        this._canvas.style.cursor = 'none';
+    }
+    return _origRefreshCursor.call(this);
 };
 
 RFB.prototype._ardHandleCursorAlpha = function () {
@@ -1257,13 +1280,8 @@ RFB.prototype._ardHandleCursorAlpha = function () {
             }
 
             this._ardCursorCache.set(cursorId, { rgba, hotx, hoty, w, h });
+            this._updateCursor(rgba, hotx, hoty, w, h);
             this._ardCurrentCursorId = cursorId;
-
-            if (this._ardHideLocalCursorInHp()) {
-                this._canvas.style.cursor = 'none';
-            } else if (this._ardCursorVisible) {
-                this._updateCursor(rgba, hotx, hoty, w, h);
-            }
 
             Log.Debug("ARD: CursorAlpha — new cursor id=" + cursorId +
                       " " + w + "x" + h);
@@ -1273,9 +1291,7 @@ RFB.prototype._ardHandleCursorAlpha = function () {
     } else if (cursorId >= 1000 && dataSize === 0) {
         // Set cached cursor
         const cached = this._ardCursorCache.get(cursorId);
-        if (this._ardHideLocalCursorInHp()) {
-            this._canvas.style.cursor = 'none';
-        } else if (cached && this._ardCursorVisible) {
+        if (cached) {
             this._updateCursor(cached.rgba, cached.hotx, cached.hoty,
                               cached.w, cached.h);
         }
@@ -1286,11 +1302,8 @@ RFB.prototype._ardHandleCursorAlpha = function () {
         if (dataSize > 0) {
             this._sock.rQskipBytes(dataSize);
         }
-        if (this._ardHideLocalCursorInHp()) {
-            this._canvas.style.cursor = 'none';
-        } else {
-            this._ardSetPredefinedCursor(cursorId);
-        }
+        this._ardCurrentCursorId = cursorId;
+        this._refreshCursor();
         Log.Debug("ARD: CursorAlpha — predefined cursor id=" + cursorId);
     }
 
@@ -1310,20 +1323,10 @@ RFB.prototype._ardSetPredefinedCursor = function (id) {
 
 // Cursor visibility helpers
 RFB.prototype._ardSetEmptyCursor = function () {
-    const empty = new Uint8Array(4); // 1x1 transparent
-    this._updateCursor(empty, 0, 0, 1, 1);
+    this._cursor.clear();
 };
 
 RFB.prototype._ardRestoreCursor = function () {
-    if (this._ardCurrentCursorId >= 1000) {
-        const cached = this._ardCursorCache.get(this._ardCurrentCursorId);
-        if (cached) {
-            this._updateCursor(cached.rgba, cached.hotx, cached.hoty,
-                              cached.w, cached.h);
-            return;
-        }
-    }
-    // No cached cursor to restore — show default
     this._refreshCursor();
 };
 
@@ -1440,12 +1443,17 @@ Object.defineProperty(RFB.prototype, 'ardControlMode', {
     get() { return this._ardControlMode; },
     set(mode) {
         if (this._ardVirtualMediaPending || (mode !== 0 && mode !== 1 && mode !== 2)) return;
+        const hadLocalCursor = this._ardHpWantsLocalCursor();
         this._ardControlMode = mode;
         this._viewOnly = (mode === 0);
         if (this._rfbConnectionState === 'connected' && this._rfbAppleARD) {
             RFB.messages.ardSetMode(this._sock, mode);
             this._sock.flush();
             ardUpdateInfoPanel(this);
+            if (hadLocalCursor !== this._ardHpWantsLocalCursor()) {
+                this._ardHpCursorChoicePending = true;
+                this._ardSyncHpCursorOffer();
+            }
         }
     }
 });
@@ -1571,7 +1579,11 @@ RFB.prototype._handleRect = function () {
         switch (this._FBU.encoding) {
             case pseudoEncodingArdCursorPos:  // 1100
                 Log.Debug("ARD: CursorPos — x=" + this._FBU.x + ", y=" + this._FBU.y);
-                this._cursor.move(this._FBU.x, this._FBU.y);
+                // In cursorless virtual video the local pointer follows
+                // browser input. Server positions are delayed remote pixels.
+                if (!this._ardHpCursorVirtual || this._ardHpCursorCaptureWithout !== true) {
+                    this._cursor.move(this._FBU.x, this._FBU.y);
+                }
                 return true;
 
             case pseudoEncodingArdDisplayInfo:  // 1101
@@ -1741,6 +1753,7 @@ RFB.prototype._ardHpOnResizeDone = function (presented) {
         }
     }
     this.dispatchEvent(new CustomEvent('ardhpresized'));
+    if (presented) queueMicrotask(() => this._ardSyncHpCursorOffer());
 };
 
 RFB.prototype._updateScale = function () {
@@ -1771,6 +1784,39 @@ RFB.prototype.ardOnVirtualDisplay = function () {
            this._ardVirtualLoginGranted === true;
 };
 
+RFB.prototype._ardHpWantsLocalCursor = function () {
+    // The virtual-login gate temporarily forces viewOnly during startup.
+    // Use its intended final mode rather than negotiating as an observer.
+    const observing = this._ardVirtualMediaPending ? this._ardVirtualReadOnly : this._viewOnly;
+    return !!this.ardOnVirtualDisplay() && this._ardHpShowLocalCursor !== false && !observing &&
+        this._ardControlMode !== 0 &&
+        (this._ardHpCursorCaptureWithout === undefined || this._ardCursorVirtualDisplay !== false);
+};
+
+RFB.prototype._ardSyncHpCursorOffer = function () {
+    const session = this._ardHp;
+    if (!this._ardHpCursorChoicePending || session?.state !== 'streaming' || session.reoffering() ||
+        this._ardHpCursorCaptureWithout === undefined) return;
+    this._ardHpCursorChoicePending = false;
+    if (this._ardHpCursorVirtual && this._ardCursorVirtualDisplay !== false &&
+        this._ardHpWantsLocalCursor() !== this._ardHpCursorCaptureWithout) {
+        session.reoffer();
+    }
+};
+
+RFB.prototype._ardSetHpLocalCursor = function (enabled) {
+    if (enabled === (this._ardHpShowLocalCursor !== false)) return;
+    this._ardHpShowLocalCursor = enabled;
+    this._ardHpCursorChoicePending = true;
+    this._ardSyncHpCursorOffer();
+};
+
+RFB.prototype._ardHpPresentCursor = function (captureWithoutCursor) {
+    this._ardHpCursorVirtual = this._ardCursorVirtualDisplay ?? !!this.ardOnVirtualDisplay();
+    this._ardHpCursorCaptureWithout = captureWithoutCursor;
+    this._refreshCursor();
+};
+
 // Full encryption has been asked for and has not started yet. Until it
 // has, nothing that must stay secret may be sent.
 RFB.prototype._ardEncryptionAwaited = function () {
@@ -1798,6 +1844,7 @@ RFB.prototype._ardHpStart = function () {
         requestedStripes: singleStripe ? 1 : 4,
         allowStripeFallback: !!singleStripe,
         autoHevcFallback: !!this._ardAutoHevcFallback,
+        captureWithoutCursor: () => this._ardHpWantsLocalCursor(),
         prepareHevc: this._mirraWindowsViewer ? stripes => {
             if (!VideoSink.nativePresentationAllowed(this._canvas)) return VideoSink.prepareHevc();
             if (!this._ardVirtualDisplayAsked) return null;
@@ -1817,6 +1864,10 @@ RFB.prototype._ardHpStart = function () {
             allowNativePresentation,
             view: () => this._ardHpView(),
             beforeReveal: () => this._ardHpReveal(opts.width, opts.height),
+            onFirstFrame: () => {
+                this._ardHpPresentCursor(opts.captureWithoutCursor);
+                opts.onFirstFrame?.();
+            },
             onDpiChange: dpr => this._ardHpDpiChanged(dpr),
         }),
         audioMuted: !!this._ardAudioMuted,
@@ -1860,8 +1911,15 @@ RFB.prototype._ardHpOnState = function (state, reason) {
         this.viewOnly = this._ardVirtualReadOnly;
         if (!this._viewOnly) RFB.messages.ardSetMode(this._sock, this._ardControlMode ?? 1);
     }
+    if (state === 'streaming') queueMicrotask(() => this._ardSyncHpCursorOffer());
 
     if (state === 'failed' || state === 'closed') {
+        this._ardHpCursorChoicePending = false;
+        if (this._ardHpCursorCaptureWithout !== undefined) {
+            this._ardHpCursorVirtual = false;
+            this._ardHpCursorCaptureWithout = undefined;
+            this._refreshCursor();
+        }
         this._ardHpPendingResize = null;
         this._ardHpResizeRetry = null;
         this._ardHpPointerBacking = null;

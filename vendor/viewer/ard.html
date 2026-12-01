@@ -309,12 +309,9 @@
 
         // ardHpAudio: false leaves the Mac's sound unplayed
         const ardHpAudio = getParamCI('ardHpAudio') !== 'false';
-        // ardHpShowLocalCursor: High Performance bakes the cursor into the video
-        // on a virtual display. Apple's own viewer also draws the smooth local
-        // cursor on top, so by DEFAULT we show both (the baked video cursor plus
-        // the responsive client cursor). The advanced "Show local cursor"
-        // checkbox — or ?ardHpShowLocalCursor=1/0 — overrides; only an explicit
-        // '0' hides the local cursor. Persisted in localStorage.
+        // Virtual-screen control normally uses a responsive local pointer.
+        // Disabling it requests the Mac pointer in the video instead. Observe
+        // always keeps the remote operator's pointer, independently of this setting.
         const ardHpShowLocalCursorParam = getParamCI('ardHpShowLocalCursor');
         function ardHpShowLocalCursor() {
             if (ardHpShowLocalCursorParam === '1') return true;
@@ -1090,15 +1087,14 @@
                 }
             });
 
-        // Show local cursor (High Performance): shown by default (both the
-        // baked video cursor and the local one, like Apple). Persist the choice
-        // and apply it to a live session on toggle.
+        // Persist the preference and switch at the next complete media picture.
         (function () {
             const el = document.getElementById('noVNC_setting_ardHpShowLocalCursor');
             if (!el) return;
             try {
                 if (ardHpShowLocalCursorParam === '1' || ardHpShowLocalCursorParam === '0') {
                     el.checked = ardHpShowLocalCursorParam === '1';
+                    el.disabled = true;
                 } else {
                     // Default ON — only an explicit stored '0' turns it off.
                     el.checked = localStorage.getItem('ardHpShowLocalCursor') !== '0';
@@ -1108,7 +1104,7 @@
                 try {
                     localStorage.setItem('ardHpShowLocalCursor', el.checked ? '1' : '0');
                 } catch (e) { /* ignore */ }
-                if (UI.rfb) UI.rfb._ardHpShowLocalCursor = el.checked;
+                UI.rfb?._ardSetHpLocalCursor(el.checked);
             });
         })();
 
