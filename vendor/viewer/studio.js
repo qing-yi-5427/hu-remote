@@ -1,11 +1,11 @@
 import { applyStaticTranslations, language, t } from './locale/studio.js';
 import { openStudioLicenses } from './ard/studio-licenses.js';
+import { bindTitleBar } from './ard/studio-title-bar.js';
 
 (() => {
     document.documentElement.lang = language;
     if (!location.pathname.endsWith('/ard.html')) applyStaticTranslations();
     const send = action => window.ipc?.postMessage(action);
-    send('window-state');
     const isViewer = location.pathname.endsWith('/ard.html');
     const bar = document.createElement('header');
     bar.id = 'deskBar';
@@ -68,15 +68,23 @@ import { openStudioLicenses } from './ard/studio-licenses.js';
             buttons[(buttons.indexOf(document.activeElement)+(e.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length].focus();
         };
         button(actions,'\ue8a7','',t('置顶小窗'),()=>send('mini'));
-        button(actions,'\ue740','',t('切换全屏 (F11)'),()=>send('fullscreen'));
     }
     const caps=document.createElement('div');caps.className='deskCaption';bar.append(caps);
+    const fullscreen=button(caps,'\ue740','',t('切换全屏 (F11)'),()=>send('fullscreen'));
+    fullscreen.id='deskFullscreenButton'; fullscreen.setAttribute('aria-pressed','false');
     button(caps,'\ue921','',t('最小化'),()=>send('minimize'));
     button(caps,'\ue922','',t('最大化或还原'),()=>send('maximize'));
     button(caps,'\ue8bb','',t('关闭窗口'),()=>send('close')).className='deskClose';
-    bar.onpointerdown=e=>{if(e.button===0 && !e.target.closest('button'))send('drag');};
-    bar.ondblclick=e=>{if(!e.target.closest('button'))send('maximize');};
+    bindTitleBar(bar, send);
     document.body.prepend(bar);
+    send('window-state');
+    if (!isViewer && window.ipc) {
+        window.addEventListener('keydown', e => {
+            if (e.key !== 'F11') return;
+            e.preventDefault();
+            if (!e.repeat) send('fullscreen');
+        });
+    }
     const form = document.getElementById('start');
     if (!form) return;
     document.getElementById('deskLicenseOpen').addEventListener('click', event => openStudioLicenses(event.currentTarget));

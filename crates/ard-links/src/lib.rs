@@ -6,6 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 mod address;
 mod shell;
+pub mod window_size;
 pub use address::{connect_local, is_local_name};
 pub use shell::{create_named_shortcut, create_shortcut, verify_user};
 

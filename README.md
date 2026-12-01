@@ -16,7 +16,9 @@
 
 会话工具可收发文件和剪贴板图片，单个文件上限为 128 MiB。Windows Ctrl 默认映射为 Mac ⌘，可在设置中关闭。
 
-打开「设置」可查看当前版本。点击「检查更新」，发现新版后点「立即更新」，程序会下载、校验、替换原文件并重新启动。首次从 0.2.3 或更早版本升级，请手动下载一次。连接配置沿用当前 Windows 用户的 `%LOCALAPPDATA%\PerchDesk`，已保存的密码沿用 Windows 凭据管理器。若旧快捷方式指向其他文件名，可从程序内重新创建。界面可选简体中文或 English。
+在远程窗口双击标题栏可最大化或还原，点击标题栏的全屏按钮可切换全屏。互会记住每台 Mac 的普通窗口大小，下次连接时恢复。
+
+启动器首页显示当前版本。点「检查更新」，发现新版后点「立即更新」，程序会下载、校验、替换原文件并重新启动。首次从 0.2.3 或更早版本升级，请手动下载一次。连接配置沿用当前 Windows 用户的 `%LOCALAPPDATA%\PerchDesk`，已保存的密码沿用 Windows 凭据管理器。若旧快捷方式指向其他文件名，可从程序内重新创建。界面可选简体中文或 English。
 
 ## 性能与已知限制
 
@@ -39,7 +41,7 @@ node --test (Get-ChildItem vendor/viewer/ard/tests/test.*.js).FullName
 python tools/package.py
 ```
 
-便携程序生成在 `dist/hu-remote.exe`。原屏和高级共享共用这一文件，高级共享由同一程序的子进程运行。
+便携程序生成在 `dist/hu-remote.exe`。原屏和高级共享共用这一文件。需要离线程序包和源码 ZIP 时，运行 `python tools/package.py --archives`。
 
 发布新版本时，将该 EXE 上传至对应的 `v版本号` GitHub Release，再把本次生成的 `dist/update.json` 复制到仓库根目录并提交到 `main`。客户端据此检查版本和文件校验值。
 

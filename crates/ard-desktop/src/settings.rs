@@ -1,10 +1,10 @@
 use std::sync::{Arc, mpsc::Receiver};
 
-use eframe::egui::{self, Align, Layout, TextureHandle, vec2};
+use eframe::egui::{self, Ui};
 use tempfile::TempPath;
 
 use crate::i18n::{t, tf};
-use crate::theme::{self, APP, DANGER, Glyph};
+use crate::theme::{self, DANGER};
 use crate::updates::{self, DownloadCancellation, Release};
 use crate::{background, poll_background, update_install};
 
@@ -55,8 +55,6 @@ enum Update {
 pub enum Action {
     #[default]
     None,
-    Back,
-    Licenses,
     Check,
     Install,
 }
@@ -64,6 +62,8 @@ pub enum Action {
 #[derive(Default)]
 pub struct View {
     pub action: Action,
+    #[cfg(feature = "qa")]
+    pub entry_visible: bool,
     #[cfg(feature = "qa")]
     pub check_visible: bool,
     #[cfg(feature = "qa")]
@@ -175,7 +175,7 @@ impl Settings {
         };
     }
 
-    fn can_leave(&self) -> bool {
+    pub fn can_leave(&self) -> bool {
         !matches!(
             self.update,
             Update::Downloading { .. }
@@ -185,75 +185,8 @@ impl Settings {
         )
     }
 
-    pub fn show(&self, ctx: &egui::Context, icon: &TextureHandle) -> View {
-        let mut view = View::default();
-        egui::TopBottomPanel::top("settings-commands")
-            .frame(
-                egui::Frame::new()
-                    .fill(APP)
-                    .inner_margin(egui::Margin::symmetric(13, 4)),
-            )
-            .show_separator_line(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled_ui(self.can_leave(), |ui| {
-                            theme::command(ui, Glyph::Back, t("返回主页"))
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        view.action = Action::Back;
-                    }
-                    ui.separator();
-                    theme::heading(ui, t("设置"), 23.0);
-                });
-            });
-        if self.can_leave()
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            view.action = Action::Back;
-        }
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(APP)
-                    .inner_margin(egui::Margin::symmetric(24, 16)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(ui.available_width().min(665.0));
-                    theme::card().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.image((icon.id(), vec2(44.0, 44.0)));
-                            ui.vertical(|ui| {
-                                theme::heading(ui, "互", 25.0);
-                                theme::hint(ui, tf("当前版本 {}", &[&VERSION]));
-                            });
-                        });
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        theme::heading(ui, t("更新"), 17.0);
-                        self.update_controls(ui, &mut view);
-                    });
-                    ui.add_space(12.0);
-                    if ui
-                        .add_enabled_ui(self.can_leave(), |ui| {
-                            theme::command(ui, Glyph::Info, t("开源许可"))
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        view.action = Action::Licenses;
-                    }
-                });
-            });
-        view
-    }
-
-    fn update_controls(&self, ui: &mut egui::Ui, view: &mut View) {
+    pub fn show(&self, ui: &mut Ui, can_start: bool) -> View {
+        theme::hint(ui, tf("当前版本 {}", &[&VERSION]));
         let (description, caption, action, busy) = match &self.update {
             Update::Idle => (String::new(), t("检查更新"), Action::Check, false),
             Update::Checking(_) => (
@@ -310,37 +243,14 @@ impl Settings {
                 true,
             ),
         };
-        ui.horizontal(|ui| {
-            if busy {
-                ui.spinner();
-            }
-            if !description.is_empty() {
-                theme::hint(ui, description);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let button = ui
-                    .add_enabled_ui(!busy, |ui| theme::button(ui, caption, true))
-                    .inner;
-                if button.clicked() {
-                    view.action = action;
+        if !description.is_empty() {
+            ui.horizontal(|ui| {
+                if busy {
+                    ui.spinner();
                 }
-                #[cfg(feature = "qa")]
-                if button.enabled() && ui.clip_rect().contains_rect(button.rect) {
-                    view.check_visible = matches!(action, Action::Check);
-                    view.install_visible = matches!(action, Action::Install);
-                }
-                if !busy && matches!(action, Action::Install) {
-                    let check = theme::button(ui, t("检查更新"), false);
-                    if check.clicked() {
-                        view.action = Action::Check;
-                    }
-                    #[cfg(feature = "qa")]
-                    if check.enabled() && ui.clip_rect().contains_rect(check.rect) {
-                        view.check_visible = true;
-                    }
-                }
+                ui.add(egui::Label::new(egui::RichText::new(description).size(13.0)).wrap());
             });
-        });
+        }
         if let Update::CheckFailed(error) | Update::InstallFailed(_, error) = &self.update
             && let Some(message) = update_detail(error)
         {
@@ -349,6 +259,24 @@ impl Settings {
                     .wrap()
                     .selectable(true),
             );
+        }
+        let button = ui
+            .add_enabled_ui(can_start && !busy, |ui| theme::button(ui, caption, false))
+            .inner;
+        #[cfg(feature = "qa")]
+        let entry_visible = ui.clip_rect().contains_rect(button.rect);
+        View {
+            action: if button.clicked() {
+                action
+            } else {
+                Action::None
+            },
+            #[cfg(feature = "qa")]
+            entry_visible,
+            #[cfg(feature = "qa")]
+            check_visible: entry_visible && button.enabled() && matches!(action, Action::Check),
+            #[cfg(feature = "qa")]
+            install_visible: entry_visible && button.enabled() && matches!(action, Action::Install),
         }
     }
 

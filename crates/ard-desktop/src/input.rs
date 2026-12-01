@@ -342,6 +342,17 @@ impl Screen {
         self.image_px.size() / egui::vec2(width, height) / self.pixels_per_point
     }
 
+    /// Keep the fitted desktop and its coordinate transform fixed while local UI covers it.
+    pub fn clipped_to(mut self, canvas: Rect) -> Option<Self> {
+        let clip_px = Rect::from_min_max(self.pointer_px(canvas.min), self.pointer_px(canvas.max));
+        self.clip_px = self.clip_px.intersect(clip_px);
+        self.clip = Rect::from_min_max(
+            (self.clip_px.min.to_vec2() / self.pixels_per_point).to_pos2(),
+            (self.clip_px.max.to_vec2() / self.pixels_per_point).to_pos2(),
+        );
+        self.clip_px.is_positive().then_some(self)
+    }
+
     fn pointer_px(&self, pos: Pos2) -> Pos2 {
         // Windows mouse events start at integer device positions. Recover them after egui's DPI conversion.
         (pos.to_vec2() * self.pixels_per_point).round().to_pos2()

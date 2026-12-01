@@ -1,5 +1,6 @@
-"""Build the Windows release and assemble allowlisted binary and source archives."""
+"""Build the Windows portable release, with optional offline archives."""
 from __future__ import annotations
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -76,20 +77,29 @@ def licenses(metadata):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archives", action="store_true", help="Also generate offline binary and source ZIPs")
+    args = parser.parse_args()
     info=run("rustc","-vV",output=True).decode()
     if f"host: {TARGET}" not in info:
         raise SystemExit("This release script requires the Windows x64 MSVC host toolchain.")
     run("cargo","build","-p","ard-desktop","--release","--locked")
     metadata=json.loads(run("cargo","metadata","--locked","--format-version","1","--filter-platform",TARGET,output=True))
-    APP.mkdir(parents=True,exist_ok=True)
-    executable = APP / EXECUTABLE
-    shutil.copy2(Path(metadata["target_directory"]) / "release" / EXECUTABLE, executable)
+    OUT.mkdir(parents=True,exist_ok=True)
     public_executable = OUT / EXECUTABLE
-    shutil.copy2(executable, public_executable)
+    shutil.copy2(Path(metadata["target_directory"]) / "release" / EXECUTABLE, public_executable)
     version = next(pkg["version"] for pkg in metadata["packages"] if pkg["name"] == "ard-desktop")
     update = {"version": version, "size": public_executable.stat().st_size,
               "sha256": hashlib.sha256(public_executable.read_bytes()).hexdigest()}
     (OUT / "update.json").write_text(json.dumps(update, indent=2) + "\n", encoding="utf-8")
+    if not args.archives:
+        checksum = f"{update['sha256']}  {EXECUTABLE}\n"
+        (OUT / "SHA256SUMS.txt").write_text(checksum, encoding="utf-8")
+        print(checksum, end="")
+        return
+    APP.mkdir(parents=True,exist_ok=True)
+    executable = APP / EXECUTABLE
+    shutil.copy2(public_executable, executable)
     included = [executable]
     readme = APP / "README.md"
     shutil.copy2(ROOT / "README.md", readme)
@@ -110,10 +120,7 @@ def main():
             sources.append(p)
     source=OUT/"互-源码.zip"
     archive(source,[(p,p.relative_to(ROOT)) for p in sources])
-    aliases = (OUT/"PerchDesk-win-x64.zip", OUT/"PerchDesk-source.zip")
-    for artifact, alias in zip((binary,source),aliases):
-        shutil.copy2(artifact, alias)
-    sums="".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in (public_executable,binary,source,*aliases))
+    sums="".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in (public_executable,binary,source))
     (OUT/"SHA256SUMS.txt").write_text(sums,encoding="utf-8")
     print(sums,end="")
 

@@ -1,6 +1,6 @@
 [package]
 name = "ard-desktop"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2024"
 build = "../../tools/windows_resource.rs"
 
@@ -29,10 +29,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 zeroize = "1"

@@ -14,6 +14,7 @@ mod theme;
 mod update_install;
 mod updates;
 mod viewer;
+mod window;
 
 use std::fs;
 use std::io::Write;
@@ -23,6 +24,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use ard_links::Discovered;
+use ard_links::window_size::MachineKey;
 use connection::{Plan, Task, Update};
 use eframe::egui::{self, Color32, Sense, Vec2, ViewportCommand, WindowLevel, vec2};
 use i18n::{Language, t, tf};
@@ -30,6 +32,7 @@ use profiles::{Auth, Profile, ScreenMode};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use theme::{APP, LINE, TitleIcon};
 use viewer::{Action, Mode, Viewer};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use zeroize::{Zeroize, Zeroizing};
 
 const HOME_MIN: Vec2 = Vec2::new(740.0, 530.0);
@@ -138,7 +141,6 @@ impl StudioLaunch {
 struct App {
     brand_icon: egui::TextureHandle,
     licenses: Option<licenses::Page>,
-    settings_open: bool,
     settings: settings::Settings,
     path: Option<PathBuf>,
     profiles: Vec<Profile>,
@@ -165,8 +167,10 @@ struct App {
     retry_at: Option<Instant>,
     retries: u8,
     mode: Mode,
-    restore_size: Option<Vec2>,
-    restore_maximized: bool,
+    placement: window::Placement,
+    fullscreen_restore: Option<window::Snapshot>,
+    mini_restore: Option<window::Snapshot>,
+    launcher_restore: Option<(window::Snapshot, bool)>,
     hwnd: isize,
     lock_enabled: bool,
     locked: bool,
@@ -189,6 +193,7 @@ impl App {
     ) -> Self {
         i18n::load(path.as_deref());
         theme::install(&cc.egui_ctx);
+        window::set_double_click_time(&cc.egui_ctx, unsafe { GetDoubleClickTime() });
         let hwnd = cc
             .window_handle()
             .ok()
@@ -213,7 +218,6 @@ impl App {
                 egui::TextureOptions::LINEAR,
             ),
             licenses: None,
-            settings_open: false,
             settings: settings::Settings::default(),
             path,
             profiles: Vec::new(),
@@ -240,8 +244,10 @@ impl App {
             retry_at: None,
             retries: 0,
             mode: Mode::default(),
-            restore_size: None,
-            restore_maximized: false,
+            placement: window::Placement::default(),
+            fullscreen_restore: None,
+            mini_restore: None,
+            launcher_restore: None,
             hwnd,
             lock_enabled: locked,
             locked,
@@ -339,7 +345,6 @@ impl App {
             return;
         };
         if startup.update_failed {
-            self.settings_open = true;
             self.settings.interrupted();
             return;
         }
@@ -701,37 +706,102 @@ impl App {
     }
 
     fn reset_mode(&mut self, ctx: &egui::Context) {
+        let Some((launcher, fullscreen)) = self.launcher_restore.take() else {
+            return;
+        };
+        self.placement.leave_original();
         if self.mode.fullscreen {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         }
         if self.mode.mini {
-            self.set_mini(ctx, false);
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(HOME_MIN));
         }
-        if self.mode.pin {
+        if self.mode.mini || self.mode.pin {
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
         }
-        self.mode = Mode::default();
+        self.mode = Mode {
+            fullscreen,
+            ..Mode::default()
+        };
+        self.mini_restore = None;
+        self.fullscreen_restore = fullscreen.then_some(launcher);
+        self.placement.restore(ctx, self.hwnd, launcher, HOME_MIN);
+        if fullscreen {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+        }
+    }
+
+    fn mark_original_window(&mut self, ctx: &egui::Context) {
+        let normal = self
+            .fullscreen_restore
+            .unwrap_or_else(|| self.placement.snapshot(ctx));
+        self.launcher_restore = Some((normal, self.mode.fullscreen));
+        let machine = if self.hwnd == 0 || self.qa_window_override() {
+            None
+        } else {
+            self.plan
+                .as_ref()
+                .and_then(|plan| MachineKey::new(&plan.main.host, plan.main.port))
+        };
+        self.placement.enter_original(machine);
+        ctx.request_repaint();
+    }
+
+    fn qa_window_override(&self) -> bool {
+        #[cfg(feature = "qa")]
+        if self.qa.is_some() {
+            return true;
+        }
+        false
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, enable: bool) {
+        if self.mode.fullscreen == enable {
+            return;
+        }
+        self.mode.fullscreen = enable;
+        if enable {
+            let restore = self
+                .mini_restore
+                .unwrap_or_else(|| self.placement.snapshot(ctx));
+            if self.mode.mini {
+                self.set_mini(ctx, false);
+            }
+            self.fullscreen_restore = Some(restore);
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+            self.placement.changed(ctx);
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            if let Some(restore) = self.fullscreen_restore.take() {
+                self.placement.restore(ctx, self.hwnd, restore, HOME_MIN);
+            }
+        }
+        if let Some(viewer) = &mut self.viewer {
+            viewer.fullscreen_changed(ctx, enable);
+        }
     }
 
     fn set_mini(&mut self, ctx: &egui::Context, enable: bool) {
+        if self.mode.mini == enable {
+            return;
+        }
         self.mode.mini = enable;
         if enable {
-            self.restore_size = Some(ctx.content_rect().size());
-            self.restore_maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
-            if self.restore_maximized {
-                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
-            }
+            let restore = self
+                .fullscreen_restore
+                .unwrap_or_else(|| self.placement.snapshot(ctx));
+            self.set_fullscreen(ctx, false);
+            self.mini_restore = Some(restore);
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MINI_MIN));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(550.0, 367.0)));
         } else {
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(HOME_MIN));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(
-                self.restore_size.take().unwrap_or(vec2(1040.0, 720.0)),
-            ));
-            if self.restore_maximized {
-                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            if let Some(restore) = self.mini_restore.take() {
+                self.placement.restore(ctx, self.hwnd, restore, HOME_MIN);
             }
         }
+        self.placement.changed(ctx);
         let level = if self.mode.pin || enable {
             WindowLevel::AlwaysOnTop
         } else {
@@ -743,20 +813,8 @@ impl App {
     fn viewer_action(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Return => self.stop(ctx),
-            Action::Fullscreen => {
-                self.mode.fullscreen = !self.mode.fullscreen;
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.mode.fullscreen));
-                if let Some(viewer) = &mut self.viewer {
-                    viewer.fullscreen_changed(ctx, self.mode.fullscreen);
-                }
-            }
-            Action::Mini => {
-                if self.mode.fullscreen {
-                    self.mode.fullscreen = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-                }
-                self.set_mini(ctx, !self.mode.mini);
-            }
+            Action::Fullscreen => self.set_fullscreen(ctx, !self.mode.fullscreen),
+            Action::Mini => self.set_mini(ctx, !self.mode.mini),
             Action::Pin => {
                 self.mode.pin = !self.mode.pin;
                 let level = if self.mode.mini || self.mode.pin {
@@ -898,6 +956,7 @@ impl App {
             match update {
                 Update::Attempting(label) => self.label = label,
                 Update::Connected(info, control) => {
+                    self.mark_original_window(ctx);
                     #[cfg(feature = "qa")]
                     if let Some(qa) = &mut self.qa {
                         qa.session_connected();
@@ -922,6 +981,9 @@ impl App {
                         }
                         if let Some(error) = save_error {
                             viewer.show_notice(ctx, error);
+                        }
+                        if self.mode.fullscreen {
+                            viewer.fullscreen_changed(ctx, true);
                         }
                         self.viewer = Some(viewer);
                         self.retries = 0;
@@ -980,7 +1042,9 @@ impl App {
     }
 
     fn chrome(&mut self, ctx: &egui::Context) {
-        let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+        let maximized = self.mode.mini
+            || self.mode.fullscreen
+            || ctx.input(|input| input.viewport().maximized == Some(true));
         egui::TopBottomPanel::top("window-title")
             .frame(egui::Frame::new().fill(APP))
             .exact_height(38.0)
@@ -989,7 +1053,7 @@ impl App {
                 let height = 38.0;
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.horizontal(|ui| {
-                    let width = (ui.available_width() - 138.0).max(100.0);
+                    let width = (ui.available_width() - 184.0).max(100.0);
                     let (drag, response) =
                         ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
                     let badge = egui::Rect::from_center_size(
@@ -1010,9 +1074,20 @@ impl App {
                         theme::TEXT,
                     );
                     if response.double_clicked() {
-                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-                    } else if response.drag_started() {
+                        self.toggle_maximize(ctx, maximized);
+                    } else if response.drag_started_by(egui::PointerButton::Primary)
+                        && !self.mode.fullscreen
+                    {
                         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    let icon = TitleIcon::Fullscreen(self.mode.fullscreen);
+                    let label = if self.mode.fullscreen {
+                        t("退出全屏")
+                    } else {
+                        t("全屏")
+                    };
+                    if theme::chromebutton(ui, icon, label, vec2(46.0, height)).clicked() {
+                        self.set_fullscreen(ctx, !self.mode.fullscreen);
                     }
                     for (icon, label, command) in [
                         (
@@ -1036,17 +1111,30 @@ impl App {
                         (TitleIcon::Close, t("关闭"), ViewportCommand::Close),
                     ] {
                         if theme::chromebutton(ui, icon, label, vec2(46.0, height)).clicked() {
-                            if matches!(command, ViewportCommand::Close)
-                                && self.settings.defer_close()
-                            {
-                                ctx.request_repaint();
-                            } else {
-                                ctx.send_viewport_cmd(command);
+                            match command {
+                                ViewportCommand::Maximized(_) => {
+                                    self.toggle_maximize(ctx, maximized)
+                                }
+                                ViewportCommand::Close if self.settings.defer_close() => {
+                                    ctx.request_repaint()
+                                }
+                                command => ctx.send_viewport_cmd(command),
                             }
                         }
                     }
                 });
             });
+    }
+
+    fn toggle_maximize(&mut self, ctx: &egui::Context, maximized: bool) {
+        if self.mode.fullscreen {
+            self.set_fullscreen(ctx, false);
+        } else if self.mode.mini {
+            self.set_mini(ctx, false);
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+            self.placement.changed(ctx);
+        }
     }
 }
 
@@ -1063,14 +1151,18 @@ impl eframe::App for App {
                 self.choose_language(ctx, language);
             }
         }
+        self.placement.observe(
+            ctx,
+            self.hwnd,
+            self.mode.fullscreen || self.mode.mini,
+            HOME_MIN,
+        );
         if ctx.input(|input| input.viewport().close_requested()) && self.settings.defer_close() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
         let close = self.settings.poll(ctx);
         #[cfg(feature = "qa")]
-        if self.settings_open
-            && let Some(qa) = &mut self.qa
-        {
+        if let Some(qa) = &mut self.qa {
             qa.update_phase(self.settings.phase());
         }
         if close {
@@ -1083,7 +1175,10 @@ impl eframe::App for App {
         }
         // Ctrl +/- and Ctrl+0 in the viewer belong to Mac, not egui's local UI zoom.
         ctx.options_mut(|options| options.zoom_with_keyboard = self.viewer.is_none());
-        if !self.mode.fullscreen {
+        if self.viewer.is_none() && window::fullscreen_pressed(ctx) {
+            self.set_fullscreen(ctx, !self.mode.fullscreen);
+        }
+        if !self.mode.fullscreen || self.viewer.is_none() {
             self.chrome(ctx);
         }
         if self.locked {
@@ -1104,27 +1199,6 @@ impl eframe::App for App {
             if let Some(qa) = &mut self.qa {
                 qa.licenses_view(&state);
             }
-        } else if self.settings_open {
-            let view = self.settings.show(ctx, &self.brand_icon);
-            #[cfg(feature = "qa")]
-            let action = self
-                .qa
-                .as_mut()
-                .and_then(|qa| qa.update_action(&view))
-                .unwrap_or(view.action);
-            #[cfg(not(feature = "qa"))]
-            let action = view.action;
-            match action {
-                settings::Action::None => {}
-                settings::Action::Back => self.settings_open = false,
-                settings::Action::Licenses => self.licenses = Some(licenses::Page::from_settings()),
-                settings::Action::Check => self.settings.check(ctx),
-                settings::Action::Install => self.settings.install(ctx),
-            }
-            #[cfg(feature = "qa")]
-            if let Some(qa) = &mut self.qa {
-                qa.update_phase(self.settings.phase());
-            }
         } else {
             self.home(ctx);
         }
@@ -1137,6 +1211,7 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.placement.leave_original();
         if let Some(viewer) = &mut self.viewer {
             viewer.stop();
         }
@@ -1201,9 +1276,10 @@ fn main() -> eframe::Result {
 }
 
 #[cfg(test)]
-mod saved_connection_startup_tests {
+mod launcher_tests {
     use super::{App, Discovered, Profile, Startup, egui, fs, profiles};
     use eframe::App as _;
+    use eframe::egui::{ViewportCommand, vec2};
     use egui::accesskit::{Role, Toggled, TreeUpdate};
 
     fn profile(id: &str, name: &str, host: &str) -> Profile {
@@ -1245,6 +1321,232 @@ mod saved_connection_startup_tests {
         .platform_output
         .accesskit_update
         .unwrap()
+    }
+
+    fn render_window(
+        app: &mut App,
+        ctx: &egui::Context,
+        time: f64,
+        maximized: bool,
+        events: Vec<egui::Event>,
+    ) -> Vec<ViewportCommand> {
+        let size = if maximized {
+            vec2(1280.0, 680.0)
+        } else {
+            vec2(940.0, 620.0)
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                native_pixels_per_point: Some(1.5),
+                monitor_size: Some(vec2(1300.0, 730.0)),
+                inner_rect: Some(screen),
+                outer_rect: Some(screen.translate(vec2(80.0, 60.0))),
+                fullscreen: Some(app.mode.fullscreen),
+                maximized: Some(maximized),
+                minimized: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut output = ctx.run(input, |ctx| {
+            app.update(ctx, &mut eframe::Frame::_new_kittest())
+        });
+        std::mem::take(
+            &mut output
+                .viewport_output
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .commands,
+        )
+    }
+
+    fn click_at(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn titlebar_double_click_toggles_maximized_without_dragging_or_using_a_button() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        assert_eq!(
+            ctx.options(|options| options.input_options.max_double_click_delay),
+            f64::from(unsafe { super::GetDoubleClickTime() }) / 1000.0,
+        );
+        super::window::set_double_click_time(&ctx, 500);
+        let title = egui::pos2(300.0, 19.0);
+        let minimize = egui::pos2(825.0, 19.0);
+        render_window(
+            &mut app,
+            &ctx,
+            0.0,
+            false,
+            vec![egui::Event::PointerMoved(title)],
+        );
+        let mut commands = Vec::new();
+        for (time, pressed) in [(0.1, true), (0.15, false), (0.50, true), (0.55, false)] {
+            commands.extend(render_window(
+                &mut app,
+                &ctx,
+                time,
+                false,
+                click_at(title, pressed),
+            ));
+        }
+        assert_eq!(commands, [ViewportCommand::Maximized(true)]);
+        commands.clear();
+        for (time, pressed) in [(1.1, true), (1.15, false), (1.50, true), (1.55, false)] {
+            commands.extend(render_window(
+                &mut app,
+                &ctx,
+                time,
+                true,
+                click_at(title, pressed),
+            ));
+        }
+        assert_eq!(commands, [ViewportCommand::Maximized(false)]);
+        render_window(
+            &mut app,
+            &ctx,
+            2.0,
+            false,
+            vec![egui::Event::PointerMoved(minimize)],
+        );
+        commands.clear();
+        for (time, pressed) in [(2.1, true), (2.15, false), (2.50, true), (2.55, false)] {
+            commands.extend(render_window(
+                &mut app,
+                &ctx,
+                time,
+                false,
+                click_at(minimize, pressed),
+            ));
+        }
+        assert!(!commands.is_empty());
+        assert!(
+            commands
+                .iter()
+                .all(|cmd| matches!(cmd, ViewportCommand::Minimized(true)))
+        );
+    }
+
+    #[test]
+    fn fullscreen_launcher_button_and_f11_restore_normal_geometry_at_150_percent() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let fullscreen = egui::pos2(779.0, 19.0);
+        render_window(
+            &mut app,
+            &ctx,
+            0.0,
+            false,
+            vec![egui::Event::PointerMoved(fullscreen)],
+        );
+        render_window(&mut app, &ctx, 0.1, false, click_at(fullscreen, true));
+        assert_eq!(
+            render_window(&mut app, &ctx, 0.2, false, click_at(fullscreen, false)),
+            [ViewportCommand::Fullscreen(true)]
+        );
+        let f11 = |repeat| egui::Event::Key {
+            key: egui::Key::F11,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Repeated input from holding the key must not repeatedly flip window state.
+        assert!(
+            render_window(&mut app, &ctx, 0.3, false, vec![f11(false), f11(true)])
+                .contains(&ViewportCommand::Fullscreen(false))
+        );
+        assert!(!app.mode.fullscreen);
+        // The actual normal size and position are issued explicitly when leaving fullscreen.
+        render_window(
+            &mut app,
+            &ctx,
+            1.0,
+            false,
+            vec![egui::Event::Key {
+                key: egui::Key::F11,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            render_window(&mut app, &ctx, 1.1, true, vec![f11(false)]),
+            [ViewportCommand::Fullscreen(true)]
+        );
+        let commands = render_window(&mut app, &ctx, 1.2, true, {
+            let mut release = f11(false);
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            vec![release, f11(false)]
+        });
+        assert_eq!(
+            commands,
+            [
+                ViewportCommand::Fullscreen(false),
+                ViewportCommand::Maximized(false),
+                ViewportCommand::InnerSize(vec2(940.0, 620.0)),
+                ViewportCommand::OuterPosition(egui::pos2(80.0, 60.0)),
+                ViewportCommand::Maximized(true)
+            ]
+        );
+    }
+
+    #[test]
+    fn home_shows_version_and_update_action_without_a_settings_page() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let screen = first_screen(&mut app, &ctx);
+        let labels: Vec<_> = screen
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+            .collect();
+        assert_eq!(
+            labels.iter().filter(|label| **label == "检查更新").count(),
+            1
+        );
+        assert!(labels.contains(&format!("当前版本 {}", crate::settings::VERSION).as_str()));
+        assert!(labels.iter().any(|label| label.contains("开源许可")));
+        assert!(!labels.contains(&"设置"));
+
+        let (mut app, ctx) = launcher(
+            &[],
+            Startup {
+                update_failed: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let screen = first_screen(&mut app, &ctx);
+        assert!(
+            screen
+                .nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some("更新未完成，当前版本可以继续使用。"))
+        );
+        assert!(
+            screen
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("检查更新"))
+        );
     }
 
     #[test]

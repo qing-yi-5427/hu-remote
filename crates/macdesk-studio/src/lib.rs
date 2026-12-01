@@ -7,6 +7,8 @@ mod image_clipboard;
 mod locale;
 mod settings;
 mod srtp;
+mod window_size;
+use ard_links::window_size::MachineKey;
 use std::io::Read;
 use std::{
     collections::HashMap,
@@ -156,16 +158,19 @@ fn run(
     .into_rgba8();
     let (width, height) = image.dimensions();
     let icon = Icon::from_rgba(image.into_raw(), width, height)?;
+    let machine = MachineKey::new(host, port);
+    let initial_size = window_size::initial_size(machine.as_ref(), events.primary_monitor());
     let window = Rc::new(
         WindowBuilder::new()
             .with_title(locale.text("互 · 高级共享"))
             .with_window_icon(Some(icon.clone()))
             .with_taskbar_icon(Some(icon))
             .with_decorations(false)
-            .with_inner_size(LogicalSize::new(1120., 720.))
-            .with_min_inner_size(LogicalSize::new(440., 320.))
+            .with_inner_size(initial_size)
+            .with_min_inner_size(window_size::MINIMUM)
             .build(&events)?,
     );
+    let mut remembered_size = window_size::RememberedSize::new(machine, &window);
     let clipboard_owner = window.hwnd();
     let gpu_mode = options.get("--native-gpu").map(String::as_str);
     let auto_gpu = gpu_mode == Some("auto")
@@ -292,14 +297,20 @@ fn run(
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                remembered_size.save();
                 if let Some(presentation) = &presentation {
                     presentation.navigating();
                 }
                 *flow = ControlFlow::Exit;
             }
+            Event::WindowEvent {
+                event: WindowEvent::Resized(size),
+                ..
+            } => remembered_size.observe(&window, size, mini.is_some()),
             Event::UserEvent(StudioEvent::HevcShared(request)) => request.complete(&view, &prefix),
             Event::UserEvent(StudioEvent::Action(action)) => match action.as_str() {
                 "close" => {
+                    remembered_size.save();
                     if let Some(presentation) = &presentation {
                         presentation.navigating();
                     }
@@ -341,7 +352,9 @@ fn run(
                     let _ = window.drag_window();
                 }
                 "minimize" => window.set_minimized(true),
-                "maximize" => window.set_maximized(!window.is_maximized()),
+                "maximize" if window.fullscreen().is_none() => {
+                    window.set_maximized(!window.is_maximized());
+                }
                 "fullscreen" | "window-state" => {
                     let mut fullscreen = window.fullscreen().is_some();
                     if action == "fullscreen" {
@@ -349,17 +362,19 @@ fn run(
                         window.set_fullscreen(fullscreen.then(|| Fullscreen::Borderless(window.current_monitor())));
                     }
                     let _ = view.evaluate_script(&format!(
-                        "document.documentElement.classList.toggle('deskFullscreen', {fullscreen})"
+                        "document.documentElement.classList.toggle('deskFullscreen', {fullscreen});\
+                        document.getElementById('deskFullscreenButton')?.setAttribute('aria-pressed', '{fullscreen}');"
                     ));
                 }
                 "mini" if window.fullscreen().is_none() => {
-                    if let Some((size, pos, maximized)) = mini.take() {
+                    if let Some((size, pos, maximized)) = mini {
                         window.set_always_on_top(false);
                         window.set_inner_size(size);
                         if let Some(pos) = pos {
                             window.set_outer_position(pos);
                         }
                         window.set_maximized(maximized);
+                        mini = None;
                     } else {
                         mini = Some((
                             window.inner_size(),
@@ -373,6 +388,7 @@ fn run(
                 }
                 _ => {}
             },
+            Event::RedrawEventsCleared => remembered_size.settle(flow),
             _ => {}
         }
     })

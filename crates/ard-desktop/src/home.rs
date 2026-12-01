@@ -22,7 +22,10 @@ enum FormAction {
 impl App {
     pub fn home(&mut self, ctx: &egui::Context) {
         let connecting = self.task.is_some() || self.retry_at.is_some();
-        let busy = connecting || self.verify.is_some() || self.studio.is_some();
+        let busy = connecting
+            || self.verify.is_some()
+            || self.studio.is_some()
+            || !self.settings.can_leave();
         self.home_commands(ctx, busy);
         self.sidebar(ctx, busy);
         egui::CentralPanel::default()
@@ -184,26 +187,12 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(12, 17)),
             )
             .show(ctx, |ui| {
-                egui::TopBottomPanel::bottom("home-license-entry")
+                egui::TopBottomPanel::bottom("home-footer")
                     .frame(egui::Frame::new().fill(RAIL))
                     .show_separator_line(false)
                     .show_inside(ui, |ui| {
-                        let settings = ui
-                            .add_enabled_ui(!busy, |ui| {
-                                theme::command(ui, Glyph::Settings, t("设置"))
-                            })
-                            .inner;
-                        #[cfg(feature = "qa")]
-                        let open_for_qa = self
-                            .qa
-                            .as_mut()
-                            .is_some_and(|qa| qa.open_update_settings(&settings, ui.clip_rect()));
-                        #[cfg(not(feature = "qa"))]
-                        let open_for_qa = false;
-                        if settings.clicked() || open_for_qa {
-                            self.settings_open = true;
-                            ctx.request_repaint();
-                        }
+                        self.home_update(ui, busy);
+                        ui.add_space(5.0);
                         let entry = ui
                             .add_enabled_ui(!busy, |ui| {
                                 theme::command(ui, Glyph::Info, t("开源许可"))
@@ -304,6 +293,30 @@ impl App {
                         }
                     });
             });
+    }
+
+    fn home_update(&mut self, ui: &mut Ui, busy: bool) {
+        use crate::settings::Action;
+
+        let view = self.settings.show(ui, !busy);
+        #[cfg(feature = "qa")]
+        let action = if let Some(qa) = &mut self.qa {
+            qa.update_phase(self.settings.phase());
+            qa.update_action(&view).unwrap_or(view.action)
+        } else {
+            view.action
+        };
+        #[cfg(not(feature = "qa"))]
+        let action = view.action;
+        match action {
+            Action::Check => self.settings.check(ui.ctx()),
+            Action::Install => self.settings.install(ui.ctx()),
+            Action::None => {}
+        }
+        #[cfg(feature = "qa")]
+        if let Some(qa) = &mut self.qa {
+            qa.update_phase(self.settings.phase());
+        }
     }
 
     fn connection_form(&mut self, ui: &mut Ui, ctx: &egui::Context, busy: bool, connecting: bool) {

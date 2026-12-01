@@ -207,24 +207,18 @@ impl Run {
         }
     }
 
-    pub fn open_update_settings(&mut self, response: &egui::Response, clip: egui::Rect) -> bool {
-        let Some(probe) = &mut self.update else {
-            return false;
-        };
-        if probe.opened || !response.enabled() || !clip.contains_rect(response.rect) {
-            return false;
-        }
-        probe.opened = true;
-        self.update_phase(("settings_entry", None));
-        true
-    }
-
     pub fn update_action(
         &mut self,
         view: &crate::settings::View,
     ) -> Option<crate::settings::Action> {
         use crate::settings::Action;
 
+        let probe = self.update.as_mut()?;
+        if !probe.opened && view.entry_visible {
+            probe.opened = true;
+            // Preserve the report phase understood by existing update acceptance runners.
+            self.update_phase(("settings_entry", None));
+        }
         let probe = self.update.as_mut()?;
         if !probe.opened || probe.mode == UpdateMode::Show {
             return None;

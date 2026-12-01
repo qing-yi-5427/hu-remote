@@ -152,7 +152,6 @@ pub enum Glyph {
     Monitor,
     Back,
     Info,
-    Settings,
     Folder,
     Clipboard,
     Keyboard,
@@ -176,7 +175,6 @@ impl Glyph {
             Self::Monitor => '\u{e7f4}',
             Self::Back => '\u{e72b}',
             Self::Info => '\u{e946}',
-            Self::Settings => '\u{e713}',
             Self::Folder => '\u{e8b7}',
             Self::Clipboard => '\u{e77f}',
             Self::Keyboard => '\u{e765}',
@@ -251,6 +249,7 @@ pub fn command_menu<R>(
 
 #[derive(Clone, Copy)]
 pub enum TitleIcon {
+    Fullscreen(bool),
     Min,
     Max,
     Restore,
@@ -265,6 +264,13 @@ fn title_icon(ui: &mut Ui, icon: TitleIcon, rect: egui::Rect, color: Color32) {
     let line = |ax, ay, bx, by| painter.line_segment([point(ax, ay), point(bx, by)], stroke);
     let square = |width, height| egui::Rect::from_center_size(c, vec2(width, height));
     match icon {
+        TitleIcon::Fullscreen(active) => {
+            let (edge, tip) = if active { (2.0, 6.2) } else { (6.2, 2.0) };
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                line(x * tip, y * edge, x * edge, y * edge);
+                line(x * edge, y * edge, x * edge, y * tip);
+            }
+        }
         TitleIcon::Min => {
             line(-5.0, 0.5, 5.0, 0.5);
         }

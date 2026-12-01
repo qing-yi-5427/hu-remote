@@ -129,7 +129,7 @@ Mac 快捷键与文字输入	Mac shortcuts and text entry
 向 Mac 输入文字	Type text on the Mac
 把文字输入到 Mac 当前焦点位置。	Type text into the focused field on the Mac.
 输入到 Mac	Type on Mac
-F11 退出全屏 · F10 显示工具栏	F11 Exit full screen · F10 Show toolbar
+移到顶部或按 F10 显示工具栏 · F11 退出全屏	Move to the top or press F10 for tools · F11 exits full screen
 Windows 剪贴板已更新，保留了新内容。	The newer Windows clipboard content was kept.
 Mac 剪贴板中没有可接收的文本。	There is no text to receive from the Mac clipboard.
 Mac 剪贴板文本超过支持范围。	The Mac clipboard text exceeds the supported limit.
@@ -223,9 +223,6 @@ Mac 用户名和密码各需 1 到 63 个 UTF-8 字节，且不能包含空字�
 H.264 视频备用解码	Fallback H.264 video decoding
 AAC-ELD 音频解码	AAC-ELD audio decoding
 Windows 原生界面	Native Windows interface
-设置	Settings
-返回设置	Back to settings
-更新	Updates
 当前版本 {}	Current version {}
 检查更新	Check for updates
 正在检查更新…	Checking for updates…

@@ -33,7 +33,7 @@ pub struct Viewer {
     input: RemoteInput,
     clipboard: Clipboard,
     actual_size: bool,
-    full_toolbar: bool,
+    full_toolbar: FullscreenToolbar,
     pan: Pan,
     text_entry: bool,
     text: String,
@@ -51,6 +51,31 @@ struct DesktopTexture {
     handle: TextureHandle,
     options: TextureOptions,
     first_pixel: Color32,
+}
+
+#[derive(Default)]
+struct FullscreenToolbar {
+    pinned: bool,
+    hovered: bool,
+    bounds: Option<Rect>,
+}
+
+impl FullscreenToolbar {
+    fn visible(&mut self, ctx: &egui::Context, forced: bool) -> bool {
+        let viewport = ctx.content_rect();
+        let (pointer, buttons_in_progress) = ctx.input(|input| {
+            (
+                input.pointer.hover_pos().filter(|_| input.focused),
+                input.pointer.any_down() || input.pointer.any_released(),
+            )
+        });
+        let popup = egui::Popup::is_any_open(ctx);
+        self.hovered = pointer.is_some_and(|pos| {
+            self.hovered && (popup || self.bounds.is_some_and(|bounds| bounds.contains(pos)))
+                || !buttons_in_progress && viewport.contains(pos) && pos.y < viewport.top() + 4.0
+        });
+        self.pinned || self.hovered || forced || popup
+    }
 }
 
 #[derive(Default)]
@@ -89,7 +114,7 @@ impl Viewer {
             clipboard: Clipboard::new(hwnd),
             actual_size: false,
             pan: Pan::default(),
-            full_toolbar: false,
+            full_toolbar: FullscreenToolbar::default(),
             text_entry: false,
             text: String::new(),
             notice: None,
@@ -223,20 +248,30 @@ impl Viewer {
             && !modal_open
             && !self.text_entry
         {
-            self.full_toolbar = !self.full_toolbar;
+            self.full_toolbar.pinned = !self.full_toolbar.pinned;
         }
-        if ctx.input(|input| input.key_pressed(egui::Key::F11) && input.modifiers.is_none())
-            && !modal_open
-            && !self.text_entry
-        {
+        if crate::window::fullscreen_pressed(ctx) && !modal_open && !self.text_entry {
             action = Some(Action::Fullscreen);
         }
-        if !mode.fullscreen || self.full_toolbar || self.text_entry || modal_open {
-            self.toolbar(ctx, mode, &mut action);
+        let mut fullscreen_extent = None;
+        if !mode.fullscreen
+            || self
+                .full_toolbar
+                .visible(ctx, self.text_entry || modal_open)
+        {
+            fullscreen_extent = mode.fullscreen.then(|| ctx.content_rect());
+            self.full_toolbar.bounds = Some(self.toolbar(ctx, mode, &mut action));
         }
         let blocked = egui::Popup::is_any_open(ctx) || self.text_entry || modal_open;
         self.update_clipboard_focus(ctx);
-        self.canvas(ctx, blocked, pointer, mode.fullscreen, frame);
+        self.canvas(
+            ctx,
+            blocked,
+            pointer,
+            mode.fullscreen,
+            fullscreen_extent,
+            frame,
+        );
         if self.text_entry {
             self.text_window(ctx);
         }
@@ -264,14 +299,8 @@ impl Viewer {
         action
     }
 
-    fn toolbar(&mut self, ctx: &egui::Context, mode: Mode, action: &mut Option<Action>) {
-        egui::TopBottomPanel::top("viewer-toolbar")
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::APP)
-                    .inner_margin(egui::Margin::symmetric(10, 4)),
-            )
+    fn toolbar(&mut self, ctx: &egui::Context, mode: Mode, action: &mut Option<Action>) -> Rect {
+        toolbar_panel()
             .show(ctx, |ui| {
                 let icon_only = mode.mini || ui.available_width() < 795.0;
                 let label_for = |label: &'static str| if icon_only { "" } else { label };
@@ -304,15 +333,7 @@ impl Viewer {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let fullscreen = if mode.fullscreen {
-                            t("退出全屏")
-                        } else {
-                            t("全屏")
-                        };
-                        if theme::command(ui, Glyph::Fullscreen, label_for(fullscreen))
-                            .on_hover_text(format!("{fullscreen} (F11)"))
-                            .clicked()
-                        {
+                        if mode.fullscreen && fullscreen_exit(ui, icon_only).clicked() {
                             *action = Some(Action::Fullscreen);
                         }
                         theme::command_menu(ui, Glyph::Window, label_for(t("窗口")), |ui| {
@@ -377,7 +398,9 @@ impl Viewer {
                         }
                     });
                 });
-            });
+            })
+            .response
+            .rect
     }
 
     fn canvas(
@@ -386,6 +409,7 @@ impl Viewer {
         blocked: bool,
         pointer: Option<Pos2>,
         fullscreen: bool,
+        fullscreen_extent: Option<Rect>,
         frame: Option<Frame>,
     ) {
         egui::CentralPanel::default()
@@ -406,7 +430,18 @@ impl Viewer {
                 let dimensions = [self.info.width, self.info.height];
                 let pixels_per_point = ctx.pixels_per_point();
                 let place = |pan_px: &mut Vec2| {
-                    Screen::place(rect, dimensions, pixels_per_point, self.actual_size, pan_px)
+                    let screen = Screen::place(
+                        fullscreen_extent.unwrap_or(rect),
+                        dimensions,
+                        pixels_per_point,
+                        self.actual_size,
+                        pan_px,
+                    )?;
+                    if fullscreen_extent.is_some() {
+                        screen.clipped_to(rect)
+                    } else {
+                        Some(screen)
+                    }
                 };
                 let Some(mut screen) = place(&mut self.pan.offset_px) else {
                     let options = self
@@ -596,11 +631,27 @@ impl Viewer {
     }
 
     pub fn fullscreen_changed(&mut self, ctx: &egui::Context, fullscreen: bool) {
-        self.full_toolbar = false;
+        self.full_toolbar = FullscreenToolbar::default();
         if fullscreen {
-            self.notice(ctx, t("F11 退出全屏 · F10 显示工具栏"));
+            self.notice(ctx, t("移到顶部或按 F10 显示工具栏 · F11 退出全屏"));
         }
     }
+}
+
+fn toolbar_panel() -> egui::TopBottomPanel {
+    egui::TopBottomPanel::top("viewer-toolbar")
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::APP)
+                .inner_margin(egui::Margin::symmetric(10, 4)),
+        )
+}
+
+fn fullscreen_exit(ui: &mut egui::Ui, icon_only: bool) -> egui::Response {
+    let label = t("退出全屏");
+    theme::command(ui, Glyph::Fullscreen, if icon_only { "" } else { label })
+        .on_hover_text(format!("{label} (F11)"))
 }
 
 impl Pan {
@@ -792,6 +843,141 @@ fn standard_cursor(id: u8) -> egui::CursorIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hover_frame(
+        ctx: &egui::Context,
+        toolbar: &mut FullscreenToolbar,
+        events: Vec<egui::Event>,
+    ) -> (Option<Rect>, bool) {
+        let mut exit = None;
+        let mut clicked = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                if toolbar.visible(ctx, false) {
+                    toolbar.bounds = Some(
+                        toolbar_panel()
+                            .show(ctx, |ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let button = fullscreen_exit(ui, false);
+                                        exit = Some(button.rect);
+                                        clicked |= button.clicked();
+                                    },
+                                );
+                            })
+                            .response
+                            .rect,
+                    );
+                }
+                egui::CentralPanel::default().show(ctx, |_| {});
+            },
+        );
+        (exit, clicked)
+    }
+
+    fn pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn top_edge_reveals_the_fullscreen_exit_and_keeps_it_clickable() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut toolbar = FullscreenToolbar::default();
+        let center = pos2(400.0, 250.0);
+        let edge = pos2(400.0, 2.0);
+        assert_eq!(
+            hover_frame(&ctx, &mut toolbar, vec![egui::Event::PointerMoved(center)]),
+            (None, false)
+        );
+        let (button, _) = hover_frame(&ctx, &mut toolbar, vec![egui::Event::PointerMoved(edge)]);
+        let exit = button.unwrap().center();
+        assert!(exit.y > 4.0);
+        assert!(
+            hover_frame(&ctx, &mut toolbar, vec![egui::Event::PointerMoved(exit)])
+                .0
+                .is_some()
+        );
+        assert!(!hover_frame(&ctx, &mut toolbar, vec![pointer_button(exit, true)]).1);
+        assert!(hover_frame(&ctx, &mut toolbar, vec![pointer_button(exit, false)]).1);
+        assert_eq!(
+            hover_frame(&ctx, &mut toolbar, vec![egui::Event::PointerMoved(center)]),
+            (None, false)
+        );
+
+        toolbar.pinned = true;
+        assert!(hover_frame(&ctx, &mut toolbar, vec![]).0.is_some());
+        toolbar.pinned = false;
+        assert!(hover_frame(&ctx, &mut toolbar, vec![]).0.is_none());
+    }
+
+    #[test]
+    fn dragging_remote_content_to_the_top_edge_does_not_reveal_the_toolbar() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut toolbar = FullscreenToolbar::default();
+        let center = pos2(400.0, 250.0);
+        let edge = pos2(400.0, 2.0);
+        hover_frame(
+            &ctx,
+            &mut toolbar,
+            vec![
+                egui::Event::PointerMoved(center),
+                pointer_button(center, true),
+            ],
+        );
+        assert!(
+            hover_frame(&ctx, &mut toolbar, vec![egui::Event::PointerMoved(edge)])
+                .0
+                .is_none()
+        );
+        assert!(
+            hover_frame(&ctx, &mut toolbar, vec![pointer_button(edge, false)])
+                .0
+                .is_none()
+        );
+        assert!(
+            hover_frame(
+                &ctx,
+                &mut toolbar,
+                vec![egui::Event::PointerMoved(edge + vec2(1.0, 0.0))]
+            )
+            .0
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn toolbar_covers_pixels_without_shifting_visible_remote_targets() {
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let visible = Rect::from_min_max(pos2(0.0, 39.0), viewport.max);
+        let dpi = 1.5;
+        let covered = pos2(500.0, 15.0);
+        let target = pos2(500.0, 210.0);
+        for actual in [false, true] {
+            let screen = || {
+                let mut offset = Vec2::ZERO;
+                Screen::place(viewport, [3840, 2160], dpi, actual, &mut offset).unwrap()
+            };
+            let before = screen();
+            let shown = screen().clipped_to(visible).unwrap();
+            assert!(before.contains(covered));
+            assert!(!shown.contains(covered));
+            assert_eq!(before.image, shown.image);
+            assert_eq!(before.map(target), shown.map(target));
+        }
+    }
 
     fn run_pan(pan: &mut Pan, events: Vec<egui::Event>, dpi: f32) -> bool {
         let ctx = egui::Context::default();
