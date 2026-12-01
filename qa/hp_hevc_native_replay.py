@@ -190,7 +190,7 @@ def main():
     parser.add_argument('--seconds', type=int, default=8, choices=range(3, 13), metavar='3–12')
     parser.add_argument('--prepare-native', action='store_true', help='Use the packaged GPU route warmup with exact synthetic geometry')
     parser.add_argument('--capture-format', choices=['auto', 'fp16', 'bgra8'], default='auto')
-    parser.add_argument('--native-source', choices=['extended','bounded'], default='extended',
+    parser.add_argument('--native-source', choices=['extended','bounded'], default='bounded',
                         help='Expected source RGB behavior of the tested native renderer')
     parser.add_argument('--heartbeat', action='store_true',
                         help='Measure 0, 4, 10 and 60 Hz WebView paint in one native window, three seconds per phase')

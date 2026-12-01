@@ -164,7 +164,10 @@ if __name__ == '__main__':
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--probe', type=Path, default=Path('target/present-probe/release/hu-present-probe.exe'))
     parser.add_argument('--seconds', type=int, default=20, choices=range(5, 61))
-    parser.add_argument('--native-gpu', action='store_true')
+    route = parser.add_mutually_exclusive_group()
+    route.add_argument('--native-gpu', action='store_true')
+    route.add_argument('--auto-gpu', dest='native_gpu', action='store_const', const='auto',
+                       help='Use the production launcher policy and require native output on this wide-gamut test PC')
     parser.add_argument('--recover-native', action='store_true',
                         help='Close the native presenter and verify same-session HEVC recovery in the composed window')
     parser.add_argument('--endpoints', action='store_true',

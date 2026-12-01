@@ -127,7 +127,9 @@ def run(args, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
-    parser.add_argument('--native-gpu', action='store_true')
+    route = parser.add_mutually_exclusive_group()
+    route.add_argument('--native-gpu', action='store_true')
+    route.add_argument('--auto-gpu', dest='native_gpu', action='store_const', const='auto')
     parser.add_argument('--probe', type=Path, default=Path('target/present-probe/release/hu-window-clarity.exe'))
     parser.add_argument('--capture-format', choices=['fp16','bgra8'], default='fp16')
     parser.add_argument('--settle', type=int, choices=range(0, 21), default=10)

@@ -65,6 +65,17 @@ test('negotiation can prepare the real decoder before the first AU arrives', asy
     }
 });
 
+test('automatic native presentation checks the monitor gamut when preparing the stream', t => {
+    setup(t);
+    window.perchDeskNativePresentation = true;
+    window.perchDeskNativeWideOnly = true;
+    let wide = false;
+    window.matchMedia = () => ({matches:wide});
+    strictEqual(NativeHevc.nativePresentationEnabled(), false);
+    wide = true;
+    strictEqual(NativeHevc.nativePresentationEnabled(), true);
+});
+
 test('GPU preparation is reused only for the same negotiated size and color space', async t => {
     const sockets = setup(t);
     window.perchDeskNativePresentation = true;

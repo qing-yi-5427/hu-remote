@@ -143,9 +143,11 @@ fn run(
             .build(&events)?,
     );
     let clipboard_owner = window.hwnd();
-    let native_gpu = options
-        .get("--native-gpu")
-        .is_some_and(|value| value == "1");
+    let gpu_mode = options.get("--native-gpu").map(String::as_str);
+    let auto_gpu = gpu_mode == Some("auto")
+        && tunnel.is_none()
+        && options.get("--session").is_some_and(|v| v == "highperf");
+    let native_gpu = gpu_mode == Some("1") || auto_gpu;
     let presentation = native_gpu.then(|| hevc::gpu::WindowSurface::new(clipboard_owner));
     let prefix = runtime
         .block_on(bridge::start(
@@ -205,7 +207,7 @@ fn run(
         .is_some_and(|value| value == "1");
     let js_locale = serde_json::to_string(locale)?;
     let initial_script = format!(
-        "window.macdeskSettings = {initial}; window.perchDeskLocale = {js_locale}; window.perchDeskNativePresentation = {native_gpu};"
+        "window.macdeskSettings = {initial}; window.perchDeskLocale = {js_locale}; window.perchDeskNativePresentation = {native_gpu}; window.perchDeskNativeWideOnly = {auto_gpu};"
     );
     let save_title = locale.text("另存到 Windows").to_owned();
     let settings_error = locale.text("无法保存输入设置：{error}").to_owned();

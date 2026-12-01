@@ -34,9 +34,16 @@ function localUrl(probe = false) {
     return url;
 }
 
+// WebView2 can report sRGB at document creation, before the window is on its monitor.
+function nativeDisplayAllowed() {
+    const view = globalThis.window;
+    return view?.perchDeskNativePresentation === true && (!view.perchDeskNativeWideOnly ||
+        view.matchMedia?.('(color-gamut: p3)').matches === true);
+}
+
 function nativePresentationUrl(options) {
     const { width, height, stripes, wide } = options;
-    if (globalThis.window?.perchDeskNativePresentation !== true ||
+    if (!nativeDisplayAllowed() ||
         ![width, height, stripes].every(Number.isInteger) || width < 1 || height < 1 ||
         width > 65535 || height > 65535 || width * height > MAX_PIXELS || stripes < 1 || stripes > 4) return null;
     const url = localUrl();
@@ -172,7 +179,7 @@ export class NativeHevc {
     #gpuFrames = new WeakSet();
 
     static supportsSharedBuffers() { return !!localUrl() && !!sharedWebview(); }
-    static nativePresentationEnabled() { return globalThis.window?.perchDeskNativePresentation === true && !!localUrl(); }
+    static nativePresentationEnabled() { return nativeDisplayAllowed() && !!localUrl(); }
 
     // Opening CUDA and its parser takes time even before the first video
     // packet. Do that while the virtual screen is negotiating its mode.

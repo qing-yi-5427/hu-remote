@@ -126,7 +126,7 @@ def unorm8_linear_bounds(pixel, target):
                  for row in P3_TO_SCRGB)
 
 
-def compare_colors(shared, native, clip, stream, native_source='extended'):
+def compare_colors(shared, native, clip, stream, native_source):
     if not shared.get('window') or not native.get('window'):
         return {'status':'no-authenticated-window'}
     if shared.get('captureFormat') != 'FP16 scRGB' or native.get('captureFormat') != 'FP16 scRGB':

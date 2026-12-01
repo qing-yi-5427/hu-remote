@@ -42,7 +42,7 @@ def viewer(session, density, control=False, *, mute_audio=False, ctrl_command=No
             "--port", str(target["Port"]), "--autostart", "1" if autostart else "0", "--session", session, "--density", density,
             "--credentials-stdin", "1", "--view-only", "0" if control else "1", "--clipboard", "0"]
         if native_gpu:
-            arguments.extend(('--native-gpu', '1'))
+            arguments.extend(('--native-gpu', 'auto' if native_gpu == 'auto' else '1'))
         if ctrl_command is not None:
             arguments.extend(("--ctrl-command", "1" if ctrl_command else "0"))
         if codec is not None:

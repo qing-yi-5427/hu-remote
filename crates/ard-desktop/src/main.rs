@@ -42,7 +42,7 @@ struct Startup {
     host: Option<String>,
     port: Option<String>,
     update_failed: bool,
-    native_gpu: bool,
+    native_gpu: Option<bool>,
 }
 
 impl Startup {
@@ -55,7 +55,8 @@ impl Startup {
                 "--host" => launch.host = args.next(),
                 "--port" => launch.port = args.next(),
                 "--update-failed" => launch.update_failed = true,
-                "--native-gpu" => launch.native_gpu = true,
+                "--native-gpu" => launch.native_gpu = Some(true),
+                "--shared-gpu" => launch.native_gpu = Some(false),
                 _ => {}
             }
         }
@@ -123,7 +124,7 @@ struct App {
     delete_confirmation: bool,
     wake: Option<Receiver<Result<(), String>>>,
     studio: Option<Receiver<Result<(), String>>>,
-    native_gpu: bool,
+    native_gpu: Option<bool>,
     status: Option<Notice>,
     wake_status: Option<Notice>,
     launch: Option<Startup>,
@@ -500,8 +501,13 @@ impl App {
         command.arg("--studio");
         command.env("PERCHDESK_LANGUAGE", i18n::current().tag());
         let direct = ssh.is_none();
-        if high_performance && direct && self.native_gpu {
-            command.args(["--native-gpu", "1"]);
+        if high_performance && direct {
+            let mode = match self.native_gpu {
+                Some(true) => "1",
+                Some(false) => "0",
+                None => "auto",
+            };
+            command.args(["--native-gpu", mode]);
         }
         let announced_ip = self
             .discovered
