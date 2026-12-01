@@ -208,7 +208,7 @@ function raster(t, width, height, stripes, browser = {}, options = {}) {
                 }
             },
         };
-        return { rows, style: {}, getContext: () => context, remove() {} };
+        return { rows, style: {}, getContext: () => context, remove() {}, insertAdjacentElement() {} };
     }
     const target = { offsetLeft: 0, offsetTop: 0, clientWidth: width, clientHeight: height, insertAdjacentElement() {} };
     const fixtures = {
@@ -248,6 +248,92 @@ const AVC_PARAMS = '00000001674d400ae9bd8088000003000800000301e0789129c000000001
 const NON_IDR = '0000000141889207fff6628e75d9aedf';
 const IDR = '0000000165888401fff6628e75d9aedf';
 const PREDICTED = '00000001419a2631ff8680';
+
+it('keeps the Canvas until slow one-stripe AVC can play, then presents the newest whole frame and restores Canvas if playback fails', async t => {
+    const writes = [], video = new EventTarget();
+    let resume, advances = 15, time = 0, stopped = 0, removed = 0;
+    Object.assign(video, {style:{}, readyState:0, videoWidth:16, videoHeight:12,
+        play:()=>new Promise(resolve => { resume = resolve; }), pause() {}, remove() { removed++; }});
+    const writer = {
+        write: frame => new Promise(resolve => writes.push({don:frame.originalTimestamp, timestamp:frame.timestamp, resolve})),
+        abort: Promise.resolve.bind(Promise), releaseLock() {},
+    };
+    class Track extends EventTarget {
+        writable = {getWriter:()=>writer};
+        stop() { stopped++; }
+    }
+    const {browser, web} = decoderBrowser();
+    const {sink, drawnRows} = raster(t, 16, 12, 1, {
+        ...browser,
+        MediaStreamTrackGenerator:Track, MediaStream:class {},
+        VideoFrame: class { constructor(frame, {timestamp}) { Object.assign(this, frame, {originalTimestamp:frame.timestamp, timestamp}); } },
+        performance:{now:()=>{ time += advances; return time; }},
+    });
+    const create = document.createElement;
+    document.createElement = tag => tag === 'video' ? video : create(tag);
+    sink._decoder = null;
+    const display = timestamp => {
+        const frame = decoded(timestamp, 16, timestamp * 20, 12, 12, {codedHeight:16});
+        frame.clone = function () { return {...this, closed:0}; };
+        const data = Buffer.from(timestamp ? PREDICTED : AVC_PARAMS + IDR, 'hex');
+        sink.push({don:timestamp, frame:timestamp, stripe:0, codec:'h264', key:timestamp === 0, data});
+        web[0].callbacks.output(frame);
+        strictEqual(frame.closed, 1);
+    };
+    const settled = () => new Promise(resolve => setImmediate(resolve));
+    for (let id=0; id<8; ++id) { advances = 7; display(id); }
+    strictEqual(sink._videoPresenter, undefined);
+    advances = 15;
+    for (let id=8; id<15; ++id) display(id);
+    const presenter = sink._videoPresenter;
+    strictEqual(presenter.video, video);
+    strictEqual(drawnRows[0], 13*20);
+    strictEqual(sink._canvas.style.visibility, 'visible');
+    strictEqual(video.style.visibility, 'hidden');
+    strictEqual(video.style.width, sink._canvas.style.width);
+    deepStrictEqual(writes.map(entry=>entry.don),[14]);
+    strictEqual(writes[0].timestamp > 1000, true);
+
+    // Decoder callbacks can share one clock tick, while their original DONs
+    // still identify distinct outputs and must remain unchanged.
+    advances = 0;
+    display(15);
+    const superseded = presenter._latest.frame;
+    display(16);
+    strictEqual(superseded.closed, 1);
+    writes[0].resolve();
+    await settled();
+    deepStrictEqual(writes.map(entry=>entry.don),[14,16]);
+    strictEqual(writes[1].timestamp, writes[0].timestamp + 1);
+    strictEqual(sink.stats.commits, 14);
+    video.readyState = 2;
+    resume();
+    await settled();
+    strictEqual(sink._canvas.style.visibility, 'hidden');
+    strictEqual(video.style.visibility, 'visible');
+    strictEqual(sink.stats.renderer, 'Video compositor');
+    writes[1].resolve();
+    await settled();
+    strictEqual(sink.stats.commits, 16);
+    strictEqual(sink._latestStripeDon[0],16);
+    strictEqual(sink.backlog,0);
+
+    display(17);
+    video.dispatchEvent(new Event('error'));
+    strictEqual(sink._canvas.style.visibility, 'visible');
+    strictEqual(sink.stats.renderer, 'Canvas 2D');
+    strictEqual(drawnRows[0],17*20);
+    strictEqual(stopped,1);
+    strictEqual(removed,1);
+    writes[2].resolve();
+    await settled();
+    strictEqual(sink.stats.commits,17);
+    display(18);
+    strictEqual(drawnRows[0],18*20);
+    strictEqual(web[0].chunks.length,19);
+    strictEqual(sink._videoPresenter,null);
+    sink.close();
+});
 
 function decoderBrowser() {
     const web = [], native = [];

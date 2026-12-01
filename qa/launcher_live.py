@@ -1,5 +1,6 @@
 """Open a real saved profile through the selected production launcher."""
 import argparse
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -15,6 +16,7 @@ import uuid
 import win32cred
 import win32gui
 from win32com.client import GetObject
+from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 from app_executable import app_executable, STANDALONE_STUDIO
 from legacy_session import DevTools, viewer_endpoint, wait_for
@@ -50,19 +52,25 @@ def studio_child(parent, launcher):
         if not child.ExecutablePath:
             continue
         image = Path(child.ExecutablePath)
-        if image.resolve() == launcher and re.search(r'(?:^|\s)--studio(?:\s|$)', child.CommandLine or ''):
-            return {"sameExecutablePath": True, "studioFlag": True}
+        command = child.CommandLine or ''
+        if image.resolve() == launcher and re.search(r'(?:^|\s)--studio(?:\s|$)', command):
+            return child.ProcessId, {"sameExecutablePath": True, "studioFlag": True,
+                "autoHighPerformance": all(re.search(fr'\s--{flag}\s+{value}(?:\s|$)', command)
+                                            for flag, value in [('session', 'highperf'), ('density', 'auto'),
+                                                                ('native-gpu', 'auto')]) and
+                                       not re.search(r'\s--codec(?:\s|$)', command)}
         if image.name.casefold() in STANDALONE_STUDIO and image.parent.resolve() == launcher.parent:
-            return {"sameExecutablePath": False, "studioFlag": False}
-    raise RuntimeError("The viewer was not opened by a recognized Studio child of the release launcher")
+            return child.ProcessId, {"sameExecutablePath": False, "studioFlag": False}
+    return None
 
 
-def run(executable, *, require_single=False):
+@contextmanager
+def launcher_viewer(executable, *, require_single=False, mute_audio=False):
     executable = app_executable(executable)
     identifier = "qa-" + uuid.uuid4().hex
     credential_target = "PerchDesk/Profile/" + identifier
     mac = saved_mac()
-    user, password = credential_file().read_text(encoding="utf-8-sig").splitlines()
+    user, password = credential_file().read_text(encoding="utf-8-sig").splitlines()[:2]
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
         port = reserve.getsockname()[1]
@@ -74,34 +82,50 @@ def run(executable, *, require_single=False):
         profile.with_name("language.json").write_text(json.dumps(language), encoding="utf-8")
         profile.write_text(json.dumps([{"id":identifier, "host":mac["Host"], "port":str(mac["Port"]),
                                        "username":user, "remember":True, "clipboard":False,
-                                       "reconnect":False, "read_only":True}]),
+                                       "reconnect":False, "read_only":True,
+                                       "virtual_resolution":"auto", "video_codec":"auto"}]),
                            encoding="utf-8")
+        browser_args = f"--remote-debugging-port={port} --remote-debugging-address=127.0.0.1"
+        if mute_audio:
+            browser_args += " --mute-audio --disable-audio-output"
         env = {**os.environ, "LOCALAPPDATA":directory, "WEBVIEW2_USER_DATA_FOLDER":str(folder/"web"),
-               "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS":f"--remote-debugging-port={port} --remote-debugging-address=127.0.0.1"}
+               "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS":browser_args}
         session_credential(credential_target, password)
         try:
             child = subprocess.Popen([str(executable), "--profile", identifier], env=env)
+            studio_pid = None
             try:
+                studio_pid, entry = wait_for(lambda: studio_child(child.pid, executable), 15,
+                                             "The launcher did not start a recognized Studio child")
                 url = wait_for(lambda: viewer_endpoint(port), 25, "Production launcher did not start the session viewer")
                 with connect(url, proxy=None) as ws:
                     dev = DevTools(ws)
                     try:
-                        def ready():
-                            state = snapshot(dev)
-                            if state["encrypted"] and state["streaming"] and state["decoded"] > 0:
-                                return state
-                        result = wait_for(ready, 28, "Real saved shortcut did not open an encrypted desktop")
-                        result["viewerLanguage"] = dev.js("document.documentElement.lang")
-                        if result["viewerLanguage"] != language:
-                            raise RuntimeError("The real viewer did not inherit the launcher's saved language")
-                        result.update(studio_child(child.pid, executable))
-                        if require_single and not result['sameExecutablePath']:
+                        if require_single and not entry['sameExecutablePath']:
                             raise RuntimeError("The high-performance child did not use the isolated release executable")
+                        actual_language = wait_for(
+                            lambda: dev.js("document.querySelector('#deskBar') && document.documentElement.lang"),
+                            10, "The real viewer did not set its language")
+                        if actual_language != language:
+                            raise RuntimeError("The real viewer did not inherit the launcher's saved language")
                         with executable.open('rb') as binary:
-                            result["releaseSha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
+                            digest = hashlib.file_digest(binary, "sha256").hexdigest()
+                        yield dev, studio_pid, {
+                            **entry, "viewerLanguage": actual_language, "releaseSha256": digest,
+                            "entry": f"{executable.name} --profile",
+                        }
                     finally:
-                        dev.js("window.ipc.postMessage('close')")
+                        try:
+                            dev.js("window.ipc.postMessage('close')", timeout=2)
+                            studio_pid = None
+                        except (RuntimeError, OSError, ConnectionClosed):
+                            pass
             finally:
+                if studio_pid is not None:
+                    try:
+                        win32gui.PostMessage(window_handle(studio_pid).value, 0x0010, 0, 0)
+                    except (RuntimeError, OSError, win32gui.error):
+                        pass
                 if child.poll() is None:
                     try:
                         win32gui.PostMessage(window_handle(child.pid).value, 0x0010, 0, 0)
@@ -111,7 +135,16 @@ def run(executable, *, require_single=False):
                         child.wait(timeout=5)
         finally:
             win32cred.CredDelete(credential_target, win32cred.CRED_TYPE_GENERIC)
-        return {"entry":f"{executable.name} --profile","temporaryCredentialRemoved":True, **result}
+
+
+def run(executable, *, require_single=False):
+    with launcher_viewer(executable, require_single=require_single) as (dev, _, entry):
+        def ready():
+            state = snapshot(dev)
+            if state["encrypted"] and state["streaming"] and state["decoded"] > 0:
+                return state
+        result = wait_for(ready, 28, "Real saved shortcut did not open an encrypted desktop")
+    return {"temporaryCredentialRemoved":True, **result, **entry}
 
 
 if __name__ == "__main__":

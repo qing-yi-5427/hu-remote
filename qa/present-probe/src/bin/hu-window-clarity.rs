@@ -14,7 +14,7 @@ use windows::{
     Win32::{
         Foundation::{E_POINTER, HMODULE, HWND, RECT},
         Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
             Direct3D11::*,
             Dxgi::{Common::*, IDXGIDevice},
         },
@@ -56,6 +56,21 @@ const PATCH_CENTERS: [u32; 5] = [3231, 3293, 3355, 3417, 3458];
 enum Format {
     Fp16,
     Bgra8,
+}
+
+#[derive(Clone, Copy)]
+enum FixturePhase {
+    Static,
+    Moving,
+}
+
+impl FixturePhase {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Moving => "moving",
+        }
+    }
 }
 
 impl Format {
@@ -101,6 +116,7 @@ struct WindowCapture {
     staging: ID3D11Texture2D,
     ctx: ID3D11DeviceContext,
     format: Format,
+    adapter: &'static str,
 }
 
 impl WindowCapture {
@@ -115,23 +131,36 @@ impl WindowCapture {
             if [size.Width, size.Height] != CLIENT {
                 return Err("The WGC content size did not match the guarded client".into());
             }
-            let mut device = None;
-            let mut ctx = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut ctx),
-            )?;
-            let device = device.ok_or("No capture device")?;
-            let ctx = ctx.ok_or("No capture context")?;
-            let dxgi: IDXGIDevice = device.cast()?;
-            let winrt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
+            let create_device = |driver| -> Result<_> {
+                let mut device = None;
+                let mut ctx = None;
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut ctx),
+                )?;
+                let device = device.ok_or("No capture device")?;
+                let ctx = ctx.ok_or("No capture context")?;
+                let dxgi: IDXGIDevice = device.cast()?;
+                let winrt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
+                Ok((device, ctx, winrt))
+            };
+            // The device is for measurement only; the Studio renderer stays active.
+            let ((device, ctx, winrt), adapter) = match create_device(D3D_DRIVER_TYPE_HARDWARE) {
+                Ok(devices) => (devices, "hardware"),
+                Err(hardware) => (
+                    create_device(D3D_DRIVER_TYPE_WARP).map_err(|warp| {
+                        format!("WGC device failed (hardware: {hardware}; WARP: {warp})")
+                    })?,
+                    "WARP",
+                ),
+            };
             let (pixel_format, texture_format) = format.pixel_format();
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: NONCE_SCAN_W,
@@ -167,6 +196,7 @@ impl WindowCapture {
                 staging,
                 ctx,
                 format,
+                adapter,
             };
             capture.session.StartCapture()?;
             Ok(capture)
@@ -205,12 +235,17 @@ impl WindowCapture {
         Ok(inspect(&mapped))
     }
 
-    fn identity(&self, source: &ID3D11Texture2D, nonce: u64) -> Result<Identity> {
+    fn identity(
+        &self,
+        source: &ID3D11Texture2D,
+        nonce: u64,
+        phase: FixturePhase,
+    ) -> Result<Identity> {
         self.copy(source, [356, 124, 97, 1], [0, 0]);
         self.copy(source, [356, 156, 97, 1], [0, 1]);
         self.copy(source, [TEXT_X + 12, TEXT_Y + 12, NONCE_SCAN_W, 1], [0, 2]);
         self.copy(source, [TEXT_X + 12, TEXT_Y + 324, NONCE_SCAN_W, 1], [0, 3]);
-        self.read(|pixels| authenticate(|x, y| pixels.rgb(x, y), nonce))
+        self.read(|pixels| authenticate(|x, y| pixels.rgb(x, y), nonce, phase))
     }
 
     fn quality(
@@ -300,7 +335,7 @@ impl WindowCapture {
                 Format::Fp16 => "WGC RGBA16F, linear scRGB RGB relative to this frame's synthetic black=0 and white=1",
                 Format::Bgra8 => "WGC BGRA8, channel values linearized with sRGB for relative same-window comparisons",
             };
-            json!({"matchingNonceRows":2,"staticFixtureMarker":true,"clientPixels":CLIENT,"dpr":1.5,
+            json!({"matchingNonceRows":2,"captureAdapter":self.adapter,"clientPixels":CLIENT,"dpr":1.5,
                    "physicalImage":[0,MEDIA_TOP,3840,MEDIA_HEIGHT],
                    "units":units,"wideGamutMeasurable":matches!(self.format, Format::Fp16),
                    "referenceBlackLuma":round(black),"referenceWhiteLuma":round(white),
@@ -396,7 +431,7 @@ enum GuardMiss {
 
 type Identity = std::result::Result<(f64, f64), GuardMiss>;
 
-fn authenticate(pixel: impl Fn(u32, u32) -> [f64; 3], nonce: u64) -> Identity {
+fn authenticate(pixel: impl Fn(u32, u32) -> [f64; 3], nonce: u64, phase: FixturePhase) -> Identity {
     let black = luma(pixel(0, 2));
     let white = luma(pixel(16, 2));
     let contrast = white - black;
@@ -416,10 +451,13 @@ fn authenticate(pixel: impl Fn(u32, u32) -> [f64; 3], nonce: u64) -> Identity {
             return Err(GuardMiss::SeamColors);
         }
     }
-    let phase_top = relative(luma(pixel(96, 0)));
-    let phase_bottom = relative(luma(pixel(96, 1)));
-    if !phase_top.is_finite() || !phase_bottom.is_finite() || phase_top > 0.2 || phase_bottom < 0.7
-    {
+    let [dark_row, light_row] = match phase {
+        FixturePhase::Static => [0, 1],
+        FixturePhase::Moving => [1, 0],
+    };
+    let dark = relative(luma(pixel(96, dark_row)));
+    let light = relative(luma(pixel(96, light_row)));
+    if !dark.is_finite() || !light.is_finite() || dark > 0.2 || light < 0.7 {
         return Err(GuardMiss::Phase);
     }
     for row in 0..2 {
@@ -479,11 +517,17 @@ fn glyph_metrics(
 
 fn run() -> Result<Value> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [hwnd, pid, stride, nonce, format] = args.as_slice() else {
+    let [hwnd, pid, stride, nonce, format, phase @ ..] = args.as_slice() else {
         return Err(
-            "Expected Studio test HWND, PID, HEVC stripe stride, fixture nonce and capture format"
+            "Expected Studio test HWND, PID, seam row stride, fixture nonce and capture format"
                 .into(),
         );
+    };
+    let phase = match phase {
+        [] => FixturePhase::Static,
+        [value] if value == "static" => FixturePhase::Static,
+        [value] if value == "moving" => FixturePhase::Moving,
+        _ => return Err("Expected moving or static fixture phase".into()),
     };
     let format = match format.as_str() {
         "fp16" => Format::Fp16,
@@ -530,19 +574,21 @@ fn run() -> Result<Value> {
         }
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
-        let (black, white) = match capture.identity(&texture, nonce)? {
+        let (black, white) = match capture.identity(&texture, nonce, phase)? {
             Ok(patches) => patches,
             Err(reason) => {
                 misses[reason as usize] += 1;
                 continue;
             }
         };
-        let result = capture.quality(&texture, stride, black, white, &reference)?;
+        let mut result = capture.quality(&texture, stride, black, white, &reference)?;
+        result["fixturePhase"] = json!(phase.name());
+        result["staticFixtureMarker"] = json!(matches!(phase, FixturePhase::Static));
         guard_window(hwnd, pid)?;
         return Ok(result);
     }
     let [contrast, colors, phase, nonce] = misses;
-    Err(format!("The scoped WGC frame did not authenticate (contrast {contrast}, seam colors {colors}, static phase {phase}, nonce {nonce})").into())
+    Err(format!("The scoped WGC frame did not authenticate (contrast {contrast}, seam colors {colors}, phase {phase}, nonce {nonce})").into())
 }
 
 fn main() {
@@ -588,14 +634,38 @@ mod tests {
                 _ => unreachable!(),
             }
         };
-        assert_eq!(authenticate(synthetic, nonce), Ok((0.0, 1.0)));
-        assert_eq!(authenticate(synthetic, nonce ^ 1), Err(GuardMiss::Nonce));
+        assert_eq!(
+            authenticate(synthetic, nonce, FixturePhase::Static),
+            Ok((0.0, 1.0))
+        );
+        assert_eq!(
+            authenticate(synthetic, nonce ^ 1, FixturePhase::Static),
+            Err(GuardMiss::Nonce)
+        );
         assert!(
             authenticate(
                 |x, y| if y == 3 { [0.0; 3] } else { synthetic(x, y) },
-                nonce
+                nonce,
+                FixturePhase::Static,
             )
             .is_err()
+        );
+        let moving = |x, y| match (x, y) {
+            (96, 0) => [1.0; 3],
+            (96, 1) => [0.0; 3],
+            _ => synthetic(x, y),
+        };
+        assert_eq!(
+            authenticate(moving, nonce, FixturePhase::Moving),
+            Ok((0.0, 1.0))
+        );
+        assert_eq!(
+            authenticate(moving, nonce, FixturePhase::Static),
+            Err(GuardMiss::Phase)
+        );
+        assert_eq!(
+            authenticate(synthetic, nonce, FixturePhase::Moving),
+            Err(GuardMiss::Phase)
         );
     }
 

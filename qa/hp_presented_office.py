@@ -15,7 +15,9 @@ from studio_display import studio_release_hash, viewer, window_handle
 
 
 STATE = """Promise.all([import('./noVNC/app/ui.js'),import('./noVNC/core/util/browser.js')]).then(([{default:ui},browser])=>{
-    const r=ui.rfb,h=r?._ardHp,s=h?._sink,box=s?._canvas?.getBoundingClientRect();
+    const r=ui.rfb,h=r?._ardHp,s=h?._sink;
+    const output=s?.stats?.renderer==='Video compositor' ? s._videoPresenter?.video : s?._canvas;
+    const box=output?.getBoundingClientRect();
     if (!r?.viewOnly || !ui.connected || !r._ardEncryptionEnabled || !r.ardOnVirtualDisplay?.() ||
         document.visibilityState!=='visible' || h?.state!=='streaming' || !box) return null;
     return {codec:h.video.codec, stripes:h.video.stripes, media:[h.video.width,h.video.height],
@@ -33,6 +35,84 @@ STATE = """Promise.all([import('./noVNC/app/ui.js'),import('./noVNC/core/util/br
         sameAutomaticSession:window.qaAutomaticH264Session?.(r,h), sinkIdentity:window.qaOfficeSinkIdentity?.(s),
         authFailures:h.stats.authFailures, transport:s._decoder?.transportStats};
 })"""
+
+
+INSTALL_VIDEO_COUNTER = """(async () => {
+    const {default:ui}=await import('./noVNC/app/ui.js');
+    const interval=window.qaReadbackInterval;
+    const originalStart=interval.start, originalFinish=interval.finish;
+    let observation;
+
+    function startObservation(startMs) {
+        const rfb=ui.rfb, session=rfb?._ardHp, sink=session?._sink;
+        const generation=session?._reofferGen, video=sink?._videoPresenter?.video;
+        if (sink?.stats?.renderer !== 'Video compositor') return {reason:'canvas-renderer'};
+        if (!video?.isConnected || !video.srcObject || video.paused) return {reason:'active-video-unavailable'};
+        if (typeof video.requestVideoFrameCallback !== 'function' || typeof video.cancelVideoFrameCallback !== 'function') {
+            return {reason:'video-frame-callback-unavailable'};
+        }
+        const media = video.srcObject, width=session.video.width, height=session.video.height;
+        const same = () => ui.connected && ui.rfb===rfb && rfb._ardHp===session && session._sink===sink &&
+            session._reofferGen===generation && session.state==='streaming' && session.video.codec==='h264' &&
+            session.video.width===width && session.video.height===height && sink.stats.renderer==='Video compositor' &&
+            sink._videoPresenter?.video===video && video.isConnected && video.srcObject===media &&
+            document.visibilityState==='visible';
+        let first, last, observedMedia, callbacks=0, handle=null, reason;
+        const cancel = () => {
+            if (handle !== null) video.cancelVideoFrameCallback(handle);
+            handle=null;
+        };
+        function frame(_now, metadata) {
+            handle=null;
+            if (!same()) { reason='media-generation-or-video-changed'; return; }
+            const {presentedFrames, presentationTime}=metadata;
+            if (!Number.isSafeInteger(presentedFrames) || presentedFrames < 1 || !Number.isFinite(presentationTime)) {
+                reason='invalid-video-frame-metadata';
+                return;
+            }
+            if (presentationTime >= startMs) {
+                observedMedia=[metadata.width, metadata.height];
+                if (metadata.width !== width || metadata.height !== height) { reason='video-media-size-mismatch'; return; }
+                if (last && (presentedFrames <= last.frames || presentationTime < last.atMs)) {
+                    reason='video-compositor-counter-reversed';
+                    return;
+                }
+                ++callbacks;
+                last={frames:presentedFrames,atMs:presentationTime};
+                first ??= last;
+            }
+            handle=video.requestVideoFrameCallback(frame);
+        }
+        handle=video.requestVideoFrameCallback(frame);
+        return {cancel, finish(endMs) {
+            const failed=!same() ? 'media-generation-or-video-changed' : reason;
+            const details={callbackCount:callbacks, first, last, media:observedMedia, mediaGeneration:generation};
+            if (failed || callbacks < 2 || endMs <= startMs || last.atMs > endMs) {
+                return {...details,status:'unavailable',reason:failed ?? 'insufficient-video-frame-callbacks'};
+            }
+            const delta=last.frames-first.frames;
+            return {...details,status:'measured',presentedFramesDelta:delta,
+                callbacksSkipped:delta-(callbacks-1), compositorSubmissionsPerSecond:delta*1000/(endMs-startMs)};
+        }};
+    }
+
+    interval.start=function (...args) {
+        const counters=originalStart.apply(this,args);
+        observation=startObservation(counters.timeMs);
+        return counters;
+    };
+    interval.finish=function (...args) {
+        try {
+            const counters=originalFinish.apply(this,args);
+            counters.videoCompositor=observation.finish ? observation.finish(counters.timeMs) :
+                {status:'unavailable',reason:observation.reason};
+            return counters;
+        } finally {
+            observation?.cancel?.();
+            observation=null;
+        }
+    };
+})()"""
 
 
 def validate(state, native_requested):
@@ -74,12 +154,23 @@ def automatic_h264_summary(result):
     if 'beforeCapture' in result:
         summary['windowEndpoints'] = {name:describe_window(result[key]) for name,key in
                                       (('before','beforeCapture'),('after','afterCapture'))}
-        summary['withoutCapture'] = [
-            {'seconds':span['viewerIntervalSeconds'], 'sourceDrawsPerSecond':span['sourceDrawsPerSecond'],
-             'commitsPerSecond':span['counterRates']['commits'], 'rafRefreshesPerSecond':span['counterRates']['paintedRefreshes'],
-             'commits':span['counterDeltas']['commits'], 'rafRefreshes':span['counterDeltas']['paintedRefreshes'],
-             'sinkIdentity':span['startState']['sinkIdentity'], 'mediaGeneration':span['startState']['mediaGeneration']}
-            for span in result['withoutCapture']]
+        without_capture = summary['withoutCapture'] = []
+        for span in result['withoutCapture']:
+            start, end = span['startState'], span['endState']
+            renderer = start['renderer'] if start['renderer'] == end['renderer'] else 'changed'
+            counter = span['viewerEnd'].get('videoCompositor', {'status':'unavailable','reason':'not-installed'})
+            if renderer == 'changed':
+                counter = {'status':'unavailable','reason':'renderer-changed-within-interval'}
+            without_capture.append({
+                'seconds':span['viewerIntervalSeconds'], 'sourceDrawsPerSecond':span['sourceDrawsPerSecond'],
+                'commitsPerSecond':span['counterRates']['commits'], 'rafRefreshesPerSecond':span['counterRates']['paintedRefreshes'],
+                'canvasCommitsPerSecond':span['counterRates']['commits'] if renderer == 'Canvas 2D' else None,
+                'commits':span['counterDeltas']['commits'], 'rafRefreshes':span['counterDeltas']['paintedRefreshes'],
+                'renderer':renderer, 'videoCompositor':counter,
+                'sinkIdentity':start['sinkIdentity'], 'mediaGeneration':start['mediaGeneration'],
+            })
+        summary['allVideoCompositorIntervalsMeasured'] = all(
+            span['videoCompositor']['status'] == 'measured' for span in without_capture)
     else:
         summary.update(describe_window(result))
     return summary
@@ -318,6 +409,7 @@ def run(options, result):
                         # Rebind at the phase boundary if WGC was followed by
                         # a media replacement. Never subtract across sinks.
                         dev.js(INSTALL)
+                        dev.js(INSTALL_VIDEO_COUNTER)
                     try:
                         interval.update(measure(dev, fixture, pid, options.seconds, False, False, scheduler))
                     finally:
@@ -326,8 +418,9 @@ def run(options, result):
                     if options.expect_h264_fallback:
                         validate_state(interval['endState'])
                         if (interval['startState']['sinkIdentity'] != interval['endState']['sinkIdentity'] or
+                                interval['startState']['mediaGeneration'] != interval['endState']['mediaGeneration'] or
                                 interval['viewerStart']['authFailures'] or interval['viewerEnd']['authFailures']):
-                            raise RuntimeError('The H.264 sink changed or media authentication failed within a quiet interval')
+                            raise RuntimeError('H.264 media generation changed or authentication failed within a quiet interval')
                 capture_endpoint('afterCapture')
             elif options.stage_trace:
                 sample = capture_stages(dev, options, hwnd, fixture, result, pid)

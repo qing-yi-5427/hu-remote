@@ -21,14 +21,16 @@ INSTALL = """(async () => {
     const strip = Object.assign(document.createElement('canvas'), {width: 375, height: 8});
     const read = strip.getContext('2d', {willReadFrequently: true});
     let timer, animation, polls, matches, lastDraw, observedCommit, lastChange, gaps, trace, receive;
+    const video = () => sink.stats.renderer === 'Video compositor' ? sink._videoPresenter?.video : null;
 
     function counters() {
+        const visibleElement = video() ?? source;
         const presented = sink._decoder?.nativePresentation
             ? sink._fullShown && sink._gpuPlacementKey && sink._gpuPlacementKey !== 'hidden'
-            : getComputedStyle(source).visibility === 'visible';
+            : getComputedStyle(visibleElement).visibility === 'visible';
         if (ui.rfb !== rfb || rfb._ardHp !== session || session._sink !== sink ||
             session.state !== 'streaming' || !ui.connected || !rfb._ardEncryptionEnabled ||
-            document.visibilityState !== 'visible' || !source.isConnected || !presented) throw Error('The session changed');
+            document.visibilityState !== 'visible' || !visibleElement.isConnected || !presented) throw Error('The session changed');
         const { decoded, submitted, dropped, stripeSets, commits, paintedRefreshes } = sink.stats;
         const {pictures, videoPackets, videoBytes, authFailures} = session.stats;
         return {timeMs: performance.now(), pictures, videoPackets, videoBytes, authFailures,
@@ -38,7 +40,7 @@ INSTALL = """(async () => {
 
     function fixtureRowsVisible() {
         counters();
-        if (!rfb.viewOnly || !rfb.ardOnVirtualDisplay() || source.width!==3840 || source.height!==2160) return false;
+        if (video() || !rfb.viewOnly || !rfb.ardOnVirtualDisplay() || source.width!==3840 || source.height!==2160) return false;
         const rows=[173,801,1269,1853];
         for(let i=0;i<rows.length;i++)
             read.drawImage(source,source.width-216,rows[i],192,1,0,i,192,1);
@@ -91,7 +93,7 @@ INSTALL = """(async () => {
     window.qaReadbackInterval = {
         fixtureRowsVisible,
         start(readback, tracePackets) {
-            if (readback && sink._decoder?.nativePresentation) throw Error('Native output requires window capture');
+            if (readback && (sink._decoder?.nativePresentation || video())) throw Error('This output requires window capture');
             const start = counters();
             polls = matches = lastDraw = 0;
             observedCommit = start.commits;

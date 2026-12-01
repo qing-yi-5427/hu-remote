@@ -13,6 +13,7 @@ import { AVC_PROBE_CODEC, avcCodecFromAnnexB } from './h264.js';
 import { NativeAvc, hasAvcIdr } from './native-avc.js';
 import { NativeHevc } from './native-hevc.js';
 import { HevcPlanarRenderer } from './hevc-planar.js';
+import { AvcVideoPresenter } from './avc-video.js';
 import { extendSeq } from './seq.js';
 
 let avcHardware = 'no-preference';
@@ -24,6 +25,9 @@ const STRIPE_WAIT_MS = 36;
 const IDLE_UPDATE_WAIT_MS = 12;
 const MAX_BUFFERED_STRIPES = 64;
 const CATCH_UP_AFTER_PICTURES = 24;
+// Six slow draws indicate sustained loss of the ~18 ms deadline at 55 Hz.
+const AVC_SLOW_DRAW_MS = 14;
+const AVC_SLOW_DRAWS = 6;
 const GPU_OVERLAYS = '#deskBar, #deskTools, #noVNC_control_bar, #noVNC_control_bar_handle, ' +
     '#noVNC_control_bar_hint, #noVNC_status, #noVNC_transition, .noVNC_panel.noVNC_open, [popover]:popover-open';
 const GPU_UI = '#deskBar, #deskTools, #noVNC_control_bar_anchor, #noVNC_status, #noVNC_transition, .noVNC_panel, dialog, [popover], .noVNC_software_cursor';
@@ -240,6 +244,8 @@ export class VideoSink {
         this._latestStripeDon = Array(this._stripes).fill(null);
         this._decoder = null;
         this._allowNativeAvc = allowNativeAvc;
+        this._allowAvcVideo = this._stripes === 1 && !!window.ipc && AvcVideoPresenter.isSupported();
+        this._avcSlowDraws = 0;
         this._preparedHevc = preparedHevc;
         this._awaitingAvcIdr = false;
         this._stripeDraws = Array(this._stripes).fill(0);
@@ -313,14 +319,16 @@ export class VideoSink {
         this._viewKey = this._currentViewKey();
         const g = overlayGeometry(targetBox(t, this._canvas.offsetParent), this._view());
         const c = g.clip;
-        Object.assign(this._canvas.style, {
+        const position = {
             left: g.left + 'px',
             top: g.top + 'px',
             width: g.width + 'px',
             height: g.height + 'px',
             clipPath: (c.top || c.right || c.bottom || c.left)
                 ? `inset(${c.top}px ${c.right}px ${c.bottom}px ${c.left}px)` : 'none',
-        });
+        };
+        Object.assign(this._canvas.style, position);
+        if (this._videoPresenter) Object.assign(this._videoPresenter.video.style, position);
         this._placeGpu();
     }
 
@@ -426,6 +434,7 @@ export class VideoSink {
             },
         });
         try { decoder.configure(decoderConfig(codec)); } catch (err) { if (decoder.state !== 'closed') decoder.close(); throw err; }
+        this._avcWebCodecs = codec.startsWith('avc1.');
         return decoder;
     }
 
@@ -749,6 +758,7 @@ export class VideoSink {
         }
         const source = this._pendingSource;
         const nativeStripes = native ? [...this._pending.keys()] : null;
+        let video = false;
         try {
             if (native) {
                 const stripes = Array.from(this._pending, ([stripe, frame]) => ({ stripe, frame }));
@@ -757,7 +767,7 @@ export class VideoSink {
                 const stripes = Array.from(this._pending, ([stripe, frame]) => ({ stripe, frame }));
                 if (!this._planar.render(stripes, this._stripeHeight)) throw new Error('incomplete HEVC surface');
             } else {
-                for (const [stripe, frame] of this._pending) this._drawStripe(frame, stripe);
+                video = this._presentCanvasOrVideo(source);
             }
         } catch (error) {
             const reason = 'could not draw decoded stripe: ' + error.message;
@@ -774,7 +784,7 @@ export class VideoSink {
             this._firstStripes.add(stripe);
         }
         const fullPicture = this._firstStripes.size >= this._stripes;
-        if (this._holding) return;
+        if (this._holding || video) return;
         if (native) {
             this._gpuAcks.push({source, fullPicture, stripes:nativeStripes});
             return;
@@ -790,6 +800,61 @@ export class VideoSink {
             this._decoderReplacement = null;
         }
         this._picturePresented(source, fullPicture);
+    }
+
+    _presentCanvasOrVideo(source) {
+        const frame = this._pending.get(0);
+        // CSS clipping of the viewport is shared by both surfaces. A codec
+        // visible raster that itself needs cropping still uses Canvas.
+        const wholeAvc = this._allowAvcVideo && this._avcWebCodecs && !this._decoderReplacement && frame &&
+            frame.displayWidth === this._canvas.width && frame.displayHeight === this._canvas.height &&
+            frame.visibleRect?.width === frame.displayWidth && frame.visibleRect?.height === frame.displayHeight;
+        if (wholeAvc && !this._videoPresenter && this._avcSlowDraws >= AVC_SLOW_DRAWS && this._fullShown) {
+            this._startAvcVideo();
+        }
+        if (this._videoPresenter) {
+            if (wholeAvc) {
+                this._videoPresenter.offer(frame.clone(), source);
+                return true;
+            }
+            this._restoreAvcCanvas();
+        }
+        const start = wholeAvc ? performance.now() : 0;
+        for (const [stripe, picture] of this._pending) this._drawStripe(picture, stripe);
+        this._avcSlowDraws = wholeAvc && performance.now() - start >= AVC_SLOW_DRAW_MS ? this._avcSlowDraws + 1 : 0;
+        return false;
+    }
+
+    _startAvcVideo() {
+        try {
+            const presenter = new AvcVideoPresenter(this._canvas, () => {
+                presenter.video.style.visibility = 'visible';
+                this._canvas.style.visibility = 'hidden';
+                this.stats.renderer = 'Video compositor';
+            }, source => {
+                this._picturePresented(source, true);
+            }, latest => this._restoreAvcCanvas(latest));
+            this._videoPresenter = presenter;
+            this._align();
+        } catch (_) {
+            this._allowAvcVideo = false;
+        }
+    }
+
+    _restoreAvcCanvas(latest) {
+        const presenter = this._videoPresenter;
+        this._videoPresenter = null;
+        this._allowAvcVideo = false;
+        try {
+            if (latest) this._drawStripe(latest.frame, 0);
+            this._canvas.style.visibility = 'visible';
+            this.stats.renderer = 'Canvas 2D';
+            if (latest) this._picturePresented(latest.source, true);
+        } catch (error) {
+            this._decoderFailed('could not restore Canvas output: ' + error.message);
+        } finally {
+            presenter?.close();
+        }
     }
 
     _picturePresented(source, fullPicture, nativeStripes) {
@@ -961,6 +1026,7 @@ export class VideoSink {
     // the broken prediction chain may change it after this point.
     holdPicture() {
         this._holding = true;
+        this._videoPresenter?.hold();
         this._preparedHevc?.close();
         this._preparedHevc = null;
         this._decoderReplacement = null;
@@ -999,6 +1065,8 @@ export class VideoSink {
         window.removeEventListener('resize', this._align);
         cancelAnimationFrame(this._watchId);
         this._canvas.remove();
+        this._videoPresenter?.close();
+        this._videoPresenter = null;
         this._planar?.close();
     }
 }

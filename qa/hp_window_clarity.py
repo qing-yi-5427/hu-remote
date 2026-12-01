@@ -1,6 +1,7 @@
-"""Read settled synthetic seam colors and small text from the Studio window with WGC."""
+"""Read guarded synthetic seam, glyph and tail-frame pixels from the Studio window."""
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import json
 from pathlib import Path
@@ -8,9 +9,11 @@ import subprocess
 import time
 
 import win32gui
+from websockets.exceptions import ConnectionClosed
 
 from clipboard_preflight import session_state
 from hp_readback_effect import observe_session
+from launcher_live import launcher_viewer
 from legacy_session import wait_for
 from mac_fixture import fixture_display_id, mac_native_fixture
 from small_text import reference_crop
@@ -19,31 +22,85 @@ from studio_display import studio_release_hash, viewer, window_handle
 
 SHAPE = [3840, 2100]
 IMAGE = [0, 2, *SHAPE]
+REFERENCE_HEVC_STRIDE = 528
+VIDEO_RENDERER = 'Video compositor'
 STATE = """Promise.all([import('./noVNC/app/ui.js'),import('./noVNC/core/util/browser.js')])
     .then(([{default:ui},{isTouchDevice,supportsCursorURIs}])=>{
-    const r=ui.rfb, h=r?._ardHp, sink=h?._sink, box=sink?._canvas?.getBoundingClientRect();
+    const r=ui.rfb, h=r?._ardHp, sink=h?._sink, renderer=sink?.stats.renderer;
+    const video=TRACK_VIDEO && renderer==='Video compositor' ? sink?._videoPresenter?.video : null;
+    const box=(video ?? sink?._canvas)?.getBoundingClientRect();
     if (!r?.viewOnly || !ui.connected || !r._ardEncryptionEnabled || !r.ardOnVirtualDisplay?.() ||
         document.visibilityState!=='visible' || h?.state!=='streaming' || !box ||
         new URLSearchParams(location.search).get('deskClipboard')!=='0') return null;
+    let videoState;
+    if (video instanceof HTMLVideoElement) {
+        let tracker=window.qaClarityVideo;
+        if (tracker?.video!==video) {
+            tracker={video, generation:(tracker?.generation ?? 0)+1, presentedFrames:0};
+            window.qaClarityVideo=tracker;
+            const onFrame=(_, metadata)=>{
+                if (window.qaClarityVideo!==tracker || !video.isConnected) return;
+                tracker.presentedFrames=metadata.presentedFrames;
+                video.requestVideoFrameCallback(onFrame);
+            };
+            video.requestVideoFrameCallback?.(onFrame);
+        }
+        const css=getComputedStyle(video);
+        videoState={generation:tracker.generation, presentedFrames:tracker.presentedFrames,
+            size:[video.videoWidth,video.videoHeight], readyState:video.readyState,
+            visible:video.isConnected && css.display!=='none' && css.visibility==='visible' && Number(css.opacity)>0};
+    }
     return {codec:h.video.codec, stripes:h.video.stripes, media:[h.video.width,h.video.height],
         dpr:devicePixelRatio, wideGamut:window.matchMedia('(color-gamut: p3)').matches,
         imagePhysical:[box.left,box.top,box.width,box.height].map(value=>value*devicePixelRatio),
-        stride:sink._stripeHeight, renderer:sink.stats.renderer, decoder:sink.stats.decoder,
+        stride:sink._stripeHeight, renderer, decoder:sink.stats.decoder, video:videoState,
         commits:sink.stats.commits, transport:sink._decoder?.transportStats,
         nativeGate:{runtimeOptIn:window.perchDeskNativePresentation===true, windowsViewer:!!r._mirraWindowsViewer,
             sinkAllows:!!sink._allowGpu, isTouchDevice, supportsCursorURIs, maxTouchPoints:navigator.maxTouchPoints}};
 })"""
 
 
-def matches_geometry(state):
-    return (state and state['dpr'] == 1.5 and state['media'] == SHAPE and state['codec'] == 'hevc' and
-            state['stripes'] == 4 and state['commits'] > 0 and
+def matches_geometry(state, *, h264_video=False):
+    codec, stripes = ('h264', 1) if h264_video else ('hevc', 4)
+    return (state and state['dpr'] == 1.5 and state['media'] == SHAPE and state['codec'] == codec and
+            state['stripes'] == stripes and state['commits'] > 0 and
+            len(state['imagePhysical']) == len(IMAGE) and
             all(abs(a-b) < .01 for a,b in zip(state['imagePhysical'], IMAGE)))
+
+
+def active_video(state):
+    video = state.get('video') if state else None
+    return (video and state['renderer'] == VIDEO_RENDERER and video['visible'] and
+            video['readyState'] >= 2 and video['size'] == SHAPE and video['presentedFrames'] > 0)
 
 
 def guarded_fixture(fixture):
     geometry = fixture.geometry()
     return (geometry['onScreen'] == 1 and geometry['activeSpace'] == 1 and geometry['sessionLocked'] != 1)
+
+
+@contextmanager
+def open_viewer(args, report):
+    if args.h264_video:
+        with launcher_viewer(args.exe, require_single=True, mute_audio=True) as (dev, pid, entry):
+            report['launcher'] = {**entry, 'requestedCodec':'auto', 'requestedGpu':'auto'}
+            if not entry['autoHighPerformance']:
+                raise RuntimeError('The launcher did not use Auto video codec, density and GPU')
+            yield dev, pid
+    else:
+        with viewer('highperf', 'auto', executable=args.exe, native_gpu=args.native_gpu, mute_audio=True,
+                    codec='hevc') as connection:
+            yield connection
+
+
+def capture_window(args, hwnd, pid, stride, nonce, reference, phase=None):
+    command = [str(args.probe), str(hwnd), str(pid), str(stride), nonce, args.capture_format]
+    if phase:
+        command.append(phase)
+    result = subprocess.run(command, input=reference, capture_output=True, timeout=12)
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode('utf-8', 'replace').strip() or 'The scoped WGC read failed')
+    return json.loads(result.stdout)
 
 
 def run(args, report):
@@ -55,15 +112,24 @@ def run(args, report):
                          'white 9/11/13/15 pt Menlo glyphs on black. Both per-fixture identifier rows are checked in '
                          'the same composite window frame before the metric regions are read.',
                   systemPixelsSaved=False, clipboardEnabled=False)
+    if args.h264_video:
+        report.update(requestedNativeGpu='auto', referenceSeamRows=[REFERENCE_HEVC_STRIDE*n for n in (1, 2, 3)],
+                      referenceSeamMeaning='Historic HEVC boundaries sampled within an unstriped H.264 picture')
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    with (viewer('highperf', 'auto', executable=args.exe, native_gpu=args.native_gpu, mute_audio=True,
-                 codec='hevc') as (dev, pid), observe_session(dev, report)):
+    with open_viewer(args, report) as (dev, pid), observe_session(dev, report):
         hwnd = window_handle(pid).value
         win32gui.ShowWindow(hwnd, 3)
+        state_expression = STATE.replace('TRACK_VIDEO', 'true' if args.h264_video else 'false')
+
         def settled_geometry():
-            state = dev.js(STATE)
-            return state if matches_geometry(state) else None
-        state = wait_for(settled_geometry, 30, 'The encrypted virtual display did not reach the baseline 3840×2100 shape')
+            state = dev.js(state_expression)
+            if state:
+                report['lastViewportState'] = state
+            return state if matches_geometry(state, h264_video=args.h264_video) else None
+
+        expected_route = 'H.264/1' if args.h264_video else 'HEVC/4'
+        state = wait_for(settled_geometry, 30,
+                         f'The encrypted virtual display did not reach 3840×2100 with {expected_route}')
         report['initial'] = state
         client = win32gui.GetClientRect(hwnd)
         if client != (0, 0, 3840, 2160):
@@ -71,7 +137,7 @@ def run(args, report):
         if args.native_gpu and not state['renderer'].startswith('D3D11 I444'):
             raise RuntimeError(f"The opt-in D3D11 path did not remain active (renderer {state['renderer']})")
         display = fixture_display_id(dev)
-        with mac_native_fixture(workload='seam-probe', lifetime=args.settle + 38, dev=dev,
+        with mac_native_fixture(workload='seam-probe', lifetime=args.settle + (62 if args.h264_video else 38), dev=dev,
                                 passive_front=True, seam_wide=True) as fixture:
             report['isolationAudit'] = fixture.audit
             source = fixture.scale_screen()
@@ -84,14 +150,36 @@ def run(args, report):
             del raw
             if not guarded_fixture(fixture):
                 raise RuntimeError('The verified passive test window was not visible on the Mac')
+            if args.h264_video:
+                fixture.seam_motion(True)
+
+                def moving_video():
+                    state = settled_geometry()
+                    return state if active_video(state) else None
+
+                report['moving'] = wait_for(moving_video, 20, 'The real H.264 video compositor never became visible')
+                report['movingWindow'] = capture_window(args, hwnd, pid, REFERENCE_HEVC_STRIDE,
+                                                        nonce, reference, 'moving')
+                before_stop = moving_video()
+                if not before_stop or not guarded_fixture(fixture) or fixture_display_id(dev) != display:
+                    raise RuntimeError('The guarded video route changed while the moving marker was sampled')
+                report['beforeStop'] = before_stop
+                fixture.seam_motion(False)
+
             time.sleep(args.settle)
             state = settled_geometry()
             if not state or not guarded_fixture(fixture):
                 raise RuntimeError('The virtual test surface changed before capture')
             if args.native_gpu and not state['renderer'].startswith('D3D11 I444'):
                 raise RuntimeError(f"The opt-in D3D11 path switched to {state['renderer']}")
-            if type(state['stride']) is not int or not 525 <= state['stride'] <= 695:
+            if args.h264_video:
+                if not active_video(state) or state['video']['generation'] != before_stop['video']['generation']:
+                    raise RuntimeError('The real H.264 video surface was replaced or hidden before the tail sample')
+                measurement_stride = REFERENCE_HEVC_STRIDE
+            elif type(state['stride']) is not int or not 525 <= state['stride'] <= 695:
                 raise RuntimeError('The decoded stripe boundary was not available')
+            else:
+                measurement_stride = state['stride']
             report['settled'] = state
             if args.cover_webview:
                 # An opaque, non-excluded DOM layer covers every browser canvas. Only a
@@ -107,17 +195,22 @@ def run(args, report):
                 if not covered:
                     raise RuntimeError('The opaque WebView test layer did not cover its viewport')
                 report['browserCanvasesCovered'] = True
-            result = subprocess.run([str(args.probe), str(hwnd), str(pid), str(state['stride']), nonce,
-                                     args.capture_format],
-                                    input=reference, capture_output=True, timeout=12)
-            if result.returncode:
-                raise RuntimeError(result.stderr.decode('utf-8', 'replace').strip() or 'The scoped WGC read failed')
+            report['window'] = sampled = capture_window(
+                args, hwnd, pid, measurement_stride, nonce, reference, 'static' if args.h264_video else None)
             final = settled_geometry()
-            if (not final or final['renderer'] != state['renderer'] or final['stride'] != state['stride'] or
+            if (not final or final['renderer'] != state['renderer'] or final.get('stride') != state.get('stride') or
                     fixture_display_id(dev) != display or not guarded_fixture(fixture)):
                 raise RuntimeError('The guarded test window changed during sampling')
             report['final'] = final
-            report['window'] = sampled = json.loads(result.stdout)
+            if args.h264_video:
+                if (not active_video(final) or final['video']['generation'] != before_stop['video']['generation'] or
+                        final['video']['presentedFrames'] <= before_stop['video']['presentedFrames'] or
+                        report['movingWindow']['fixturePhase'] != 'moving' or sampled['fixturePhase'] != 'static' or
+                        report['movingWindow']['matchingNonceRows'] != 2 or sampled['matchingNonceRows'] != 2):
+                    raise RuntimeError('No later authenticated static picture reached the original H.264 video surface')
+                if [edge['backingRow'] for edge in sampled['seams']] != report['referenceSeamRows']:
+                    raise RuntimeError('The H.264 readback omitted a historical HEVC seam row')
+                report['verifiedMotionToStatic'] = True
             if sampled['matchingNonceRows'] != 2 or any(edge['maxDecodedRailErrorPixels'] for edge in sampled['seams']):
                 raise RuntimeError('The window readback did not match the exact synthetic geometry')
             if any(glyph['referenceStrokePixels'] == 0 for glyph in sampled['glyphs']):
@@ -130,19 +223,25 @@ def main():
     route = parser.add_mutually_exclusive_group()
     route.add_argument('--native-gpu', action='store_true')
     route.add_argument('--auto-gpu', dest='native_gpu', action='store_const', const='auto')
+    route.add_argument('--h264-video', action='store_true',
+                       help='Use the saved-profile launcher with Auto codec/GPU; require the real H.264 video path')
     parser.add_argument('--probe', type=Path, default=Path('target/present-probe/release/hu-window-clarity.exe'))
     parser.add_argument('--capture-format', choices=['fp16','bgra8'], default='fp16')
-    parser.add_argument('--settle', type=int, choices=range(0, 21), default=10)
+    parser.add_argument('--settle', type=int, choices=range(0, 21))
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--cover-webview', action='store_true',
                         help='Cover all browser canvases before the guarded native layer measurement')
     args = parser.parse_args()
+    if args.h264_video and args.cover_webview:
+        parser.error('The H.264 video measurement requires the browser surface to stay visible')
+    if args.settle is None:
+        args.settle = 2 if args.h264_video else 10
     if not args.probe.is_file():
         parser.error('Build the hu-window-clarity bin in qa/present-probe first')
     report = {}
     try:
         run(args, report)
-    except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError) as error:
+    except (ConnectionClosed, RuntimeError, OSError, subprocess.TimeoutExpired, ValueError, win32gui.error) as error:
         report['failure'] = str(error)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
