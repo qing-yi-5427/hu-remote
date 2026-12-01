@@ -67,7 +67,7 @@ const RESIZE_PICTURE_MS = 2500;
 // that the trouble is not passing, and it falls back to Standard.
 const RECOVERY_MAX = 3;
 const RECOVERY_WINDOW_MS = 30000;
-const RECOVERABLE = new Set(['stalled', 'media-stopped', 'overloaded']);
+const RECOVERABLE = new Set(['stalled', 'media-stopped', 'overloaded', 'decoder']);
 
 function isRtcp(packet) {
     return packet.length > 1 && packet[1] >= 192 && packet[1] <= 223;
@@ -149,6 +149,7 @@ export class HpSession {
         this._resizeSignalled = false;  // onResize(true) sent, onResize(false) owed
         this._resizeOldSink = null;     // kept alive until the new picture shows
         this._recovering = false;       // the current re-offer is a recovery
+        this._startupRetryUsed = false;
         this._recoveryAt = [];          // recent recovery times, for the cap
         this._reofferGen = 0;           // which re-offer a pending timer belongs to
         this._timers = new Set();
@@ -162,6 +163,8 @@ export class HpSession {
         this._lastSenderReport = [null, null];   // per channel: { middle, at }
         this._decrypting = 0;                    // packets handed to SRTP and not back yet
         this._overloadedSince = null;
+        this._pendingOutputSince = null;
+        this._lastCommits = null;
     }
 
     // The picture size and stripe count from the server's answer.
@@ -308,6 +311,7 @@ export class HpSession {
         if (this._lastMediaAt !== null) this._lastMediaAt = now;
         if (this._lastPictureAt !== null) this._lastPictureAt = now;
         this._overloadedSince = null;
+        this._pendingOutputSince = null;
     }
 
     // ----- negotiation -----
@@ -377,7 +381,7 @@ export class HpSession {
         // A re-offer sent during a session (a resize): swap the stream in
         // without disturbing the picture on screen. Its failure is not the
         // session's; the old stream stays.
-        if (this._reoffering && this.state === 'streaming') {
+        if (this._reoffering) {
             if (this._answeringReoffer) return;
             this._answeringReoffer = true;
             const gen = this._reofferGen;
@@ -406,6 +410,11 @@ export class HpSession {
     // (0x1d). The picture on screen stays until the new one is ready.
     reoffer() {
         if (this.state !== 'streaming' || this.reoffering()) return;
+        this._beginReoffer();
+    }
+
+    _beginReoffer() {
+        const startup = this.state === 'waiting';
         this._reoffering = true;
         const gen = ++this._reofferGen;
         // The switch gap is not silence and not a freeze.
@@ -413,20 +422,46 @@ export class HpSession {
         this._lastPictureAt = this._now();
         if (!this._resizeSignalled) { this._resizeSignalled = true; this._onResize(true); }
         this._pendingSecrets = generateSecrets();
+        if (startup) this._watchPresentation(ANSWER_MS, () => this._rejectReoffer('offer', 'startup offer did not finish preparing'));
         this._prepareOffer(this._pendingSecrets).then((offer) => {
-            if (this._reofferGen !== gen || !this._reoffering) return;
-            this._sendOffer(offer);
-            this._watchPresentation(ANSWER_MS, () => {
-                // Only this re-offer's own timer acts; a later one has a new gen.
+            const send = () => {
                 if (this._reofferGen !== gen || !this._reoffering) return;
-                this._log((this._recovering ? 'recovery' : 'resize') + ': no answer');
-                this._rejectReoffer('media-stopped', 're-offer got no answer');
-            });
+                if (startup && this._visibility?.hidden) {
+                    this._watchPresentation(0, send);
+                    return;
+                }
+                this._sendOffer(offer);
+                this._watchPresentation(ANSWER_MS, () => {
+                    if (this._reofferGen !== gen || !this._reoffering) return;
+                    this._log((this._recovering ? 'recovery' : 'resize') + ': no answer');
+                    this._rejectReoffer(startup ? 'no-answer' : 'media-stopped', 're-offer got no answer');
+                });
+            };
+            send();
         }, (e) => {
             if (!this._reoffering || this._reofferGen !== gen) return;
             this._log('re-offer failed: ' + e.message);
             this._rejectReoffer('offer', e.message);
         });
+    }
+
+    _retryFirstPicture() {
+        if (this.state !== 'waiting' || this._startupRetryUsed || this.reoffering()) return false;
+        const { packets, ignored, malformed, duplicates } = this._assembler.stats;
+        if (packets <= ignored + malformed + duplicates) return false;
+        this._startupRetryUsed = true;
+        this._recovering = true;
+        this._sink?.holdPicture?.();
+        this._log('startup: retrying media before showing a picture');
+        this._beginReoffer();
+        return true;
+    }
+
+    _firstPicturePresented(sink) {
+        if (this.state !== 'waiting' || this._sink !== sink || this.reoffering()) return;
+        this._presentationDeadline = null;
+        this._lastPictureAt = this._now();
+        this._setState('streaming');
     }
 
     _rejectReoffer(reason, detail) {
@@ -439,7 +474,7 @@ export class HpSession {
         this._endReoffer();
         this._resizeDone();
         if (recovery) this._fail(reason, detail);
-        else if (this._geometryAwaitingPicture()) this._streamingFail('stalled', detail);
+        else if (this._sink?.holding || this._geometryAwaitingPicture()) this._streamingFail('stalled', detail);
         else this._resumeVisibleWatchdogs();
     }
 
@@ -466,6 +501,7 @@ export class HpSession {
         // old assembler stalling, say — is its to resolve, not a reason to end,
         // and not worth warning about.
         if (this._visibility?.hidden || this.reoffering()) return;
+        if (reason === 'stalled' && this._retryFirstPicture()) return;
         // Log the pipeline state at the moment of trouble, to show the stage.
         this._warn('glitch ' + reason + (detail ? ' (' + detail + ')' : '') + ' — ' + this._diagLine());
         const now = this._now();
@@ -514,21 +550,33 @@ export class HpSession {
         return { audioIn, audioOut, videoIn, videoOut };
     }
 
+    _createAssembler(video, onStall = reason => {
+        if (this.reoffering()) return;
+        this._sink?.holdPicture?.();
+        this._streamingFail('stalled', reason);
+    }) {
+        return new VideoAssembler({
+            baseSsrc: video.ssrc,
+            stripes: video.stripes,
+            onPicture: picture => this._onPicture(picture),
+            onStall: info => onStall('waiting for picture ' + info.expectedDon),
+            // A random-access picture resets the decoder. With stripes it
+            // does not guarantee repainting the screen region we missed.
+            allowResync: video.stripes === 1,
+        });
+    }
+
     // The server's answer to a resize re-offer: build the new stream and put
     // it in place. The old sink stays until the new one has a picture.
     async _swapMedia(payload, gen) {
+        const state = this.state;
+        const startup = state === 'waiting';
         const secrets = this._pendingSecrets;
         const answer = await parseAnswer(payload);
         const ctx = await this._streamContexts(secrets);
-        if (!this._reoffering || this._reofferGen !== gen || this.state !== 'streaming') return;
+        if (!this._reoffering || this._reofferGen !== gen || this.state !== state) return;
 
         const oldSink = this._resizeOldSink || this._sink;
-        const assembler = new VideoAssembler({
-            baseSsrc: answer.video.ssrc,
-            stripes: answer.video.stripes,
-            onPicture: p => this._onPicture(p),
-            onStall: s => this._log('resize: waiting for picture ' + s.expectedDon),
-        });
         let settled = false;
         const finish = () => {
             if (settled) return false;
@@ -541,6 +589,7 @@ export class HpSession {
             if (oldSink && oldSink !== sink) oldSink.close();
             this._resizeOldSink = null;
             this._resizeDone();
+            if (startup) this._firstPicturePresented(sink);
         };
         const recover = reason => {
             if (this._sink !== sink) return;
@@ -555,7 +604,8 @@ export class HpSession {
             }
             // Keep the last complete image while the normal recovery budget
             // handles a failed decoder or a replacement that never paints.
-            this._streamingFail('stalled', reason);
+            if (startup && this.state === 'waiting') this._fail('no-picture', reason);
+            else this._streamingFail('stalled', reason);
         };
         const sink = this._createSink({
             width: answer.video.width,
@@ -565,6 +615,13 @@ export class HpSession {
             onFirstPicture: showNew,
             onError: recover,
         });
+        // The native relay can deliver early packets synchronously during
+        // activation. Let the stream finish committing before recovery.
+        const assembler = this._createAssembler(answer.video, reason => queueMicrotask(() => {
+            if (this._sink !== sink || (settled && this.reoffering())) return;
+            (this._resizeOldSink || sink).holdPicture?.();
+            recover(reason);
+        }));
         // From here the new keys, streams and sink are the session's.
         this._secrets = secrets;
         this._ctx = ctx;
@@ -585,7 +642,8 @@ export class HpSession {
         // The audio stream restarts with a new SSRC and sequence; let its
         // reorder take the new numbers, or every packet reads as late.
         if (this._audio && this._audio.resetStream) this._audio.resetStream();
-        this._watchPresentation(RESIZE_PICTURE_MS, () => recover('replacement picture not ready'));
+        this._watchPresentation(startup ? FIRST_FRAME_MS : RESIZE_PICTURE_MS,
+                                () => recover('replacement picture not ready'));
         this._nativeMedia?.activate(this._deliverNative);
         this._endReoffer();
         this._log('resized to ' + answer.video.width + 'x' + answer.video.height +
@@ -599,29 +657,29 @@ export class HpSession {
 
         this._answer = answer;
         this._ctx = ctx;
-        this._assembler = new VideoAssembler({
-            baseSsrc: answer.video.ssrc,
-            stripes: answer.video.stripes,
-            onPicture: p => this._onPicture(p),
-            onStall: s => this._streamingFail('stalled', 'waiting for picture ' + s.expectedDon),
-        });
-        this._sink = this._createSink({
+        this._assembler = this._createAssembler(answer.video);
+        const sink = this._createSink({
             width: answer.video.width,
             height: answer.video.height,
             stripes: answer.video.stripes,
-            onFirstFrame: () => {
-                if (this.state === 'waiting') {
-                    this._presentationDeadline = null;
-                    this._lastPictureAt = this._now();
-                    this._setState('streaming');
+            waitForFullPicture: true,
+            onFirstFrame: () => this._firstPicturePresented(sink),
+            onError: reason => {
+                if (this._sink !== sink || this.reoffering()) return;
+                if (this.state !== 'streaming') {
+                    this._fail('decoder', reason);
+                } else if (this._visibility?.hidden) {
+                    this._watchPresentation(0, () => this._streamingFail('decoder', reason));
+                } else {
+                    this._streamingFail('decoder', reason);
                 }
             },
-            onError: reason => this._fail('decoder', reason),
         });
+        this._sink = sink;
         this._log('answer: ' + answer.video.width + 'x' + answer.video.height +
                   ', ' + answer.video.stripes + ' stripes');
         this._watchPresentation(FIRST_FRAME_MS, () => {
-            if (this.state === 'waiting') this._fail('no-picture');
+            if (this.state === 'waiting' && !this._retryFirstPicture()) this._fail('no-picture');
         });
         this._setState('waiting');
 
@@ -771,8 +829,25 @@ export class HpSession {
 
     // End the session when the machine has been behind for too long.
     _checkLoad(now) {
-        if (this.reoffering()) { this._overloadedSince = null; return; }
+        if (this.reoffering()) {
+            this._overloadedSince = null;
+            this._pendingOutputSince = null;
+            return;
+        }
         const backlog = (this._sink && this._sink.backlog) || 0;
+        const commits = this._sink?.stats?.commits;
+        if (this.state === 'streaming' && backlog && commits !== undefined) {
+            if (this._pendingOutputSince === null || commits !== this._lastCommits) {
+                this._pendingOutputSince = now;
+            } else if (now - this._pendingOutputSince >= PICTURE_STALL_MS) {
+                this._sink.holdPicture?.();
+                this._streamingFail('decoder', 'decoded picture has stopped updating');
+                return;
+            }
+        } else {
+            this._pendingOutputSince = null;
+        }
+        this._lastCommits = commits;
         if (backlog <= OVERLOAD_PICTURES && this._decrypting <= OVERLOAD_PACKETS) {
             this._overloadedSince = null;
         } else if (this._overloadedSince === null) {

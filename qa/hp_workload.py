@@ -113,7 +113,7 @@ def source_measurement(fixture, initial):
     final = fixture.sample()
     elapsed = final['elapsedMs'] - initial['elapsedMs']
     draws = final['drawCalls'] - initial['drawCalls']
-    return {'appKitGeometry': fixture.geometry(), 'appKitSourceInitial': initial,
+    return {'appKitGeometry': fixture.geometry(), 'isolationAudit': fixture.audit, 'appKitSourceInitial': initial,
             'appKitSourceFinal': final, 'appKitDrawsPerSecond': round(1000 * draws / elapsed, 2) if elapsed else None}
 
 
@@ -218,7 +218,7 @@ def run_hp_workload(dev, pid=None, seconds=15, remote_safari=True, fullscreen=Tr
                     appkit_workload='pattern', active_office=False):
     source = Path(__file__).with_name('hp_workload.js').read_text(encoding='utf-8')
     fixture_mode = 'active-office' if active_office else appkit_workload
-    fixture = (mac_native_fixture(lifetime=seconds + 32, workload=fixture_mode) if appkit else
+    fixture = (mac_native_fixture(lifetime=seconds + 32, workload=fixture_mode, dev=dev) if appkit else
                mac_fixture(hz=60, launch=not remote_safari, lifetime=seconds + 32))
     descriptor = {'appKitWorkload': appkit_workload} if appkit and appkit_workload != 'pattern' else {}
     with fixture as selected:

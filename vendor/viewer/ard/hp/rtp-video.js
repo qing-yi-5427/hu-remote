@@ -11,9 +11,8 @@
  * rebuilds its NAL units and emits the pictures strictly in DON order,
  * starting at the first key picture. Nothing is retransmitted. A picture that
  * stays missing no longer ends the stream: when emission would stall, the
- * assembler resyncs forward to the nearest complete key picture — an IRAP is a
- * random-access point, decodable with no predecessor — dropping the gap. Only
- * when no key picture is buffered does onStall fire and emission stop.
+ * assembler resyncs forward to a complete random-access picture, dropping
+ * the gap. If none is buffered, onStall fires and emission stops.
  *
  * Payloads are kept by reference until their picture is emitted or dropped.
  */
@@ -30,6 +29,47 @@ const TYPE_FRAGMENT = 49;
 
 function nalType(byte0) {
     return (byte0 >> 1) & 0x3f;
+}
+
+// Read first_mb_in_slice and slice_type from the AVC RBSP prefix. The
+// slice header can cross an RTP fragment or include an emulation byte.
+function avcSliceType(chunks) {
+    const prefix = [];
+    let header = true;
+    let zeros = 0;
+    collect: for (const chunk of chunks) {
+        for (const byte of chunk) {
+            if (header) { header = false; continue; }
+            if (zeros === 2 && byte === 3) { zeros = 0; continue; }
+            prefix.push(byte);
+            if (prefix.length === 9) break collect;
+            zeros = byte === 0 ? zeros + 1 : 0;
+        }
+    }
+    let bit = 0;
+    const readBit = () => {
+        if (bit >= prefix.length * 8) return null;
+        const value = (prefix[bit >> 3] >> (7 - (bit & 7))) & 1;
+        bit++;
+        return value;
+    };
+    const unsignedGolomb = () => {
+        let length = 0;
+        let marker;
+        while ((marker = readBit()) === 0) {
+            if (++length > 31) return null;
+        }
+        if (marker === null) return null;
+        let value = 1;
+        for (let i = 0; i < length; i++) {
+            const next = readBit();
+            if (next === null) return null;
+            value = value * 2 + next;
+        }
+        return value - 1;
+    };
+    if (unsignedGolomb() === null) return null;
+    return unsignedGolomb();
 }
 
 // Split one RTP payload. Returns null when it is malformed, otherwise its DON
@@ -115,13 +155,39 @@ function assemble(parts, avc) {
     if (open || units.length === 0) return null;
 
     let size = 0;
-    let key = false;
+    let vcl = null;
+    let mixedVcl = false;
+    let sps = false;
+    let pps = false;
     for (const chunks of units) {
         size += 4;
         for (const chunk of chunks) size += chunk.length;
-        const type = nalType(chunks[0][0]);
-        if (avc ? [5,7].includes(chunks[0][0] & 31) : (type >= 16 && type <= 21)) key = true;
+        const type = avc ? chunks[0][0] & 31 : nalType(chunks[0][0]);
+        sps ||= avc && type === 7;
+        pps ||= avc && type === 8;
+        if (avc ? ((type >= 1 && type <= 5) || (type >= 19 && type <= 21)) : type <= 31) {
+            vcl ??= type;
+            mixedVcl ||= vcl !== type;
+        }
         if (size > MAX_BYTES) return null;
+    }
+
+    let key = false;
+    let randomAccess = false;
+    if (!mixedVcl && avc && (vcl === 5 || (vcl === 1 && sps && pps))) {
+        // SPS/PPS can accompany a dependent picture. Only genuine intra
+        // slices can bootstrap NativeAvc without reference pictures.
+        key = units.every(chunks => {
+            if ((chunks[0][0] & 31) !== vcl) return true;
+            const slice = avcSliceType(chunks);
+            return slice === 2 || slice === 7 || (vcl === 5 && (slice === 4 || slice === 9));
+        });
+        randomAccess = key && vcl === 5;
+    } else if (!mixedVcl && !avc && vcl >= 16 && vcl <= 21) {
+        key = true;
+        // CRA and BLA_W_LP can carry leading RASL pictures. Start those in a
+        // fresh decoder, which handles random access and suppresses RASL.
+        randomAccess = vcl >= 17 && vcl <= 20;
     }
 
     const data = new Uint8Array(size);
@@ -134,7 +200,7 @@ function assemble(parts, avc) {
             o += chunk.length;
         }
     }
-    return { data, key };
+    return { data, key, randomAccess };
 }
 
 export class VideoAssembler {
@@ -143,7 +209,7 @@ export class VideoAssembler {
     //   data:  the picture's NAL units as Annex B (00 00 00 01 start codes)
     // onStall({ expectedDon, buffered })
     //   expectedDon: the picture that never completed, null if no key picture came
-    constructor({ baseSsrc, stripes, onPicture, onStall, stallMs = 200, codec = "hevc" }) {
+    constructor({ baseSsrc, stripes, onPicture, onStall, allowResync = true, stallMs = 200, codec = "hevc" }) {
         this.codec = codec;
         this._bytes = 0;
         this._params = new Map();
@@ -151,6 +217,7 @@ export class VideoAssembler {
         this._stripes = stripes;
         this._onPicture = onPicture;
         this._onStall = onStall;
+        this._allowResync = allowResync;
         this._stallMs = stallMs;
 
         this._pictures = new Map();     // unwrapped DON → picture collecting or waiting
@@ -278,6 +345,7 @@ export class VideoAssembler {
         this._bytes += built.data.length-pic.bytes; pic.bytes=built.data.length; pic.parts.clear();
         pic.data = built.data;
         pic.key = built.key;
+        pic.randomAccess = built.randomAccess;
         pic.doneAt = nowMs;
 
         if (this._next === null && pic.key) this._start(pic);
@@ -344,10 +412,9 @@ export class VideoAssembler {
         }
         if (!stall) return;
 
-        // A missing picture no longer ends the stream: resync forward to the
-        // nearest complete key picture and resume. Only when there is no key
-        // picture to land on does emission give up.
-        if (this._next !== null && this._resyncToKey()) return;
+        // Resume only when the next decode no longer needs the missing
+        // reference. Otherwise let the session negotiate a fresh stream.
+        if (this._allowResync && this._next !== null && this._resyncToRandomAccess()) return;
 
         this._stalled = true;
         const buffered = this._pictures.size;
@@ -355,14 +422,12 @@ export class VideoAssembler {
         this._onStall({ expectedDon: this._next, buffered });
     }
 
-    // Restart emission at the earliest complete key picture after _next,
-    // discarding the stuck gap before it. An IRAP decodes with no predecessor,
-    // so the stream continues past an unrecoverable loss instead of stalling.
-    // Returns true when it resynced, false when no key picture is buffered.
-    _resyncToKey() {
+    // Restart at an AVC IDR or HEVC IRAP, discarding the stuck gap before it.
+    // Returns true when it resynced, false when no such picture is buffered.
+    _resyncToRandomAccess() {
         let keyDon = null;
         for (const pic of this._pictures.values()) {
-            if (pic.data !== null && pic.key && pic.don > this._next &&
+            if (pic.data !== null && pic.randomAccess && pic.don > this._next &&
                 (keyDon === null || pic.don < keyDon)) {
                 keyDon = pic.don;
             }

@@ -13,7 +13,7 @@ def measure():
     with viewer("highperf", "4k", control=True) as (dev, _):
         wait_for(lambda: snapshot(dev)["streaming"], 35, "Mac 4K video did not start")
         dev.js("window.ipc.postMessage('fullscreen')")
-        with mac_native_fixture(lifetime=60, workload="input") as fixture:
+        with mac_native_fixture(lifetime=60, workload="input", dev=dev) as fixture:
             geometry = fixture.geometry()
             if not geometry["onScreen"] or not geometry["activeSpace"]:
                 raise RuntimeError("The QA window is not visible on the Mac virtual display")
@@ -145,7 +145,7 @@ def shortcut_case(mapping, result):
 
         wait_for(ready, 35, "Encrypted 4K desktop did not start")
         dev.js("window.ipc.postMessage('fullscreen')")
-        with mac_native_fixture(lifetime=60, workload="input") as fixture:
+        with mac_native_fixture(lifetime=60, workload="input", dev=dev) as fixture:
             if dev.js(SHORTCUT_PROBE) != ("1" if mapping else "0"):
                 raise RuntimeError("Viewer did not confirm the requested Ctrl-to-Command setting")
             wait_for(lambda: dev.js("qaShortcutReady() && qaShortcutFrame()?.[0] === 0"), 10,

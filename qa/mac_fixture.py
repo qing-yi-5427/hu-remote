@@ -10,6 +10,17 @@ import subprocess
 import tempfile
 from urllib.parse import quote
 
+from legacy_session import wait_for
+
+
+ACTIVE_FIXTURE_WORKLOADS = frozenset(('active-office', 'input', 'scale-probe', 'scale-probe-logical'))
+FIXTURE_DISPLAY = """(async () => {
+    const {default:ui}=await import('./noVNC/app/ui.js');
+    const r=ui.rfb;
+    if (!ui.connected || !r?._ardEncryptionEnabled || !r.ardOnVirtualDisplay?.()) return null;
+    return {selected:r._ardSelectedDisplay ?? null, displays:r._ardDisplays?.map(display=>display.id) ?? []};
+})()"""
+
 
 def saved_mac():
     if host := os.environ.get('PERCHDESK_QA_HOST'):
@@ -80,13 +91,49 @@ read -r ignored
                 raise RuntimeError('The Mac did not confirm cleanup of its disposable test page')
 
 
+def fixture_display_id(dev):
+    def current():
+        state = dev.js(FIXTURE_DISPLAY)
+        if not state:
+            return None
+        displays, selected = state['displays'], state['selected']
+        if selected is None:
+            if len(displays) != 1:
+                return None
+            selected = displays[0]
+        if type(selected) is int and 0 < selected < 0xffffffff and displays.count(selected) == 1:
+            return selected
+        return None
+
+    return wait_for(current, 3, 'Encrypted virtual session did not identify a unique target display')
+
+
+def parse_fixture_audit(line, target, workload):
+    expected_mode = b'input' if workload in ACTIVE_FIXTURE_WORKLOADS else b'passive'
+    match = re.fullmatch(rb'ARP_NATIVE_AUDIT (input|passive) ([0-9]+) ([0-9]+) ([01]) ([01]) ([01])', line)
+    if match is None:
+        raise RuntimeError('The fixture did not attest to its display and window activation')
+    mode, expected, actual, active, key, main = match.groups()
+    if (mode != expected_mode or int(expected) != target or int(actual) != target or
+            (mode == b'passive' and (active, key, main) != (b'0', b'0', b'0'))):
+        raise RuntimeError('The fixture audit did not confirm the intended display and activation mode')
+    return {'mode':mode.decode('ascii'), 'targetDisplay':target, 'windowDisplay':int(actual),
+            'appActive':active == b'1', 'windowKey':key == b'1', 'windowMain':main == b'1'}
+
+
 @contextmanager
-def mac_native_fixture(lifetime=90, workload='pattern'):
-    if workload not in ('pattern', 'office', 'active-office', 'input', 'small-text', 'scale-probe', 'scale-probe-logical'):
+def mac_native_fixture(lifetime=90, workload='pattern', *, dev, passive_front=False):
+    if workload not in ('pattern', 'office', 'active-office', 'input', 'small-text', 'scale-probe', 'scale-probe-logical',
+                        'seam-probe'):
         raise ValueError('Unknown AppKit fixture workload')
+    expected_display = fixture_display_id(dev)
     script = Path(__file__).with_name('visual_fixture.swift').read_bytes()
     source = b64encode(script)
-    arguments = f'{workload} {int(lifetime)}' if workload != 'pattern' else str(int(lifetime))
+    arguments = f'{workload} {int(lifetime)} {expected_display}'
+    if passive_front:
+        if workload in ACTIVE_FIXTURE_WORKLOADS:
+            raise ValueError('Unconditional ordering is restricted to the verified passive panel')
+        arguments += ' verified-passive-front'
     command = f'''/usr/bin/xcode-select -p >/dev/null 2>&1 || exit 2
 folder=$(mktemp -d "${{TMPDIR:-/tmp}}/arp-visual.XXXXXX") || exit 1
 cleanup() {{ rm -f "$folder/fixture.swift"; rm -rf "$folder/module-cache"; rmdir "$folder" && printf 'ARP_FIXTURE_CLEANED\n'; }}
@@ -99,7 +146,8 @@ printf '%s' "$source" | /usr/bin/base64 -D > "$folder/fixture.swift" || exit 1
         process.stdin.write(source + b'\n')
         process.stdin.flush()
         ready = process.stdout.readline().strip()
-        flex_size = re.fullmatch(rb'ARP_NATIVE_READY [1-9][0-9]* [1-9][0-9]*', ready) if workload.startswith('scale-probe') else None
+        flex_size = (re.fullmatch(rb'ARP_NATIVE_READY [1-9][0-9]* [1-9][0-9]*', ready)
+                     if workload.startswith('scale-probe') or workload == 'seam-probe' else None)
         if ready != b'ARP_NATIVE_READY 3840 2160' and not flex_size:
             _, errors = process.communicate(timeout=15)
             if ready.startswith((b'ARP_NATIVE_VIRTUAL_DISPLAY_', b'ARP_NATIVE_OFFICE_CACHE_', b'ARP_NATIVE_TEXT_CACHE_')):
@@ -109,7 +157,8 @@ printf '%s' "$source" | /usr/bin/base64 -D > "$folder/fixture.swift" || exit 1
                 raise RuntimeError('AppKit fixture compiler: ' + '; '.join(compiler[:3]))
             raise RuntimeError('The native AppKit test window did not start')
         try:
-            fixture = AppKitFixture(process)
+            audit = parse_fixture_audit(process.stdout.readline().strip(), expected_display, workload)
+            fixture = AppKitFixture(process, audit)
             fixture.read_geometry()
             yield fixture
         finally:
@@ -119,15 +168,21 @@ printf '%s' "$source" | /usr/bin/base64 -D > "$folder/fixture.swift" || exit 1
 
 
 class AppKitFixture:
-    def __init__(self, process):
+    def __init__(self, process, audit):
         self.process = process
+        self.audit = audit
 
     def read_geometry(self):
         geometry = self.process.stdout.readline().decode('ascii').split()
+        if geometry[:1] == ['ARP_NATIVE_VIRTUAL_DISPLAY_REJECTED']:
+            raise RuntimeError('The Mac fixture closed after its display isolation changed')
         if len(geometry) != 10 or geometry[0] != 'ARP_NATIVE_GEOMETRY':
             raise RuntimeError('The AppKit fixture did not confirm its window placement')
         keys = ('screenNumber', 'windowNumber', 'x', 'y', 'width', 'height', 'onScreen', 'sessionLocked', 'activeSpace')
-        return dict(zip(keys, map(int, geometry[1:])))
+        readout = dict(zip(keys, map(int, geometry[1:])))
+        if readout['screenNumber'] != self.audit['targetDisplay']:
+            raise RuntimeError('The fixture geometry did not match its audited display')
+        return readout
 
     def geometry(self):
         self.process.stdin.write(b'geometry\n')
@@ -157,6 +212,12 @@ class AppKitFixture:
         if len(sample) != 4 or sample[0] != 'ARP_NATIVE_SOURCE':
             raise RuntimeError('The AppKit fixture did not return source animation counts')
         return dict(zip(('elapsedMs', 'nominalTicks', 'drawCalls'), map(int, sample[1:])))
+
+    def seam_motion(self, moving):
+        self.process.stdin.write(b'seam-move\n' if moving else b'seam-static\n')
+        self.process.stdin.flush()
+        if self.process.stdout.readline().strip() != b'ARP_SEAM_MOTION ' + (b'1' if moving else b'0'):
+            raise RuntimeError('The AppKit seam fixture did not confirm its motion state')
 
     def input_state(self):
         self.process.stdin.write(b'input\n')

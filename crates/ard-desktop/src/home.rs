@@ -488,7 +488,8 @@ impl App {
             });
         if self.profile.screen == ScreenMode::Dynamic {
             let label = |mode| match mode {
-                VirtualResolution::Auto => t("跟随 Windows 缩放"),
+                VirtualResolution::Auto => t("自动（清晰优先）"),
+                VirtualResolution::Logical => t("匹配 Windows 工作区"),
                 VirtualResolution::Physical => t("匹配窗口物理像素"),
                 VirtualResolution::Retina => t("Retina（2×）"),
                 VirtualResolution::Fixed4k => t("固定 4K 分辨率"),
@@ -498,6 +499,7 @@ impl App {
                 .show_ui(ui, |ui| {
                     for mode in [
                         VirtualResolution::Auto,
+                        VirtualResolution::Logical,
                         VirtualResolution::Physical,
                         VirtualResolution::Retina,
                         VirtualResolution::Fixed4k,

@@ -166,7 +166,7 @@ private struct SmallTextTile {
     let pixels: Data
     let image: CGImage
 
-    init?(textScale: Int = 1, compareLogicalSizes: Bool = false) {
+    init?(textScale: Int = 1, compareLogicalSizes: Bool = false, darkText: Bool = false) {
         let width = Self.width, height = Self.height
         let nonce = UInt64.random(in: UInt64.min...UInt64.max)
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -185,6 +185,8 @@ private struct SmallTextTile {
             }
         }
 
+        if darkText { context.fill(CGRect(x: 0, y: height - 312, width: width, height: 288)) }
+
         // Use the built-in macOS monospace font and draw a single reference raster.
         let lines = compareLogicalSizes ? ["fn parse_id() -> u32 {", "  0x01; // l1I| o0O"] :
             ["fn parse_id(input: &[u8]) -> Option<u32> {",
@@ -200,7 +202,7 @@ private struct SmallTextTile {
                 let baseline = 24 + group * 72 + (compareLogicalSizes ? 2 : 8) + size + row * (size + (compareLogicalSizes ? 3 : 4))
                 let attributed = NSAttributedString(string: text, attributes: [
                     NSAttributedString.Key(kCTFontAttributeName as String): font,
-                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1),
+                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: darkText ? 1 : 0, alpha: 1),
                 ])
                 context.textPosition = CGPoint(x: 16, y: height - baseline)
                 CTLineDraw(CTLineCreateWithAttributedString(attributed as CFAttributedString), context)
@@ -242,6 +244,74 @@ private final class InputWindow: NSWindow {
     }
 }
 
+private final class PassiveFixturePanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+private func screenID(_ screen: NSScreen?) -> CGDirectDisplayID? {
+    (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+}
+
+@MainActor
+private func isolatedVirtualScreen(_ target: CGDirectDisplayID) -> NSScreen? {
+    let screens = NSScreen.screens
+    let matches = screens.filter { screenID($0) == target }
+    guard matches.count == 1, let display = matches.first,
+          display.localizedName.caseInsensitiveCompare("Screen Sharing Virtual Display") == .orderedSame,
+          CGDisplayIsOnline(target) != 0, CGDisplayIsActive(target) != 0, CGDisplayIsAsleep(target) == 0,
+          CGDisplayIsBuiltin(target) == 0, CGDisplayIsInMirrorSet(target) == 0,
+          CGDisplayMirrorsDisplay(target) == 0,
+          !display.frame.isEmpty else { return nil }
+    // An extended virtual desktop must have its own exclusive screen rectangle.
+    guard !screens.contains(where: { screenID($0) != target && !$0.frame.intersection(display.frame).isEmpty }) else {
+        return nil
+    }
+    return display
+}
+
+@MainActor
+private func rejectPlacement(_ reason: String) -> Never {
+    print("ARP_NATIVE_VIRTUAL_DISPLAY_REJECTED \(reason)")
+    fflush(stdout)
+    exit(8)
+}
+
+@MainActor
+private final class FixturePlacementMonitor: NSObject, NSWindowDelegate {
+    private let window: NSWindow
+    private let target: CGDirectDisplayID
+    private let frame: CGRect
+    private let scale: CGFloat
+    private let passive: Bool
+
+    init(window: NSWindow, target: CGDirectDisplayID, frame: CGRect, scale: CGFloat, passive: Bool) {
+        self.window = window
+        self.target = target
+        self.frame = frame
+        self.scale = scale
+        self.passive = passive
+    }
+
+    func check() {
+        guard let screen = isolatedVirtualScreen(target), screenID(window.screen) == target,
+              screen.frame == frame, screen.backingScaleFactor == scale, window.frame == frame else {
+            window.orderOut(nil)
+            rejectPlacement("window-target-mismatch")
+        }
+        if passive && (NSApplication.shared.isActive || window.isKeyWindow || window.isMainWindow) {
+            window.orderOut(nil)
+            rejectPlacement("passive-window-activated")
+        }
+    }
+
+    @objc func checkNotification(_ notification: Notification) { check() }
+    func windowDidChangeScreen(_ notification: Notification) { check() }
+    func windowDidMove(_ notification: Notification) { check() }
+    func windowDidResize(_ notification: Notification) { check() }
+}
+
 private final class VisualFixture: NSView {
     override var isFlipped: Bool { true }
     private var started = CACurrentMediaTime()
@@ -253,6 +323,9 @@ private final class VisualFixture: NSView {
     private let smallText: SmallTextTile?
     private let inputMode: Bool
     private let activeOffice: Bool
+    private let seamProbe: Bool
+    private let seamTexture: CGImage?
+    private var seamMotion = false
     private let officeNonce = Int(UInt16.random(in: 1...UInt16.max))
     private var officeActions = 0, officeDraw = 0
     private var officeArmedUntil: CFTimeInterval = 0
@@ -305,7 +378,8 @@ private final class VisualFixture: NSView {
     }
 
     func reportText(reference: Bool) {
-        let focused = isForegroundKeyWindow && window?.screen?.frame == window?.frame
+        let visible = inputMode ? isForegroundKeyWindow : window?.isVisible == true && window?.isOnActiveSpace == true
+        let focused = visible && window?.screen?.frame == window?.frame
         if reference && focused, let smallText {
             smallText.reportReference()
         } else {
@@ -403,17 +477,19 @@ private final class VisualFixture: NSView {
     ]
 
     init(frame: NSRect, ratio: CGFloat, office: OfficeWorkspace?, smallText: SmallTextTile?,
-         inputMode: Bool, activeOffice: Bool) {
+         inputMode: Bool, activeOffice: Bool, seamProbe: Bool) {
         self.ratio = ratio
         self.office = office
         self.smallText = smallText
         self.inputMode = inputMode
         self.activeOffice = activeOffice
+        self.seamProbe = seamProbe
+        seamTexture = seamProbe ? Self.makeSeamTexture(width: 512, height: 1024) : nil
         let rows = CGMutablePath()
         let width = Int(frame.width * ratio), height = Int(frame.height * ratio)
         for bit in 0..<12 {
             var firstWhite: Int?
-            for y in 50...height {
+            for y in (seamProbe ? 0 : 50)...height {
                 let gray = y ^ (y >> 1)
                 if y < height && gray & (1 << bit) != 0 {
                     if firstWhite == nil { firstWhite = y }
@@ -433,11 +509,19 @@ private final class VisualFixture: NSView {
     required init?(coder: NSCoder) { return nil }
 
     @objc func refresh() {
+        if seamProbe && !seamMotion { return }
         let next = Int((CACurrentMediaTime() - started) * 60)
         if next > tick {
             tick = next
             needsDisplay = true
         }
+    }
+
+    func setSeamMotion(_ moving: Bool) {
+        seamMotion = moving
+        needsDisplay = true
+        print("ARP_SEAM_MOTION \(moving ? 1 : 0)")
+        fflush(stdout)
     }
 
     func report() {
@@ -458,6 +542,10 @@ private final class VisualFixture: NSView {
         drawn += 1
         let pixelsWide = Int(bounds.width * ratio)
         let pixelsHigh = Int(bounds.height * ratio)
+        if seamProbe, let context = NSGraphicsContext.current?.cgContext {
+            drawSeamProbe(context, width: pixelsWide, height: pixelsHigh)
+            return
+        }
         fill(NSColor(srgbRed: 0.44, green: 0.31, blue: 0.57, alpha: 1), 0, 0, pixelsWide, pixelsHigh)
         fill(NSColor(srgbRed: 0.98, green: 0.02, blue: 0.78, alpha: 1), 0, 0, pixelsWide, 32)
         for (band, size) in [1, 2, 4, 8].enumerated() {
@@ -520,18 +608,96 @@ private final class VisualFixture: NSView {
             }
         }
     }
+
+    private static func makeSeamTexture(width: Int, height: Int) -> CGImage? {
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        let stops = [CGColor(srgbRed: 0.19, green: 0.34, blue: 0.52, alpha: 1),
+                     CGColor(srgbRed: 0.41, green: 0.53, blue: 0.36, alpha: 1),
+                     CGColor(srgbRed: 0.32, green: 0.24, blue: 0.25, alpha: 1)]
+        let gradient = CGGradient(colorsSpace: space, colors: stops as CFArray, locations: [0, 0.45, 1])!
+        context.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: width, y: height), options: [])
+        var seed: UInt32 = 54321
+        func next() -> UInt32 { seed = 1664525 &* seed &+ 1013904223; return seed >> 16 }
+        for _ in 0..<5500 {
+            let x = Int(next()) % width, y = Int(next()) % height
+            let span = 2 + Int(next() % 17)
+            let gray = CGFloat(next() % 256) / 255
+            context.setFillColor(CGColor(gray: gray, alpha: 0.22))
+            context.fillEllipse(in: CGRect(x: x, y: y, width: span, height: span / 2 + 1))
+        }
+        return context.makeImage()
+    }
+
+    private func drawSeamProbe(_ context: CGContext, width: Int, height: Int) {
+        let gray = CGColorSpace(name: CGColorSpace.sRGB)!
+        let low = CGColor(srgbRed: 0.20, green: 0.20, blue: 0.20, alpha: 1)
+        let high = CGColor(srgbRed: 0.80, green: 0.80, blue: 0.80, alpha: 1)
+        let gradient = CGGradient(colorsSpace: gray, colors: [low, high] as CFArray, locations: [0, 1])!
+        context.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 0, y: CGFloat(height)/ratio), options: [])
+        let tones = [CGColor(srgbRed: 0.08, green: 0.18, blue: 0.36, alpha: 1),
+                     CGColor(srgbRed: 0.24, green: 0.58, blue: 0.53, alpha: 1),
+                     CGColor(srgbRed: 0.86, green: 0.57, blue: 0.27, alpha: 1)]
+        let colorRamp = CGGradient(colorsSpace: gray, colors: tones as CFArray, locations: [0, 0.48, 1])!
+        context.saveGState()
+        context.clip(to: CGRect(x: CGFloat(width - 370)/ratio, y: 0, width: 144/ratio, height: CGFloat(height)/ratio))
+        context.drawLinearGradient(colorRamp, start: .zero, end: CGPoint(x: 0, y: CGFloat(height)/ratio), options: [])
+        context.restoreGState()
+        if let seamTexture, width / 2 > 1000 {
+            context.interpolationQuality = .none
+            context.draw(seamTexture, in: CGRect(x: CGFloat(width / 2)/ratio, y: 0,
+                                               width: CGFloat(width / 2 - 930)/ratio, height: CGFloat(height)/ratio))
+        }
+        context.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        context.setLineWidth(3 / ratio)
+        let diagonal = CGFloat(min(width-1200, 1100))
+        context.move(to: CGPoint(x: diagonal / ratio, y: 0))
+        context.addLine(to: CGPoint(x: (diagonal + CGFloat(height) / 2) / ratio, y: CGFloat(height) / ratio))
+        context.strokePath()
+
+        for (i, color) in palette.enumerated() { fill(color, width - 640 + i * 62, 0, 62, height) }
+        if seamMotion { fill(.white, width - 960 + tick % 100, 0, 12, height) }
+        fill(NSColor(srgbRed: 0.98, green: 0.02, blue: 0.78, alpha: 1), 0, 0, width - 216, 32)
+        fill(.black, width - 216, 0, 216, height)
+        context.setFillColor(NSColor.white.cgColor)
+        context.addPath(rowCode)
+        context.fillPath()
+        smallText?.draw(in: context, ratio: ratio)
+        for y in stride(from: 80, to: height - 48, by: 80) {
+            fill(.black, 24, y, 285, 50)
+            for (row, points) in [9, 11, 13].enumerated() {
+                let style: [NSAttributedString.Key: Any] = [
+                    .font: NSFont(name: "Menlo-Regular", size: CGFloat(points))!, .foregroundColor: NSColor.white,
+                ]
+                ("g1I| 0O  fn edge(x)" as NSString).draw(at: CGPoint(x: 34 / ratio, y: CGFloat(y + row * 16) / ratio),
+                                                        withAttributes: style)
+            }
+        }
+        // Keep the identity check inside the window, clear of the macOS menu bar.
+        let markers: [NSColor] = [.magenta, .cyan, .yellow, .yellow, .magenta, .cyan]
+        for (i, color) in markers.enumerated() {
+            fill(color, 344 + (i % 3) * 32, 112 + (i / 3) * 32, 24, 24)
+        }
+    }
 }
 
 @MainActor
 func runFixture() {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-    let display = NSScreen.screens.first { screen in
-        screen.localizedName.localizedCaseInsensitiveContains("Screen Sharing Virtual Display")
+    let arguments = Array(CommandLine.arguments.dropFirst())
+    guard arguments.count == 3 || (arguments.count == 4 && arguments[3] == "verified-passive-front"),
+          let lifetime = Double(arguments[1]), lifetime.isFinite, lifetime > 0,
+          let target = UInt32(arguments[2]), target != 0, target != UInt32.max else {
+        rejectPlacement("expected-display-id-required")
     }
-    guard let display else {
-        print("ARP_NATIVE_VIRTUAL_DISPLAY_MISSING \(NSScreen.screens.count)")
-        exit(3)
+    let workload = arguments[0]
+    let app = NSApplication.shared
+    guard let display = isolatedVirtualScreen(target) else {
+        rejectPlacement("display-identity-or-isolation")
+    }
+    guard app.setActivationPolicy(.accessory) else {
+        rejectPlacement("accessory-policy-unavailable")
     }
 
     let screen = display.frame
@@ -539,16 +705,16 @@ func runFixture() {
     let width = Int(screen.width * ratio)
     let height = Int(screen.height * ratio)
     // The scale probe works at the negotiated window size. The other image probes use 4K.
-    let arguments = CommandLine.arguments.dropFirst()
-    let logicalProbe = arguments.dropLast().last == "scale-probe-logical"
-    let scaleProbe = logicalProbe || arguments.dropLast().last == "scale-probe"
-    guard (width == 3840 && height == 2160) || (scaleProbe && width >= 1240 && height >= 660) else {
+    let logicalProbe = workload == "scale-probe-logical"
+    let scaleProbe = logicalProbe || workload == "scale-probe"
+    let seamProbe = workload == "seam-probe"
+    guard (width == 3840 && height == 2160) || ((scaleProbe || seamProbe) && width >= 1240 && height >= 660) else {
         print("ARP_NATIVE_VIRTUAL_DISPLAY_WRONG_SIZE \(width) \(height)")
         exit(4)
     }
 
     // An optional workload name precedes the lifetime.
-    let activeOffice = arguments.dropLast().last == "active-office"
+    let activeOffice = workload == "active-office"
     if activeOffice {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
               session["CGSSessionScreenIsLocked"] as? Bool != true else {
@@ -557,7 +723,7 @@ func runFixture() {
         }
     }
     let office: OfficeWorkspace?
-    if arguments.dropLast().last == "office" || activeOffice {
+    if workload == "office" || activeOffice {
         guard let cached = OfficeWorkspace(width: width, height: height) else {
             print("ARP_NATIVE_OFFICE_CACHE_FAILED")
             exit(5)
@@ -567,42 +733,75 @@ func runFixture() {
         office = nil
     }
 
-    let inputMode = arguments.dropLast().last == "input" || scaleProbe
-    let textMode = arguments.dropLast().last == "small-text" || scaleProbe
-    let smallText = textMode ? SmallTextTile(textScale: logicalProbe ? Int(ratio) : 1,
-                                           compareLogicalSizes: logicalProbe) : nil
+    let inputMode = workload == "input" || scaleProbe
+    let textMode = workload == "small-text" || scaleProbe || seamProbe
+    let smallText = textMode ? SmallTextTile(textScale: logicalProbe || seamProbe ? Int(ratio) : 1,
+                                           compareLogicalSizes: logicalProbe || seamProbe, darkText: seamProbe) : nil
     if textMode && smallText == nil {
         print("ARP_NATIVE_TEXT_CACHE_FAILED")
         exit(6)
     }
-    let activate = inputMode || textMode || activeOffice
+    let activate = inputMode || activeOffice
+    let verifyPassiveFront = arguments.count == 4
+    if activate && verifyPassiveFront { rejectPlacement("passive-front-requires-panel") }
     let previous = activate ? NSWorkspace.shared.frontmostApplication : nil
-    let window = activate
-        ? InputWindow(contentRect: screen, styleMask: [.borderless], backing: .buffered, defer: false, screen: display)
-        : NSWindow(contentRect: screen, styleMask: [.borderless], backing: .buffered, defer: false, screen: display)
+    let content = NSRect(origin: .zero, size: screen.size)
+    let window: NSWindow
+    if activate {
+        window = InputWindow(contentRect: content, styleMask: [.borderless], backing: .buffered, defer: false, screen: display)
+    } else {
+        let panel = PassiveFixturePanel(contentRect: content, styleMask: [.borderless, .nonactivatingPanel],
+                                        backing: .buffered, defer: false, screen: display)
+        panel.isFloatingPanel = false
+        panel.hidesOnDeactivate = false
+        window = panel
+    }
     window.title = "ARP 60 Hz test"
     window.hasShadow = false
     window.ignoresMouseEvents = !inputMode
-    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-    window.level = .statusBar
-    let view = VisualFixture(frame: NSRect(origin: .zero, size: screen.size), ratio: ratio,
+    window.isMovable = false
+    window.collectionBehavior = []
+    window.level = .normal
+    let view = VisualFixture(frame: content, ratio: ratio,
                              office: office, smallText: smallText, inputMode: inputMode,
-                             activeOffice: activeOffice)
+                             activeOffice: activeOffice, seamProbe: seamProbe)
     window.contentView = view
-    window.setFrame(screen, display: true)
-    window.orderFrontRegardless()
+    window.setFrame(screen, display: false)
+    let placement = FixturePlacementMonitor(window: window, target: target, frame: screen, scale: ratio, passive: !activate)
+    placement.check()
+    window.delegate = placement
+    NotificationCenter.default.addObserver(placement, selector: #selector(FixturePlacementMonitor.checkNotification(_:)),
+                                           name: NSApplication.didChangeScreenParametersNotification, object: app)
+    if !activate {
+        NotificationCenter.default.addObserver(placement, selector: #selector(FixturePlacementMonitor.checkNotification(_:)),
+                                               name: NSApplication.didBecomeActiveNotification, object: app)
+        if verifyPassiveFront {
+            placement.check()
+            window.orderFrontRegardless()
+        } else {
+            window.orderFront(nil)
+        }
+    }
     if activate {
         app.mainMenu = NSMenu()
         app.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(view)
     }
+    placement.check()
+    guard window.isVisible, let windowDisplay = screenID(window.screen), windowDisplay == target else {
+        window.orderOut(nil)
+        rejectPlacement("window-not-ordered-on-target")
+    }
     let timer = Timer(timeInterval: 1 / 60, target: view, selector: #selector(VisualFixture.refresh), userInfo: nil, repeats: true)
     timer.tolerance = 0
     RunLoop.main.add(timer, forMode: .common)
 
     print("ARP_NATIVE_READY \(width) \(height)")
+    let mode = activate ? "input" : "passive"
+    print("ARP_NATIVE_AUDIT \(mode) \(target) \(windowDisplay) \(app.isActive ? 1 : 0) \(window.isKeyWindow ? 1 : 0) \(window.isMainWindow ? 1 : 0)")
     func reportGeometry() {
+        placement.check()
         let id = CGWindowID(window.windowNumber)
         let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first
         let bounds = info?[kCGWindowBounds as String] as? [String: NSNumber] ?? [:]
@@ -619,7 +818,11 @@ func runFixture() {
     }
     reportGeometry()
     @MainActor func finish() {
-        if activate && window.isKeyWindow { _ = previous?.activate(options: []) }
+        NotificationCenter.default.removeObserver(placement)
+        window.delegate = nil
+        let ownedFocus = activate && window.isKeyWindow
+        window.orderOut(nil)
+        if ownedFocus { _ = previous?.activate(options: []) }
         NSApplication.shared.terminate(nil)
     }
     DispatchQueue.global().async {
@@ -628,9 +831,10 @@ func runFixture() {
                 DispatchQueue.main.async { view.report() }
             } else if command == "geometry" {
                 DispatchQueue.main.async { reportGeometry() }
-            } else if command == "scale-screen" && scaleProbe {
+            } else if command == "scale-screen" && (scaleProbe || seamProbe) {
                 DispatchQueue.main.async {
-                    guard let active = window.screen else { return }
+                    placement.check()
+                    guard let active = window.screen else { rejectPlacement("window-screen-unavailable") }
                     let backing = active.backingScaleFactor
                     print("ARP_SCALE_SCREEN \(Int(active.frame.width)) \(Int(active.frame.height)) \(backing)")
                     fflush(stdout)
@@ -639,6 +843,8 @@ func runFixture() {
                 DispatchQueue.main.async { view.reportInput() }
             } else if command == "motion" && scaleProbe {
                 DispatchQueue.main.async { view.reportMotion() }
+            } else if seamProbe && (command == "seam-move" || command == "seam-static") {
+                DispatchQueue.main.async { view.setSeamMotion(command == "seam-move") }
             } else if inputMode && (command == "shortcut" || command == "shortcut-arm") {
                 DispatchQueue.main.async { view.reportShortcut(arm: command == "shortcut-arm") }
             } else if activeOffice && (command == "office" || command == "office-arm") {
@@ -649,7 +855,6 @@ func runFixture() {
         }
         DispatchQueue.main.async { finish() }
     }
-    let lifetime = Double(arguments.last ?? "60") ?? 60
     DispatchQueue.main.asyncAfter(deadline: .now() + lifetime) { finish() }
     app.run()
 }

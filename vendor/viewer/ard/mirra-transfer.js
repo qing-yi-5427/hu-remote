@@ -40,7 +40,9 @@ const put32 = (a,p,n) => view(a).setUint32(p,n);
 const put64 = (a,p,n) => view(a).setBigUint64(p,BigInt(n));
 const error = s => new Error(s);
 function requireSession(rfb, write) {
-    if (!rfb?._rfbAppleARD || rfb._rfbConnectionState !== 'connected') throw error(t('需要已登录的 Mac 原生屏幕共享会话。'));
+    if (!rfb?._rfbAppleARD || rfb._rfbConnectionState !== 'connected' || rfb._ardVirtualMediaPending) {
+        throw error(t('需要已登录的 Mac 原生屏幕共享会话。'));
+    }
     if (write && rfb._viewOnly) throw error(t('只读会话不能向 Mac 发送内容。'));
 }
 function tx(rfb, bytes) { rfb._sock.sQpushBytes(bytes); rfb._sock.flush(); }

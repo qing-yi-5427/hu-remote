@@ -75,7 +75,8 @@ def run(report):
         wait_for(lambda: ctypes.windll.user32.IsIconic(hwnd), 2, "The private viewer window could not minimize")
         click(dev, "#start .primary")
         connection(dev, hwnd)
-        with mac_native_fixture(lifetime=50, workload="small-text") as fixture:
+        with mac_native_fixture(lifetime=50, workload="small-text", dev=dev) as fixture:
+            report["isolationAudit"] = fixture.audit
             wait_for(fixture.text_focus, 5, "The synthetic Mac window was not active and focused")
             geometry = fixture.geometry()
             if geometry["onScreen"] == 0 or not geometry["activeSpace"] or geometry["sessionLocked"] == 1:

@@ -104,7 +104,8 @@ def run(executable, seconds):
             return h?.state === 'streaming' && h?._sink?.stats?.stripeSets > 0 && document.visibilityState === 'visible';
         })()"""
         wait_for(lambda: dev.js(ready), 25, 'The fullscreen 4K session did not start')
-        with mac_native_fixture(lifetime=seconds*3+35, workload='office') as fixture:
+        with mac_native_fixture(lifetime=seconds*3+35, workload='office', dev=dev) as fixture:
+            report['isolationAudit'] = fixture.audit
             dev.js('window.arpHpOnlyLocate = true; window.arpHpAppKit = true')
             locate = Path(__file__).with_name('hp_workload.js').read_text(encoding='utf-8')
             wait_for(lambda: dev.js(locate)['state'] == 'fixture-located', 12,

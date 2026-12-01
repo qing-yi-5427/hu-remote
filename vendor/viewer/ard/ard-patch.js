@@ -38,7 +38,7 @@ import { sessionCommand, sessionSelectAction } from './session-select.js';
 import { ardKeysym } from './keysyms.js';
 import { HpSession } from './hp/session.js';
 import { VideoSink } from './hp/video-sink.js';
-import { buildVirtualDisplayMessage, retinaPointerPosition, virtualDisplayFor } from './hp/virtual-display.js';
+import { buildVirtualDisplayMessage, nativeVideoFit, virtualDisplayFor, virtualPointerPosition } from './hp/virtual-display.js';
 import { offersHighPerformance } from './hp/capability.js';
 import { readTransferMessage, completeImageRequest, checkClipboardSizes, findImage } from './mirra-transfer.js';
 
@@ -109,6 +109,7 @@ const _origIsSupportedSecurityType = RFB.prototype._isSupportedSecurityType;
 const _origNegotiateAuthentication = RFB.prototype._negotiateAuthentication;
 
 const _origSendMouse = RFB.prototype._sendMouse;
+const _origUpdateScale = RFB.prototype._updateScale;
 const _origPointerOffset = RFB.prototype._pointerOffset;
 const _origPointerPosition = RFB.prototype._pointerPosition;
 const _origHandleWheel = RFB.prototype._handleWheel;
@@ -152,6 +153,7 @@ RFB.prototype._negotiateProtocolVersion = function () {
             this._ardSessionSelectStage = null;
             this._ardSessionSelectConsoleUser = '';
             this._ardSessionType = null;  // 1=ShareDisplay, 2=VirtualDisplay
+            this._ardVirtualLoginGranted = false;
             this._ardVirtualDisplayAsked = false;   // message 0x1d was sent
             this._ardVirtualLogin = this._ardVirtualLogin ?? 1; // 0=always share, 1=show picker, 2=always virtual
             this._ardDeferredFBURequest = false;
@@ -306,6 +308,7 @@ RFB.prototype._initMsg = function () {
 
 RFB.prototype._negotiateServerInit = function () {
     if (!this._rfbAppleARD) {
+        if (this._ardRequireVirtual) return this._ardRejectVirtual();
         return _origNegotiateServerInit.call(this);
     }
 
@@ -400,9 +403,23 @@ RFB.prototype._negotiateServerInit = function () {
 // → AutoPasteboard → SetEncodings → PixelFormat → SetEncodings
 // → SetEncryption. The first framebuffer update request follows, when the
 // size of the screen is known.
+RFB.prototype._ardRejectVirtual = function () {
+    this._ardVirtualRejected = true;
+    return this._fail('ARD: the server did not provide the requested virtual screen');
+};
+
 RFB.prototype._ardSendSessionSetup = function () {
+    if (this._ardRequireVirtual && !this._ardVirtualLoginGranted) {
+        if (!this._ardHpWanted() || this._ardHpVirtualDisplay === false) return this._ardRejectVirtual();
+        // An HP virtual-display request permits media negotiation. Its
+        // interim RFB stream may still be the Mac's real framebuffer.
+        this._ardVirtualMediaPending = true;
+        this._ardVirtualReadOnly = this._viewOnly || this._ardControlMode === 0;
+        this.viewOnly = true;
+        this._canvas.style.opacity = '0';
+    }
     RFB.messages.ardViewerInfo(this._sock);
-    RFB.messages.ardSetMode(this._sock, this._ardControlMode ?? 1);
+    RFB.messages.ardSetMode(this._sock, this._ardVirtualMediaPending ? 0 : (this._ardControlMode ?? 1));
     this._ardHpRequestVirtualDisplay();
     RFB.messages.ardSetDisplay(this._sock, this._ardSelectedDisplay);
     RFB.messages.ardAutoPasteboard(this._sock, this._mirraWindowsViewer || this._viewOnly ? 0 : 1);
@@ -417,11 +434,12 @@ RFB.prototype._ardSendSessionSetup = function () {
     } else if (this._ardAuthKey) {
         Log.Info("ARD: Keystroke-only encryption mode — skipping tunnel encryption");
     }
+    return true;
 };
 
 // Normal (non-session-select) path
 RFB.prototype._ardNormalInit = function (width, height) {
-    this._ardSendSessionSetup();
+    if (!this._ardSendSessionSetup()) return false;
 
     // CRITICAL: Never send FBUpdateRequest with 0x0 dimensions —
     // causes the macOS Screen Sharing server to hang in zlib deflate infinite loop
@@ -646,8 +664,7 @@ RFB.prototype._ardHandleStateChange = function () {
         case statePasteboardChanged:
             // Server pasteboard changed — request clipboard content
             Log.Info("ARD: PasteboardChanged — requesting clipboard");
-            RFB.messages.ardClipboardRequest(this._sock,
-                0, this._ardClipboardSessionId); // format=0 (pasteboard)
+            this.requestRemoteClipboard();
             break;
 
         case statePasteboardDataNeeded:
@@ -704,6 +721,10 @@ RFB.prototype._ardHandleServerClipboard = function () {
     const plainSize = new DataView(headerBytes.buffer, headerBytes.byteOffset, 15).getUint32(7);
     if (!checkClipboardSizes(plainSize, compressedSize)) return this._fail('Mac clipboard exceeds bounded transfer size');
     if (this._sock.rQwait("ServerClipboard payload", 15 + compressedSize)) { return false; }
+    if (this._ardVirtualMediaPending) {
+        this._sock.rQskipBytes(15 + compressedSize);
+        return true;
+    }
 
     this._sock.rQskipBytes(1); // format
     this._sock.rQskipBytes(2); // reserved
@@ -818,7 +839,7 @@ RFB.prototype._ardSessionSelect = function () {
             this._ardSessionAllowedCmds = allowedCmds;
 
             // virtualLogin: 0=always share display, 1=show picker, 2=always virtual
-            const vl = this._ardVirtualLogin;
+            const vl = this._ardRequireVirtual ? 2 : this._ardVirtualLogin;
             const action = sessionSelectAction({
                 virtualLogin: vl,
                 consoleUser: user,
@@ -869,6 +890,7 @@ RFB.prototype._ardSessionSelect = function () {
             if (status === sessionStatusGranted ||
                 status === sessionStatusGrantedAfterPending) {
                 // Session granted — proceed to post-init
+                this._ardVirtualLoginGranted = this._ardSessionType === sessionCmdConnectToVirtualDisplay;
                 this._ardPostSessionInit();
                 return true;
             } else if (status === sessionStatusPending ||
@@ -877,6 +899,7 @@ RFB.prototype._ardSessionSelect = function () {
                 Log.Info("ARD: Session pending, waiting for grant...");
                 return true;
             } else {
+                if (this._ardRequireVirtual) return this._ardRejectVirtual();
                 return this._fail("ARD: Session denied (status=" + status + ")");
             }
         }
@@ -933,6 +956,7 @@ RFB.prototype.selectSessionType = function (command) {
     // The page has asked the user; do not ask again once it is granted.
     this._ardSessionChoiceMade = true;
     const user = this._ardSessionSelectConsoleUser || '';
+    if (this._ardRequireVirtual) command = sessionCmdConnectToVirtualDisplay;
     // The Mac's own display, by whichever command this server accepts
     if (command === sessionCmdConnectToConsole) {
         command = sessionCommand(false, user, this._ardSessionAllowedCmds);
@@ -952,7 +976,7 @@ RFB.prototype._ardPostSessionInit = function () {
     }
     Log.Info("ARD: Session granted — sending protocol setup");
 
-    this._ardSendSessionSetup();
+    if (!this._ardSendSessionSetup()) return;
 
     // Defer FBUpdateRequest — dimensions are still 0x0, will send when valid
     this._ardDeferredFBURequest = true;
@@ -1367,7 +1391,7 @@ RFB.prototype._ardHandleKeyboardInput = function () {
 
 // Clipboard send helper — wrap in Apple pasteboard format, compress, and send
 RFB.prototype._ardSendClipboard = function (text) {
-    if (this._mirraWindowsViewer && !this._ardEncryptionEnabled) return;
+    if (this._ardVirtualMediaPending || (this._mirraWindowsViewer && !this._ardEncryptionEnabled)) return;
     const pb = ardBuildPasteboard(text);
     const deflator = new Deflator();
     const compressed = deflator.deflate(pb);
@@ -1399,13 +1423,13 @@ RFB.prototype.forceClipboardPaste = function (text) {
 
 // Request clipboard contents from remote
 RFB.prototype.requestRemoteClipboard = function () {
-    if (!this._rfbAppleARD || this._rfbConnectionState !== 'connected') { return; }
+    if (!this._rfbAppleARD || this._rfbConnectionState !== 'connected' || this._ardVirtualMediaPending) return;
     RFB.messages.ardClipboardRequest(this._sock, 0, this._ardClipboardSessionId);
 };
 
 // Enable or disable automatic clipboard synchronization
 RFB.prototype.enableClipboardSync = function (enabled) {
-    if (!this._rfbAppleARD || this._rfbConnectionState !== 'connected') { return; }
+    if (!this._rfbAppleARD || this._rfbConnectionState !== 'connected' || this._ardVirtualMediaPending) return;
     RFB.messages.ardAutoPasteboard(this._sock, enabled ? 1 : 0);
 };
 
@@ -1414,7 +1438,7 @@ RFB.prototype.enableClipboardSync = function (enabled) {
 Object.defineProperty(RFB.prototype, 'ardControlMode', {
     get() { return this._ardControlMode; },
     set(mode) {
-        if (mode !== 0 && mode !== 1 && mode !== 2) return;
+        if (this._ardVirtualMediaPending || (mode !== 0 && mode !== 1 && mode !== 2)) return;
         this._ardControlMode = mode;
         this._viewOnly = (mode === 0);
         if (this._rfbConnectionState === 'connected' && this._rfbAppleARD) {
@@ -1501,7 +1525,7 @@ Object.defineProperty(RFB.prototype, 'ardCurtainActive', {
 });
 
 RFB.prototype.ardCurtainLock = function (message) {
-    if (this._rfbConnectionState !== 'connected' || !this._rfbAppleARD) return;
+    if (this._rfbConnectionState !== 'connected' || !this._rfbAppleARD || this._ardVirtualMediaPending) return;
     const text = (message !== undefined) ? String(message) : '';
     const payload = text ? ('Screen locked by administrator.\r\r' + text)
                          : 'Screen locked by administrator.';
@@ -1514,7 +1538,7 @@ RFB.prototype.ardCurtainLock = function (message) {
 };
 
 RFB.prototype.ardCurtainUnlock = function () {
-    if (this._rfbConnectionState !== 'connected' || !this._rfbAppleARD) return;
+    if (this._rfbConnectionState !== 'connected' || !this._rfbAppleARD || this._ardVirtualMediaPending) return;
     this._ardCurtainActive = false;
     this._ardSendSessionVisibility(true, '');
     this._sock.flush();
@@ -1674,20 +1698,34 @@ RFB.prototype._ardHpReveal = function (pixelWidth, pixelHeight) {
         const mode = virtualDisplayFor(this._ardHpRequestedDisplay).modes[0];
         if (pixelWidth === mode.pixelWidth && pixelHeight === mode.pixelHeight) size = mode;
     }
+    this._ardHpPresentedSize = { width: pixelWidth, height: pixelHeight };
+    this._ardHpPointerBacking = this.ardOnVirtualDisplay() ? this._ardHpPresentedSize : null;
     if (size && (size.width !== this._fbWidth || size.height !== this._fbHeight)) {
         this._resize(size.width, size.height);
+    } else {
+        this._updateScale();
     }
-    this._ardHpPointerBacking = this.ardOnVirtualDisplay() &&
-        pixelWidth === 2 * this._fbWidth && pixelHeight === 2 * this._fbHeight
-        ? { width: pixelWidth, height: pixelHeight } : null;
     this._ardHpPendingResize = null;
 };
 
-// The session is on a virtual display: one this viewer asked the server to
-// make, or the virtual display login the server offered.
+RFB.prototype._updateScale = function () {
+    _origUpdateScale.call(this);
+    const presented = this._ardHpPresentedSize;
+    const fit = this._mirraWindowsViewer && presented && this._scaleViewport && !this._display.clipViewport
+        ? nativeVideoFit(this._screen.getBoundingClientRect(), this._ardHpView(), presented,
+                         this._display.scale, window.devicePixelRatio) : null;
+    if (!fit && !this._ardHpPixelFit) return;
+    this._ardHpPixelFit = fit;
+    if (fit) this._display.scale = fit.scale;
+    this._canvas.style.marginLeft = fit?.left == null ? 'auto' : fit.left + 'px';
+    this._canvas.style.marginTop = fit?.top == null ? 'auto' : fit.top + 'px';
+};
+
+// The display route uses virtual-display negotiation. Only a successful
+// command 2 grant confirms virtual login, independently of media requests.
 RFB.prototype.ardOnVirtualDisplay = function () {
     return this._ardVirtualDisplayAsked ||
-           this._ardSessionType === sessionCmdConnectToVirtualDisplay;
+           this._ardVirtualLoginGranted === true;
 };
 
 // Full encryption has been asked for and has not started yet. Until it
@@ -1743,7 +1781,8 @@ RFB.prototype._ardHpStart = function () {
 RFB.prototype._ardHpView = function () {
     const display = this._display;
     const vp = display._viewportLoc;
-    return { x: vp.x, y: vp.y, w: vp.w, h: vp.h, fbWidth: display.width, fbHeight: display.height };
+    return { x: vp.x, y: vp.y, w: vp.w, h: vp.h, fbWidth: display.width, fbHeight: display.height,
+             scale: display.scale, left: this._ardHpPixelFit?.left, top: this._ardHpPixelFit?.top };
 };
 
 RFB.prototype._ardHpOnState = function (state, reason) {
@@ -1759,14 +1798,23 @@ RFB.prototype._ardHpOnState = function (state, reason) {
     // let the subscription lapse after ~3s and froze the cursor.
     this._sock._ardHpQuiet = state === 'waiting' || state === 'streaming';
 
+    if (state === 'streaming' && this._ardVirtualMediaPending && this._ardEncryptionEnabled) {
+        this._ardVirtualMediaPending = false;
+        this.viewOnly = this._ardVirtualReadOnly;
+        if (!this._viewOnly) RFB.messages.ardSetMode(this._sock, this._ardControlMode ?? 1);
+    }
+
     if (state === 'failed' || state === 'closed') {
         this._ardHpPendingResize = null;
         this._ardHpPointerBacking = null;
+        this._ardHpPresentedSize = null;
+        if (this._ardHpPixelFit) this._updateScale();
     }
     if (state === 'failed') {
         // Not again on this connection.
         this._ardHpFailed = true;
         this._ardHp = null;
+        if (this._ardRequireVirtual && !this._ardVirtualLoginGranted) return this._ardRejectVirtual();
         // The server never opened the negotiation, so this is an ordinary
         // session: carry on in it. Any later failure leaves the server in a
         // state not yet understood; the page reconnects.
@@ -1991,7 +2039,8 @@ RFB.prototype._pointerOffset = function (x, y) {
 RFB.prototype._pointerPosition = function (x, y) {
     const backing = this._ardHpPointerBacking;
     if (!backing) return _origPointerPosition.call(this, x, y);
-    return retinaPointerPosition(x, y, this._display.scale, this._display._viewportLoc, backing);
+    const view = this._ardHpView();
+    return virtualPointerPosition(x, y, view.scale, view, backing);
 };
 
 // Pixels of wheel delta per scroll line. Purely a feel knob — raise it to

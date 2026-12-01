@@ -244,12 +244,13 @@
         // Resize to window: in High Performance the Mac's display follows the
         // browser window, sharp at any size. On by default unless the URL
         // asked for a fixed size; the session dialog turns it on or off.
-        const ardWindowFormUrl = /^window(@([12]|auto))?$/i.test(ardHpResolution || '');
+        const ardWindowFormUrl = /^window(@([12]|auto|logical))?$/i.test(ardHpResolution || '');
         // Match parseDisplayRequest for an explicit form: window@2 is 2,
         // window@1 and bare "window" are 1. With no size asked at all, the
         // dialog's Resize to window defaults to HiDPI (2).
         let ardWindowScale =
             /@auto$/i.test(ardHpResolution || '') ? 'auto' :
+            /@logical$/i.test(ardHpResolution || '') ? 'logical' :
             /@2$/i.test(ardHpResolution || '') ? '2' :
             /@1$/i.test(ardHpResolution || '') || ardWindowFormUrl ? '1' : '2';
         let ardResizeToWindow = ardWindowFormUrl || !ardHpResolution;
@@ -263,6 +264,8 @@
                 height: bounds?.height ?? window.innerHeight,
                 dpr: window.devicePixelRatio,
                 physical: ardPhysicalWindow,
+                screenWidth: window.screen.width,
+                screenHeight: window.screen.height,
             });
         }
         // A web page cannot see the mouse button of an OS window resize: the
@@ -422,6 +425,7 @@
             const choice = ardSessionChoice;
             const wantHp = !!choice && choice.display === 'virtual' && choice.quality === 'highperf';
             const hp = wantHp && ardHpUnusableReason() === null;
+            rfb._ardRequireVirtual = !!mirraHost && !ardAskOnThisConnect && choice?.display === 'virtual';
             // The same choice answers the Mac's own question about which
             // session to open, unless the URL decides that. Not while the
             // dialog is still to come: an earlier choice must not answer
@@ -452,6 +456,12 @@
             const d = e.detail;
             if (d.state === 'streaming') {
                 const v = d.video;
+                const rfb = UI.rfb;
+                if (mirraHost && rfb?._ardRequireVirtual && !rfb._ardVirtualLoginGranted &&
+                    !rfb._ardVirtualMediaPending && rfb._ardEncryptionEnabled) {
+                    if (!rfb.viewOnly) rfb.enableClipboardSync(ardClipboardSyncEnabled);
+                    mirraHost.postMessage('mirraWin:ready');
+                }
                 ardNotice(t('高性能模式') + (v ? ' · ' + v.width + '×' + v.height : ''), 'normal', 3000);
                 // The window may have moved after sending the initial mode.
                 ardFollowSchedule();
@@ -501,26 +511,30 @@
             const update = () => {
                 const s = UI.rfb && UI.rfb._ardHp;
                 if (!s || !s.video) return;
-                if (ardResizeToWindow && !document.hidden && window.devicePixelRatio !== lastDpr) {
+                if (!document.hidden && window.devicePixelRatio !== lastDpr) {
                     lastDpr = window.devicePixelRatio;
-                    ardFollowSchedule();
+                    UI.rfb._updateScale();
+                    if (ardResizeToWindow) ardFollowSchedule();
                 }
                 const now = performance.now();
+                const sink = s._sink;
+                const refreshes = sink?.stats.paintedRefreshes ?? 0;
                 let rate = '';
                 let akbit = '';
                 if (last) {
                     const dt = (now - last.at) / 1000;
                     const mbit = Math.max(0, (s.stats.videoBytes - last.bytes)) * 8 / 1e6 / dt;
-                    const draws = s._sink?.stats?.decoded || 0;
-                    const sets = Math.max(0, draws - last.draws) / dt;
-                    rate = ' · ' + mbit.toFixed(1) + ' Mbit/s · ' + t('{rate} 条带/秒', {rate: Math.round(sets)});
+                    rate = ' · ' + mbit.toFixed(1) + ' Mbit/s';
+                    if (sink && last.sink === sink) rate += ' · ' + t('画布更新 {rate} 次/秒',
+                        {rate: Math.round((refreshes - last.refreshes) / dt)});
                     const akb = Math.max(0, (s.stats.audioBytes - last.audioBytes)) * 8 / 1e3 / dt;
                     akbit = ' · ' + Math.round(akb) + ' kbit/s';
                 }
-                last = { at: now, bytes: s.stats.videoBytes, draws: s._sink?.stats?.decoded || 0,
+                last = { at: now, bytes: s.stats.videoBytes, sink, refreshes,
                          audioBytes: s.stats.audioBytes };
                 document.getElementById('ard_info_video').textContent =
-                    (s.video.codec === 'h264' ? 'H.264 ' : 'HEVC ') + s.video.width + '×' + s.video.height + rate;
+                    (s.video.codec === 'h264' ? 'H.264 ' : 'HEVC ') + s.video.width + '×' + s.video.height +
+                    (sink?.stats.decoder ? ' · ' + sink.stats.decoder : '') + rate;
                 document.getElementById('ard_info_audio').textContent =
                     !ardHpAudio ? t('关闭状态') : !s.audioReady ? t('不可用') :
                     (ardAudioMuted ? t('已静音') : t('开启')) + akbit;
@@ -636,7 +650,7 @@
         function ardAnswerSession(ctx) {
             if (!UI.rfb) return;
             const applied = ardApplySessionChoice();
-            if (applied.wantHp && !applied.hp) {
+            if (applied.wantHp && !applied.hp && (!UI.rfb._ardRequireVirtual || UI.rfb._ardVirtualLoginGranted)) {
                 ardNotice(t('高性能模式不可用（{reason}）。已切换到标准模式。', {reason: ardHpUnusableReason()}), 'warn');
             }
             if (ctx.mode === 'select') {
@@ -1482,14 +1496,18 @@
                         clearTimeout(timer);
                         if (UI.rfb === rfb) {
                             container.classList.remove('mirraAwaitingEncryption');
-                            if (!rfb.viewOnly) rfb.enableClipboardSync(ardClipboardSyncEnabled);
-                            mirraHost.postMessage('mirraWin:ready');
+                            if (!rfb._ardVirtualMediaPending) {
+                                if (!rfb.viewOnly) rfb.enableClipboardSync(ardClipboardSyncEnabled);
+                                mirraHost.postMessage('mirraWin:ready');
+                            }
                         }
                     }, { once: true });
                     rfb.addEventListener('disconnect', () => clearTimeout(timer), { once: true });
                 } else {
                     container.classList.remove('mirraAwaitingEncryption');
-                    mirraHost.postMessage(rfb?._rfbAppleARD ? 'mirraWin:ready' : 'mirraWin:connected');
+                    if (!rfb?._ardVirtualMediaPending) {
+                        mirraHost.postMessage(rfb?._rfbAppleARD ? 'mirraWin:ready' : 'mirraWin:connected');
+                    }
                 }
             }
             // Override upstream's wrong "unencrypted" status with ARD-aware message
@@ -1560,6 +1578,21 @@
             // either way the next connection must not go the same way.
             const attempt = ardHpAttempt;
             ardHpAttempt = null;
+            const rfb = UI.rfb;
+            const failedVirtualRoute = rfb?._ardRequireVirtual && !rfb._ardVirtualLoginGranted &&
+                (rfb._ardVirtualRejected || (!e.detail.clean && rfb._ardVirtualMediaPending) ||
+                 (!e.detail.clean && attempt && attempt.streamingSince !== null &&
+                  performance.now() - attempt.streamingSince < ardHpEarlyMs));
+            if (failedVirtualRoute) {
+                ardInhibitReconnect = true;
+                UI.inhibitReconnect = true;
+                ardReconnectAttempt = 0;
+                ardReconnectCredentials = null;
+                _origDisconnectFinished.call(UI, e);
+                UI.hideStatus();
+                UI.showStatus(t('Mac 未提供可用的虚拟屏幕，已断开连接。'), 'error');
+                return;
+            }
             if (attempt && wasConnected && !ardInhibitReconnect &&
                 (attempt.streamingSince === null ||
                  performance.now() - attempt.streamingSince < ardHpEarlyMs)) {
@@ -2135,7 +2168,7 @@
         </div>
         <div class="mirraDisplaySettings">
             <label data-studio-text="显示比例">Scale
-                <select id="noVNC_ard_type_scale"><option value="auto" data-studio-text="跟随 Windows 缩放">跟随 Windows 缩放</option><option value="1">1×</option><option value="2">2× (HiDPI)</option></select>
+                <select id="noVNC_ard_type_scale"><option value="auto" data-studio-text="自动（清晰优先）">自动（清晰优先）</option><option value="logical" data-studio-text="匹配 Windows 工作区">匹配 Windows 工作区</option><option value="1">1×</option><option value="2">2× (HiDPI)</option></select>
             </label>
             <label data-studio-text="视频格式">Codec
                 <select id="noVNC_ard_type_codec"><option value="auto" data-studio-text="自动">Auto</option><option value="h264">H.264</option><option value="hevc">HEVC</option></select>

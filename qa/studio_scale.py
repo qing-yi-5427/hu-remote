@@ -4,7 +4,7 @@ import argparse
 import ctypes as c
 from ctypes import wintypes as w
 import json
-from math import ceil, floor
+from math import ceil, floor, sqrt
 from pathlib import Path
 import subprocess
 import time
@@ -23,6 +23,7 @@ TRACE = """(async () => {
     const timeline={sample:null, now:()=>performance.now(), state:()=>{
         const s=r._ardHp, canvas=r._canvas, rect=canvas.getBoundingClientRect();
         return {css:[box.clientWidth,box.clientHeight],windowCss:[innerWidth,innerHeight],dpr:devicePixelRatio,
+            screenCss:[screen.width,screen.height],
             fb:[r._fbWidth,r._fbHeight],media:s?.video ? [s.video.width,s.video.height] : null,
             canvas:[rect.left,rect.top,rect.width,rect.height].map(x=>+x.toFixed(2)),
             displayModes:r._ardDisplays?.map(({w,h,scale})=>({width:w,height:h,scale}))??[],
@@ -316,7 +317,7 @@ def input_echo(executable):
     with viewer('highperf', '4k', control=True, mute_audio=True, executable=executable) as (dev, pid):
         wait_for(lambda: (s if (s := snapshot(dev))['streaming'] and s['media'] == expected else None), 25,
                  'The fixed virtual display did not start')
-        with mac_native_fixture(lifetime=45, workload='input') as fixture:
+        with mac_native_fixture(lifetime=45, workload='input', dev=dev) as fixture:
             dev.js(INPUT)
             wait_for(lambda: dev.js('scaleFixtureClick()===0'), 8, 'The disposable Mac input marker was not visible')
             samples = []
@@ -343,11 +344,11 @@ def input_echo(executable):
             return samples
 
 
-def composite_text(dev, fixture, nonce, region, raw, frame_size):
+def composite_text(dev, fixture, nonce, region, raw, frame_size, *, dark=False, normalize_image=None):
     from base64 import b64decode
     from io import BytesIO
 
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     position = dev.js("(()=>{const r=document.querySelector('.noVNC_ard_hp_overlay').getBoundingClientRect();"
                       "return [r.left,r.top,r.width,r.height,innerWidth,innerHeight]})()")
@@ -362,7 +363,13 @@ def composite_text(dev, fixture, nonce, region, raw, frame_size):
     capture = dev.call('Page.captureScreenshot', format='png', fromSurface=True, captureBeyondViewport=False, clip=clip)
     if not fixture.text_focus():
         raise RuntimeError('The AppKit text tile lost focus during window composition readback')
-    bitmap = Image.open(BytesIO(b64decode(capture['data'], validate=True))).convert('L')
+    bitmap = Image.open(BytesIO(b64decode(capture['data'], validate=True)))
+    color = None
+    if normalize_image is not None:
+        bitmap, color = normalize_image(bitmap)
+        if bitmap is None:
+            return {'state':'unavailable','screenshotColor':color}
+    bitmap = bitmap.convert('L')
     reference = Image.frombytes('L', (width, height), b64decode(raw, validate=True))
     step_x = (right-x)/bitmap.width/scale_x
     step_y = (bottom-y)/bitmap.height/scale_y
@@ -400,13 +407,20 @@ def composite_text(dev, fixture, nonce, region, raw, frame_size):
     white = bitmap.getpixel(project(26,12))
     if white-black < 160:
         raise RuntimeError('Composited marker contrast was too low for a text comparison')
-    result = metrics(known_reference.crop(crop).tobytes(), bitmap.crop(crop).tobytes(), black, white,
+    reference_crop = known_reference.crop(crop)
+    observed_crop = bitmap.crop(crop)
+    if dark:
+        reference_crop = ImageOps.invert(reference_crop)
+        observed_crop = ImageOps.invert(observed_crop)
+        black, white = 255-white, 255-black
+    result = metrics(reference_crop.tobytes(), observed_crop.tobytes(), black, white,
                      width=glyph_right-glyph_left, height=glyph_bottom-glyph_top)
     for sample in result:
         sample['macLogicalPoints'] = sample.pop('fontPx')
     return {'markerIdentityVerified':True, 'captureSizePixels':list(bitmap.size), 'clipCss':[right-x,bottom-y],
             'windowPixelsPerMacBackingPixel':[round(1/step_x,4),round(1/step_y,4)],
-            'alignmentInWindowPixels':[dx,dy], 'fontMetrics':result}
+            'alignmentInWindowPixels':[dx,dy], 'fontMetrics':result,
+            **({'screenshotColor': color} if color is not None else {})}
 
 
 def gesture_echo(dev, fixture, extent):
@@ -425,9 +439,16 @@ def gesture_echo(dev, fixture, extent):
     dev.call('Input.dispatchMouseEvent', type='mousePressed', x=start[0], y=start[1], button='left', buttons=1, clickCount=1)
     try:
         dev.call('Input.dispatchMouseEvent', type='mouseMoved', x=end[0], y=end[1], button='left', buttons=1)
-        wait_for(lambda: dev.js(f'scaleFixtureMotion()?.[0]!=={old["dragCount"]%16} && scaleFixtureMotion()!==null'),
-                 2, 'No Mac video echo for a controlled drag')
-        after = fixture.motion_state()
+        def drag_echo():
+            motion = fixture.motion_state()
+            if motion['dragCount'] <= old['dragCount'] or dev.js('scaleFixtureMotion()') != [
+                    motion['dragCount']%16,motion['wheelCount']%16]:
+                return None
+            if max(abs(a-b) for a,b in zip(requested_drag,(motion['dragX'],motion['dragY']))) > 3:
+                return None
+            return motion
+
+        after = wait_for(drag_echo, 2, 'No Mac video echo reached the target of the controlled drag')
         actual_drag = [after['dragX'], after['dragY']]
     finally:
         dev.call('Input.dispatchMouseEvent', type='mouseReleased', x=end[0], y=end[1], button='left', buttons=0, clickCount=1)
@@ -453,7 +474,7 @@ def default_probe(executable, density, logical_text=False, gestures=False):
         time.sleep(.65)
         dev.js(TRACE)
         workload = 'scale-probe-logical' if logical_text else 'scale-probe'
-        with mac_native_fixture(lifetime=35, workload=workload) as fixture:
+        with mac_native_fixture(lifetime=35, workload=workload, dev=dev) as fixture:
             dev.js(INPUT)
             wait_for(fixture.text_focus, 5, 'The disposable Mac window did not become the active key window')
             wait_for(lambda: dev.js('scaleFixtureClick()===0'), 8, 'The disposable Mac input marker was not visible')
@@ -518,13 +539,12 @@ def verify_report(report):
     checks = report.get('checks', {})
     if mode == 'default-probe':
         state, display = checks['viewer'], checks['display']
-        expected_scale = 2 if report['density'] != 'physical' and state['dpr'] > 1 else 1
-        expected_points = state['css'] if report['density'] == 'auto' else None
         results = {
             'encryptedStream': state['encrypted'] and state['connected'] and state['state'] == 'streaming',
-            'logicalWorkspaceMatchesCss': expected_points is None or display['logicalPoints'] == expected_points,
-            'backingScaleMatchesMode': display['backingScale'] == expected_scale,
-            'mediaMatchesBackingPixels': state['media'] == [n*expected_scale for n in display['logicalPoints']],
+            'densityMatchesNegotiatedMode': verified_density(state, report['density'], state['dpr']),
+            'appKitScaleMatchesAdvertisedMode': any(mode['scale'] == display['backingScale'] and
+                [mode['width'],mode['height']] == state['media'] for mode in state['displayModes']),
+            'mediaMatchesBackingPixels': state['media'] == [n*display['backingScale'] for n in display['logicalPoints']],
             'syntheticTextDecoded': 'text' in checks and len(checks['text']['fontMetrics']) == 4 and 'textProbeError' not in checks,
             'realMacInputWithin3BackingPixels': (len(checks['realMacPointer']) == 2 and
                 all(sample['maxErrorPixels'] <= 3 for sample in checks['realMacPointer'])),
@@ -567,13 +587,33 @@ def verify_report(report):
 
 
 def verified_density(state, density, dpr):
-    # These QA window sizes remain under the codec size and area limits.
-    scale = 2 if density == 'retina' or (density == 'auto' and dpr >= 1.125) else 1
-    mode = next((mode for mode in state['displayModes'] if mode['scale'] == scale and
-                [mode['width'],mode['height']] == state['media']), None)
-    logical_multiplier = dpr if density == 'physical' else 1
-    return mode is not None and all(abs(actual/scale-expected*logical_multiplier) <= 2
-                                    for actual,expected in zip(state['media'],state['css']))
+    width, height = state['css']
+    media_width, media_height = state['media']
+    budget = 3840*2160
+    scale = 2 if density == 'retina' or (density in ('auto','logical') and dpr >= 1.125) else 1
+    multiplier = dpr if density == 'physical' else scale
+    target_width, target_height = width*multiplier, height*multiplier
+    capped = target_width*target_height > budget or target_width > 7680 or target_height > 4320
+    if density == 'logical' and capped and scale == 2:
+        scale = 1
+        target_width, target_height = width, height
+        capped = target_width*target_height > budget or target_width > 7680 or target_height > 4320
+    advertised = any(mode['scale'] == scale and [mode['width'],mode['height']] == state['media']
+                     for mode in state['displayModes'])
+    if not advertised or media_width*media_height > budget:
+        return False
+    if not capped:
+        # The request uses even Mac dimensions, so rounding can cost at most one point.
+        return abs(media_width-target_width) <= scale and abs(media_height-target_height) <= scale
+
+    fit = min(sqrt(budget/(target_width*target_height)),7680/target_width,4320/target_height)
+    if density == 'auto' and scale == 2 and 'screenCss' in state:
+        screen_width, screen_height = state['screenCss']
+        fit = min(fit,max(width,screen_width)*dpr/target_width,max(height,screen_height)*dpr/target_height)
+        physical_width, physical_height = width*dpr, height*dpr
+        if abs(target_width*fit-physical_width) <= 16 and abs(target_height*fit-physical_height) <= 16:
+            return abs(media_width-physical_width) <= 4 and abs(media_height-physical_height) <= 4
+    return abs(media_width-target_width*fit) <= 6 and abs(media_height-target_height*fit) <= 6
 
 
 def main():
@@ -582,7 +622,7 @@ def main():
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--mode', choices=['highperf','share','input','default-probe','native-original',
                                           'resize-minimize-restore'], required=True)
-    parser.add_argument('--density', choices=['physical','auto','retina'], default='physical')
+    parser.add_argument('--density', choices=['physical','auto','logical','retina'], default='physical')
     parser.add_argument('--logical-text', action='store_true', help='Use equal Mac logical font sizes and read the composed Windows tile')
     parser.add_argument('--gestures', action='store_true', help='Verify guarded drag and wheel coordinates in the default probe')
     parser.add_argument('--verify', action='store_true', help='Exit nonzero if an observed acceptance check fails')

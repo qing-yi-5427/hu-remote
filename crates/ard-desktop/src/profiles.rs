@@ -33,6 +33,7 @@ pub enum ScreenMode {
 pub enum VirtualResolution {
     #[default]
     Auto,
+    Logical,
     Physical,
     Retina,
     #[serde(rename = "4k")]
@@ -43,6 +44,7 @@ impl VirtualResolution {
     pub fn studio_argument(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Logical => "logical",
             Self::Physical => "physical",
             Self::Retina => "retina",
             Self::Fixed4k => "4k",

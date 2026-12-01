@@ -16,6 +16,7 @@ import { deflate } from '../hp/zlib.js';
 import { createContext } from '../hp/srtp.js';
 import { splitKeyBlock } from '../hp/negotiation.js';
 import { pictureAck } from '../hp/feedback.js';
+import { PAYLOAD_TYPE_H264 } from '../hp/offer-template.js';
 import { HpSession, CHANNEL_AUDIO, CHANNEL_VIDEO } from '../hp/session.js';
 import { codecFromAnnexB, splitAnnexB, DEFAULT_CODEC } from '../hp/hevc.js';
 import { overlayGeometry, VideoSink } from '../hp/video-sink.js';
@@ -272,7 +273,12 @@ describe('Overlay geometry', () => {
         });
         t.after(() => sink.close());
         deepStrictEqual([canvas.style.left, canvas.style.top], ['25.625px', '17.375px']);
-        const paint = stripe => { sink._pending.set(stripe, { close() {} }); sink._present(); };
+        const paint = stripe => {
+            sink._stripeOf.set(stripe, stripe);
+            sink._sourceOf.set(stripe, 1);
+            sink._paint({ timestamp: stripe, displayWidth: 3840, displayHeight: 1080, close() {} });
+            sink._present();
+        };
         paint(0);
         strictEqual(canvas.style.visibility, 'hidden');
         deepStrictEqual(events, []);
@@ -303,8 +309,9 @@ describe('High Performance session', () => {
             onState: (state, reason) => states.push(reason ? state + ':' + reason : state),
             onResize: (active) => resizes.push(active),
             createSink: (opts) => {
-                const sink = { opts, pictures: [], closed: false,
-                               push(p) { this.pictures.push(p); }, close() { this.closed = true; } };
+                const sink = { opts, pictures: [], closed: false, held: false,
+                               push(p) { this.pictures.push(p); }, close() { this.closed = true; },
+                               holdPicture() { this.held = true; } };
                 sinks.push(sink);
                 return sink;
             },
@@ -482,12 +489,100 @@ describe('High Performance session', () => {
         strictEqual(sinks[0].opts.width, 3840);
         strictEqual(sinks[0].opts.height, 2160);
         strictEqual(sinks[0].opts.stripes, 4);
+        strictEqual(sinks[0].opts.waitForFullPicture, true);
     });
 
     it('fails when no picture follows the answer, and closes the sink', async () => {
         await negotiate();
         mock.timers.tick(5000);
         deepStrictEqual(states, ['offering', 'waiting', 'failed:no-picture']);
+        ok(sinks[0].closed);
+        strictEqual(offers.length, 1);
+    });
+
+    async function pendingVideo(keys, ...pictures) {
+        const server = await createContext(keys.video.fromServer.key, keys.video.fromServer.salt);
+        for (const picture of pictures) ws.deliver(CHANNEL_VIDEO, await server.protectRtp(keyPicturePacket(picture)));
+        await until(() => session.stats.videoPackets === pictures.length, 'video before the first picture');
+    }
+
+    it('retries once after valid video without an independent first picture', async () => {
+        const keys = await negotiate();
+        await pendingVideo(keys, { stripe: 1, seq: 1, don: 10, frame: 1 });
+        ok(sinks[0].opts.waitForFullPicture);
+        mock.timers.tick(5000);
+        await until(() => offers.length === 2, 'the startup retry offer');
+        ok(sinks[0].held);
+        sinks[0].opts.onFirstFrame();
+        deepStrictEqual(states, ['offering', 'waiting']);
+
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2, 'the startup replacement sink');
+        ok(sinks[1].opts.waitForFullPicture);
+        sinks[1].opts.onFirstFrame?.();
+        deepStrictEqual(states, ['offering', 'waiting']);
+        sinks[1].opts.onFirstPicture();
+        deepStrictEqual(states, ['offering', 'waiting', 'streaming']);
+        ok(sinks[0].closed);
+        strictEqual(offers.length, 2);
+    });
+
+    it('retries promptly when the assembler detects a lost startup reference', async () => {
+        const keys = await negotiate();
+        await pendingVideo(keys, { stripe: 0, seq: 1, don: 10, frame: 1 },
+                                 { stripe: 2, seq: 9, don: 12, frame: 1 });
+        pass(250);
+        await until(() => offers.length === 2, 'the confirmed-gap startup retry');
+        strictEqual(session.state, 'waiting');
+        mock.timers.tick(5000);
+        strictEqual(session.state, 'failed');
+        strictEqual(session.failure.startsWith('no-answer'), true);
+        strictEqual(offers.length, 2);
+    });
+
+    it('fails if the startup retry answers but still cannot present a complete picture', async () => {
+        const keys = await negotiate();
+        await pendingVideo(keys, { stripe: 1, seq: 1, don: 10, frame: 1 });
+        mock.timers.tick(5000);
+        await until(() => offers.length === 2, 'the startup retry offer');
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2, 'the startup replacement sink');
+        mock.timers.tick(5000);
+        deepStrictEqual(states, ['offering', 'waiting', 'failed:no-picture']);
+        strictEqual(offers.length, 2);
+        ok(sinks[0].closed && sinks[1].closed);
+    });
+
+    it('does not retry based on a malformed packet or another SSRC', async () => {
+        await negotiate();
+        const invalid = { seq: 1, payloadType: 100, payload: Uint8Array.of(0), extension: Uint8Array.of(0) };
+        session._onPlainRtp(CHANNEL_VIDEO, { ...invalid, ssrc: SERVER_VIDEO_SSRC });
+        session._onPlainRtp(CHANNEL_VIDEO, { ...invalid, ssrc: SERVER_VIDEO_SSRC + 9 });
+        mock.timers.tick(5000);
+        deepStrictEqual(states, ['offering', 'waiting', 'failed:no-picture']);
+        strictEqual(offers.length, 1);
+    });
+
+    it('defers a startup retry while hidden and drops late answers after close', async () => {
+        const visibility = Object.assign(new EventTarget(), { hidden: false });
+        const show = visible => {
+            visibility.hidden = !visible;
+            visibility.dispatchEvent(new Event('visibilitychange'));
+        };
+        const keys = await negotiate({ visibility });
+        await pendingVideo(keys, { stripe: 1, seq: 1, don: 10, frame: 1 });
+        show(false);
+        mock.timers.tick(20000);
+        strictEqual(session.state, 'waiting');
+        strictEqual(offers.length, 1);
+        show(true);
+        mock.timers.tick(5000);
+        await until(() => offers.length === 2, 'the retry after becoming visible');
+        session.close();
+        session.handleAnswer(await answer());
+        mock.timers.tick(20000);
+        deepStrictEqual(states, ['offering', 'waiting', 'closed']);
+        strictEqual(sinks.length, 1);
         ok(sinks[0].closed);
     });
 
@@ -672,6 +767,20 @@ describe('High Performance session', () => {
         for (let t = 0; t < ms; t += 50) mock.timers.tick(50);
     }
 
+    it('recovers a decoder that accepts new pictures without returning any output', async () => {
+        await negotiate();
+        sinks[0].opts.onFirstFrame();
+        sinks[0].stats = { commits: 1 };
+        sinks[0].backlog = 1;
+        for (let t = 0; t < 3200; t += 50) {
+            session._lastMediaAt = session._lastPictureAt = Date.now();
+            pass(50);
+        }
+        await until(() => offers.length === 2, 'decoder recovery offer');
+        ok(sinks[0].held);
+        strictEqual(session.state, 'streaming');
+    });
+
     it('does not fail for a backlog that clears, and recovers one that does not', async () => {
         await negotiate();
         sinks[0].opts.onFirstFrame();
@@ -829,6 +938,36 @@ describe('High Performance session', () => {
         ok(sinks[1].pictures.length >= 0);
     });
 
+    it('recovers a replacement with a missing stripe instead of showing only its next IDR', async () => {
+        await stream({ videoCodecs: ['h264'] });
+        session.reoffer();
+        await until(() => offers.length === 2, 'the resize offer');
+        const resized = await answerWith({ audioSsrc: 0x1111, videoSsrc: 0x2222, width: 2560, height: 1440, stripes: 4 });
+        session.handleAnswer(resized);
+        await until(() => sinks.length === 2, 'the replacement sink');
+
+        const idr = don => session._onPlainRtp(CHANNEL_VIDEO, {
+            ssrc: 0x2222, seq: don, payloadType: PAYLOAD_TYPE_H264,
+            extension: Uint8Array.of(0x93, 0x11, 0, 1, 0, 1, 0, don),
+            payload: Uint8Array.of(0x65, 0x88),
+        });
+        idr(20);
+        idr(22);
+        mock.timers.tick(250);
+        await until(() => offers.length === 3, 'recovery started before the replacement picture timer');
+        deepStrictEqual(sinks[1].pictures.map(({ don }) => don), [20]);
+        ok(!sinks[0].closed, 'hold the original image');
+        ok(sinks[0].held, 'freeze any delayed output from the original decoder');
+        ok(sinks[1].closed, 'dispose the incomplete replacement');
+        strictEqual(session.state, 'streaming');
+
+        session.handleAnswer(resized);
+        await until(() => sinks.length === 3, 'a fresh sink');
+        strictEqual(sinks[2].opts.waitForFullPicture, true);
+        sinks[2].opts.onFirstPicture();
+        ok(sinks[0].closed);
+    });
+
     it('signals a resize while the new picture is on the way, and when it arrives', async () => {
         await stream();
         session.reoffer();
@@ -963,6 +1102,14 @@ describe('High Performance session', () => {
         mock.timers.tick(4000);
         strictEqual(session.state, 'streaming');
         strictEqual(session.reoffering(), true);
+    });
+
+    it('re-negotiates on a decoder error after the first picture', async () => {
+        await stream();
+        sinks[0].opts.onError('invalid reference');
+        await until(() => offers.length === 2, 'a fresh stream after a decoder error');
+        ok(!sinks[0].closed);
+        ok(!session.failure);
     });
 
     it('keeps streaming when a recovery re-offer is answered', async () => {

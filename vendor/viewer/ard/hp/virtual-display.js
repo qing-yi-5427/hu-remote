@@ -129,20 +129,48 @@ export function virtualDisplayFor({ width, height, scale = 2 }) {
  */
 export function parseDisplayRequest(text, viewport) {
     if (typeof text !== 'string') return null;
-    const w = /^window(?:@([12]|auto))?$/i.exec(text);
+    const w = /^window(?:@([12]|auto|logical))?$/i.exec(text);
     if (w) {
         if (!viewport || !Number.isFinite(viewport.width) || !Number.isFinite(viewport.height) ||
             Math.round(viewport.width) < 1 || Math.round(viewport.height) < 1) return null;
         const factor = viewport.physical && (w[1] === '1' || !w[1]) ? viewport.dpr || 1 : 1;
         const width = Math.round(viewport.width * factor);
         const height = Math.round(viewport.height * factor);
-        if (w[1]?.toLowerCase() === 'auto') {
-            // Keep the Mac work area in Windows logical pixels. Use Retina
-            // when the higher pixel count fits the encoder's picture limit.
-            // The threshold sits between normal Windows steps (100%, 125%).
+        const preset = w[1]?.toLowerCase();
+        if (preset === 'auto' || preset === 'logical') {
+            // At high DPI a large 1x desktop would be enlarged by Windows.
+            // Keep Retina at the encoder limit, unless matching the full
+            // logical workspace was explicitly requested.
             const highDpi = viewport.dpr >= 1.125;
-            const retina = highDpi ? virtualDisplayFor({ width, height, scale: 2 }).modes[0] : null;
-            const scale = retina && retina.width >= width - 1 && retina.height >= height - 1 ? 2 : 1;
+            let scale = highDpi ? 2 : 1;
+            if (highDpi) {
+                const retina = virtualDisplayFor({ width, height, scale }).modes[0];
+                if (retina.width < width - 1 || retina.height < height - 1) {
+                    if (preset === 'logical') {
+                        scale = 1;
+                    } else {
+                        // Once the 2x desktop exceeds the encoder budget, fit
+                        // it to this monitor as well. A maximized window then
+                        // avoids resampling a near-4K picture by a few percent.
+                        const physicalW = viewport.width * viewport.dpr;
+                        const physicalH = viewport.height * viewport.dpr;
+                        const screenW = Math.max(physicalW, (viewport.screenWidth || Infinity) * viewport.dpr);
+                        const screenH = Math.max(physicalH, (viewport.screenHeight || Infinity) * viewport.dpr);
+                        const fit = Math.min(1, screenW / retina.pixelWidth, screenH / retina.pixelHeight);
+                        // A Retina mode has even Mac dimensions and therefore
+                        // needs multiples of four backing pixels. If only small
+                        // window borders differ, choose pixels that fit exactly.
+                        const nearNative = Math.abs(retina.pixelWidth * fit - physicalW) <= 16 &&
+                                           Math.abs(retina.pixelHeight * fit - physicalH) <= 16;
+                        const points = pixels => Math.max(2, Math.floor(pixels / 4) * 2);
+                        return {
+                            width: points(nearNative ? physicalW : retina.pixelWidth * fit),
+                            height: points(nearNative ? physicalH : retina.pixelHeight * fit),
+                            scale, highDpi, nativePixels: nearNative,
+                        };
+                    }
+                }
+            }
             return { width, height, scale, highDpi };
         }
         return { width, height, scale: Number(w[1] || 1) };
@@ -161,20 +189,51 @@ export function windowModeChanged(previous, next, minimumChange) {
         (previous.highDpi === undefined || previous.highDpi !== next.highDpi)) return true;
     const before = virtualDisplayFor(previous).modes[0];
     const after = virtualDisplayFor(next).modes[0];
+    if (next.nativePixels) return before.pixelWidth !== after.pixelWidth || before.pixelHeight !== after.pixelHeight;
     return Math.abs(after.width - before.width) >= minimumChange ||
            Math.abs(after.height - before.height) >= minimumChange;
 }
 
-// An ARD Retina virtual screen draws and lays out in points, but its mouse
-// and scroll messages address backing pixels. Quantize after doubling, so
-// the event can reach both pixels of each point, including the far edge.
-export function retinaPointerPosition(x, y, scale, view, backing) {
-    if (!(scale > 0)) return { x: 0, y: 0 };
-    const edge = (value, origin, length, limit) => Math.min(
-        limit - 1, (origin + length) * 2 - 1,
-        Math.max(origin * 2, Math.floor((origin + value / scale) * 2)),
-    );
-    return { x: edge(x, view.x, view.w, backing.width), y: edge(y, view.y, view.h, backing.height) };
+// ARD virtual-screen input addresses backing pixels. noVNC can temporarily
+// lay out the same picture in points until a DisplayInfo2 arrives with the
+// backing size, so convert from the viewport's current coordinate space.
+export function virtualPointerPosition(x, y, scale, view, backing) {
+    if (!(scale > 0 && view.fbWidth > 0 && view.fbHeight > 0)) return { x: 0, y: 0 };
+    const edge = (value, origin, length, extent, limit) => {
+        const pixelsPerUnit = limit / extent;
+        return Math.min(limit - 1, Math.ceil((origin + length) * pixelsPerUnit) - 1,
+                        Math.max(Math.floor(origin * pixelsPerUnit), Math.floor((origin + value / scale) * pixelsPerUnit)));
+    };
+    return {
+        x: edge(x, view.x, view.w, view.fbWidth, backing.width),
+        y: edge(y, view.y, view.h, view.fbHeight, backing.height),
+    };
+}
+
+// Near a one-to-one fit, keep the decoded pixels sharp by showing them at
+// their exact physical size. Stay inside the viewport and snap centering
+// to whole device pixels only where that still fits.
+export function nativeVideoFit(screen, view, backing, scale, dpr) {
+    const { width, height } = backing;
+    if (!(scale > 0 && dpr > 0) || view.x !== 0 || view.y !== 0 ||
+        view.w !== view.fbWidth || view.h !== view.fbHeight || width * view.h !== height * view.w ||
+        width > screen.width * dpr || height > screen.height * dpr ||
+        Math.abs(view.w * scale * dpr - width) > 4 || Math.abs(view.h * scale * dpr - height) > 4) return null;
+
+    const margin = (origin, space, content) => {
+        const first = origin * dpr;
+        const last = first + space * dpr - content;
+        const min = Math.ceil(first);
+        const max = Math.floor(last);
+        if (min > max) return null;
+        const centered = Math.round((first + last) / 2);
+        return (Math.max(min, Math.min(max, centered)) - first) / dpr;
+    };
+    return {
+        scale: width / (view.w * dpr),
+        left: margin(screen.left, screen.width, width),
+        top: margin(screen.top, screen.height, height),
+    };
 }
 
 function displayRecord(display) {

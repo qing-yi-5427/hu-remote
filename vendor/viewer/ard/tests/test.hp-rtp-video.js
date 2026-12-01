@@ -118,6 +118,18 @@ function trailPicture(don, where = {}) {
 
 const PARAMS = [nal(VPS, 5), nal(SPS, 11), nal(PPS, 4)];
 
+const AVC_SPS = hex('67 64 00 33');
+const AVC_PPS = hex('68 ee');
+const AVC_INTRA = hex('41 b8');        // first_mb_in_slice=0, slice_type=2
+const AVC_PREDICTED = hex('41 9a');
+const AVC_BIDIRECTIONAL = hex('01 a8'); // first_mb_in_slice=0, slice_type=1
+const AVC_IDR = hex('65 88');
+
+function avcPicture(don, ...units) {
+    const aggregate = concat([24], ...units.flatMap(unit => [u16(unit.length), unit]));
+    return picture({ seq: don, frame: don }, [aggregate]);
+}
+
 // ===================================================================
 //  Payload formats
 // ===================================================================
@@ -543,6 +555,80 @@ describe('VideoAssembler stall', () => {
         deepStrictEqual(h.stalls, [{ expectedDon: null, buffered: 513 }]);
         h.push(keyPicture(513), 600);
         strictEqual(h.pictures.length, 0);
+    });
+});
+
+describe('AVC reference recovery', () => {
+    it('preserves SPS and non-IDR startup and emits continuous predicted pictures', () => {
+        const h = harness({ codec: 'h264', stripes: 1 });
+        h.push(avcPicture(10, AVC_SPS, AVC_PPS, AVC_INTRA));
+        h.push(avcPicture(11, AVC_PREDICTED), 10);
+        h.asm.tick(500);
+        deepStrictEqual(h.pictures.map(({ don, key }) => [don, key]), [[10, true], [11, false]]);
+        deepStrictEqual(h.pictures[0].data, annexB(AVC_SPS, AVC_PPS, AVC_INTRA));
+        deepStrictEqual(h.stalls, []);
+    });
+
+    it('waits for an independent startup picture when any VCL is dependent or unsupported', () => {
+        const h = harness({ codec: 'h264', stripes: 1 });
+        const rejected = [[], [AVC_PREDICTED], [AVC_BIDIRECTIONAL], [AVC_INTRA, AVC_PREDICTED],
+                          [AVC_IDR, AVC_PREDICTED], [AVC_INTRA, hex('02 b8')],
+                          [AVC_INTRA, hex('74 b8')], [hex('41 00')], [hex('65 a8')]];
+        for (const [index, slices] of rejected.entries()) h.push(avcPicture(index, AVC_SPS, AVC_PPS, ...slices));
+        deepStrictEqual(h.pictures, []);
+        h.push(avcPicture(10, AVC_SPS, AVC_PPS, AVC_INTRA, hex('41 4e')));
+        deepStrictEqual(h.pictures.map(({ don, key }) => [don, key]), [[10, true]]);
+    });
+
+    it('reads an intra slice header split across AVC fragmentation units', () => {
+        const h = harness({ codec: 'h264', stripes: 1 });
+        const paramsAndFirstSlice = avcPicture(10, AVC_SPS, AVC_PPS, AVC_INTRA)[0].payload;
+        // The second slice starts with ue(127), ue(2). The first fragment
+        // ends before slice_type, so classification must use both parts.
+        h.push(picture({ seq: 10, frame: 10 }, [paramsAndFirstSlice, hex('5c 81 01'), hex('5c 41 00 f0')]));
+        deepStrictEqual(h.pictures.map(({ don, key }) => [don, key]), [[10, true]]);
+    });
+
+    it('requires recovery instead of decoding SPS plus a dependent slice after a missing reference', () => {
+        const h = harness({ codec: 'h264', stripes: 1 });
+        h.push(avcPicture(10, AVC_SPS, AVC_PPS, AVC_IDR));
+        h.push(avcPicture(12, AVC_SPS, AVC_PPS, AVC_PREDICTED), 10);
+        h.asm.tick(250);
+        deepStrictEqual(h.pictures.map(({ don }) => don), [10]);
+        deepStrictEqual(h.stalls, [{ expectedDon: 11, buffered: 1 }]);
+    });
+
+    it('skips dependent pictures and resumes at a genuine IDR for a single stripe', () => {
+        const h = harness({ codec: 'h264', stripes: 1 });
+        h.push(avcPicture(10, AVC_SPS, AVC_PPS, AVC_IDR));
+        h.push(avcPicture(12, AVC_SPS, AVC_PPS, AVC_PREDICTED), 10);
+        h.push(avcPicture(13, AVC_IDR), 20);
+        h.push(avcPicture(14, AVC_PREDICTED), 30);
+        h.asm.tick(250);
+        deepStrictEqual(h.pictures.map(({ don }) => don), [10, 13, 14]);
+        deepStrictEqual(h.stalls, []);
+    });
+});
+
+describe('HEVC reference recovery', () => {
+    it('starts a fresh decoder on a homogeneous CRA and rejects mixed or reserved VCL', () => {
+        const h = harness({ stripes: 1 });
+        h.push(picture({}, [aggregation([nal(21, 8), nal(TRAIL, 5)], 10)]));
+        h.push(picture({}, [aggregation([nal(21, 8), nal(IDR, 5)], 11)]));
+        h.push(picture({}, [aggregation([nal(22, 8)], 12)]));
+        deepStrictEqual(h.pictures, []);
+        h.push(picture({}, [aggregation([...PARAMS, nal(21, 8), nal(21, 5)], 13)]));
+        deepStrictEqual(h.pictures.map(({ don, key }) => [don, key]), [[13, true]]);
+    });
+
+    it('requires a fresh decoder after loss when only RASL-associated IRAPs are available', () => {
+        const h = harness({ stripes: 1 });
+        h.push(keyPicture(10));
+        h.push(picture({}, [single(nal(21, 8), 12)]), 10);
+        h.push(picture({}, [single(nal(16, 8), 13)]), 20);
+        h.asm.tick(250);
+        deepStrictEqual(h.pictures.map(({ don }) => don), [10]);
+        deepStrictEqual(h.stalls, [{ expectedDon: 11, buffered: 2 }]);
     });
 });
 

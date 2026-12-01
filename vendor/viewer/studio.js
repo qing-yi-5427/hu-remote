@@ -87,7 +87,7 @@ import { openStudioLicenses } from './ard/studio-licenses.js';
     const ssh=q.get('ssh')==='1';
     if (ssh) session.querySelector('[value=highperf]').remove();
     if(['highperf','share','virtual'].includes(q.get('session'))) session.value=ssh && q.get('session')==='highperf'?'virtual':q.get('session');
-    const resolutions={auto:'window@auto',physical:'window',retina:'window@2','4k':'3840x2160@1'};
+    const resolutions={auto:'window@auto',logical:'window@logical',physical:'window',retina:'window@2','4k':'3840x2160@1'};
     if(Object.hasOwn(resolutions,q.get('density'))) density.value=q.get('density');
     if (['control','observe'].includes(q.get('consent'))) mode.value=q.get('consent');
     requester.value=q.get('requester')||'';
