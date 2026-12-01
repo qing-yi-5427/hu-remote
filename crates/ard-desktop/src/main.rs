@@ -1173,3 +1173,147 @@ fn main() -> eframe::Result {
         Box::new(move |cc| Ok(Box::new(App::new(cc, &icon)))),
     )
 }
+
+#[cfg(all(test, windows))]
+mod studio_launch_tests {
+    use super::{Command, Stdio, StudioLaunch, Zeroizing};
+    use std::env;
+    use std::fs::{self, OpenOptions};
+    use std::io::{Read, Write};
+    use std::path::Path;
+
+    const FAKE_CREDENTIALS: &[u8] =
+        br#"{"username":"test-only-user","password":"synthetic-only-secret"}"#;
+    const LAUNCH_ARGS: &[&str] = &[
+        "--studio",
+        "--port",
+        "5988",
+        "--session",
+        "highperf",
+        "--density",
+        "auto",
+        "--autostart",
+        "1",
+        "--codec",
+        "hevc",
+        "--native-gpu",
+        "auto",
+        "--view-only",
+        "1",
+        "--clipboard",
+        "0",
+        "--credentials-stdin",
+        "1",
+    ];
+    const CHILD: &str = "studio_launch_tests::studio_child";
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Attempt {
+        pid: u32,
+        args: Vec<String>,
+        credentials_received: bool,
+        nvdec_disabled: bool,
+    }
+
+    fn attempts(path: &Path) -> Vec<Attempt> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "spawned explicitly by the launcher regression"]
+    fn studio_child() {
+        let path = env::var_os("HU_QA_STUDIO_ATTEMPTS").expect("an isolated launcher fixture");
+        let path = Path::new(&path);
+        let index = if path.exists() {
+            attempts(path).len()
+        } else {
+            0
+        };
+        let args = env::args().skip_while(|arg| arg != "--").skip(1).collect();
+        let mut credentials = Vec::new();
+        std::io::stdin()
+            .take(16 * 1024)
+            .read_to_end(&mut credentials)
+            .unwrap();
+        let attempt = Attempt {
+            pid: std::process::id(),
+            args,
+            credentials_received: credentials == FAKE_CREDENTIALS,
+            nvdec_disabled: env::var("HU_REMOTE_DISABLE_NVDEC").as_deref() == Ok("1"),
+        };
+        let mut report = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(report, "{}", serde_json::to_string(&attempt).unwrap()).unwrap();
+        let status: u32 = match (env::var("HU_QA_STUDIO_EXIT").unwrap().as_str(), index) {
+            ("recover" | "second-failure", 0) | ("second-failure", 1) => 0xc000_0005,
+            ("other-error", 0) => 17,
+            _ => 0,
+        };
+        // This test harness exits with the Windows status without causing
+        // an exception or opening a screen-sharing client.
+        std::process::exit(status as i32);
+    }
+
+    fn exercise(mode: &str, count: usize, success: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let records = directory.path().join("attempts.jsonl");
+        let mut command = Command::new(env::current_exe().unwrap());
+        // Leave the Studio arguments after the harness's option separator.
+        // The only selected test is the fixture above.
+        command
+            .args([CHILD, "--exact", "--ignored", "--"])
+            .args(LAUNCH_ARGS)
+            .env("HU_QA_STUDIO_ATTEMPTS", &records)
+            .env("HU_QA_STUDIO_EXIT", mode)
+            .env_remove("HU_REMOTE_DISABLE_NVDEC")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let result = StudioLaunch {
+            command,
+            host: "fixture.invalid".into(),
+            announced_ip: Some("127.0.0.1".into()),
+            credentials: Some(Zeroizing::new(FAKE_CREDENTIALS.to_vec())),
+            local_video: true,
+        }
+        .open();
+        assert_eq!(result.is_ok(), success, "{result:?}");
+        let runs = attempts(&records);
+        assert_eq!(runs.len(), count);
+
+        let mut args = LAUNCH_ARGS.to_vec();
+        args.extend(["--host", "127.0.0.1"]);
+        assert_eq!(runs[0].args, args);
+        assert!(!runs[0].nvdec_disabled);
+        if count == 2 {
+            args.extend(["--codec", "h264", "--native-gpu", "0"]);
+            assert_eq!(runs[1].args, args);
+            assert_ne!(runs[0].pid, runs[1].pid);
+            assert!(runs[1].nvdec_disabled);
+        }
+        assert!(runs.iter().all(|run| run.credentials_received));
+    }
+
+    #[test]
+    fn restarts_one_early_av_with_h264_and_the_same_credentials() {
+        exercise("recover", 2, true);
+    }
+
+    #[test]
+    fn returns_the_second_failure_without_restarting_again() {
+        exercise("second-failure", 2, false);
+    }
+
+    #[test]
+    fn a_normal_exit_or_unrelated_error_does_not_restart() {
+        exercise("normal", 1, true);
+        exercise("other-error", 1, false);
+    }
+}
