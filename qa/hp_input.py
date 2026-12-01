@@ -9,21 +9,33 @@ from mac_fixture import mac_native_fixture
 from studio_display import viewer, snapshot, studio_release_hash
 
 
-def measure():
-    with viewer("highperf", "4k", control=True) as (dev, _):
+def measure(executable=None, h264_video=False):
+    with viewer("highperf", "4k", control=True, executable=executable,
+                native_gpu="auto" if h264_video else False, mute_audio=True) as (dev, _):
         wait_for(lambda: snapshot(dev)["streaming"], 35, "Mac 4K video did not start")
         dev.js("window.ipc.postMessage('fullscreen')")
         with mac_native_fixture(lifetime=60, workload="input", dev=dev) as fixture:
             geometry = fixture.geometry()
             if not geometry["onScreen"] or not geometry["activeSpace"]:
                 raise RuntimeError("The QA window is not visible on the Mac virtual display")
+            if h264_video:
+                wait_for(lambda: dev.js("""import('./noVNC/app/ui.js').then(({default:ui})=>{
+                    const r=ui.rfb, h=r?._ardHp, sink=h?._sink, p=sink?._videoPresenter;
+                    if (!ui.connected || r.viewOnly || !r._ardEncryptionEnabled || !r.ardOnVirtualDisplay() ||
+                        h?.video?.codec!=='h264' || h.video.stripes!==1 || sink.stats.renderer!=='Video compositor' ||
+                        !p?.ready || p.video.videoWidth!==3840 || p.video.videoHeight!==2160 ||
+                        getComputedStyle(p.video).visibility!=='visible' ||
+                        new URLSearchParams(location.search).get('deskClipboard')!=='0') return false;
+                    window.qaEchoVideo=p.video;window.qaEchoMode=p.mode;
+                    return true;})"""), 18, "The real H.264 video surface did not become visible")
             dev.js("""(() => {
-                const src = document.querySelector('.noVNC_ard_hp_overlay');
+                const src = window.qaEchoVideo || document.querySelector('.noVNC_ard_hp_overlay');
                 if (src.width !== 3840 || src.height !== 2160) throw Error('Unexpected resolution');
                 const marker = document.createElement('canvas');
                 marker.width = 384; marker.height = 1;
                 const ctx = marker.getContext('2d', {willReadFrequently:true});
                 window.qaInputWord = () => {
+                    if (!src.isConnected || getComputedStyle(src).visibility!=='visible') return -1;
                     ctx.drawImage(src,600,92,384,1,0,0,384,1);
                     const row = ctx.getImageData(0,0,384,1).data;
                     let word=0;
@@ -72,7 +84,9 @@ def measure():
                     raise RuntimeError(f"Key {n} did not produce an identifiable Mac video echo")
                 keyboard.append(elapsed)
             return {"inputOrigin":"WebView2 CDP Input -> normal viewer event handlers",
-                    "echoSurface":"decoded Mac 4K video canvas","systemClipboardsUsed":False,"releaseSha256":studio_release_hash(),
+                    "echoSurface":"visible HTML video" if h264_video else "decoded Mac 4K video canvas",
+                    "colorRoute":dev.js("window.qaEchoMode || null"), "systemClipboardsUsed":False,
+                    "releaseSha256":studio_release_hash(executable),
                     "mouse":mouse,"keyboardEchoMs":keyboard,
                     "mouseMedianMs":median(row["echoMs"] for row in mouse),"keyboardMedianMs":median(keyboard),
                     "maxCoordinateErrorPixels":max(abs(a-b) for row in mouse for a,b in zip(row["requested"],row["received"])),
@@ -203,9 +217,13 @@ def shortcut_mapping():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--exe", type=Path, help="Portable executable for the input echo test")
+    parser.add_argument("--h264-video", action="store_true", help="Measure the visible automatic H.264 compositor")
     parser.add_argument("--shortcut-mapping", action="store_true", help="Check Ctrl+C with mapping on and off")
     args = parser.parse_args()
-    result = shortcut_mapping() if args.shortcut_mapping else measure()
+    if args.shortcut_mapping and (args.exe or args.h264_video):
+        parser.error("--exe and --h264-video apply to the input echo test")
+    result = shortcut_mapping() if args.shortcut_mapping else measure(args.exe, args.h264_video)
     data = json.dumps(result, indent=2)
     if args.report:
         args.report.write_text(data + "\n", encoding="utf-8")

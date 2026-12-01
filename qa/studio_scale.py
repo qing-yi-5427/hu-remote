@@ -9,7 +9,9 @@ from pathlib import Path
 import subprocess
 import time
 
+import win32api
 import win32gui
+from websockets.exceptions import ConnectionClosed
 from legacy_session import wait_for
 from mac_fixture import credential_file, fixture_display_id, mac_native_fixture, saved_mac
 from single_file_smoke import native_window
@@ -101,6 +103,70 @@ INPUT = """(() => {
     };
     window.scaleFixtureMotion=()=>{
         const word=wordAt(164); return (word&255)===90 ? [(word>>8)&15,(word>>12)&15] : null;
+    };
+})()"""
+
+# Extend only the H.264 test's timeline. rVFC observes compositor submissions
+# separately from the viewer's VideoTrack write counter and WGC/DComp ACKs.
+VIDEO_TRACE = """(async () => {
+    const {default:ui}=await import('./noVNC/app/ui.js');
+    const trace=window.scaleTrace, state=trace.state, end=trace.end, videos=new WeakMap();
+    let serial=0;
+    const current=()=>ui.rfb?._ardHp?._sink;
+    const rect=element=>{
+        const {left,top,width,height}=element.getBoundingClientRect();
+        return [left,top,width,height];
+    };
+    const color=frame=>frame?.colorSpace?.toJSON() ?? null;
+    trace.videoElement=()=>current()?._videoPresenter?.video;
+    trace.state=()=>{
+        const base=state(), sink=current(), presenter=sink?._videoPresenter;
+        const video=presenter?.video, canvas=sink?._canvas;
+        let output=null;
+        if (video instanceof HTMLVideoElement) {
+            let track=videos.get(video);
+            if (!track) {
+                track={id:++serial,frames:0,presentedSize:null};
+                videos.set(video,track);
+                const onFrame=(_, meta)=>{
+                    if (!video.isConnected) return;
+                    track.frames=meta.presentedFrames;
+                    track.presentedSize=[meta.width,meta.height];
+                    video.requestVideoFrameCallback(onFrame);
+                };
+                video.requestVideoFrameCallback?.(onFrame);
+            }
+            const css=getComputedStyle(video), overlay=getComputedStyle(canvas);
+            output={...track, mode:presenter.mode, worker:!!presenter._conversion, ready:presenter.ready,
+                inputColor:color(presenter._latest?.frame), outputColor:color(presenter._trackInput?.frame),
+                size:[video.videoWidth,video.videoHeight], readyState:video.readyState,
+                visible:video.isConnected && css.display!=='none' && css.visibility==='visible' && Number(css.opacity)>0,
+                videoCss:rect(video), canvasCss:rect(canvas), matchedClip:css.clipPath===overlay.clipPath,
+                canvasHidden:overlay.visibility==='hidden'};
+        }
+        return {...base, stripes:ui.rfb?._ardHp?.video?.stripes, videoOutput:output,
+            decoder:sink?.stats?.decoder??null, targetGamut:sink?._canvasOptions?.colorSpace??null,
+            wideGamut:window.matchMedia('(color-gamut: p3)').matches,
+            clipboardDisabled:new URLSearchParams(location.search).get('deskClipboard')==='0'};
+    };
+    // Record changes, including a held old video during a new sink's startup.
+    // Do not assign native visibility ACK semantics to these DOM observations.
+    setInterval(()=>{
+        const sample=trace.sample;
+        if (!sample) return;
+        const sink=current(), video=sink?._videoPresenter?.video;
+        const visibleVideos=[...document.querySelectorAll('video.noVNC_ard_hp_overlay')]
+            .filter(v=>getComputedStyle(v).visibility==='visible');
+        const entry={renderer:sink?.stats?.renderer??null, media:state().media,
+            activeVisible:visibleVideos.includes(video), visibleVideoSizes:visibleVideos.map(v=>[v.videoWidth,v.videoHeight])};
+        const changes=sample.videoHandoffs ??= [], last=changes.at(-1);
+        if (changes.length<64 && JSON.stringify(entry)!==last?.key) {
+            changes.push({ms:trace.now()-sample.start,key:JSON.stringify(entry),...entry});
+        }
+    },40);
+    trace.end=()=>{
+        const videoHandoffs=(trace.sample.videoHandoffs ?? []).map(({key,...entry})=>entry);
+        return {...end(),videoHandoffs};
     };
 })()"""
 
@@ -307,9 +373,42 @@ def native_visible(state):
             state['encrypted'] and state['connected'] and state['virtual'] and state['sameSession'])
 
 
-def native_resize_fixture(dev, state, result):
+APPLE_P3 = {'primaries':'smpte432', 'transfer':'iec61966-2-1', 'matrix':'bt709', 'fullRange':True}
+RGB_SRGB = {'primaries':'bt709', 'transfer':'iec61966-2-1', 'matrix':'rgb', 'fullRange':True}
+
+
+def video_stream(state):
+    return (state['codec'] == 'h264' and state.get('stripes') == 1 and
+            state['sameSession'] and state['state'] == 'streaming' and state['encrypted'] and
+            state['connected'] and state['virtual'] and state.get('clipboardDisabled'))
+
+
+def video_visible(state):
+    output = state.get('videoOutput')
+    if (not video_stream(state) or state['renderer'] != 'Video compositor' or state.get('decoder') != 'WebCodecs'
+            or not state['nativePictureConfirmed'] or not output or not output['visible'] or not output['ready']
+            or output['readyState'] < 2 or output['frames'] <= 0 or output['size'] != state['media']
+            or output['presentedSize'] != state['media'] or not output['matchedClip'] or not output['canvasHidden']
+            or state['targetGamut'] != 'srgb' or state['wideGamut']):
+        return False
+    rect, overlay = output['videoCss'], output['canvasCss']
+    if (len(rect) != 4 or len(overlay) != 4 or min(rect[2:]) <= 0 or
+            any(abs(a-b) > .03 for a,b in zip(rect, overlay))):
+        return False
+    if output['inputColor'] == APPLE_P3:
+        return output['mode'] == 'p3-srgb' and output['worker'] and output['outputColor'] == RGB_SRGB
+    # Direct BT.709 is only valid when the decoded input really has that gamut.
+    source = output['inputColor'] or {}
+    return (output['mode'] == 'bt709' and not output['worker'] and source.get('primaries') == 'bt709'
+            and source.get('matrix') == 'bt709' and source.get('transfer') in ('iec61966-2-1','bt709')
+            and isinstance(source.get('fullRange'), bool) and output['outputColor'] == source)
+
+
+def native_resize_fixture(dev, state, result, *, video=False):
     extent = state['media']
-    with mac_native_fixture(lifetime=24, workload='scale-probe', dev=dev) as fixture:
+    visible = video_visible if video else native_visible
+    visibility_guard = 'videoStillVisible' if video else 'nativeStillVisible'
+    with mac_native_fixture(lifetime=36 if video else 24, workload='scale-probe', dev=dev) as fixture:
         wait_for(fixture.text_focus, 5, 'The disposable Mac window did not become the active key window')
         display = fixture.scale_screen()
         fixture_pixels = [round(n*display['backingScale']) for n in display['logicalPoints']]
@@ -323,19 +422,45 @@ def native_resize_fixture(dev, state, result):
 
         geometry = wait_for(settled_geometry, 2,
                             'The AppKit window did not settle over the full audited virtual display; no click sent')
+        sampled_video = None
+        if video:
+            def ready_video():
+                live = dev.js('scaleTrace.state()')
+                result['lastViewer'] = live
+                return live if live['media'] == extent and visible(live) else None
+
+            # An idle desktop may not select Video; let this phase's guarded
+            # animated AppKit fixture drive the unmodified production decision.
+            ready = wait_for(ready_video, 12, 'The accurate H.264 video surface did not become visible')
+            geometry = fixture.geometry()
+            if (geometry['onScreen'] != 1 or geometry['activeSpace'] != 1 or geometry['sessionLocked'] == 1 or
+                    fixture_display_id(dev) != fixture.audit['targetDisplay'] or not fixture.text_focus()):
+                raise RuntimeError('The synthetic tile lost visible fixture ownership; no pixels read or click sent')
+            sampled_video = ready['videoOutput']['id']
+            nonce, region, raw = fixture.text_reference()
+            # Inspect only the guarded synthetic tile from the actual Video
+            # surface. No full desktop screenshot or pixels are saved.
+            result['windowComposition'] = composite_text(dev, fixture, nonce, region, raw, extent, video=True)
+            geometry = fixture.geometry()
         before = fixture.input_state()
         current = dev.js('scaleTrace.state()')
         guards = {'sameVirtualDisplay':fixture_display_id(dev) == fixture.audit['targetDisplay'],
                   'onScreen':geometry['onScreen'] == 1, 'activeSpace':bool(geometry['activeSpace']),
                   'notExplicitlyLocked':geometry['sessionLocked'] != 1, 'keyWindow':bool(before['focused']),
-                  'focusedAppKitFixture':fixture.text_focus(), 'nativeStillVisible':bool(native_visible(current)),
+                  'focusedAppKitFixture':fixture.text_focus(), visibility_guard:bool(visible(current)),
                   'mediaUnchanged':current['media'] == extent,
                   'fullLogicalWindow':[geometry['width'], geometry['height']] == display['logicalPoints']}
+        if video:
+            guards['sameAuthenticatedVideoSurface'] = (current.get('videoOutput') or {}).get('id') == sampled_video
         result.update(geometry=geometry, inputGuards=guards, viewport=current)
         if not all(guards.values()):
-            raise RuntimeError('The visible native viewport and guarded virtual input window did not agree; no click sent')
+            raise RuntimeError('The visible viewport and guarded virtual input window did not agree; no click sent')
         point = [round(extent[0]*.42), round(extent[1]*.48)]
-        css = nominal_point(dev, extent, point, True)
+        if video:
+            rect = current['videoOutput']['videoCss']
+            css = [rect[i]+(point[i]+.5)*rect[i+2]/extent[i] for i in range(2)]
+        else:
+            css = nominal_point(dev, extent, point, True)
         # Also verify the local hit belongs to the disposable viewer's RFB
         # canvas. Native output has no DOM pixels; the AppKit count is the
         # independent input receipt.
@@ -344,12 +469,23 @@ def native_resize_fixture(dev, state, result):
         click(dev, css)
         after = wait_for(lambda: (s if (s := fixture.input_state())['clicks'] == before['clicks']+1 else None),
                          3, 'No AppKit input receipt after the guarded click')
-        updates = wait_for(lambda: (s if native_visible(s := dev.js('scaleTrace.state()')) and s['media'] == extent and
-                                   s['commits'] > current['commits'] else None),
-                           3, 'The native presenter did not commit an update after the guarded click')
+        def next_update():
+            state_after = dev.js('scaleTrace.state()')
+            if not visible(state_after) or state_after['media'] != extent or state_after['commits'] <= current['commits']:
+                return None
+            if video:
+                old, new = current['videoOutput'], state_after['videoOutput']
+                if new['id'] != old['id'] or new['frames'] <= old['frames']:
+                    return None
+            return state_after
+
+        updates = wait_for(next_update, 3, 'The presenter did not display an update after the guarded click')
         received = [after['x'],after['y']]
         result['input'] = {'requested':point,'received':received,'maxErrorPixels':max(abs(a-b) for a,b in zip(point,received)),
-                           'nativeCommitsAfterInput':updates['commits']-current['commits']}
+                           ('videoWritesAfterInput' if video else 'nativeCommitsAfterInput'):
+                               updates['commits']-current['commits']}
+        if video:
+            result['input']['videoFramesAfterInput'] = updates['videoOutput']['frames']-current['videoOutput']['frames']
 
 
 def native_resize_follow_window(executable, density, result, *, gpu=True):
@@ -389,6 +525,83 @@ def native_resize_follow_window(executable, density, result, *, gpu=True):
             if user.IsZoomed(hwnd) or user.IsIconic(hwnd):
                 raise RuntimeError('Win32 did not return the viewer to a normal window')
             check_fixture('restored')
+
+
+def h264_video_follow_window(executable, density, result):
+    with viewer('highperf', density, control=True, mute_audio=True, executable=executable,
+                native_gpu='auto', codec='h264') as (dev, pid):
+        wait_for(lambda: snapshot(dev)['streaming'], 25, 'The encrypted H.264 virtual display did not start')
+        dev.js(TRACE)
+        dev.js(VIDEO_TRACE)
+        hwnd, _, dpi = window(dev, pid)
+        raw_handle = hwnd.value
+        user = c.windll.user32
+
+        def windows_state():
+            _, _, width, height = win32gui.GetClientRect(raw_handle)
+            return {'clientPixels':[width,height], 'dpi':user.GetDpiForWindow(hwnd),
+                    'maximized':bool(user.IsZoomed(hwnd)), 'minimized':bool(user.IsIconic(hwnd))}
+
+        if dpi != 144 or user.IsZoomed(hwnd) or user.IsIconic(hwnd):
+            raise RuntimeError('The H.264 test requires an ordinary window at real 150% DPI')
+        monitor = win32api.GetMonitorInfo(win32api.MonitorFromWindow(raw_handle, 2))
+        left, top, right, bottom = monitor['Work']
+        # Give the normal window a comparable workload to maximized mode.
+        # The product selects Video only after sustained slow Canvas draws.
+        # This adjusts the actual HWND, not browser DPI or the route decision.
+        # At the 4K size cap, two windows with nearly identical aspect ratios
+        # can map to media sizes within the resize debounce. Leave a clear
+        # height change so both directions exercise genuine renegotiation.
+        width, height = round((right-left)*.94), round((bottom-top)*.76)
+        win32gui.SetWindowPos(raw_handle, 0, left+(right-left-width)//2, top+(bottom-top-height)//2,
+                              width, height, 0x14)
+
+        def check_phase(phase, maximized, expected_screen=None, previous=None):
+            fixture_report = result[phase+'Fixture'] = {}
+
+            def match():
+                live = dev.js('scaleTrace.state()')
+                screen = windows_state()
+                fixture_report.update(lastViewer=live, realWindow=screen)
+                if (not video_stream(live) or live['dpr'] != 1.5 or screen['dpi'] != 144 or
+                        screen['maximized'] != maximized or screen['minimized'] or
+                        not verified_density(live, density, live['dpr']) or
+                        any(abs(x*live['dpr']-y) > 1 for x,y in zip(live['windowCss'], screen['clientPixels']))):
+                    return None
+                if expected_screen and (live['media'] != expected_screen['media'] or live['css'] != expected_screen['css']):
+                    return None
+                if previous and (live['media'] == previous['media'] or live['css'] == previous['css']):
+                    return None
+                return live
+
+            sizing = wait_for(match, 16, f'{phase}: virtual media did not match the real resized window')
+            before_fixture = fixture_report['realWindow']
+            try:
+                native_resize_fixture(dev, sizing, fixture_report, video=True)
+            except RuntimeError as error:
+                fixture_report['error'] = str(error)
+                raise RuntimeError(f'{phase}: {error}') from error
+            current = fixture_report['viewport']
+            if (current['css'] != sizing['css'] or current['media'] != sizing['media'] or
+                    windows_state() != before_fixture):
+                raise RuntimeError(f'{phase}: the viewport moved while the disposable video target was active')
+            result[phase] = current
+
+        def change_window(name, show, verify_phase):
+            first_dpi = windows_state()['dpi']
+            dev.js('scaleTrace.begin()')
+            try:
+                user.ShowWindow(hwnd, show)
+                verify_phase()
+            finally:
+                timeline = dev.js('scaleTrace.end()')
+                timeline['nativeWindowDpi'] = [first_dpi, windows_state()['dpi']]
+                result[name] = timeline
+
+        check_phase('before', False)
+        first = result['before']
+        change_window('nativeResize', 3, lambda: check_phase('after', True, previous=first))
+        change_window('nativeRestore', 9, lambda: check_phase('restored', False, expected_screen=first))
 
 
 def resize_minimize_restore(executable, density):
@@ -457,13 +670,14 @@ def compositor_clip(left, top, right, bottom, dpr):
             (x, y, width, height))
 
 
-def composite_text(dev, fixture, nonce, region, raw, frame_size, *, dark=False, normalize_image=None):
+def composite_text(dev, fixture, nonce, region, raw, frame_size, *, dark=False, normalize_image=None, video=False):
     from base64 import b64decode
     from io import BytesIO
 
     from PIL import Image, ImageOps
 
-    position = dev.js("(()=>{const r=document.querySelector('.noVNC_ard_hp_overlay').getBoundingClientRect();"
+    surface = "scaleTrace.videoElement()" if video else "document.querySelector('.noVNC_ard_hp_overlay')"
+    position = dev.js(f"(()=>{{const r={surface}.getBoundingClientRect();"
                       "return [r.left,r.top,r.width,r.height,innerWidth,innerHeight,devicePixelRatio]})()")
     left, top, width, height = region
     dpr = position[6]
@@ -666,7 +880,40 @@ def default_probe(executable, density, logical_text=False, gestures=False):
 def verify_report(report):
     mode = report['mode']
     checks = report.get('checks', {})
-    if report.get('nativeGpu'):
+    if report.get('h264Video'):
+        if report.get('failure'):
+            return {'pass':False,'checks':{'h264ResizeCompleted':False}}
+        phases = [checks[key] for key in ('before','after','restored')]
+        fixtures = [checks[key+'Fixture'] for key in ('before','after','restored')]
+        first, maximized, restored = phases
+        windows = [sample['realWindow'] for sample in fixtures]
+        results = {
+            'sameEncryptedSessionAndActualVisibleVideo': all(video_visible(state) for state in phases),
+            'correctSrgbVideoForEachDecodedColorSpace': all(
+                x['videoOutput']['mode'] == ('p3-srgb' if x['videoOutput']['inputColor'] == APPLE_P3 else 'bt709')
+                for x in phases),
+            'realNormalMaximizedRestoredAt150Percent': [sample['maximized'] for sample in windows] == [False,True,False]
+                and all(sample['dpi'] == 144 and not sample['minimized'] for sample in windows)
+                and all(state['dpr'] == 1.5 for state in phases)
+                and windows[0]['clientPixels'] == windows[2]['clientPixels'] != windows[1]['clientPixels']
+                and first['css'] == restored['css'] != maximized['css']
+                and first['media'] == restored['media'] != maximized['media'],
+            'actualMacBackingPixelsMatchEachMediaSize': all(
+                state['media'] == fixture.get('backingPixels') and
+                verified_density(state, report['density'], state['dpr'])
+                for state,fixture in zip(phases,fixtures)),
+            'composedVideoContainsAllThreeAuthenticatedMacTargets': all(
+                (tile := fixture.get('windowComposition',{})).get('markerIdentityVerified') and
+                len(tile['fontMetrics']) == 4 and all(font['referenceStrokePixels'] > 0 for font in tile['fontMetrics'])
+                for fixture in fixtures),
+            'allThreeGuardedAppKitClicksAccurateAndVideoAdvanced': all(
+                fixture['input']['maxErrorPixels'] <= 3 and fixture['input']['videoFramesAfterInput'] > 0 and
+                all(fixture['inputGuards'].values()) for fixture in fixtures),
+            'observedVideoOutputAfterBothWindowChanges': all(
+                checks[key]['updates'] > 0 and checks[key]['nativeWindowDpi'] == [144,144] and
+                checks[key]['videoHandoffs'] for key in ('nativeResize','nativeRestore')),
+        }
+    elif report.get('nativeGpu'):
         if report.get('failure'):
             return {'pass':False,'checks':{'nativeResizeCompleted':False}}
         first, last = checks['before'], checks['after']
@@ -787,15 +1034,25 @@ def main():
     gpu.add_argument('--native-gpu', action='store_true', help='Force native D3D for the guarded real 150%% window-resize check')
     gpu.add_argument('--auto-gpu', dest='native_gpu', action='store_const', const='auto',
                      help='Use the launcher GPU policy; check normal, maximized and restored windows')
+    gpu.add_argument('--h264-video', action='store_true',
+                     help='Check the accurate H.264 video surface in real normal, maximized and restored windows')
     options = parser.parse_args()
-    if options.native_gpu and options.mode != 'highperf':
-        parser.error('GPU window checks require --mode highperf')
+    if (options.native_gpu or options.h264_video) and options.mode != 'highperf':
+        parser.error('Video window checks require --mode highperf')
     c.windll.user32.SetProcessDpiAwarenessContext(c.c_void_p(-4))
     report = {'buildSha256':studio_release_hash(options.exe), 'mode':options.mode,'density':options.density,
               'monitors':[{'bounds':bounds,'dpi':dpi} for _,bounds,dpi in monitors()],
               'systemClipboardsUsed':False,'resolutionChangeSource':'Win32 SetWindowPos',
               'dprSimulation':'WebView2 CDP device scale at unchanged CSS window extent'}
-    if options.native_gpu:
+    if options.h264_video:
+        report.update(h264Video=True, requestedCodec='h264', requestedNativeGpu='auto',
+                      resolutionChangeSource='Win32 SetWindowPos, ShowWindow maximize and restore',
+                      dprSimulation=None, checks={})
+        try:
+            h264_video_follow_window(options.exe, options.density, report['checks'])
+        except (ConnectionClosed, RuntimeError, OSError, subprocess.TimeoutExpired, ValueError, win32gui.error) as error:
+            report['failure'] = str(error)
+    elif options.native_gpu:
         report['nativeGpu'] = options.native_gpu
         if options.native_gpu == 'auto':
             report['resolutionChangeSource'] = 'Win32 ShowWindow maximize and restore'
