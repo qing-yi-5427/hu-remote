@@ -1,20 +1,23 @@
 use super::Discovered;
 use std::{
     collections::BTreeMap,
-    ffi::c_void,
+    ffi::{CStr, c_void},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc::{self, SyncSender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::{Win32::NetworkManagement::Dns::*, core::w};
 
 type Devices = BTreeMap<String, Discovered>;
 static BROWSES: LazyLock<Mutex<BTreeMap<usize, Devices>>> = LazyLock::new(Mutex::default);
 static NEXT: AtomicUsize = AtomicUsize::new(1);
+type HostQueries = BTreeMap<usize, (String, SyncSender<IpAddr>)>;
+static HOST_QUERIES: LazyLock<Mutex<HostQueries>> = LazyLock::new(Mutex::default);
 
 struct Records(*const DNS_RECORDW);
 impl Drop for Records {
@@ -148,9 +151,161 @@ pub fn discover(duration: Duration) -> io::Result<Vec<Discovered>> {
     Ok(devices.into_values().collect())
 }
 
+fn record_ip(record: &DNS_RECORDA) -> Option<IpAddr> {
+    match record.wType {
+        DNS_TYPE_A => Some(Ipv4Addr::from(unsafe { record.Data.A.IpAddress }.to_ne_bytes()).into()),
+        DNS_TYPE_AAAA => {
+            let ip = Ipv6Addr::from(unsafe { record.Data.AAAA.Ip6Address.IP6Byte });
+            // DNS_QUERY_RESULT does not identify the response interface. The
+            // system resolver can still supply scoped link-local IPv6 addresses.
+            (!ip.is_unicast_link_local()).then_some(ip.into())
+        }
+        _ => None,
+    }
+}
+
+fn answer_matches(record: &DNS_RECORDA, host: &str) -> bool {
+    if record.pName.is_null() || record.dwTtl == 0 {
+        return false;
+    }
+    // Windows sets DNS_RECORD_FLAGS.CharSet (bits 3–4). The generated
+    // DNS_QUERY_RESULT type uses an ANSI pointer independent of that tag.
+    let charset = ((unsafe { record.Flags.DW } >> 3) & 3) as i32;
+    if charset == DnsCharSetUnicode {
+        host.eq_ignore_ascii_case(&unsafe { name(record.pName.cast()) })
+    } else if charset == DnsCharSetUtf8 || charset == DnsCharSetAnsi {
+        unsafe { CStr::from_ptr(record.pName.cast()) }
+            .to_str()
+            .is_ok_and(|owner| host.eq_ignore_ascii_case(owner.trim_end_matches('.')))
+    } else {
+        false
+    }
+}
+
+unsafe extern "system" fn host_answer(
+    context: *const c_void,
+    _handle: *mut MDNS_QUERY_HANDLE,
+    result: *mut DNS_QUERY_RESULT,
+) {
+    let Some(result) = (unsafe { result.as_ref() }) else {
+        return;
+    };
+    let head = result.pQueryRecords;
+    let _records = Records(head.cast());
+    if result.QueryStatus != 0 {
+        return;
+    }
+    let Ok(queries) = HOST_QUERIES.lock() else {
+        return;
+    };
+    let Some((hostname, answers)) = queries.get(&(context as usize)) else {
+        return;
+    };
+    let mut record = head;
+    while let Some(rr) = unsafe { record.as_ref() } {
+        if answer_matches(rr, hostname)
+            && let Some(ip) = record_ip(rr)
+        {
+            let _ = answers.try_send(ip);
+        }
+        record = rr.pNext;
+    }
+}
+
+pub(super) fn lookup_host(
+    host: &str,
+    deadline: Instant,
+    cancelled: &impl Fn() -> bool,
+) -> Vec<IpAddr> {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (send, answers) = mpsc::sync_channel(16);
+    let Ok(mut queries) = HOST_QUERIES.lock() else {
+        return Vec::new();
+    };
+    queries.insert(id, (host.to_owned(), send));
+    drop(queries);
+
+    let query_name: Vec<_> = host.encode_utf16().chain(Some(0)).collect();
+    let requests = [DNS_TYPE_A, DNS_TYPE_AAAA].map(|query_type| MDNS_QUERY_REQUEST {
+        Version: DNS_QUERY_REQUEST_VERSION1,
+        Query: query_name.as_ptr(),
+        QueryType: query_type,
+        pQueryCallback: Some(host_answer),
+        pQueryContext: id as *mut c_void,
+        ..MDNS_QUERY_REQUEST::default()
+    });
+    let mut handles = [MDNS_QUERY_HANDLE::default(); 2];
+    let mut started = [false; 2];
+    // DNSAPI owns the asynchronous operation. Keep the UTF-16 query and
+    // handles in place until stopped; a late callback sees only a numeric key.
+    for i in 0..handles.len() {
+        started[i] = unsafe { DnsStartMulticastQuery(&requests[i], &mut handles[i]) } == 0;
+    }
+    let mut ips = Vec::new();
+    let mut end = deadline.min(Instant::now() + Duration::from_millis(1400));
+    while started.contains(&true) && ips.len() < 8 && !cancelled() {
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if let Ok(ip) = answers.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            if ips.is_empty() {
+                end = end.min(Instant::now() + Duration::from_millis(120));
+            }
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+    for (handle, active) in handles.iter_mut().zip(started) {
+        if active {
+            unsafe { DnsStopMulticastQuery(handle) };
+        }
+    }
+    if let Ok(mut queries) = HOST_QUERIES.lock() {
+        queries.remove(&id);
+    }
+    ips
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multicast_only_accepts_live_records_for_the_exact_owner() {
+        let mut unicode = "Mac-Mini.Local."
+            .encode_utf16()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let mut record = DNS_RECORDA {
+            pName: unicode.as_mut_ptr().cast(),
+            Flags: DNS_RECORDA_0 {
+                DW: (DnsCharSetUnicode as u32) << 3,
+            },
+            dwTtl: 60,
+            wType: DNS_TYPE_A,
+            ..DNS_RECORDA::default()
+        };
+        record.Data.A = DNS_A_DATA {
+            IpAddress: u32::from_ne_bytes([192, 0, 2, 25]),
+        };
+        assert!(answer_matches(&record, "mac-mini.local"));
+        assert!(!answer_matches(&record, "guest.local"));
+        assert_eq!(
+            record_ip(&record),
+            Some(Ipv4Addr::new(192, 0, 2, 25).into())
+        );
+
+        let mut utf8 = *b"mac-mini.local.\0";
+        record.pName = utf8.as_mut_ptr();
+        record.Flags = DNS_RECORDA_0 {
+            DW: (DnsCharSetUtf8 as u32) << 3,
+        };
+        assert!(answer_matches(&record, "Mac-Mini.local"));
+        record.dwTtl = 0; // mDNS goodbye.
+        assert!(!answer_matches(&record, "mac-mini.local"));
+    }
 
     #[test]
     #[ignore = "requires an authorized Mac advertising _rfb._tcp on this LAN"]

@@ -80,7 +80,6 @@ struct Notice {
 struct StudioLaunch {
     command: Command,
     host: String,
-    announced_ip: Option<String>,
     credentials: Option<Zeroizing<Vec<u8>>>,
     local_video: bool,
 }
@@ -98,9 +97,7 @@ impl StudioLaunch {
     }
 
     fn open(mut self) -> Result<(), String> {
-        self.command
-            .arg("--host")
-            .arg(self.announced_ip.as_ref().unwrap_or(&self.host));
+        self.command.arg("--host").arg(&self.host);
         let mut child = self.spawn()?;
         // A driver may pass the isolated probe and fault on the first real
         // decode surface. Retry a startup access violation once in H.264.
@@ -181,7 +178,15 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, icon: &egui::IconData) -> Self {
-        let path = profiles::path().ok();
+        Self::with_startup(cc, icon, profiles::path().ok(), Startup::from_args())
+    }
+
+    fn with_startup(
+        cc: &eframe::CreationContext<'_>,
+        icon: &egui::IconData,
+        path: Option<PathBuf>,
+        startup: Startup,
+    ) -> Self {
         i18n::load(path.as_deref());
         theme::install(&cc.egui_ctx);
         let hwnd = cc
@@ -198,7 +203,6 @@ impl App {
         let locked = path
             .as_ref()
             .is_some_and(|path| path.with_file_name("hello.lock").is_file());
-        let startup = Startup::from_args();
         let mut app = Self {
             brand_icon: cc.egui_ctx.load_texture(
                 "PerchDesk",
@@ -269,7 +273,17 @@ impl App {
     fn load_profiles(&mut self) {
         if let Some(path) = &self.path {
             match profiles::load(path) {
-                Ok(profiles) => self.profiles = profiles,
+                Ok(profiles) => {
+                    self.profiles = profiles;
+                    if self
+                        .launch
+                        .as_ref()
+                        .is_some_and(|startup| startup.profile.is_none() && startup.host.is_none())
+                        && let [profile] = self.profiles.as_slice()
+                    {
+                        self.select_profile(profile.clone());
+                    }
+                }
                 Err(error) => self.fail(tf("无法读取已保存的连接。{}", &[&error])),
             }
         }
@@ -542,17 +556,9 @@ impl App {
             };
             command.args(["--native-gpu", mode]);
         }
-        let announced_ip = self
-            .discovered
-            .iter()
-            .find(|device| {
-                device
-                    .hostname
-                    .trim_end_matches('.')
-                    .eq_ignore_ascii_case(destination.host.trim_end_matches('.'))
-            })
-            .filter(|_| direct)
-            .map(|device| device.host.clone());
+        if direct && let Some(hint) = connection::discovery_hint(&self.discovered, &destination) {
+            command.arg("--discovery-ip").arg(hint.to_string());
+        }
         command
             .arg("--port")
             .arg(destination.port.to_string())
@@ -634,7 +640,6 @@ impl App {
         Ok(StudioLaunch {
             command,
             host: destination.host,
-            announced_ip,
             credentials,
             local_video: high_performance && direct,
         })
@@ -659,20 +664,7 @@ impl App {
                 if !compatibility {
                     plan.profile.virtual_display = false;
                 }
-                let main_host = plan.main.host.trim_end_matches('.');
-                plan.discovered_endpoint = self
-                    .discovered
-                    .iter()
-                    .find(|device| {
-                        device
-                            .hostname
-                            .trim_end_matches('.')
-                            .eq_ignore_ascii_case(main_host)
-                    })
-                    .map(|device| connection::Endpoint {
-                        host: device.host.clone(),
-                        port: plan.main.port,
-                    });
+                plan.discovery_hint = connection::discovery_hint(&self.discovered, &plan.main);
                 self.plan = Some(plan);
                 self.retries = 0;
                 self.start_task(ctx);
@@ -1208,6 +1200,128 @@ fn main() -> eframe::Result {
     )
 }
 
+#[cfg(test)]
+mod saved_connection_startup_tests {
+    use super::{App, Discovered, Profile, Startup, egui, fs, profiles};
+    use eframe::App as _;
+    use egui::accesskit::{Role, Toggled, TreeUpdate};
+
+    fn profile(id: &str, name: &str, host: &str) -> Profile {
+        Profile {
+            id: id.into(),
+            name: name.into(),
+            host: host.into(),
+            username: "fixture-user".into(),
+            ..Profile::default()
+        }
+    }
+
+    fn launcher(profiles: &[Profile], startup: Startup, locked: bool) -> (App, egui::Context) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        profiles::store(&path, profiles).unwrap();
+        if locked {
+            fs::write(directory.path().join("hello.lock"), []).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let icon = egui::IconData {
+            rgba: vec![0, 0, 0, 255],
+            width: 1,
+            height: 1,
+        };
+        (App::with_startup(&cc, &icon, Some(path), startup), ctx)
+    }
+
+    fn first_screen(app: &mut App, ctx: &egui::Context) -> TreeUpdate {
+        ctx.enable_accesskit();
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, super::HOME_MIN)),
+                ..Default::default()
+            },
+            |ctx| app.update(ctx, &mut eframe::Frame::_new_kittest()),
+        )
+        .platform_output
+        .accesskit_update
+        .unwrap()
+    }
+
+    #[test]
+    fn sole_saved_connection_appears_selected_without_scanning_or_connecting() {
+        let saved = profile("home", "Saved fixture", "fixture.example");
+        let (mut app, ctx) = launcher(&[saved], Startup::default(), false);
+        let screen = first_screen(&mut app, &ctx);
+        assert!(screen.nodes.iter().any(|(_, node)| {
+            node.role() == Role::Button
+                && node.label() == Some("Saved fixture")
+                && node.toggled() == Some(Toggled::True)
+        }));
+        assert!(screen.nodes.iter().any(|(_, node)| {
+            node.role() == Role::TextInput && node.value() == Some("fixture.example")
+        }));
+        assert!(!app.discovery_started && app.scanning.is_none());
+        assert!(app.studio.is_none() && app.task.is_none());
+
+        app.discovered.push(Discovered {
+            name: "LAN fixture".into(),
+            hostname: "fixture.example.".into(),
+            host: "192.0.2.14".into(),
+            port: 5900,
+        });
+        let screen = first_screen(&mut app, &ctx);
+        assert_eq!(app.profile.id, "home");
+        assert!(screen.nodes.iter().any(|(_, node)| {
+            node.role() == Role::Button
+                && node.label() == Some("LAN fixture")
+                && node.toggled() == Some(Toggled::False)
+        }));
+    }
+
+    #[test]
+    fn multiple_accounts_explicit_routes_and_startup_lock_keep_their_existing_precedence() {
+        let one = profile("first", "First fixture", "fixture.example");
+        let two = profile("second", "Second fixture", "fixture.example");
+        let saved = [one.clone(), two];
+        let (mut app, ctx) = launcher(&saved, Startup::default(), false);
+        first_screen(&mut app, &ctx);
+        assert!(app.profile.id.is_empty() && app.profile.host.is_empty());
+
+        let shortcut = Startup {
+            profile: Some("second".into()),
+            ..Startup::default()
+        };
+        let (mut app, ctx) = launcher(&saved, shortcut, false);
+        first_screen(&mut app, &ctx);
+        assert_eq!(app.profile.id, "second");
+        assert!(app.task.is_none() && app.studio.is_none());
+
+        let direct = Startup {
+            host: Some("other.example".into()),
+            port: Some("5905".into()),
+            ..Startup::default()
+        };
+        let (mut app, ctx) = launcher(std::slice::from_ref(&one), direct, false);
+        first_screen(&mut app, &ctx);
+        assert!(app.profile.id.is_empty());
+        assert_eq!(app.profile.host, "other.example");
+        assert_eq!(app.profile.port, "5905");
+
+        let shortcut = Startup {
+            profile: Some("missing".into()),
+            ..Startup::default()
+        };
+        let (mut app, ctx) = launcher(std::slice::from_ref(&one), shortcut, false);
+        first_screen(&mut app, &ctx);
+        assert!(app.profile.id.is_empty());
+        assert!(app.status.as_ref().is_some_and(|status| status.error));
+
+        let (mut app, ctx) = launcher(&[one], Startup::default(), true);
+        first_screen(&mut app, &ctx);
+        assert!(app.locked && app.profiles.is_empty() && app.profile.id.is_empty());
+    }
+}
+
 #[cfg(all(test, windows))]
 mod studio_launch_tests {
     use super::{Command, Stdio, StudioLaunch, Zeroizing};
@@ -1312,8 +1426,7 @@ mod studio_launch_tests {
             .stderr(Stdio::null());
         let result = StudioLaunch {
             command,
-            host: "fixture.invalid".into(),
-            announced_ip: Some("127.0.0.1".into()),
+            host: "fixture.local".into(),
             credentials: Some(Zeroizing::new(FAKE_CREDENTIALS.to_vec())),
             local_video: true,
         }
@@ -1323,7 +1436,7 @@ mod studio_launch_tests {
         assert_eq!(runs.len(), count);
 
         let mut args = LAUNCH_ARGS.to_vec();
-        args.extend(["--host", "127.0.0.1"]);
+        args.extend(["--host", "fixture.local"]);
         assert_eq!(runs[0].args, args);
         assert!(!runs[0].nvdec_disabled);
         if count == 2 {

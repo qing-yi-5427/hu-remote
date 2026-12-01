@@ -89,6 +89,40 @@ fn quality_selection_uses_the_successfully_connected_address_of_a_hostname() {
 }
 
 #[test]
+fn custom_dialer_uses_the_saved_name_once_and_leaves_authentication_errors_terminal() {
+    use crate::connect_with_dialer_by_peer;
+
+    let (listener, port) = fixture();
+    let server = thread::spawn(move || {
+        let mut socket = accept(listener);
+        socket.write_all(b"RFB 003.889\n").unwrap();
+        assert_eq!(&socket.array::<12>().unwrap(), b"RFB 003.889\n");
+        socket.write_all(&[1, 1]).unwrap();
+    });
+    let mut calls = 0;
+    let mut options = native_options(port);
+    options.host = "Fixture-Mini.LOCAL.".into();
+    let result = connect_with_dialer_by_peer(
+        options,
+        &ConnectCancellation::default(),
+        DisplayMode::Shared,
+        |peer| {
+            assert!(peer.is_loopback());
+            FrameQuality::FullColor
+        },
+        |host, saved_port, _, cancel| {
+            assert_eq!((host, saved_port), ("Fixture-Mini.LOCAL.", port));
+            assert!(!cancel.is_cancelled());
+            calls += 1;
+            TcpStream::connect(("127.0.0.1", port)).map_err(Error::Address)
+        },
+    );
+    assert!(matches!(result, Err(Error::Authentication(_))));
+    assert_eq!(calls, 1);
+    server.join().unwrap();
+}
+
+#[test]
 fn explicit_vnc_uses_challenge_and_requests_incremental_frames() {
     let (listener, port) = fixture();
     let server = thread::spawn(move || {

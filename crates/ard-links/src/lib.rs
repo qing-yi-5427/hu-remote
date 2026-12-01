@@ -4,7 +4,9 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+mod address;
 mod shell;
+pub use address::{connect_local, is_local_name};
 pub use shell::{create_named_shortcut, create_shortcut, verify_user};
 
 #[derive(Debug, Clone)]

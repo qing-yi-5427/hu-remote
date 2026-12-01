@@ -266,10 +266,11 @@ def isolated_desktop():
 
 
 @contextmanager
-def launch(exe, name, arguments, env, credentials=None):
+def launch(exe, name, arguments, env, credentials=None, *, studio=True):
     startup = Startup(cb=c.sizeof(Startup), desktop=f'WinSta0\\{name}')
     info = ProcessInformation()
-    command = c.create_unicode_buffer(subprocess.list2cmdline([*studio_command(exe), *arguments]))
+    program = studio_command(exe) if studio else [str(exe)]
+    command = c.create_unicode_buffer(subprocess.list2cmdline([*program, *arguments]))
     # The child receives the normal environment and a unique WebView2 profile.
     block = c.create_unicode_buffer('\0'.join(f'{key}={value}' for key,value in sorted(env.items(), key=lambda p:p[0].upper())) + '\0')
     with _launch_handles(credentials) as handles:

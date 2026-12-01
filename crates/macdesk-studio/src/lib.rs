@@ -119,13 +119,25 @@ fn run(
         None
     };
     let mac = match &tunnel {
-        Some(t) => SocketAddr::from(([127, 0, 0, 1], t.port())),
-        None => (host, port)
-            .to_socket_addrs()
-            .map_err(|error| locale.error("无法解析 Mac 地址：{error}", error))?
-            .min_by_key(|a| a.is_ipv6())
-            .ok_or(locale.text("无法解析 Mac 地址"))?,
+        Some(t) => bridge::Target::Fixed(SocketAddr::from(([127, 0, 0, 1], t.port()))),
+        None if ard_links::is_local_name(host) => bridge::Target::LocalName {
+            host: host.to_owned(),
+            port,
+            discovered: options.get("--discovery-ip").and_then(|ip| ip.parse().ok()),
+        },
+        None => bridge::Target::Fixed(
+            (host, port)
+                .to_socket_addrs()
+                .map_err(|error| locale.error("无法解析 Mac 地址：{error}", error))?
+                .min_by_key(|a| a.is_ipv6())
+                .ok_or(locale.text("无法解析 Mac 地址"))?,
+        ),
     };
+    let reduced_color = tunnel.is_some()
+        || matches!(&mac, bridge::Target::Fixed(address) if ard_links::prefers_reduced_color(address.ip()))
+        || options
+            .get("--reduced-color")
+            .is_some_and(|value| value == "1");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -171,11 +183,6 @@ fn run(
             presentation.clone(),
         ))
         .map_err(|error| locale.error("无法打开高级共享：{error}", error))?;
-    let reduced_color = tunnel.is_some()
-        || ard_links::prefers_reduced_color(mac.ip())
-        || options
-            .get("--reduced-color")
-            .is_some_and(|value| value == "1");
     let mut url = url::Url::parse(&format!("{prefix}start.html"))?;
     {
         let mut q = url.query_pairs_mut();

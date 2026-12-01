@@ -18,8 +18,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -38,8 +38,59 @@ use crate::srtp::{self, MediaReceiver};
 pub(crate) struct Assets;
 
 #[derive(Clone)]
+pub(crate) enum Target {
+    Fixed(SocketAddr),
+    LocalName {
+        host: String,
+        port: u16,
+        discovered: Option<IpAddr>,
+    },
+}
+
+impl Target {
+    async fn connect(&self) -> io::Result<TcpStream> {
+        let deadline = Duration::from_secs(10);
+        tokio::time::timeout(deadline, async {
+            match self {
+                Self::Fixed(address) => TcpStream::connect(address).await,
+                Self::LocalName {
+                    host,
+                    port,
+                    discovered,
+                } => {
+                    let (host, port, discovered) = (host.clone(), *port, *discovered);
+                    let stream = tokio::task::spawn_blocking(move || {
+                        ard_links::connect_local(
+                            &host,
+                            port,
+                            discovered,
+                            Instant::now() + deadline,
+                            || false,
+                        )
+                    })
+                    .await
+                    .map_err(io::Error::other)??;
+                    stream.set_nonblocking(true)?;
+                    TcpStream::from_std(stream)
+                }
+            }
+        })
+        .await?
+    }
+}
+
+struct WirePeer(Arc<Mutex<Option<SocketAddr>>>);
+
+impl Drop for WirePeer {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+#[derive(Clone)]
 struct Session {
-    mac: SocketAddr,
+    target: Target,
+    peer: Arc<Mutex<Option<SocketAddr>>>,
     authority: String,
     origin: String,
     wire: Arc<Semaphore>,
@@ -71,7 +122,7 @@ struct HevcGpuQuery {
 }
 
 pub async fn start(
-    mac: SocketAddr,
+    target: Target,
     allow_media: bool,
     allow_clipboard: bool,
     clipboard_owner: isize,
@@ -83,7 +134,8 @@ pub async fn start(
     let origin = format!("http://{authority}");
     let prefix = format!("/{}", uuid::Uuid::new_v4().simple());
     let state = Session {
-        mac,
+        target,
+        peer: Arc::new(Mutex::new(None)),
         authority,
         origin: origin.clone(),
         wire: Arc::new(Semaphore::new(1)),
@@ -314,11 +366,16 @@ async fn wire(State(s): State<Session>, h: HeaderMap, ws: WebSocketUpgrade) -> R
         .max_message_size(32 << 20)
         .on_upgrade(move |ws| async move {
             let _slot = slot;
-            let Ok(Ok(tcp)) =
-                tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(s.mac)).await
-            else {
+            let Ok(tcp) = s.target.connect().await else {
                 return;
             };
+            let Ok(peer) = tcp.peer_addr() else {
+                return;
+            };
+            *s.peer.lock().unwrap() = Some(peer);
+            // The wire semaphore prevents another connection from changing
+            // the peer while this one is still carrying RFB.
+            let _peer = WirePeer(s.peer.clone());
             let _ = tcp.set_nodelay(true);
             let (mut rx, mut tx) = ws.split();
             let (mut read, mut write) = tcp.into_split();
@@ -397,16 +454,21 @@ async fn media(
     let Ok(slot) = s.media.try_acquire_owned() else {
         return StatusCode::CONFLICT.into_response();
     };
-    let Ok(udp) = bind_media(s.mac.ip()) else {
+    let peer = match &s.target {
+        Target::Fixed(address) => Some(*address),
+        Target::LocalName { .. } => *s.peer.lock().unwrap(),
+    };
+    let Some(mac) = peer.map(|address| address.ip()) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(udp) = bind_media(mac) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     // Prime return traffic before the Mac sends its one-off codec headers.
     // Waiting for the first periodic receiver report can lose the initial burst
     // on Windows hosts with stateful inbound filtering.
     for (channel, socket) in udp.iter().enumerate() {
-        let _ = socket
-            .send_to(&[], (s.mac.ip(), 5900 + channel as u16))
-            .await;
+        let _ = socket.send_to(&[], (mac, 5900 + channel as u16)).await;
     }
     let native = ws
         .selected_protocol()
@@ -421,7 +483,7 @@ async fn media(
     ws.on_upgrade(move |ws| async move {
         let _slot = slot;
         let _lifetime = lifetime;
-        let _ = relay_media(ws, &udp, s.mac.ip(), native).await;
+        let _ = relay_media(ws, &udp, mac, native).await;
     })
     .into_response()
 }

@@ -567,9 +567,21 @@ pub fn connect_with_quality_by_peer(
     display: DisplayMode,
     quality: impl FnOnce(IpAddr) -> FrameQuality,
 ) -> Result<Session, Error> {
+    connect_with_dialer_by_peer(options, cancellation, display, quality, open)
+}
+
+/// Supply the TCP dialer while preserving validation, cancellation and one
+/// authenticated session bound to the successfully connected peer.
+pub fn connect_with_dialer_by_peer(
+    options: ConnectionOptions,
+    cancellation: &ConnectCancellation,
+    display: DisplayMode,
+    quality: impl FnOnce(IpAddr) -> FrameQuality,
+    dial: impl FnOnce(&str, u16, Instant, &ConnectCancellation) -> Result<TcpStream, Error>,
+) -> Result<Session, Error> {
     validate(&options, display)?;
     cancellation.check()?;
-    let result = open_session(options, cancellation, display, quality);
+    let result = open_session(options, cancellation, display, quality, dial);
     cancellation.check()?;
     result
 }
@@ -615,9 +627,10 @@ fn open_session(
     cancellation: &ConnectCancellation,
     display: DisplayMode,
     quality: impl FnOnce(IpAddr) -> FrameQuality,
+    dial: impl FnOnce(&str, u16, Instant, &ConnectCancellation) -> Result<TcpStream, Error>,
 ) -> Result<Session, Error> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let socket = open(options.host.trim(), options.port, deadline, cancellation)?;
+    let socket = dial(options.host.trim(), options.port, deadline, cancellation)?;
     let registration = cancellation.attach(socket.try_clone()?)?;
     let quality = quality(socket.peer_addr()?.ip());
     socket.set_nodelay(true)?;

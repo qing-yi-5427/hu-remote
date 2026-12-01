@@ -1,4 +1,4 @@
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
@@ -8,7 +8,7 @@ use ard_core::{
     Authentication, ConnectCancellation, ConnectionOptions, DesktopInfo, DisplayMode, Event,
     FrameQuality, Session, SessionControl,
 };
-use ard_links::{SshConfig, Tunnel};
+use ard_links::{Discovered, SshConfig, Tunnel};
 use eframe::egui;
 use zeroize::Zeroizing;
 
@@ -74,6 +74,20 @@ pub fn endpoint(profile: &Profile) -> Result<Endpoint, String> {
     })
 }
 
+pub fn discovery_hint(known: &[Discovered], endpoint: &Endpoint) -> Option<IpAddr> {
+    let host = endpoint.host.trim_end_matches('.');
+    known
+        .iter()
+        .filter(|device| {
+            device.port == endpoint.port
+                && device
+                    .hostname
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(host)
+        })
+        .find_map(|device| device.host.parse().ok())
+}
+
 fn parse_fallback(address: &str, default_port: u16) -> Result<Endpoint, String> {
     let address = address.trim();
     let with_port = if address.starts_with('[') {
@@ -125,7 +139,7 @@ pub struct Plan {
     pub main: Endpoint,
     fallback: Option<Endpoint>,
     pub password: Zeroizing<String>,
-    pub discovered_endpoint: Option<Endpoint>,
+    pub discovery_hint: Option<IpAddr>,
 }
 
 impl Plan {
@@ -148,7 +162,7 @@ impl Plan {
             main,
             fallback,
             password: Zeroizing::new(password.to_owned()),
-            discovered_endpoint: None,
+            discovery_hint: None,
         })
     }
 
@@ -200,7 +214,7 @@ pub fn start(plan: &Plan, ctx: &egui::Context) -> std::io::Result<Task> {
         main: plan.main.clone(),
         fallback: plan.fallback.clone(),
         password: plan.password.clone(),
-        discovered_endpoint: plan.discovered_endpoint.clone(),
+        discovery_hint: plan.discovery_hint,
     };
     let context = ctx.clone();
     std::thread::Builder::new()
@@ -325,11 +339,12 @@ fn open(
     };
     let (host, port) = match &tunnel {
         Some(tunnel) => ("127.0.0.1".to_owned(), tunnel.port()),
-        None => {
-            let host = resolve_local(plan, endpoint);
-            (host, endpoint.port)
-        }
+        None => (endpoint.host.clone(), endpoint.port),
     };
+    let local_name = tunnel.is_none() && ard_links::is_local_name(&host);
+    let discovered = (port == plan.main.port && host.eq_ignore_ascii_case(&plan.main.host))
+        .then_some(plan.discovery_hint)
+        .flatten();
     let options = ConnectionOptions {
         host,
         port,
@@ -342,26 +357,89 @@ fn open(
         DisplayMode::Shared
     };
     let force_reduced = plan.profile.reduced_color || tunnel.is_some();
-    ard_core::connect_with_quality_by_peer(options, cancel, display, |peer| {
+    let quality = |peer| {
         if apple_mode && (force_reduced || ard_links::prefers_reduced_color(peer)) {
             FrameQuality::ReducedColor
         } else {
             FrameQuality::FullColor
         }
-    })
-    .map(|session| (session, tunnel))
-    .map_err(|error| ConnectError {
-        message: connection_error(&error),
-        fallback: error.allows_address_fallback(),
-    })
+    };
+    let session = if local_name {
+        ard_core::connect_with_dialer_by_peer(
+            options,
+            cancel,
+            display,
+            quality,
+            |host, port, end, cancel| {
+                ard_links::connect_local(host, port, discovered, end, || cancel.is_cancelled())
+                    .map_err(ard_core::Error::Address)
+            },
+        )
+    } else {
+        ard_core::connect_with_quality_by_peer(options, cancel, display, quality)
+    };
+    session
+        .map(|session| (session, tunnel))
+        .map_err(|error| ConnectError {
+            message: connection_error(&error),
+            fallback: error.allows_address_fallback(),
+        })
 }
 
-fn resolve_local(plan: &Plan, endpoint: &Endpoint) -> String {
-    if let Some(known) = &plan.discovered_endpoint
-        && endpoint.host == plan.main.host
-        && endpoint.port == known.port
-    {
-        return known.host.clone();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_saved_profile_keeps_its_dns_name_and_requires_exact_discovery_endpoint() {
+        let profile: Profile = serde_json::from_str(
+            r#"{"host":"Fixture-Mini.LOCAL.","port":"5905","username":"test","remember":true}"#,
+        )
+        .unwrap();
+        let endpoint = endpoint(&profile).unwrap();
+        assert_eq!(
+            (&*endpoint.host, endpoint.port),
+            ("Fixture-Mini.LOCAL.", 5905)
+        );
+        assert!(profile.remember);
+        assert!(profile.fallback.is_empty());
+        let record = Discovered {
+            name: "Visible service title".into(),
+            hostname: "fixture-mini.local".into(),
+            host: "192.0.2.8".into(),
+            port: 5900,
+        };
+        let mut scan = vec![record];
+        assert_eq!(discovery_hint(&scan, &endpoint), None);
+        scan[0].port = 5905;
+        scan[0].hostname = "other-mini.local".into();
+        assert_eq!(discovery_hint(&scan, &endpoint), None);
+        scan[0].hostname = "fixture-mini.local".into();
+        assert_eq!(
+            discovery_hint(&scan, &endpoint),
+            Some("192.0.2.8".parse().unwrap())
+        );
     }
-    endpoint.host.clone()
+
+    #[test]
+    fn ssh_identity_and_ports_keep_configured_endpoints() {
+        let profile = Profile {
+            host: "fixture-mini.local".into(),
+            port: "5905".into(),
+            ssh: true,
+            ssh_host: "ssh-example.local".into(),
+            ssh_user: "test".into(),
+            ssh_port: "2223".into(),
+            ssh_identity: "fixture-key".into(),
+            ..Profile::default()
+        };
+        let config = ssh_config(&profile, &endpoint(&profile).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (&*config.host, config.port, config.rfb_port),
+            ("ssh-example.local", 2223, 5905)
+        );
+        assert_eq!(config.identity, Some(PathBuf::from("fixture-key")));
+    }
 }
