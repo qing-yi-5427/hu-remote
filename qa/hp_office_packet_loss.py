@@ -1,4 +1,4 @@
-"""Observe one or two local HEVC RTP gaps in an isolated virtual office session."""
+"""Observe local HEVC or H.264 RTP gaps in an isolated virtual office session."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -14,10 +14,14 @@ from mac_fixture import fixture_display_id, mac_native_fixture
 from studio_display import studio_release_hash, viewer, window_handle
 
 
-INSTALL = r"""(async (expectedDisplay, traceCommits) => {
+INSTALL = r"""(async (expectedDisplay, traceCommits, expectedCodec = 'hevc') => {
     const {default: ui} = await import('./noVNC/app/ui.js');
-    const {PAYLOAD_TYPE_HEVC} = await import('./ard/hp/offer-template.js');
+    const {PAYLOAD_TYPE_HEVC,PAYLOAD_TYPE_H264} = await import('./ard/hp/offer-template.js');
     const {VideoSink} = await import('./ard/hp/video-sink.js');
+    const avc = expectedCodec === 'h264';
+    const {extendSeq} = avc ? await import('./ard/hp/seq.js') : {};
+    const {hasAvcIdr} = avc ? await import('./ard/hp/native-avc.js') : {};
+    const expectedStripes = avc ? 1 : 4;
     const r = ui.rfb, session = r?._ardHp;
     const origin = performance.timeOrigin;
     const safe = () => {
@@ -37,8 +41,10 @@ INSTALL = r"""(async (expectedDisplay, traceCommits) => {
         sameEncryptedReadOnlyVirtualDisplay: !!safe(), state: session.state,
         reoffering: session.reoffering(), codec: session.video?.codec, stripes: session.video?.stripes,
         media: [session.video?.width, session.video?.height], fullPicture: !!session._sink?._fullShown,
-        renderer: session._sink?.stats?.renderer, decoder: session._sink?.stats?.decoder,
+        renderer: session._sink?.stats?.renderer ?? (avc && session._sink?._ctx ? 'Canvas 2D' : undefined),
+        decoder: session._sink?.stats?.decoder,
         commits: session._sink?.stats?.commits, videoPackets: session.stats.videoPackets,
+        ...(avc ? {assemblerSkipped: session._assembler?.stats.skipped} : {}),
         authFailures: session.stats.authFailures,
     });
     const stopDrop = () => {
@@ -49,6 +55,7 @@ INSTALL = r"""(async (expectedDisplay, traceCommits) => {
     const originalOffer = session._beginReoffer;
     const originalVideoFailure = session._streamingFail;
     const originalResizeDone = session._resizeDone;
+    const originalPicture = session._onPicture;
     const prototype = VideoSink.prototype;
     const present = prototype._present;
     const presented = prototype._picturePresented;
@@ -68,15 +75,92 @@ INSTALL = r"""(async (expectedDisplay, traceCommits) => {
             }
             return result;
         };
+    }
+    if (avc || traceCommits) {
         prototype._picturePresented = function (source, full, stripes) {
-            if (attempt && this === session._sink && attempt.acks.length < 3000) {
+            if (traceCommits && attempt && this === session._sink && attempt.acks.length < 3000) {
                 const queue = submitted.get(this);
                 const dons = queue?.[0]?.source === source ? queue.shift().dons : [];
                 attempt.acks.push([this === attempt.sink ? 'initial' : 'replacement',
                     source, stripes ?? [], performance.now(), dons]);
             }
+            if (avc && attempt?.drop && this === attempt.sink && this === session._sink && full && safe()) {
+                const restart = attempt.sameSinkIdr;
+                if (restart && restart.presentedAtMs == null && Number.isInteger(source) &&
+                    ((source - restart.frame) & 0xffff) < 0x8000) {
+                    restart.presentedAtMs = performance.now();
+                    restart.presentedSource = source;
+                }
+            }
             return presented.apply(this, arguments);
         };
+    }
+    if (avc) {
+        session._onPicture = function (picture) {
+            if (attempt?.drop && !attempt.sameSinkIdr && this._sink === attempt.sink && safe() &&
+                picture.codec === 'h264' && picture.key && picture.don > attempt.drop.absoluteDon &&
+                hasAvcIdr(picture.data)) {
+                attempt.sameSinkIdr = {don:picture.don, frame:picture.frame, atBrowserMs:performance.now(),
+                    presentedAtMs:null};
+            }
+            return originalPicture.apply(this, arguments);
+        };
+    }
+
+    function pSliceType(start) {
+        const rbsp = [];
+        let zeros = 0;
+        for (const byte of start.subarray((start[0] & 31) === 29 ? 4 : 2)) {
+            if (zeros === 2 && byte === 3) { zeros = 0; continue; }
+            rbsp.push(byte);
+            if (rbsp.length === 9) break;
+            zeros = byte === 0 ? zeros + 1 : 0;
+        }
+        let bit = 0;
+        const readBit = () => bit < rbsp.length * 8 ? (rbsp[bit >> 3] >> (7 - (bit++ & 7))) & 1 : null;
+        function golomb() {
+            let prefix = 0, marker;
+            while ((marker = readBit()) === 0) if (++prefix > 31) return null;
+            if (marker === null) return null;
+            let value = 1;
+            for (let i=0; i<prefix; i++) {
+                const next=readBit();
+                if (next === null) return null;
+                value = value * 2 + next;
+            }
+            return value - 1;
+        }
+        if (golomb() === null) return null;
+        const slice = golomb();
+        return slice === 0 || slice === 5 ? slice : null;
+    }
+
+    function h264MiddleP(assembler, rtp, stripe) {
+        const {payload, extension, seq}=rtp;
+        if (rtp.payloadType !== PAYLOAD_TYPE_H264 || rtp.marker || extension?.length !== 8 ||
+            !Number.isInteger(seq) || seq < 0 || seq > 0xffff || !(payload instanceof Uint8Array) ||
+            payload[0] & 0x80 || payload[1] !== 1) return null;
+        const fuKind=payload[0] & 31;
+        if (fuKind !== 28 && fuKind !== 29 || payload.length < (fuKind === 29 ? 5 : 3)) return null;
+        const count=(extension[4] << 8) | extension[5], frame=(extension[6] << 8) | extension[7];
+        if (count < 3 || count > 8192) return null;
+        const don=fuKind === 29 ? (payload[2] << 8) | payload[3] : frame;
+        const extendedSeq=extendSeq(assembler._avcSeq.get(stripe) ?? seq, seq);
+        for (const picture of assembler._pictures.values()) {
+            if (picture.data || picture.stripe !== stripe || picture.frame !== frame || picture.count !== count ||
+                (picture.don & 0xffff) !== don || picture.parts.has(extendedSeq)) continue;
+            for (let distance=1; distance < count; distance++) {
+                const part=picture.parts.get(extendedSeq-distance)?.fragment;
+                if (!part || (part[0] & 0xe0) !== (payload[0] & 0xe0) || (part[1] & 0x7f) !== 1) break;
+                if ((part[1] & 0x80) !== 0) {
+                    const sliceType=pSliceType(part);
+                    if (sliceType !== null) return {nalType:1, fuKind, sliceType, don, absoluteDon:picture.don,
+                        frame, packetCount:count, startSeq:(extendedSeq-distance) & 0xffff};
+                    break;
+                }
+            }
+        }
+        return null;
     }
     let failureReason = null;
     session._streamingFail = function (reason, ...rest) {
@@ -108,7 +192,7 @@ INSTALL = r"""(async (expectedDisplay, traceCommits) => {
             clearTimeout(delayed);
             const start = current(), assembler = session._assembler;
             if (!start.sameEncryptedReadOnlyVirtualDisplay || start.state !== 'streaming' ||
-                start.codec !== 'hevc' || start.stripes !== 4 || start.media.join('x') !== '3840x2160' ||
+                start.codec !== expectedCodec || start.stripes !== expectedStripes || start.media.join('x') !== '3840x2160' ||
                 !start.fullPicture || start.reoffering || !session._nativeMedia?._active ||
                 !assembler || assembler.diag.next === null || assembler.diag.stalled) return {start};
             attempt = {start, sink:session._sink, drop:null, offers:[], pictures:[], acks:[], armExpired:false,
@@ -117,7 +201,7 @@ INSTALL = r"""(async (expectedDisplay, traceCommits) => {
             const own = Object.hasOwn(assembler, 'push');
             assembler.push = function (rtp, ...args) {
                 if (!safe() || session.state !== 'streaming' || session.reoffering() ||
-                    session._assembler !== assembler || session.video.codec !== 'hevc') {
+                    session._assembler !== assembler || session.video.codec !== expectedCodec) {
                     attempt.scopeChangedBeforeDrop = !attempt.drop;
                     stopDrop();
                     return previous.call(this, rtp, ...args);
@@ -134,6 +218,16 @@ INSTALL = r"""(async (expectedDisplay, traceCommits) => {
                 }
                 const {payload, extension, ssrc, seq, timestamp, payloadType} = rtp;
                 const stripe = (ssrc - session.video.ssrc) >>> 0;
+                if (avc) {
+                    const fragment=stripe === 0 ? h264MiddleP(assembler, rtp, stripe) : null;
+                    if (fragment) {
+                        attempt.drop={...fragment, atBrowserMs:performance.now(), payloadType, stripe, ssrc, seq,
+                            timestamp, bytes:payload.length};
+                        stopDrop();
+                        return;
+                    }
+                    return previous.call(this, rtp, ...args);
+                }
                 // HEVC FU continuation of a trailing, non-IRAP VCL NAL unit.
                 // The assembler must already hold the preceding fragment of this picture.
                 if (payloadType === PAYLOAD_TYPE_HEVC && stripe < session.video.stripes &&
@@ -178,10 +272,11 @@ INSTALL = r"""(async (expectedDisplay, traceCommits) => {
         close() {
             clearTimeout(delayed);
             stopDrop();
-            if (traceCommits) {
+            if (avc || traceCommits) {
                 prototype._picturePresented = presented;
-                prototype._present = present;
             }
+            if (traceCommits) prototype._present = present;
+            if (avc) delete session._onPicture;
             delete session._beginReoffer;
             delete session._streamingFail;
             delete session._resizeDone;
@@ -228,12 +323,16 @@ def milliseconds(event):
 
 def analyze(capture, transition, clocks, timeout_s):
     events = capture['visibleCaptures']
+    avc = transition.get('start', {}).get('codec') == 'h264'
     result = {'automaticRecoveryOffers': sum(offer['automatic'] for offer in transition['offers']),
               'recoveryCodec': None, 'recoveryRenderer': None,
               'freshPicturesAfterRecovery': 0, 'recovered': False, 'timeout': False,
               'mixedStripeSamplesAcrossWindow': capture['mixedStripeSamples'],
               'unverifiedSamplesAcrossWindow': capture['unverifiedAfterStart'],
               'guardFailuresAcrossWindow': capture['officeGuard']['guardFailuresAfterStart']}
+    if avc:
+        result['reversedSourceIds'] = sum((b[3] - a[3]) % 65536 >= 32768 for a,b in zip(events, events[1:]))
+        result['postLossAuthFailures'] = transition['end']['authFailures']
     if not transition['drop']:
         result.update(mode='no-eligible-packet', timeout=transition['armExpired'])
         return result
@@ -270,13 +369,30 @@ def analyze(capture, transition, clocks, timeout_s):
         return result
     offers = transition['offers']
     ready = (transition.get('deliveredAtMs') or dropped_at) + high
+    if avc and (state['authFailures'] != transition['start']['authFailures'] or state['authFailures'] != 0):
+        result['mode'] = 'media-authentication-changed'
+        return result
+    if avc and (state['codec'] != 'h264' or state['stripes'] != 1):
+        result['mode'] = 'whole-h264-mode-lost'
+        return result
     if offers:
+        if avc and offers[0]['reason'] != 'stalled':
+            result['mode'] = 'inconclusive-reoffer-not-triggered-by-assembly-gap'
+            return result
         picture = next((picture for picture in transition['pictures']
                         if picture['generation'] == offers[-1]['generation']), None)
         if not picture or not transition['sinkChanged'] or state['reoffering']:
             result.update(mode='replacement-picture-timeout', timeout=True)
             return result
         ready = picture['atBrowserMs'] + high
+    elif avc:
+        restart = transition.get('sameSinkIdr')
+        result['sameSinkIdr'] = restart
+        if (not restart or restart.get('presentedAtMs') is None or transition['sinkChanged'] or
+                state.get('assemblerSkipped', 0) <= transition['start'].get('assemblerSkipped', 0)):
+            result.update(mode='same-sink-idr-recovery-not-observed', timeout=True)
+            return result
+        ready = restart['presentedAtMs'] + high
     after = [event for event in events if milliseconds(event) >= ready and advance(last_before, event)]
     repeated = capture.get('sameDrawCaptures', [])
     result['verifiedRepeatedOldIdDuringRecovery'] = sum(
@@ -292,11 +408,15 @@ def analyze(capture, transition, clocks, timeout_s):
     first = milliseconds(after[0])
     before_ms = milliseconds(last_before)
     codec = state['codec']
-    result.update(mode=f'{codec}-reoffer' if offers else 'same-sink-local-resume', recovered=True,
+    recovered_mode = f'{codec}-reoffer' if offers else 'same-sink-idr-resume' if avc else 'same-sink-local-resume'
+    result.update(mode=recovered_mode, recovered=True,
                   recoveryCodec=codec, recoveryRenderer=state.get('renderer'),
                   freshPicturesAfterRecovery=len(after), firstRecoveredSourceId=after[0][3],
                   lastPreLossSourceId=last_before[3], lastPreLossToRecoveredMs=round(first - before_ms, 3),
                   recoveryToWgcMsBounds=[round(first - drop_high, 3), round(first - drop_low, 3)])
+    if avc:
+        result['firstVerifiedPostRecoveryIds'] = [event[3] for event in after[:8]]
+        result['recoveryStripes'] = state['stripes']
     return result
 
 
@@ -312,7 +432,7 @@ def exercise_loss(dev, options, hwnd, nonce, trial):
             args = [2000, options.quiet_epoch_ms, options.drop_stripe, options.delay_ms]
             trial['arm'] = dev.js(f'qaOfficePacketLoss.arm(...{json.dumps(args)})')
             if 'offers' not in trial['arm']:
-                raise RuntimeError('The original 4K HEVC session could not be safely armed')
+                raise RuntimeError('The original 4K media session could not be safely armed')
             trial['capture'] = collect_probe(child, seconds)
         finally:
             if child.poll() is None:
@@ -370,23 +490,31 @@ def explain_mixed(trial):
 def run(options, report):
     if not options.probe.is_file():
         raise RuntimeError('The named-window nonce-capable WGC probe binary is unavailable')
+    expected_codec = 'h264' if options.h264 else 'hevc'
     report.update(executableSha256=studio_release_hash(options.exe), requestedLosses=options.losses,
                   windowsSessionState=session_state(), requestedNativeGpu=options.native_gpu,
                   requestedRecoveryTimeoutSeconds=options.timeout, pixelFormat=options.backend,
                   quietEpochMs=options.quiet_epoch_ms, requestedStripe=options.drop_stripe, delayedDeliveryMs=options.delay_ms,
-                  method='An admitted HEVC fragment is withheld at the assembler on an encrypted read-only virtual session. '
+                  method=f'An admitted {expected_codec.upper()} fragment is withheld at the assembler on an encrypted read-only virtual session. '
                          'A nonzero quietEpochMs suppresses subsequent video on that old stream only. '
                          'WGC samples the same window and nonce across all four stripes throughout recovery.',
                   losses=[])
-    with viewer('highperf', '4k', executable=options.exe, native_gpu=options.native_gpu, mute_audio=True) as (dev, pid):
+    with viewer('highperf', '4k', executable=options.exe, native_gpu=options.native_gpu, mute_audio=True,
+                codec='h264' if options.h264 else None) as (dev, pid):
         dev.js("window.ipc.postMessage('fullscreen')")
         report['start'] = wait_for(lambda: (state := dev.js(STATE)) and state['physicalViewport'] == [0, 0, 3840, 2160]
                                     and state['commits'] > 0 and state, 30, 'Fullscreen HP picture not ready')
-        validate(report['start'], options.native_gpu)
+        if options.h264:
+            state = report['start']
+            if (state['codec'] != 'h264' or state['stripes'] != 1 or state['media'] != [3840, 2160] or
+                    not state['nativePictureConfirmed'] or state['authFailures'] != 0):
+                raise RuntimeError('Expected a visible, authenticated 3840×2160 H.264 single-stripe session')
+        else:
+            validate(report['start'], options.native_gpu)
         display = fixture_display_id(dev)
         lifetime = 35 + options.losses * (options.timeout + 14)
         with mac_native_fixture(lifetime=lifetime, workload='office', dev=dev, passive_front=True,
-                                office_guard=True, no_office_animation=True) as fixture:
+                                office_guard=True, no_office_animation=True, display_link=options.h264) as fixture:
             report['isolationAudit'] = fixture.audit
             if fixture.audit['targetDisplay'] != display:
                 raise RuntimeError('The passive fixture and virtual display do not match')
@@ -402,7 +530,7 @@ def run(options, report):
                 raise RuntimeError('The isolated office motion was not authenticated before injection')
             if report['baseline']['mixedStripeSamples'] or report['baseline']['unverifiedAfterStart']:
                 raise RuntimeError('Baseline contains unverified or mixed output')
-            dev.js(f'({INSTALL})({display}, {json.dumps(options.decode_last_recovery)})')
+            dev.js(f'({INSTALL})({display}, {json.dumps(options.decode_last_recovery)}, {json.dumps(expected_codec)})')
             try:
                 for index in range(options.losses):
                     trial = {'number': index + 1}
@@ -441,6 +569,9 @@ def run(options, report):
                               all(loss['outcome']['recovered'] for loss in report['losses']))
     report['continuedHevcAll'] = report['recoveredAll'] and all(
         loss['outcome']['recoveryCodec'] == 'hevc' for loss in report['losses'])
+    if options.h264:
+        report['continuedH264All'] = report['recoveredAll'] and all(
+            loss['outcome']['recoveryCodec'] == 'h264' for loss in report['losses'])
     report['noMixedSamplesDuringCapture'] = all(not loss['outcome']['mixedStripeSamplesAcrossWindow']
                                                 for loss in report['losses'])
     report['allWindowsVerified'] = all(not (loss['outcome']['unverifiedSamplesAcrossWindow'] or
@@ -457,6 +588,7 @@ if __name__ == '__main__':
     parser.add_argument('--exe', type=Path, required=True)
     parser.add_argument('--probe', type=Path, default=Path('target/present-probe/release/hu-present-probe.exe'))
     parser.add_argument('--report', type=Path, required=True)
+    parser.add_argument('--h264', action='store_true', help='Exercise one authenticated P-slice loss on whole-screen H.264')
     parser.add_argument('--losses', type=int, choices=(1, 2), default=1)
     parser.add_argument('--drop-stripe', type=int, choices=range(4),
                         help='Select the same stripe in before-and-after comparisons')
@@ -473,6 +605,9 @@ if __name__ == '__main__':
     route.add_argument('--native-gpu', action='store_true')
     route.add_argument('--auto-gpu', dest='native_gpu', action='store_const', const='auto')
     args = parser.parse_args()
+    if args.h264 and (args.losses != 1 or args.drop_stripe not in (None, 0) or args.quiet_epoch_ms or
+                      args.delay_ms or args.decode_last_recovery):
+        parser.error('--h264 requires a single loss on stripe 0 and uses the standard same-session recovery check')
     if args.delay_ms and args.decode_last_recovery:
         parser.error('The delayed-packet control expects the same stream and has no replacement stream to decode')
     result = {}
@@ -483,7 +618,8 @@ if __name__ == '__main__':
     finally:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
-    raise SystemExit(0 if (result['recoveredAll'] and result['continuedHevcAll']
+    expected_codec_pass = 'continuedH264All' if args.h264 else 'continuedHevcAll'
+    raise SystemExit(0 if (result['recoveredAll'] and result[expected_codec_pass]
                            and result['noMixedSamplesDuringCapture'] and result['allWindowsVerified']
                            and (result['damagedPartialCommitObserved'] is False or
                                 not args.decode_last_recovery)) else 1)

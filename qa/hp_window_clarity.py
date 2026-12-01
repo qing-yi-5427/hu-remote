@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import ctypes
 import json
+import math
 from pathlib import Path
 import subprocess
 import time
@@ -24,6 +25,10 @@ SHAPE = [3840, 2100]
 IMAGE = [0, 2, *SHAPE]
 REFERENCE_HEVC_STRIDE = 528
 VIDEO_RENDERER = 'Video compositor'
+# The four full-height sRGB colors in VisualFixture.palette, left to right.
+FIXTURE_SRGB = ((.89, .14, .40), (.14, .82, .48), (.97, .70, .13), (.35, .17, .88))
+SWATCH_CENTERS = (3231, 3293, 3355, 3417)
+TEXT_POINTS = (9, 11, 13, 15)
 STATE = """Promise.all([import('./noVNC/app/ui.js'),import('./noVNC/core/util/browser.js')])
     .then(([{default:ui},{isTouchDevice,supportsCursorURIs}])=>{
     const r=ui.rfb, h=r?._ardHp, sink=h?._sink, renderer=sink?.stats.renderer;
@@ -54,7 +59,7 @@ STATE = """Promise.all([import('./noVNC/app/ui.js'),import('./noVNC/core/util/br
         dpr:devicePixelRatio, wideGamut:window.matchMedia('(color-gamut: p3)').matches,
         imagePhysical:[box.left,box.top,box.width,box.height].map(value=>value*devicePixelRatio),
         stride:sink._stripeHeight, renderer, decoder:sink.stats.decoder, video:videoState,
-        commits:sink.stats.commits, transport:sink._decoder?.transportStats,
+        commits:sink.stats.commits, mediaGeneration:h._reofferGen, transport:sink._decoder?.transportStats,
         nativeGate:{runtimeOptIn:window.perchDeskNativePresentation===true, windowsViewer:!!r._mirraWindowsViewer,
             sinkAllows:!!sink._allowGpu, isTouchDevice, supportsCursorURIs, maxTouchPoints:navigator.maxTouchPoints}};
 })"""
@@ -101,6 +106,62 @@ def capture_window(args, hwnd, pid, stride, nonce, reference, phase=None):
     if result.returncode:
         raise RuntimeError(result.stderr.decode('utf-8', 'replace').strip() or 'The scoped WGC read failed')
     return json.loads(result.stdout)
+
+
+def srgb8(code):
+    return math.floor(max(0, min(1, code)) * 255 + .5)
+
+
+def relative_linear_to_srgb8(linear):
+    linear = max(0, min(1, linear))
+    return srgb8(12.92 * linear if linear <= .0031308 else 1.055 * linear ** (1 / 2.4) - .055)
+
+
+def swatch_phase(sample):
+    edges = sample['seams']
+    rows = [edge['backingRow'] for edge in edges]
+    if (sample['matchingNonceRows'] != 2 or sample['physicalImage'] != IMAGE or
+            sample['clientPixels'] != [3840, 2160] or sample['dpr'] != 1.5 or
+            not sample['wideGamutMeasurable'] or rows != [REFERENCE_HEVC_STRIDE * n for n in (1, 2, 3)]):
+        raise RuntimeError('The FP16 sample did not confirm the fixture geometry or nonce')
+    if any([(patch['centerX'], patch['fixtureColor']) for patch in edge['patches'][:4]] !=
+           [(x, 'sRGB solid') for x in SWATCH_CENTERS] for edge in edges):
+        raise RuntimeError('The window did not report the four expected sRGB fixture columns')
+    glyphs = sample['glyphs']
+    if [glyph['macLogicalPoints'] for glyph in glyphs] != list(TEXT_POINTS) or any(
+            glyph['referenceStrokePixels'] < 1 for glyph in glyphs):
+        raise RuntimeError('The synthetic reference did not include the four expected sizes')
+    black, white = sample['referenceBlackLuma'], sample['referenceWhiteLuma']
+    if not math.isfinite(black) or not math.isfinite(white) or white <= black:
+        raise RuntimeError('The same-window FP16 black and white reference is invalid')
+    swatches = []
+    for index, nominal in enumerate(FIXTURE_SRGB):
+        expected = [srgb8(code) for code in nominal]
+        measured = [[relative_linear_to_srgb8(channel) for channel in edge['patches'][index][side]]
+                    for edge in edges for side in ('before', 'after')]
+        error = [[measured_code - target_code for measured_code, target_code in zip(rgb, expected)]
+                 for rgb in measured]
+        swatches.append({'centerX':SWATCH_CENTERS[index], 'referenceSrgb8':expected, 'windowSrgb8':measured,
+                         'signedError8bit':error, 'maxAbsError8bit':max(abs(v) for values in error for v in values)})
+    return {'fixturePhase':sample['fixturePhase'], 'clientPixels':sample['clientPixels'],
+            'physicalImage':sample['physicalImage'], 'dpr':sample['dpr'], 'matchingNonceRows':sample['matchingNonceRows'],
+            'captureAdapter':sample['captureAdapter'], 'referenceBlackScRgbLuma':black, 'fullWhiteScRgbLuma':white,
+            'maxRailErrorPixelsByRow':[edge['maxDecodedRailErrorPixels'] for edge in edges], 'glyphs':glyphs,
+            'swatches':swatches, 'maxAbsError8bit':max(row['maxAbsError8bit'] for row in swatches)}
+
+
+def swatch_difference(first, last):
+    by_color = []
+    for before, after in zip(first['swatches'], last['swatches']):
+        steps = [[new - old for old, new in zip(before_rgb, after_rgb)]
+                 for before_rgb,after_rgb in zip(before['windowSrgb8'], after['windowSrgb8'])]
+        by_color.append({'centerX':before['centerX'], 'signedDelta8bit':steps,
+                         'maxAbsDelta8bit':max(abs(v) for rgb in steps for v in rgb)})
+    return {'swatches':by_color, 'maxAbsSwatchDelta8bit':max(sample['maxAbsDelta8bit'] for sample in by_color),
+            'fullWhiteScRgbLumaDelta':round(last['fullWhiteScRgbLuma'] - first['fullWhiteScRgbLuma'], 5),
+            'glyphDeltas':[{'points':before['macLogicalPoints'], 'strokeF1Delta':round(after['strokeF1'] - before['strokeF1'], 5),
+                            'contrastDelta8bit':round(after['windowContrast8bit'] - before['windowContrast8bit'], 5)}
+                           for before,after in zip(first['glyphs'], last['glyphs'])]}
 
 
 def run(args, report):
@@ -165,6 +226,15 @@ def run(args, report):
                     raise RuntimeError('The guarded video route changed while the moving marker was sampled')
                 report['beforeStop'] = before_stop
                 fixture.seam_motion(False)
+                if args.srgb_swatches:
+                    report['immediateStaticWindow'] = capture_window(args, hwnd, pid, REFERENCE_HEVC_STRIDE,
+                                                                    nonce, reference, 'static')
+                    hold_started = time.monotonic()
+                    state = settled_geometry()
+                    if (not active_video(state) or state['video']['generation'] != before_stop['video']['generation'] or
+                            state['mediaGeneration'] != before_stop['mediaGeneration'] or not guarded_fixture(fixture) or
+                            fixture_display_id(dev) != display):
+                        raise RuntimeError('The H.264 video changed while sampling the first static surface')
 
             time.sleep(args.settle)
             state = settled_geometry()
@@ -195,6 +265,8 @@ def run(args, report):
                 if not covered:
                     raise RuntimeError('The opaque WebView test layer did not cover its viewport')
                 report['browserCanvasesCovered'] = True
+            if args.srgb_swatches:
+                report['observedStaticHoldSeconds'] = round(time.monotonic() - hold_started, 3)
             report['window'] = sampled = capture_window(
                 args, hwnd, pid, measurement_stride, nonce, reference, 'static' if args.h264_video else None)
             final = settled_geometry()
@@ -215,6 +287,23 @@ def run(args, report):
                 raise RuntimeError('The window readback did not match the exact synthetic geometry')
             if any(glyph['referenceStrokePixels'] == 0 for glyph in sampled['glyphs']):
                 raise RuntimeError('The synthetic glyph reference had no strokes')
+            if args.srgb_swatches:
+                if (final['mediaGeneration'] != before_stop['mediaGeneration'] or
+                        report['moving']['mediaGeneration'] != before_stop['mediaGeneration'] or
+                        report['moving']['video']['generation'] != before_stop['video']['generation'] or
+                        report['immediateStaticWindow']['fixturePhase'] != 'static'):
+                    raise RuntimeError('The verified moving and held windows did not use one H.264 media generation')
+                moving, first_static, held = (swatch_phase(report[key]) for key in
+                                              ('movingWindow', 'immediateStaticWindow', 'window'))
+                report['srgbSwatches'] = {
+                    'conversion':('FP16 linear scRGB, normalized with each sample’s measured fixture black and full white. '
+                                  'Clip relative channels to [0,1], apply the sRGB transfer function, then round 255×value to nearest code.'),
+                    'colorReference':'Nominal AppKit sRGB fixture colors in source coordinates.',
+                    'sampleOrder':[{'backingRow':row, 'side':side} for row in report['referenceSeamRows']
+                                   for side in ('above','below')],
+                    'moving':moving, 'firstStatic':first_static, 'heldStatic':held,
+                    'movingToHeldDelta':swatch_difference(moving, held), 'holdDelta':swatch_difference(first_static, held),
+                }
 
 
 def main():
@@ -231,11 +320,15 @@ def main():
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--cover-webview', action='store_true',
                         help='Cover all browser canvases before the guarded native layer measurement')
+    parser.add_argument('--srgb-swatches', action='store_true',
+                        help='Compare guarded moving and held H.264 swatches with the four AppKit sRGB references')
     args = parser.parse_args()
     if args.h264_video and args.cover_webview:
         parser.error('The H.264 video measurement requires the browser surface to stay visible')
+    if args.srgb_swatches and (not args.h264_video or args.capture_format != 'fp16'):
+        parser.error('--srgb-swatches requires --h264-video and --capture-format fp16')
     if args.settle is None:
-        args.settle = 2 if args.h264_video else 10
+        args.settle = 2 if args.h264_video and not args.srgb_swatches else 10
     if not args.probe.is_file():
         parser.error('Build the hu-window-clarity bin in qa/present-probe first')
     report = {}
