@@ -1,5 +1,5 @@
 // The planes stay in their original 8-bit form until compositing. Each
-// decoded stripe gets a texture layer so a later capture cannot change a
+// decoded stripe gets three adjacent layers so a later capture cannot change a
 // region before VideoSink commits it.
 const MAX_TEXTURE_BYTES = 128 * 1024 * 1024;
 const MAX_LAYERS = 24;
@@ -40,7 +40,7 @@ const FRAGMENT = `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2DArray;
-uniform sampler2DArray planeY, planeU, planeV;
+uniform sampler2DArray planes;
 uniform int pictureHeight, stride;
 uniform int layer[${MAX_STRIPES}];
 uniform bool convertGamut;
@@ -67,8 +67,10 @@ void main() {
         pixel = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
-    ivec3 coord = ivec3(int(gl_FragCoord.x), row - stripe * stride, source);
-    vec3 raw = vec3(texelFetch(planeY, coord, 0).r, texelFetch(planeU, coord, 0).r, texelFetch(planeV, coord, 0).r);
+    ivec3 coord = ivec3(int(gl_FragCoord.x), row - stripe * stride, 3 * source);
+    vec3 raw = vec3(texelFetch(planes, coord, 0).r,
+                    texelFetch(planes, coord + ivec3(0, 0, 1), 0).r,
+                    texelFetch(planes, coord + ivec3(0, 0, 2), 0).r);
     vec3 rgb = yuv * (raw - offset);
     if (convertGamut) rgb = toSrgb(gamut * toLinear(rgb));
     pixel = vec4(clamp(rgb, 0.0, 1.0), 1.0);
@@ -110,19 +112,19 @@ export class HevcPlanarRenderer {
         // is supplied at each validated composition.
         const rows = Math.min(height, Math.ceil(height / stripes / 64) * 64);
         const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-        const count = Math.min(MAX_LAYERS, gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS),
+        const count = Math.min(MAX_LAYERS, Math.floor(gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) / 3),
                                Math.floor(MAX_TEXTURE_BYTES / (3 * width * rows)));
         if (Math.max(width, height) > maxSize || count < stripes * 2) return null;
         const program = programFor(gl);
         if (!program) return null;
         const renderer = new HevcPlanarRenderer(canvas, gl, program, width, height, rows, stripes, count, colorSpace);
-        if (renderer.#textures.every(texture => texture !== null) && gl.getError() === gl.NO_ERROR) return renderer;
+        if (renderer.#texture && gl.getError() === gl.NO_ERROR) return renderer;
         renderer.close();
         return null;
     }
 
     #ownedFrames = new WeakMap();
-    #textures;
+    #texture;
     #closed = false;
     #stride = 0;
     #layers = new Int32Array(MAX_STRIPES);
@@ -142,18 +144,15 @@ export class HevcPlanarRenderer {
         gl.disable(gl.DITHER);
         gl.useProgram(program);
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-        this.#textures = ['planeY', 'planeU', 'planeV'].map((name, i) => {
-            const texture = gl.createTexture();
-            if (texture) {
-                gl.activeTexture(gl.TEXTURE0 + i);
-                gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
-                gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R8, width, rows, count);
-                gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-                gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-                gl.uniform1i(gl.getUniformLocation(program, name), i);
-            }
-            return texture;
-        });
+        this.#texture = gl.createTexture();
+        if (this.#texture) {
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.#texture);
+            gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R8, width, rows, 3 * count);
+            gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.uniform1i(gl.getUniformLocation(program, 'planes'), 0);
+        }
         const color = planarHevcColor(APPLE_P3, colorSpace);
         gl.uniform1i(gl.getUniformLocation(program, 'pictureHeight'), height);
         gl.uniform1i(gl.getUniformLocation(program, 'convertGamut'), Number(color.convertGamut));
@@ -172,19 +171,24 @@ export class HevcPlanarRenderer {
             !Array.isArray(planes) || planes.length !== 3 || !Array.isArray(strides) || strides.length !== 3 ||
             !planes.every((plane, i) => plane instanceof Uint8Array && Number.isInteger(strides[i]) &&
                 strides[i] >= width && plane.length >= (height - 1) * strides[i] + width)) return null;
-        const gl = this._gl;
         const layer = this._free.pop();
+        const first = planes[0];
+        const rowLength = strides[0];
+        const pitch = rowLength * height;
         try {
-            for (let i = 0; i < 3; i++) {
-                gl.activeTexture(gl.TEXTURE0 + i);
-                gl.pixelStorei(gl.UNPACK_ROW_LENGTH, strides[i]);
-                gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, this._width, height, 1, gl.RED, gl.UNSIGNED_BYTE, planes[i]);
+            if (planes[1].buffer === first.buffer && planes[2].buffer === first.buffer &&
+                strides[1] === rowLength && strides[2] === rowLength &&
+                planes[1].byteOffset === first.byteOffset + pitch &&
+                planes[2].byteOffset === first.byteOffset + 2 * pitch) {
+                // A single view over the existing bytes, including row padding.
+                const length = 2 * pitch + Math.min(pitch, planes[2].byteLength);
+                this.#upload(3 * layer, height, 3, new Uint8Array(first.buffer, first.byteOffset, length), rowLength);
+            } else {
+                for (let i = 0; i < 3; i++) this.#upload(3 * layer + i, height, 1, planes[i], strides[i]);
             }
         } catch (_) {
             this._free.push(layer);
             return null;
-        } finally {
-            gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
         }
         const owned = { layer, refs: 1 };
         const frame = Object.freeze({
@@ -196,6 +200,17 @@ export class HevcPlanarRenderer {
         });
         this.#ownedFrames.set(frame, owned);
         return frame;
+    }
+
+    #upload(layer, height, depth, bytes, rowLength) {
+        const gl = this._gl;
+        const padded = rowLength !== this._width;
+        if (padded) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, rowLength);
+        try {
+            gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, this._width, height, depth, gl.RED, gl.UNSIGNED_BYTE, bytes);
+        } finally {
+            if (padded) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+        }
     }
 
     #release(owned) {
@@ -236,7 +251,7 @@ export class HevcPlanarRenderer {
         this.#closed = true;
         this._canvas.removeEventListener('webglcontextlost', this._contextLost);
         this._gl.deleteProgram(this._program);
-        this.#textures.forEach(texture => texture && this._gl.deleteTexture(texture));
+        if (this.#texture) this._gl.deleteTexture(this.#texture);
         this._active.fill(null);
         this.#ownedFrames = new WeakMap();
     }

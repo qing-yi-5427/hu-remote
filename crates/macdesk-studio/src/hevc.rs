@@ -1,14 +1,18 @@
 //! Local NVDEC relay for one Annex B HEVC 8-bit 4:4:4 stream per socket.
 //!
-//! After `ready`, input is [f64 BE DON][access unit]. Output is
+//! After `ready`, input is [f64 BE DON][access unit]. A signed DON of
+//! -(DON + 1) requests decoding without transferring that picture's pixels.
+//! Output is
 //! [f64 BE DON][u16 BE width][u16 BE height][primaries, transfer, matrix,
 //! fullRange][Y][U][V]. Planes are tightly packed at visible dimensions.
-//! Nine bytes (DON and zero) acknowledge buffered input. Eight bytes mark
-//! an undisplayed DON at end of stream. Text `drain` ends with `drained`.
+//! Nine bytes (nonnegative DON and zero) acknowledge buffered input. DON
+//! and one mark a reference-only picture completed by the parser. Eight
+//! bytes mark an undisplayed DON at end of stream. Text `drain` ends with
+//! `drained`.
 //! Shared WebView2 slots are negotiated separately on the same socket.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, btree_map::Entry},
     ffi::{OsString, c_int, c_uint, c_void},
     mem::MaybeUninit,
     os::windows::ffi::OsStringExt,
@@ -205,6 +209,32 @@ impl Geometry {
             height: (area.bottom - area.top) as u16,
         })
     }
+
+    fn copy_regions(
+        self,
+        output: &mut [MaybeUninit<u8>],
+    ) -> impl Iterator<Item = (usize, usize, &mut [MaybeUninit<u8>])> {
+        let height = usize::from(self.height);
+        // Y, U and V have equal pitch and coded height. A horizontal crop
+        // applies the same byte offset on every row, even across plane edges.
+        let rows = if self.top == 0 && height == self.coded_height as usize {
+            3 * height
+        } else {
+            height
+        };
+        output
+            .chunks_exact_mut(usize::from(self.width) * rows)
+            .enumerate()
+            .map(move |(plane, target)| {
+                (plane * self.coded_height as usize + self.top, rows, target)
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PictureOutput {
+    Pixels,
+    ReferenceOnly,
 }
 
 struct Flow {
@@ -215,7 +245,7 @@ struct Flow {
     surface_count: c_int,
     color: [u8; 4],
     colors: [Option<[u8; 4]>; SURFACES],
-    pending: BTreeSet<i64>,
+    pending: BTreeMap<i64, PictureOutput>,
     output: mpsc::Sender<Message>,
     callback_error: Option<&'static str>,
     shared: Option<Arc<Peer>>,
@@ -311,8 +341,22 @@ impl Flow {
         let color = self.colors[index]
             .take()
             .ok_or("missing NVDEC picture color")?;
-        if !self.pending.remove(&info.timestamp) {
-            return Err("unknown NVDEC picture timestamp");
+        let output = self
+            .pending
+            .remove(&info.timestamp)
+            .ok_or("unknown NVDEC picture timestamp")?;
+        if output == PictureOutput::ReferenceOnly {
+            // A concealed reference can corrupt later pictures. Map to
+            // synchronize its decode and check the status, then omit bytes.
+            Self::read_surface(
+                self.driver,
+                self.decoder,
+                info.picture_index,
+                geometry,
+                None,
+            )?;
+            self.send(receipt(info.timestamp, Receipt::ReferenceOnly))?;
+            return Ok(1);
         }
         let width = usize::from(geometry.width);
         let height = usize::from(geometry.height);
@@ -338,38 +382,13 @@ impl Flow {
             &mut reply.spare_capacity_mut()[..pixels]
         };
 
-        // SAFETY: CUVIDPROCPARAMS is POD and all unused fields must be zero.
-        let mut params: CUVIDPROCPARAMS = unsafe { std::mem::zeroed() };
-        params.progressive_frame = 1;
-        let (mut device_pointer, mut pitch) = (0, 0);
-        // SAFETY: The index is a valid decoded surface, and all output
-        // pointers remain alive for the synchronous map call.
-        check(
-            unsafe {
-                (self.driver.map)(
-                    self.decoder,
-                    info.picture_index,
-                    &mut device_pointer,
-                    &mut pitch,
-                    &mut params,
-                )
-            },
-            "NVDEC map",
-        )?;
-        let copied = Self::copy_frame(
+        Self::read_surface(
             self.driver,
             self.decoder,
             info.picture_index,
             geometry,
-            device_pointer,
-            pitch as usize,
-            target,
-        );
-        // SAFETY: Mapping succeeded; release that exact surface regardless of
-        // copy/decoder status before publishing the frame to the socket.
-        let unmapped = unsafe { (self.driver.unmap)(self.decoder, device_pointer) };
-        copied?;
-        check(unmapped, "NVDEC unmap")?;
+            Some(target),
+        )?;
         if let Some(lease) = lease {
             if !self
                 .shared
@@ -379,7 +398,7 @@ impl Flow {
                 return Err("NVDEC shared slot closed");
             }
         } else {
-            // SAFETY: The synchronous CUDA copies just filled every pixel of
+            // SAFETY: The synchronous CUDA transfer filled every pixel of
             // the three planes in the reserved spare capacity.
             unsafe { reply.set_len(length) };
         }
@@ -387,33 +406,63 @@ impl Flow {
         Ok(1)
     }
 
-    fn copy_frame(
+    fn read_surface(
         driver: &Driver,
         decoder: CUvideodecoder,
         index: c_int,
+        geometry: Geometry,
+        target: Option<&mut [MaybeUninit<u8>]>,
+    ) -> Report<()> {
+        // SAFETY: CUVIDPROCPARAMS is POD and all unused fields must be zero.
+        let mut params: CUVIDPROCPARAMS = unsafe { std::mem::zeroed() };
+        params.progressive_frame = 1;
+        let (mut device, mut pitch) = (0, 0);
+        // SAFETY: The display callback owns this valid surface index until
+        // unmap. The pointers remain alive for the synchronous map call.
+        check(
+            unsafe { (driver.map)(decoder, index, &mut device, &mut pitch, &mut params) },
+            "NVDEC map",
+        )?;
+        let result = (|| {
+            // SAFETY: The driver-written POD status may be zeroed. Mapping
+            // synchronized decode completion before we query its result.
+            let mut status: CUVIDGETDECODESTATUS = unsafe { std::mem::zeroed() };
+            check(
+                unsafe { (driver.status)(decoder, index, &mut status) },
+                "NVDEC decode status",
+            )?;
+            if status.decodeStatus != cuvidDecodeStatus::SUCCESS
+                || device == 0
+                || pitch < geometry.coded_width
+            {
+                return Err("NVDEC rejected or concealed a picture");
+            }
+            if let Some(target) = target {
+                Self::copy_frame(driver, geometry, device, pitch as usize, target)?;
+            }
+            Ok(())
+        })();
+        // SAFETY: Always release the exact mapping, even on status/copy error.
+        let unmapped = unsafe { (driver.unmap)(decoder, device) };
+        result?;
+        check(unmapped, "NVDEC unmap")
+    }
+
+    fn copy_frame(
+        driver: &Driver,
         geometry: Geometry,
         device: u64,
         pitch: usize,
         output: &mut [MaybeUninit<u8>],
     ) -> Report<()> {
-        // SAFETY: All fields of this driver-written POD struct may be zeroed.
-        let mut status: CUVIDGETDECODESTATUS = unsafe { std::mem::zeroed() };
-        // SAFETY: This surface has been mapped and remains owned by the decoder.
-        check(
-            unsafe { (driver.status)(decoder, index, &mut status) },
-            "NVDEC decode status",
-        )?;
-        if status.decodeStatus != cuvidDecodeStatus::SUCCESS
-            || device == 0
-            || pitch < geometry.coded_width as usize
-        {
-            return Err("NVDEC rejected or concealed a picture");
+        let width = usize::from(geometry.width);
+        if output.len() != 3 * width * usize::from(geometry.height) {
+            return Err("invalid NVDEC transfer size");
         }
-        let (width, height) = (usize::from(geometry.width), usize::from(geometry.height));
-        for (plane, target) in output.chunks_exact_mut(width * height).enumerate() {
+        for (source_row, rows, target) in geometry.copy_regions(output) {
             let copy = CUDA_MEMCPY2D_st {
                 srcXInBytes: geometry.left,
-                srcY: plane * geometry.coded_height as usize + geometry.top,
+                srcY: source_row,
                 srcMemoryType: CUmemorytype::CU_MEMORYTYPE_DEVICE,
                 srcHost: ptr::null(),
                 srcDevice: device,
@@ -427,7 +476,7 @@ impl Flow {
                 dstArray: ptr::null_mut(),
                 dstPitch: width,
                 WidthInBytes: width,
-                Height: height,
+                Height: rows,
             };
             // SAFETY: NVDEC YUV444 stores Y, U and V with equal pitch and
             // surface height. Geometry bounds the source crop and target.
@@ -511,7 +560,7 @@ impl Decoder {
                 surface_count: 0,
                 color: [2, 2, 2, 0],
                 colors: [None; SURFACES],
-                pending: BTreeSet::new(),
+                pending: BTreeMap::new(),
                 output,
                 callback_error: None,
                 shared,
@@ -539,10 +588,14 @@ impl Decoder {
     }
 
     fn submit(&mut self, input: &[u8]) -> Report<()> {
-        let (token, data) = request(input)?;
-        if self.flow.pending.len() >= MAX_PENDING || !self.flow.pending.insert(token) {
+        let (token, output, data) = request(input)?;
+        if self.flow.pending.len() >= MAX_PENDING {
             return Err("NVDEC input queue or timestamp");
         }
+        let Entry::Vacant(entry) = self.flow.pending.entry(token) else {
+            return Err("NVDEC input queue or timestamp");
+        };
+        entry.insert(output);
         let mut packet = CUVIDSOURCEDATAPACKET {
             flags: CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE,
             payload_size: data.len() as u32,
@@ -550,10 +603,8 @@ impl Decoder {
             timestamp: token,
         };
         self.parse(&mut packet)?;
-        if self.flow.pending.contains(&token) {
-            let mut ack = timestamp(token).to_vec();
-            ack.push(0);
-            self.flow.send(Message::Binary(ack.into()))?;
+        if self.flow.pending.contains_key(&token) {
+            self.flow.send(receipt(token, Receipt::Buffered))?;
         }
         Ok(())
     }
@@ -566,7 +617,7 @@ impl Decoder {
             timestamp: 0,
         };
         self.parse(&mut packet)?;
-        for token in &self.flow.pending {
+        for token in self.flow.pending.keys() {
             self.flow
                 .send(Message::Binary(timestamp(*token).to_vec().into()))?;
         }
@@ -599,22 +650,38 @@ impl Drop for Decoder {
     }
 }
 
-fn request(input: &[u8]) -> Report<(i64, &[u8])> {
+fn request(input: &[u8]) -> Report<(i64, PictureOutput, &[u8])> {
     let (header, data) = input
         .split_first_chunk::<8>()
         .ok_or("invalid NVDEC request")?;
-    let don = f64::from_be_bytes(*header);
+    let wire_don = f64::from_be_bytes(*header);
+    let (don, output) = if wire_don < 0.0 {
+        (-wire_don - 1.0, PictureOutput::ReferenceOnly)
+    } else {
+        (wire_don, PictureOutput::Pixels)
+    };
     if !(0.0..=MAX_TIMESTAMP).contains(&don)
-        || don.fract() != 0.0
+        || wire_don.fract() != 0.0
         || !data.starts_with(&[0, 0, 0, 1]) && !data.starts_with(&[0, 0, 1])
     {
         return Err("invalid NVDEC timestamp or Annex B access unit");
     }
-    Ok((don as i64 + 1, data))
+    Ok((don as i64 + 1, output, data))
 }
 
 fn timestamp(token: i64) -> [u8; 8] {
     ((token - 1) as f64).to_be_bytes()
+}
+
+enum Receipt {
+    Buffered = 0,
+    ReferenceOnly = 1,
+}
+
+fn receipt(token: i64, kind: Receipt) -> Message {
+    let mut bytes = timestamp(token).to_vec();
+    bytes.push(kind as u8);
+    Message::Binary(bytes.into())
 }
 
 fn run(
@@ -701,5 +768,116 @@ pub async fn serve(socket: WebSocket, shared: Option<Arc<Peer>>) {
     }
     if let Some(peer) = shared {
         peer.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AU: [u8; 5] = [0, 0, 0, 1, 0x02];
+
+    #[test]
+    fn full_height_i444_combines_planes_even_with_horizontal_crop() {
+        let geometry = Geometry {
+            coded_width: 3840,
+            coded_height: 544,
+            left: 2,
+            top: 0,
+            width: 3836,
+            height: 544,
+        };
+        let mut output = vec![MaybeUninit::uninit(); 3 * 3836 * 544];
+        let mut copies = geometry.copy_regions(&mut output);
+        let (start, rows, target) = copies.next().unwrap();
+        assert_eq!((start, rows, target.len()), (0, 1632, 3836 * 1632));
+        assert!(copies.next().is_none());
+    }
+
+    #[test]
+    fn vertical_crops_keep_coded_plane_gaps_out_of_the_packed_result() {
+        let pitch = 8;
+        let source: Vec<u8> = (0..96).collect();
+        for top in [0, 1, 2] {
+            let geometry = Geometry {
+                coded_width: 6,
+                coded_height: 4,
+                left: 1,
+                top,
+                width: 4,
+                height: 2,
+            };
+            let mut output = [MaybeUninit::uninit(); 24];
+            let mut simulated = Vec::new();
+            for (first, rows, target) in geometry.copy_regions(&mut output) {
+                assert_eq!((rows, target.len()), (2, 8));
+                for row in first..first + rows {
+                    let offset = row * pitch + geometry.left;
+                    simulated.extend_from_slice(&source[offset..offset + 4]);
+                }
+            }
+            let expected: Vec<u8> = [1, 9, 33, 41, 65, 73]
+                .into_iter()
+                .flat_map(|start| (start + top as u8 * 8)..(start + top as u8 * 8 + 4))
+                .collect();
+            assert_eq!(simulated, expected);
+        }
+    }
+
+    fn packet(wire_don: f64) -> [u8; 13] {
+        let mut packet = [0; 13];
+        packet[..8].copy_from_slice(&wire_don.to_be_bytes());
+        packet[8..].copy_from_slice(&AU);
+        packet
+    }
+
+    #[test]
+    fn signed_requests_keep_the_same_positive_parser_token() {
+        for don in [0.0, 7.0, MAX_TIMESTAMP] {
+            let token = don as i64 + 1;
+            assert_eq!(
+                request(&packet(don)),
+                Ok((token, PictureOutput::Pixels, &AU[..]))
+            );
+            assert_eq!(
+                request(&packet(-(don + 1.0))),
+                Ok((token, PictureOutput::ReferenceOnly, &AU[..]))
+            );
+        }
+        assert_eq!(
+            request(&packet(-0.0)),
+            Ok((1, PictureOutput::Pixels, &AU[..]))
+        );
+    }
+
+    #[test]
+    fn reference_only_requests_obey_existing_annex_b_and_don_bounds() {
+        for invalid in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1.5,
+            -0.5,
+            -1.5,
+            MAX_TIMESTAMP + 1.0,
+            -(MAX_TIMESTAMP + 3.0),
+        ] {
+            assert!(request(&packet(invalid)).is_err(), "accepted {invalid}");
+        }
+        let mut invalid = packet(-1.0);
+        invalid[11] = 0;
+        assert!(request(&invalid).is_err());
+    }
+
+    #[test]
+    fn buffered_and_reference_only_responses_have_distinct_status_bytes() {
+        for (kind, code) in [(Receipt::Buffered, 0), (Receipt::ReferenceOnly, 1)] {
+            let Message::Binary(data) = receipt(8, kind) else {
+                panic!("invalid receipt type");
+            };
+            assert_eq!(&data[..8], &7.0_f64.to_be_bytes());
+            assert_eq!(&data[8..], &[code]);
+        }
+        assert_eq!(timestamp(8), 7.0_f64.to_be_bytes());
     }
 }

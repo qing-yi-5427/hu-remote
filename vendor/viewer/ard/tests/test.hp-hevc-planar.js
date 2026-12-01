@@ -24,7 +24,7 @@ it('maps the verified full-range P3 profile and defers other tags to VideoFrame'
     }
 });
 
-function graphics(maxLayers = 24) {
+function graphics(maxLayers = 256) {
     const uploads = [], commits = [], textures = [], calls = [];
     let activeUnit, layerMap, rowLength = 0;
     const gl = {
@@ -43,8 +43,10 @@ function graphics(maxLayers = 24) {
         uniform1iv(name, value) { if (name === 'layer[0]') layerMap = [...value]; },
         texStorage3D(_target, _levels, _format, width, height, count) { textures.push([width, height, count]); },
         pixelStorei(field, value) { if (field === this.UNPACK_ROW_LENGTH) rowLength = value; },
-        texSubImage3D(_target, _level, _x, _y, layer, width, height, _depth, _format, _type, plane) {
-            uploads.push({ plane: activeUnit, layer, width, height, rowLength, firstByte: plane[0] });
+        texSubImage3D(_target, _level, _x, _y, layer, width, height, depth, _format, _type, bytes) {
+            const pitch = rowLength || width;
+            const rows = Array.from({ length: depth * height }, (_, i) => [...bytes.subarray(i * pitch, i * pitch + width)]);
+            uploads.push({ unit: activeUnit, layer, width, height, depth, rowLength, bytes, rows });
         },
         drawArrays() { commits.push(layerMap); },
     };
@@ -55,9 +57,17 @@ function graphics(maxLayers = 24) {
     return { canvas, uploads, commits, textures, calls };
 }
 
-function raw(timestamp, luma, { width = 4, height = 2, stride = width, colorSpace = P3 } = {}) {
+function raw(timestamp, luma, { width = 4, height = 2, stride = width, colorSpace = P3, contiguous = true } = {}) {
+    const pitch = stride * height;
+    const byteOffset = 19; // A shared slot or WS message does not need to start at byte zero.
+    const packed = new Uint8Array(byteOffset + 3 * pitch + 13);
+    const planes = [luma, 109, 147].map((value, i) => {
+        const start = byteOffset + i * pitch;
+        const plane = contiguous ? packed.subarray(start, start + pitch) : new Uint8Array(pitch);
+        return plane.fill(value);
+    });
     return { timestamp, width, height, colorSpace, strides: [stride, stride, stride],
-        planes: [luma, 128, 128].map(value => new Uint8Array(stride * height).fill(value)) };
+        planes };
 }
 
 it('isolates interleaved captures and keeps unchanged tiles resident across sparse commits', () => {
@@ -65,7 +75,7 @@ it('isolates interleaved captures and keeps unchanged tiles resident across spar
     const renderer = HevcPlanarRenderer.create(canvas, { width: 4, height: 7 });
     ok(renderer);
     deepStrictEqual(calls, [['webgl2', true], 'getError']);
-    deepStrictEqual(textures, [[4, 7, 24], [4, 7, 24], [4, 7, 24]]);
+    deepStrictEqual(textures, [[4, 7, 72]]);
     try {
         const firstTop = renderer.stage(raw(1, 60));
         const newerTop = renderer.stage(raw(5, 180));
@@ -78,7 +88,8 @@ it('isolates interleaved captures and keeps unchanged tiles resident across spar
         strictEqual(renderer.render([{ stripe: 0, frame: newerTop }], 2), true);
         newerTop.close();
         deepStrictEqual(commits, [[0, 2, 3, 4], [1, 2, 3, 4]]);
-        strictEqual(uploads.length, 15, 'only five staged stripes touched the three planes');
+        deepStrictEqual(uploads.map(({ unit, layer, depth, rowLength }) => [unit, layer, depth, rowLength]),
+                        [[0, 0, 3, 0], [0, 3, 3, 0], [0, 6, 3, 0], [0, 9, 3, 0], [0, 12, 3, 0]]);
         const duplicateClose = renderer.stage(raw(6, 200));
         duplicateClose.close();
         duplicateClose.close();
@@ -92,11 +103,23 @@ it('honors pitch and limits output to the negotiated width and visible bottom', 
     const { canvas, uploads, commits } = graphics();
     const renderer = HevcPlanarRenderer.create(canvas, { width: 4, height: 7, colorSpace: 'display-p3' });
     try {
-        const tail = renderer.stage(raw(1, 90, { width: 6, height: 1, stride: 8 }));
-        deepStrictEqual(tail.visibleRect, { x: 0, y: 0, width: 6, height: 1 });
-        deepStrictEqual(uploads.map(({ width, height, rowLength }) => [width, height, rowLength]),
-                        [[4, 1, 8], [4, 1, 8], [4, 1, 8]]);
-        strictEqual(renderer.render([{ stripe: 0, frame: tail }], 2), false);
+        const source = raw(1, 90, { width: 6, height: 2, stride: 8 });
+        for (const plane of source.planes) {
+            plane.fill(0, 4, 8);
+            plane[8]++;
+            plane.fill(0, 12, 16);
+        }
+        source.planes[2] = source.planes[2].subarray(0, 14); // Optional padding at the very end.
+        const tail = renderer.stage(source);
+        deepStrictEqual(tail.visibleRect, { x: 0, y: 0, width: 6, height: 2 });
+        strictEqual(uploads.length, 1);
+        const [{ bytes, width, height, rowLength, rows }] = uploads;
+        strictEqual(bytes.buffer, source.planes[0].buffer, 'the upload must reuse the decoder buffer');
+        strictEqual(bytes.byteOffset, source.planes[0].byteOffset);
+        strictEqual(bytes.byteLength, 46);
+        deepStrictEqual([width, height, rowLength], [4, 2, 8]);
+        deepStrictEqual(rows, [[90, 90, 90, 90], [91, 90, 90, 90], [109, 109, 109, 109], [110, 109, 109, 109],
+                              [147, 147, 147, 147], [148, 147, 147, 147]]);
         strictEqual(renderer.render([{ stripe: 3, frame: tail }], 2), true);
         deepStrictEqual(commits, [[-1, -1, -1, 0]]);
         tail.close();
@@ -105,13 +128,35 @@ it('honors pitch and limits output to the negotiated width and visible bottom', 
         strictEqual(renderer.stage(broken), null);
         strictEqual(renderer.stage(raw(3, 100, { colorSpace: { ...P3, matrix: 'rgb' } })), null);
         strictEqual(renderer.stage(raw(4, 100, { colorSpace: LIMITED })), null);
-        strictEqual(uploads.length, 3);
+        strictEqual(uploads.length, 1);
+        const next = renderer.stage(raw(5, 100));
+        strictEqual(uploads[1].rowLength, 0);
+        next.close();
+    } finally { renderer.close(); }
+});
+
+it('uploads separated planes and different pitches to the same consecutive texture layers', () => {
+    const { canvas, uploads } = graphics();
+    const renderer = HevcPlanarRenderer.create(canvas, { width: 4, height: 7 });
+    try {
+        const picture = raw(1, 90, { contiguous: false });
+        picture.strides = [4, 5, 6];
+        picture.planes[1] = Uint8Array.from([9, 8, 7, 6, 0, 1, 2, 3, 4]);
+        picture.planes[2] = Uint8Array.from([1, 2, 3, 4, 0, 0, 9, 8, 7, 6]);
+        const staged = renderer.stage(picture);
+        ok(staged);
+        deepStrictEqual(uploads.map(({ layer, depth, rowLength }) => [layer, depth, rowLength]),
+                        [[0, 1, 0], [1, 1, 5], [2, 1, 6]]);
+        deepStrictEqual(uploads[1].rows, [[9, 8, 7, 6], [1, 2, 3, 4]]);
+        deepStrictEqual(uploads[2].rows, [[1, 2, 3, 4], [9, 8, 7, 6]]);
+        staged.close();
     } finally { renderer.close(); }
 });
 
 it('releases unused staging layers and returns null when the layer budget is exhausted', () => {
-    const { canvas } = graphics(8);
+    const { canvas, textures } = graphics(25);
     const renderer = HevcPlanarRenderer.create(canvas, { width: 4, height: 7 });
+    deepStrictEqual(textures, [[4, 7, 24]]);
     try {
         const frames = Array.from({ length: 8 }, (_, i) => renderer.stage(raw(i, 10)));
         ok(frames.every(Boolean));
@@ -120,4 +165,14 @@ it('releases unused staging layers and returns null when the layer budget is exh
         ok(renderer.stage(raw(10, 10)));
     } finally { renderer.close(); }
     strictEqual(renderer.stage(raw(11, 10)), null);
+});
+
+it('rejects a texture budget too small for two captures', () => {
+    strictEqual(HevcPlanarRenderer.create(graphics(23).canvas, { width: 4, height: 7 }), null);
+    strictEqual(HevcPlanarRenderer.create(graphics().canvas, { width: 8192, height: 8192 }), null);
+    const { canvas, textures } = graphics();
+    const renderer = HevcPlanarRenderer.create(canvas, { width: 3840, height: 2160 });
+    try {
+        deepStrictEqual(textures, [[3840, 576, 60]]);
+    } finally { renderer.close(); }
 });

@@ -142,6 +142,39 @@ it('presents owned GPU stripes together and holds the last picture when staging 
     }
 });
 
+it('catches up only to a complete newer desktop and preserves the old picture until both stripes arrive', t => {
+    const { sink, drawnRows, enqueue } = raster(t, 4, 4, 2);
+    const marked = [];
+    const delayed = {processingQueueSize: 30, transportStats: {oldestQueuedAgeMs: 125},
+        omitDisplay(dons) { marked.push(...dons); return new Set(dons); }};
+    const stripe = (don, y) => decoded(don, 4, y, 2, 2);
+    try {
+        enqueue(0, 0, 0); enqueue(1, 1, 0);
+        sink._paint(stripe(0, 0)); sink._paint(stripe(1, 2));
+        enqueue(2, 0, 1); enqueue(3, 1, 1);
+        enqueue(4, 0, 2);
+        sink._catchUpHevc(delayed, 2);
+        deepStrictEqual(marked, []);
+        enqueue(5, 1, 2);
+        delayed.transportStats.oldestQueuedAgeMs = 12;
+        sink._catchUpHevc(delayed, 2);
+        deepStrictEqual(marked, []);
+        delayed.transportStats.oldestQueuedAgeMs = 125;
+        sink._catchUpHevc(delayed, 2);
+        deepStrictEqual(marked, [2, 3]);
+        // An already sent obsolete stripe may still deliver its pixels.
+        const old = stripe(2, 10);
+        sink._paint(old);
+        strictEqual(old.closed, 1);
+        sink._paint(stripe(4, 20));
+        deepStrictEqual(drawnRows, [0, 1, 2, 3]);
+        sink._paint(stripe(5, 22));
+        deepStrictEqual(drawnRows, [20, 21, 22, 23]);
+        strictEqual(sink.stats.commits, 2);
+        strictEqual(sink._catchUpSource, null);
+    } finally { sink.close(); }
+});
+
 function avcPush(sink, don, stripe, frame, data, key = true) {
     sink.push({ don, stripe, frame, key, data: Buffer.from(data, 'hex'), codec: 'h264' });
 }

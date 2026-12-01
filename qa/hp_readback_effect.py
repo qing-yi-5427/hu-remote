@@ -30,7 +30,8 @@ INSTALL = """(async () => {
         const { decoded, submitted, dropped, stripeSets, commits, paintedRefreshes } = sink.stats;
         const {pictures, videoPackets, videoBytes, authFailures} = session.stats;
         return {timeMs: performance.now(), pictures, videoPackets, videoBytes, authFailures,
-            submitted, dropped, decoded, stripeSets, commits, paintedRefreshes};
+            submitted, dropped, decoded, stripeSets, commits, paintedRefreshes,
+            referenceOnly:sink.stats.referenceOnly||0, catchUps:sink.stats.catchUps||0};
     }
 
     function fixtureRowsVisible() {
@@ -129,7 +130,7 @@ INSTALL = """(async () => {
 })()"""
 
 COUNTERS = ('pictures', 'videoPackets', 'videoBytes', 'authFailures', 'submitted', 'dropped',
-            'decoded', 'stripeSets', 'commits', 'paintedRefreshes')
+            'decoded', 'stripeSets', 'commits', 'paintedRefreshes', 'referenceOnly', 'catchUps')
 
 
 def source_cadence(start, end, scheduler):
@@ -218,7 +219,7 @@ def observe_session(dev, report):
 
 
 def run(executable, seconds, codec=None, stripes=None, report=None, trace_packets=False, feedback_ab=False,
-        *, display_link=False, expect_codec=None):
+        *, display_link=False, expect_codec=None, recover_under_motion=False, uninterrupted=False):
     if report is None:
         report = {}
     scheduler = 'display-link' if display_link else 'timer'
@@ -227,7 +228,8 @@ def run(executable, seconds, codec=None, stripes=None, report=None, trace_packet
     report.update({'buildSha256':studio_release_hash(executable), 'clipboardSync':False, 'requestedCodec':codec or 'auto',
               'expectedCodec':expected_codec, 'expectedStripes':stripes,
               'sourceScheduler':scheduler, 'sourceClockRequestHz':60,
-              'rtpTrace':trace_packets, 'rateControlComparison': feedback_ab, 'fixture':'AppKit office scrolling without input',
+              'rtpTrace':trace_packets, 'rateControlComparison': feedback_ab, 'uninterrupted':uninterrupted,
+              'fixture':'AppKit office scrolling without input',
               'measurement':'Single session with three timed intervals; only endpoint CDP calls during each interval. '
                             'The browser rAF proxy counts callbacks observing commit changes, not display scanout.'})
     with (viewer('highperf', '4k', executable=executable, codec=requested_codec, mute_audio=True) as (dev, pid),
@@ -262,9 +264,10 @@ def run(executable, seconds, codec=None, stripes=None, report=None, trace_packet
                                    f'stripe(s). The test expected {expected_codec} at 3840×2160'
                                    + (f' with {stripes} stripe(s)' if stripes else ''))
             report['intervals'] = []
-            for middle in (False, True, False):
-                wait_for(lambda:dev.js('qaReadbackInterval.fixtureRowsVisible()'),8,
-                         'The four source row markers were not visible on the virtual screen')
+            for index, middle in enumerate((False, True, False)):
+                if index == 0 or not uninterrupted:
+                    wait_for(lambda:dev.js('qaReadbackInterval.fixtureRowsVisible()'),8,
+                             'The four source row markers were not visible on the virtual screen')
                 if feedback_ab:
                     feedback = dev.js(f"""import('./noVNC/app/ui.js').then(({{default:ui}})=>{{
                         if (!qaReadbackInterval.fixtureRowsVisible()) throw Error('Office fixture missing');
@@ -275,12 +278,31 @@ def run(executable, seconds, codec=None, stripes=None, report=None, trace_packet
                     }})""")
                     if not middle and not feedback['rateControl']:
                         raise RuntimeError('The rate control baseline is inactive')
-                interval=measure(dev, fixture, pid, seconds, middle and not feedback_ab, trace_packets, scheduler)
+                interval=measure(dev, fixture, pid, seconds, middle and not feedback_ab and not uninterrupted,
+                                 trace_packets, scheduler)
                 if feedback_ab:
                     interval['feedback'] = feedback
-                if not dev.js('qaReadbackInterval.fixtureRowsVisible()'):
+                if (index == 2 or not uninterrupted) and not dev.js('qaReadbackInterval.fixtureRowsVisible()'):
                     raise RuntimeError('The office window was no longer visible at the end of the sample')
                 report['intervals'].append(interval)
+            if recover_under_motion:
+                dev.js("""import('./noVNC/app/ui.js').then(({default:ui})=>{
+                    const r=ui.rfb, s=r._ardHp, old=s._sink, display=r._ardSelectedDisplay;
+                    if(!qaReadbackInterval.fixtureRowsVisible() || !r.viewOnly || !r.ardOnVirtualDisplay() ||
+                        !r._ardEncryptionEnabled || !s._autoHevcFallback) throw Error('Automatic HEVC fixture required');
+                    const loss=old._planar?._gl.getExtension('WEBGL_lose_context');
+                    if(!loss) throw Error('Context loss is unavailable');
+                    window.qaOfficeRecovered=()=>ui.rfb===r && r._ardHp===s && r._ardSelectedDisplay===display &&
+                        s._sink!==old && s._sink?._fullShown && s.state==='streaming' && s.video?.codec==='h264' &&
+                        s.video.stripes===1 && s.stats.codecFallback;
+                    loss.loseContext();
+                    return true;
+                })""")
+                report['forcedContextLoss'] = wait_for(lambda:dev.js('qaOfficeRecovered()'), 18,
+                                                        'H.264 did not recover on the same moving virtual screen')
+                report['recoveredMedia'] = dev.js(INSTALL)
+                wait_for(lambda:dev.js('qaReadbackInterval.fixtureRowsVisible()'), 8,
+                         'The recovered canvas did not show the moving office fixture')
     return report
 
 
@@ -295,6 +317,8 @@ def main():
     parser.add_argument('--expect-stripes', type=int, choices=[1, 4])
     parser.add_argument('--packet-timing', action='store_true', help='Measure sequence loss and capture timing without saving video')
     parser.add_argument('--compare-rate-control', action='store_true', help='Keep readback off and compare RTCP rate control on/off/on')
+    parser.add_argument('--recover-under-motion', action='store_true', help='Trigger GPU context loss after the timed auto HEVC samples')
+    parser.add_argument('--uninterrupted', action='store_true', help='Verify the fixture pixels before and after timing; avoid all in-window GPU readbacks')
     parser.add_argument('--display-link', action='store_true', help='Clock the verified virtual office window with macOS Display Link')
     args = parser.parse_args()
     if args.expect_codec and args.codec in ('h264', 'hevc') and args.expect_codec != args.codec:
@@ -302,7 +326,8 @@ def main():
     report = {}
     try:
         run(args.exe, args.seconds, args.codec, args.expect_stripes, report, args.packet_timing, args.compare_rate_control,
-            display_link=args.display_link, expect_codec=args.expect_codec)
+            display_link=args.display_link, expect_codec=args.expect_codec, recover_under_motion=args.recover_under_motion,
+            uninterrupted=args.uninterrupted)
     except RuntimeError as error:
         report['failure'] = str(error)
     result = json.dumps(report, indent=2)+'\n'

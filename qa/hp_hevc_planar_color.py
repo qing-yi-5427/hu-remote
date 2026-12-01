@@ -37,7 +37,7 @@ COLOR_TEST = r"""(async () => {
 
     function frame(which, colorSpace, update = false) {
         const pixels = encodedWidth * stride;
-        const bytes = new Uint8Array(pixels * 3);
+        const bytes = new Uint8Array(new ArrayBuffer(19 + pixels * 3), 19);
         const planes = [0, 1, 2].map(p => bytes.subarray(p * pixels, (p + 1) * pixels));
         for (let y = 0; y < stride; y++) {
             for (let x = 0; x < encodedWidth; x++) {
@@ -81,6 +81,13 @@ COLOR_TEST = r"""(async () => {
             const ctx = reference.getContext('2d', { colorSpace: space, alpha: false });
             const renderer = HevcPlanarRenderer.create(rg, { width, height, stripes, colorSpace: space });
             if (!renderer) throw Error('Unable to initialize packaged shader for ' + name);
+            const gl = rg.getContext('webgl2');
+            const upload = gl.texSubImage3D.bind(gl);
+            const uploadDepths = [];
+            gl.texSubImage3D = (...args) => {
+                uploadDepths.push(args[7]);
+                return upload(...args);
+            };
             function drawReference(sample, stripe) {
                 const media = new VideoFrame(sample.bytes, { format: 'I444', codedWidth: encodedWidth, codedHeight: stride,
                     timestamp: sample.timestamp, colorSpace: tag });
@@ -110,9 +117,10 @@ COLOR_TEST = r"""(async () => {
                 await afterPresentation();
                 const sparse = copyPixels(rg, space);
                 const sparseCross = compare(sparse, copyPixels(reference, space));
+                const glError = gl.getError();
                 result.push({ name, input: tag, output: space, initial: cross, staticRead,
                     sparse: sparseCross, untouched: compare(initial, sparse, [stride,height]),
-                    dirty: compare(initial, sparse, [0,stride]),
+                    dirty: compare(initial, sparse, [0,stride]), uploadDepths, glError,
                     afterAnimationFrames: true, windowFocused: document.hasFocus(), visible: document.visibilityState });
             } finally { renderer.close(); rg.remove(); reference.remove(); }
         }
@@ -137,6 +145,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
     parser.add_argument('--report', type=Path, required=True)
+    parser.add_argument('--expect-single-upload', action='store_true', help='Require one depth-3 texture upload per staged stripe')
     args = parser.parse_args()
     exe = app_executable(args.exe)
     with exe.open('rb') as binary:
@@ -147,7 +156,8 @@ def main():
     data['buildSha256'] = sha
     data['scope'] = 'Packaged WebView2, synthetic I444 planes, loopback, no remote desktop or scanout sampling'
     data['passed'] = all(item['keptVideoFramePath'] for item in data['fallback']) and all(
-                         case['visible'] == 'visible' and case['dirty']['max'] > 30 and
+                         case['visible'] == 'visible' and case['dirty']['max'] > 30 and case['glError'] == 0 and
+                         (not args.expect_single_upload or case['uploadDepths'] == [3] * 5) and
                          case['untouched']['max'] == case['staticRead']['max'] == 0 and
                          max(case['initial']['max'], case['sparse']['max']) <= 4 for case in data['result'])
     args.report.parent.mkdir(parents=True, exist_ok=True)

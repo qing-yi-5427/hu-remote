@@ -1,8 +1,13 @@
 /* The packaged viewer's local NVDEC bridge returns planar 8-bit Y, Cb and Cr. */
 
-const MAX_PENDING = 64;
+const MAX_SENT_PENDING = 64;
 const MAX_UNPARSED = 4;
-const MAX_PENDING_BYTES = 16 * 1024 * 1024;
+// A local relay task can deliver several completed access units together.
+// Absorb short compressed-input bursts without growing the native decoder.
+const MAX_QUEUED = 80;
+const MAX_QUEUED_BYTES = 16 * 1024 * 1024;
+const MAX_QUEUE_AGE_MS = 350;
+const MAX_QUEUE_NO_PROGRESS_MS = 220;
 const MAX_ACCESS_UNIT = 8 * 1024 * 1024 - 8;
 const MAX_PIXELS = 8_388_608;
 const HEADER = 16;
@@ -115,7 +120,15 @@ function colorSpace(view) {
 export class NativeHevc {
     #queued = [];
     #queuedBytes = 0;
+    #maxQueued = 0;
+    #maxQueuedBytes = 0;
+    #maxQueueAge = 0;
+    #lastQueueProgress = 0;
+    #queueTimer;
+    #queueTimerAt = Infinity;
+    #lastOverload;
     #outstanding = new Map();
+    #displayOmitted = new Set();
     #unparsed = 0;
     #maxUnparsed = 0;
     #onDrained;
@@ -129,6 +142,7 @@ export class NativeHevc {
     #ringShape;
     #sharedFrames = 0;
     #socketFrames = 0;
+    #referenceOnlyFrames = 0;
 
     static supportsSharedBuffers() { return !!localUrl() && !!sharedWebview(); }
 
@@ -180,13 +194,19 @@ export class NativeHevc {
 
     get decodeQueueSize() { return this.#outstanding.size; }
     get processingQueueSize() { return this.#queued.length + this.#unparsed; }
+    get #sentPending() { return this.#outstanding.size - this.#queued.length; }
     get transportStats() {
         return { sharedFrames: this.#sharedFrames, socketFrames: this.#socketFrames,
+            referenceOnlyFrames: this.#referenceOnlyFrames,
             sharedSlots: this.#ringShape?.slots ?? 0, sharedSlotBytes: this.#ringShape?.slotBytes ?? 0,
-            maxSentUnparsed: this.#maxUnparsed };
+            maxSentUnparsed: this.#maxUnparsed, sentPendingPictures: this.#sentPending,
+            queuedPictures: this.#queued.length, queuedBytes: this.#queuedBytes,
+            oldestQueuedAgeMs: this.#queueAge(performance.now()),
+            maxQueuedPictures: this.#maxQueued, maxQueuedBytes: this.#maxQueuedBytes,
+            maxQueuedAgeMs: this.#maxQueueAge, lastOverload: this.#lastOverload ?? null };
     }
 
-    constructor(output, skipped, fail, consumePlanes, preparedSocket) {
+    constructor(output, skipped, fail, consumePlanes, preparedSocket, referenceOnly) {
         const url = localUrl();
         if (!url) throw new Error('The HEVC bridge is unavailable');
         this.#broker = sharedBroker();
@@ -212,6 +232,7 @@ export class NativeHevc {
             try {
                 if (data === 'ready' && !this.#ready) {
                     this.#ready = true;
+                    this.#lastQueueProgress = performance.now();
                     this.#pump();
                     return;
                 }
@@ -236,19 +257,32 @@ export class NativeHevc {
                 const status = this.#outstanding.get(timestamp);
                 if (status !== 'sent' && status !== 'parsed') throw new Error('Unknown HEVC decode timestamp');
                 if (data.byteLength === 9) {
-                    if (view.getUint8(8) || status !== 'sent') throw new Error('Invalid HEVC buffer acknowledgement');
-                    this.#unparsed--;
-                    this.#outstanding.set(timestamp, 'parsed');
-                    this.#pump();
-                    return;
+                    const kind = view.getUint8(8);
+                    if (kind === 0 && status === 'sent') {
+                        this.#unparsed--;
+                        this.#outstanding.set(timestamp, 'parsed');
+                        this.#pump();
+                        return;
+                    }
+                    if (kind === 1 && this.#displayOmitted.delete(timestamp)) {
+                        this.#outstanding.delete(timestamp);
+                        if (status === 'sent') this.#unparsed--;
+                        this.#referenceOnlyFrames++;
+                        this.#pump();
+                        referenceOnly?.(timestamp);
+                        return;
+                    }
+                    throw new Error('Invalid HEVC buffer acknowledgement');
                 }
                 if (data.byteLength === 8) {
+                    this.#displayOmitted.delete(timestamp);
                     this.#outstanding.delete(timestamp);
                     if (status === 'sent') this.#unparsed--;
                     this.#pump();
                     skipped(timestamp);
                     return;
                 }
+                if (this.#displayOmitted.has(timestamp)) throw new Error('Unexpected HEVC picture for reference-only input');
                 if (data.byteLength < HEADER) throw new Error('Incomplete HEVC picture header');
                 const width = view.getUint16(8), height = view.getUint16(10);
                 const pixels = width * height;
@@ -317,44 +351,102 @@ export class NativeHevc {
         return new Uint8Array(ring.buffer, slot * ring.slotBytes, ring.slotBytes);
     }
 
-    #pump() {
+    #queueAge(now) {
+        return this.#queued.length ? Math.round(now - this.#queued[0].enqueuedAt) : 0;
+    }
+
+    #overload(limit, now) {
+        const oldestQueuedAgeMs = this.#queueAge(now);
+        this.#lastOverload = { limit, oldestQueuedAgeMs, queuedPictures: this.#queued.length,
+            queuedBytes: this.#queuedBytes, socketBufferedBytes: this.socket.bufferedAmount,
+            sentPendingPictures: this.#sentPending, sentUnparsed: this.#unparsed };
+        const detail = `${this.#queued.length} queued, ${this.#queuedBytes} queued bytes, ` +
+            `oldest ${oldestQueuedAgeMs} ms, ${this.#sentPending} sent, ${this.#unparsed} unparsed`;
+        return new Error(`Too many HEVC pictures waiting to decode (${limit}: ${detail})`);
+    }
+
+    #checkQueue(now) {
+        const head = this.#queued[0];
+        if (!head) return Infinity;
+        this.#maxQueueAge = Math.max(this.#maxQueueAge, this.#queueAge(now));
+        const ageDeadline = head.enqueuedAt + MAX_QUEUE_AGE_MS;
+        const progressDeadline = this.#ready ?
+            Math.max(head.enqueuedAt, this.#lastQueueProgress) + MAX_QUEUE_NO_PROGRESS_MS : Infinity;
+        if (now >= ageDeadline) throw this.#overload('compressed queue age', now);
+        if (now >= progressDeadline) throw this.#overload('no input progress', now);
+        return Math.min(ageDeadline, progressDeadline);
+    }
+
+    #watchQueue(now, deadline) {
+        if (deadline === this.#queueTimerAt || (deadline > this.#queueTimerAt && deadline !== Infinity)) return;
+        clearTimeout(this.#queueTimer);
+        this.#queueTimerAt = deadline;
+        if (deadline === Infinity) return;
+        this.#queueTimer = setTimeout(() => {
+            this.#queueTimerAt = Infinity;
+            try { this.#pump(); }
+            catch (error) { this.#fail(error.message); }
+        }, Math.max(1, Math.ceil(deadline - now)));
+    }
+
+    #pump(now = performance.now()) {
         const socket = this.socket;
         if (socket.readyState !== WebSocket.OPEN && socket.readyState !== WebSocket.CONNECTING) {
             throw new Error('The HEVC bridge is closed');
         }
-        if (!this.#ready) return;
-        // Media stays FIFO. Bound sent-but-unparsed input independently of
-        // the existing total cap so incoming slot ACKs can reach the relay.
-        while (this.#unparsed < MAX_UNPARSED && this.#queued.length) {
-            const { don, message } = this.#queued.shift();
-            this.#queuedBytes -= message.byteLength;
-            this.#outstanding.set(don, 'sent');
-            this.#unparsed++;
-            this.#maxUnparsed = Math.max(this.#unparsed, this.#maxUnparsed);
-            socket.send(message);
+        this.#checkQueue(now);
+        if (this.#ready) {
+            // Keep FIFO order and give slot ACKs room on the same socket.
+            while (this.#unparsed < MAX_UNPARSED && this.#sentPending < MAX_SENT_PENDING && this.#queued.length) {
+                const { don, message } = this.#queued.shift();
+                this.#queuedBytes -= message.byteLength;
+                this.#outstanding.set(don, 'sent');
+                this.#unparsed++;
+                this.#maxUnparsed = Math.max(this.#unparsed, this.#maxUnparsed);
+                this.#lastQueueProgress = now;
+                socket.send(message);
+            }
+            if (this.state === 'draining' && !this.#queued.length && !this.#sentDrain) {
+                socket.send('drain');
+                this.#sentDrain = true;
+            }
         }
-        if (this.state === 'draining' && !this.#queued.length && !this.#sentDrain) {
-            socket.send('drain');
-            this.#sentDrain = true;
-        }
+        this.#maxQueued = Math.max(this.#maxQueued, this.#queued.length);
+        this.#maxQueuedBytes = Math.max(this.#maxQueuedBytes, this.#queuedBytes);
+        this.#watchQueue(now, this.#checkQueue(now));
     }
 
     submit({ don, data }) {
         if (this.state !== 'configured') throw new Error('The HEVC decoder is closed');
         if (!Number.isSafeInteger(don) || don < 0 || this.#outstanding.has(don)) throw new Error('Invalid HEVC decode timestamp');
         if (!(data instanceof Uint8Array) || !data.length || data.byteLength > MAX_ACCESS_UNIT) throw new Error('Invalid HEVC access unit');
+        const now = performance.now();
         const length = 8 + data.byteLength;
-        if (this.#queuedBytes + this.socket.bufferedAmount + length > MAX_PENDING_BYTES ||
-            this.decodeQueueSize >= MAX_PENDING) {
-            throw new Error('Too many HEVC pictures waiting to decode');
+        if (this.#sentPending >= MAX_SENT_PENDING && !this.#unparsed) throw this.#overload('decoder output limit', now);
+        if (this.#queued.length >= MAX_QUEUED) throw this.#overload('compressed queue count', now);
+        if (this.#queuedBytes + this.socket.bufferedAmount + length > MAX_QUEUED_BYTES) {
+            throw this.#overload('compressed queue bytes', now);
         }
         const message = new Uint8Array(length);
         new DataView(message.buffer).setFloat64(0, don);
         message.set(data, 8);
         this.#outstanding.set(don, 'queued');
-        this.#queued.push({ don, message });
+        this.#queued.push({ don, message, enqueuedAt: now });
         this.#queuedBytes += message.byteLength;
-        this.#pump();
+        this.#pump(now);
+    }
+
+    // The desktop decoder keeps the prediction chain intact but omits pixel
+    // transfer for these inputs. Only the compressed FIFO is mutable here.
+    omitDisplay(dons) {
+        const requested = new Set(dons), marked = new Set();
+        for (const { don, message } of this.#queued) {
+            if (!requested.has(don) || this.#displayOmitted.has(don)) continue;
+            new DataView(message.buffer).setFloat64(0, -(don + 1));
+            this.#displayOmitted.add(don);
+            marked.add(don);
+        }
+        return marked;
     }
 
     drain() {
@@ -370,11 +462,13 @@ export class NativeHevc {
     close() {
         if (this.state === 'closed') return;
         this.state = 'closed';
+        clearTimeout(this.#queueTimer);
         this.#onDrained?.reject(new Error('The HEVC bridge closed before drain completed'));
         this.#onDrained = undefined;
         this.#queued.length = 0;
         this.#queuedBytes = 0;
         this.#outstanding.clear();
+        this.#displayOmitted.clear();
         this.#unparsed = 0;
         this.#cancelShared?.();
         if (this.#ring) this.#broker.release(this.#ring.buffer);

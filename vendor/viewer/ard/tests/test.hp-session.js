@@ -1237,6 +1237,10 @@ describe('High Performance session', () => {
         await until(() => offers.length === 2);
         deepStrictEqual(await offeredVideo(offers[1]), { stripes: 1, codecs: [123] });
         strictEqual(sinks[0].held, true);
+        // The old keys/SSRC remain active until the H.264 answer commits.
+        session._onPlainRtp(CHANNEL_VIDEO, { ssrc: SERVER_VIDEO_SSRC, payloadType: 100,
+            seq: 8, timestamp: 400, payload: Uint8Array.of(0, 0, 0, 0) });
+        strictEqual(session.state, 'streaming');
         session.handleAnswer(await answerWith({ audioSsrc: 7, videoSsrc: 8, width: 3840, height: 2160 }));
         await until(() => sinks.length === 2);
         strictEqual(sinks[0].closed, false);

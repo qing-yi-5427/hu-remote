@@ -22,6 +22,7 @@ const useCanvas2dNext = new WeakSet();
 const STRIPE_WAIT_MS = 36;
 const IDLE_UPDATE_WAIT_MS = 12;
 const MAX_BUFFERED_STRIPES = 64;
+const CATCH_UP_AFTER_PICTURES = 24;
 
 function hasPlanarHevc4k() {
     const platform = globalThis.navigator?.userAgentData?.platform || globalThis.navigator?.platform;
@@ -208,6 +209,8 @@ export class VideoSink {
         this._pending = new Map();
         this._pendingSource = null;
         this._lastOutputAt = null;
+        this._catchUpSource = null;
+        this._minimumSource = null;
 
         this._canvas = document.createElement('canvas');
         this._canvas.width = width;
@@ -303,7 +306,15 @@ export class VideoSink {
                 else hevcFallback.set(this._target, reason);
             }
             this._decoderFailed(reason);
-        }, Decoder === NativeHevc ? sample => this._stageHevc(sample) : undefined, this._preparedHevc);
+        }, Decoder === NativeHevc ? sample => this._stageHevc(sample) : undefined, this._preparedHevc,
+        timestamp => {
+            if (this._decoder !== decoder) return;
+            this._sourceOf.delete(timestamp);
+            this._stripeOf.delete(timestamp);
+            this.stats.decoded++;
+            this.stats.referenceOnly = (this.stats.referenceOnly || 0) + 1;
+            this._flushCaptures();
+        });
         if (Decoder === NativeHevc) this._preparedHevc = null;
         return decoder;
     }
@@ -392,6 +403,12 @@ export class VideoSink {
             this.stats.stripeSizes[stripe] = [frame.displayWidth, frame.displayHeight];
         }
         this.stats.decoded++;
+        if (this._minimumSource !== null && source < this._minimumSource) {
+            this.stats.supersededOutputs = (this.stats.supersededOutputs || 0) + 1;
+            frame.close();
+            this._flushCaptures();
+            return;
+        }
         this._stripeDraws[stripe]++;
         // Counts one unit per stripe. Multiple completed sets can land
         // within one compositor interval. Neither counter measures scanout.
@@ -457,7 +474,7 @@ export class VideoSink {
         const owedSources = [...awaiting.keys()];
         // A first NVDEC picture must cover the entire desktop in one capture.
         // Subsequent sparse updates use the same in-flight rules as WebCodecs.
-        const needFullCapture = this._decoder instanceof NativeHevc && !this._fullShown;
+        const needFullCapture = this._decoder instanceof NativeHevc && (!this._fullShown || this._catchUpSource !== null);
         const ready = (source, index) => {
             const capture = this._captures.get(source);
             return !awaiting.has(source) &&
@@ -542,6 +559,7 @@ export class VideoSink {
             this._decoderReplacement = null;
         }
         this.stats.commits++;
+        if (this._catchUpSource !== null && this._pendingSource >= this._catchUpSource) this._catchUpSource = null;
         if (!this._painted && (!this._waitForFullPicture || fullPicture)) {
             this._painted = true;
             this._beforeReveal?.();
@@ -581,6 +599,29 @@ export class VideoSink {
         // the raster dimensions of ARD and never copy codec padding.
         context.drawImage(frame, 0, 0, width * frame.displayWidth / pixelWidth,
                           height * frame.displayHeight / pixelHeight, 0, top, width, height);
+    }
+
+    _catchUpHevc(decoder, source) {
+        if (!this._fullShown || this._catchUpSource !== null || source !== this._latestSource ||
+            decoder.processingQueueSize < CATCH_UP_AFTER_PICTURES) return;
+        // A group of fresh packets is common on a fast LAN. Allow it to
+        // drain normally unless the queue already holds about 13 captures.
+        if (decoder.processingQueueSize < 52 && decoder.transportStats.oldestQueuedAgeMs < 110) return;
+        const covered = new Set(this._captures.get(source)?.frames.keys());
+        const obsolete = [];
+        for (const [don, capture] of this._sourceOf) {
+            if (capture === source) covered.add(this._stripeOf.get(don));
+            else if (capture < source) obsolete.push(don);
+        }
+        // Only a known whole future desktop may replace older dirty updates.
+        // Every AU still reaches the single ordered codec reference chain.
+        if (covered.size !== this._stripes || !decoder.omitDisplay(obsolete).size) return;
+        this._catchUpSource = this._minimumSource = source;
+        this.stats.catchUps = (this.stats.catchUps || 0) + 1;
+        for (const [capture, group] of this._captures) {
+            if (capture >= source) continue;
+            for (const frame of this._takeCapture(capture, group).values()) frame.close();
+        }
     }
 
     // One picture from the assembler: { don, stripe, key, data }.
@@ -636,6 +677,7 @@ export class VideoSink {
             if (decoder instanceof NativeAvc || decoder instanceof NativeHevc) {
                 decoder.submit(picture);
                 this.stats.submitted++;
+                if (decoder instanceof NativeHevc) this._catchUpHevc(decoder, source);
                 return;
             }
             decoder.decode(new EncodedVideoChunk({

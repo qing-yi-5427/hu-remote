@@ -1,5 +1,5 @@
 (async ({packets, seconds, sparseCount, codec = 'h264', denseReadbackPeriodMs = 0, denseReadbackStartMs = 0,
-         warmFirstCapture = false, prepareOffer = false, fps = 60}) => {
+         warmFirstCapture = false, prepareOffer = false, burstCaptures = 0, fps = 60}) => {
     const benchmarkStarted = performance.now();
     const {VideoSink} = await import('./ard/hp/video-sink.js');
     const supportedCodecs = await VideoSink.supportedCodecs();
@@ -15,6 +15,7 @@
 
     const width = 3840, height = 2160, stripeHeight = 544, stripeCount = 4;
     const period = 1000/fps, captures = seconds*fps, densePackets = captures*stripeCount;
+    const burstStart = 2*fps, burstEnd = burstStart + burstCaptures - 1;
     const root = document.createElement('main'), target = document.createElement('canvas');
     Object.assign(root.style, {position:'relative', width:'min(100vw, 177.78vh)', aspectRatio:'16 / 9',
                               margin:'auto', background:'#12181c'});
@@ -249,6 +250,9 @@
                 complete(released) && final.every((n,i)=>n===expected[i]) && !faults.length;
             return {passed,initial,waiting,released,final,callbackOrder:order,faults,
                 transport:check._decoder?.transportStats??null};
+        } catch (error) {
+            return {passed:false,callbackOrder:order,faults:[...faults,String(error)],
+                transport:check._decoder?.transportStats??null};
         } finally { for(const frame of held.values()) frame.close(); check.close(); }
     }
     function push(index, frame, stripe) {
@@ -272,7 +276,7 @@
     const launch=performance.now();
     if (codec === 'hevc') markStartup('scheduleStart');
     let start=launch;
-    let maxTickerOverrun=0;
+    let maxTickerOverrun=0, injectedBurst=null;
     observe();
     try {
         if (warmFirstCapture) {
@@ -286,12 +290,23 @@
         const firstTimedCapture=warmFirstCapture?1:0;
         window.qaHevcResourcePhase?.('begin');
         for(let frame=firstTimedCapture;frame<captures;frame++) {
+            if (burstCaptures && frame >= burstStart && frame < burstEnd) continue;
             const expected=start+(frame-firstTimedCapture)*period;
             const wait=expected-performance.now();
             if(wait>0) await sleep(wait);
             maxTickerOverrun=Math.max(maxTickerOverrun,performance.now()-expected);
             if (errors.length) break;
-            for(let stripe=0;stripe<stripeCount;stripe++)push(frame*stripeCount+stripe,frame,stripe);
+            const releaseBurst = burstCaptures && frame === burstEnd;
+            const releaseTime = releaseBurst ? performance.now() : 0;
+            if (releaseBurst) injectedBurst = {firstCapture:burstStart,lastCapture:burstEnd,
+                imposedHoldMs:elapsed((burstEnd-burstStart)*period),releasedAtMs:elapsed(releaseTime-start),
+                pendingBefore:decoderUsed?.decodeQueueSize??0,submittedBefore:sink.stats.submitted};
+            for (let capture = releaseBurst ? burstStart : frame; capture <= frame; capture++) {
+                for (let stripe=0;stripe<stripeCount;stripe++) push(capture*stripeCount+stripe,capture,stripe);
+            }
+            if (releaseBurst) Object.assign(injectedBurst, {submitted:sink.stats.submitted-injectedBurst.submittedBefore,
+                submitElapsedMs:elapsed(performance.now()-releaseTime),
+                pendingAfter:decoderUsed?.decodeQueueSize??0,transport:decoderUsed?.transportStats??null});
         }
         await sleep(300);
         window.qaHevcResourcePhase?.('end');
@@ -302,6 +317,22 @@
         const timedCommits=fullCommitTimes.slice(firstTimedCapture);
         const gaps=timedCommits.slice(1).map((time,i)=>time-timedCommits[i]);
         const observedFps=gaps.length?elapsed(1000*gaps.length/(timedCommits.at(-1)-timedCommits[0])):null;
+        if (injectedBurst) {
+            const commitIndex = [...denseSource];
+            const firstBurst = fullCommitTimes[commitIndex.findIndex(source=>source>=burstStart)];
+            const prior = fullCommitTimes[commitIndex.indexOf(burstStart-1)];
+            const resumed = fullCommitTimes[commitIndex.findIndex(source=>source>=burstEnd)];
+            const settledIndex = fullCommitTimes.findIndex(time=>time>=start+injectedBurst.releasedAtMs+500);
+            const settled = settledIndex<0 ? [] : fullCommitTimes.slice(settledIndex);
+            const settledGaps = settled.slice(1).map((time,i)=>time-settled[i]);
+            Object.assign(injectedBurst, {
+                previousToFirstBurstCommitMs: firstBurst && prior ? elapsed(firstBurst-prior) : null,
+                releaseToResumedSourceCommitMs: resumed ? elapsed(resumed-start-injectedBurst.releasedAtMs) : null,
+                laterExpectedCommits: settled.length ? captures - commitIndex[settledIndex] : null,
+                laterCommits: settled.length, laterGapP95Ms: percentile(settledGaps,.95),
+                laterGapMaxMs: percentile(settledGaps,1),
+            });
+        }
         const dense={expectedCaptures:captures,submitted:sink.stats.submitted,decoded:sink.stats.decoded,
             dropped:sink.stats.dropped,lateStripes:sink.stats.lateStripes,decoder:sink.stats.decoder,
             decodedFormats:[...decodedFormats],
@@ -318,9 +349,13 @@
         if (codec === 'hevc') Object.assign(dense, {firstColorSpace, nativeChroma, sharedChroma,
             renderer: sink.stats.renderer ?? (sink.stats.decoder === 'NVDEC' ? 'Canvas 2D' : null),
             transport: decoderUsed?.transportStats ?? null,
+            referenceOnlyFrames: sink.stats.referenceOnly ?? 0,
+            decodedPixelFrames: sink.stats.decoded - (sink.stats.referenceOnly ?? 0),
+            catchUps: sink.stats.catchUps ?? 0,
+            unpresentedSourceCaptures: captures - denseSource.size,
             prepareOffer, prepareOfferMs: prepareOfferMs===null?null:elapsed(prepareOfferMs),
             firstFullPictureFromReplayStartMs:firstPicture===null?null:elapsed(firstPicture-benchmarkStarted),
-            startupTrace: structuredClone(nativeStartup), firstDecoderClose, denseReadbacks,
+            startupTrace: structuredClone(nativeStartup), firstDecoderClose, denseReadbacks, injectedBurst,
             canvasChromaComb: sink._painted ? canvasChroma() : null});
         const sparse=[];
         if (!errors.length && dense.decoded === densePackets && dense.backlogAfterDrain===0) {

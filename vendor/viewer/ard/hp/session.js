@@ -757,6 +757,7 @@ export class HpSession {
         this._secrets = secrets;
         this._ctx = ctx;
         this._answer = answer;
+        this._acceptedVideoCodecs = this._videoCodecs;
         this._assembler = assembler;
         this._sink = sink;
         // The old sink is kept until the new picture shows; hold it where
@@ -789,6 +790,7 @@ export class HpSession {
 
         this._answer = answer;
         this._ctx = ctx;
+        this._acceptedVideoCodecs = this._videoCodecs;
         this._assembler = this._createAssembler(answer.video);
         const sink = this._createSink({
             preparedHevc: this._takePreparedHevc(),
@@ -918,7 +920,7 @@ export class HpSession {
         }
         const expectedSsrc = ((rtp.ssrc - this.video.ssrc) >>> 0) < this.video.stripes;
         const codec = rtp.payloadType === PAYLOAD_TYPE_HEVC ? 'hevc' : rtp.payloadType === PAYLOAD_TYPE_H264 ? 'h264' : null;
-        if (expectedSsrc && (!this._videoCodecs.includes(codec) || (this.video.codec && this.video.codec !== codec))) {
+        if (expectedSsrc && (!this._acceptedVideoCodecs.includes(codec) || (this.video.codec && this.video.codec !== codec))) {
             if (this.state === 'waiting' && this.reoffering()) return;
             this._startupVideoFailed('unsupported-video', 'payload type ' + rtp.payloadType);
             return;

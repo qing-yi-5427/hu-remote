@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 
+from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 from app_executable import app_executable, studio_command
 from legacy_session import DevTools, viewer_endpoint, wait_for
@@ -54,9 +55,15 @@ def viewer(session, density, control=False, *, mute_audio=False, ctrl_command=No
             address = wait_for(lambda: viewer_endpoint(port, page_name), 20, "Studio did not open")
             with connect(address, proxy=None) as ws:
                 dev = DevTools(ws)
-                yield dev, child.pid
-                dev.js("window.ipc.postMessage('close')")
-            child.wait(timeout=8)
+                try:
+                    yield dev, child.pid
+                finally:
+                    if child.poll() is None:
+                        try:
+                            dev.js("window.ipc.postMessage('close')", timeout=2)
+                            child.wait(timeout=5)
+                        except (RuntimeError, OSError, ConnectionClosed, subprocess.TimeoutExpired):
+                            pass
         finally:
             if child.poll() is None:
                 child.terminate()

@@ -50,7 +50,10 @@ def measure_replay(dev, pid, expression, timeout):
                 samples[phase] = snapshot(pid)
     response = event.get('result', {})
     if 'error' in event or 'exceptionDetails' in response:
-        raise RuntimeError('HEVC replay failed in the packaged viewer')
+        failure = response.get('exceptionDetails', {})
+        message = (failure.get('exception', {}).get('description') or failure.get('text') or
+                   event.get('error', {}).get('message') or 'unknown error')
+        raise RuntimeError('HEVC replay failed in the packaged viewer: ' + message.splitlines()[0][:180])
     report = None
     if samples.keys() >= {'begin', 'end'}:
         report = difference(samples['begin'], samples['end'])
@@ -91,7 +94,7 @@ def generate(path, seconds, fps):
 
 
 def run(exe, seconds, fps, readback_ms, warmup, require_shared=False, socket_only=False, require_webgl=False,
-        readback_start_ms=0, prepare_offer=False):
+        readback_start_ms=0, prepare_offer=False, burst_captures=0):
     with tempfile.TemporaryDirectory(prefix='hu-hevc-4k-replay-', ignore_cleanup_errors=True) as directory:
         scratch = Path(directory)
         clip = scratch / 'synthetic.hevc'
@@ -110,7 +113,8 @@ def run(exe, seconds, fps, readback_ms, warmup, require_shared=False, socket_onl
                     dev.js(f'window.qaReplayBytes.push(Uint8Array.from(atob({encoded}),ch=>ch.charCodeAt(0))); true')
             inputs = {'codec': 'hevc', 'packets': packets, 'seconds': seconds, 'sparseCount': SPARSE_COUNT,
                       'denseReadbackPeriodMs': readback_ms, 'denseReadbackStartMs': readback_start_ms,
-                      'warmFirstCapture': warmup, 'prepareOffer': prepare_offer, 'fps': fps}
+                      'warmFirstCapture': warmup, 'prepareOffer': prepare_offer,
+                      'burstCaptures': burst_captures, 'fps': fps}
             outcome, resources = measure_replay(dev, pid, f'({program})({json.dumps(inputs)})', timeout=seconds + 18)
     with exe.open('rb') as file:
         release = hashlib.file_digest(file, 'sha256').hexdigest()
@@ -128,18 +132,29 @@ def run(exe, seconds, fps, readback_ms, warmup, require_shared=False, socket_onl
     transport = dense.get('transport') or {}
     shared_frames = transport.get('sharedFrames', 0)
     socket_frames = transport.get('socketFrames', 0)
-    shared_fraction = shared_frames / dense['decoded'] if dense['decoded'] else 0
+    reference_only = dense['referenceOnlyFrames']
+    pixel_frames = dense['decodedPixelFrames']
+    shared_fraction = shared_frames / pixel_frames if pixel_frames else 0
     verified_shared = bool(shared_frames and transport.get('sharedSlots') and
-                           shared_frames + socket_frames == dense['decoded'])
+                           shared_frames + socket_frames == pixel_frames)
     expected_format = 'I444 GPU' if using_webgl else 'I444'
-    verified_paced_output = bool(not outcome['errors'] and dense['decoder'] == 'NVDEC' and dense['decodedFormats'] == [expected_format] and
+    accounted_for_all_inputs = bool(dense['submitted'] == dense['decoded'] == stripes and not dense['dropped'] and
+                                    dense['backlogAfterDrain'] == 0 and
+                                    reference_only == transport.get('referenceOnlyFrames', 0) and
+                                    pixel_frames + reference_only == stripes)
+    verified_output = bool(not outcome['errors'] and dense['decoder'] == 'NVDEC' and dense['decodedFormats'] == [expected_format] and
               color == {'primaries': 'smpte432', 'transfer': 'iec61966-2-1', 'matrix': 'bt709', 'fullRange': True} and
-              comb_preserved and
-              dense['submitted'] == dense['decoded'] == stripes and not dense['dropped'] and
-              dense['fullCanvasCommits'] == seconds * fps and dense['backlogAfterDrain'] == 0 and
+              comb_preserved and accounted_for_all_inputs and dense['totalCanvasCommits'] == dense['fullCanvasCommits'] and
               dense['rafReadbackMixedCaptureStates'] == 0 and dense['lastDenseSample'] == list(range(stripes - 4, stripes)) and
               dense['rafReadbackMatchedCompleteCaptures'] > 0 and outcome['sparseAllConfirmed'] and outcome['interleaved']['passed'])
-    passed = (verified_paced_output and
+    verified_paced_output = verified_output and not reference_only and dense['fullCanvasCommits'] == seconds * fps
+    burst = dense.get('injectedBurst') or {}
+    recovery_ms = burst.get('releaseToResumedSourceCommitMs')
+    verified_burst_recovery = bool(
+        burst_captures and verified_output and reference_only and dense['catchUps'] and
+        burst.get('submitted') == burst_captures * 4 and recovery_ms is not None and 0 <= recovery_ms <= 420 and
+        burst.get('laterCommits', 0) > 0 and burst['laterCommits'] == burst['laterExpectedCommits'])
+    passed = ((verified_burst_recovery if burst_captures else verified_paced_output) and
               (not require_webgl or using_webgl) and
               (not require_shared or (verified_shared and shared_fraction >= .95)) and
               (not prepare_offer or dense.get('prepareOfferMs') is not None) and
@@ -148,7 +163,8 @@ def run(exe, seconds, fps, readback_ms, warmup, require_shared=False, socket_onl
             'stream': stream, 'denseReadbackPeriodMs': readback_ms, 'denseReadbackStartMs': readback_start_ms,
             'passed': passed, 'result': outcome,
             'denseResources': resources, 'verifiedSharedBuffer': verified_shared,
-            'verifiedPacedOutput': verified_paced_output, 'requestedSocketOnly': socket_only,
+            'allDecodeInputsAccountedFor': accounted_for_all_inputs, 'verifiedPacedOutput': verified_paced_output,
+            'verifiedBurstRecovery': verified_burst_recovery, 'requestedSocketOnly': socket_only,
             'sharedFrameFraction': round(shared_fraction, 4),
             'scope': 'Windows loopback, packaged native NVDEC socket, I444 frames and synthetic overlay pixels. '
                      'The rAF samples are browser-window proxies and do not measure scanout.'}
@@ -164,6 +180,8 @@ def main():
     parser.add_argument('--warmup', action='store_true', help='Decode the first full picture before starting the timed schedule')
     parser.add_argument('--prepare-offer', action='store_true',
                         help='Prepare the native HEVC connection without decoding pictures before the timed schedule')
+    parser.add_argument('--burst-captures', type=int, choices=range(2, 21), default=0, metavar='2–20',
+                        help='Hold this many captures from two seconds and release them together in source order')
     transport = parser.add_mutually_exclusive_group()
     transport.add_argument('--require-shared', action='store_true', help='Require at least 95%% of the dense frames in the shared ring')
     transport.add_argument('--socket-only', action='store_true', help='Use the existing socket fallback for a same-build control')
@@ -171,12 +189,16 @@ def main():
     parser.add_argument('--report', type=Path, required=True)
     args = parser.parse_args()
     evidence = run(app_executable(args.exe), args.seconds, args.fps, args.dense_read_ms, args.warmup,
-                   args.require_shared, args.socket_only, args.require_webgl, args.dense_read_start_ms, args.prepare_offer)
+                   args.require_shared, args.socket_only, args.require_webgl, args.dense_read_start_ms,
+                   args.prepare_offer, args.burst_captures)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(evidence, indent=2) + '\n', encoding='utf-8')
     dense = evidence['result']['dense']
-    print(json.dumps({key: dense[key] for key in ('renderer', 'submitted', 'decoded', 'fullCanvasCommits', 'measuredFullCommitFps',
-                                                'maxBrowserDecodeQueue', 'decodeLatencyP95Ms', 'transport')}, indent=2))
+    print(json.dumps({key: dense[key] for key in (
+        'renderer', 'submitted', 'decoded', 'decodedPixelFrames', 'referenceOnlyFrames',
+        'fullCanvasCommits', 'unpresentedSourceCaptures', 'measuredFullCommitFps', 'maxBrowserDecodeQueue',
+        'decodeLatencyP95Ms', 'transport', 'injectedBurst',
+    )}, indent=2))
     for error in evidence['result']['errors']:
         print(error)
     return 0 if evidence['passed'] else 1

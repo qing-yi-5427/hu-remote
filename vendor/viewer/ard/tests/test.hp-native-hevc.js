@@ -31,10 +31,11 @@ function setup(t, webview) {
     return sockets;
 }
 
-function reply(don, size = 16 + 3 * 5 * 2) {
+function reply(don, size = 16 + 3 * 5 * 2, ack = 0) {
     const bytes = new ArrayBuffer(size);
     const view = new DataView(bytes);
     view.setFloat64(0, don);
+    if (size === 9) view.setUint8(8, ack);
     if (size >= 16) {
         view.setUint16(8, 5); // I444 permits odd vertical/horizontal sample counts.
         view.setUint16(10, 2);
@@ -138,8 +139,8 @@ test('native HEVC bounds pending work and closes on malformed data', t => {
     sockets[0].open();
     sockets[0].receive('ready');
     const data = Uint8Array.of(0, 0, 1, 0x26);
-    for (let don = 0; don < 64; don++) decoder.submit({ don, data });
-    throws(() => decoder.submit({ don: 64, data }), /waiting to decode/);
+    for (let don = 0; don < 84; don++) decoder.submit({ don, data });
+    throws(() => decoder.submit({ don: 84, data }), /compressed queue count/);
     sockets[0].receive(reply(0, 8));
     deepStrictEqual(skips, [0]);
     sockets[0].receive(reply(1, 16));
@@ -190,8 +191,9 @@ test('selects a shared slot by generation, copies before ACK and releases only i
     deepStrictEqual([...ack], [0, 0, 0, 1, 0, 0, 0, 9]);
     strictEqual(frames.at(-1).data[0], 207);
     strictEqual(pixels[0], 18);
-    deepStrictEqual(second.transportStats, {sharedFrames:1, socketFrames:0, sharedSlots:2, sharedSlotBytes:30,
-        maxSentUnparsed:1});
+    const {sharedFrames, socketFrames, sharedSlots, sharedSlotBytes, maxSentUnparsed} = second.transportStats;
+    deepStrictEqual({sharedFrames, socketFrames, sharedSlots, sharedSlotBytes, maxSentUnparsed},
+        {sharedFrames:1, socketFrames:0, sharedSlots:2, sharedSlotBytes:30, maxSentUnparsed:1});
     strictEqual(first.transportStats.socketFrames, 1);
     deepStrictEqual(errors, []);
     first.close();
@@ -342,6 +344,67 @@ test('cannot gain submission credit from an acknowledgement for an unsent DON', 
     deepStrictEqual(errors, ['Unknown HEVC decode timestamp']);
 });
 
+test('omits only queued displays while completing original DONs and preserving decoder credit', async t => {
+    setup(t);
+    const output = [], omitted = [], skipped = [], errors = [];
+    const decoder = new NativeHevc(frame => { output.push(frame.timestamp); frame.close(); },
+        don => skipped.push(don), error => errors.push(error), undefined, undefined, don => omitted.push(don));
+    t.after(() => decoder.close());
+    const ws = decoder.socket, data = Uint8Array.of(0, 0, 1, 0x26);
+    const wireDon = () => ws.sent.map(message => typeof message === 'string' ? message : new DataView(message.buffer).getFloat64(0));
+    ws.open();
+    ws.receive('ready');
+    for (let don = 0; don < 8; don++) decoder.submit({don, data});
+    deepStrictEqual(decoder.omitDisplay([0, 4, 5, 6, 99]), new Set([4, 5, 6]));
+    deepStrictEqual(decoder.omitDisplay([4, 6]), new Set());
+    const drained = decoder.drain();
+    deepStrictEqual(wireDon(), [0, 1, 2, 3]);
+
+    ws.receive(reply(0));
+    deepStrictEqual(wireDon(), [0, 1, 2, 3, -5]);
+    ws.receive(reply(4, 9, 1));
+    deepStrictEqual(wireDon(), [0, 1, 2, 3, -5, -6]);
+    ws.receive(reply(5, 9));
+    ws.receive(reply(5, 9, 1));
+    deepStrictEqual(wireDon(), [0, 1, 2, 3, -5, -6, -7]);
+    ws.receive(reply(6, 8));
+    deepStrictEqual(wireDon(), [0, 1, 2, 3, -5, -6, -7, 7, 'drain']);
+    for (const don of [1, 2, 3, 7]) ws.receive(reply(don));
+    ws.receive('drained');
+    await drained;
+
+    deepStrictEqual(output, [0, 1, 2, 3, 7]);
+    deepStrictEqual(omitted, [4, 5]);
+    deepStrictEqual(skipped, [6]);
+    strictEqual(decoder.transportStats.referenceOnlyFrames, 2);
+    strictEqual(decoder.transportStats.maxSentUnparsed, 4);
+    strictEqual(decoder.processingQueueSize, 0);
+    deepStrictEqual(errors, []);
+});
+
+test('rejects a reference-only completion for ordinary, duplicated or unsent input', t => {
+    setup(t);
+    const cases = [
+        {expected:'Invalid HEVC buffer acknowledgement', input:5, marked:false, twice:false},
+        {expected:'Unknown HEVC decode timestamp', input:5, marked:true, twice:true},
+        {expected:'Unknown HEVC decode timestamp', input:6, marked:true, twice:false},
+    ];
+    for (const {expected, input, marked, twice} of cases) {
+        const errors = [];
+        const decoder = new NativeHevc(() => {}, () => {}, error => errors.push(error));
+        const ws = decoder.socket, data = Uint8Array.of(0, 0, 1, 0x26);
+        ws.open();
+        ws.receive('ready');
+        for (let don = 1; don <= 6; don++) decoder.submit({don, data});
+        if (marked) decoder.omitDisplay([5, 6]);
+        ws.receive(reply(1));
+        if (twice) ws.receive(reply(input, 9, 1));
+        ws.receive(reply(input, 9, 1));
+        deepStrictEqual(errors, [expected]);
+        strictEqual(decoder.state, 'closed');
+    }
+});
+
 test('accepts a long parsed-only sequence while keeping all outstanding DONs bounded', async t => {
     setup(t);
     const skipped = [], errors = [];
@@ -365,4 +428,110 @@ test('accepts a long parsed-only sequence while keeping all outstanding DONs bou
     strictEqual(decoder.decodeQueueSize, 0);
     deepStrictEqual(skipped, Array.from({length:64}, (_,don) => don));
     deepStrictEqual(errors, []);
+});
+
+test('drains a steady-session compressed burst across decoder socket turns in FIFO order', t => {
+    setup(t);
+    let now = 20;
+    t.mock.method(performance, 'now', () => now);
+    const output = [], errors = [];
+    const decoder = new NativeHevc(frame => { output.push(frame.timestamp); frame.close(); }, () => {}, error => errors.push(error));
+    t.after(() => decoder.close());
+    const ws = decoder.socket, data = Uint8Array.of(0, 0, 1, 0x26);
+    ws.open();
+    ws.receive('ready');
+    decoder.submit({don:0, data});
+    ws.receive(reply(0));
+
+    now += 10_000;
+    for (let don = 1; don <= 84; don++) decoder.submit({don, data});
+    strictEqual(ws.sent.length, 5);
+    now += 120;
+    for (let don = 1; don <= 84; don++) ws.receive(reply(don));
+
+    deepStrictEqual(output, Array.from({length:85}, (_,don) => don));
+    deepStrictEqual(ws.sent.map(message => new DataView(message.buffer).getFloat64(0)), output);
+    strictEqual(decoder.transportStats.maxQueuedPictures, 80);
+    strictEqual(decoder.transportStats.maxQueuedAgeMs, 120);
+    strictEqual(decoder.transportStats.maxSentUnparsed, 4);
+    strictEqual(decoder.decodeQueueSize, 0);
+    deepStrictEqual(errors, []);
+});
+
+test('parse acknowledgements cannot consume the compressed allowance as native decoder memory', t => {
+    setup(t);
+    const errors = [];
+    const decoder = new NativeHevc(frame => frame.close(), () => {}, error => errors.push(error));
+    t.after(() => decoder.close());
+    const ws = decoder.socket, data = Uint8Array.of(0, 0, 1, 0x26);
+    ws.open();
+    ws.receive('ready');
+    for (let don = 0; don < 84; don++) decoder.submit({don, data});
+    for (let don = 0; don < 64; don++) ws.receive(reply(don, 9));
+    strictEqual(ws.sent.length, 64);
+    strictEqual(decoder.transportStats.sentPendingPictures, 64);
+    strictEqual(decoder.transportStats.queuedPictures, 20);
+    throws(() => decoder.submit({don:84, data}), /decoder output limit/);
+    ws.receive(reply(0));
+    strictEqual(ws.sent.length, 65);
+    strictEqual(decoder.transportStats.sentPendingPictures, 64);
+    strictEqual(decoder.transportStats.queuedPictures, 19);
+    deepStrictEqual(errors, []);
+});
+
+test('HEVC byte cap counts compressed messages queued in both JS and the WebSocket', t => {
+    setup(t);
+    const decoder = new NativeHevc(() => {}, () => {}, () => {});
+    t.after(() => decoder.close());
+    const data = new Uint8Array(7 * 1024 * 1024);
+    decoder.submit({don:0, data});
+    decoder.socket.bufferedAmount = 3 * 1024 * 1024;
+    throws(() => decoder.submit({don:1, data}), /compressed queue bytes/);
+    const {lastOverload, maxQueuedBytes} = decoder.transportStats;
+    strictEqual(maxQueuedBytes, data.byteLength + 8);
+    strictEqual(lastOverload.queuedBytes, data.byteLength + 8);
+    strictEqual(lastOverload.socketBufferedBytes, 3 * 1024 * 1024);
+});
+
+test('expired compressed input triggers recovery even if the native decoder sends no more messages', t => {
+    setup(t);
+    let now = 10;
+    t.mock.method(performance, 'now', () => now);
+    t.mock.timers.enable({apis:['setTimeout']});
+    const errors = [];
+    const decoder = new NativeHevc(() => {}, () => {}, error => errors.push(error));
+    t.after(() => decoder.close());
+    const ws = decoder.socket, data = Uint8Array.of(0, 0, 1, 0x26);
+    ws.open();
+    ws.receive('ready');
+    for (let don = 0; don < 8; don++) decoder.submit({don, data});
+    now += 219;
+    t.mock.timers.tick(219);
+    strictEqual(decoder.state, 'configured');
+    now++;
+    t.mock.timers.tick(1);
+    strictEqual(decoder.state, 'closed');
+    deepStrictEqual(decoder.transportStats.lastOverload, {limit:'no input progress', oldestQueuedAgeMs:220,
+        queuedPictures:4, queuedBytes:48, socketBufferedBytes:0, sentPendingPictures:4, sentUnparsed:4});
+    strictEqual(errors.length, 1);
+});
+
+test('occasional decode replies cannot extend the oldest compressed picture age limit', t => {
+    setup(t);
+    let now = 10;
+    t.mock.method(performance, 'now', () => now);
+    const decoder = new NativeHevc(frame => frame.close(), () => {}, () => {});
+    t.after(() => decoder.close());
+    const ws = decoder.socket, data = Uint8Array.of(0, 0, 1, 0x26);
+    ws.open();
+    ws.receive('ready');
+    for (let don = 0; don < 8; don++) decoder.submit({don, data});
+    now += 175;
+    ws.receive(reply(0));
+    strictEqual(decoder.state, 'configured');
+    now += 175;
+    ws.receive(reply(1));
+    strictEqual(decoder.state, 'closed');
+    strictEqual(decoder.transportStats.lastOverload.limit, 'compressed queue age');
+    strictEqual(decoder.transportStats.lastOverload.oldestQueuedAgeMs, 350);
 });
