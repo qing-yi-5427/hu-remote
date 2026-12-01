@@ -1,6 +1,7 @@
 """Offline checks for the guarded video's native plane and PNG diagnostics."""
 
 from io import BytesIO
+import json
 import subprocess
 import unittest
 
@@ -24,9 +25,55 @@ equal(yuv.matchesFixtureRows(rows,528,528),false);
 rows[264]=0;
 equal(yuv.matchesFixtureRows(rows,1056,528),false);
 """
-        import json
         subprocess.run(['node', '--input-type=module', '--eval', probe],
                        input=json.dumps({'source': INSTALL, 'helper': NATIVE_YUV}), text=True, check=True)
+
+    def test_phase_marker_and_seam_columns_on_the_active_canvas(self):
+        probe = """
+import {deepStrictEqual, equal} from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const code=JSON.parse(readFileSync(0,'utf8')).replace("await import('./noVNC/app/ui.js')", "({default:testUi})");
+const width=3840,height=2100, rect={left:0,top:0,width,height};
+const source={width,height,isConnected:true,getBoundingClientRect:()=>rect};
+const sink={_canvas:source,_stripeHeight:528,stats:{}};
+const session={_sink:sink,state:'streaming',stats:{},video:{stripes:4}};
+const testUi={rfb:{_ardHp:session,viewOnly:true}};
+let mode='static';
+function pixel(x,y) {
+    if(y===124 || y===156){
+        const col=(x-356)/32, row=(y-124)/32;
+        if(Number.isInteger(col)&&col>=0&&col<3){
+            const low=[1,0,2,2,1,0][row*3+col];
+            return [0,1,2].map(c=>c===low?12:240);
+        }
+        if(x===452) return Array(3).fill(mode==='unknown'?128:((mode==='moving')===(row===0)?240:12));
+    }
+    return [x%251,y%251,(x+y)%251];
+}
+globalThis.window=globalThis;
+Object.assign(globalThis,{innerWidth:width,innerHeight:height,devicePixelRatio:1,location:{search:'?deskClipboard=0'},
+    getComputedStyle:()=>({filter:'none',visibility:'visible'}),document:{
+        querySelector:selector=>selector==='#noVNC_container'?source:null,
+        createElement:()=>({getContext:()=>{let x,y;return {drawImage:(_,sx,sy)=>{x=sx;y=sy;},
+            getImageData:(_,__,w,h)=>({data:Uint8Array.from({length:w*h*4},(_,i)=>
+                i%4===3?255:pixel(x+((i>>2)%w),y+Math.floor((i>>2)/w))[i%4])})};}})
+    }});
+await eval(code);
+for(const test of ['moving','static','unknown']){
+    mode=test; equal(qaSeams.phase(),mode==='unknown'?null:mode);
+}
+const edge=qaSeams.assembled().nearBoundaries.find(({y})=>y===528);
+for(let i=0;i<7;i++){
+    const y=edge.y+i-3;
+    deepStrictEqual(edge.gradient[i],pixel(width-700,y));
+    deepStrictEqual(edge.colorGradient[i],pixel(width-310,y));
+    deepStrictEqual(edge.verticalColors[i],Array.from({length:4},(_,c)=>pixel(width-609+c*62,y)));
+}
+source.isConnected=false;
+equal(qaSeams.phase(),null);
+"""
+        subprocess.run(['node', '--input-type=module', '--eval', probe],
+                       input=json.dumps(INSTALL), text=True, check=True)
 
     def test_cropped_padded_i420_and_nv12_video_frames(self):
         test = """

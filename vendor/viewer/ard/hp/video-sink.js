@@ -16,6 +16,14 @@ import { extendSeq } from './seq.js';
 let avcHardware = 'no-preference';
 const STRIPE_WAIT_MS = 36;
 const IDLE_UPDATE_WAIT_MS = 12;
+const MAX_BUFFERED_STRIPES = 64;
+
+function coversStripes(frames, stripes) {
+    for (const stripe of stripes) {
+        if (!frames.has(stripe)) return false;
+    }
+    return true;
+}
 
 function decoderConfig(codec) {
     return {
@@ -129,6 +137,7 @@ export class VideoSink {
         this._sourceOf = new Map();     // DON → Mac source frame (common to dirty stripes)
         this._latestSource = null;
         this._latestStripe = Array(this._stripes).fill(null);
+        this._latestStripeDon = Array(this._stripes).fill(null);
         this._decoder = null;
         this._stripeDraws = Array(this._stripes).fill(0);
         this._painted = false;
@@ -136,9 +145,10 @@ export class VideoSink {
         this._holding = false;
         this.stats = { submitted: 0, decoded: 0, dropped: 0, lateStripes: 0, stripeSets: 0, paintedRefreshes: 0, commits: 0,
             stripeDraws: this._stripeDraws };
+        this._captures = new Map();     // source → decoded stripes awaiting presentation
+        this._bufferedStripes = 0;
         this._pending = new Map();
         this._pendingSource = null;
-        this._presentTimer = null;
         this._lastOutputAt = null;
 
         this._canvas = document.createElement('canvas');
@@ -232,56 +242,103 @@ export class VideoSink {
         // within one compositor interval. Neither counter measures scanout.
         if (this._stripeDraws[stripe] === this.stats.stripeSets + 1 &&
             this._stripeDraws.every(count => count > this.stats.stripeSets)) this.stats.stripeSets++;
-        if (this._latestStripe[stripe] !== null && source < this._latestStripe[stripe]) {
+        const previousFrame = this._captures.get(source)?.frames.get(stripe);
+        if (!this._newerStripe(stripe, source, frame.timestamp) || previousFrame?.timestamp > frame.timestamp) {
             this.stats.lateStripes++;
             frame.close();
+            this._flushCaptures();
             return;
         }
-        this._latestStripe[stripe] = source;
         const now = performance.now();
-        const afterIdle = this._fullShown && !this._pending.size && this._lastOutputAt !== null &&
+        const afterIdle = this._fullShown && !this._captures.size && this._lastOutputAt !== null &&
             now - this._lastOutputAt >= STRIPE_WAIT_MS;
         this._lastOutputAt = now;
-        // Every SSRC from the same capture has the same Apple extension
-        // frame ID, while each coded stripe has its own DON. Counts can
-        // drift permanently when a region stays still. Use the capture ID.
-        if (this._pending.size && (source !== this._pendingSource || this._pending.has(stripe))) {
-            this._present();
-            if (this._holding) {
-                frame.close();
-                return;
+
+        // Decode order can interleave captures. Retain stripes by the Apple
+        // capture ID until every already-submitted stripe in the update arrives.
+        let capture = this._captures.get(source);
+        if (!capture) {
+            capture = { frames: new Map(), timer: null, waited: false };
+            this._captures.set(source, capture);
+            if (this._stripes > 1) {
+                capture.timer = setTimeout(() => {
+                    capture.timer = null;
+                    capture.waited = true;
+                    this._flushCaptures();
+                }, afterIdle ? IDLE_UPDATE_WAIT_MS : STRIPE_WAIT_MS);
             }
         }
-        this._pendingSource = source;
-        // A final stripe arriving before the stride is known stays pending.
-        this._pending.get(stripe)?.close();
-        this._pending.set(stripe, frame);
-        if (this._pending.size === this._stripes) this._present();
-        else if (this._presentTimer === null) {
-            // Typing and caret updates often touch a single stripe after
-            // an idle interval. Give its neighbours a short chance to join.
-            const delay = afterIdle ? IDLE_UPDATE_WAIT_MS : STRIPE_WAIT_MS;
-            this._presentTimer = setTimeout(() => {
-                this._presentTimer = null;
-                // A queued stripe from this capture is a known part of the
-                // update. A busy decoder can return it after the dirty-region
-                // deadline. Keep this group together until that output arrives.
-                this._presentIfDecoded();
-            }, delay);
+        if (previousFrame) previousFrame.close();
+        else this._bufferedStripes++;
+        capture.frames.set(stripe, frame);
+        this._flushCaptures();
+        if (this._bufferedStripes > Math.max(MAX_BUFFERED_STRIPES, this._stripes)) {
+            this._decoderFailed('too many decoded stripes waiting for a complete capture');
         }
     }
 
-    _presentIfDecoded() {
-        for (const capture of this._sourceOf.values()) {
-            if (capture === this._pendingSource) return;
+    _newerStripe(stripe, source, don) {
+        const shown = this._latestStripe[stripe];
+        return shown === null || source > shown || (source === shown && don > this._latestStripeDon[stripe]);
+    }
+
+    _takeCapture(source, capture) {
+        clearTimeout(capture.timer);
+        this._captures.delete(source);
+        this._bufferedStripes -= capture.frames.size;
+        return capture.frames;
+    }
+
+    _flushCaptures() {
+        if (this._closed || this._holding || !this._stripeHeight || !this._captures.size) return;
+        const awaiting = new Map();
+        for (const [don, source] of this._sourceOf) {
+            const stripe = this._stripeOf.get(don);
+            if (!this._newerStripe(stripe, source, don)) continue;
+            if (!awaiting.has(source)) awaiting.set(source, new Set());
+            awaiting.get(source).add(stripe);
         }
-        this._present();
+        const sources = [...this._captures.keys()].sort((a, b) => a - b);
+        const owedSources = [...awaiting.keys()];
+        const ready = (source, index) => {
+            const capture = this._captures.get(source);
+            return !awaiting.has(source) &&
+                (capture.frames.size === this._stripes || capture.waited || index < sources.length - 1);
+        };
+        let supersededThrough = -Infinity;
+        for (let i = 0; i < sources.length && !this._holding; i++) {
+            let source = sources[i];
+            const owesOlderStripe = owedSources.some(older => older > supersededThrough && older < source);
+            if (owesOlderStripe || !ready(source, i)) {
+                // A later update can replace an older one only if it draws
+                // every region we still owe, including already decoded rows.
+                const replacement = sources.findLastIndex((later, index) => {
+                    if (index < i || !ready(later, index)) return false;
+                    const frames = this._captures.get(later).frames;
+                    if (frames.size === this._stripes) return true;
+                    for (let previous = i; previous < index; previous++) {
+                        if (!coversStripes(frames, this._captures.get(sources[previous]).frames.keys())) return false;
+                    }
+                    for (const [older, stripes] of awaiting) {
+                        if (older > supersededThrough && older < later && !coversStripes(frames, stripes)) return false;
+                    }
+                    return true;
+                });
+                if (replacement === -1) return;
+                for (; i < replacement; i++) {
+                    const obsolete = sources[i];
+                    for (const frame of this._takeCapture(obsolete, this._captures.get(obsolete)).values()) frame.close();
+                }
+                source = supersededThrough = sources[i];
+            }
+            this._pending = this._takeCapture(source, this._captures.get(source));
+            this._pendingSource = source;
+            this._present();
+        }
     }
 
     _present() {
-        clearTimeout(this._presentTimer);
-        this._presentTimer = null;
-        if (this._closed || !this._pending.size || !this._stripeHeight) return;
+        if (this._closed || this._holding || !this._pending.size) return;
         // Every stripe spans the desktop width. A short interior stripe
         // would leave rows from the previous picture in the canvas.
         for (const [stripe, frame] of this._pending) {
@@ -303,6 +360,8 @@ export class VideoSink {
                 return;
             }
             this._pending.delete(stripe);
+            this._latestStripe[stripe] = this._pendingSource;
+            this._latestStripeDon[stripe] = frame.timestamp;
             frame.close();
             this._firstStripes.add(stripe);
         }
@@ -367,10 +426,14 @@ export class VideoSink {
                 if (!codec) { this.stats.dropped++; return; }
                 if (avc && window.ipc && !hasAvcIdr(picture.data)) {
                     decoder = new NativeAvc(frame => this._paint(frame), timestamp => {
+                        const stripe = this._stripeOf.get(timestamp);
+                        const source = this._sourceOf.get(timestamp);
                         this._stripeOf.delete(timestamp);
                         this._sourceOf.delete(timestamp);
                         this.stats.dropped++;
-                        if (this._pending.size && this._presentTimer === null) this._presentIfDecoded();
+                        if (this._painted && this._newerStripe(stripe, source, timestamp)) {
+                            this._decoderFailed('the native decoder skipped a submitted stripe');
+                        } else this._flushCaptures();
                     }, reason => this._decoderFailed(reason));
                 } else {
                     decoder = this._configure(codec);
@@ -421,8 +484,9 @@ export class VideoSink {
     // the broken prediction chain may change it after this point.
     holdPicture() {
         this._holding = true;
-        clearTimeout(this._presentTimer);
-        this._presentTimer = null;
+        for (const [source, capture] of this._captures) {
+            for (const frame of this._takeCapture(source, capture).values()) frame.close();
+        }
         for (const frame of this._pending.values()) frame.close();
         this._pending.clear();
         this._stripeOf.clear();

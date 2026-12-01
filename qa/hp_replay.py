@@ -86,7 +86,8 @@ def run(exe, seconds):
         passed = (not result['errors'] and dense['submitted'] == dense['decoded'] == expected_packets and
                   dense['dropped'] == 0 and dense['lateStripes'] == 0 and dense['backlogAfterDrain'] == 0 and
                   dense['fullCanvasCommits'] == seconds*60 and dense['rafReadbackMixedCaptureStates'] == 0 and
-                  dense['lastDenseSample'] == list(range(expected_packets-4,expected_packets)) and result['sparseAllConfirmed'])
+                  dense['lastDenseSample'] == list(range(expected_packets-4,expected_packets)) and
+                  result['sparseAllConfirmed'] and result['interleaved']['passed'])
         return {'buildSha256':hashlib.sha256(exe.read_bytes()).hexdigest(),'sinkAssetSha256':sink_digest,
                 'syntheticAvcSha256':fixture_digest,'syntheticAvcBytes':clip.stat().st_size,
                 'scope':'Packaged VideoSink access unit input through actual WebCodecs, canvas and visible-window rAF readback. '

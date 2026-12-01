@@ -112,16 +112,16 @@ it('does not repaint a stale stripe after a newer capture across the 16-bit wrap
     const { sink, drawnRows, enqueue } = raster(t, 4, 8, 2);
     try {
         const olderTop = decoded(1, 4, 10, 4, 4);
-        const initialBottom = decoded(2, 4, 20, 4, 4);
-        const newerTop = decoded(3, 4, 30, 4, 4);
+        const newerTop = decoded(2, 4, 30, 4, 4);
+        const newerBottom = decoded(3, 4, 34, 4, 4);
         enqueue(1, 0, 0xffff);
-        enqueue(2, 1, 0xffff);
-        enqueue(3, 0, 0);
+        enqueue(2, 0, 0);
+        enqueue(3, 1, 0);
         sink._paint(newerTop);
+        sink._paint(newerBottom);
         sink._paint(olderTop);
-        sink._paint(initialBottom);
-        sink._present();
-        deepStrictEqual(drawnRows, [30, 31, 32, 33, 20, 21, 22, 23]);
+        deepStrictEqual(drawnRows, [30, 31, 32, 33, 34, 35, 36, 37]);
+        strictEqual(sink.stats.commits, 1);
         strictEqual(sink.stats.lateStripes, 1);
         strictEqual(olderTop.closed, 1);
     } finally {
@@ -261,5 +261,110 @@ it('holds a partially decoded capture across the timer if another submitted stri
         deepStrictEqual(drawnRows, [0, 1, 2, 3]);
         sink._paint(decoded(3, 4, 22, 2, 2));
         deepStrictEqual(drawnRows, [20, 21, 22, 23]);
+    } finally { sink.close(); }
+});
+
+it('keeps both captures intact when WebCodecs outputs their stripes interleaved', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { sink, drawnRows, enqueue } = raster(t, 4, 4, 2);
+    const frames = Array.from({ length: 6 }, (_, don) => {
+        enqueue(don, don % 2, Math.floor(don / 2));
+        return decoded(don, 4, Math.floor(don / 2) * 20 + don % 2 * 2, 2, 2);
+    });
+    try {
+        sink._paint(frames[0]);
+        sink._paint(frames[1]);
+        sink._paint(frames[2]);
+        sink._paint(frames[4]);
+        t.mock.timers.tick(80);
+        deepStrictEqual(drawnRows, [0, 1, 2, 3]);
+        strictEqual(sink.stats.commits, 1);
+        sink._paint(frames[3]);
+        deepStrictEqual(drawnRows, [20, 21, 22, 23]);
+        sink._paint(frames[5]);
+        deepStrictEqual(drawnRows, [40, 41, 42, 43]);
+        strictEqual(sink.stats.commits, 3);
+        deepStrictEqual(frames.map(frame => frame.closed), [1, 1, 1, 1, 1, 1]);
+    } finally { sink.close(); }
+});
+
+it('closes a partial capture once a newer complete desktop supersedes it', (t) => {
+    const { sink, drawnRows, enqueue } = raster(t, 4, 4, 2);
+    const frames = Array.from({ length: 4 }, (_, don) => {
+        enqueue(don, don % 2, Math.floor(don / 2));
+        return decoded(don, 4, Math.floor(don / 2) * 20 + don % 2 * 2, 2, 2);
+    });
+    try {
+        sink._paint(frames[0]);
+        sink._paint(frames[3]);
+        sink._paint(frames[2]);
+        deepStrictEqual(drawnRows, [20, 21, 22, 23]);
+        deepStrictEqual(frames.map(frame => frame.closed), [1, 0, 1, 1]);
+        sink._paint(frames[1]);
+        deepStrictEqual(drawnRows, [20, 21, 22, 23]);
+        strictEqual(sink.stats.commits, 1);
+        strictEqual(frames[1].closed, 1);
+    } finally { sink.close(); }
+});
+
+it('waits for older dirty regions before a sparse capture and clears the wait on hold', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { sink, drawnRows, enqueue } = raster(t, 4, 4, 2);
+    const frames = Array.from({ length: 5 }, (_, don) => {
+        const stripe = don % 2;
+        const capture = Math.floor(don / 2);
+        enqueue(don, stripe, capture);
+        return decoded(don, 4, capture * 20 + stripe * 2, 2, 2);
+    });
+    try {
+        sink._paint(frames[0]);
+        sink._paint(frames[1]);
+        sink._paint(frames[2]);
+        sink._paint(frames[4]);
+        t.mock.timers.tick(80);
+        deepStrictEqual(drawnRows, [0, 1, 2, 3]);
+        sink.holdPicture();
+        sink._paint(frames[3]);
+        t.mock.timers.tick(80);
+        deepStrictEqual(drawnRows, [0, 1, 2, 3]);
+        deepStrictEqual(frames.map(frame => frame.closed), [1, 1, 1, 1, 1]);
+    } finally { sink.close(); }
+});
+
+it('allows a sparse capture to replace an older reordered output only for the same region', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { sink, drawnRows, enqueue } = raster(t, 4, 4, 2);
+    try {
+        enqueue(0, 0, 0);
+        enqueue(1, 1, 0);
+        sink._paint(decoded(0, 4, 0, 2, 2));
+        sink._paint(decoded(1, 4, 2, 2, 2));
+        enqueue(2, 0, 1);
+        enqueue(3, 0, 2);
+        sink._paint(decoded(3, 4, 40, 2, 2));
+        t.mock.timers.tick(80);
+        deepStrictEqual(drawnRows, [40, 41, 2, 3]);
+        const reordered = decoded(2, 4, 20, 2, 2);
+        sink._paint(reordered);
+        strictEqual(reordered.closed, 1);
+        strictEqual(sink.stats.commits, 2);
+        deepStrictEqual(drawnRows, [40, 41, 2, 3]);
+    } finally { sink.close(); }
+});
+
+it('keeps the highest decoded DON when two outputs update the same stripe in one capture', (t) => {
+    const { sink, drawnRows, enqueue } = raster(t, 4, 4, 2);
+    try {
+        enqueue(0, 0, 1);
+        enqueue(1, 1, 1);
+        enqueue(2, 0, 1);
+        const frames = [decoded(0, 4, 0, 2, 2), decoded(1, 4, 2, 2, 2), decoded(2, 4, 10, 2, 2)];
+        sink._paint(frames[2]);
+        sink._paint(frames[0]);
+        strictEqual(frames[0].closed, 1);
+        sink._paint(frames[1]);
+        deepStrictEqual(drawnRows, [10, 11, 2, 3]);
+        strictEqual(sink.stats.commits, 1);
+        deepStrictEqual(frames.map(frame => frame.closed), [1, 1, 1]);
     } finally { sink.close(); }
 });

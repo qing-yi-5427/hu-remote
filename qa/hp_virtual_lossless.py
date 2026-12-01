@@ -90,7 +90,7 @@ def run(exe, retry_standard):
     report = {'sha256':studio_release_hash(exe),'clipboardSync':False,'pixelsSaved':False,'attempts':[]}
     with viewer('highperf','4k',mute_audio=True,executable=exe) as (dev,_):
         wait_for(lambda:snapshot(dev)['streaming'],25,'The isolated high-performance session did not stream')
-        with mac_native_fixture(lifetime=25,workload='seam-probe',dev=dev) as fixture:
+        with mac_native_fixture(lifetime=25,workload='seam-probe',dev=dev,passive_front=True) as fixture:
             report['isolationAudit'] = fixture.audit
             report['viewer'] = dev.js(INSTALL)
             report['macScreen'] = fixture.scale_screen()

@@ -680,6 +680,9 @@ private final class VisualFixture: NSView {
         for (i, color) in markers.enumerated() {
             fill(color, 344 + (i % 3) * 32, 112 + (i / 3) * 32, 24, 24)
         }
+        // The receiver must observe the transition before timing a static desktop.
+        fill(seamMotion ? .white : .black, 440, 112, 24, 24)
+        fill(seamMotion ? .black : .white, 440, 144, 24, 24)
     }
 }
 

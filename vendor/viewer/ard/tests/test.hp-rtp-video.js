@@ -130,26 +130,31 @@ function avcPicture(don, ...units) {
     return picture({ seq: don, frame: don }, [aggregate]);
 }
 
+function avcParameters({ stripe = 0, seq, frame }) {
+    return {
+        ssrc: BASE + stripe,
+        seq,
+        extension: extension(1, frame),
+        payload: concat(
+            hex('92 00 00 00 00 00 00 00 19 61 76 63 43 01 64 00 33 ff e1'),
+            u16(AVC_SPS.length), AVC_SPS, [1], u16(AVC_PPS.length), AVC_PPS),
+    };
+}
+
 // ===================================================================
 //  Payload formats
 // ===================================================================
 describe('VideoAssembler payload formats', () => {
     it('joins Apple H.264 avcC and IDR packets across sequence wrap with different counts', () => {
-        const sps = hex('67 64 00 33');
-        const pps = hex('68 ee');
-        const parameterPacket = {
-            ssrc: BASE, seq: 0xffff, extension: extension(1, 9),
-            payload: concat(
-                hex('92 00 00 00 00 00 00 00 19 61 76 63 43 01 64 00 33 ff e1'),
-                u16(sps.length), sps, [1], u16(pps.length), pps),
-        };
-        const idr = hex('65 88');
-        const picturePacket = { ssrc: BASE, seq: 0, extension: extension(2, 9), payload: idr };
+        const parameterPacket = avcParameters({ seq: 0xffff, frame: 9 });
+        const picturePacket = { ssrc: BASE, seq: 0, extension: extension(2, 9), payload: AVC_IDR };
 
         for (const packets of [[parameterPacket, picturePacket], [picturePacket, parameterPacket]]) {
             const h = harness({ codec: 'h264' });
             h.push(packets);
-            deepStrictEqual(h.pictures, [{ don: 9, stripe: 0, frame: 9, key: true, data: annexB(sps, pps, idr), codec: 'h264' }]);
+            deepStrictEqual(h.pictures, [{
+                don: 9, stripe: 0, frame: 9, key: true, data: annexB(AVC_SPS, AVC_PPS, AVC_IDR), codec: 'h264',
+            }]);
             strictEqual(h.asm.stats.malformed, 0);
         }
 
@@ -158,6 +163,51 @@ describe('VideoAssembler payload formats', () => {
         h.push([truncated, picturePacket]);
         strictEqual(h.asm.stats.malformed, 1);
         deepStrictEqual(h.pictures, []);
+    });
+
+    it('never emits orphan avcC in place of a complete single AVC packet', () => {
+        const h = harness({ codec: 'h264' });
+        h.push(avcPicture(10, AVC_IDR));
+        h.push([avcParameters({ seq: 100, frame: 11 })]);
+        h.push(picture({ seq: 101, frame: 11 }, [AVC_PREDICTED]));
+
+        deepStrictEqual(h.pictures.map(p => p.data), [annexB(AVC_IDR), annexB(AVC_PREDICTED)]);
+    });
+
+    it('leaves the last announced packet slot for the incoming AVC part', () => {
+        const h = harness({ codec: 'h264' });
+        h.push(avcPicture(10, AVC_IDR));
+        const [first, second] = picture({ seq: 101, frame: 11 }, [AVC_PREDICTED, AVC_BIDIRECTIONAL]);
+        h.push([avcParameters({ seq: 100, frame: 11 }), second, first]);
+
+        deepStrictEqual(h.pictures[1].data, annexB(AVC_PREDICTED, AVC_BIDIRECTIONAL));
+    });
+
+    it('does not attach a late avcC duplicate to a picture one RTP sequence cycle later', () => {
+        const h = harness({ codec: 'h264' });
+        const parameters = avcParameters({ seq: 100, frame: 10 });
+        const idr = { ssrc: BASE, seq: 101, extension: extension(2, 10), payload: AVC_IDR };
+        h.push([parameters, idr, parameters]);
+        h.push(picture({ seq: 0x7000, frame: 11 }, [AVC_PREDICTED]));
+        h.push(picture({ seq: 0xe000, frame: 12 }, [AVC_PREDICTED]));
+
+        const [first, second] = picture({ seq: 101, frame: 13 }, [AVC_PREDICTED, AVC_BIDIRECTIONAL]);
+        h.push([first]);
+        strictEqual(h.pictures.length, 3, 'a same-numbered avcC from the old RTP cycle cannot fill a new slot');
+        h.push([second]);
+        deepStrictEqual(h.pictures[3].data, annexB(AVC_PREDICTED, AVC_BIDIRECTIONAL));
+    });
+
+    it('tracks the cycle of avcC adjacency independently on each SSRC', () => {
+        const h = harness({ codec: 'h264' });
+        h.push(avcPicture(10, AVC_IDR));
+        h.push([avcParameters({ stripe: 1, seq: 100, frame: 13 })]);
+        h.push(picture({ seq: 0x7000, frame: 11 }, [AVC_PREDICTED]));
+        h.push(picture({ seq: 0xe000, frame: 12 }, [AVC_PREDICTED]));
+        h.push([{ ssrc: BASE + 1, seq: 101, extension: extension(2, 13), payload: AVC_IDR }]);
+
+        strictEqual(h.pictures[3].stripe, 1);
+        deepStrictEqual(h.pictures[3].data, annexB(AVC_SPS, AVC_PPS, AVC_IDR));
     });
 
     it('emits a single NAL unit picture', () => {

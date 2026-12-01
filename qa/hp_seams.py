@@ -89,7 +89,7 @@ INSTALL = """(async () => {
     const nativeYuv=__NATIVE_YUV__;
     const {default:ui}=await import('./noVNC/app/ui.js');
     const session=ui.rfb._ardHp, sink=session._sink;
-    const source=document.querySelector('canvas.noVNC_ard_hp_overlay');
+    const source=sink._canvas;
     const width=source.width, height=source.height;
     const make=(w,h)=>Object.assign(document.createElement('canvas'),{width:w,height:h});
     const gray=(data,i)=>(data[i]+data[i+1]+data[i+2])/3;
@@ -98,7 +98,6 @@ INSTALL = """(async () => {
         ctx.drawImage(image,x,y,w,h,0,0,w,h);
         return ctx.getImageData(0,0,w,h).data;
     };
-    const rgb=(image,x,y)=>Array.from(readPixels(image,x,y,1,1)).slice(0,3);
     const rowCode=(data,offset)=>{
         let grayCode=0;
         for(let bit=0;bit<12;bit++)if(gray(data,offset+(bit*16+7)*4)>147)grayCode|=1<<bit;
@@ -110,7 +109,6 @@ INSTALL = """(async () => {
         const data=readPixels(image,w-216,0,192,h);
         return Array.from({length:h},(_,y)=>rowCode(data,y*192*4));
     };
-    const publicSample=(image,x,y)=>rgb(image,x,y);
     function frameSrgbBands(frame,w,visibleRows) {
         const probes=Object.entries(nativeYuv.columns(w));
         const left=Math.min(...probes.map(([,col])=>col));
@@ -132,8 +130,17 @@ INSTALL = """(async () => {
     }
     const guard=()=>
         session===ui.rfb?._ardHp&&sink===session._sink&&session.state==='streaming'&&ui.rfb.viewOnly&&
+        source.isConnected&&getComputedStyle(source).visibility==='visible'&&
         new URLSearchParams(location.search).get('deskClipboard')==='0'&&
         fixtureMarker(source);
+    const phase=()=>{
+        if (!guard()) return null;
+        const data=readPixels(source,452,124,1,33);
+        const top=gray(data,0), bottom=gray(data,32*4);
+        if (top>200 && bottom<55) return 'moving';
+        if (top<55 && bottom>200) return 'static';
+        return null;
+    };
 
     let raw={}, copies=[];
     let restore;
@@ -188,20 +195,26 @@ INSTALL = """(async () => {
         const boundaries=[...new Set(Array.from({length:3},(_,i)=>[(i+1)*stride,Math.floor((i+1)*height/4)]).flat())]
             .filter(y=>y>10&&y+10<height).sort((a,b)=>a-b);
         return {stride,placements,incorrectRows:nonIdentity.length,firstIncorrect:nonIdentity.slice(0,18),
-            lastIncorrect:nonIdentity.slice(-18),bottom:rows.slice(-12),nearBoundaries:boundaries.map(y=>({y,
+            lastIncorrect:nonIdentity.slice(-18),bottom:rows.slice(-12),nearBoundaries:boundaries.map(y=>{
+                const pixels=readPixels(source,width-700,y-3,391,7);
+                const column=x=>Array.from({length:7},(_,i)=>{
+                    const offset=(i*391+x)*4;
+                    return Array.from(pixels.subarray(offset,offset+3));
+                });
+                const colors=Array.from({length:4},(_,i)=>column(91+i*62));
+                return {y,
                 sourceRows:rows.slice(y-8,y+9),
                 referenceGradient:[-3,-2,-1,0,1,2,3].map(d=>Math.round(51+153*(y+d+.5)/height)),
-                gradient:[-3,-2,-1,0,1,2,3].map(d=>publicSample(source,width-700,y+d)),
-                colorGradient:[-3,-2,-1,0,1,2,3].map(d=>publicSample(source,width-310,y+d)),
-                verticalColors:[-3,-2,-1,0,1,2,3].map(d=>Array.from({length:4},(_,i)=>
-                    publicSample(source,width-640+i*62+31,y+d))),
+                gradient:column(0),
+                colorGradient:column(390),
+                verticalColors:Array.from({length:7},(_,i)=>colors.map(samples=>samples[i])),
                 diagonal:[-3,-2,-1,0,1,2,3].map(d=>{
                     const row=rows[y+d], expected=Math.min(width-1200,1100)+Math.floor(row/2), start=expected-4;
                     const data=readPixels(source,start,y+d,9,1);
                     let index=0;
                     for(let i=1;i<9;i++)if(gray(data,i*4)>gray(data,index*4))index=i;
                     return [start+index,Math.round(gray(data,index*4))];
-                })})),
+                })};}),
             stats:{decoder:sink.stats.decoder,stripeSizes:sink.stats.stripeSizes,decoded:sink.stats.decoded,
                    stripeSets:sink.stats.stripeSets,commits:sink.stats.commits,assembledPictures:session.stats.pictures,
                    lateStripes:sink.stats.lateStripes??null}};
@@ -214,7 +227,7 @@ INSTALL = """(async () => {
             media:[current?.video?.width,current?.video?.height],lastMediaAgeMs:age(current?._lastMediaAt),
             lastPictureAgeMs:age(current?._lastPictureAt),lastVideoPacketAgeMs:age(current?._lastVideoPacketAt)};
     }
-    window.qaSeams={guard,fixtureMarker,diagnostic,rawStart,rawStop:async()=>{
+    window.qaSeams={guard,phase,fixtureMarker,diagnostic,rawStart,rawStop:async()=>{
         restore?.();
         await Promise.race([Promise.allSettled(copies),new Promise(resolve=>setTimeout(resolve,750))]);
         for (const value of Object.values(raw)) if (value.nativeYuv.state==='pending') {
@@ -512,7 +525,7 @@ def idle_diagnostic(executable, report, passive_front=False):
             time.sleep(2)
             result['stage'] = 'isolated-fixture'
             checkpoint()
-            with mac_native_fixture(lifetime=23,workload='seam-probe',dev=dev,passive_front=passive_front) as fixture:
+            with mac_native_fixture(lifetime=32,workload='seam-probe',dev=dev,passive_front=passive_front) as fixture:
                 result.update(isolationAudit=fixture.audit,geometry=fixture.geometry(),source=fixture.scale_screen())
                 state=dev.js(INSTALL)
                 result['viewer']=state
@@ -520,11 +533,12 @@ def idle_diagnostic(executable, report, passive_front=False):
                 if state['media']!=expected:
                     raise RuntimeError('The negotiated media did not match the isolated source extent')
                 checkpoint()
-                wait_for(lambda:dev.js('qaSeams.guard()'),6,'The isolated test pattern did not appear')
+                wait_for(lambda:dev.js('qaSeams.phase()')=='static',6,'The isolated static pattern did not appear')
                 result['sampleBeforeMotion']=dev.js('qaSeams.assembled()')
                 checkpoint()
                 try:
                     result['nativeMoving']=raw_frames(dev,state['stripes'],motion=lambda:fixture.seam_motion(True))
+                    wait_for(lambda:dev.js('qaSeams.phase()')=='moving',3,'No moving-phase marker was received')
                     result['samples']['moving']=dev.js('qaSeams.assembled()')
                     checkpoint()
                 finally:
@@ -542,6 +556,12 @@ def idle_diagnostic(executable, report, passive_front=False):
                         state=dev.js(INSTALL)
                         wait_for(lambda:dev.js('qaSeams.guard()'),3,'The verified fixture pattern was absent after rebind')
                         result[phase]['rebound']=True
+                    wait_for(lambda:dev.js('qaSeams.phase()')=='static',3,'No static-phase marker was received')
+                    result[phase]['receivedPhase']='static'
+                    result[phase]['confirmedSource']=fixture.sample()
+                    if phase=='restAfterTenSeconds' and (result[phase]['confirmedSource']['nominalTicks'] !=
+                            result['restInitial']['confirmedSource']['nominalTicks']):
+                        raise RuntimeError('The Mac test pattern advanced during the static interval')
                     assembled=dev.js('qaSeams.assembled()')
                     result['samples'][phase]=assembled
                     result[phase]['boundaryColorSteps']=boundary_steps(assembled)
@@ -571,6 +591,8 @@ def main():
     if args.idle_diagnostic:
         report=idle_diagnostic(args.exe,args.report,args.passive_front)
         print(json.dumps({'stage':report['stage'],'probeError':report.get('probeError'),'samples':list(report['samples'])}))
+        if report['stage']!='completed':
+            parser.exit(1,'The stationary virtual display could not be verified.\n')
         return
     report = (check_pointer(args.exe,args.density) if args.pointer else
               run(args.exe,args.density,args.window,args.idle))

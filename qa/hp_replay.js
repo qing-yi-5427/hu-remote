@@ -49,9 +49,9 @@
 
     const strip = Object.assign(document.createElement('canvas'), {width:432, height:4});
     const read = strip.getContext('2d',{willReadFrequently:true});
-    function markRows() {
+    function markRows(canvas = sink._canvas) {
         for (let stripe=0; stripe<stripeCount; stripe++) {
-            read.drawImage(sink._canvas,0,stripeHeight*stripe+42,432,1,0,stripe,432,1);
+            read.drawImage(canvas,0,stripeHeight*stripe+42,432,1,0,stripe,432,1);
         }
         const data = read.getImageData(0,0,432,4).data;
         return Array.from({length:4}, (_,stripe) => {
@@ -88,6 +88,60 @@
         raf=requestAnimationFrame(observe);
     }
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    async function interleavedOutput() {
+        const faults=[], order=[];
+        const check=new VideoSink({target,width,height,stripes:stripeCount,waitForFullPicture:true,
+            onError:reason=>faults.push(String(reason))});
+        const held=new Map();
+        function release(don) {
+            const frame=held.get(don);
+            held.delete(don);
+            order.push(don);
+            paint(frame);
+        }
+        const paint=check._paint.bind(check);
+        check._paint=frame=>{
+            if(frame.timestamp===7 || frame.timestamp>=9) held.set(frame.timestamp,frame);
+            else { order.push(frame.timestamp); paint(frame); }
+        };
+        function send(start,end) {
+            for(let i=start;i<end;i++){
+                const [offset,size,key]=packets[i];
+                check.push({codec:'h264',don:i,frame:i>>2,stripe:i%4,key,data:bytes.subarray(offset,offset+size)});
+            }
+        }
+        async function until(predicate) {
+            const end=performance.now()+2500;
+            while (!faults.length && !predicate() && performance.now()<end) await sleep(5);
+            return predicate();
+        }
+        try {
+            send(0,4);
+            if(!await until(()=>check._fullShown)) throw Error('No initial decoded test picture');
+            const initial=markRows(check._canvas);
+            // Submit two complete source captures. Even if newer callbacks
+            // arrive slowly, the second capture is a known four-stripe update.
+            send(4,12);
+            if(!await until(()=>held.has(7) && order.includes(8))) throw Error('No interleaved decoder output');
+            // A GPU output from capture 1 remains outstanding after capture 2
+            // has begun. Give the viewer more than either presentation timer.
+            await sleep(80);
+            const waiting=markRows(check._canvas);
+            release(7);
+            const released=markRows(check._canvas);
+            for(let i=9;i<12;i++){
+                if(!await until(()=>held.has(i))) throw Error('Missing later decoded stripe '+i);
+                release(i);
+            }
+            const expected=[8,9,10,11];
+            await until(()=>check.stats.decoded===12 && markRows(check._canvas).every((v,i)=>v===expected[i]));
+            const final=markRows(check._canvas);
+            const complete=rows=>rows.every((n,i)=>n===(rows[0]&~3)+i);
+            const passed=initial.every((n,i)=>n===i) && waiting.every((n,i)=>n===i) &&
+                complete(released) && final.every((n,i)=>n===expected[i]) && !faults.length;
+            return {passed,initial,waiting,released,final,callbackOrder:order,faults};
+        } finally { for(const frame of held.values()) frame.close(); check.close(); }
+    }
     function push(index, frame, stripe) {
         const packet=packets[index];
         const info={index, stripe, submitted:performance.now()};
@@ -143,7 +197,8 @@
                     otherStripesUnchanged:info.otherStripesUnchanged??null});
             }
         }
-        return {viewport,supportedCodecs,dense,sparse,errors,sparseP95CanvasMs:percentile(sparse.map(s=>s.inputToCanvasCommitMs).filter(Number.isFinite),.95),
+        const interleaved=await interleavedOutput();
+        return {viewport,supportedCodecs,dense,sparse,interleaved,errors,sparseP95CanvasMs:percentile(sparse.map(s=>s.inputToCanvasCommitMs).filter(Number.isFinite),.95),
             sparseP95RafMs:percentile(sparse.map(s=>s.inputToRafReadbackMs).filter(Number.isFinite),.95),
             sparseAllConfirmed:sparse.length===sparseCount&&sparse.every(s=>
                 s.paintedStripes?.length===1&&s.paintedStripes[0]===s.stripe&&s.otherStripesUnchanged),

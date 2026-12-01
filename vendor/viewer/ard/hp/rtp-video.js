@@ -212,7 +212,8 @@ export class VideoAssembler {
     constructor({ baseSsrc, stripes, onPicture, onStall, allowResync = true, stallMs = 200, codec = "hevc" }) {
         this.codec = codec;
         this._bytes = 0;
-        this._params = new Map();
+        this._params = new Map();       // stripe and extended RTP sequence → orphan avcC
+        this._avcSeq = new Map();       // stripe → highest observed extended RTP sequence
         this._baseSsrc = baseSsrc;
         this._stripes = stripes;
         this._onPicture = onPicture;
@@ -277,24 +278,32 @@ export class VideoAssembler {
 
         const avc = this.codec === 'h264';
         if (!(payload instanceof Uint8Array) || !payload.length || payload.length>65535 || !count || count>8192 || !Number.isInteger(seq) || seq<0 || seq>65535) { stats.malformed++; return; }
-        if (avc && avcParameterPacket(payload)) {
-            const part = avcParameterUnits(payload);
-            if (!part) { stats.malformed++; return; }
-            part.bytes = payload.length;
-            const after=(seq+1)&65535;
-            for (const pic of this._pictures.values()) {
-                if (!pic.data && pic.stripe===stripe && pic.parts.has(after)) { this._add(pic,seq,part,nowMs); return; }
-            }
-            if (this._params.size>=64) this._params.delete(this._params.keys().next().value);
-            this._params.set(stripe+':'+seq, {part,count}); return;
-        }
-        const part = avc ? parseAvcPayload(payload) : parsePayload(payload);
+        const isParameterPacket = avc && avcParameterPacket(payload);
+        const part = isParameterPacket ? avcParameterUnits(payload) : avc ? parseAvcPayload(payload) : parsePayload(payload);
         if (!part) {
             stats.malformed++;
             return;
         }
-
         part.bytes = payload.length;
+        if (avc) {
+            const reference = this._avcSeq.get(stripe) ?? seq;
+            seq = extendSeq(reference, seq);
+            this._avcSeq.set(stripe, Math.max(reference, seq));
+        }
+        if (isParameterPacket) {
+            // The next RTP packet identifies the picture. The avcC envelope
+            // can declare a different count from that picture.
+            for (const pic of this._pictures.values()) {
+                if (!pic.data && pic.stripe === stripe && pic.parts.has(seq + 1) && pic.parts.size < pic.count) {
+                    this._add(pic, seq, part, nowMs);
+                    return;
+                }
+            }
+            if (this._params.size>=64) this._params.delete(this._params.keys().next().value);
+            this._params.set(stripe + ':' + seq, part);
+            return;
+        }
+
         const don = this._unwrap(part.don ?? frame);
         if (this._next !== null && don < this._next) {
             // Everything from the start up to _next has been emitted whole
@@ -312,8 +321,16 @@ export class VideoAssembler {
             return;
         }
         if (avc) {
-            const prev=(seq-1)&65535, k=stripe+':'+prev, orphan=this._params.get(k);
-            if (orphan) { this._params.delete(k); this._add(pic,prev,orphan.part,nowMs); }
+            const previous = seq - 1;
+            const key = stripe + ':' + previous;
+            const params = this._params.get(key);
+            if (params) {
+                this._params.delete(key);
+                // Reserve one slot for the actual part before inserting avcC.
+                if (!pic.data && !pic.parts.has(seq) && pic.parts.size + 1 < pic.count) {
+                    this._add(pic, previous, params, nowMs);
+                }
+            }
         }
         this._add(pic,seq,part,nowMs);
     }
