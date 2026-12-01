@@ -17,7 +17,10 @@ use windows::{
     Win32::{
         Foundation::{HMODULE, HWND, POINT, RECT},
         Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+            Direct3D::{
+                D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN,
+                D3D_DRIVER_TYPE_WARP,
+            },
             Direct3D11::*,
             Dxgi::{Common::*, *},
             Gdi::ClientToScreen,
@@ -187,11 +190,37 @@ fn attached_output(rect: RECT) -> Result<(IDXGIAdapter1, IDXGIOutput1)> {
     Err("no unrotated display matches the fullscreen viewer".into())
 }
 
+fn capture_device(
+    adapter: Option<&IDXGIAdapter>,
+    driver: D3D_DRIVER_TYPE,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut device = None;
+    let mut ctx = None;
+    unsafe {
+        D3D11CreateDevice(
+            adapter,
+            driver,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut ctx),
+        )?;
+    }
+    Ok((
+        device.ok_or("missing D3D11 device")?,
+        ctx.ok_or("no D3D11 context")?,
+    ))
+}
+
 struct Reader {
     source: Source,
     staging: ID3D11Texture2D,
     ctx: ID3D11DeviceContext,
     fp16: bool,
+    capture_device: &'static str,
     office_wgc_cadence: Option<OfficeWgcCadence>,
 }
 
@@ -269,24 +298,35 @@ impl Reader {
         fp16: bool,
         office_guard: bool,
     ) -> Result<Self> {
-        let (adapter, output) = attached_output(rect)?;
-        let mut device = None;
-        let mut ctx = None;
+        let (device, ctx, capture_device, output) = if window_only {
+            // Keep the window's attached adapter on working setups. A window
+            // capture does not otherwise require a matching desktop output.
+            let hardware = match attached_output(rect) {
+                Ok((adapter, _)) => adapter
+                    .cast::<IDXGIAdapter>()
+                    .map_err(Into::into)
+                    .and_then(|adapter| capture_device(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN)),
+                Err(_) => capture_device(None, D3D_DRIVER_TYPE_HARDWARE),
+            };
+            match hardware {
+                Ok((device, ctx)) => (device, ctx, "hardware", None),
+                Err(hardware_error) => {
+                    let (device, ctx) = capture_device(None, D3D_DRIVER_TYPE_WARP).map_err(|warp_error| {
+                        format!("WGC D3D11 device creation failed (hardware: {hardware_error}; WARP: {warp_error})")
+                    })?;
+                    (device, ctx, "warp", None)
+                }
+            }
+        } else {
+            let (adapter, output) = attached_output(rect)?;
+            let (device, ctx) = capture_device(Some(&adapter.cast()?), D3D_DRIVER_TYPE_UNKNOWN)?;
+            (device, ctx, "hardware", Some(output))
+        };
         let mut office_wgc_cadence = None;
         unsafe {
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut ctx),
-            )?;
-            let device = device.ok_or("missing D3D11 device")?;
-            let source = if window_only {
+            let source = if let Some(output) = output {
+                Source::Desktop(output.DuplicateOutput(&device)?)
+            } else {
                 RoInitialize(RO_INIT_MULTITHREADED)?;
                 let interop: IGraphicsCaptureItemInterop =
                     windows::core::factory::<GraphicsCaptureItem, _>()?;
@@ -325,8 +365,6 @@ impl Reader {
                 }))?;
                 session.StartCapture()?;
                 Source::Window(pool, session, rx, token)
-            } else {
-                Source::Desktop(output.DuplicateOutput(&device)?)
             };
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: 432,
@@ -351,8 +389,9 @@ impl Reader {
             Ok(Self {
                 source,
                 staging: staging.ok_or("no staging texture")?,
-                ctx: ctx.ok_or("no D3D11 context")?,
+                ctx,
                 fp16,
+                capture_device,
                 office_wgc_cadence,
             })
         }
@@ -664,7 +703,8 @@ fn synthetic_window(reader: &Reader, seconds: u64, captures: u16) -> Result<()> 
         println!(
             "{}",
             json!({"probeAuthenticated":false,"totalWindowSamples":captured,
-            "observedWindowEvents":window_events,"markerMatches":marker_matches,"chromaMatches":comb_matches})
+            "captureDevice":reader.capture_device,"observedWindowEvents":window_events,
+            "markerMatches":marker_matches,"chromaMatches":comb_matches})
         );
         return Err(format!("WGC reported {captured} window samples, {marker_matches} matching marker guards and {comb_matches} chroma guards; none passed both").into());
     }
@@ -673,7 +713,7 @@ fn synthetic_window(reader: &Reader, seconds: u64, captures: u16) -> Result<()> 
         json!({"probeAuthenticated":true,"seconds":first.unwrap().elapsed().as_secs_f64(),"windowSamples":seen,"totalWindowSamples":captured,
         "mixedStripeSamples":mixed,"outOfRangeSamples":other,"visibleCaptures":timestamps,
         "syntheticChromaRgb":color,"syntheticColorsBySourceId":colors_by_id,
-        "observedWindowEvents":window_events})
+        "captureDevice":reader.capture_device,"observedWindowEvents":window_events})
     );
     Ok(())
 }
@@ -913,6 +953,7 @@ fn run() -> Result<()> {
             "maxUnshiftedMismatchedRowsByStripe":marker_errors.guard_max_unshifted_errors,
         })),
         "firstUnverifiedElapsedUs":first_invalid_us,"lastUnverifiedElapsedUs":last_invalid_us,
+        "captureDevice":reader.capture_device,
         "capturePixelFormat":if reader.fp16 {"RGBA16F scRGB"} else {"BGRA8"},
         "sameDrawCaptures":same_draw_captures,"sameDrawCaptureCount":same_draw_capture_count,
         "sameDrawCapturesTruncated":same_draw_capture_count > same_draw_captures.len() as u64,
