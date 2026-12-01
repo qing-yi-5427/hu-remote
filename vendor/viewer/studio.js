@@ -67,7 +67,19 @@ import { bindTitleBar } from './ard/studio-title-bar.js';
             e.preventDefault();const buttons=[...menu.querySelectorAll('button')];
             buttons[(buttons.indexOf(document.activeElement)+(e.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length].focus();
         };
-        button(actions,'\ue8a7','',t('置顶小窗'),()=>send('mini'));
+        const mini=button(actions,'\ue8a7','',t('置顶小窗'),()=>{
+            if (document.documentElement.classList.contains('deskFullscreen')) return;
+            if (mini.getAttribute('aria-pressed') !== 'true') {
+                // Freeze the display request before Windows resizes the WebView.
+                window.dispatchEvent(new CustomEvent('deskministate', {detail:{active:true}}));
+            }
+            send('mini');
+        });
+        mini.setAttribute('aria-pressed','false');
+        window.addEventListener('deskministate', e=>{
+            window.deskMiniState = e.detail;
+            mini.setAttribute('aria-pressed',String(e.detail.active));
+        });
     }
     const caps=document.createElement('div');caps.className='deskCaption';bar.append(caps);
     const fullscreen=button(caps,'\ue740','',t('切换全屏 (F11)'),()=>send('fullscreen'));

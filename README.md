@@ -10,13 +10,13 @@
 2. 下载 **hu-remote.exe**，放在固定文件夹后双击，输入 Mac 的地址和账户。勾选记住密码时使用 Windows 凭据管理器。
 3. 已保存的 Mac 可从「已保存」直接连接。只有一条保存记录时，启动器会自动选中它。选择「随窗口创建虚拟屏」或「使用 Mac 原屏」。高性能虚拟屏需要支持该模式的 Apple 芯片 Mac、可用的媒体 UDP 通路，以及 Windows 上的 Edge WebView2 Runtime。受限网络可使用原屏兼容连接。
 
-虚拟屏默认「自动（清晰优先）」。在高 DPI 显示器上使用 Retina，窗口很大时将传输保持在约 4K 像素预算内，Mac 字号可能稍大。选择「匹配 Windows 工作区」可优先保留逻辑桌面尺寸。窗口小于 Mac 接受的显示模式时，客户端会等比缩小画面。需要指定分辨率时，可选「匹配窗口物理像素」、Retina 或「固定 4K 分辨率」。使用 Mac 原屏时，工具栏可切换「适应窗口」与 1:1 原始像素，按住 Alt 拖动可平移。
+虚拟屏默认「清晰优先（自动）」。在高 DPI 显示器上使用 Retina，窗口很大时将传输保持在约 4K 像素预算内，Mac 字号可能稍大。选择「桌面空间优先」可优先保留逻辑桌面尺寸。窗口小于 Mac 接受的显示模式时，客户端会等比缩小画面。需要指定分辨率时，可选「逐像素显示（1×）」、Retina 或「固定 4K 桌面」。使用 Mac 原屏时，工具栏可切换「适应窗口」与 1:1 原始像素，按住 Alt 拖动可平移。
 
 控制高性能虚拟屏时，默认由 Windows 绘制光标。关闭高级设置中的「显示本机光标」可改为显示 Mac 视频里的指针。
 
 会话工具可收发文件和剪贴板图片，单个文件上限为 128 MiB。Windows Ctrl 默认映射为 Mac ⌘，可在设置中关闭。
 
-在远程窗口双击标题栏可最大化或还原，点击标题栏的全屏按钮可切换全屏。互会记住每台 Mac 的普通窗口大小，下次连接时恢复。
+在远程窗口双击标题栏可最大化或还原，点击标题栏的全屏按钮可切换全屏。互会记住每台 Mac 的普通窗口大小，下次连接时恢复。点「置顶小窗」只会缩小 Windows 查看器，Mac 桌面布局和传输分辨率保持原样。
 
 启动器首页显示当前版本。点「检查更新」，发现新版后点「立即更新」，程序会下载、校验、替换原文件并重新启动。首次从 0.2.3 或更早版本升级，请手动下载一次。连接配置沿用当前 Windows 用户的 `%LOCALAPPDATA%\PerchDesk`，已保存的密码沿用 Windows 凭据管理器。若旧快捷方式指向其他文件名，可从程序内重新创建。界面可选简体中文或 English。
 
@@ -35,15 +35,13 @@ Windows 系统剪贴板的自动双向粘贴仍待完整实机验收。旧版曾
 使用 Windows x64、Rust MSVC 工具链、Visual Studio C++ 生成工具和 Python 3。
 
 ```powershell
-cargo build --workspace --release --locked
+cargo build -p ard-desktop --release --locked
 cargo test --workspace --locked
-node --test (Get-ChildItem vendor/viewer/ard/tests/test.*.js).FullName
-python tools/package.py
 ```
 
-便携程序生成在 `dist/hu-remote.exe`。原屏和高级共享共用这一文件。需要离线程序包和源码 ZIP 时，运行 `python tools/package.py --archives`。
+便携程序生成在 `target/release/hu-remote.exe`。原屏和高级共享共用这一文件。
 
-发布新版本时，将该 EXE 上传至对应的 `v版本号` GitHub Release，再把本次生成的 `dist/update.json` 复制到仓库根目录并提交到 `main`。客户端据此检查版本和文件校验值。
+客户端通过仓库根目录的 `update.json` 核对发布版本、文件大小和 SHA-256。
 
 ## 开源组件
 

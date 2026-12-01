@@ -1,5 +1,5 @@
 fn main() -> std::io::Result<()> {
-    let icon = "../../vendor/viewer/perchdesk.ico";
+    let icon = "assets/hu-remote.ico";
     println!("cargo:rerun-if-changed={icon}");
     winresource::WindowsResource::new()
         .set_icon(icon)

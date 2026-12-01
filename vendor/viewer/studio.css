@@ -24,6 +24,27 @@
     padding:7px 10px; min-height:33px; border:1px solid var(--stroke);border-bottom-color:light-dark(#989898,#727272);border-radius:4px}
 .launcher :is(input,select):focus-visible,#mirraWinPanel :is(input,textarea,select):focus-visible {
     outline:0;border-bottom:2px solid var(--accent);padding-bottom:6px}
+/* Keep browser-native selection and keyboard navigation. The top-layer picker
+   can show the hovered or keyboard-focused option's description inside the list. */
+@supports (appearance:base-select) and selector(::picker(select)) {
+    select.virtualResolution, .virtualResolution::picker(select) {
+        appearance:base-select; color:var(--text); background:var(--surface);
+    }
+    .virtualResolution::picker(select) {
+        min-inline-size:min(300px, calc(100vw - 20px));
+        padding:4px 4px 62px; border:1px solid var(--stroke); border-radius:6px; box-shadow:var(--shadow);
+        font:14px var(--ui);
+    }
+    .virtualResolution option { padding:6px 8px; border-radius:4px; }
+    .virtualResolution option:is(:hover,:focus-visible) { background:var(--hover); }
+    .virtualResolution:open option:is(:hover,:focus-visible)::after {
+        content:attr(aria-description);
+        position:absolute; inset:auto 12px 8px; min-block-size:36px;
+        color:var(--muted); border-top:1px solid var(--stroke); padding-block-start:6px;
+        font:13px/1.35 var(--ui); white-space:normal; pointer-events:none;
+    }
+    .virtualResolution:has(option:hover) option:not(:hover)::after { content:none; }
+}
 .launcher .primary,#noVNC_credentials_button {border:0;border-radius:4px;min-height:34px;padding:6px 22px;
     font:600 14px var(--ui);color:var(--on-accent);background:var(--accent);cursor:pointer}
 .launcher .primary {display:block;margin:22px 0 0 auto}
@@ -51,7 +72,7 @@
     border:1px solid var(--stroke);border-radius:7px;color:var(--text);background:var(--surface);box-shadow:var(--shadow)}
 #deskTools button {display:flex;width:100%;justify-content:flex-start;height:32px;text-align:left;gap:12px;padding:0 12px}
 #deskTools i {font-size:16px;width:18px} #deskTools hr {border:0;border-top:1px solid var(--stroke);margin:4px 2px}
-#noVNC_container {top:38px!important;height:calc(100% - 38px)!important}
+#noVNC_container {position:absolute;left:0;top:38px!important;height:calc(100% - 38px)!important}
 .deskViewer #noVNC_container {border-radius:0;background:var(--base)}
 .deskViewer.noVNC_connected #noVNC_container {background:#111317}
 body:not(.deskShowControls) #noVNC_control_bar_anchor {visibility:hidden}

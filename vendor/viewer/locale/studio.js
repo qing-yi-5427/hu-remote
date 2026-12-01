@@ -42,6 +42,7 @@ export function applyStaticTranslations(root = document) {
     for (const [marker, attribute] of [
         ['title', 'title'], ['alt', 'alt'], ['value', 'value'],
         ['placeholder', 'placeholder'], ['hint', 'data-hint'],
+        ['description', 'aria-description'],
     ]) {
         const source = 'data-studio-' + marker;
         for (const element of root.querySelectorAll('[' + source + ']')) {

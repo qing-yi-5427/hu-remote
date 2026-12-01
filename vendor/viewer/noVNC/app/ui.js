@@ -1107,8 +1107,7 @@ const UI = {
         UI.rfb.addEventListener("bell", UI.bell);
         UI.rfb.addEventListener("desktopname", UI.updateDesktopName);
         UI.rfb.clipViewport = UI.getSetting('view_clip');
-        UI.rfb.scaleViewport = UI.getSetting('resize') === 'scale';
-        UI.rfb.resizeSession = UI.getSetting('resize') === 'remote';
+        UI.applyResizeMode();
         UI.rfb.qualityLevel = parseInt(UI.getSetting('quality'));
         UI.rfb.compressionLevel = parseInt(UI.getSetting('compression'));
         UI.rfb.showDotCursor = UI.getSetting('show_dot');
@@ -1385,8 +1384,10 @@ const UI = {
     applyResizeMode() {
         if (!UI.rfb) return;
 
-        UI.rfb.scaleViewport = UI.getSetting('resize') === 'scale';
-        UI.rfb.resizeSession = UI.getSetting('resize') === 'remote';
+        const mini = document.documentElement.classList.contains('deskMini');
+        const mode = UI.getSetting('resize');
+        UI.rfb.resizeSession = !mini && mode === 'remote';
+        UI.rfb.scaleViewport = mini || mode === 'scale';
     },
 
 /* ------^-------

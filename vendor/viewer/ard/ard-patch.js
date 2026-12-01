@@ -112,6 +112,7 @@ const _origNegotiateAuthentication = RFB.prototype._negotiateAuthentication;
 
 const _origSendMouse = RFB.prototype._sendMouse;
 const _origUpdateScale = RFB.prototype._updateScale;
+const _origRequestRemoteResize = RFB.prototype._requestRemoteResize;
 const _origPointerOffset = RFB.prototype._pointerOffset;
 const _origPointerPosition = RFB.prototype._pointerPosition;
 const _origHandleWheel = RFB.prototype._handleWheel;
@@ -1754,6 +1755,17 @@ RFB.prototype._ardHpOnResizeDone = function (presented) {
     }
     this.dispatchEvent(new CustomEvent('ardhpresized'));
     if (presented) queueMicrotask(() => this._ardSyncHpCursorOffer());
+};
+
+RFB.prototype._requestRemoteResize = function () {
+    // Leaving a local mini preview restores the viewer's resize preference.
+    // Only a subsequent change in normal window dimensions may resize the Mac.
+    if (this._ardRestoredScreenSize) {
+        const { w, h } = this._screenSize();
+        if (this._ardRestoredScreenSize.w === w && this._ardRestoredScreenSize.h === h) return;
+        this._ardRestoredScreenSize = null;
+    }
+    return _origRequestRemoteResize.call(this);
 };
 
 RFB.prototype._updateScale = function () {

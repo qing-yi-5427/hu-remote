@@ -326,6 +326,11 @@ mod resolution_tests {
             ("{}", VirtualResolution::Auto),
             (r#"{"fixed_4k":false}"#, VirtualResolution::Auto),
             (r#"{"fixed_4k":true}"#, VirtualResolution::Fixed4k),
+            (r#"{"virtual_resolution":"auto"}"#, VirtualResolution::Auto),
+            (
+                r#"{"virtual_resolution":"logical"}"#,
+                VirtualResolution::Logical,
+            ),
             (
                 r#"{"virtual_resolution":"physical"}"#,
                 VirtualResolution::Physical,
@@ -334,11 +339,16 @@ mod resolution_tests {
                 r#"{"virtual_resolution":"retina"}"#,
                 VirtualResolution::Retina,
             ),
+            (r#"{"virtual_resolution":"4k"}"#, VirtualResolution::Fixed4k),
         ] {
             let profile: Profile = serde_json::from_str(json).unwrap();
             assert_eq!(profile.virtual_resolution, expected);
             let saved = serde_json::to_string(&profile).unwrap();
             assert!(!saved.contains("fixed_4k"));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&saved).unwrap()["virtual_resolution"],
+                expected.studio_argument()
+            );
             assert_eq!(
                 serde_json::from_str::<Profile>(&saved)
                     .unwrap()

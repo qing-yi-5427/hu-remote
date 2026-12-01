@@ -6,15 +6,7 @@
 !/update.json
 !/crates/
 !/vendor/
-!/tools/
-!/qa/
-!/design/
-/design/*
-!/design/selected/
-/qa/desktop/
-/qa/results/
-/qa/BENCHMARK.md
-/tools/package_site.py
+/vendor/viewer/ard/tests/
 node_modules/
 __pycache__/
 target/

@@ -48,15 +48,20 @@ Mac 账户名称	Mac account name
 使用 Mac 原屏	Use the Mac display
 保持 Mac 分辨率	Keep the Mac resolution
 高性能，随窗口调整	High performance, resizes with the window
-自动（清晰优先）	Auto (prioritize sharpness)
-匹配 Windows 工作区	Match Windows workspace
-匹配窗口物理像素	Match window pixels
-Retina（2×）	Retina (2×)
+清晰优先（自动）	Sharpness first (Auto)
+按窗口大小和屏幕缩放自动调整，在高 DPI 下优先保持文字清晰。	Adapts to the window and display scaling to keep text sharp on high-DPI screens.
+桌面空间优先	Prioritize workspace
+保留与 Windows 窗口相近的工作区，大窗口下文字可能略显模糊。	Keeps a workspace similar to the Windows window, with softer text in large windows.
+逐像素显示（1×）	Pixel for pixel (1×)
+按 Windows 窗口的实际像素数创建 1× 桌面，界面元素可能更小。	Uses the window’s physical pixels for a 1× desktop, so interface elements may look smaller.
+始终使用 Retina（2×）	Always use Retina (2×)
+始终请求 2× Retina，达到分辨率上限时工作区可能缩小。	Requests 2× Retina even when the resolution limit requires a smaller workspace.
+固定 4K 桌面	Fixed 4K desktop
+请求固定 3840 × 2160 桌面，改变窗口大小时只缩放画面。	Requests a fixed 3840 × 2160 desktop and scales the picture as the window resizes.
 虚拟屏分辨率	Virtual display resolution
 视频格式	Video codec
 HEVC 4:4:4（实验）	HEVC 4:4:4 (experimental)
 自动	Auto
-固定 4K 分辨率	Fixed 4K resolution
 连接名称	Connection name
 端口	Port
 可选	Optional

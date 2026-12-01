@@ -19,6 +19,52 @@ enum FormAction {
     Studio,
 }
 
+const VIRTUAL_DISPLAY_OPTIONS: [(VirtualResolution, &str, &str); 5] = [
+    (
+        VirtualResolution::Auto,
+        "清晰优先（自动）",
+        "按窗口大小和屏幕缩放自动调整，在高 DPI 下优先保持文字清晰。",
+    ),
+    (
+        VirtualResolution::Logical,
+        "桌面空间优先",
+        "保留与 Windows 窗口相近的工作区，大窗口下文字可能略显模糊。",
+    ),
+    (
+        VirtualResolution::Physical,
+        "逐像素显示（1×）",
+        "按 Windows 窗口的实际像素数创建 1× 桌面，界面元素可能更小。",
+    ),
+    (
+        VirtualResolution::Retina,
+        "始终使用 Retina（2×）",
+        "始终请求 2× Retina，达到分辨率上限时工作区可能缩小。",
+    ),
+    (
+        VirtualResolution::Fixed4k,
+        "固定 4K 桌面",
+        "请求固定 3840 × 2160 桌面，改变窗口大小时只缩放画面。",
+    ),
+];
+
+fn virtual_display_choice(ui: &mut Ui, selected: &mut VirtualResolution) {
+    let (_, label, hint) = VIRTUAL_DISPLAY_OPTIONS
+        .iter()
+        .find(|(mode, _, _)| mode == selected)
+        .expect("every resolution has a display label");
+    egui::ComboBox::new("virtual-display-resolution", t("虚拟屏分辨率"))
+        .width(185.0)
+        .selected_text(t(label))
+        .show_ui(ui, |ui| {
+            for (mode, label, hint) in VIRTUAL_DISPLAY_OPTIONS {
+                ui.selectable_value(selected, mode, t(label))
+                    .on_hover_text(t(hint));
+            }
+        })
+        .response
+        .on_hover_text(t(hint));
+}
+
 impl App {
     pub fn home(&mut self, ctx: &egui::Context) {
         let connecting = self.task.is_some() || self.retry_at.is_some();
@@ -500,30 +546,7 @@ impl App {
                 });
             });
         if self.profile.screen == ScreenMode::Dynamic {
-            let label = |mode| match mode {
-                VirtualResolution::Auto => t("自动（清晰优先）"),
-                VirtualResolution::Logical => t("匹配 Windows 工作区"),
-                VirtualResolution::Physical => t("匹配窗口物理像素"),
-                VirtualResolution::Retina => t("Retina（2×）"),
-                VirtualResolution::Fixed4k => t("固定 4K 分辨率"),
-            };
-            egui::ComboBox::from_label(t("虚拟屏分辨率"))
-                .selected_text(label(self.profile.virtual_resolution))
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        VirtualResolution::Auto,
-                        VirtualResolution::Logical,
-                        VirtualResolution::Physical,
-                        VirtualResolution::Retina,
-                        VirtualResolution::Fixed4k,
-                    ] {
-                        ui.selectable_value(
-                            &mut self.profile.virtual_resolution,
-                            mode,
-                            label(mode),
-                        );
-                    }
-                });
+            virtual_display_choice(ui, &mut self.profile.virtual_resolution);
         }
     }
 
@@ -917,4 +940,89 @@ fn show_notice(ui: &mut Ui, notice: &Notice) {
             ui.set_width(ui.available_width());
             ui.label(egui::RichText::new(&notice.text).size(13.0).color(accent));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_display_menu_shows_the_individual_description_on_hover() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        ctx.enable_accesskit();
+        let mut selected = VirtualResolution::Auto;
+        let mut render = |time, events| {
+            ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(720.0, 480.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if time == 0.0 {
+                            let button =
+                                ui.make_persistent_id(egui::Id::new("virtual-display-resolution"));
+                            egui::Popup::open_id(ctx, button.with("popup"));
+                        }
+                        virtual_display_choice(ui, &mut selected);
+                    });
+                },
+            )
+        };
+        render(0.0, vec![]);
+        let menu = render(0.05, vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        for (index, (_, label, hint)) in VIRTUAL_DISPLAY_OPTIONS.into_iter().enumerate() {
+            let item = menu
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.label() == Some(t(label)))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .expect(label);
+            let pos = egui::pos2(
+                ((item.x0 + item.x1) * 0.5) as f32,
+                ((item.y0 + item.y1) * 0.5) as f32,
+            );
+            let time = 1.0 + 2.0 * index as f64;
+            render(
+                time - 0.5,
+                vec![egui::Event::PointerMoved(egui::pos2(500.0, 300.0))],
+            );
+            render(time, vec![egui::Event::PointerMoved(pos)]);
+            render(time + 0.2, vec![]);
+            let output = render(time + 1.0, vec![]);
+            fn has_text(shape: &egui::Shape, text: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(shape) => shape.galley.job.text == text,
+                    egui::Shape::Vec(children) => {
+                        children.iter().any(|shape| has_text(shape, text))
+                    }
+                    _ => false,
+                }
+            }
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|shape| has_text(&shape.shape, t(hint))),
+                "{label} at {pos:?}"
+            );
+        }
+        assert_eq!(selected, VirtualResolution::Auto);
+    }
 }

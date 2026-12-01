@@ -5,5 +5,11 @@
 <form id="start"><label data-studio-text="登录方式">登录方式<select id="mode"><option value="" data-studio-text="Mac 账户">Mac 账户</option><option value="control" data-studio-text="请对方允许控制">请对方允许控制</option><option value="observe" data-studio-text="请对方允许观看">请对方允许观看</option></select></label>
 <label id="identity" hidden data-studio-text="向对方显示的姓名">向对方显示的姓名<input id="requester" maxlength="63"></label>
 <label data-studio-text="会话">会话<select id="session"><option value="" data-studio-text="连接时选择">连接时选择</option><option value="share" data-studio-text="共享 Mac 当前屏幕">共享 Mac 当前屏幕</option><option value="virtual" data-studio-text="专用虚拟屏幕">专用虚拟屏幕</option><option value="highperf" data-studio-text="高性能虚拟屏幕与声音">高性能虚拟屏幕与声音</option></select></label>
-<label data-studio-text="虚拟屏尺寸">虚拟屏尺寸<select id="density"><option value="auto" data-studio-text="自动（清晰优先）">自动（清晰优先）</option><option value="logical" data-studio-text="匹配 Windows 工作区">匹配 Windows 工作区</option><option value="physical" data-studio-text="跟随窗口物理分辨率">跟随窗口物理分辨率</option><option value="retina">Retina · 2×</option><option value="4k" data-studio-text="固定 4K · 3840 × 2160">固定 4K · 3840 × 2160</option></select></label>
+<label data-studio-text="虚拟屏尺寸">虚拟屏尺寸<select id="density" class="virtualResolution">
+    <option value="auto" data-studio-text="清晰优先（自动）" data-studio-description="按窗口大小和屏幕缩放自动调整，在高 DPI 下优先保持文字清晰。">清晰优先（自动）</option>
+    <option value="logical" data-studio-text="桌面空间优先" data-studio-description="保留与 Windows 窗口相近的工作区，大窗口下文字可能略显模糊。">桌面空间优先</option>
+    <option value="physical" data-studio-text="逐像素显示（1×）" data-studio-description="按 Windows 窗口的实际像素数创建 1× 桌面，界面元素可能更小。">逐像素显示（1×）</option>
+    <option value="retina" data-studio-text="始终使用 Retina（2×）" data-studio-description="始终请求 2× Retina，达到分辨率上限时工作区可能缩小。">始终使用 Retina（2×）</option>
+    <option value="4k" data-studio-text="固定 4K 桌面" data-studio-description="请求固定 3840 × 2160 桌面，改变窗口大小时只缩放画面。">固定 4K 桌面</option>
+</select></label>
 <div class="launcherActions"><button id="deskLicenseOpen" type="button" data-studio-text="开源许可">开源许可</button><button class="primary" data-studio-text="连接">连接</button></div></form></main></body></html>

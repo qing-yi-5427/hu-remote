@@ -257,12 +257,20 @@
         let ardResizeToWindow = ardWindowFormUrl || !ardHpResolution;
         const ardPhysicalWindow = getParamCI('deskPhysical') === '1';
 
-        function ardWindowDisplay() {
+        let ardMiniDisplay = null;
+        let ardRestoringWindow = false;
+        let ardLastMiniClient = null;
+        let ardExpectedRestore = null;
+        let ardRestoredDisplay = null;
+        function ardWindowDisplay(normalWidth, normalHeight) {
+            if (ardMiniDisplay) return ardMiniDisplay;
             const box = document.getElementById('noVNC_container');
             const bounds = box?.getBoundingClientRect();
+            const width = bounds?.width ?? window.innerWidth;
+            const height = bounds?.height ?? window.innerHeight;
             return parseDisplayRequest('window@' + ardWindowScale, {
-                width: bounds?.width ?? window.innerWidth,
-                height: bounds?.height ?? window.innerHeight,
+                width: normalWidth == null ? width : normalWidth - (window.innerWidth - width),
+                height: normalHeight == null ? height : normalHeight - (window.innerHeight - height),
                 dpr: window.devicePixelRatio,
                 physical: ardPhysicalWindow,
                 screenWidth: window.screen.width,
@@ -284,20 +292,66 @@
 
         function ardFollowResize() {
             const rfb = UI.rfb;
-            if (!ardResizeToWindow || document.hidden || !rfb?.ardHighPerformanceActive ||
+            if (ardMiniDisplay || !ardResizeToWindow || document.hidden || !rfb?.ardHighPerformanceActive ||
                 !rfb.ardOnVirtualDisplay()) return;
             const display = ardWindowDisplay();
+            if (ardRestoredDisplay && !windowModeChanged(ardRestoredDisplay, display, ARD_FOLLOW_MIN_CHANGE)) return;
+            ardRestoredDisplay = null;
             if (!windowModeChanged(rfb._ardHpRequestedDisplay, display, ARD_FOLLOW_MIN_CHANGE)) return;
             // Retry the current viewport after a re-offer or remote drag ends.
             if (!rfb._ardHpResize(display)) ardFollowSchedule();
         }
 
         function ardFollowSchedule() {
-            if (!ardResizeToWindow) return;
             ardFollowStop();
+            if (ardRestoringWindow) {
+                // A maximized window can restore in multiple steps. Consume its
+                // resize notifications locally, then resume following manual resizes.
+                ardFollowTimer = setTimeout(() => {
+                    ardFollowTimer = null;
+                    // The host can acknowledge before WebView receives its normal bounds.
+                    if (ardExpectedRestore && ardLastMiniClient &&
+                        window.innerWidth === ardLastMiniClient.width && window.innerHeight === ardLastMiniClient.height &&
+                        (Math.abs(window.innerWidth - ardExpectedRestore.width) > 1 ||
+                         Math.abs(window.innerHeight - ardExpectedRestore.height) > 1)) return;
+                    ardRestoringWindow = false;
+                    ardMiniDisplay = null;
+                    ardRestoredDisplay = ardWindowDisplay();
+                    document.documentElement.classList.remove('deskMini');
+                    if (UI.rfb && UI.getSetting('resize') === 'remote') {
+                        UI.rfb._ardRestoredScreenSize = UI.rfb._screenSize();
+                    }
+                    UI.applyResizeMode();
+                }, ARD_FOLLOW_DEBOUNCE_MS);
+                return;
+            }
+            if (ardMiniDisplay) {
+                ardLastMiniClient = { width:window.innerWidth, height:window.innerHeight };
+                return;
+            }
+            if (!ardResizeToWindow) return;
             ardFollowTimer = setTimeout(() => { ardFollowTimer = null; ardFollowResize(); },
                                         ARD_FOLLOW_DEBOUNCE_MS);
         }
+
+        function ardSetMini(detail) {
+            if (detail.active) {
+                ardFollowStop();
+                ardRestoringWindow = false;
+                ardMiniDisplay ??= UI.rfb?._ardHpRequestedDisplay ||
+                    ardWindowDisplay(detail.normalWidth, detail.normalHeight);
+                document.documentElement.classList.add('deskMini');
+                UI.applyResizeMode();
+            } else if (ardMiniDisplay) {
+                if (detail.normalWidth && detail.normalHeight) {
+                    ardExpectedRestore = { width:detail.normalWidth, height:detail.normalHeight };
+                }
+                ardRestoringWindow = true;
+                ardFollowSchedule();
+            }
+        }
+        window.addEventListener('deskministate', ({detail}) => ardSetMini(detail));
+        if (window.deskMiniState?.active) ardSetMini(window.deskMiniState);
 
         const ardViewport = document.getElementById('noVNC_container');
         if (ardViewport && typeof ResizeObserver !== 'undefined') {
@@ -736,6 +790,7 @@
         document.addEventListener('keydown', (e) => {
             const dlg = document.getElementById('noVNC_ard_type_dlg');
             if (!dlg.classList.contains('noVNC_open')) return;
+            if (e.target.closest?.('#noVNC_ard_type_scale')) return;
             if (e.key === 'Enter') {
                 // Let a focused button activate itself (e.g. Disconnect); only
                 // default to Continue when focus is not on a button.
@@ -2195,7 +2250,12 @@
         </div>
         <div class="mirraDisplaySettings">
             <label data-studio-text="显示比例">Scale
-                <select id="noVNC_ard_type_scale"><option value="auto" data-studio-text="自动（清晰优先）">自动（清晰优先）</option><option value="logical" data-studio-text="匹配 Windows 工作区">匹配 Windows 工作区</option><option value="1">1×</option><option value="2">2× (HiDPI)</option></select>
+                <select id="noVNC_ard_type_scale" class="virtualResolution">
+                    <option value="auto" data-studio-text="清晰优先（自动）" data-studio-description="按窗口大小和屏幕缩放自动调整，在高 DPI 下优先保持文字清晰。">清晰优先（自动）</option>
+                    <option value="logical" data-studio-text="桌面空间优先" data-studio-description="保留与 Windows 窗口相近的工作区，大窗口下文字可能略显模糊。">桌面空间优先</option>
+                    <option value="1" data-studio-text="标准密度（1×）" data-studio-description="每个 Mac 逻辑点用一个像素绘制。">标准密度（1×）</option>
+                    <option value="2" data-studio-text="始终使用 Retina（2×）" data-studio-description="始终请求 2× Retina，达到分辨率上限时工作区可能缩小。">始终使用 Retina（2×）</option>
+                </select>
             </label>
             <label data-studio-text="视频格式">Codec
                 <select id="noVNC_ard_type_codec"><option value="auto" data-studio-text="自动">Auto</option><option value="h264">H.264</option><option value="hevc" data-studio-text="HEVC 4:4:4（实验）">HEVC 4:4:4（实验）</option></select>

@@ -18,7 +18,7 @@ use std::{
     rc::Rc,
 };
 use tao::{
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
@@ -288,7 +288,7 @@ fn run(
             let _ = proxy.send_event(StudioEvent::Action(msg.into_body()));
         })
         .build(&*window)?;
-    let mut mini = None;
+    let mut mini: Option<MiniRestore> = None;
     events.run(move |event, _, flow| {
         let _keep = (&view, &runtime, &tunnel);
         *flow = ControlFlow::Wait;
@@ -365,22 +365,27 @@ fn run(
                         "document.documentElement.classList.toggle('deskFullscreen', {fullscreen});\
                         document.getElementById('deskFullscreenButton')?.setAttribute('aria-pressed', '{fullscreen}');"
                     ));
+                    if action == "window-state" && let Some(saved) = &mini {
+                        notify_mini_state(&view, true, saved.size.to_logical(window.scale_factor()));
+                    }
                 }
                 "mini" if window.fullscreen().is_none() => {
-                    if let Some((size, pos, maximized)) = mini {
+                    if let Some(saved) = mini.take() {
                         window.set_always_on_top(false);
-                        window.set_inner_size(size);
-                        if let Some(pos) = pos {
+                        window.set_inner_size(saved.size);
+                        if let Some(pos) = saved.position {
                             window.set_outer_position(pos);
                         }
-                        window.set_maximized(maximized);
-                        mini = None;
+                        window.set_maximized(saved.maximized);
+                        notify_mini_state(&view, false, window.inner_size().to_logical(window.scale_factor()));
                     } else {
-                        mini = Some((
-                            window.inner_size(),
-                            window.outer_position().ok(),
-                            window.is_maximized(),
-                        ));
+                        let size = window.inner_size();
+                        mini = Some(MiniRestore {
+                            size,
+                            position: window.outer_position().ok(),
+                            maximized: window.is_maximized(),
+                        });
+                        notify_mini_state(&view, true, size.to_logical(window.scale_factor()));
                         window.set_maximized(false);
                         window.set_inner_size(LogicalSize::new(480., 330.));
                         window.set_always_on_top(true);
@@ -392,4 +397,17 @@ fn run(
             _ => {}
         }
     })
+}
+
+struct MiniRestore {
+    size: PhysicalSize<u32>,
+    position: Option<PhysicalPosition<i32>>,
+    maximized: bool,
+}
+
+fn notify_mini_state(view: &wry::WebView, active: bool, normal: LogicalSize<f64>) {
+    let _ = view.evaluate_script(&format!(
+        "window.dispatchEvent(new CustomEvent('deskministate', {{detail:{{active:{active},normalWidth:{},normalHeight:{}}}}}));",
+        normal.width, normal.height,
+    ));
 }
