@@ -65,6 +65,33 @@ test('negotiation can prepare the real decoder before the first AU arrives', asy
     }
 });
 
+test('GPU preparation is reused only for the same negotiated size and color space', async t => {
+    const sockets = setup(t);
+    window.perchDeskNativePresentation = true;
+    const options = {width:3840, height:2160, stripes:4, wide:true};
+    async function prepare() {
+        const waiting = NativeHevc.prepare(options);
+        sockets.at(-1).open();
+        sockets.at(-1).receive('ready');
+        return waiting;
+    }
+    const preopened = await prepare();
+    const match = new NativeHevc(() => {}, () => {}, () => {}, undefined, preopened, undefined, options);
+    t.after(() => match.close());
+    match.submit({don:0,data:Uint8Array.of(1)});
+    strictEqual(preopened.url.endsWith('&wide=1'), true);
+    strictEqual(match.socket, preopened);
+    strictEqual(preopened.sent.length, 1);
+
+    const stale = await prepare();
+    const changed = new NativeHevc(() => {}, () => {}, () => {}, undefined, stale, undefined, {...options,wide:false});
+    t.after(() => changed.close());
+    strictEqual(stale.readyState, 3);
+    strictEqual(changed.socket.url.endsWith('stripes=4'), true);
+    changed.submit({don:0,data:Uint8Array.of(1)});
+    strictEqual(changed.socket.sent.length, 0);
+});
+
 function sharedView() {
     const released = [];
     return { released,
@@ -98,6 +125,67 @@ test('native HEVC probing requires packaged IPv4 loopback and explicit ready', a
     sockets[1].receive('ready');
     strictEqual(await success, true);
     strictEqual(sockets[1].readyState, 3);
+});
+
+test('native GPU endpoint uses opaque stripe tokens, ordered commit, placement and release', t => {
+    const webview = sharedView();
+    setup(t, webview);
+    window.perchDeskNativePresentation = true;
+    const frames = [], commits = [], placements = [], errors = [];
+    const decoder = new NativeHevc(frame => frames.push(frame), () => {}, error => errors.push(error),
+        () => { throw Error('native output must not upload planes'); }, null, undefined,
+        {width:3840, height:2160, stripes:4, presented:i => commits.push(i), placed:i => placements.push(i)});
+    t.after(() => decoder.close());
+    const ws = decoder.socket;
+    strictEqual(ws.url, 'ws://127.0.0.1:14001/viewer/hevc?gpu=1&width=3840&height=2160&stripes=4');
+    ws.open();
+    ws.receive('ready');
+    decoder.submit({don:42, data:Uint8Array.of(1)});
+    ws.receive(reply(42, 16));
+    strictEqual(frames[0].native, true);
+    strictEqual(frames[0].timestamp, 42);
+    strictEqual(decoder.presentGpu([{stripe:2, frame:frames[0]}], 544), true);
+    const commit = ws.sent.at(-1), view = new DataView(commit.buffer);
+    deepStrictEqual([...commit.subarray(0, 6)], [255, 0, 1, 2, 32, 2]);
+    strictEqual(view.getFloat64(6), 42);
+    ws.receive(Uint8Array.of(255, 0).buffer);
+    deepStrictEqual(commits, [1]);
+    strictEqual(decoder.placeGpu([-2, 0, 80, 90, 0, 1, 30, 40, 4, 6, 8, 10]), 1);
+    const place = ws.sent.at(-1), geometry = new DataView(place.buffer);
+    strictEqual(place.byteLength, 50);
+    strictEqual(geometry.getInt32(2), -2);
+    strictEqual(geometry.getInt32(46), 10);
+    ws.receive(Uint8Array.of(255, 2).buffer);
+    deepStrictEqual(placements, [1]);
+    frames[0].close();
+    frames[0].close();
+    const release = ws.sent.at(-1);
+    deepStrictEqual([...release.subarray(0, 2)], [255, 1]);
+    strictEqual(new DataView(release.buffer).getFloat64(2), 42);
+    strictEqual(decoder.presentGpu([{stripe:2, frame:frames[0]}], 544), false);
+    strictEqual(decoder.transportStats.gpuStages, 1);
+    strictEqual(decoder.transportStats.gpuPresented, 1);
+    ws.receive(Uint8Array.of(255, 2).buffer);
+    deepStrictEqual(errors, ['Unexpected native HEVC presentation acknowledgement']);
+});
+
+test('a cold native queue expiry asks for a same-codec presentation retry', t => {
+    setup(t);
+    window.perchDeskNativePresentation = true;
+    let now = 10;
+    t.mock.method(performance, 'now', () => now);
+    t.mock.timers.enable({apis:['setTimeout']});
+    const errors = [];
+    const decoder = new NativeHevc(() => {}, () => {}, (error,kind) => errors.push([error,kind]),
+        undefined, undefined, undefined, {width:3840,height:2160,stripes:4});
+    t.after(() => decoder.close());
+    decoder.submit({don:0,data:Uint8Array.of(1)});
+    now += 350;
+    t.mock.timers.tick(350);
+    strictEqual(decoder.state, 'closed');
+    strictEqual(errors.length, 1);
+    strictEqual(errors[0][1], 'presentation');
+    strictEqual(decoder.transportStats.lastOverload.limit, 'compressed queue age');
 });
 
 test('native HEVC tracks buffered DONs and emits exact planar I444 with original CICP tags', async t => {

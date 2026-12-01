@@ -517,12 +517,46 @@ describe('High Performance session', () => {
 
     it('releases a prepared HEVC socket when negotiation ends before the answer', async () => {
         let closed = 0;
-        create({ prepareHevc: async () => ({ close: () => closed++ }) });
+        const prepared = [];
+        create({ prepareHevc: async stripes => {
+            prepared.push(stripes);
+            return { close: () => closed++ };
+        } });
         ws.open();
         session.handleMessage1(message1());
         await until(() => offers.length === 1);
         session.close();
+        deepStrictEqual(prepared, [4]);
         strictEqual(closed, 1);
+    });
+
+    it('retries the startup native presenter on shared HEVC and preserves explicit HEVC', async () => {
+        await negotiate({autoHevcFallback:false});
+        sinks[0].opts.onError('presenter unavailable', 'presentation');
+        await until(() => offers.length === 2);
+        deepStrictEqual(await offeredVideo(offers[1]), {stripes:4, codecs:[100]});
+        strictEqual(session.stats.presentationFallback.to, 'shared HEVC');
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2);
+        sinks[1].opts.onFirstPicture();
+        strictEqual(session.state, 'streaming');
+        strictEqual(ws.closed, false);
+    });
+
+    it('keeps HEVC on a running native presenter failure before automatic H.264 fallback', async () => {
+        await negotiate({autoHevcFallback:true});
+        sinks[0].opts.onFirstFrame();
+        sinks[0].opts.onError('native presenter lost', 'presentation');
+        await until(() => offers.length === 2);
+        deepStrictEqual(await offeredVideo(offers[1]), {stripes:4, codecs:[100]});
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2);
+        sinks[1].opts.onFirstPicture();
+        sinks[1].opts.onError('shared decoder failed');
+        await until(() => offers.length === 3);
+        deepStrictEqual(await offeredVideo(offers[2]), {stripes:1, codecs:[123]});
+        strictEqual(session.stats.codecFallback.reason, 'decoder');
+        strictEqual(ws.closed, false);
     });
 
     it('abandons the rejected native media keys and commits the four-stripe replacement epoch', async t => {

@@ -38,7 +38,7 @@ import { sessionCommand, sessionSelectAction } from './session-select.js';
 import { ardKeysym } from './keysyms.js';
 import { HpSession } from './hp/session.js';
 import { VideoSink } from './hp/video-sink.js';
-import { buildVirtualDisplayMessage, nativeVideoFit, virtualDisplayFor, virtualPointerPosition } from './hp/virtual-display.js';
+import { buildVirtualDisplayMessage, DEFAULT_VIRTUAL_DISPLAY, nativeVideoFit, virtualDisplayFor, virtualPointerPosition } from './hp/virtual-display.js';
 import { offersHighPerformance } from './hp/capability.js';
 import { readTransferMessage, completeImageRequest, checkClipboardSizes, findImage } from './mirra-transfer.js';
 
@@ -1747,6 +1747,7 @@ RFB.prototype._ardHpStart = function () {
     }
     const singleStripe = this._mirraWindowsViewer && this.ardOnVirtualDisplay() &&
         this._ardHpVirtualDisplay !== false && this._ardVideoCodecs?.includes('h264');
+    const allowNativePresentation = this._mirraWindowsViewer;
     this._ardHp = new HpSession({
         mediaUrl: this._ardHpMediaUrl,
         holdOffer,
@@ -1755,7 +1756,13 @@ RFB.prototype._ardHpStart = function () {
         requestedStripes: singleStripe ? 1 : 4,
         allowStripeFallback: !!singleStripe,
         autoHevcFallback: !!this._ardAutoHevcFallback,
-        prepareHevc: this._mirraWindowsViewer ? () => VideoSink.prepareHevc() : undefined,
+        prepareHevc: this._mirraWindowsViewer ? stripes => {
+            if (!VideoSink.nativePresentationAllowed(this._canvas)) return VideoSink.prepareHevc();
+            if (!this._ardVirtualDisplayAsked) return null;
+            const display = this._ardHpRequestedDisplay ? virtualDisplayFor(this._ardHpRequestedDisplay) : DEFAULT_VIRTUAL_DISPLAY;
+            const { pixelWidth: width, pixelHeight: height } = display.modes[0];
+            return VideoSink.prepareHevc({ width, height, stripes, wide: !!window.matchMedia?.('(color-gamut: p3)').matches });
+        } : undefined,
         endpoint: this._ardHpEndpoint,
         sendOffer: bytes => {
             if (this._ardHp?.state === 'offering' && this._ardHp._requestedStripes === 1 &&
@@ -1765,6 +1772,7 @@ RFB.prototype._ardHpStart = function () {
         createSink: opts => new VideoSink({
             ...opts,
             target: this._canvas,
+            allowNativePresentation,
             view: () => this._ardHpView(),
             beforeReveal: () => this._ardHpReveal(opts.width, opts.height),
         }),

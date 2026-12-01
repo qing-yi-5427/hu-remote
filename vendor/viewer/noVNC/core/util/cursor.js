@@ -6,7 +6,10 @@
 
 import { supportsCursorURIs, isTouchDevice } from './browser.js';
 
-const useFallback = !supportsCursorURIs || isTouchDevice;
+// WebView2 still has a Windows cursor when a touch device is attached.
+// Use it above the opt-in native visual without changing touch input.
+const nativePresentation = globalThis.window?.perchDeskNativePresentation === true;
+const useFallback = !supportsCursorURIs || (isTouchDevice && !nativePresentation);
 
 export default class Cursor {
     constructor() {
@@ -15,6 +18,7 @@ export default class Cursor {
         this._canvas = document.createElement('canvas');
 
         if (useFallback) {
+            this._canvas.className = 'noVNC_software_cursor';
             this._canvas.style.position = 'fixed';
             this._canvas.style.zIndex = '65535';
             this._canvas.style.pointerEvents = 'none';

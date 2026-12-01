@@ -10,6 +10,10 @@
 //! bytes mark an undisplayed DON at end of stream. Text `drain` ends with
 //! `drained`.
 //! Shared WebView2 slots are negotiated separately on the same socket.
+//! The opt-in GPU transport emits only the 16-byte picture header. GPU
+//! commands start with 0xff and can commit, release, and place that socket's
+//! pictures. Completed commit and placement reply with [0xff, 0] and
+//! [0xff, 2] respectively.
 
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -31,8 +35,13 @@ use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use crate::hevc_shared::{Mapping, Peer};
 
+#[path = "hevc_gpu.rs"]
+pub(crate) mod gpu;
+use gpu::Phase;
+
 const MAX_WIDTH: u32 = 4096;
 const MAX_HEIGHT: u32 = 2304;
+const MAX_STRIPES: usize = 4;
 const MAX_PENDING: usize = 64;
 const MAX_TIMESTAMP: f64 = (1_u64 << 53) as f64 - 1.0;
 const OUTPUT_HEADER: usize = 16;
@@ -114,6 +123,7 @@ fn check(status: CUresult, detail: &'static str) -> Report<()> {
 struct Context {
     driver: &'static Driver,
     handle: CUcontext,
+    device: CUdevice,
 }
 
 impl Context {
@@ -135,7 +145,11 @@ impl Context {
                 if (driver.create_context)(&mut handle, 0, device) != CUresult::CUDA_SUCCESS {
                     continue;
                 }
-                let context = Self { driver, handle };
+                let context = Self {
+                    driver,
+                    handle,
+                    device,
+                };
                 // The POD capability structure permits initialization to zero.
                 let mut caps: CUVIDDECODECAPS = std::mem::zeroed();
                 caps.eCodecType = cudaVideoCodec::HEVC;
@@ -244,16 +258,20 @@ struct Flow {
     geometry: Option<Geometry>,
     surface_count: c_int,
     color: [u8; 4],
-    colors: [Option<[u8; 4]>; SURFACES],
+    pictures: [Option<(Geometry, [u8; 4])>; SURFACES],
     pending: BTreeMap<i64, PictureOutput>,
     output: mpsc::Sender<Message>,
     callback_error: Option<&'static str>,
     shared: Option<Arc<Peer>>,
     mapping: Option<Mapping>,
+    gpu: Option<gpu::Presenter>,
+    cold_gpu: gpu::ColdTrace,
+    gpu_perf: gpu::PerfTrace,
 }
 
 impl Flow {
     fn sequence(&mut self, format: &CUVIDEOFORMAT) -> Report<c_int> {
+        self.cold_gpu.point("first-sequence");
         if format.codec != cudaVideoCodec::HEVC
             || format.chroma_format != cudaVideoChromaFormat::YUV444
             || format.bit_depth_luma_minus8 != 0
@@ -275,9 +293,16 @@ impl Flow {
             vui.video_full_range_flag() as u8,
         ];
         if let Some(current) = self.geometry {
-            if current != geometry || surfaces > self.surface_count {
+            if surfaces > self.surface_count
+                || current.coded_width != geometry.coded_width
+                || current.coded_height != geometry.coded_height
+                || (self.gpu.is_none() && current != geometry)
+            {
                 return Err("NVDEC stream changed geometry");
             }
+            // The GPU path can accept a different conformance crop inside
+            // the same coded surface. Reordered output retains its own crop.
+            self.geometry = Some(geometry);
             return Ok(self.surface_count);
         }
         // SAFETY: All reserved fields of this POD SDK struct must be zero.
@@ -306,6 +331,7 @@ impl Flow {
             unsafe { (self.driver.create_decoder)(&mut self.decoder, &mut request) },
             "NVDEC decoder creation",
         )?;
+        self.cold_gpu.point("decoder-surfaces");
         self.geometry = Some(geometry);
         self.surface_count = surfaces;
         if let Some(shared) = &self.shared {
@@ -328,19 +354,21 @@ impl Flow {
         // SAFETY: The SDK parser owns picture and its bitstream until this
         // synchronous callback returns; the same worker owns the decoder.
         check(
-            unsafe { (self.driver.decode)(self.decoder, picture) },
+            self.gpu_perf.time(Phase::NvdecDecode, || unsafe {
+                (self.driver.decode)(self.decoder, picture)
+            }),
             "NVDEC decode",
         )?;
-        self.colors[index] = Some(self.color);
+        self.cold_gpu.point("first-decode");
+        self.pictures[index] = Some((self.geometry.ok_or("missing NVDEC geometry")?, self.color));
         Ok(1)
     }
 
     fn display(&mut self, info: &CUVIDPARSERDISPINFO) -> Report<c_int> {
         let index = picture_index(info.picture_index, self.surface_count)?;
-        let geometry = self.geometry.ok_or("missing NVDEC geometry")?;
-        let color = self.colors[index]
+        let (geometry, color) = self.pictures[index]
             .take()
-            .ok_or("missing NVDEC picture color")?;
+            .ok_or("missing NVDEC picture geometry or color")?;
         let output = self
             .pending
             .remove(&info.timestamp)
@@ -354,8 +382,25 @@ impl Flow {
                 info.picture_index,
                 geometry,
                 None,
+                &mut self.gpu_perf,
             )?;
             self.send(receipt(info.timestamp, Receipt::ReferenceOnly))?;
+            return Ok(1);
+        }
+        let header = picture_header(info.timestamp, geometry, color);
+        if let Some(presenter) = &mut self.gpu {
+            self.cold_gpu.point("first-display");
+            presenter.stage(
+                self.driver,
+                self.decoder,
+                info,
+                geometry,
+                color,
+                &mut self.gpu_perf,
+            )?;
+            self.cold_gpu.point("first-stage");
+            self.send(Message::Binary(header.to_vec().into()))?;
+            self.cold_gpu.point("first-reply");
             return Ok(1);
         }
         let width = usize::from(geometry.width);
@@ -367,10 +412,7 @@ impl Flow {
         reply
             .try_reserve_exact(length)
             .map_err(|_| "NVDEC frame allocation")?;
-        reply.extend_from_slice(&timestamp(info.timestamp));
-        reply.extend_from_slice(&geometry.width.to_be_bytes());
-        reply.extend_from_slice(&geometry.height.to_be_bytes());
-        reply.extend_from_slice(&color);
+        reply.extend_from_slice(&header);
         let target = if let Some(lease) = lease {
             reply.extend_from_slice(&lease.index.to_be_bytes());
             reply.extend_from_slice(&lease.number.to_be_bytes());
@@ -388,6 +430,7 @@ impl Flow {
             info.picture_index,
             geometry,
             Some(target),
+            &mut self.gpu_perf,
         )?;
         if let Some(lease) = lease {
             if !self
@@ -412,6 +455,7 @@ impl Flow {
         index: c_int,
         geometry: Geometry,
         target: Option<&mut [MaybeUninit<u8>]>,
+        perf: &mut gpu::PerfTrace,
     ) -> Report<()> {
         // SAFETY: CUVIDPROCPARAMS is POD and all unused fields must be zero.
         let mut params: CUVIDPROCPARAMS = unsafe { std::mem::zeroed() };
@@ -420,7 +464,9 @@ impl Flow {
         // SAFETY: The display callback owns this valid surface index until
         // unmap. The pointers remain alive for the synchronous map call.
         check(
-            unsafe { (driver.map)(decoder, index, &mut device, &mut pitch, &mut params) },
+            perf.time(Phase::NvdecMap, || unsafe {
+                (driver.map)(decoder, index, &mut device, &mut pitch, &mut params)
+            }),
             "NVDEC map",
         )?;
         let result = (|| {
@@ -428,7 +474,9 @@ impl Flow {
             // synchronized decode completion before we query its result.
             let mut status: CUVIDGETDECODESTATUS = unsafe { std::mem::zeroed() };
             check(
-                unsafe { (driver.status)(decoder, index, &mut status) },
+                perf.time(Phase::NvdecStatus, || unsafe {
+                    (driver.status)(decoder, index, &mut status)
+                }),
                 "NVDEC decode status",
             )?;
             if status.decodeStatus != cuvidDecodeStatus::SUCCESS
@@ -443,7 +491,9 @@ impl Flow {
             Ok(())
         })();
         // SAFETY: Always release the exact mapping, even on status/copy error.
-        let unmapped = unsafe { (driver.unmap)(decoder, device) };
+        let unmapped = perf.time(Phase::NvdecUnmap, || unsafe {
+            (driver.unmap)(decoder, device)
+        });
         result?;
         check(unmapped, "NVDEC unmap")
     }
@@ -545,13 +595,29 @@ struct Decoder {
     context: Context,
     parser: CUvideoparser,
     flow: Box<Flow>,
+    last_gpu_token: i64,
 }
 
 impl Decoder {
-    fn new(output: mpsc::Sender<Message>, shared: Option<Arc<Peer>>) -> Option<Self> {
+    fn new(
+        output: mpsc::Sender<Message>,
+        shared: Option<Arc<Peer>>,
+        gpu: Option<GpuTarget>,
+    ) -> Option<Self> {
+        let native = gpu.is_some();
+        let mut cold_gpu = gpu::ColdTrace::new(native);
+        cold_gpu.point("socket-worker");
         let (context, caps) = Context::open()?;
+        cold_gpu.point("cuda-context");
+        let gpu = gpu
+            .map(|target| {
+                gpu::Presenter::new(context.driver, context.device, target, &mut cold_gpu)
+            })
+            .transpose()
+            .ok()?;
         let mut this = Self {
             parser: ptr::null_mut(),
+            last_gpu_token: 0,
             flow: Box::new(Flow {
                 driver: context.driver,
                 caps,
@@ -559,12 +625,15 @@ impl Decoder {
                 geometry: None,
                 surface_count: 0,
                 color: [2, 2, 2, 0],
-                colors: [None; SURFACES],
+                pictures: [None; SURFACES],
                 pending: BTreeMap::new(),
                 output,
                 callback_error: None,
                 shared,
                 mapping: None,
+                gpu,
+                cold_gpu,
+                gpu_perf: gpu::PerfTrace::new(native),
             }),
             context,
         };
@@ -584,6 +653,7 @@ impl Decoder {
             "NVDEC parser creation",
         )
         .ok()?;
+        this.flow.cold_gpu.point("parser");
         Some(this)
     }
 
@@ -591,6 +661,9 @@ impl Decoder {
         let (token, output, data) = request(input)?;
         if self.flow.pending.len() >= MAX_PENDING {
             return Err("NVDEC input queue or timestamp");
+        }
+        if self.flow.gpu.is_some() {
+            advance_gpu_token(&mut self.last_gpu_token, token)?;
         }
         let Entry::Vacant(entry) = self.flow.pending.entry(token) else {
             return Err("NVDEC input queue or timestamp");
@@ -602,7 +675,12 @@ impl Decoder {
             payload: data.as_ptr(),
             timestamp: token,
         };
-        self.parse(&mut packet)?;
+        self.flow.cold_gpu.point("first-submit");
+        // The parse call can synchronously invoke several nested phases.
+        let sample = self.flow.gpu_perf.begin(Phase::ParserSubmit);
+        let parsed = self.parse(&mut packet);
+        self.flow.gpu_perf.end(sample);
+        parsed?;
         if self.flow.pending.contains_key(&token) {
             self.flow.send(receipt(token, Receipt::Buffered))?;
         }
@@ -617,11 +695,35 @@ impl Decoder {
             timestamp: 0,
         };
         self.parse(&mut packet)?;
-        for token in self.flow.pending.keys() {
+        for (token, _) in std::mem::take(&mut self.flow.pending) {
             self.flow
-                .send(Message::Binary(timestamp(*token).to_vec().into()))?;
+                .send(Message::Binary(timestamp(token).to_vec().into()))?;
         }
         self.flow.send(Message::Text("drained".into()))
+    }
+
+    fn gpu_command(&mut self, input: &[u8]) -> Report<()> {
+        let gpu = self.flow.gpu.as_mut().ok_or("unexpected GPU command")?;
+        match gpu_command(input)? {
+            GpuCommand::Commit {
+                stride,
+                entries,
+                len,
+            } => {
+                gpu.commit(stride, &entries[..len], &mut self.flow.gpu_perf)?;
+                self.flow.cold_gpu.point("first-commit");
+                self.flow.cold_gpu.finish();
+                self.flow.send(Message::Binary([0xff, 0].as_slice().into()))
+            }
+            GpuCommand::Release(token) => {
+                gpu.release(token);
+                Ok(())
+            }
+            GpuCommand::Place(placement) => {
+                gpu.place(placement, &mut self.flow.gpu_perf)?;
+                self.flow.send(Message::Binary([0xff, 2].as_slice().into()))
+            }
+        }
     }
 
     fn parse(&mut self, packet: &mut CUVIDSOURCEDATAPACKET) -> Report<()> {
@@ -637,6 +739,8 @@ impl Decoder {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
+        // CUDA graphics registrations must be released with this context current.
+        drop(self.flow.gpu.take());
         // SAFETY: Both handles were created and used on this worker. No
         // callbacks or mappings remain before destruction.
         unsafe {
@@ -673,6 +777,143 @@ fn timestamp(token: i64) -> [u8; 8] {
     ((token - 1) as f64).to_be_bytes()
 }
 
+fn advance_gpu_token(last: &mut i64, token: i64) -> Report<()> {
+    // Input is emitted in decoding order. Output can reorder; rejecting
+    // reuse on input prevents a stale release from closing a new stripe.
+    if token <= *last {
+        return Err("NVDEC GPU picture token was reused or went backwards");
+    }
+    *last = token;
+    Ok(())
+}
+
+fn picture_header(token: i64, geometry: Geometry, color: [u8; 4]) -> [u8; OUTPUT_HEADER] {
+    let mut bytes = [0; OUTPUT_HEADER];
+    bytes[..8].copy_from_slice(&timestamp(token));
+    bytes[8..10].copy_from_slice(&geometry.width.to_be_bytes());
+    bytes[10..12].copy_from_slice(&geometry.height.to_be_bytes());
+    bytes[12..].copy_from_slice(&color);
+    bytes
+}
+
+pub(crate) struct GpuTarget {
+    window: Arc<gpu::WindowSurface>,
+    width: u16,
+    height: u16,
+    stripes: u8,
+    wide: bool,
+}
+
+impl GpuTarget {
+    pub(crate) fn new(
+        window: Arc<gpu::WindowSurface>,
+        width: u16,
+        height: u16,
+        stripes: u8,
+        wide: bool,
+    ) -> Option<Self> {
+        if width == 0
+            || u32::from(width) > MAX_WIDTH
+            || height == 0
+            || u32::from(height) > MAX_HEIGHT
+            || !(1..=MAX_STRIPES as u8).contains(&stripes)
+        {
+            return None;
+        }
+        Some(Self {
+            window,
+            width,
+            height,
+            stripes,
+            wide,
+        })
+    }
+}
+
+enum GpuCommand {
+    Commit {
+        stride: u16,
+        entries: [(u8, i64); MAX_STRIPES],
+        len: usize,
+    },
+    Release(i64),
+    Place(Option<gpu::Placement>),
+}
+
+fn gpu_don(bytes: &[u8]) -> Report<i64> {
+    let don = f64::from_be_bytes(bytes.try_into().map_err(|_| "invalid GPU picture token")?);
+    if !(0.0..=MAX_TIMESTAMP).contains(&don) || don.fract() != 0.0 {
+        return Err("invalid GPU picture token");
+    }
+    Ok(don as i64 + 1)
+}
+
+fn gpu_command(input: &[u8]) -> Report<GpuCommand> {
+    match input {
+        [0xff, 0, count, high, low, payload @ ..] => {
+            let stride = u16::from_be_bytes([*high, *low]);
+            let len = usize::from(*count);
+            if !(1..=MAX_STRIPES).contains(&len)
+                || payload.len() != len * 9
+                || stride == 0
+                || u32::from(stride) > MAX_HEIGHT
+            {
+                return Err("invalid GPU commit size or stride");
+            }
+            let mut entries = [(0, 0); MAX_STRIPES];
+            let mut mask = 0_u8;
+            for (i, entry) in payload.as_chunks::<9>().0.iter().enumerate() {
+                let stripe = entry[0];
+                let token = gpu_don(&entry[1..])?;
+                if usize::from(stripe) >= MAX_STRIPES
+                    || mask & (1 << stripe) != 0
+                    || entries[..i].iter().any(|&(_, existing)| existing == token)
+                {
+                    return Err("invalid or duplicate GPU stripe");
+                }
+                mask |= 1 << stripe;
+                entries[i] = (stripe, token);
+            }
+            Ok(GpuCommand::Commit {
+                stride,
+                entries,
+                len,
+            })
+        }
+        [0xff, 1, payload @ ..] => Ok(GpuCommand::Release(gpu_don(payload)?)),
+        [0xff, 2] => Ok(GpuCommand::Place(None)),
+        [0xff, 2, payload @ ..]
+            if (32..=160).contains(&payload.len()) && payload.len().is_multiple_of(16) =>
+        {
+            let mut rects = payload.as_chunks::<16>().0.iter().map(gpu_rect);
+            let image = rects.next().expect("image rectangle")?;
+            let clip = rects.next().expect("clip rectangle")?;
+            Ok(GpuCommand::Place(Some(gpu::Placement {
+                image,
+                clip,
+                exclusions: rects.collect::<Report<Vec<_>>>()?,
+            })))
+        }
+        _ => Err("unknown GPU command"),
+    }
+}
+
+fn gpu_rect(bytes: &[u8; 16]) -> Report<[i32; 4]> {
+    let mut rect = [0_i32; 4];
+    for (value, bytes) in rect.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *value = i32::from_be_bytes(*bytes);
+    }
+    let [x, y, width, height] = rect;
+    if width <= 0
+        || height <= 0
+        || x.checked_add(width).is_none()
+        || y.checked_add(height).is_none()
+    {
+        return Err("invalid GPU placement");
+    }
+    Ok(rect)
+}
+
 enum Receipt {
     Buffered = 0,
     ReferenceOnly = 1,
@@ -688,19 +929,33 @@ fn run(
     mut commands: mpsc::Receiver<Message>,
     output: mpsc::Sender<Message>,
     shared: Option<Arc<Peer>>,
+    gpu: Option<GpuTarget>,
 ) {
-    let Some(mut decoder) = Decoder::new(output.clone(), shared) else {
+    let Some(mut decoder) = Decoder::new(output.clone(), shared, gpu) else {
         let _ = output.blocking_send(Message::Text("unavailable".into()));
         return;
     };
+    decoder.flow.cold_gpu.point("socket-ready");
     if decoder.flow.send(Message::Text("ready".into())).is_err() {
         return;
     }
-    while let Some(message) = commands.blocking_recv() {
-        let (result, drained) = match message {
-            Message::Binary(data) => (decoder.submit(&data), false),
-            Message::Text(text) if text.as_str() == "drain" => (decoder.drain(), true),
-            _ => (Err("unsupported NVDEC command"), false),
+    let has_presenter = decoder.flow.gpu.is_some();
+    let mut drained = false;
+    while let Some(message) = decoder
+        .flow
+        .gpu_perf
+        .time(Phase::CommandIdle, || commands.blocking_recv())
+    {
+        let result = match message {
+            Message::Binary(data) if has_presenter && data.first() == Some(&0xff) => {
+                decoder.gpu_command(&data)
+            }
+            Message::Binary(data) if !drained => decoder.submit(&data),
+            Message::Text(text) if !drained && text.as_str() == "drain" => {
+                drained = true;
+                decoder.drain()
+            }
+            _ => Err("unsupported NVDEC command"),
         };
         if let Err(reason) = result {
             let _ = output.blocking_send(Message::Close(Some(CloseFrame {
@@ -709,23 +964,26 @@ fn run(
             })));
             return;
         }
-        if drained {
+        // Presentation still accepts commit and release for EOS output.
+        if drained && !has_presenter {
             return;
         }
     }
 }
 
-pub async fn serve(socket: WebSocket, shared: Option<Arc<Peer>>) {
+pub async fn serve(socket: WebSocket, shared: Option<Arc<Peer>>, gpu: Option<GpuTarget>) {
     // Bounded in both directions, with only the parser's DPB retaining decoded
     // references. One blocking worker keeps the CUDA context on one thread.
     let (commands, reader) = mpsc::channel(1);
     let (output, mut replies) = mpsc::channel(1);
     let shared_worker = shared.clone();
-    tokio::task::spawn_blocking(move || run(reader, output, shared_worker));
+    let wait_for_presenter_drop = gpu.is_some();
+    let worker = tokio::task::spawn_blocking(move || run(reader, output, shared_worker, gpu));
     let (mut writer, mut reader) = socket.split();
-    let receive = async {
+    let shared_receiver = shared.as_ref().map(Arc::clone);
+    let receive = async move {
         while let Some(Ok(message)) = reader.next().await {
-            if let Some(peer) = &shared {
+            if let Some(peer) = &shared_receiver {
                 match &message {
                     Message::Text(text)
                         if let Some(generation) = text.as_str().strip_prefix("shared-ready:") =>
@@ -754,7 +1012,7 @@ pub async fn serve(socket: WebSocket, shared: Option<Arc<Peer>>) {
             }
         }
     };
-    let send = async {
+    let send = async move {
         while let Some(message) = replies.recv().await {
             if writer.send(message).await.is_err() {
                 return;
@@ -768,6 +1026,9 @@ pub async fn serve(socket: WebSocket, shared: Option<Arc<Peer>>) {
     }
     if let Some(peer) = shared {
         peer.close();
+    }
+    if wait_for_presenter_drop {
+        let _ = worker.await;
     }
 }
 
@@ -879,5 +1140,105 @@ mod tests {
             assert_eq!(&data[8..], &[code]);
         }
         assert_eq!(timestamp(8), 7.0_f64.to_be_bytes());
+    }
+
+    #[test]
+    fn gpu_descriptor_is_the_existing_pixel_header_without_pixels() {
+        let geometry = Geometry {
+            coded_width: 3840,
+            coded_height: 544,
+            left: 0,
+            top: 0,
+            width: 3840,
+            height: 540,
+        };
+        let data = picture_header(44, geometry, [12, 13, 1, 1]);
+        assert_eq!(
+            (&data[..8], &data[8..12], &data[12..]),
+            (
+                43.0_f64.to_be_bytes().as_slice(),
+                [15, 0, 2, 28].as_slice(),
+                [12, 13, 1, 1].as_slice()
+            )
+        );
+    }
+
+    fn commit(stride: u16, entries: &[(u8, f64)]) -> Vec<u8> {
+        let mut command = vec![0xff, 0, entries.len() as u8];
+        command.extend_from_slice(&stride.to_be_bytes());
+        for (stripe, don) in entries {
+            command.push(*stripe);
+            command.extend_from_slice(&don.to_be_bytes());
+        }
+        command
+    }
+
+    #[test]
+    fn gpu_commit_preserves_sparse_stripe_indices_and_parser_tokens() {
+        let command = commit(544, &[(3, 147.0), (1, 121.0)]);
+        let Ok(GpuCommand::Commit {
+            stride,
+            entries,
+            len,
+        }) = gpu_command(&command)
+        else {
+            panic!("could not decode sparse commit");
+        };
+        assert_eq!(stride, 544);
+        assert_eq!(&entries[..len], &[(3, 148), (1, 122)]);
+        for bad in [
+            commit(0, &[(1, 0.0)]),
+            commit(544, &[]),
+            commit(544, &[(4, 0.0)]),
+            commit(544, &[(3, 0.0), (3, 1.0)]),
+            commit(544, &[(2, 0.0), (3, 0.0)]),
+            commit(544, &[(1, -1.0)]),
+            commit(544, &[(1, MAX_TIMESTAMP + 1.0)]),
+            commit(544, &[(1, f64::NAN)]),
+            command[..command.len() - 1].to_vec(),
+        ] {
+            assert!(gpu_command(&bad).is_err(), "accepted {bad:?}");
+        }
+        let mut release = vec![0xff, 1];
+        release.extend_from_slice(&0.0_f64.to_be_bytes());
+        assert!(matches!(gpu_command(&release), Ok(GpuCommand::Release(1))));
+    }
+
+    #[test]
+    fn gpu_tokens_cannot_be_reused_after_stage_release_or_reference_only() {
+        let mut last = 0;
+        let (first, _, _) = request(&packet(23.0)).unwrap();
+        let (second, _, _) = request(&packet(-25.0)).unwrap();
+        assert!(advance_gpu_token(&mut last, first).is_ok());
+        assert!(advance_gpu_token(&mut last, second).is_ok());
+        assert!(advance_gpu_token(&mut last, first).is_err());
+        assert!(advance_gpu_token(&mut last, second).is_err());
+        assert!(advance_gpu_token(&mut last, second + 2).is_ok());
+    }
+
+    #[test]
+    fn gpu_placement_accepts_negative_image_origin_and_bounded_exclusions() {
+        fn encode(rects: &[[i32; 4]]) -> Vec<u8> {
+            let mut command = vec![0xff, 2];
+            command.extend(rects.iter().flatten().flat_map(|value| value.to_be_bytes()));
+            command
+        }
+        assert!(matches!(
+            gpu_command(&[0xff, 2]),
+            Ok(GpuCommand::Place(None))
+        ));
+        let image = [-40, 0, 4000, 2200];
+        let clip = [0, 35, 3840, 2100];
+        let tray = [0, 1990, 800, 145];
+        let Ok(GpuCommand::Place(Some(placed))) = gpu_command(&encode(&[image, clip, tray])) else {
+            panic!("could not decode placement");
+        };
+        assert_eq!(placed.image, image);
+        assert_eq!(placed.clip, clip);
+        assert_eq!(placed.exclusions, vec![tray]);
+        assert!(gpu_command(&encode(&[image])).is_err());
+        assert!(gpu_command(&encode(&[image; 11])).is_err());
+        assert!(gpu_command(&encode(&[image, [0, 0, 0, 12]])).is_err());
+        assert!(gpu_command(&encode(&[image, [i32::MAX, 0, 1, 12]])).is_err());
     }
 }

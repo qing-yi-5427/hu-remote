@@ -143,6 +143,10 @@ fn run(
             .build(&events)?,
     );
     let clipboard_owner = window.hwnd();
+    let native_gpu = options
+        .get("--native-gpu")
+        .is_some_and(|value| value == "1");
+    let presentation = native_gpu.then(|| hevc::gpu::WindowSurface::new(clipboard_owner));
     let prefix = runtime
         .block_on(bridge::start(
             mac,
@@ -150,6 +154,7 @@ fn run(
             !read_only,
             clipboard_owner,
             shared.clone(),
+            presentation,
         ))
         .map_err(|error| locale.error("无法打开高级共享：{error}", error))?;
     let reduced_color = tunnel.is_some()
@@ -199,8 +204,9 @@ fn run(
         .get("--qa-clipboard-observer")
         .is_some_and(|value| value == "1");
     let js_locale = serde_json::to_string(locale)?;
-    let initial_script =
-        format!("window.macdeskSettings = {initial}; window.perchDeskLocale = {js_locale};");
+    let initial_script = format!(
+        "window.macdeskSettings = {initial}; window.perchDeskLocale = {js_locale}; window.perchDeskNativePresentation = {native_gpu};"
+    );
     let save_title = locale.text("另存到 Windows").to_owned();
     let settings_error = locale.text("无法保存输入设置：{error}").to_owned();
     #[cfg(feature = "qa")]

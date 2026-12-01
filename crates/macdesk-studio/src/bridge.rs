@@ -3,7 +3,7 @@ use axum::{
     Router,
     body::Body,
     extract::{
-        Path, Request, State, WebSocketUpgrade,
+        Path, Query, Request, State, WebSocketUpgrade,
         ws::{CloseFrame, Message, WebSocket},
     },
     http::{HeaderMap, Method, StatusCode, header},
@@ -49,13 +49,33 @@ struct Session {
     allow_clipboard: bool,
     images: Arc<std::sync::Mutex<crate::image_clipboard::Images>>,
     hevc_shared: crate::hevc_shared::Broker,
+    hevc_gpu: Option<GpuRelay>,
 }
+
+#[derive(Clone)]
+struct GpuRelay {
+    window: Arc<crate::hevc::gpu::WindowSurface>,
+    slots: Arc<Semaphore>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HevcGpuQuery {
+    gpu: u8,
+    width: u16,
+    height: u16,
+    stripes: u8,
+    #[serde(default)]
+    wide: u8,
+}
+
 pub async fn start(
     mac: SocketAddr,
     allow_media: bool,
     allow_clipboard: bool,
     clipboard_owner: isize,
     hevc_shared: crate::hevc_shared::Broker,
+    hevc_gpu: Option<Arc<crate::hevc::gpu::WindowSurface>>,
 ) -> io::Result<String> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let authority = listener.local_addr()?.to_string();
@@ -71,6 +91,11 @@ pub async fn start(
         allow_media,
         allow_clipboard,
         hevc_shared,
+        hevc_gpu: hevc_gpu.map(|window| GpuRelay {
+            window,
+            // The previous picture can remain visible until its replacement commits.
+            slots: Arc::new(Semaphore::new(2)),
+        }),
         images: Arc::new(std::sync::Mutex::new(crate::image_clipboard::Images::new(
             clipboard_owner,
         ))),
@@ -145,6 +170,35 @@ async fn decode_hevc(
     if !s.allow_media || !same_origin(&s, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let (gpu, gpu_permit) = if uri
+        .query()
+        .is_some_and(|query| query.split('&').any(|field| field.starts_with("gpu=")))
+    {
+        let Some(relay) = s.hevc_gpu else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let Ok(Query(query)) = Query::<HevcGpuQuery>::try_from_uri(&uri) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if query.gpu != 1 || query.wide > 1 {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let Some(target) = crate::hevc::GpuTarget::new(
+            relay.window,
+            query.width,
+            query.height,
+            query.stripes,
+            query.wide == 1,
+        ) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Ok(gpu_permit) = relay.slots.try_acquire_owned() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        (Some(target), Some(gpu_permit))
+    } else {
+        (None, None)
+    };
     let Ok(permit) = s.decoders.try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -152,7 +206,8 @@ async fn decode_hevc(
     ws.max_message_size(8 << 20)
         .on_upgrade(move |ws| async move {
             let _permit = permit;
-            crate::hevc::serve(ws, shared).await;
+            let _gpu_permit = gpu_permit;
+            crate::hevc::serve(ws, shared, gpu).await;
         })
         .into_response()
 }

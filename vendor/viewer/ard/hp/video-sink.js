@@ -19,10 +19,14 @@ let avcHardware = 'no-preference';
 let nativeHevcAvailable = false;
 const hevcFallback = new WeakMap();
 const useCanvas2dNext = new WeakSet();
+const useSharedHevcNext = new WeakSet();
 const STRIPE_WAIT_MS = 36;
 const IDLE_UPDATE_WAIT_MS = 12;
 const MAX_BUFFERED_STRIPES = 64;
 const CATCH_UP_AFTER_PICTURES = 24;
+const GPU_OVERLAYS = '#deskBar, #deskTools, #noVNC_control_bar, #noVNC_control_bar_handle, ' +
+    '#noVNC_control_bar_hint, #noVNC_status, #noVNC_transition, .noVNC_panel.noVNC_open, [popover]:popover-open';
+const GPU_UI = '#deskBar, #deskTools, #noVNC_control_bar_anchor, #noVNC_status, #noVNC_transition, .noVNC_panel, dialog, [popover], .noVNC_software_cursor';
 
 function hasPlanarHevc4k() {
     const platform = globalThis.navigator?.userAgentData?.platform || globalThis.navigator?.platform;
@@ -126,8 +130,42 @@ function targetBox(target, parent) {
     };
 }
 
+// DComp uses physical WebView client pixels. Round rectangle edges once so
+// that fractional DPI and negative/clipped framebuffer origins stay aligned.
+export function nativeOverlayPlacement(target, view, viewport, overlays = []) {
+    const {width, height, dpr} = viewport;
+    if (![width, height, dpr].every(value => value > 0 && Number.isFinite(value))) return null;
+    const g = overlayGeometry(target, view), c = g.clip;
+    const bounds = [g.left + c.left, g.top + c.top, g.left + g.width - c.right, g.top + g.height - c.bottom];
+    const clipped = [Math.max(0, bounds[0]), Math.max(0, bounds[1]), Math.min(width, bounds[2]), Math.min(height, bounds[3])];
+    const pixels = ([left, top, right, bottom], outward = false) => {
+        const start = [left, top].map(value => (outward ? Math.floor : Math.round)(value * dpr));
+        const end = [right, bottom].map(value => (outward ? Math.ceil : Math.round)(value * dpr));
+        return [start[0], start[1], end[0] - start[0], end[1] - start[1]];
+    };
+    if (!clipped.every(Number.isFinite)) return null;
+    const image = pixels([g.left, g.top, g.left + g.width, g.top + g.height]);
+    const clip = pixels(clipped);
+    if (image[2] <= 0 || image[3] <= 0 || clip[2] <= 0 || clip[3] <= 0) return null;
+    const exclusions = [];
+    for (const {left, top, right, bottom} of overlays) {
+        const box = [Math.max(clipped[0], left), Math.max(clipped[1], top), Math.min(clipped[2], right), Math.min(clipped[3], bottom)];
+        if (box[2] > box[0] && box[3] > box[1]) {
+            if (exclusions.length === 8) return null;
+            const [left, top, width, height] = pixels(box, true);
+            const x = Math.max(left, clip[0]), y = Math.max(top, clip[1]);
+            exclusions.push([x, y, Math.min(left + width, clip[0] + clip[2]) - x,
+                Math.min(top + height, clip[1] + clip[3]) - y]);
+        }
+    }
+    return [...image, ...clip, ...exclusions.flat()];
+}
+
 export class VideoSink {
-    static prepareHevc() { return nativeHevcAvailable ? NativeHevc.prepare() : null; }
+    static prepareHevc(gpuOptions = null) { return nativeHevcAvailable ? NativeHevc.prepare(gpuOptions) : null; }
+    static nativePresentationAllowed(target) {
+        return NativeHevc.nativePresentationEnabled() && !useSharedHevcNext.has(target);
+    }
 
     // Whether this browser can decode the streams the server sends.
     static async codecCapabilities({ allowNativeHevc = true, checkAutoHevc = true } = {}) {
@@ -177,7 +215,7 @@ export class VideoSink {
      * onError(reason):  the decoder failed; the sink is unusable afterwards
      */
     constructor({ target, view, width, height, stripes, waitForFullPicture, beforeReveal, onFirstFrame, onFirstPicture,
-                  onError, allowNativeAvc = true, preparedHevc = null }) {
+                  onError, allowNativeAvc = true, preparedHevc = null, allowNativePresentation = true }) {
         this._target = target;
         this._view = view || (() => null);
         this._viewKey = '';
@@ -223,6 +261,7 @@ export class VideoSink {
         });
         const wide = window.matchMedia?.('(color-gamut: p3)').matches;
         this._canvasOptions = { alpha: false, colorSpace: wide ? 'display-p3' : 'srgb' };
+        this._allowGpu = allowNativePresentation && VideoSink.nativePresentationAllowed(target);
         this._ctx = this._canvas.getContext('2d', this._canvasOptions);
         target.insertAdjacentElement('afterend', this._canvas);
 
@@ -242,6 +281,10 @@ export class VideoSink {
                 this._lastRefresh = this.stats.commits;
             }
             if (this._viewKey !== this._currentViewKey()) this._align();
+            else if (this._gpuLayoutDirty || this._gpuTransitions?.size) {
+                for (const element of this._gpuTransitions) if (!element.isConnected) this._gpuTransitions.delete(element);
+                this._placeGpu();
+            }
             this._watchId = requestAnimationFrame(this._watch);
         };
         this._watchId = requestAnimationFrame(this._watch);
@@ -266,6 +309,64 @@ export class VideoSink {
             clipPath: (c.top || c.right || c.bottom || c.left)
                 ? `inset(${c.top}px ${c.right}px ${c.bottom}px ${c.left}px)` : 'none',
         });
+        this._placeGpu();
+    }
+
+    _watchGpuLayout() {
+        const mark = () => { this._gpuLayoutDirty = true; };
+        const transition = event => {
+            if (!event.target.closest?.(GPU_UI)) return;
+            const key = event.target;
+            if (event.type === 'transitionrun') this._gpuTransitions.add(key);
+            else this._gpuTransitions.delete(key);
+            mark();
+        };
+        const gamut = window.matchMedia?.('(color-gamut: p3)');
+        const colorChanged = () => {
+            if (this._decoder?.nativePresentation) this._nativePresentationFailed('display color gamut changed');
+        };
+        const abort = new AbortController(), signal = abort.signal;
+        this._gpuTransitions = new Set();
+        this._gpuLayoutAbort = abort;
+        window.addEventListener('scroll', mark, {capture:true, passive:true, signal});
+        document.addEventListener('visibilitychange', mark, {signal});
+        for (const name of ['transitionrun', 'transitionend', 'transitioncancel']) {
+            document.addEventListener(name, transition, {signal});
+        }
+        gamut?.addEventListener?.('change', colorChanged, {signal});
+        this._gpuUiObserver = new MutationObserver(records => {
+            if (records.some(({target, addedNodes, removedNodes}) => target === document.body ||
+                target === document.documentElement || target.closest?.(GPU_UI) ||
+                [...addedNodes, ...removedNodes].some(node => node.matches?.(GPU_UI) || node.querySelector?.(GPU_UI)))) mark();
+        });
+        this._gpuUiObserver.observe(document.documentElement, {subtree:true, attributes:true, childList:true,
+            attributeFilter:['class','open','hidden','style']});
+    }
+
+    _placeGpu() {
+        this._gpuLayoutDirty = false;
+        const decoder = this._decoder?.nativePresentation ? this._decoder : this._heldGpu;
+        if (!decoder || !this._painted) return;
+        const softwareCursor = document.querySelector('.noVNC_software_cursor');
+        if (this._decoder === decoder && softwareCursor?.width > 0 && softwareCursor.height > 0 &&
+            getComputedStyle(softwareCursor).visibility === 'visible') {
+            this._nativePresentationFailed('software cursor requires shared presentation');
+            return;
+        }
+        let rect = null;
+        if (!document.hidden && !document.querySelector('dialog[open]')) {
+            const overlays = [...document.querySelectorAll(GPU_OVERLAYS)].filter(element => {
+                const style = getComputedStyle(element);
+                return style.display !== 'none' && style.visibility === 'visible' && Number(style.opacity) > 0;
+            }).map(element => element.getBoundingClientRect());
+            rect = nativeOverlayPlacement(this._target.getBoundingClientRect(), this._view(),
+                {width:window.innerWidth, height:window.innerHeight, dpr:window.devicePixelRatio}, overlays);
+        }
+        const key = rect?.join() ?? 'hidden';
+        if (this._gpuPlacementKey !== key) {
+            const placement = decoder.placeGpu(rect);
+            if (placement) this._gpuPlacementKey = key;
+        }
     }
 
     _configure(codec) {
@@ -284,6 +385,23 @@ export class VideoSink {
 
     _configureNative(Decoder) {
         if (Decoder === NativeHevc) this._useCanvas2d = useCanvas2dNext.delete(this._target);
+        const gpu = Decoder === NativeHevc && this._allowGpu ? {
+            width: this._canvas.width, height: this._canvas.height, stripes: this._stripes,
+            wide: this._canvasOptions.colorSpace === 'display-p3',
+            presented: count => {
+                if (this._decoder !== decoder) return;
+                this.stats.nativePresented = count;
+                const commit = this._gpuAcks.shift();
+                this._picturePresented(commit.source, commit.fullPicture, commit.stripes);
+            },
+            placed: count => {
+                if (this._decoder !== decoder || count !== 1 || !this._nativeRevealing) return;
+                const fullPicture = this._nativeRevealing.fullPicture;
+                this._nativeRevealing = null;
+                this._onFirstFrame();
+                this._confirmFullPicture(fullPicture);
+            },
+        } : undefined;
         const decoder = new Decoder(frame => {
             if (this._decoder === decoder) this._paint(frame);
             else frame.close();
@@ -302,6 +420,10 @@ export class VideoSink {
             // Try the browser on the next HEVC sink for this canvas. This
             // fallback belongs to one replacement, not the driver's probe.
             if (Decoder === NativeHevc) {
+                if (stage === 'presentation') {
+                    this._nativePresentationFailed(reason);
+                    return;
+                }
                 if (stage === 'staging') useCanvas2dNext.add(this._target);
                 else hevcFallback.set(this._target, reason);
             }
@@ -314,9 +436,25 @@ export class VideoSink {
             this.stats.decoded++;
             this.stats.referenceOnly = (this.stats.referenceOnly || 0) + 1;
             this._flushCaptures();
-        });
+        }, gpu);
         if (Decoder === NativeHevc) this._preparedHevc = null;
+        if (decoder.nativePresentation) {
+            this._gpuAcks = [];
+            this.stats.renderer = 'D3D11 I444';
+            this._watchGpuLayout();
+        }
         return decoder;
+    }
+
+    _nativePresentationFailed(reason) {
+        useSharedHevcNext.add(this._target);
+        this._decoderFailed('native HEVC presentation: ' + reason, 'presentation');
+    }
+
+    nativePresentationTimeout() {
+        if (!this._decoder?.nativePresentation || this._fullShown) return false;
+        this._nativePresentationFailed('the first picture did not reach the native surface');
+        return true;
     }
 
     _stageHevc(sample) {
@@ -514,6 +652,7 @@ export class VideoSink {
 
     _present() {
         if (this._closed || this._holding || !this._pending.size) return;
+        const native = this._decoder?.nativePresentation;
         // Every stripe spans the desktop width. A short interior stripe
         // would leave rows from the previous picture in the canvas.
         for (const [stripe, frame] of this._pending) {
@@ -527,8 +666,13 @@ export class VideoSink {
                 return;
             }
         }
+        const source = this._pendingSource;
+        const nativeStripes = native ? [...this._pending.keys()] : null;
         try {
-            if (this._planar) {
+            if (native) {
+                const stripes = Array.from(this._pending, ([stripe, frame]) => ({ stripe, frame }));
+                if (!this._decoder.presentGpu(stripes, this._stripeHeight)) throw new Error('native surface is unavailable');
+            } else if (this._planar) {
                 const stripes = Array.from(this._pending, ([stripe, frame]) => ({ stripe, frame }));
                 if (!this._planar.render(stripes, this._stripeHeight)) throw new Error('incomplete HEVC surface');
             } else {
@@ -536,7 +680,8 @@ export class VideoSink {
             }
         } catch (error) {
             const reason = 'could not draw decoded stripe: ' + error.message;
-            if (this._planar) this._planarFailed(reason);
+            if (native) this._nativePresentationFailed(reason);
+            else if (this._planar) this._planarFailed(reason);
             else this._decoderFailed(reason);
             return;
         }
@@ -548,6 +693,11 @@ export class VideoSink {
             this._firstStripes.add(stripe);
         }
         const fullPicture = this._firstStripes.size >= this._stripes;
+        if (this._holding) return;
+        if (native) {
+            this._gpuAcks.push({source, fullPicture, stripes:nativeStripes});
+            return;
+        }
         if (this._decoderReplacement) {
             if (!fullPicture) return;
             try {
@@ -558,17 +708,27 @@ export class VideoSink {
             }
             this._decoderReplacement = null;
         }
+        this._picturePresented(source, fullPicture);
+    }
+
+    _picturePresented(source, fullPicture, nativeStripes) {
         this.stats.commits++;
-        if (this._catchUpSource !== null && this._pendingSource >= this._catchUpSource) this._catchUpSource = null;
+        if (this._catchUpSource !== null && source >= this._catchUpSource) this._catchUpSource = null;
         if (!this._painted && (!this._waitForFullPicture || fullPicture)) {
             this._painted = true;
             this._beforeReveal?.();
             // Present above the held canvas before it is disposed next frame.
             this._canvas.parentElement?.append(this._canvas);
+            if (nativeStripes) this._nativeRevealing = {fullPicture};
             this._align();
+            if (nativeStripes) return;
             this._canvas.style.visibility = 'visible';
             this._onFirstFrame();
         }
+        if (!this._nativeRevealing) this._confirmFullPicture(fullPicture);
+    }
+
+    _confirmFullPicture(fullPicture) {
         if (!this._fullShown && fullPicture) {
             this._fullShown = true;
             this._hevcFallbackReason = undefined;
@@ -687,7 +847,8 @@ export class VideoSink {
             }));
             this.stats.submitted++;
         } catch (e) {
-            this._decoderFailed('decode: ' + e.message);
+            if (this._decoder?.nativePresentation && !this._fullShown) this._nativePresentationFailed('decode: ' + e.message);
+            else this._decoderFailed('decode: ' + e.message);
         }
     }
 
@@ -695,7 +856,9 @@ export class VideoSink {
     // decoded picture for ordering. Such a tail may need future input, so the
     // session's media/picture watchdogs and the decoder's pending limit still apply.
     get backlog() {
-        if (this._decoder instanceof NativeAvc || this._decoder instanceof NativeHevc) return this._decoder.processingQueueSize;
+        if (this._decoder instanceof NativeAvc || this._decoder instanceof NativeHevc) {
+            return this._decoder.processingQueueSize + (this._gpuAcks?.length ?? 0);
+        }
         // WebCodecs dequeues work when it hands it to the codec. The codec
         // may still owe all those output frames, even with an empty queue.
         return Math.max(this._stripeOf.size, this._decoder?.decodeQueueSize || 0);
@@ -705,11 +868,11 @@ export class VideoSink {
     get awaitingAvcIdr() { return this._awaitingAvcIdr && !this._holding; }
     get decoderSwitchPending() { return Boolean(this._decoderReplacement); }
 
-    _decoderFailed(reason) {
+    _decoderFailed(reason, kind) {
         if (this._closed || this._holding) return;
         this.holdPicture();
         const first = this._hevcFallbackReason;
-        this._onError(first ? first + ' (WebCodecs fallback: ' + reason + ')' : reason);
+        this._onError(first ? first + ' (WebCodecs fallback: ' + reason + ')' : reason, kind);
     }
 
     // Keep the displayed canvas during recovery. No delayed output from
@@ -719,10 +882,10 @@ export class VideoSink {
         this._preparedHevc?.close();
         this._preparedHevc = null;
         this._decoderReplacement = null;
-        this._discardDecoderOutput();
+        this._discardDecoderOutput(true);
     }
 
-    _discardDecoderOutput() {
+    _discardDecoderOutput(keepNativePicture = false) {
         for (const [source, capture] of this._captures) {
             for (const frame of this._takeCapture(source, capture).values()) frame.close();
         }
@@ -732,13 +895,24 @@ export class VideoSink {
         this._sourceOf.clear();
         const decoder = this._decoder;
         this._decoder = null;
-        if (decoder && decoder.state !== 'closed') decoder.close();
+        if (this._gpuAcks) this._gpuAcks.length = 0;
+        this._nativeRevealing = null;
+        if (decoder && decoder.state !== 'closed') {
+            if (keepNativePicture && this._fullShown && decoder.nativePresentation) {
+                decoder.holdGpu();
+                this._heldGpu = decoder;
+            } else decoder.close();
+        }
     }
 
     close() {
         if (this._closed) return;
         this._closed = true;
         this.holdPicture();
+        this._heldGpu?.close();
+        this._heldGpu = null;
+        this._gpuLayoutAbort?.abort();
+        this._gpuUiObserver?.disconnect();
         this._observer.disconnect();
         window.removeEventListener('resize', this._align);
         cancelAnimationFrame(this._watchId);

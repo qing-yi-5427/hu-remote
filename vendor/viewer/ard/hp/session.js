@@ -68,7 +68,7 @@ const RESIZE_PICTURE_MS = 2500;
 // that the trouble is not passing, and it falls back to Standard.
 const RECOVERY_MAX = 3;
 const RECOVERY_WINDOW_MS = 30000;
-const RECOVERABLE = new Set(['stalled', 'media-stopped', 'overloaded', 'decoder']);
+const RECOVERABLE = new Set(['stalled', 'media-stopped', 'overloaded', 'decoder', 'presentation']);
 
 function isRtcp(packet) {
     return packet.length > 1 && packet[1] >= 192 && packet[1] <= 223;
@@ -421,7 +421,7 @@ export class HpSession {
                 endpoint: this._endpoint, videoCodecs: this._videoCodecs, requestedStripes: this._requestedStripes,
             }),
             this._nativeMedia?.prepare(secrets),
-            this._videoCodecs[0] === 'hevc' && this._prepareHevc?.()?.then(socket => {
+            this._videoCodecs[0] === 'hevc' && this._prepareHevc?.(this._requestedStripes)?.then(socket => {
                 if (!this._torn && (secrets === this._secrets || secrets === this._pendingSecrets)) {
                     this._preparedHevc = socket;
                 } else socket?.close();
@@ -539,15 +539,27 @@ export class HpSession {
         this._log('startup: trying four H.264 stripes on the same session');
     }
 
-    _retryFirstPicture() {
-        if (this.state !== 'waiting' || this._startupRetryUsed || this.reoffering()) return false;
-        if (this._autoHevcFallback) this._switchAutoHevc('no-picture');
-        else if (this._canFallbackToFourStripes()) this._useFourStripes();
-        else {
-            const { packets, ignored, malformed, duplicates } = this._assembler.stats;
-            if (packets <= ignored + malformed + duplicates) return false;
-            this._startupRetryUsed = true;
-            this._log('startup: retrying media before showing a picture');
+    _retrySharedHevc(reason, detail) {
+        if (reason !== 'presentation' || this.stats.presentationFallback || this._videoCodecs[0] !== 'hevc') return false;
+        this.stats.presentationFallback = {from:'D3D11', to:'shared HEVC', detail};
+        this._presentationFallbackPending = true;
+        this._log('retrying HEVC with shared presentation on the same virtual display');
+        return true;
+    }
+
+    _retryFirstPicture(reason, detail) {
+        if (this.state !== 'waiting' || this.reoffering()) return false;
+        const shared = this._retrySharedHevc(reason, detail);
+        if (!shared) {
+            if (this._startupRetryUsed) return false;
+            if (this._autoHevcFallback) this._switchAutoHevc('no-picture');
+            else if (this._canFallbackToFourStripes()) this._useFourStripes();
+            else {
+                const { packets, ignored, malformed, duplicates } = this._assembler.stats;
+                if (packets <= ignored + malformed + duplicates) return false;
+                this._startupRetryUsed = true;
+                this._log('startup: retrying media before showing a picture');
+            }
         }
         this._avcIdrDeadline = null;
         this._recovering = true;
@@ -557,17 +569,17 @@ export class HpSession {
     }
 
     _startupVideoFailed(reason, detail) {
-        if (this.state === 'streaming' && this._autoHevcFallback) {
-            this._streamingFail('decoder', detail);
+        if (this.state === 'streaming' && (this._autoHevcFallback || reason === 'presentation')) {
+            this._streamingFail(reason === 'presentation' ? reason : 'decoder', detail);
             return;
         }
-        if ((this._autoHevcFallback || this._canFallbackToFourStripes()) && this.state === 'waiting') {
+        if ((reason === 'presentation' || this._autoHevcFallback || this._canFallbackToFourStripes()) && this.state === 'waiting') {
             if (this.reoffering()) return;
             if (this._visibility?.hidden) {
                 this._watchPresentation(0, () => this._startupVideoFailed(reason, detail));
                 return;
             }
-            if (this._retryFirstPicture()) return;
+            if (this._retryFirstPicture(reason, detail)) return;
         }
         this._fail(reason, detail);
     }
@@ -583,6 +595,7 @@ export class HpSession {
         this._presentationDeadline = null;
         this._avcIdrDeadline = null;
         this._lastPictureAt = this._now();
+        this._presentationFallbackPending = false;
         this._setState('streaming');
     }
 
@@ -592,11 +605,15 @@ export class HpSession {
             return;
         }
         const recovery = this._recovering;
+        const shared = this._presentationFallbackPending;
+        this._presentationFallbackPending = false;
         this._takePreparedHevc()?.close();
         this._presentationDeadline = null;
         this._endReoffer();
         this._resizeDone();
-        if (recovery) this._fail(reason, detail);
+        if (recovery && shared && this._autoHevcFallback && this.state === 'waiting' && this._retryFirstPicture()) return;
+        if (recovery && shared && this._autoHevcFallback && this.state === 'streaming') this._streamingFail('decoder', detail);
+        else if (recovery) this._fail(reason, detail);
         else if (this._sink?.holding || this._geometryAwaitingPicture()) this._streamingFail('stalled', detail);
         else this._resumeVisibleWatchdogs();
     }
@@ -634,7 +651,8 @@ export class HpSession {
             // A lost RTP picture can briefly stall either codec. Recover the
             // same stream first. Switch immediately for a typed renderer
             // failure, sustained overload, or when a recovery has just failed.
-            if ((reason === 'decoder' || reason === 'overloaded' ||
+            const shared = this._retrySharedHevc(reason, detail);
+            if (!shared && (reason === 'decoder' || reason === 'presentation' || reason === 'overloaded' ||
                  (reason === 'stalled' && this._recoveryAt.length)) &&
                 this._switchAutoHevc(reason, detail)) this._sink?.holdPicture?.();
             this._recoveryAt.push(now);
@@ -715,6 +733,7 @@ export class HpSession {
         };
         const showNew = () => {
             if (!finish()) return;
+            this._presentationFallbackPending = false;
             if (oldSink && oldSink !== sink) oldSink.close();
             this._resizeOldSink = null;
             this._resizeDone();
@@ -733,7 +752,7 @@ export class HpSession {
             }
             // Keep the last complete image while the normal recovery budget
             // handles a failed decoder or a replacement that never paints.
-            if (startup && this.state === 'waiting') this._startupVideoFailed('no-picture', reason);
+            if (startup && this.state === 'waiting') this._startupVideoFailed(kind === 'presentation' ? kind : 'no-picture', reason);
             else this._streamingFail(kind, reason);
         };
         const sink = this._createSink({
@@ -744,7 +763,7 @@ export class HpSession {
             waitForFullPicture: true,
             allowNativeAvc: true,
             onFirstPicture: showNew,
-            onError: reason => recover(reason, 'decoder'),
+            onError: (reason, kind = 'decoder') => recover(reason, kind),
         });
         // The native relay can deliver early packets synchronously during
         // activation. Let the stream finish committing before recovery.
@@ -774,8 +793,9 @@ export class HpSession {
         // The audio stream restarts with a new SSRC and sequence; let its
         // reorder take the new numbers, or every packet reads as late.
         if (this._audio && this._audio.resetStream) this._audio.resetStream();
-        this._watchPresentation(startup ? FIRST_FRAME_MS : RESIZE_PICTURE_MS,
-                                () => recover('replacement picture not ready'));
+        this._watchPresentation(startup ? FIRST_FRAME_MS : RESIZE_PICTURE_MS, () => {
+            if (!sink.nativePresentationTimeout?.()) recover('replacement picture not ready');
+        });
         this._nativeMedia?.activate(this._deliverNative);
         this._endReoffer();
         this._log('resized to ' + answer.video.width + 'x' + answer.video.height +
@@ -800,14 +820,14 @@ export class HpSession {
             waitForFullPicture: true,
             allowNativeAvc: false,
             onFirstFrame: () => this._firstPicturePresented(sink),
-            onError: reason => {
+            onError: (reason, kind = 'decoder') => {
                 if (this._sink !== sink || this.reoffering()) return;
                 if (this.state !== 'streaming') {
-                    this._startupVideoFailed('decoder', reason);
+                    this._startupVideoFailed(kind, reason);
                 } else if (this._visibility?.hidden) {
-                    this._watchPresentation(0, () => this._streamingFail('decoder', reason));
+                    this._watchPresentation(0, () => this._streamingFail(kind, reason));
                 } else {
-                    this._streamingFail('decoder', reason);
+                    this._streamingFail(kind, reason);
                 }
             },
         });
@@ -815,7 +835,7 @@ export class HpSession {
         this._log('answer: ' + answer.video.width + 'x' + answer.video.height +
                   ', ' + answer.video.stripes + ' stripes');
         this._watchPresentation(FIRST_FRAME_MS, () => {
-            if (this.state === 'waiting' && !this._retryFirstPicture()) this._fail('no-picture');
+            if (this.state === 'waiting' && !sink.nativePresentationTimeout?.() && !this._retryFirstPicture()) this._fail('no-picture');
         });
         this._setState('waiting');
 

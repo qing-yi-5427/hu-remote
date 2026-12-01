@@ -12,6 +12,11 @@ const MAX_ACCESS_UNIT = 8 * 1024 * 1024 - 8;
 const MAX_PIXELS = 8_388_608;
 const HEADER = 16;
 const DESCRIPTOR = 24;
+const GPU_CONTROL = 0xff;
+const GPU_COMMIT = 0;
+const GPU_RELEASE = 1;
+const GPU_PLACE = 2;
+const MAX_UNACKNOWLEDGED_PRESENTS = 16;
 const MAX_RING_BYTES = 64 * 1024 * 1024;
 const RING_GENERATION = /^[0-9a-f]{32}$/;
 const sharedBrokers = new WeakMap();
@@ -26,6 +31,19 @@ function localUrl(probe = false) {
     const url = new URL('hevc', location.href);
     url.protocol = 'ws:';
     if (probe) url.search = '?probe';
+    return url;
+}
+
+function nativePresentationUrl(options) {
+    const { width, height, stripes, wide } = options;
+    if (globalThis.window?.perchDeskNativePresentation !== true ||
+        ![width, height, stripes].every(Number.isInteger) || width < 1 || height < 1 ||
+        width > 65535 || height > 65535 || width * height > MAX_PIXELS || stripes < 1 || stripes > 4) return null;
+    const url = localUrl();
+    if (url) {
+        url.search = new URLSearchParams({gpu:1, width, height, stripes});
+        if (wide) url.searchParams.set('wide', '1');
+    }
     return url;
 }
 
@@ -143,15 +161,23 @@ export class NativeHevc {
     #sharedFrames = 0;
     #socketFrames = 0;
     #referenceOnlyFrames = 0;
+    #gpu;
+    #gpuStages = 0;
+    #gpuCommits = 0;
+    #gpuPresented = 0;
+    #gpuPlacements = 0;
+    #gpuPlaced = 0;
+    #gpuFrames = new WeakSet();
 
     static supportsSharedBuffers() { return !!localUrl() && !!sharedWebview(); }
+    static nativePresentationEnabled() { return globalThis.window?.perchDeskNativePresentation === true && !!localUrl(); }
 
     // Opening CUDA and its parser takes time even before the first video
     // packet. Do that while the virtual screen is negotiating its mode.
-    static async prepare() {
-        const url = localUrl();
+    static async prepare(gpuOptions = null) {
+        const url = gpuOptions ? nativePresentationUrl(gpuOptions) : localUrl();
         if (!url) return null;
-        if (sharedWebview()) url.search = '?shared=1';
+        if (!gpuOptions && sharedWebview()) url.search = '?shared=1';
         let socket;
         try { socket = new WebSocket(url); } catch (_) { return null; }
         return await new Promise(resolve => {
@@ -161,7 +187,7 @@ export class NativeHevc {
                 if (!ok) socket.close();
                 resolve(ok ? socket : null);
             };
-            const timer = setTimeout(() => finish(false), 1200);
+            const timer = setTimeout(() => finish(false), gpuOptions ? 3000 : 1200);
             socket.onmessage = ({data}) => finish(data === 'ready');
             socket.onerror = socket.onclose = () => finish(false);
         });
@@ -194,10 +220,12 @@ export class NativeHevc {
 
     get decodeQueueSize() { return this.#outstanding.size; }
     get processingQueueSize() { return this.#queued.length + this.#unparsed; }
+    get nativePresentation() { return !!this.#gpu; }
     get #sentPending() { return this.#outstanding.size - this.#queued.length; }
     get transportStats() {
         return { sharedFrames: this.#sharedFrames, socketFrames: this.#socketFrames,
             referenceOnlyFrames: this.#referenceOnlyFrames,
+            gpuStages: this.#gpuStages, gpuCommits: this.#gpuCommits, gpuPresented: this.#gpuPresented, gpuPlaced: this.#gpuPlaced,
             sharedSlots: this.#ringShape?.slots ?? 0, sharedSlotBytes: this.#ringShape?.slotBytes ?? 0,
             maxSentUnparsed: this.#maxUnparsed, sentPendingPictures: this.#sentPending,
             queuedPictures: this.#queued.length, queuedBytes: this.#queuedBytes,
@@ -206,18 +234,23 @@ export class NativeHevc {
             maxQueuedAgeMs: this.#maxQueueAge, lastOverload: this.#lastOverload ?? null };
     }
 
-    constructor(output, skipped, fail, consumePlanes, preparedSocket, referenceOnly) {
-        const url = localUrl();
+    constructor(output, skipped, fail, consumePlanes, preparedSocket, referenceOnly, gpuOptions) {
+        const gpuUrl = gpuOptions ? nativePresentationUrl(gpuOptions) : null;
+        const url = gpuUrl || localUrl();
         if (!url) throw new Error('The HEVC bridge is unavailable');
-        this.#broker = sharedBroker();
-        if (this.#broker) url.search = '?shared=1';
+        if (gpuUrl) {
+            this.#gpu = gpuOptions;
+        } else {
+            this.#broker = sharedBroker();
+            if (this.#broker) url.search = '?shared=1';
+        }
         this.state = 'configured';
-        const warm = Boolean(preparedSocket && preparedSocket.readyState === WebSocket.OPEN);
+        const warm = Boolean(preparedSocket && preparedSocket.readyState === WebSocket.OPEN && preparedSocket.url === url.href);
         if (preparedSocket && !warm) preparedSocket.close();
         this.#ready = warm;
         const socket = this.socket = warm ? preparedSocket : new WebSocket(url);
         socket.binaryType = 'arraybuffer';
-        this.#fail = (reason, source = 'decoder') => {
+        this.#fail = (reason, source = this.#gpu ? 'presentation' : 'decoder') => {
             if (this.state === 'closed' || this.state === 'drained') return;
             this.close();
             fail(reason, source);
@@ -238,6 +271,20 @@ export class NativeHevc {
                 }
                 if (data === 'unavailable') throw new Error('The HEVC device is unavailable');
                 if (!this.#ready) throw new Error('The HEVC bridge has not initialized');
+                if (this.#gpu && data instanceof ArrayBuffer && data.byteLength === 2) {
+                    const ack = new Uint8Array(data);
+                    if (ack[0] === GPU_CONTROL && ack[1] === GPU_COMMIT && this.#gpuPresented < this.#gpuCommits) {
+                        this.#gpuPresented++;
+                        this.#gpu.presented?.(this.#gpuPresented);
+                        return;
+                    }
+                    if (ack[0] === GPU_CONTROL && ack[1] === GPU_PLACE && this.#gpuPlaced < this.#gpuPlacements) {
+                        this.#gpuPlaced++;
+                        this.#gpu.placed?.(this.#gpuPlaced);
+                        return;
+                    }
+                    throw new Error('Unexpected native HEVC presentation acknowledgement');
+                }
                 if (typeof data === 'string' && data.startsWith('shared:')) {
                     this.#openShared(data.slice(7));
                     return;
@@ -289,6 +336,18 @@ export class NativeHevc {
                 if (!pixels || pixels > MAX_PIXELS) {
                     throw new Error('Invalid HEVC picture dimensions');
                 }
+                if (this.#gpu) {
+                    if (data.byteLength !== HEADER) throw new Error('Invalid native HEVC stripe descriptor');
+                    const frame = this.#gpuFrame(timestamp, width, height, colorSpace(view));
+                    try {
+                        this.#outstanding.delete(timestamp);
+                        if (status === 'sent') this.#unparsed--;
+                        this.#gpuStages++;
+                        this.#pump();
+                        output(frame);
+                    } catch (error) { frame.close(); throw error; }
+                    return;
+                }
                 const shared = data.byteLength === DESCRIPTOR;
                 const bytes = shared ? this.#sharedPicture(view, 3 * pixels) : new Uint8Array(data, HEADER);
                 if (bytes.byteLength !== 3 * pixels) throw new Error('Invalid HEVC picture dimensions');
@@ -328,6 +387,63 @@ export class NativeHevc {
                 catch (error) { frame.close(); throw error; }
             } catch (error) { this.#fail(error.message); }
         };
+    }
+
+    #gpuFrame(timestamp, width, height, colors) {
+        const frame = Object.freeze({ timestamp, displayWidth: width, displayHeight: height, native: true,
+            colorSpace: colors, visibleRect: Object.freeze({x:0, y:0, width, height}), close: () => {
+                if (!this.#gpuFrames.delete(frame) || this.state === 'closed') return;
+                const bytes = new Uint8Array(10);
+                bytes.set([GPU_CONTROL, GPU_RELEASE]);
+                new DataView(bytes.buffer).setFloat64(2, timestamp);
+                try { this.socket.send(bytes); }
+                catch (error) { this.#fail(error.message, 'presentation'); }
+            } });
+        this.#gpuFrames.add(frame);
+        return frame;
+    }
+
+    presentGpu(stripes, stride) {
+        if (!this.#gpu || !this.#ready || this.state === 'closed' || !stripes.length ||
+            stripes.length > this.#gpu.stripes || !Number.isInteger(stride) || stride < 1 || stride > 65535 ||
+            this.#gpuCommits - this.#gpuPresented >= MAX_UNACKNOWLEDGED_PRESENTS) return false;
+        const bytes = new Uint8Array(5 + stripes.length * 9);
+        bytes.set([GPU_CONTROL, GPU_COMMIT, stripes.length]);
+        const view = new DataView(bytes.buffer);
+        view.setUint16(3, stride);
+        let offset = 5;
+        for (const { stripe, frame } of stripes) {
+            if (!Number.isInteger(stripe) || stripe < 0 || stripe >= this.#gpu.stripes || !this.#gpuFrames.has(frame)) return false;
+            view.setUint8(offset, stripe);
+            view.setFloat64(offset + 1, frame.timestamp);
+            offset += 9;
+        }
+        this.socket.send(bytes);
+        this.#gpuCommits++;
+        return true;
+    }
+
+    placeGpu(rect) {
+        if (!this.#gpu || !this.#ready || this.state === 'closed' ||
+            (rect && (rect.length < 8 || rect.length > 40 || rect.length % 4 ||
+                !rect.every(value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647)))) return false;
+        const bytes = new Uint8Array(2 + (rect?.length ?? 0) * 4);
+        bytes.set([GPU_CONTROL, GPU_PLACE]);
+        const view = new DataView(bytes.buffer);
+        rect?.forEach((coordinate, index) => view.setInt32(2 + 4 * index, coordinate));
+        try { this.socket.send(bytes); }
+        catch (error) { this.#fail(error.message, 'presentation'); return false; }
+        return ++this.#gpuPlacements;
+    }
+
+    holdGpu() {
+        for (const {don} of this.#queued) {
+            this.#outstanding.delete(don);
+            this.#displayOmitted.delete(don);
+        }
+        this.#queued.length = 0;
+        this.#queuedBytes = 0;
+        this.#watchQueue(performance.now(), Infinity);
     }
 
     #openShared(generation) {

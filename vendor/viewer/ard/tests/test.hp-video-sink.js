@@ -1,8 +1,93 @@
 import { it } from 'node:test';
 import { deepStrictEqual, strictEqual } from 'node:assert';
-import { VideoSink } from '../hp/video-sink.js';
+import { VideoSink, nativeOverlayPlacement } from '../hp/video-sink.js';
 import { NativeHevc } from '../hp/native-hevc.js';
 import { HevcPlanarRenderer } from '../hp/hevc-planar.js';
+
+it('maps fractional-DPI clipped video and control holes to the same client pixels', () => {
+    const target = {left:8.25, top:16.5, width:80, height:40};
+    const view = {x:40, y:10, w:80, h:40, fbWidth:120, fbHeight:80};
+    const viewport = {width:100, height:80, dpr:1.5};
+    const overlays = [{left:0, top:17.25, right:30.25, bottom:32.25}, {left:90, top:0, right:100, bottom:2}];
+    deepStrictEqual(nativeOverlayPlacement(target, view, viewport, overlays), [-48,10,180,120,12,25,120,60,12,25,34,24]);
+    strictEqual(nativeOverlayPlacement({...target, left:300}, view, viewport), null);
+    strictEqual(nativeOverlayPlacement(target, view, viewport, Array(9).fill(overlays[0])), null);
+});
+
+it('reveals native pictures only after commit and placement and holds the old socket until retirement', t => {
+    const events = [];
+    const sockets = [];
+    class Socket {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        readyState = 1;
+        sent = [];
+        constructor() { sockets.push(this); }
+        close() { this.readyState = 3; }
+        send(message) { this.sent.push(message); }
+        receive(data) { this.onmessage({data}); }
+    }
+    const {sink} = raster(t, 32, 24, 2, {
+        window:{ipc:{},perchDeskNativePresentation:true, addEventListener(){}, removeEventListener(){}},
+        location:new URL('http://127.0.0.1:8199/viewer/ard.html'), WebSocket:Socket,
+    }, {waitForFullPicture:true, beforeReveal:()=>events.push('input geometry'), onFirstFrame:()=>events.push('visible'),
+        onFirstPicture:()=>events.push('complete'), onError:error=>events.push(error)});
+    const layouts = [];
+    sink._watchGpuLayout = () => {};
+    sink._align = () => layouts.push(sink._decoder.placeGpu([0,0,32,24,0,0,32,24]));
+    sink._decoder = sink._configureNative(NativeHevc);
+    const ws = sockets[0];
+    ws.receive('ready');
+    for (let stripe=0; stripe<2; stripe++) {
+        sink.push({don:stripe, frame:0, stripe, data:Uint8Array.of(1)});
+        const header = new DataView(new ArrayBuffer(16));
+        header.setFloat64(0,stripe);
+        header.setUint16(8,32);
+        header.setUint16(10,12);
+        new Uint8Array(header.buffer,12).set([12,13,1,1]);
+        ws.receive(header.buffer);
+    }
+    strictEqual(sink.stats.commits, 0);
+    deepStrictEqual(events, []);
+    ws.receive(Uint8Array.of(255,0).buffer);
+    strictEqual(sink.stats.commits, 1);
+    deepStrictEqual(events, ['input geometry']);
+    deepStrictEqual(layouts, [1]);
+    ws.receive(Uint8Array.of(255,2).buffer);
+    deepStrictEqual(events, ['input geometry','visible','complete']);
+    strictEqual(sink._canvas.style.visibility, 'hidden');
+    sink.holdPicture();
+    strictEqual(ws.readyState, Socket.OPEN);
+    sink.close();
+    strictEqual(ws.readyState, 3);
+});
+
+it('falls back to shared HEVC only when a nonempty software cursor becomes visible', t => {
+    const errors = [], placements = [];
+    const softwareCursor = {width:0, height:0, visibility:'visible'};
+    const {sink} = raster(t, 32, 24, 2, {
+        window:{innerWidth:32,innerHeight:24,devicePixelRatio:1, addEventListener(){}, removeEventListener(){}},
+        getComputedStyle: element => ({visibility:element.visibility}),
+    }, {onError:(reason,kind)=>errors.push([reason,kind])});
+    document.querySelector = selector => selector === '.noVNC_software_cursor' ? softwareCursor : null;
+    document.querySelectorAll = () => [];
+    sink._target.getBoundingClientRect = () => ({left:0,top:0,width:32,height:24});
+    sink._decoder = {nativePresentation:true, placeGpu(rect) { placements.push(rect); return 1; },
+        close() { this.state = 'closed'; }};
+    sink._painted = true;
+    sink._placeGpu();
+    softwareCursor.width = softwareCursor.height = 16;
+    softwareCursor.visibility = 'hidden';
+    sink._placeGpu();
+    deepStrictEqual(placements, [[0,0,32,24,0,0,32,24]]);
+    deepStrictEqual(errors, []);
+
+    softwareCursor.visibility = 'visible';
+    sink._placeGpu();
+    deepStrictEqual(errors, [['native HEVC presentation: software cursor requires shared presentation', 'presentation']]);
+    strictEqual(sink.holding, true);
+    sink.close();
+});
 
 function raster(t, width, height, stripes, browser = {}, options = {}) {
     // A 2D context retaining one pixel per row. Its source coordinates use
