@@ -300,9 +300,10 @@ def dimensions(executable, mode, density):
 
 
 def native_visible(state):
+    placement = state.get('nativePlacement') or {}
     return (state['renderer'] == 'D3D11 I444' and state['codec'] == 'hevc' and state['nativeVisible'] is True and
-            state['nativePictureConfirmed'] and state['nativeFirstVisible'] and state['nativePlacement']['current'] and
-            state['nativePlacement']['visible'] and state['nativeClip'] and state['state'] == 'streaming' and
+            state['nativePictureConfirmed'] and state['nativeFirstVisible'] and placement.get('current') and
+            placement.get('visible') and state['nativeClip'] and state['state'] == 'streaming' and
             state['encrypted'] and state['connected'] and state['virtual'] and state['sameSession'])
 
 
@@ -343,36 +344,51 @@ def native_resize_fixture(dev, state, result):
         click(dev, css)
         after = wait_for(lambda: (s if (s := fixture.input_state())['clicks'] == before['clicks']+1 else None),
                          3, 'No AppKit input receipt after the guarded click')
-        updates = wait_for(lambda: (s if (s := dev.js('scaleTrace.state()'))['commits']>current['commits'] else None),
+        updates = wait_for(lambda: (s if native_visible(s := dev.js('scaleTrace.state()')) and s['media'] == extent and
+                                   s['commits'] > current['commits'] else None),
                            3, 'The native presenter did not commit an update after the guarded click')
         received = [after['x'],after['y']]
         result['input'] = {'requested':point,'received':received,'maxErrorPixels':max(abs(a-b) for a,b in zip(point,received)),
                            'nativeCommitsAfterInput':updates['commits']-current['commits']}
 
 
-def native_resize_follow_window(executable, density, result):
-    with viewer('highperf', density, control=True, mute_audio=True, executable=executable, native_gpu=True) as (dev, pid):
+def native_resize_follow_window(executable, density, result, *, gpu=True):
+    with viewer('highperf', density, control=True, mute_audio=True, executable=executable, native_gpu=gpu) as (dev, pid):
         wait_for(lambda: snapshot(dev)['streaming'], 25, 'The encrypted virtual display did not start')
         dev.js(TRACE)
         hwnd, rect, dpi = window(dev, pid)
         if dpi != 144:
             raise RuntimeError('The window is not on the actual 150% DPI Windows display')
+        user = c.windll.user32
+        if gpu == 'auto' and (user.IsZoomed(hwnd) or user.IsIconic(hwnd)):
+            raise RuntimeError('The Auto GPU test did not begin in a normal window')
         result['before'] = wait_for(lambda: (s if native_visible(s := dev.js('scaleTrace.state()')) else None), 8,
                                     'Native D3D placement did not become visible before resize')
-        result['beforeFixture'] = {}
-        try:
-            native_resize_fixture(dev, result['before'], result['beforeFixture'])
-        except RuntimeError as error:
-            result['beforeFixture']['error'] = str(error)
-        result['nativeResize'] = trace(dev, pid, lambda: resize_window(hwnd, rect), 2.3)
+
+        def check_fixture(phase):
+            fixture_report = result[phase + 'Fixture'] = {}
+            try:
+                native_resize_fixture(dev, result[phase], fixture_report)
+            except RuntimeError as error:
+                fixture_report['error'] = str(error)
+
+        check_fixture('before')
+        action = (lambda: user.ShowWindow(hwnd, 3)) if gpu == 'auto' else (lambda: resize_window(hwnd, rect))
+        result['nativeResize'] = trace(dev, pid, action, 2.3)
         result['after'] = wait_for(lambda: (s if native_visible(s := dev.js('scaleTrace.state()')) and
                                    s['media'] != result['before']['media'] else None),
                                    12, 'The resized native D3D placement did not become visible at the new media size')
-        result['afterFixture'] = {}
-        try:
-            native_resize_fixture(dev, result['after'], result['afterFixture'])
-        except RuntimeError as error:
-            result['afterFixture']['error'] = str(error)
+        if gpu == 'auto' and not user.IsZoomed(hwnd):
+            raise RuntimeError('Win32 did not maximize the test viewer')
+        check_fixture('after')
+        if gpu == 'auto':
+            result['nativeRestore'] = trace(dev, pid, lambda: user.ShowWindow(hwnd, 9), 2.3)
+            result['restored'] = wait_for(lambda: (s if native_visible(s := dev.js('scaleTrace.state()')) and
+                                          s['media'] == result['before']['media'] and s['css'] == result['before']['css'] else None),
+                                          12, 'Restoring the window did not bring back the initial visible media and viewport')
+            if user.IsZoomed(hwnd) or user.IsIconic(hwnd):
+                raise RuntimeError('Win32 did not return the viewer to a normal window')
+            check_fixture('restored')
 
 
 def resize_minimize_restore(executable, density):
@@ -664,6 +680,20 @@ def verify_report(report):
             'bothGuardedAppKitClicksAccurate':all(fixture.get('input',{}).get('maxErrorPixels',float('inf')) <= 3 for fixture in fixtures),
             'presentedUpdatesAfterResize':checks['nativeResize']['updates'] > 0 and last['commits'] > 0,
         }
+        if report['nativeGpu'] == 'auto':
+            restored = checks['restored']
+            fixtures.append(checks['restoredFixture'])
+            phases = (first, last, restored)
+            results.update({
+                'sameEncryptedNativeSessionAndVisibleAcks': all(native_visible(state) for state in phases),
+                'restoredInitialMediaAndViewportAtReal150Percent': checks['nativeRestore']['nativeWindowDpi'] == [144,144] and
+                    restored['dpr'] == 1.5 and first['css'] == restored['css'] and first['media'] == restored['media'],
+                'restoredAppKitBackingMatchesMedia': restored['media'] == fixtures[2].get('backingPixels') and
+                    verified_density(restored, report['density'], restored['dpr']),
+                'allThreeGuardedAppKitClicksAccurate':all(fixture.get('input',{}).get('maxErrorPixels',float('inf')) <= 3
+                                                        for fixture in fixtures),
+                'presentedUpdatesAfterRestore': checks['nativeRestore']['updates'] > 0 and restored['commits'] > 0,
+            })
     elif mode == 'default-probe':
         state, display = checks['viewer'], checks['display']
         results = {
@@ -753,21 +783,26 @@ def main():
     parser.add_argument('--logical-text', action='store_true', help='Use equal Mac logical font sizes and read the composed Windows tile')
     parser.add_argument('--gestures', action='store_true', help='Verify guarded drag and wheel coordinates in the default probe')
     parser.add_argument('--verify', action='store_true', help='Exit nonzero if an observed acceptance check fails')
-    parser.add_argument('--native-gpu', action='store_true', help='Use native D3D for the guarded real 150%% window-resize check')
+    gpu = parser.add_mutually_exclusive_group()
+    gpu.add_argument('--native-gpu', action='store_true', help='Force native D3D for the guarded real 150%% window-resize check')
+    gpu.add_argument('--auto-gpu', dest='native_gpu', action='store_const', const='auto',
+                     help='Use the launcher GPU policy; check normal, maximized and restored windows')
     options = parser.parse_args()
     if options.native_gpu and options.mode != 'highperf':
-        parser.error('--native-gpu requires --mode highperf')
+        parser.error('GPU window checks require --mode highperf')
     c.windll.user32.SetProcessDpiAwarenessContext(c.c_void_p(-4))
     report = {'buildSha256':studio_release_hash(options.exe), 'mode':options.mode,'density':options.density,
               'monitors':[{'bounds':bounds,'dpi':dpi} for _,bounds,dpi in monitors()],
               'systemClipboardsUsed':False,'resolutionChangeSource':'Win32 SetWindowPos',
               'dprSimulation':'WebView2 CDP device scale at unchanged CSS window extent'}
     if options.native_gpu:
-        report['nativeGpu'] = True
+        report['nativeGpu'] = options.native_gpu
+        if options.native_gpu == 'auto':
+            report['resolutionChangeSource'] = 'Win32 ShowWindow maximize and restore'
         report['dprSimulation'] = None
         report['checks'] = {}
         try:
-            native_resize_follow_window(options.exe, options.density, report['checks'])
+            native_resize_follow_window(options.exe, options.density, report['checks'], gpu=options.native_gpu)
         except RuntimeError as error:
             report['failure'] = str(error)
     elif options.mode == 'input':
