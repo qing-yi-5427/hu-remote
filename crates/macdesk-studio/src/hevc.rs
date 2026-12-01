@@ -670,6 +670,11 @@ struct Decoder {
     last_gpu_token: i64,
 }
 
+pub(super) fn probe_available() -> bool {
+    let (output, _receiver) = mpsc::channel(1);
+    Decoder::new(output, None, None).is_some()
+}
+
 impl Decoder {
     fn new(
         output: mpsc::Sender<Message>,

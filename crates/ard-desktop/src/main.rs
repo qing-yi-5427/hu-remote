@@ -82,24 +82,57 @@ struct StudioLaunch {
     host: String,
     announced_ip: Option<String>,
     credentials: Option<Zeroizing<Vec<u8>>>,
+    local_video: bool,
 }
 
 impl StudioLaunch {
-    fn open(mut self) -> Result<(), String> {
-        let host = self.announced_ip.unwrap_or(self.host);
-        self.command.arg("--host").arg(host);
+    fn spawn(&mut self) -> Result<std::process::Child, String> {
         let mut child = self.command.spawn().map_err(|error| error.to_string())?;
-        if let Some(credentials) = self.credentials {
+        if let Some(credentials) = &self.credentials {
             let mut stdin = child.stdin.take().ok_or(t("无法打开专用登录通道。"))?;
             stdin
-                .write_all(&credentials)
+                .write_all(credentials)
                 .map_err(|error| error.to_string())?;
         }
-        std::thread::sleep(Duration::from_millis(220));
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())?
-            && !status.success()
-        {
-            return Err(tf("屏幕共享进程已退出（{}）。", &[&status]));
+        Ok(child)
+    }
+
+    fn open(mut self) -> Result<(), String> {
+        self.command
+            .arg("--host")
+            .arg(self.announced_ip.as_ref().unwrap_or(&self.host));
+        let mut child = self.spawn()?;
+        // A driver may pass the isolated probe and fault on the first real
+        // decode surface. Retry a startup access violation once in H.264.
+        // A normal close (including a cancelled login) must never reconnect.
+        let window = if self.local_video {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(220)
+        };
+        let started = std::time::Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(110));
+            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                if status.success() {
+                    return Ok(());
+                }
+                if self.local_video && status.code().map(|n| n as u32) == Some(0xc0000005) {
+                    self.local_video = false;
+                    self.command.env("HU_REMOTE_DISABLE_NVDEC", "1").args([
+                        "--codec",
+                        "h264",
+                        "--native-gpu",
+                        "0",
+                    ]);
+                    child = self.spawn()?;
+                    continue;
+                }
+                return Err(tf("屏幕共享进程已退出（{}）。", &[&status]));
+            }
+            if started.elapsed() >= window {
+                break;
+            }
         }
         Ok(())
     }
@@ -603,6 +636,7 @@ impl App {
             host: destination.host,
             announced_ip,
             credentials,
+            local_video: high_performance && direct,
         })
     }
 

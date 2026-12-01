@@ -24,7 +24,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::Semaphore,
+    sync::{OnceCell, Semaphore},
 };
 
 use crate::srtp::{self, MediaReceiver};
@@ -45,6 +45,7 @@ struct Session {
     wire: Arc<Semaphore>,
     media: Arc<Semaphore>,
     decoders: Arc<Semaphore>,
+    hevc_available: Arc<OnceCell<bool>>,
     allow_media: bool,
     allow_clipboard: bool,
     images: Arc<std::sync::Mutex<crate::image_clipboard::Images>>,
@@ -88,6 +89,7 @@ pub async fn start(
         wire: Arc::new(Semaphore::new(1)),
         media: Arc::new(Semaphore::new(1)),
         decoders: Arc::new(Semaphore::new(16)),
+        hevc_available: Arc::new(OnceCell::new()),
         allow_media,
         allow_clipboard,
         hevc_shared,
@@ -161,6 +163,27 @@ async fn decode_avc(
         .into_response()
 }
 
+async fn probe_hevc() -> bool {
+    use std::process::Stdio;
+    if std::env::var_os("HU_REMOTE_DISABLE_NVDEC").is_some() {
+        return false;
+    }
+    let Ok(executable) = std::env::current_exe() else {
+        return false;
+    };
+    // Driver initialization can terminate the calling process on a faulty
+    // adapter. Probe once per viewer, without a Mac address or login channel.
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args(["--studio", "--probe-hevc"])
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    matches!(tokio::time::timeout(Duration::from_millis(1500), command.status()).await,
+        Ok(Ok(status)) if status.success())
+}
+
 async fn decode_hevc(
     State(s): State<Session>,
     uri: axum::http::Uri,
@@ -169,6 +192,17 @@ async fn decode_hevc(
 ) -> Response {
     if !s.allow_media || !same_origin(&s, &headers) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if !*s.hevc_available.get_or_init(probe_hevc).await {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if uri.query() == Some("probe") {
+        return ws
+            .on_upgrade(|mut ws| async move {
+                let _ = ws.send(Message::Text("ready".into())).await;
+                let _ = ws.close().await;
+            })
+            .into_response();
     }
     let (gpu, gpu_permit) = if uri
         .query()

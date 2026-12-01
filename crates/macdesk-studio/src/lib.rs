@@ -40,8 +40,20 @@ struct SignIn {
 ///
 /// The caller has already removed the executable name and the mode switch.
 pub fn run_cli(args: impl IntoIterator<Item = String>) {
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|arg| arg == "--probe-hevc") {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            GetErrorMode, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+        };
+        // SAFETY: Only the disposable driver probe's own error-reporting mode changes.
+        unsafe { SetErrorMode(GetErrorMode() | SEM_NOGPFAULTERRORBOX) };
+        let ready = std::thread::spawn(hevc::probe_available)
+            .join()
+            .unwrap_or(false);
+        std::process::exit(i32::from(!ready));
+    }
     let locale = locale::StudioLocale::selected();
-    if let Err(e) = run(args.into_iter(), &locale) {
+    if let Err(e) = run(args, &locale) {
         rfd::MessageDialog::new()
             .set_title(locale.text("互 · 高级共享"))
             .set_description(e.to_string())

@@ -24,9 +24,11 @@ STATE = """Promise.all([import('./noVNC/app/ui.js'),import('./noVNC/core/util/br
             windowsViewer:!!r._mirraWindowsViewer, cursorUris:browser.supportsCursorURIs,
             touch:browser.isTouchDevice, maxTouchPoints:navigator.maxTouchPoints},
         physicalViewport:[box.left,box.top,box.width,box.height].map(v=>Math.round(v*devicePixelRatio)),
-        renderer:s.stats.renderer, decoder:s.stats.decoder, commits:s.stats.commits,
+        renderer:s.stats.renderer ?? (h.video.codec === 'h264' && s._ctx ? 'Canvas 2D' : undefined),
+        decoder:s.stats.decoder, commits:s.stats.commits,
         placement:s._gpuPlacementKey, nativePictureConfirmed:s._fullShown, nativeLayout:s.stats.nativeLayout,
         decoded:s.stats.decoded, dropped:s.stats.dropped, pictures:h.stats.pictures,
+        autoCodecOffer:r._ardVideoCodecs, codecFallback:h.stats.codecFallback ?? null,
         authFailures:h.stats.authFailures, transport:s._decoder?.transportStats};
 })"""
 
@@ -38,6 +40,19 @@ def validate(state, native_requested):
     if native_requested and not str(state['renderer']).startswith('D3D11 I444'):
         raise RuntimeError(f"The native GPU presenter is inactive ({state['renderer']}, P3={state['wideGamut']})")
     return state
+
+
+def validate_automatic_h264(state):
+    if not state or state['codec'] != 'h264':
+        codec = state['codec'] if state else 'unavailable'
+        raise RuntimeError(f'Automatic video selected {codec}; natural H.264 selection was not observed')
+    if state['media'] != [3840, 2160] or state['physicalViewport'] != [0, 0, 3840, 2160]:
+        raise RuntimeError('Automatic H.264 did not retain visible fullscreen 3840×2160')
+    if state.get('autoCodecOffer', [])[:1] != ['h264'] or state.get('codecFallback'):
+        raise RuntimeError('The automatic capability policy did not initially offer H.264')
+    if (state['stripes'] not in (1, 4) or not state['nativePictureConfirmed'] or
+            not state.get('renderer') or not state.get('decoder') or state['authFailures'] != 0):
+        raise RuntimeError('Automatic H.264 had no complete picture or had a media authentication failure')
 
 
 def summarize(capture, frequency):
@@ -209,6 +224,7 @@ def run(options, result):
     if not ctypes.windll.kernel32.QueryPerformanceFrequency(ctypes.byref(frequency)):
         raise RuntimeError('Windows performance counter unavailable')
     window_capture = options.backend.startswith('window')
+    validate_state = validate_automatic_h264 if options.expect_h264_fallback else lambda state: validate(state, options.native_gpu)
     result.update(executableSha256=studio_release_hash(options.exe), requestedNativeGpu=options.native_gpu,
                   windowsSessionState=session_state(),
                   method=(f'Windows composite window ({options.backend}), fine rail and tall same-frame nonce guards'
@@ -218,9 +234,17 @@ def run(options, result):
     with (viewer('highperf', '4k', executable=options.exe, native_gpu=options.native_gpu, mute_audio=True) as (dev, pid),
           observe_session(dev, result)):
         dev.js("window.ipc.postMessage('fullscreen')")
-        wait_for(lambda: (state := dev.js(STATE)) and state['physicalViewport'] == [0, 0, 3840, 2160]
-                 and state['commits'] > 0,
-                 30, 'The default session did not present fullscreen 4K')
+        initial = wait_for(lambda: (state := dev.js(STATE)) and state['physicalViewport'] == [0, 0, 3840, 2160]
+                           and state['commits'] > 0 and state,
+                           30, 'The default session did not present fullscreen 4K')
+        if options.expect_h264_fallback:
+            result['automaticSelection'] = initial
+            result['expectedCodec'] = 'h264'
+            validate_state(initial)
+            dev.js("""import('./noVNC/app/ui.js').then(({default:ui})=>{
+                const r=ui.rfb, session=r._ardHp;
+                window.qaSameAutomaticH264Session=()=>ui.rfb===r && r._ardHp===session;
+            })""")
         display = fixture_display_id(dev)
         duration = options.seconds * 3 + 50 if options.endpoints else options.seconds + 38
         if options.software_markers:
@@ -234,7 +258,7 @@ def run(options, result):
             if fixture.audit['targetDisplay'] != display:
                 raise RuntimeError('Test window placement changed')
             result['start'] = dev.js(STATE)
-            validate(result['start'], options.native_gpu)
+            validate_state(result['start'])
             dev.js(INSTALL)
             hwnd = window_handle(pid).value
             if options.endpoints:
@@ -252,7 +276,17 @@ def run(options, result):
             else:
                 capture_markers(options, hwnd, fixture, result, options.seconds, result['timestampFrequency'])
             result['end'] = dev.js(STATE)
-            validate(result['end'], options.native_gpu)
+            validate_state(result['end'])
+            if options.expect_h264_fallback:
+                if (not dev.js('qaSameAutomaticH264Session()') or fixture_display_id(dev) != display or
+                        window_handle(pid).value != hwnd):
+                    raise RuntimeError('The automatic H.264 session, virtual display, or window changed during capture')
+                result['automaticH264'] = {'renderer':result['end']['renderer'], 'decoder':result['end']['decoder'],
+                                           'stripes':result['end']['stripes'], 'media':result['end']['media'],
+                                           'visibleFps':result['summary']['updatesPerSecond'],
+                                           'authenticationFailures':result['end']['authFailures'],
+                                           'mixedSamples':result['physical']['mixedStripeSamples'],
+                                           'reversedSourceIds':result['summary']['reversedSourceIds']}
             if options.recover_native:
                 recover_shared(dev, options, hwnd, fixture, result)
             for section in (result, *(result.get(k, {}) for k in ('beforeCapture', 'afterCapture', 'recoveredWindow'))):
@@ -278,6 +312,8 @@ if __name__ == '__main__':
     route.add_argument('--native-gpu', action='store_true')
     route.add_argument('--auto-gpu', dest='native_gpu', action='store_const', const='auto',
                        help='Use the production launcher policy and require native output on this wide-gamut test PC')
+    parser.add_argument('--expect-h264-fallback', action='store_true',
+                        help='Require automatic capability selection of H.264, without forcing a codec or triggering failure')
     parser.add_argument('--recover-native', action='store_true',
                         help='Close the native presenter and verify same-session HEVC recovery in the composed window')
     parser.add_argument('--endpoints', action='store_true',
@@ -294,6 +330,10 @@ if __name__ == '__main__':
     parser.add_argument('--software-markers', action='store_true',
                         help='Independently decode the HEVC office markers for the timed window trace')
     args = parser.parse_args()
+    if args.expect_h264_fallback:
+        if args.native_gpu is True or args.recover_native or args.endpoints or args.stage_trace or args.backend == 'desktop':
+            parser.error('--expect-h264-fallback requires continuous WGC window capture and the automatic GPU policy')
+        args.native_gpu = 'auto'
     if args.recover_native and not args.native_gpu:
         parser.error('--recover-native requires --native-gpu')
     if args.stage_trace and (args.endpoints or not args.native_gpu or not args.backend.startswith('window')):
