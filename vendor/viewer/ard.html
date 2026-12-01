@@ -331,17 +331,19 @@
             try { return localStorage.getItem('ardHpShowLocalCursor') !== '0'; } catch (e) { return true; }
         }
         let ardAvailableCodecs = [];
+        let ardPreferNativeHevc = false;
         const ardCodecParam = getParamCI('ardVideoCodec');
         let ardCodecChoice = ['h264', 'hevc'].includes(ardCodecParam) ? ardCodecParam : 'auto';
-        const activeVideoCodecs = () => chooseVideoCodecs(ardAvailableCodecs, ardCodecChoice);
+        const activeVideoCodecs = () => chooseVideoCodecs(ardAvailableCodecs, ardCodecChoice, ardPreferNativeHevc);
         let ardHpDisabled = false;
         let ardHevcFailure = null;
         // The connection in progress asked for High Performance:
         // { streamingSince }, null once it has failed or was not asked for
         let ardHpAttempt = null;
         const ardHpEarlyMs = 60000;
-        const ardCodecProbe = VideoSink.supportedCodecs().then((codecs) => {
+        const ardCodecProbe = VideoSink.codecCapabilities().then(({codecs, preferNativeHevc}) => {
             ardAvailableCodecs = codecs;
+            ardPreferNativeHevc = preferNativeHevc;
             if (!codecs.length) Log.Info('ARD: this browser cannot decode High Performance video');
             if (UI.rfb && UI.rfb._rfbConnectionState === 'connecting') ardApplySessionChoice();
             if (ardPendingQuestion) ardSyncTypeDialog();
@@ -444,6 +446,8 @@
             rfb._ardHpMediaUrl = hp ? ardHpMediaUrl() : null;
             rfb._ardHpFeedback = ardHpFeedback;
             rfb._ardVideoCodecs = activeVideoCodecs();
+            rfb._ardAutoHevcFallback = hp && ardCodecChoice === 'auto' && ardPreferNativeHevc &&
+                rfb._ardVideoCodecs[0] === 'hevc' && ardAvailableCodecs.includes('h264');
             rfb._ardHpVirtualDisplay = ardHpVirtualDisplay;
             // In High Performance with resize-to-window, the display is the
             // browser window (and follows it); otherwise the URL size, if any.

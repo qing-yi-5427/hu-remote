@@ -25,7 +25,8 @@ export const PAYLOAD_TYPE_HEVC = 100;
 export const PAYLOAD_TYPE_H264 = 123;
 
 // Some Macs end virtual-display negotiation when both codecs are offered.
-export function chooseVideoCodecs(available, choice) {
+export function chooseVideoCodecs(available, choice, preferNativeHevc = false) {
+    if (choice === 'auto' && preferNativeHevc && available.includes('hevc')) return ['hevc'];
     const preferred = choice === 'h264' || choice === 'hevc'
         ? choice : available.includes('h264') ? 'h264' : 'hevc';
     return available.includes(preferred) ? [preferred] : [];

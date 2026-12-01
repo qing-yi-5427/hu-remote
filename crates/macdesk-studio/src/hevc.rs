@@ -5,14 +5,16 @@
 //! fullRange][Y][U][V]. Planes are tightly packed at visible dimensions.
 //! Nine bytes (DON and zero) acknowledge buffered input. Eight bytes mark
 //! an undisplayed DON at end of stream. Text `drain` ends with `drained`.
+//! Shared WebView2 slots are negotiated separately on the same socket.
 
 use std::{
     collections::BTreeSet,
     ffi::{OsString, c_int, c_uint, c_void},
+    mem::MaybeUninit,
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     ptr,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -22,6 +24,8 @@ use mini_cuda::{CUDA_MEMCPY2D_st, CUcontext, CUdevice, CUmemorytype, CUresult};
 use mini_nvcodec::cuvid_sys::*;
 use tokio::sync::mpsc;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+use crate::hevc_shared::{Mapping, Peer};
 
 const MAX_WIDTH: u32 = 4096;
 const MAX_HEIGHT: u32 = 2304;
@@ -214,6 +218,8 @@ struct Flow {
     pending: BTreeSet<i64>,
     output: mpsc::Sender<Message>,
     callback_error: Option<&'static str>,
+    shared: Option<Arc<Peer>>,
+    mapping: Option<Mapping>,
 }
 
 impl Flow {
@@ -272,6 +278,15 @@ impl Flow {
         )?;
         self.geometry = Some(geometry);
         self.surface_count = surfaces;
+        if let Some(shared) = &self.shared {
+            self.mapping =
+                shared.register(3 * usize::from(geometry.width) * usize::from(geometry.height));
+            if self.mapping.is_some() {
+                self.send(Message::Text(
+                    format!("shared:{}", shared.generation()).into(),
+                ))?;
+            }
+        }
         Ok(surfaces)
     }
 
@@ -301,7 +316,9 @@ impl Flow {
         }
         let width = usize::from(geometry.width);
         let height = usize::from(geometry.height);
-        let length = OUTPUT_HEADER + 3 * width * height;
+        let pixels = 3 * width * height;
+        let lease = self.shared.as_ref().and_then(|shared| shared.acquire());
+        let length = OUTPUT_HEADER + if lease.is_some() { 8 } else { pixels };
         let mut reply = Vec::new();
         reply
             .try_reserve_exact(length)
@@ -310,7 +327,16 @@ impl Flow {
         reply.extend_from_slice(&geometry.width.to_be_bytes());
         reply.extend_from_slice(&geometry.height.to_be_bytes());
         reply.extend_from_slice(&color);
-        reply.resize(length, 0);
+        let target = if let Some(lease) = lease {
+            reply.extend_from_slice(&lease.index.to_be_bytes());
+            reply.extend_from_slice(&lease.number.to_be_bytes());
+            self.mapping
+                .as_mut()
+                .and_then(|mapping| mapping.slot(lease))
+                .ok_or("NVDEC shared slot")?
+        } else {
+            &mut reply.spare_capacity_mut()[..pixels]
+        };
 
         // SAFETY: CUVIDPROCPARAMS is POD and all unused fields must be zero.
         let mut params: CUVIDPROCPARAMS = unsafe { std::mem::zeroed() };
@@ -330,35 +356,51 @@ impl Flow {
             },
             "NVDEC map",
         )?;
-        let copied = self.copy_frame(
+        let copied = Self::copy_frame(
+            self.driver,
+            self.decoder,
             info.picture_index,
             geometry,
             device_pointer,
             pitch as usize,
-            &mut reply[OUTPUT_HEADER..],
+            target,
         );
         // SAFETY: Mapping succeeded; release that exact surface regardless of
         // copy/decoder status before publishing the frame to the socket.
         let unmapped = unsafe { (self.driver.unmap)(self.decoder, device_pointer) };
         copied?;
         check(unmapped, "NVDEC unmap")?;
+        if let Some(lease) = lease {
+            if !self
+                .shared
+                .as_ref()
+                .is_some_and(|shared| shared.publish(lease))
+            {
+                return Err("NVDEC shared slot closed");
+            }
+        } else {
+            // SAFETY: The synchronous CUDA copies just filled every pixel of
+            // the three planes in the reserved spare capacity.
+            unsafe { reply.set_len(length) };
+        }
         self.send(Message::Binary(reply.into()))?;
         Ok(1)
     }
 
     fn copy_frame(
-        &self,
+        driver: &Driver,
+        decoder: CUvideodecoder,
         index: c_int,
         geometry: Geometry,
         device: u64,
         pitch: usize,
-        output: &mut [u8],
+        output: &mut [MaybeUninit<u8>],
     ) -> Report<()> {
         // SAFETY: All fields of this driver-written POD struct may be zeroed.
         let mut status: CUVIDGETDECODESTATUS = unsafe { std::mem::zeroed() };
         // SAFETY: This surface has been mapped and remains owned by the decoder.
         check(
-            unsafe { (self.driver.status)(self.decoder, index, &mut status) },
+            unsafe { (driver.status)(decoder, index, &mut status) },
             "NVDEC decode status",
         )?;
         if status.decodeStatus != cuvidDecodeStatus::SUCCESS
@@ -389,7 +431,7 @@ impl Flow {
             };
             // SAFETY: NVDEC YUV444 stores Y, U and V with equal pitch and
             // surface height. Geometry bounds the source crop and target.
-            check(unsafe { (self.driver.copy_2d)(&copy) }, "NVDEC plane copy")?;
+            check(unsafe { (driver.copy_2d)(&copy) }, "NVDEC plane copy")?;
         }
         Ok(())
     }
@@ -457,7 +499,7 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn new(output: mpsc::Sender<Message>) -> Option<Self> {
+    fn new(output: mpsc::Sender<Message>, shared: Option<Arc<Peer>>) -> Option<Self> {
         let (context, caps) = Context::open()?;
         let mut this = Self {
             parser: ptr::null_mut(),
@@ -472,6 +514,8 @@ impl Decoder {
                 pending: BTreeSet::new(),
                 output,
                 callback_error: None,
+                shared,
+                mapping: None,
             }),
             context,
         };
@@ -573,8 +617,12 @@ fn timestamp(token: i64) -> [u8; 8] {
     ((token - 1) as f64).to_be_bytes()
 }
 
-fn run(mut commands: mpsc::Receiver<Message>, output: mpsc::Sender<Message>) {
-    let Some(mut decoder) = Decoder::new(output.clone()) else {
+fn run(
+    mut commands: mpsc::Receiver<Message>,
+    output: mpsc::Sender<Message>,
+    shared: Option<Arc<Peer>>,
+) {
+    let Some(mut decoder) = Decoder::new(output.clone(), shared) else {
         let _ = output.blocking_send(Message::Text("unavailable".into()));
         return;
     };
@@ -600,15 +648,33 @@ fn run(mut commands: mpsc::Receiver<Message>, output: mpsc::Sender<Message>) {
     }
 }
 
-pub async fn serve(socket: WebSocket) {
+pub async fn serve(socket: WebSocket, shared: Option<Arc<Peer>>) {
     // Bounded in both directions, with only the parser's DPB retaining decoded
     // references. One blocking worker keeps the CUDA context on one thread.
     let (commands, reader) = mpsc::channel(1);
     let (output, mut replies) = mpsc::channel(1);
-    tokio::task::spawn_blocking(move || run(reader, output));
+    let shared_worker = shared.clone();
+    tokio::task::spawn_blocking(move || run(reader, output, shared_worker));
     let (mut writer, mut reader) = socket.split();
     let receive = async {
         while let Some(Ok(message)) = reader.next().await {
+            if let Some(peer) = &shared {
+                match &message {
+                    Message::Text(text)
+                        if let Some(generation) = text.as_str().strip_prefix("shared-ready:") =>
+                    {
+                        peer.ready(generation);
+                        continue;
+                    }
+                    Message::Binary(bytes) if bytes.len() == 8 => {
+                        let index = u32::from_be_bytes(bytes[..4].try_into().expect("four bytes"));
+                        let lease = u32::from_be_bytes(bytes[4..].try_into().expect("four bytes"));
+                        peer.acknowledge(index, lease);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             match message {
                 Message::Close(_) => break,
                 Message::Ping(_) | Message::Pong(_) => continue,
@@ -632,5 +698,8 @@ pub async fn serve(socket: WebSocket) {
     tokio::select! {
         () = receive => {}
         () = send => {}
+    }
+    if let Some(peer) = shared {
+        peer.close();
     }
 }

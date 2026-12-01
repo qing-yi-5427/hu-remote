@@ -2,6 +2,7 @@ mod avc;
 mod bridge;
 mod clipboard;
 mod hevc;
+mod hevc_shared;
 mod image_clipboard;
 mod locale;
 mod settings;
@@ -23,6 +24,11 @@ use tao::{
 };
 use wry::{WebViewBuilder, WebViewBuilderExtWindows};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+pub(crate) enum StudioEvent {
+    Action(String),
+    HevcShared(hevc_shared::Request),
+}
 
 #[derive(serde::Deserialize, serde::Serialize, ZeroizeOnDrop)]
 struct SignIn {
@@ -116,8 +122,9 @@ fn run(
         || options
             .get("--consent")
             .is_some_and(|value| value == "observe");
-    let events = EventLoopBuilder::<String>::with_user_event().build();
+    let events = EventLoopBuilder::<StudioEvent>::with_user_event().build();
     let proxy = events.create_proxy();
+    let shared = hevc_shared::Broker::new(proxy.clone());
     let image = image::load_from_memory_with_format(
         include_bytes!("../../../vendor/viewer/perchdesk.png"),
         image::ImageFormat::Png,
@@ -142,6 +149,7 @@ fn run(
             tunnel.is_none(),
             !read_only,
             clipboard_owner,
+            shared.clone(),
         ))
         .map_err(|error| locale.error("无法打开高级共享：{error}", error))?;
     let reduced_color = tunnel.is_some()
@@ -199,6 +207,7 @@ fn run(
     let initial_script =
         format!("{initial_script} window.perchDeskQaObserveClipboard = {observe_clipboard};");
     let mut context = wry::WebContext::new(Some(profile));
+    let navigation_prefix = prefix.clone();
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(url.as_str())
         .with_initialization_script(initial_script)
@@ -207,7 +216,13 @@ fn run(
         .with_general_autofill_enabled(false)
         .with_browser_accelerator_keys(false)
         .with_clipboard(true)
-        .with_navigation_handler(move |u| u.starts_with(&prefix))
+        .with_navigation_handler(move |u| {
+            if !u.starts_with(&navigation_prefix) {
+                return false;
+            }
+            shared.navigating();
+            true
+        })
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_download_started_handler(move |u, path| {
             if !u.starts_with(&blob_origin) {
@@ -234,7 +249,7 @@ fn run(
             {
                 return;
             }
-            let _ = proxy.send_event(msg.into_body());
+            let _ = proxy.send_event(StudioEvent::Action(msg.into_body()));
         })
         .build(&*window)?;
     let mut mini = None;
@@ -246,7 +261,8 @@ fn run(
                 event: WindowEvent::CloseRequested,
                 ..
             } => *flow = ControlFlow::Exit,
-            Event::UserEvent(action) => match action.as_str() {
+            Event::UserEvent(StudioEvent::HevcShared(request)) => request.complete(&view, &prefix),
+            Event::UserEvent(StudioEvent::Action(action)) => match action.as_str() {
                 "close" => *flow = ControlFlow::Exit,
                 "signin" => {
                     if let Some(value)=signin.take()

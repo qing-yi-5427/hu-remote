@@ -1754,9 +1754,12 @@ RFB.prototype._ardHpStart = function () {
         videoCodecs: this._ardVideoCodecs,
         requestedStripes: singleStripe ? 1 : 4,
         allowStripeFallback: !!singleStripe,
+        autoHevcFallback: !!this._ardAutoHevcFallback,
+        prepareHevc: this._mirraWindowsViewer ? () => VideoSink.prepareHevc() : undefined,
         endpoint: this._ardHpEndpoint,
         sendOffer: bytes => {
-            if (singleStripe && this._ardHp?.state === 'offering') this._ardHpSingleStripeStartup = true;
+            if (this._ardHp?.state === 'offering' && this._ardHp._requestedStripes === 1 &&
+                (singleStripe || this._ardAutoHevcFallback)) this._ardHpSingleStripeStartup = true;
             RFB.messages.ardMediaStreamNegotiation(this._sock, bytes);
         },
         createSink: opts => new VideoSink({

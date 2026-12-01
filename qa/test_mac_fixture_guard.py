@@ -62,6 +62,39 @@ class FixtureDisplayGuardTests(unittest.TestCase):
             self.assertIn('seam-probe 12 77',remote.call_args.args[0])
             process.communicate.assert_called_once_with(b'done\n',timeout=15)
 
+    def test_display_link_requires_the_verified_office_panel(self):
+        for workload, passive in (('pattern', True), ('office', False), ('active-office', True)):
+            with self.subTest(workload=workload, passive=passive), patch('mac_fixture.remote_fixture_process') as remote:
+                with self.assertRaisesRegex(ValueError, 'verified passive office panel'):
+                    with mac_native_fixture(workload=workload, dev=Mock(), passive_front=passive, display_link=True):
+                        self.fail('A rejected launch reached the fixture body')
+                remote.assert_not_called()
+
+    def test_display_link_uses_existing_placement_checks_and_separate_timing_sample(self):
+        process = Mock(stdin=BytesIO())
+        process.stdout = BytesIO(b'ARP_NATIVE_READY 3840 2160\nARP_NATIVE_AUDIT passive 77 77 0 0 0\n'
+                                 b'ARP_NATIVE_GEOMETRY 77 1 0 0 3840 2160 1 -1 1\n'
+                                 b'ARP_NATIVE_SOURCE 100 6 5\n'
+                                 b'ARP_NATIVE_SOURCE_TIMING {"scheduler":"display-link","cgModeRefreshHz":null}\n')
+        process.communicate.return_value = (b'ARP_FIXTURE_CLEANED\n', b'')
+        with patch('mac_fixture.remote_fixture_process', return_value=nullcontext(process)) as remote:
+            with mac_native_fixture(lifetime=12, workload='office', passive_front=True, display_link=True,
+                                    dev=Mock(**{'js.return_value':{'selected':77,'displays':[77]}})) as fixture:
+                self.assertEqual(fixture.sample(), {'elapsedMs':100, 'nominalTicks':6, 'drawCalls':5})
+                self.assertEqual(fixture.sample_timing(), {'scheduler':'display-link', 'cgModeRefreshHz':None})
+            self.assertIn('office 12 77 verified-passive-front display-link', remote.call_args.args[0])
+            self.assertTrue(process.stdin.getvalue().endswith(b'sample\nsample-timing\n'))
+
+    def test_display_link_unavailable_does_not_launch_timer_fallback(self):
+        process = Mock(stdin=BytesIO(), stdout=BytesIO(b'ARP_NATIVE_DISPLAY_LINK_UNAVAILABLE\n'))
+        process.communicate.return_value = (b'ARP_FIXTURE_CLEANED\n', b'')
+        with patch('mac_fixture.remote_fixture_process', return_value=nullcontext(process)) as remote:
+            with self.assertRaisesRegex(RuntimeError, 'ARP_NATIVE_DISPLAY_LINK_UNAVAILABLE'):
+                with mac_native_fixture(workload='office', passive_front=True, display_link=True,
+                                        dev=Mock(**{'js.return_value':{'selected':77,'displays':[77]}})):
+                    self.fail('An unavailable Display Link reached the fixture body')
+            remote.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -40,7 +40,7 @@ def generate(path, seconds):
 
 
 @contextmanager
-def workbench(exe, profile):
+def workbench(exe, profile, *, with_pid=False):
     with socket.socket() as reserve:
         reserve.bind(('127.0.0.1',0))
         port = reserve.getsockname()[1]
@@ -52,7 +52,7 @@ def workbench(exe, profile):
         address = wait_for(lambda: viewer_endpoint(port,'start.html'), 15, 'The isolated packaged workbench did not open')
         with connect(address,proxy=None) as ws:
             dev = DevTools(ws)
-            yield dev
+            yield (dev, child.pid) if with_pid else dev
             dev.js("window.ipc.postMessage('close')")
         child.wait(timeout=7)
     finally:

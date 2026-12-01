@@ -52,9 +52,11 @@ SWATCHES = """(async () => {
 })()"""
 
 
-def compare(exe, codec, stripes, measure_text=False, direct=False):
+def compare(exe, codec, stripes, measure_text=False, direct=False, automatic=False, lose_context=False):
     report = {'sha256': studio_release_hash(exe), 'requested': {'codec': codec, 'stripes': stripes}}
-    with viewer('highperf', 'auto', mute_audio=True, executable=exe, codec=codec if direct else 'h264') as (dev, pid):
+    report['automatic'] = automatic
+    with viewer('highperf', 'auto', mute_audio=True, executable=exe,
+                codec=None if automatic else codec if direct else 'h264') as (dev, pid):
         wait_for(lambda: snapshot(dev)['streaming'], 25, 'Initial media did not stream')
         win32gui.ShowWindow(window_handle(pid).value, 3)
         time.sleep(2)
@@ -99,6 +101,23 @@ def compare(exe, codec, stripes, measure_text=False, direct=False):
                 report['immediate'] = sample()
                 time.sleep(10)
                 report['afterTenSeconds'] = sample()
+                if lose_context:
+                    dev.js("""import('./noVNC/app/ui.js').then(({default:ui})=>{
+                        const r=ui.rfb, s=r._ardHp, sink=s._sink;
+                        if (!r.viewOnly || !s._autoHevcFallback || !qaSeams.guard() ||
+                            s.video.codec!=='hevc' || !r.ardOnVirtualDisplay() || !r._ardEncryptionEnabled)
+                            throw Error('Expected auto HEVC on the verified fixture');
+                        const loss=sink._planar?._gl.getExtension('WEBGL_lose_context');
+                        if(!loss) throw Error('WebGL context-loss test unavailable');
+                        window.qaRecoveredCodec=()=>ui.rfb===r && r._ardHp===s && s._sink!==sink &&
+                            s.state==='streaming' && s.video.codec==='h264' && s.video.stripes===1 &&
+                            s._sink?._fullShown && s.stats.codecFallback;
+                        loss.loseContext();
+                        return true;
+                    })""")
+                    report['forcedContextLoss'] = wait_for(lambda: dev.js('qaRecoveredCodec()'), 18,
+                                                           'Same-session single H.264 recovery did not complete')
+                    report['afterRecovery'] = sample()
             except RuntimeError as error:
                 if not direct:
                     report['negotiated'] = dev.js('qaOfferStatus()')
@@ -114,7 +133,14 @@ if __name__ == '__main__':
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--text', action='store_true')
     parser.add_argument('--direct', action='store_true', help='Measure the explicitly selected codec from cold startup')
+    parser.add_argument('--automatic', action='store_true', help='Leave the codec at the launcher default and verify the negotiation')
+    parser.add_argument('--lose-context', action='store_true', help='Exercise recovery on the private automatic HEVC fixture')
     args = parser.parse_args()
-    result = compare(args.exe, args.codec, args.stripes, args.text, args.direct)
+    if args.lose_context and (not args.automatic or args.codec != 'hevc'):
+        parser.error('--lose-context requires --automatic --codec hevc')
+    result = compare(args.exe, args.codec, args.stripes, args.text, args.direct or args.automatic,
+                     args.automatic, args.lose_context)
     args.report.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     print(result.get('negotiated'), result.get('failure', ''))
+    if 'failure' in result:
+        raise SystemExit(1)

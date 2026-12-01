@@ -48,12 +48,14 @@ struct Session {
     allow_media: bool,
     allow_clipboard: bool,
     images: Arc<std::sync::Mutex<crate::image_clipboard::Images>>,
+    hevc_shared: crate::hevc_shared::Broker,
 }
 pub async fn start(
     mac: SocketAddr,
     allow_media: bool,
     allow_clipboard: bool,
     clipboard_owner: isize,
+    hevc_shared: crate::hevc_shared::Broker,
 ) -> io::Result<String> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let authority = listener.local_addr()?.to_string();
@@ -68,6 +70,7 @@ pub async fn start(
         decoders: Arc::new(Semaphore::new(16)),
         allow_media,
         allow_clipboard,
+        hevc_shared,
         images: Arc::new(std::sync::Mutex::new(crate::image_clipboard::Images::new(
             clipboard_owner,
         ))),
@@ -135,6 +138,7 @@ async fn decode_avc(
 
 async fn decode_hevc(
     State(s): State<Session>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -144,10 +148,11 @@ async fn decode_hevc(
     let Ok(permit) = s.decoders.try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let shared = (uri.query() == Some("shared=1")).then(|| s.hevc_shared.open());
     ws.max_message_size(8 << 20)
         .on_upgrade(move |ws| async move {
             let _permit = permit;
-            crate::hevc::serve(ws).await;
+            crate::hevc::serve(ws, shared).await;
         })
         .into_response()
 }

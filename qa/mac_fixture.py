@@ -122,10 +122,12 @@ def parse_fixture_audit(line, target, workload):
 
 
 @contextmanager
-def mac_native_fixture(lifetime=90, workload='pattern', *, dev, passive_front=False):
+def mac_native_fixture(lifetime=90, workload='pattern', *, dev, passive_front=False, display_link=False):
     if workload not in ('pattern', 'office', 'active-office', 'input', 'small-text', 'scale-probe', 'scale-probe-logical',
                         'seam-probe'):
         raise ValueError('Unknown AppKit fixture workload')
+    if display_link and (workload != 'office' or not passive_front):
+        raise ValueError('Display Link requires the verified passive office panel')
     expected_display = fixture_display_id(dev)
     script = Path(__file__).with_name('visual_fixture.swift').read_bytes()
     source = b64encode(script)
@@ -134,6 +136,8 @@ def mac_native_fixture(lifetime=90, workload='pattern', *, dev, passive_front=Fa
         if workload in ACTIVE_FIXTURE_WORKLOADS:
             raise ValueError('Unconditional ordering is restricted to the verified passive panel')
         arguments += ' verified-passive-front'
+    if display_link:
+        arguments += ' display-link'
     command = f'''/usr/bin/xcode-select -p >/dev/null 2>&1 || exit 2
 folder=$(mktemp -d "${{TMPDIR:-/tmp}}/arp-visual.XXXXXX") || exit 1
 cleanup() {{ rm -f "$folder/fixture.swift"; rm -rf "$folder/module-cache"; rmdir "$folder" && printf 'ARP_FIXTURE_CLEANED\n'; }}
@@ -150,7 +154,8 @@ printf '%s' "$source" | /usr/bin/base64 -D > "$folder/fixture.swift" || exit 1
                      if workload.startswith('scale-probe') or workload == 'seam-probe' else None)
         if ready != b'ARP_NATIVE_READY 3840 2160' and not flex_size:
             _, errors = process.communicate(timeout=15)
-            if ready.startswith((b'ARP_NATIVE_VIRTUAL_DISPLAY_', b'ARP_NATIVE_OFFICE_CACHE_', b'ARP_NATIVE_TEXT_CACHE_')):
+            if ready.startswith((b'ARP_NATIVE_VIRTUAL_DISPLAY_', b'ARP_NATIVE_OFFICE_CACHE_', b'ARP_NATIVE_TEXT_CACHE_',
+                                 b'ARP_NATIVE_DISPLAY_LINK_')):
                 raise RuntimeError(ready.decode('ascii'))
             compiler = re.findall(r'fixture\.swift:\d+:\d+: error: ([^\r\n]+)', errors.decode('utf-8', errors='replace'))
             if compiler:
@@ -158,7 +163,7 @@ printf '%s' "$source" | /usr/bin/base64 -D > "$folder/fixture.swift" || exit 1
             raise RuntimeError('The native AppKit test window did not start')
         try:
             audit = parse_fixture_audit(process.stdout.readline().strip(), expected_display, workload)
-            fixture = AppKitFixture(process, audit)
+            fixture = AppKitFixture(process, audit, workload)
             fixture.read_geometry()
             yield fixture
         finally:
@@ -168,9 +173,10 @@ printf '%s' "$source" | /usr/bin/base64 -D > "$folder/fixture.swift" || exit 1
 
 
 class AppKitFixture:
-    def __init__(self, process, audit):
+    def __init__(self, process, audit, workload):
         self.process = process
         self.audit = audit
+        self.workload = workload
 
     def read_geometry(self):
         geometry = self.process.stdout.readline().decode('ascii').split()
@@ -212,6 +218,19 @@ class AppKitFixture:
         if len(sample) != 4 or sample[0] != 'ARP_NATIVE_SOURCE':
             raise RuntimeError('The AppKit fixture did not return source animation counts')
         return dict(zip(('elapsedMs', 'nominalTicks', 'drawCalls'), map(int, sample[1:])))
+
+    def sample_timing(self):
+        if self.workload != 'office':
+            raise ValueError('Source timing is available for the passive office fixture')
+        self.process.stdin.write(b'sample-timing\n')
+        self.process.stdin.flush()
+        marker, _, payload = self.process.stdout.readline().partition(b' ')
+        if marker == b'ARP_NATIVE_SOURCE_TIMING':
+            try:
+                return json.loads(payload)
+            except ValueError:
+                pass
+        raise RuntimeError('The AppKit fixture did not return source timing')
 
     def seam_motion(self, moving):
         self.process.stdin.write(b'seam-move\n' if moving else b'seam-static\n')

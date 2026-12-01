@@ -1,6 +1,8 @@
 import { it } from 'node:test';
 import { deepStrictEqual, strictEqual } from 'node:assert';
 import { VideoSink } from '../hp/video-sink.js';
+import { NativeHevc } from '../hp/native-hevc.js';
+import { HevcPlanarRenderer } from '../hp/hevc-planar.js';
 
 function raster(t, width, height, stripes, browser = {}, options = {}) {
     // A 2D context retaining one pixel per row. Its source coordinates use
@@ -105,6 +107,39 @@ it('decodes one H.264 stripe as the entire 4K desktop without stripe padding', (
         strictEqual(sink._canvas.style.visibility, 'visible');
         strictEqual(fullRaster.closed, 1);
     } finally { sink.close(); }
+});
+
+it('presents owned GPU stripes together and holds the last picture when staging cannot commit', t => {
+    const failures = [];
+    const { sink, enqueue } = raster(t, 4, 4, 2, {}, { onError: reason => failures.push(reason) });
+    const batches = [];
+    let accept = true;
+    sink._planar = {
+        render(entries, stride) {
+            strictEqual(stride, 2);
+            batches.push(entries.map(({stripe, frame}) => [stripe, frame.timestamp]));
+            return accept;
+        },
+        close() {},
+    };
+    try {
+        for (let don = 0; don < 4; don++) enqueue(don, don % 2, don >> 1);
+        const pictures = Array.from({length: 4}, (_, don) => decoded(don, 4, 0, 2, 2));
+        sink._paint(pictures[0]);
+        sink._paint(pictures[2]);
+        deepStrictEqual(batches, []);
+        sink._paint(pictures[1]);
+        deepStrictEqual(batches, [[[0, 0], [1, 1]]]);
+        strictEqual(sink.stats.commits, 1);
+        accept = false;
+        sink._paint(pictures[3]);
+        strictEqual(sink.stats.commits, 1);
+        strictEqual(sink.holding, true);
+        strictEqual(failures.length, 1);
+        deepStrictEqual(pictures.map(frame => frame.closed), [1, 1, 1, 1]);
+    } finally {
+        sink.close();
+    }
 });
 
 function avcPush(sink, don, stripe, frame, data, key = true) {
@@ -596,4 +631,68 @@ it('adds native HEVC only after the probe and waits for one complete first captu
         sink.close();
         await VideoSink.supportedCodecs({allowNativeHevc:false});
     }
+});
+
+it('qualifies Windows hardware HEVC for Auto with one native probe and a tiny planar canvas', async t => {
+    let capable = true, platform = 'Windows', textureLimit = 8192, layers = 256, rawHevc = false;
+    let created = 0, released = 0;
+    const gl = {
+        MAX_TEXTURE_SIZE: 1, MAX_ARRAY_TEXTURE_LAYERS: 2,
+        getParameter(key) { return key === 1 ? textureLimit : layers; },
+        getExtension() { return { loseContext() { released++; } }; },
+    };
+    const env = {
+        navigator: {get userAgentData() { return {platform}; }},
+        location: new URL('http://127.0.0.1:53200/session/ard.html'),
+        window: {ipc:{}, matchMedia:() => ({matches:true})},
+        chrome: {webview:{addEventListener() {},releaseBuffer() {}}},
+        document: {createElement() {
+            created++;
+            return {width:0, height:0, getContext(kind, options) {
+                strictEqual(kind, 'webgl2');
+                strictEqual(options.failIfMajorPerformanceCaveat, true);
+                deepStrictEqual([this.width, this.height], [16,16]);
+                return gl;
+            }};
+        }},
+        VideoDecoder: class {
+            static async isConfigSupported({codec}) { return {supported: codec.startsWith('avc1.') || rawHevc}; }
+        },
+    };
+    for (const [key, value] of Object.entries(env)) {
+        const before = Object.getOwnPropertyDescriptor(globalThis,key);
+        Object.defineProperty(globalThis,key,{configurable:true,value});
+        t.after(() => before ? Object.defineProperty(globalThis,key,before) : delete globalThis[key]);
+    }
+    const hardware = t.mock.method(NativeHevc, 'isSupported', async () => capable);
+    const planar = t.mock.method(HevcPlanarRenderer, 'create', (_canvas, options) => {
+        deepStrictEqual(options, {width:16,height:16,stripes:4,colorSpace:'display-p3'});
+        return {close() {}};
+    });
+    try {
+        deepStrictEqual(await VideoSink.codecCapabilities(), {codecs:['h264','hevc'],preferNativeHevc:true});
+        strictEqual(hardware.mock.callCount(),1);
+        strictEqual(planar.mock.callCount(),1);
+        strictEqual(released,1);
+        // Ordinary browser can retain its own HEVC without becoming preferred.
+        capable=false;
+        rawHevc=true;
+        deepStrictEqual(await VideoSink.codecCapabilities(), {codecs:['h264','hevc'],preferNativeHevc:false});
+        capable=true;
+        platform='macOS';
+        deepStrictEqual(await VideoSink.codecCapabilities(), {codecs:['h264','hevc'],preferNativeHevc:false});
+        platform='Windows';
+        env.chrome.webview.releaseBuffer=undefined;
+        deepStrictEqual(await VideoSink.codecCapabilities(), {codecs:['h264','hevc'],preferNativeHevc:false});
+        strictEqual(created,1);
+        env.chrome.webview.releaseBuffer=()=>{};
+        textureLimit=2048;
+        strictEqual((await VideoSink.codecCapabilities()).preferNativeHevc,false);
+        textureLimit=8192;
+        layers=4;
+        strictEqual((await VideoSink.codecCapabilities()).preferNativeHevc,false);
+        strictEqual(planar.mock.callCount(),1);
+        strictEqual(released,3);
+        strictEqual(hardware.mock.callCount(),6);
+    } finally { await VideoSink.supportedCodecs({allowNativeHevc:false}); }
 });

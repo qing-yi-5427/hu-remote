@@ -1,4 +1,6 @@
-(async ({packets, seconds, sparseCount, codec = 'h264', denseReadbackPeriodMs = 0, warmFirstCapture = false, fps = 60}) => {
+(async ({packets, seconds, sparseCount, codec = 'h264', denseReadbackPeriodMs = 0, denseReadbackStartMs = 0,
+         warmFirstCapture = false, prepareOffer = false, fps = 60}) => {
+    const benchmarkStarted = performance.now();
     const {VideoSink} = await import('./ard/hp/video-sink.js');
     const supportedCodecs = await VideoSink.supportedCodecs();
     if (!supportedCodecs.includes(codec)) throw new Error('The packaged viewer did not advertise ' + codec);
@@ -27,27 +29,97 @@
     let maxBacklog = 0, maxDecodeQueue = 0, firstPicture = null, raf, observed = 0;
     let rafUpdates = 0, lastCommit = 0, rafEqualCapture = -1, lastDenseSample;
     let denseSamplingAt = -Infinity;
+    const denseReadbacks = [];
     let mixedVisible = 0, unreadable = 0;
     const denseSource = new Set(), denseVisible = new Set();
     const fullCommitTimes = [];
     const decodedFormats = new Set();
-    let firstColorSpace, nativeChroma, nativeChromaTask;
+    let firstColorSpace, nativeChroma, nativeChromaTask, lastSharedCount = 0, sharedChroma, sharedChromaTask;
+    let decoderUsed, sink;
+    const nativeStartup = {};
+    let NativeSocket, firstDecoderSocket, firstDecoderClose;
     const extra = new Map();
-    const sink = new VideoSink({target, width, height, stripes:stripeCount, waitForFullPicture:true,
-        onFirstPicture:() => { firstPicture = performance.now(); }, onError:error => errors.push(String(error))});
-    const present = sink._present.bind(sink), paint = sink._paint.bind(sink);
-    sink._paint = frame => {
-        decodedFormats.add(frame.format??'unknown');
-        if (codec === 'hevc' && frame.format === 'I444' && !nativeChromaTask) {
-            firstColorSpace = frame.colorSpace.toJSON();
-            const sample = frame.clone();
-            const options = {rect:{x:516,y:84,width:16,height:4}};
-            const bytes = new Uint8Array(sample.allocationSize(options));
-            nativeChromaTask = sample.copyTo(bytes, options).then(layout => {
-                const row = index => Array.from(bytes.slice(layout[index].offset, layout[index].offset + 16));
-                nativeChroma = {Cb:row(1), Cr:row(2)};
-            }).catch(error => errors.push('HEVC sample: ' + error.name)).finally(() => sample.close());
+    function markStartup(phase) {
+        nativeStartup[phase] ??= { timeMs: +(performance.now()-benchmarkStarted).toFixed(2),
+            submitted: sink?.stats.submitted ?? 0, decoded: sink?.stats.decoded ?? 0,
+            pending: sink?._decoder?.decodeQueueSize ?? null };
+    }
+    if (codec === 'hevc') {
+        markStartup('canvasReady');
+        NativeSocket = WebSocket;
+        window.WebSocket = new Proxy(NativeSocket, { construct(Target, args) {
+            const socket = Reflect.construct(Target, args);
+            const endpoint = new URL(args[0], location.href);
+            if (firstDecoderSocket || !endpoint.pathname.endsWith('/hevc') || endpoint.searchParams.has('probe')) return socket;
+            firstDecoderSocket = socket;
+            markStartup('decoderSocketCreated');
+            const send = socket.send.bind(socket);
+            socket.send = payload => {
+                if (typeof payload === 'string') {
+                    if (payload.startsWith('shared-ready:')) markStartup('sharedReadySent');
+                } else if (payload.byteLength > 8) markStartup('firstAccessUnitSent');
+                return send(payload);
+            };
+            socket.addEventListener('open', () => markStartup('decoderSocketOpen'));
+            socket.addEventListener('message', ({data}) => {
+                if (data === 'ready') markStartup('nativeDecoderReady');
+                else if (typeof data === 'string' && data.startsWith('shared:')) markStartup('sharedAnnounced');
+                else if (data.byteLength >= 16) markStartup('firstNativePictureMessage');
+            });
+            socket.addEventListener('close', ({code}) => { firstDecoderClose = code; markStartup('decoderSocketClosed'); });
+            return socket;
+        }});
+    }
+    let preparedHevc = null, prepareOfferMs = null;
+    try {
+        if (prepareOffer) {
+            const before = performance.now();
+            markStartup('prepareOfferStarted');
+            preparedHevc = await VideoSink.prepareHevc?.();
+            if (!preparedHevc) throw new Error('The packaged viewer did not prepare a native HEVC socket');
+            prepareOfferMs = performance.now() - before;
+            markStartup('prepareOfferReady');
         }
+        sink = new VideoSink({target, width, height, stripes:stripeCount, waitForFullPicture:true, preparedHevc,
+            onFirstPicture:() => { firstPicture = performance.now(); }, onError:error => {
+                if (codec === 'hevc') markStartup('firstFailure');
+                errors.push(String(error));
+            }});
+    } catch (error) {
+        preparedHevc?.close();
+        if (NativeSocket) window.WebSocket = NativeSocket;
+        throw error;
+    }
+    const present = sink._present.bind(sink), paint = sink._paint.bind(sink);
+    if (sink._stageHevc) {
+        const stage = sink._stageHevc.bind(sink);
+        sink._stageHevc = sample => {
+            firstColorSpace ??= {...sample.colorSpace};
+            return stage(sample);
+        };
+    }
+    function readChroma(frame, store) {
+        const sample = frame.clone();
+        const options = {rect:{x:516,y:84,width:16,height:4}};
+        const bytes = new Uint8Array(sample.allocationSize(options));
+        return sample.copyTo(bytes, options).then(layout => {
+            const row = index => Array.from(bytes.slice(layout[index].offset, layout[index].offset + 16));
+            store({Cb:row(1), Cr:row(2)});
+        }).catch(error => errors.push('HEVC sample: ' + error.name)).finally(() => sample.close());
+    }
+    sink._paint = frame => {
+        if (codec === 'hevc') markStartup('firstDecodedStripe');
+        decodedFormats.add(frame.planar ? 'I444 GPU' : frame.format??'unknown');
+        if (codec === 'hevc' && frame.format === 'I444' && !nativeChromaTask) {
+            firstColorSpace ??= frame.colorSpace.toJSON();
+            nativeChromaTask = readChroma(frame, chroma => { nativeChroma=chroma; });
+        }
+        const sharedCount = sink._decoder?.transportStats?.sharedFrames ?? 0;
+        if (codec === 'hevc' && frame.format === 'I444' && sharedCount > lastSharedCount && !sharedChromaTask) {
+            const colorSpace = frame.colorSpace.toJSON(), timestamp = frame.timestamp;
+            sharedChromaTask = readChroma(frame, chroma => { sharedChroma={colorSpace,timestamp,...chroma}; });
+        }
+        lastSharedCount = sharedCount;
         const info = timeline.get(frame.timestamp);
         if (info) info.decoded = performance.now();
         return paint(frame);
@@ -57,6 +129,7 @@
         present();
         if (sink.stats.commits === before) return;
         const now = performance.now();
+        if (codec === 'hevc' && firstPicture !== null) markStartup('firstFullCanvas');
         if (source < captures && stripes.length === stripeCount && !denseSource.has(source)) {
             denseSource.add(source);
             fullCommitTimes.push(now);
@@ -91,7 +164,8 @@
         observed++;
         if (sink.stats.commits !== lastCommit && sink._painted) {
             rafUpdates++;
-            if (!extra.size && denseReadbackPeriodMs && performance.now() - denseSamplingAt < denseReadbackPeriodMs) {
+            if (!extra.size && (performance.now() - launch < denseReadbackStartMs ||
+                (denseReadbackPeriodMs && performance.now() - denseSamplingAt < denseReadbackPeriodMs))) {
                 lastCommit = sink.stats.commits;
                 raf = requestAnimationFrame(observe);
                 return;
@@ -99,6 +173,10 @@
             denseSamplingAt = performance.now();
             lastCommit=sink.stats.commits;
             const rows=markRows();
+            if (codec === 'hevc' && !extra.size) {
+                denseReadbacks.push({ timeMs: +(denseSamplingAt-launch).toFixed(2),
+                    readMs: +(performance.now()-denseSamplingAt).toFixed(2), pending: sink._decoder?.decodeQueueSize ?? null });
+            }
             const frame=rows[0]>>2;
             const complete=rows.every((value, stripe) => value===frame*stripeCount+stripe);
             if (frame < captures && extra.size === 0) {
@@ -169,15 +247,18 @@
             const complete=rows=>rows.every((n,i)=>n===(rows[0]&~3)+i);
             const passed=initial.every((n,i)=>n===i) && waiting.every((n,i)=>n===i) &&
                 complete(released) && final.every((n,i)=>n===expected[i]) && !faults.length;
-            return {passed,initial,waiting,released,final,callbackOrder:order,faults};
+            return {passed,initial,waiting,released,final,callbackOrder:order,faults,
+                transport:check._decoder?.transportStats??null};
         } finally { for(const frame of held.values()) frame.close(); check.close(); }
     }
     function push(index, frame, stripe) {
         const packet=packets[index];
         const info={index, stripe, submitted:performance.now()};
         timeline.set(index, info);
+        if (index === 0 && codec === 'hevc') markStartup('firstAccessUnitSubmitted');
         if (index>=densePackets) extra.set(frame,info);
         sink.push({...codecTag,don:index,frame,stripe,key:packet[2],data:bytes.subarray(packet[0], packet[0]+packet[1])});
+        decoderUsed ??= sink._decoder;
         maxBacklog=Math.max(maxBacklog,sink.backlog);
         maxDecodeQueue=Math.max(maxDecodeQueue,sink._decoder?.decodeQueueSize??0);
         return info;
@@ -189,6 +270,7 @@
         return elapsed(sorted[Math.max(0,Math.ceil(sorted.length*p)-1)]);
     };
     const launch=performance.now();
+    if (codec === 'hevc') markStartup('scheduleStart');
     let start=launch;
     let maxTickerOverrun=0;
     observe();
@@ -202,6 +284,7 @@
             start = performance.now();
         }
         const firstTimedCapture=warmFirstCapture?1:0;
+        window.qaHevcResourcePhase?.('begin');
         for(let frame=firstTimedCapture;frame<captures;frame++) {
             const expected=start+(frame-firstTimedCapture)*period;
             const wait=expected-performance.now();
@@ -211,9 +294,11 @@
             for(let stripe=0;stripe<stripeCount;stripe++)push(frame*stripeCount+stripe,frame,stripe);
         }
         await sleep(300);
+        window.qaHevcResourcePhase?.('end');
         if (denseReadbackPeriodMs && !errors.length && sink._painted) lastDenseSample = markRows();
-        if (nativeChromaTask) await nativeChromaTask;
-        const history=[...timeline.values()].map(info=>info.decoded-info.submitted).filter(Number.isFinite);
+        await Promise.all([nativeChromaTask, sharedChromaTask]);
+        const history=[...timeline.values()].filter(info=>info.index>=firstTimedCapture*stripeCount)
+            .map(info=>info.decoded-info.submitted).filter(Number.isFinite);
         const timedCommits=fullCommitTimes.slice(firstTimedCapture);
         const gaps=timedCommits.slice(1).map((time,i)=>time-timedCommits[i]);
         const observedFps=gaps.length?elapsed(1000*gaps.length/(timedCommits.at(-1)-timedCommits[0])):null;
@@ -230,7 +315,12 @@
             maxTickOverrunMs:elapsed(maxTickerOverrun),maxOutstandingPictures:maxBacklog,maxBrowserDecodeQueue:maxDecodeQueue,
             decodeLatencyP95Ms:percentile(history,.95),decodeLatencyMaxMs:percentile(history,1),
             backlogAfterDrain:sink.backlog, visibilityAfterRun:document.visibilityState};
-        if (codec === 'hevc') Object.assign(dense, {firstColorSpace, nativeChroma,
+        if (codec === 'hevc') Object.assign(dense, {firstColorSpace, nativeChroma, sharedChroma,
+            renderer: sink.stats.renderer ?? (sink.stats.decoder === 'NVDEC' ? 'Canvas 2D' : null),
+            transport: decoderUsed?.transportStats ?? null,
+            prepareOffer, prepareOfferMs: prepareOfferMs===null?null:elapsed(prepareOfferMs),
+            firstFullPictureFromReplayStartMs:firstPicture===null?null:elapsed(firstPicture-benchmarkStarted),
+            startupTrace: structuredClone(nativeStartup), firstDecoderClose, denseReadbacks,
             canvasChromaComb: sink._painted ? canvasChroma() : null});
         const sparse=[];
         if (!errors.length && dense.decoded === densePackets && dense.backlogAfterDrain===0) {
@@ -254,6 +344,7 @@
             maxOutstandingPictures:maxBacklog,maxBrowserDecodeQueue:maxDecodeQueue};
     } finally {
         sink.close();
+        if (NativeSocket) window.WebSocket = NativeSocket;
         cancelAnimationFrame(raf);
     }
 })

@@ -12,14 +12,43 @@ import { DEFAULT_CODEC, codecFromAnnexB } from './hevc.js';
 import { AVC_PROBE_CODEC, avcCodecFromAnnexB } from './h264.js';
 import { NativeAvc, hasAvcIdr } from './native-avc.js';
 import { NativeHevc } from './native-hevc.js';
+import { HevcPlanarRenderer } from './hevc-planar.js';
 import { extendSeq } from './seq.js';
 
 let avcHardware = 'no-preference';
 let nativeHevcAvailable = false;
 const hevcFallback = new WeakMap();
+const useCanvas2dNext = new WeakSet();
 const STRIPE_WAIT_MS = 36;
 const IDLE_UPDATE_WAIT_MS = 12;
 const MAX_BUFFERED_STRIPES = 64;
+
+function hasPlanarHevc4k() {
+    const platform = globalThis.navigator?.userAgentData?.platform || globalThis.navigator?.platform;
+    if (!['Windows', 'Win32'].includes(platform) || !NativeHevc.supportsSharedBuffers()) return false;
+    let gl, renderer;
+    try {
+        const canvas = document.createElement('canvas');
+        // Compile the real planar shader on a tiny drawing buffer and check
+        // limits for the four-stripe layout without allocating 4K textures.
+        canvas.width = canvas.height = 16;
+        gl = canvas.getContext('webgl2', { failIfMajorPerformanceCaveat: true, alpha: false,
+            antialias: false, depth: false, stencil: false, preserveDrawingBuffer: true });
+        if (!gl || !(gl.getParameter(gl.MAX_TEXTURE_SIZE) >= 3840) ||
+            !(gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) >= 8)) return false;
+        const p3 = window.matchMedia?.('(color-gamut: p3)').matches;
+        renderer = HevcPlanarRenderer.create(canvas, { width: 16, height: 16, stripes: 4,
+            colorSpace: p3 ? 'display-p3' : 'srgb' });
+        return !!renderer;
+    } catch (_) {
+        return false;
+    } finally {
+        try { renderer?.close(); }
+        catch (_) { /* The implementation may have already lost the context. */ }
+        try { gl?.getExtension('WEBGL_lose_context')?.loseContext(); }
+        catch (_) { /* The temporary probe canvas will be released anyway. */ }
+    }
+}
 
 function coversStripes(frames, stripes) {
     for (const stripe of stripes) {
@@ -97,8 +126,10 @@ function targetBox(target, parent) {
 }
 
 export class VideoSink {
+    static prepareHevc() { return nativeHevcAvailable ? NativeHevc.prepare() : null; }
+
     // Whether this browser can decode the streams the server sends.
-    static async supportedCodecs({ allowNativeHevc = true } = {}) {
+    static async codecCapabilities({ allowNativeHevc = true, checkAutoHevc = true } = {}) {
         if (typeof VideoDecoder !== 'undefined') {
             try {
                 const caps = await VideoDecoder.isConfigSupported({
@@ -112,7 +143,12 @@ export class VideoSink {
             allowNativeHevc && NativeHevc.isSupported(),
         ]);
         nativeHevcAvailable = localHevc;
-        return [avc && 'h264', (webHevc || localHevc) && 'hevc'].filter(Boolean);
+        return { codecs: [avc && 'h264', (webHevc || localHevc) && 'hevc'].filter(Boolean),
+            preferNativeHevc: localHevc && checkAutoHevc && hasPlanarHevc4k() };
+    }
+
+    static async supportedCodecs({ allowNativeHevc = true } = {}) {
+        return (await VideoSink.codecCapabilities({ allowNativeHevc, checkAutoHevc: false })).codecs;
     }
 
     static async isSupported(codec) {
@@ -140,7 +176,7 @@ export class VideoSink {
      * onError(reason):  the decoder failed; the sink is unusable afterwards
      */
     constructor({ target, view, width, height, stripes, waitForFullPicture, beforeReveal, onFirstFrame, onFirstPicture,
-                  onError, allowNativeAvc = true }) {
+                  onError, allowNativeAvc = true, preparedHevc = null }) {
         this._target = target;
         this._view = view || (() => null);
         this._viewKey = '';
@@ -159,6 +195,7 @@ export class VideoSink {
         this._latestStripeDon = Array(this._stripes).fill(null);
         this._decoder = null;
         this._allowNativeAvc = allowNativeAvc;
+        this._preparedHevc = preparedHevc;
         this._awaitingAvcIdr = false;
         this._stripeDraws = Array(this._stripes).fill(0);
         this._painted = false;
@@ -243,6 +280,7 @@ export class VideoSink {
     }
 
     _configureNative(Decoder) {
+        if (Decoder === NativeHevc) this._useCanvas2d = useCanvas2dNext.delete(this._target);
         const decoder = new Decoder(frame => {
             if (this._decoder === decoder) this._paint(frame);
             else frame.close();
@@ -256,14 +294,60 @@ export class VideoSink {
             if (this._painted && this._newerStripe(stripe, source, timestamp)) {
                 this._decoderFailed('the native decoder skipped a submitted stripe');
             } else this._flushCaptures();
-        }, reason => {
+        }, (reason, stage) => {
             if (this._decoder !== decoder) return;
             // Try the browser on the next HEVC sink for this canvas. This
             // fallback belongs to one replacement, not the driver's probe.
-            if (Decoder === NativeHevc) hevcFallback.set(this._target, reason);
+            if (Decoder === NativeHevc) {
+                if (stage === 'staging') useCanvas2dNext.add(this._target);
+                else hevcFallback.set(this._target, reason);
+            }
             this._decoderFailed(reason);
-        });
+        }, Decoder === NativeHevc ? sample => this._stageHevc(sample) : undefined, this._preparedHevc);
+        if (Decoder === NativeHevc) this._preparedHevc = null;
         return decoder;
+    }
+
+    _stageHevc(sample) {
+        if (!this._planar && !this._useCanvas2d && !this._painted) {
+            // A canvas cannot change context types. Keep the ordinary canvas
+            // available until this runtime accepts its first planar upload.
+            const canvas = this._canvas.cloneNode?.(false);
+            const renderer = canvas && HevcPlanarRenderer.create(canvas, {
+                width: canvas.width, height: canvas.height, stripes: this._stripes,
+                colorSpace: this._canvasOptions.colorSpace,
+            });
+            if (renderer) {
+                let first;
+                try { first = renderer.stage(sample); }
+                catch (error) { renderer.close(); throw error; }
+                if (first) {
+                    this._canvas.replaceWith(canvas);
+                    this._canvas = canvas;
+                    this._ctx = null;
+                    this._planar = renderer;
+                    this.stats.renderer = 'WebGL2 I444';
+                    canvas.addEventListener('webglcontextlost', () => {
+                        if (!this._closed && !this._holding) this._planarFailed('WebGL context lost');
+                    }, { once: true });
+                    return first;
+                }
+                renderer.close();
+            }
+            this._useCanvas2d = true;
+        }
+        if (!this._planar) {
+            this.stats.renderer = 'Canvas 2D';
+            return null;
+        }
+        const stripe = this._planar.stage(sample);
+        if (!stripe) throw new Error('could not stage decoded HEVC stripe');
+        return stripe;
+    }
+
+    _planarFailed(reason) {
+        useCanvas2dNext.add(this._target);
+        this._decoderFailed(reason);
     }
 
     _upgradeAvc(codec) {
@@ -426,13 +510,20 @@ export class VideoSink {
                 return;
             }
         }
-        for (const [stripe, frame] of this._pending) {
-            try {
-                this._drawStripe(frame, stripe);
-            } catch (error) {
-                this._decoderFailed('could not draw decoded stripe: ' + error.message);
-                return;
+        try {
+            if (this._planar) {
+                const stripes = Array.from(this._pending, ([stripe, frame]) => ({ stripe, frame }));
+                if (!this._planar.render(stripes, this._stripeHeight)) throw new Error('incomplete HEVC surface');
+            } else {
+                for (const [stripe, frame] of this._pending) this._drawStripe(frame, stripe);
             }
+        } catch (error) {
+            const reason = 'could not draw decoded stripe: ' + error.message;
+            if (this._planar) this._planarFailed(reason);
+            else this._decoderFailed(reason);
+            return;
+        }
+        for (const [stripe, frame] of this._pending) {
             this._pending.delete(stripe);
             this._latestStripe[stripe] = this._pendingSource;
             this._latestStripeDon[stripe] = frame.timestamp;
@@ -532,6 +623,8 @@ export class VideoSink {
                 }
                 this.stats.decoder = decoder instanceof NativeAvc ? 'OpenH264' :
                     decoder instanceof NativeHevc ? 'NVDEC' : 'WebCodecs';
+                this._preparedHevc?.close();
+                this._preparedHevc = null;
                 this._decoder = decoder;
                 this._awaitingAvcIdr = false;
             }
@@ -581,6 +674,8 @@ export class VideoSink {
     // the broken prediction chain may change it after this point.
     holdPicture() {
         this._holding = true;
+        this._preparedHevc?.close();
+        this._preparedHevc = null;
         this._decoderReplacement = null;
         this._discardDecoderOutput();
     }
@@ -606,5 +701,6 @@ export class VideoSink {
         window.removeEventListener('resize', this._align);
         cancelAnimationFrame(this._watchId);
         this._canvas.remove();
+        this._planar?.close();
     }
 }

@@ -107,7 +107,7 @@ export class HpSession {
      */
     constructor({ mediaUrl, sendOffer, holdOffer, createSink, createAudio, audioMuted, onState,
                   onResize, geometryAwaitingPicture, feedback, endpoint, videoCodecs = ['hevc'], requestedStripes = 4,
-                  allowStripeFallback = false,
+                  allowStripeFallback = false, autoHevcFallback = false, prepareHevc,
                   visibility = globalThis.document, WebSocketImpl, now, log, warn }) {
         this._mediaUrl = mediaUrl;
         this._sendOffer = sendOffer;
@@ -136,6 +136,8 @@ export class HpSession {
         this._requestedStripes = requestedStripes;
         this._allowStripeFallback = allowStripeFallback;
         this._videoCodecs = [...new Set(videoCodecs)].filter(c => c === 'h264' || (c === 'hevc' && requestedStripes !== 1));
+        this._autoHevcFallback = autoHevcFallback && this._videoCodecs.length === 1 && this._videoCodecs[0] === 'hevc';
+        this._prepareHevc = prepareHevc;
         this._WebSocket = WebSocketImpl || globalThis.WebSocket;
         this._now = now || (() => performance.now());
         this._log = log || (() => {});
@@ -252,6 +254,7 @@ export class HpSession {
     }
 
     _teardown() {
+        this._takePreparedHevc()?.close();
         this._visibility?.removeEventListener('visibilitychange', this._onVisibilityChange);
         this._presentationDeadline = null;
         this._avcIdrDeadline = null;
@@ -394,15 +397,17 @@ export class HpSession {
 
     _initialAnswerFailed(secrets, reason, detail) {
         if (this.state !== 'offering' || this._secrets !== secrets) return;
-        if (this._allowStripeFallback && this._visibility?.hidden) {
+        if ((this._allowStripeFallback || this._autoHevcFallback) && this._visibility?.hidden) {
             this._deferredInitialFailure = () => this._initialAnswerFailed(secrets, reason, detail);
             return;
         }
-        if (!this._canFallbackToFourStripes()) {
-            this._fail(reason, detail);
-            return;
+        if (!this._switchAutoHevc(reason)) {
+            if (!this._canFallbackToFourStripes()) {
+                this._fail(reason, detail);
+                return;
+            }
+            this._useFourStripes();
         }
-        this._useFourStripes();
         this._answering = false;
         this._early = null;
         this._nativeMedia?.abandon();
@@ -410,13 +415,25 @@ export class HpSession {
     }
 
     async _prepareOffer(secrets) {
+        this._takePreparedHevc()?.close();
         const [offer] = await Promise.all([
             buildOffer(secrets, {
                 endpoint: this._endpoint, videoCodecs: this._videoCodecs, requestedStripes: this._requestedStripes,
             }),
             this._nativeMedia?.prepare(secrets),
+            this._videoCodecs[0] === 'hevc' && this._prepareHevc?.()?.then(socket => {
+                if (!this._torn && (secrets === this._secrets || secrets === this._pendingSecrets)) {
+                    this._preparedHevc = socket;
+                } else socket?.close();
+            }),
         ]);
         return offer;
+    }
+
+    _takePreparedHevc() {
+        const socket = this._preparedHevc;
+        this._preparedHevc = null;
+        return socket;
     }
 
     // The payload of the rectangle with encoding 1010.
@@ -505,6 +522,17 @@ export class HpSession {
         return this._allowStripeFallback && this._requestedStripes === 1 && !this._startupRetryUsed;
     }
 
+    _switchAutoHevc(reason, detail) {
+        if (!this._autoHevcFallback) return false;
+        this._autoHevcFallback = false;
+        this._videoCodecs = ['h264'];
+        this._requestedStripes = 1;
+        this._allowStripeFallback = true;
+        this.stats.codecFallback = { from: 'hevc', to: 'h264', reason, detail };
+        this._log('auto: switching to single-picture H.264 on this virtual display (' + reason + ')');
+        return true;
+    }
+
     _useFourStripes() {
         this._requestedStripes = 4;
         this._startupRetryUsed = true;
@@ -513,7 +541,8 @@ export class HpSession {
 
     _retryFirstPicture() {
         if (this.state !== 'waiting' || this._startupRetryUsed || this.reoffering()) return false;
-        if (this._canFallbackToFourStripes()) this._useFourStripes();
+        if (this._autoHevcFallback) this._switchAutoHevc('no-picture');
+        else if (this._canFallbackToFourStripes()) this._useFourStripes();
         else {
             const { packets, ignored, malformed, duplicates } = this._assembler.stats;
             if (packets <= ignored + malformed + duplicates) return false;
@@ -528,7 +557,11 @@ export class HpSession {
     }
 
     _startupVideoFailed(reason, detail) {
-        if (this._canFallbackToFourStripes() && this.state === 'waiting') {
+        if (this.state === 'streaming' && this._autoHevcFallback) {
+            this._streamingFail('decoder', detail);
+            return;
+        }
+        if ((this._autoHevcFallback || this._canFallbackToFourStripes()) && this.state === 'waiting') {
             if (this.reoffering()) return;
             if (this._visibility?.hidden) {
                 this._watchPresentation(0, () => this._startupVideoFailed(reason, detail));
@@ -559,6 +592,7 @@ export class HpSession {
             return;
         }
         const recovery = this._recovering;
+        this._takePreparedHevc()?.close();
         this._presentationDeadline = null;
         this._endReoffer();
         this._resizeDone();
@@ -597,6 +631,12 @@ export class HpSession {
         this._recoveryAt = this._recoveryAt.filter(t => now - t < RECOVERY_WINDOW_MS);
         if (RECOVERABLE.has(reason) && this.state === 'streaming' &&
             this._recoveryAt.length < RECOVERY_MAX) {
+            // A lost RTP picture can briefly stall either codec. Recover the
+            // same stream first. Switch immediately for a typed renderer
+            // failure, sustained overload, or when a recovery has just failed.
+            if ((reason === 'decoder' || reason === 'overloaded' ||
+                 (reason === 'stalled' && this._recoveryAt.length)) &&
+                this._switchAutoHevc(reason, detail)) this._sink?.holdPicture?.();
             this._recoveryAt.push(now);
             this._warn('recovering from ' + reason + (detail ? ' (' + detail + ')' : '') +
                        ', attempt ' + this._recoveryAt.length + ' of ' + RECOVERY_MAX);
@@ -680,10 +720,10 @@ export class HpSession {
             this._resizeDone();
             if (startup) this._firstPicturePresented(sink);
         };
-        const recover = reason => {
+        const recover = (reason, kind = 'stalled') => {
             if (this._sink !== sink) return;
             if (this._visibility?.hidden) {
-                this._watchPresentation(0, () => recover(reason));
+                this._watchPresentation(0, () => recover(reason, kind));
                 return;
             }
             if (finish()) {
@@ -693,17 +733,18 @@ export class HpSession {
             }
             // Keep the last complete image while the normal recovery budget
             // handles a failed decoder or a replacement that never paints.
-            if (startup && this.state === 'waiting') this._fail('no-picture', reason);
-            else this._streamingFail('stalled', reason);
+            if (startup && this.state === 'waiting') this._startupVideoFailed('no-picture', reason);
+            else this._streamingFail(kind, reason);
         };
         const sink = this._createSink({
+            preparedHevc: this._takePreparedHevc(),
             width: answer.video.width,
             height: answer.video.height,
             stripes: answer.video.stripes,
             waitForFullPicture: true,
             allowNativeAvc: true,
             onFirstPicture: showNew,
-            onError: recover,
+            onError: reason => recover(reason, 'decoder'),
         });
         // The native relay can deliver early packets synchronously during
         // activation. Let the stream finish committing before recovery.
@@ -750,6 +791,7 @@ export class HpSession {
         this._ctx = ctx;
         this._assembler = this._createAssembler(answer.video);
         const sink = this._createSink({
+            preparedHevc: this._takePreparedHevc(),
             width: answer.video.width,
             height: answer.video.height,
             stripes: answer.video.stripes,

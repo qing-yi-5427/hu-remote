@@ -1,7 +1,7 @@
 """Compare native YUV seam samples after decoding the same H.264 capture chain twice."""
 
 import argparse
-from base64 import b64encode
+from base64 import b64decode, b64encode
 import json
 from pathlib import Path
 import re
@@ -132,7 +132,46 @@ def passive_geometry_matches(geometry, display):
             geometry['sessionLocked'] in (-1, 0))
 
 
-def live(exe, density, idle, motion, passive_front):
+def ffmpeg_reference(comparison):
+    # Raw payload and decoded desktop pixels never go into the JSON report.
+    encoded = b''.join(b64decode(block, validate=True) for block in comparison.pop('encoded'))
+    media = comparison['media']
+    width, stride, height = (media[k] for k in ('width', 'stride', 'height'))
+    frames = comparison['pictures']
+    expected = width * stride * 3 // 2 * len(frames)
+    if not (0 < expected <= 192 * 1024 * 1024 and width % 2 == stride % 2 == 0):
+        raise RuntimeError('Unsupported reference raster')
+    command = ['ffmpeg', '-hide_banner', '-nostdin', '-xerror', '-v', 'info', '-hwaccel', 'none',
+               '-threads', '1', '-f', 'h264', '-i', 'pipe:0', '-vf', 'showinfo', '-fps_mode', 'passthrough',
+               '-threads', '1', '-c:v', 'rawvideo', '-f', 'rawvideo', 'pipe:1']
+    decoded = subprocess.run(command, input=encoded, capture_output=True, timeout=30)
+    formats = re.findall(rb'fmt:(\w+)\s+.*?\bs:(\d+)x(\d+)', decoded.stderr)
+    if (decoded.returncode or len(decoded.stdout) != expected or len(formats) != len(frames) or
+            any(fmt not in (b'yuv420p', b'yuvj420p') or int(w) != width or int(h) != stride for fmt,w,h in formats)):
+        raise RuntimeError('FFmpeg reference did not produce the expected 8-bit 4:2:0 pictures')
+    raster = memoryview(decoded.stdout)
+    plane = width * stride
+    differences = []
+    for index, frame in enumerate(frames):
+        browser = frame.pop('samples')
+        if browser is None:
+            continue
+        start = index * plane * 3 // 2
+        rows = min(stride, height - frame['stripe'] * stride)
+        reference = []
+        for y in (0, rows - 1):
+            for i in range(4):
+                x = width - 609 + i * 62
+                uv = start + plane + (y // 2) * (width // 2) + x // 2
+                reference.append([raster[start + y * width + x], raster[uv], raster[uv + plane // 4]])
+        differences.extend(abs(a-b) for sample, other in zip(browser, reference, strict=True)
+                           for a,b in zip(sample, other, strict=True))
+        frame.update(browserSwatches=browser, ffmpegSwatches=reference)
+    comparison['reference'] = {'decoder': 'FFmpeg software H.264', 'comparedComponentCodes': len(differences),
+                               'equalCodes': differences.count(0), 'maxDifference': max(differences)}
+
+
+def live(exe, density, idle, motion, passive_front, headers_only=False, software_reference=False):
     phase = 'moving' if motion else 'static'
     with viewer('highperf', density, mute_audio=True, executable=exe, codec='h264') as (dev, pid):
         wait_for(lambda: snapshot(dev)['streaming'], 25, 'The isolated viewer did not stream')
@@ -175,13 +214,23 @@ def live(exe, density, idle, motion, passive_front):
             wait_for(lambda: dev.js('qaSeams.phase()') == phase, 4, 'The requested fixture phase was not received')
             time.sleep(idle)
             verify_fixture()
-            dev.js(TAP.replace('__DISPLAY__', str(display)).replace('__PHASE__', json.dumps(phase)))
+            tap = TAP
+            if headers_only or software_reference:
+                headers = Path(__file__).with_name('hp_avc_frame_numbers.js').read_text(encoding='utf-8')
+                compare = headers
+                if software_reference:
+                    compare = Path(__file__).with_name('hp_avc_reference.js').read_text(encoding='utf-8')
+                    compare = compare.replace('__HEADERS__', headers)
+                tap = tap.replace(COMPARE, compare)
+            dev.js(tap.replace('__DISPLAY__', str(display)).replace('__PHASE__', json.dumps(phase)))
             try:
                 dev.js("import('./noVNC/app/ui.js').then(({default:ui})=>ui.rfb._ardHp.reoffer())")
                 wait_capture(dev)
                 verify_fixture()
                 comparison = dev.js('qaDecoderMatch.finish()', timeout=28)
                 verify_fixture()
+                if software_reference and comparison['state'] == 'compared':
+                    ffmpeg_reference(comparison)
             finally:
                 dev.js('qaDecoderMatch.clear()', timeout=3)
     return {'loopbackOnly': False, 'viewer': state, 'comparison': comparison,
@@ -336,6 +385,9 @@ def main():
     parser.add_argument('--density', choices=['auto', 'physical', '4k'], default='auto')
     parser.add_argument('--idle-seconds', type=int, choices=range(31), default=10, metavar='0..30')
     parser.add_argument('--motion', action='store_true')
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument('--headers-only', action='store_true', help='Inspect four-stripe AVC picture numbering on the isolated fixture')
+    comparison.add_argument('--ffmpeg-reference', action='store_true', help='Compare marked Mac AVC swatches with FFmpeg software output')
     parser.add_argument('--passive-front', action='store_true', help='Only on an audited nonactivating virtual-screen panel')
     args = parser.parse_args()
     digest = studio_release_hash(args.exe)
@@ -344,9 +396,13 @@ def main():
     if args.synthetic:
         result = synthetic(args.exe)
     else:
-        result = live(args.exe, args.density, args.idle_seconds, args.motion, args.passive_front)
+        result = live(args.exe, args.density, args.idle_seconds, args.motion, args.passive_front,
+                      args.headers_only, args.ffmpeg_reference)
     result.update(buildSha256=digest, samplesPersisted=False, clipboardSync=False,
-                  interpretation='WebCodecs requests decode preferences. Formats are observed, hardware use is not proven.')
+                  interpretation=('Slice headers in decoder input order. Only numerical metadata is retained.'
+                                  if args.headers_only else '8-bit YCbCr comparisons on verified fixture stripes.'
+                                  if args.ffmpeg_reference else
+                                  'WebCodecs requests decode preferences. Formats are observed, hardware use is not proven.'))
     payload = json.dumps(result, indent=2) + '\n'
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(payload, encoding='utf-8')

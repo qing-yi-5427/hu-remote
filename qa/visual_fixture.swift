@@ -317,6 +317,11 @@ private final class VisualFixture: NSView {
     private var started = CACurrentMediaTime()
     private var tick = 0
     private var drawn = 0
+    private var callbackCount = 0
+    private var lastCallbackHost: CFTimeInterval? = nil
+    private var lastDrawHost: CFTimeInterval? = nil
+    private var lastDisplayTimestamp: CFTimeInterval? = nil
+    private var lastTargetTimestamp: CFTimeInterval? = nil
     private let ratio: CGFloat
     private let rowCode: CGPath
     private let office: OfficeWorkspace?
@@ -510,11 +515,23 @@ private final class VisualFixture: NSView {
 
     @objc func refresh() {
         if seamProbe && !seamMotion { return }
-        let next = Int((CACurrentMediaTime() - started) * 60)
+        let now = CACurrentMediaTime()
+        if office != nil {
+            callbackCount += 1
+            lastCallbackHost = now - started
+        }
+        let next = Int((now - started) * 60)
         if next > tick {
             tick = next
             needsDisplay = true
         }
+    }
+
+    @available(macOS 14.0, *)
+    @objc func refreshFromDisplay(_ link: CADisplayLink) {
+        lastDisplayTimestamp = link.timestamp - started
+        lastTargetTimestamp = link.targetTimestamp - started
+        refresh()
     }
 
     func setSeamMotion(_ moving: Bool) {
@@ -530,6 +547,31 @@ private final class VisualFixture: NSView {
         fflush(stdout)
     }
 
+    func reportTiming(displayLink: Bool, display: CGDirectDisplayID) {
+        func seconds(_ value: CFTimeInterval?) -> Any {
+            if let value, value.isFinite { return value }
+            return NSNull()
+        }
+        let mode = CGDisplayCopyDisplayMode(display)
+        let refresh = mode?.refreshRate ?? 0
+        let sample: [String: Any] = [
+            "scheduler": displayLink ? "display-link" : "timer",
+            "elapsedMs": (CACurrentMediaTime() - started) * 1000,
+            "nominalTicks": tick,
+            "drawCalls": drawn,
+            "callbackCount": callbackCount,
+            "lastCallbackHostSeconds": seconds(lastCallbackHost),
+            "lastDrawHostSeconds": seconds(lastDrawHost),
+            "lastDisplayTimestampSeconds": seconds(lastDisplayTimestamp),
+            "lastTargetTimestampSeconds": seconds(lastTargetTimestamp),
+            "cgModeRefreshHz": seconds(refresh > 0 ? refresh : nil),
+            "cgModePixels": mode.map { [$0.pixelWidth, $0.pixelHeight] } ?? []
+        ]
+        let payload = try! JSONSerialization.data(withJSONObject: sample, options: [.sortedKeys])
+        print("ARP_NATIVE_SOURCE_TIMING \(String(decoding: payload, as: UTF8.self))")
+        fflush(stdout)
+    }
+
     private func fill(_ color: NSColor, _ x: Int, _ y: Int, _ width: Int, _ height: Int) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         context.setFillColor(color.cgColor)
@@ -539,6 +581,7 @@ private final class VisualFixture: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        if office != nil { lastDrawHost = CACurrentMediaTime() - started }
         drawn += 1
         let pixelsWide = Int(bounds.width * ratio)
         let pixelsHigh = Int(bounds.height * ratio)
@@ -689,12 +732,25 @@ private final class VisualFixture: NSView {
 @MainActor
 func runFixture() {
     let arguments = Array(CommandLine.arguments.dropFirst())
-    guard arguments.count == 3 || (arguments.count == 4 && arguments[3] == "verified-passive-front"),
+    let options = Set(arguments.dropFirst(3))
+    guard arguments.count >= 3, options.count == arguments.count - 3,
+          options.isSubset(of: ["verified-passive-front", "display-link"]),
           let lifetime = Double(arguments[1]), lifetime.isFinite, lifetime > 0,
           let target = UInt32(arguments[2]), target != 0, target != UInt32.max else {
         rejectPlacement("expected-display-id-required")
     }
     let workload = arguments[0]
+    let displayLink = options.contains("display-link")
+    let verifyPassiveFront = options.contains("verified-passive-front")
+    if displayLink {
+        guard workload == "office" && verifyPassiveFront else {
+            rejectPlacement("display-link-requires-verified-office-panel")
+        }
+        guard #available(macOS 14.0, *) else {
+            print("ARP_NATIVE_DISPLAY_LINK_UNAVAILABLE")
+            exit(8)
+        }
+    }
     let app = NSApplication.shared
     guard let display = isolatedVirtualScreen(target) else {
         rejectPlacement("display-identity-or-isolation")
@@ -745,7 +801,6 @@ func runFixture() {
         exit(6)
     }
     let activate = inputMode || activeOffice
-    let verifyPassiveFront = arguments.count == 4
     if activate && verifyPassiveFront { rejectPlacement("passive-front-requires-panel") }
     let previous = activate ? NSWorkspace.shared.frontmostApplication : nil
     let content = NSRect(origin: .zero, size: screen.size)
@@ -796,9 +851,22 @@ func runFixture() {
         window.orderOut(nil)
         rejectPlacement("window-not-ordered-on-target")
     }
-    let timer = Timer(timeInterval: 1 / 60, target: view, selector: #selector(VisualFixture.refresh), userInfo: nil, repeats: true)
-    timer.tolerance = 0
-    RunLoop.main.add(timer, forMode: .common)
+    let stopClock: () -> Void
+    if displayLink {
+        guard #available(macOS 14.0, *) else {
+            print("ARP_NATIVE_DISPLAY_LINK_UNAVAILABLE")
+            exit(8)
+        }
+        let link = window.displayLink(target: view, selector: #selector(VisualFixture.refreshFromDisplay(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+        link.add(to: .main, forMode: .common)
+        stopClock = { link.invalidate() }
+    } else {
+        let timer = Timer(timeInterval: 1 / 60, target: view, selector: #selector(VisualFixture.refresh), userInfo: nil, repeats: true)
+        timer.tolerance = 0
+        RunLoop.main.add(timer, forMode: .common)
+        stopClock = { timer.invalidate() }
+    }
 
     print("ARP_NATIVE_READY \(width) \(height)")
     let mode = activate ? "input" : "passive"
@@ -821,6 +889,7 @@ func runFixture() {
     }
     reportGeometry()
     @MainActor func finish() {
+        stopClock()
         NotificationCenter.default.removeObserver(placement)
         window.delegate = nil
         let ownedFocus = activate && window.isKeyWindow
@@ -832,6 +901,11 @@ func runFixture() {
         while let command = readLine(), command != "done" {
             if command == "sample" {
                 DispatchQueue.main.async { view.report() }
+            } else if command == "sample-timing" && workload == "office" {
+                DispatchQueue.main.async {
+                    placement.check()
+                    view.reportTiming(displayLink: displayLink, display: target)
+                }
             } else if command == "geometry" {
                 DispatchQueue.main.async { reportGeometry() }
             } else if command == "scale-screen" && (scaleProbe || seamProbe) {

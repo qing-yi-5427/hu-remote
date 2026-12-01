@@ -498,6 +498,33 @@ describe('High Performance session', () => {
         deepStrictEqual(states, ['offering', 'waiting', 'streaming']);
     });
 
+    it('falls back from an unanswered automatic HEVC offer on the same open channel', async () => {
+        create({ autoHevcFallback: true });
+        ws.open();
+        session.handleMessage1(message1());
+        await until(() => offers.length === 1);
+        deepStrictEqual(await offeredVideo(offers[0]), { stripes: 4, codecs: [100] });
+        mock.timers.tick(5000);
+        await until(() => offers.length === 2);
+        deepStrictEqual(await offeredVideo(offers[1]), { stripes: 1, codecs: [123] });
+        session.handleAnswer(await singleAnswer());
+        await until(() => session.state === 'waiting');
+        sinks[0].opts.onFirstFrame();
+        strictEqual(session.state, 'streaming');
+        strictEqual(ws.closed, false);
+        strictEqual(session.stats.codecFallback.reason, 'no-answer');
+    });
+
+    it('releases a prepared HEVC socket when negotiation ends before the answer', async () => {
+        let closed = 0;
+        create({ prepareHevc: async () => ({ close: () => closed++ }) });
+        ws.open();
+        session.handleMessage1(message1());
+        await until(() => offers.length === 1);
+        session.close();
+        strictEqual(closed, 1);
+    });
+
     it('abandons the rejected native media keys and commits the four-stripe replacement epoch', async t => {
         const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
         Object.defineProperty(globalThis, 'window', { configurable: true, value: { ipc: {} } });
@@ -1202,6 +1229,22 @@ describe('High Performance session', () => {
         sinks[1].opts.onFirstPicture();
         ok(sinks[0].closed, 'old sink closed on the new picture');
         strictEqual(session.state, 'streaming');
+    });
+
+    it('keeps the last HEVC picture until automatic recovery presents a complete H.264 desktop', async () => {
+        await stream({ autoHevcFallback: true });
+        sinks[0].opts.onError('GPU unavailable');
+        await until(() => offers.length === 2);
+        deepStrictEqual(await offeredVideo(offers[1]), { stripes: 1, codecs: [123] });
+        strictEqual(sinks[0].held, true);
+        session.handleAnswer(await answerWith({ audioSsrc: 7, videoSsrc: 8, width: 3840, height: 2160 }));
+        await until(() => sinks.length === 2);
+        strictEqual(sinks[0].closed, false);
+        sinks[1].opts.onFirstPicture();
+        strictEqual(sinks[0].closed, true);
+        strictEqual(session.state, 'streaming');
+        strictEqual(ws.closed, false);
+        strictEqual(session.stats.codecFallback.reason, 'decoder');
     });
 
     it('routes media to the new stream after a resize', async () => {

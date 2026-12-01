@@ -71,6 +71,9 @@ test('Studio carries an explicit codec only for direct High Performance', async 
 
 test('Auto offers one codec and explicit HEVC never falls back to H.264', () => {
     deepStrictEqual(chooseVideoCodecs(['h264', 'hevc'], 'auto'), ['h264']);
+    deepStrictEqual(chooseVideoCodecs(['h264', 'hevc'], 'auto', true), ['hevc']);
+    deepStrictEqual(chooseVideoCodecs(['h264'], 'auto', true), ['h264']);
+    deepStrictEqual(chooseVideoCodecs(['h264', 'hevc'], 'h264', true), ['h264']);
     deepStrictEqual(chooseVideoCodecs(['hevc'], 'auto'), ['hevc']);
     deepStrictEqual(chooseVideoCodecs(['h264', 'hevc'], 'hevc'), ['hevc']);
     deepStrictEqual(chooseVideoCodecs(['h264'], 'hevc'), []);
