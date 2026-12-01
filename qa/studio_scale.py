@@ -167,7 +167,7 @@ def native_controls(hwnd):
     powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
     response = subprocess.run([str(powershell), '-NoProfile', '-EncodedCommand', script],
                               env={**os.environ, 'PERCHDESK_QA_HWND': str(hwnd)},
-                              capture_output=True, text=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+                              capture_output=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
     if response.returncode:
         raise RuntimeError('Native toolbar accessibility lookup failed')
     return json.loads(response.stdout)
