@@ -106,27 +106,25 @@ export class AvcVideoPresenter {
         finally { this.close(); }
     }
 
-    copyLatest(draw) {
-        if (!this.ready || !this._latest) return false;
-        draw(this._latest.frame);
-        return true;
-    }
-
     hold() {
         if (this._held) return;
+        // Freeze submissions without pausing or replacing the surface. The
+        // Windows compositor can map paused video and Canvas to different
+        // colors on HDR desktops. An already submitted write cannot be
+        // withdrawn, and no queued frame is sent after this point.
         this._held = true;
         clearTimeout(this._startup);
         this._abort.abort();
         this._latest?.frame.close();
         this._latest = null;
         this._written = this._published = null;
-        this.video.pause();
     }
 
     close() {
         if (this._closed) return;
         this._closed = true;
         this.hold();
+        this.video.pause();
         this._track?.stop();
         this.video.srcObject = null;
         this.video.remove();

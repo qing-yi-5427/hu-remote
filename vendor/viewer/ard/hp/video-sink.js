@@ -1033,19 +1033,13 @@ export class VideoSink {
         if (this._holding) return;
         this._holding = true;
         const presenter = this._videoPresenter;
-        if (!this._closed && presenter?.video.style.visibility === 'visible') {
-            try {
-                if (presenter.copyLatest(frame => this._drawStripe(frame, 0))) {
-                    // Keep this sink in its current stacking position. A newer
-                    // sink can already be preparing an overlay above it.
-                    this._canvas.style.visibility = 'visible';
-                    this._videoPresenter = null;
-                    this.stats.renderer = 'Canvas 2D';
-                    presenter.close();
-                }
-            } catch (_) { /* Preserve the existing picture if Canvas is lost. */ }
+        if (presenter?.ready) {
+            presenter.hold();
+        } else if (presenter) {
+            // A track still warming up has never replaced the visible Canvas.
+            presenter.close();
+            this._videoPresenter = null;
         }
-        this._videoPresenter?.hold();
         this._preparedHevc?.close();
         this._preparedHevc = null;
         this._decoderReplacement = null;

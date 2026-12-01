@@ -249,18 +249,20 @@ const NON_IDR = '0000000141889207fff6628e75d9aedf';
 const IDR = '0000000165888401fff6628e75d9aedf';
 const PREDICTED = '00000001419a2631ff8680';
 
-it('keeps the Canvas until slow one-stripe AVC can play, then presents the newest whole frame and restores Canvas if playback fails', async t => {
+function avcPlaybackFixture(t) {
     const writes = [], video = new EventTarget();
-    let resume, advances = 15, time = 0, stopped = 0, removed = 0;
+    const lifecycle = {paused:0,stopped:0,removed:0};
+    let resume, advances = 15, time = 0;
     Object.assign(video, {style:{}, readyState:0, videoWidth:16, videoHeight:12,
-        play:()=>new Promise(resolve => { resume = resolve; }), pause() {}, remove() { removed++; }});
+        play:()=>new Promise(resolve => { resume = resolve; }), pause() { lifecycle.paused++; },
+        remove() { lifecycle.removed++; }});
     const writer = {
         write: frame => new Promise(resolve => writes.push({don:frame.originalTimestamp, timestamp:frame.timestamp, resolve})),
         abort: Promise.resolve.bind(Promise), releaseLock() {},
     };
     class Track extends EventTarget {
         writable = {getWriter:()=>writer};
-        stop() { stopped++; }
+        stop() { lifecycle.stopped++; }
     }
     const {browser, web} = decoderBrowser();
     const {sink, drawnRows} = raster(t, 16, 12, 1, {
@@ -281,12 +283,19 @@ it('keeps the Canvas until slow one-stripe AVC can play, then presents the newes
         strictEqual(frame.closed, 1);
     };
     const settled = () => new Promise(resolve => setImmediate(resolve));
-    for (let id=0; id<8; ++id) { advances = 7; display(id); }
+    return {sink, drawnRows, web, video, writes, lifecycle, display, settled,
+        advanceBy:delay => { advances = delay; }, play:() => { video.readyState = 2; resume(); }};
+}
+
+it('keeps the Canvas until slow one-stripe AVC can play, then presents the newest whole frame and restores Canvas if playback fails', async t => {
+    const {sink, drawnRows, web, video, writes, lifecycle, display, settled, advanceBy, play} = avcPlaybackFixture(t);
+    advanceBy(7);
+    for (let id=0; id<8; ++id) display(id);
     strictEqual(sink._videoPresenter, undefined);
-    advances = 15;
+    advanceBy(15);
     for (let id=8; id<14; ++id) display(id);
     // Several outputs can share one performance clock tick.
-    advances = 0;
+    advanceBy(0);
     display(14);
     const presenter = sink._videoPresenter;
     strictEqual(presenter.video, video);
@@ -308,8 +317,7 @@ it('keeps the Canvas until slow one-stripe AVC can play, then presents the newes
     deepStrictEqual(writes.map(entry=>entry.don),[14,16]);
     strictEqual(writes[1].timestamp, writes[0].timestamp + 1);
     strictEqual(sink.stats.commits, 17);
-    video.readyState = 2;
-    resume();
+    play();
     await settled();
     strictEqual(sink._canvas.style.visibility, 'visible');
     strictEqual(video.style.visibility, 'hidden');
@@ -328,8 +336,7 @@ it('keeps the Canvas until slow one-stripe AVC can play, then presents the newes
     strictEqual(sink._canvas.style.visibility, 'visible');
     strictEqual(sink.stats.renderer, 'Canvas 2D');
     strictEqual(drawnRows[0],17*20);
-    strictEqual(stopped,1);
-    strictEqual(removed,1);
+    deepStrictEqual(lifecycle,{paused:1,stopped:1,removed:1});
     writes[2].resolve();
     await settled();
     strictEqual(sink.stats.commits,18);
@@ -338,6 +345,40 @@ it('keeps the Canvas until slow one-stripe AVC can play, then presents the newes
     strictEqual(web[0].chunks.length,19);
     strictEqual(sink._videoPresenter,null);
     sink.close();
+});
+
+it('holds the same playing AVC surface until retirement and drops any queued presentation', async t => {
+    const {sink, drawnRows, video, writes, lifecycle, display, settled, play} = avcPlaybackFixture(t);
+    for (let id=0; id<7; ++id) display(id);
+    play();
+    writes[0].resolve();
+    await settled();
+    const presenter = sink._videoPresenter;
+    const stream = video.srcObject;
+    strictEqual(video.style.visibility,'visible');
+    display(7);
+    display(8);
+    const pending = presenter._latest.frame;
+    const commits = sink.stats.commits;
+
+    sink.holdPicture();
+    sink.holdPicture();
+    strictEqual(sink._videoPresenter,presenter);
+    strictEqual(video.srcObject,stream);
+    strictEqual(video.style.visibility,'visible');
+    strictEqual(sink._canvas.style.visibility,'hidden');
+    strictEqual(drawnRows[0],6*20);
+    strictEqual(pending.closed,1);
+    deepStrictEqual(lifecycle,{paused:0,stopped:0,removed:0});
+    writes[1].resolve();
+    display(9); // A late decoder callback must not arrive at the held track.
+    await settled();
+    deepStrictEqual(writes.map(entry=>entry.don),[6,7]);
+    strictEqual(sink.stats.commits,commits);
+
+    sink.close();
+    strictEqual(video.srcObject,null);
+    deepStrictEqual(lifecycle,{paused:1,stopped:1,removed:1});
 });
 
 function decoderBrowser() {
