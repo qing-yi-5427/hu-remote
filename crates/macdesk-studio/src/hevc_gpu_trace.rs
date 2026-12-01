@@ -91,6 +91,8 @@ impl PerfTrace {
                     start: Instant::now(),
                     phases: std::array::from_fn(|_| Samples::default()),
                     decode_batch_sizes: [0; 4],
+                    next_dxgi_ms: 0.0,
+                    dxgi_presentation: Vec::new(),
                 }),
         }
     }
@@ -135,6 +137,21 @@ impl PerfTrace {
             output.decode_batch_sizes[size - 1] += 1;
         }
     }
+
+    #[cfg(feature = "qa")]
+    pub(crate) fn dxgi_presentation(&mut self, query: impl FnOnce() -> Option<(u32, i32)>) {
+        let Some(output) = &mut self.output else {
+            return;
+        };
+        if output.dxgi_presentation.len() == 600 {
+            return;
+        }
+        let ms = output.start.elapsed().as_secs_f64() * 1000.0;
+        if ms >= output.next_dxgi_ms {
+            output.next_dxgi_ms = ms + 1000.0;
+            output.dxgi_presentation.push((ms, query()));
+        }
+    }
 }
 
 impl Drop for PerfTrace {
@@ -155,6 +172,7 @@ impl Drop for PerfTrace {
                     "allCalls": ["displayColorRefresh"],
                     "workerLifetimeMs": output.start.elapsed().as_secs_f64() * 1000.0,
                     "decodeAheadBatchCountsForSizes1To4": output.decode_batch_sizes,
+                    "dxgiPresentationSamples": output.dxgi_presentation,
                     "parserSubmitIncludesCallbacks": true,
                     "phases": phases,
                 }),
@@ -194,6 +212,8 @@ struct PerfOutput {
     start: Instant,
     phases: [Samples; PHASE_NAMES.len()],
     decode_batch_sizes: [u64; 4],
+    next_dxgi_ms: f64,
+    dxgi_presentation: Vec<(f64, Option<(u32, i32)>)>,
 }
 
 #[cfg(feature = "qa")]

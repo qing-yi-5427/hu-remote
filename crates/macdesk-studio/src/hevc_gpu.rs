@@ -154,16 +154,103 @@ fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
 
 struct WindowState {
     device: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    root: IDCompositionVisual,
+    target: IDCompositionTarget,
     next: u64,
     active: u64,
+    attached: bool,
 }
 
-// DirectComposition documents that its objects are thread-safe. All mutation
-// of this shared device and its target is serialized by WindowSurface::state.
+// DirectComposition documents that its objects are thread-safe. All visual
+// edits, root replacement, and Commit are serialized by WindowSurface::state.
 // Each Presenter's D3D immediate context remains on its decoder thread.
 unsafe impl Send for WindowState {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootChange {
+    Unchanged,
+    Attach { first: bool },
+    Detach,
+    Reclip,
+}
+
+fn root_change(
+    active: u64,
+    attached: bool,
+    generation: u64,
+    show: bool,
+    layout: bool,
+) -> RootChange {
+    if generation < active || (!show && generation != active) {
+        return RootChange::Unchanged;
+    }
+    match (show, attached && generation == active, layout) {
+        (true, false, _) => RootChange::Attach {
+            first: generation != active,
+        },
+        (false, true, _) => RootChange::Detach,
+        (true, true, true) => RootChange::Reclip,
+        _ => RootChange::Unchanged,
+    }
+}
+
+#[derive(Default)]
+struct PlacementResult {
+    visible: bool,
+    newly_attached: bool,
+}
+
+impl WindowState {
+    fn publish(
+        &mut self,
+        generation: u64,
+        root: &IDCompositionVisual,
+        show: bool,
+        layout: bool,
+    ) -> Report<PlacementResult> {
+        let action = root_change(self.active, self.attached, generation, show, layout);
+        // SAFETY: The target and all its visuals belong to this device.
+        // WindowSurface::state serializes each transaction, including any
+        // geometry edits the caller made before publishing the root.
+        unsafe {
+            match action {
+                RootChange::Unchanged => {}
+                RootChange::Attach { first } => {
+                    self.target
+                        .SetRoot(root)
+                        .map_err(|_| "DirectComposition set video root")?;
+                    self.device
+                        .Commit()
+                        .map_err(|_| "DirectComposition attach video")?;
+                    self.active = generation;
+                    self.attached = true;
+                    if first {
+                        self.device
+                            .WaitForCommitCompletion()
+                            .map_err(|_| "DirectComposition wait for first video root")?;
+                    }
+                }
+                RootChange::Detach => {
+                    self.target
+                        .SetRoot(None::<&IDCompositionVisual>)
+                        .map_err(|_| "DirectComposition clear video root")?;
+                    self.device
+                        .Commit()
+                        .map_err(|_| "DirectComposition detach video")?;
+                    self.attached = false;
+                }
+                RootChange::Reclip => {
+                    self.device
+                        .Commit()
+                        .map_err(|_| "DirectComposition reclip video")?;
+                }
+            }
+        }
+        Ok(PlacementResult {
+            visible: self.active == generation && self.attached,
+            newly_attached: matches!(action, RootChange::Attach { .. }),
+        })
+    }
+}
 
 pub(crate) struct WindowSurface {
     hwnd: isize,
@@ -178,69 +265,38 @@ impl WindowSurface {
         })
     }
 
-    fn reserve(&self) -> Report<u64> {
+    fn reserve(&self) -> Report<(u64, Visuals)> {
         let mut state = self.state.lock().map_err(|_| "native video window state")?;
         if state.is_none() {
-            // SAFETY: The Studio UI owns this HWND, and the shared device
-            // only manages the top-level target, never per-worker buffers.
+            // SAFETY: Studio owns this HWND. This device owns the target
+            // and every root, clip, and transform for the window.
             let device: IDCompositionDevice =
                 unsafe { DCompositionCreateDevice(None::<&IDXGIDevice>) }
                     .map_err(|_| "DirectComposition unavailable")?;
             let target =
                 unsafe { device.CreateTargetForHwnd(HWND(self.hwnd as *mut c_void), true) }
                     .map_err(|_| "DirectComposition window target")?;
-            // A root from this device retains child visuals from each
-            // decoder device. Cross-device AddVisual is supported explicitly.
-            let root =
-                unsafe { device.CreateVisual() }.map_err(|_| "DirectComposition window root")?;
-            unsafe { target.SetRoot(&root) }.map_err(|_| "DirectComposition set window root")?;
-            unsafe { device.Commit() }.map_err(|_| "DirectComposition initialize target")?;
             *state = Some(WindowState {
                 device,
-                _target: target,
-                root,
+                target,
                 next: 1,
                 active: 0,
+                attached: false,
             });
         }
         let state = state.as_mut().ok_or("missing native video window state")?;
         let generation = state.next;
+        let visuals = Visuals::new(&state.device)?;
         state.next = generation
             .checked_add(1)
             .ok_or("native video generation overflow")?;
-        Ok(generation)
+        Ok((generation, visuals))
     }
 
-    fn show(&self, generation: u64, root: Option<&IDCompositionVisual>) -> Report<()> {
+    fn update<T>(&self, apply: impl FnOnce(&mut WindowState) -> Report<T>) -> Report<T> {
         let mut state = self.state.lock().map_err(|_| "native video window state")?;
-        let state = state.as_mut().ok_or("missing native video window state")?;
-        if can_change_root(generation, state.active, root.is_some()) {
-            // SAFETY: The target is alive and the mutex orders visual updates
-            // and Commit against any newer worker swapping or clearing it.
-            unsafe {
-                state
-                    .root
-                    .RemoveAllVisuals()
-                    .map_err(|_| "DirectComposition clear window visual")?;
-                if let Some(root) = root {
-                    state
-                        .root
-                        .AddVisual(root, false, None::<&IDCompositionVisual>)
-                        .map_err(|_| "DirectComposition add window visual")?;
-                }
-                state
-                    .device
-                    .Commit()
-                    .map_err(|_| "DirectComposition commit window")?;
-            }
-            state.active = generation;
-        }
-        Ok(())
+        apply(state.as_mut().ok_or("missing native video window state")?)
     }
-}
-
-fn can_change_root(generation: u64, active: u64, showing: bool) -> bool {
-    generation == active || (showing && generation > active)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,12 +420,10 @@ struct Visuals {
 }
 
 impl Visuals {
-    fn new(device: &ID3D11Device) -> Report<Self> {
-        // SAFETY: A live driver-owned device and a private composition tree.
+    fn new(device: &IDCompositionDevice) -> Report<Self> {
+        // SAFETY: WindowSurface holds the device and locks this creation
+        // against other visual edits or commits.
         unsafe {
-            let dxgi: IDXGIDevice = device.cast().map_err(|_| "DXGI video interface")?;
-            let device: IDCompositionDevice =
-                DCompositionCreateDevice(&dxgi).map_err(|_| "DirectComposition decoder device")?;
             let root = device
                 .CreateVisual()
                 .map_err(|_| "DirectComposition video root")?;
@@ -377,7 +431,7 @@ impl Visuals {
                 .CreateScaleTransform()
                 .map_err(|_| "DirectComposition video scale")?;
             Ok(Self {
-                device,
+                device: device.clone(),
                 root,
                 scale,
                 panels: Vec::new(),
@@ -393,9 +447,8 @@ impl Visuals {
     ) -> Report<bool> {
         let regions = placement.regions()?;
         let [x, y, width, height] = placement.image;
-        // SAFETY: Only this Presenter mutates these private visuals. Each
-        // rectangle shows the same swap chain through the same transform.
-        // None of the visuals creates an input window or takes focus.
+        // SAFETY: The window state lock covers these edits. Each clip
+        // shows the same swap chain without creating an input window.
         unsafe {
             let mut configure = || -> windows_core::Result<()> {
                 self.scale.SetScaleX2(width as f32 / f32::from(source.0))?;
@@ -419,7 +472,7 @@ impl Visuals {
                     self.root
                         .AddVisual(panel, false, None::<&IDCompositionVisual>)?;
                 }
-                self.device.Commit()
+                Ok(())
             };
             configure().map_err(|_| "DirectComposition video placement")?;
         }
@@ -617,7 +670,6 @@ pub(super) struct Presenter {
     atlas: Atlas,
     placement: Option<Placement>,
     regions_visible: bool,
-    attached: bool,
     color: Option<[u8; 4]>,
     wide_white: Option<f32>,
     check_color_at: Instant,
@@ -661,11 +713,10 @@ impl Presenter {
             None
         };
         trace.point("display-color");
-        let generation = window.reserve()?;
+        let (generation, visuals) = window.reserve()?;
         trace.point("dcomp-target");
         let (api, device, context) = Interop::open(driver, ordinal)?;
         trace.point("d3d-device");
-        let visuals = Visuals::new(&device)?;
         let (chain, target, constants) = init_graphics(&device, &context, width, height, wide)?;
         trace.point("swap-chain-shader");
         // Allocate encoder-aligned rows from the negotiated extent before
@@ -690,7 +741,6 @@ impl Presenter {
             atlas,
             placement: None,
             regions_visible: false,
-            attached: false,
             color: None,
             wide_white,
             check_color_at: Instant::now() + Duration::from_secs(1),
@@ -707,26 +757,52 @@ impl Presenter {
         &mut self,
         placement: Option<Placement>,
         perf: &mut PerfTrace,
-    ) -> Report<()> {
+    ) -> Report<bool> {
         self.check_output_mode(perf)?;
-        if self.placement != placement {
-            self.regions_visible = if let Some(ref placement) = placement {
-                self.visuals
-                    .configure(&self.chain, (self.width, self.height), placement)?
-            } else {
-                false
-            };
-            self.placement = placement;
+        let update = self.window.update(|state| {
+            if self.generation < state.active {
+                return Ok(PlacementResult::default());
+            }
+            let changed = self.placement != placement;
+            if changed {
+                self.regions_visible = if let Some(ref placement) = placement {
+                    self.visuals
+                        .configure(&self.chain, (self.width, self.height), placement)?
+                } else {
+                    false
+                };
+                self.placement = placement;
+            }
+            state.publish(
+                self.generation,
+                &self.visuals.root,
+                self.stride.is_some() && self.regions_visible,
+                changed,
+            )
+        })?;
+        self.replay_after_attachment(&update, perf)?;
+        if update.newly_attached {
+            // A newer decoder may have taken the window while the old
+            // worker re-presented its last picture to its own swap chain.
+            return self
+                .window
+                .update(|state| Ok(state.active == self.generation && state.attached));
         }
-        self.attach()
+        Ok(update.visible)
     }
 
-    fn attach(&mut self) -> Report<()> {
-        let show = self.stride.is_some() && self.regions_visible;
-        if show != self.attached {
-            self.window
-                .show(self.generation, show.then_some(&self.visuals.root))?;
-            self.attached = show;
+    fn replay_after_attachment(
+        &self,
+        update: &PlacementResult,
+        perf: &mut PerfTrace,
+    ) -> Report<()> {
+        if update.newly_attached
+            && let Some(stride) = self.stride
+        {
+            // The previous Present ran with no visible target for this
+            // chain. Submit the retained complete picture after attachment
+            // so quiet desktops and panel dismissal require no new media.
+            self.render(usize::from(stride), &self.active, perf)?;
         }
         Ok(())
     }
@@ -818,8 +894,14 @@ impl Presenter {
         )?;
         self.render(stride, &next, perf)?;
         self.active = next;
-        self.stride = Some(stripe_rows);
-        self.attach()
+        let first = self.stride.replace(stripe_rows).is_none();
+        if first && self.regions_visible {
+            let update = self
+                .window
+                .update(|state| state.publish(self.generation, &self.visuals.root, true, false))?;
+            self.replay_after_attachment(&update, perf)?;
+        }
+        Ok(())
     }
 
     fn copy_stripe(
@@ -934,13 +1016,25 @@ impl Presenter {
             self.chain.Present(0, DXGI_PRESENT(0))
         })
         .ok()
-        .map_err(|_| "native video present")
+        .map_err(|_| "native video present")?;
+        #[cfg(feature = "qa")]
+        perf.dxgi_presentation(|| {
+            let media = self.chain.cast::<IDXGISwapChainMedia>().ok()?;
+            let mut stats = DXGI_FRAME_STATISTICS_MEDIA::default();
+            // SAFETY: The chain is owned by this worker, and stats is a
+            // writable SDK structure. This does not read media pixels.
+            unsafe { media.GetFrameStatisticsMedia(&mut stats) }.ok()?;
+            Some((stats.PresentCount, stats.CompositionMode.0))
+        });
+        Ok(())
     }
 }
 
 impl Drop for Presenter {
     fn drop(&mut self) {
-        let _ = self.window.show(self.generation, None);
+        let _ = self
+            .window
+            .update(|state| state.publish(self.generation, &self.visuals.root, false, false));
         // SAFETY: Release immediate-context bindings before the CUDA
         // registered texture drops. The window may already have closed.
         unsafe {
@@ -1117,12 +1211,20 @@ mod tests {
 
     #[test]
     fn stale_presenter_never_changes_a_replacement_window_root() {
-        assert!(can_change_root(2, 1, true));
-        assert!(!can_change_root(2, 1, false));
-        assert!(!can_change_root(1, 2, true));
-        assert!(!can_change_root(1, 2, false));
-        assert!(can_change_root(2, 2, false));
-        assert!(can_change_root(2, 2, true));
+        assert_eq!(
+            root_change(1, true, 2, true, true),
+            RootChange::Attach { first: true }
+        );
+        assert_eq!(root_change(1, true, 2, false, true), RootChange::Unchanged);
+        assert_eq!(root_change(2, true, 1, true, true), RootChange::Unchanged);
+        assert_eq!(root_change(2, true, 1, false, false), RootChange::Unchanged);
+        assert_eq!(root_change(2, true, 2, false, false), RootChange::Detach);
+        assert_eq!(root_change(2, true, 2, true, true), RootChange::Reclip);
+        assert_eq!(
+            root_change(2, false, 2, true, true),
+            RootChange::Attach { first: false }
+        );
+        assert_eq!(root_change(0, false, 1, false, true), RootChange::Unchanged);
     }
 
     #[test]

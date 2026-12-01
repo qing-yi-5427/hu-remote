@@ -313,7 +313,12 @@ export class VideoSink {
     }
 
     _watchGpuLayout() {
-        const mark = () => { this._gpuLayoutDirty = true; };
+        const mark = () => {
+            this._gpuLayoutDirty = true;
+            // A newly shown browser can still have its animation frames
+            // throttled. Do not let that strand the first placement.
+            if (this._nativeRevealing) this._placeGpu();
+        };
         const transition = event => {
             if (!event.target.closest?.(GPU_UI)) return;
             const key = event.target;
@@ -329,21 +334,23 @@ export class VideoSink {
         this._gpuTransitions = new Set();
         this._gpuLayoutAbort = abort;
         window.addEventListener('scroll', mark, {capture:true, passive:true, signal});
-        document.addEventListener('visibilitychange', mark, {signal});
+        document.addEventListener('visibilitychange', () => this._placeGpu(), {signal});
         for (const name of ['transitionrun', 'transitionend', 'transitioncancel']) {
             document.addEventListener(name, transition, {signal});
         }
         gamut?.addEventListener?.('change', colorChanged, {signal});
         this._gpuUiObserver = new MutationObserver(records => {
             if (records.some(({target, addedNodes, removedNodes}) => target === document.body ||
-                target === document.documentElement || target.closest?.(GPU_UI) ||
+                target === document.documentElement || target === this._target ||
+                (target !== this._canvas && target.contains?.(this._canvas)) ||
+                target.closest?.(GPU_UI) ||
                 [...addedNodes, ...removedNodes].some(node => node.matches?.(GPU_UI) || node.querySelector?.(GPU_UI)))) mark();
         });
         this._gpuUiObserver.observe(document.documentElement, {subtree:true, attributes:true, childList:true,
             attributeFilter:['class','open','hidden','style']});
     }
 
-    _placeGpu() {
+    _placeGpu(recheck = false) {
         this._gpuLayoutDirty = false;
         const decoder = this._decoder?.nativePresentation ? this._decoder : this._heldGpu;
         if (!decoder || !this._painted) return;
@@ -353,19 +360,46 @@ export class VideoSink {
             this._nativePresentationFailed('software cursor requires shared presentation');
             return;
         }
-        let rect = null;
-        if (!document.hidden && !document.querySelector('dialog[open]')) {
-            const overlays = [...document.querySelectorAll(GPU_OVERLAYS)].filter(element => {
+        const target = this._target.getBoundingClientRect();
+        const viewport = {width:window.innerWidth, height:window.innerHeight, dpr:window.devicePixelRatio};
+        let rect = null, overlays = [];
+        let disposition = document.hidden ? 'document hidden' : document.querySelector('dialog[open]') ? 'dialog open' : 'viewport';
+        let maskedBy;
+        // The classic framebuffer and this overlay are siblings. Virtual
+        // login deliberately leaves the classic canvas transparent while
+        // authenticated high-performance media is visible above it.
+        for (let parent = this._canvas.parentElement ?? this._target.parentElement;
+             disposition === 'viewport' && parent; parent = parent.parentElement) {
+            const style = getComputedStyle(parent);
+            if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') {
+                disposition = 'video container hidden';
+                maskedBy = parent.id || parent.localName;
+            }
+        }
+        if (disposition === 'viewport') {
+            overlays = [...document.querySelectorAll(GPU_OVERLAYS)].filter(element => {
                 const style = getComputedStyle(element);
                 return style.display !== 'none' && style.visibility === 'visible' && Number(style.opacity) > 0;
-            }).map(element => element.getBoundingClientRect());
-            rect = nativeOverlayPlacement(this._target.getBoundingClientRect(), this._view(),
-                {width:window.innerWidth, height:window.innerHeight, dpr:window.devicePixelRatio}, overlays);
+            });
+            rect = nativeOverlayPlacement(target, this._view(), viewport, overlays.map(element => element.getBoundingClientRect()));
+            if (!rect) disposition = 'no valid viewport';
         }
         const key = rect?.join() ?? 'hidden';
-        if (this._gpuPlacementKey !== key) {
+        const layout = this.stats.nativeLayout;
+        if (layout && (layout.latest?.disposition !== disposition || this._gpuPlacementKey !== key || recheck)) {
+            const snapshot = {timeMs:performance.now(), disposition, maskedBy, target:[target.left, target.top, target.width, target.height],
+                viewport:[viewport.width, viewport.height, viewport.dpr], rect,
+                overlays:overlays.slice(0, 12).map(element => element.id || element.localName)};
+            layout.initial ??= snapshot;
+            layout.latest = snapshot;
+        }
+        if (this._gpuPlacementKey !== key || (recheck && rect)) {
             const placement = decoder.placeGpu(rect);
-            if (placement) this._gpuPlacementKey = key;
+            if (placement) {
+                this._gpuPlacementKey = key;
+                this._gpuPlacementId = placement;
+                if (layout) layout.requested = placement;
+            }
         }
     }
 
@@ -394,8 +428,23 @@ export class VideoSink {
                 const commit = this._gpuAcks.shift();
                 this._picturePresented(commit.source, commit.fullPicture, commit.stripes);
             },
-            placed: count => {
-                if (this._decoder !== decoder || count !== 1 || !this._nativeRevealing) return;
+            placed: (count, visible) => {
+                const layout = this.stats.nativeLayout;
+                const current = this._decoder === decoder && this._gpuPlacementId === count;
+                layout.acknowledgement = {count, visible, current, timeMs:performance.now()};
+                layout.firstAcknowledgement ??= layout.acknowledgement;
+                if (visible && current) layout.firstVisibleAcknowledgement ??= layout.acknowledgement;
+                if (!current || !this._nativeRevealing) return;
+                if (!visible || this._gpuPlacementKey === 'hidden') {
+                    // Try again once if the initial native tree was not yet
+                    // attached. Further layout changes and the session's
+                    // first-picture deadline cover persistent invisibility.
+                    if (this._gpuPlacementKey !== 'hidden' && !this._nativeRevealing.rechecked) {
+                        this._nativeRevealing.rechecked = true;
+                        this._placeGpu(true);
+                    }
+                    return;
+                }
                 const fullPicture = this._nativeRevealing.fullPicture;
                 this._nativeRevealing = null;
                 this._onFirstFrame();
@@ -440,6 +489,7 @@ export class VideoSink {
         if (Decoder === NativeHevc) this._preparedHevc = null;
         if (decoder.nativePresentation) {
             this._gpuAcks = [];
+            this.stats.nativeLayout = {};
             this.stats.renderer = 'D3D11 I444';
             this._watchGpuLayout();
         }
@@ -453,7 +503,9 @@ export class VideoSink {
 
     nativePresentationTimeout() {
         if (!this._decoder?.nativePresentation || this._fullShown) return false;
-        this._nativePresentationFailed('the first picture did not reach the native surface');
+        const layout = this.stats.nativeLayout;
+        const state = layout?.latest?.disposition ?? 'awaiting decoded picture';
+        this._nativePresentationFailed('the first picture did not reach the visible native surface (' + state + ')');
         return true;
     }
 
@@ -560,7 +612,7 @@ export class VideoSink {
             return;
         }
         const now = performance.now();
-        const afterIdle = this._fullShown && !this._captures.size && this._lastOutputAt !== null &&
+        const afterIdle = this._hasCompleteSurface() && !this._captures.size && this._lastOutputAt !== null &&
             now - this._lastOutputAt >= STRIPE_WAIT_MS;
         this._lastOutputAt = now;
 
@@ -599,6 +651,12 @@ export class VideoSink {
         return capture.frames;
     }
 
+    _hasCompleteSurface() {
+        // Native commits are FIFO on one socket. A complete queued commit
+        // establishes the base for later sparse work even while hidden.
+        return this._decoder?.nativePresentation ? this._firstStripes.size === this._stripes : this._fullShown;
+    }
+
     _flushCaptures() {
         if (this._closed || this._holding || !this._stripeHeight || !this._captures.size) return;
         const awaiting = new Map();
@@ -612,7 +670,7 @@ export class VideoSink {
         const owedSources = [...awaiting.keys()];
         // A first NVDEC picture must cover the entire desktop in one capture.
         // Subsequent sparse updates use the same in-flight rules as WebCodecs.
-        const needFullCapture = this._decoder instanceof NativeHevc && (!this._fullShown || this._catchUpSource !== null);
+        const needFullCapture = this._decoder instanceof NativeHevc && (!this._hasCompleteSurface() || this._catchUpSource !== null);
         const ready = (source, index) => {
             const capture = this._captures.get(source);
             return !awaiting.has(source) &&
@@ -713,6 +771,7 @@ export class VideoSink {
 
     _picturePresented(source, fullPicture, nativeStripes) {
         this.stats.commits++;
+        if (fullPicture && this._nativeRevealing) this._nativeRevealing.fullPicture = true;
         if (this._catchUpSource !== null && source >= this._catchUpSource) this._catchUpSource = null;
         if (!this._painted && (!this._waitForFullPicture || fullPicture)) {
             this._painted = true;
@@ -762,7 +821,7 @@ export class VideoSink {
     }
 
     _catchUpHevc(decoder, source) {
-        if (!this._fullShown || this._catchUpSource !== null || source !== this._latestSource ||
+        if (!this._hasCompleteSurface() || this._catchUpSource !== null || source !== this._latestSource ||
             decoder.processingQueueSize < CATCH_UP_AFTER_PICTURES) return;
         // A group of fresh packets is common on a fast LAN. Allow it to
         // drain normally unless the queue already holds about 13 captures.

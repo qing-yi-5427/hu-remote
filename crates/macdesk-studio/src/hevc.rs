@@ -13,7 +13,7 @@
 //! The opt-in GPU transport emits only the 16-byte picture header. GPU
 //! commands start with 0xff and can commit, release, and place that socket's
 //! pictures. Completed commit and placement reply with [0xff, 0] and
-//! [0xff, 2] respectively.
+//! [0xff, 2, visible] respectively, with visible either 0 or 1.
 
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
@@ -826,8 +826,13 @@ impl Decoder {
                 Ok(())
             }
             GpuCommand::Place(placement) => {
-                gpu.place(placement, &mut self.flow.gpu_perf)?;
-                self.flow.send(Message::Binary([0xff, 2].as_slice().into()))
+                let visible = gpu.place(placement, &mut self.flow.gpu_perf)?;
+                let ack = if visible {
+                    b"\xff\x02\x01"
+                } else {
+                    b"\xff\x02\x00"
+                };
+                self.flow.send(Message::Binary(Bytes::from_static(ack)))
             }
         }
     }

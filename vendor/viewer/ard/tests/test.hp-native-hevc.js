@@ -134,7 +134,7 @@ test('native GPU endpoint uses opaque stripe tokens, ordered commit, placement a
     const frames = [], commits = [], placements = [], errors = [];
     const decoder = new NativeHevc(frame => frames.push(frame), () => {}, error => errors.push(error),
         () => { throw Error('native output must not upload planes'); }, null, undefined,
-        {width:3840, height:2160, stripes:4, presented:i => commits.push(i), placed:i => placements.push(i)});
+        {width:3840, height:2160, stripes:4, presented:i => commits.push(i), placed:(i, visible) => placements.push([i, visible])});
     t.after(() => decoder.close());
     const ws = decoder.socket;
     strictEqual(ws.url, 'ws://127.0.0.1:14001/viewer/hevc?gpu=1&width=3840&height=2160&stripes=4');
@@ -155,8 +155,12 @@ test('native GPU endpoint uses opaque stripe tokens, ordered commit, placement a
     strictEqual(place.byteLength, 50);
     strictEqual(geometry.getInt32(2), -2);
     strictEqual(geometry.getInt32(46), 10);
-    ws.receive(Uint8Array.of(255, 2).buffer);
-    deepStrictEqual(placements, [1]);
+    ws.receive(Uint8Array.of(255, 2, 1).buffer);
+    strictEqual(decoder.placeGpu(null), 2);
+    ws.receive(Uint8Array.of(255, 2, 0).buffer);
+    deepStrictEqual(placements, [[1, true], [2, false]]);
+    strictEqual(decoder.transportStats.gpuVisiblePlacements, 1);
+    strictEqual(decoder.transportStats.gpuVisible, false);
     frames[0].close();
     frames[0].close();
     const release = ws.sent.at(-1);
@@ -165,7 +169,7 @@ test('native GPU endpoint uses opaque stripe tokens, ordered commit, placement a
     strictEqual(decoder.presentGpu([{stripe:2, frame:frames[0]}], 544), false);
     strictEqual(decoder.transportStats.gpuStages, 1);
     strictEqual(decoder.transportStats.gpuPresented, 1);
-    ws.receive(Uint8Array.of(255, 2).buffer);
+    ws.receive(Uint8Array.of(255, 2, 1).buffer);
     deepStrictEqual(errors, ['Unexpected native HEVC presentation acknowledgement']);
 });
 
@@ -186,6 +190,24 @@ test('a cold native queue expiry asks for a same-codec presentation retry', t =>
     strictEqual(errors.length, 1);
     strictEqual(errors[0][1], 'presentation');
     strictEqual(decoder.transportStats.lastOverload.limit, 'compressed queue age');
+});
+
+test('rejects old or invalid native placement replies before publishing visibility', t => {
+    setup(t);
+    window.perchDeskNativePresentation = true;
+    for (const ack of [[255, 2], [255, 2, 2]]) {
+        const errors = [], visibility = [];
+        const decoder = new NativeHevc(() => {}, () => {}, error => errors.push(error),
+            undefined, undefined, undefined, {width:3840,height:2160,stripes:4,placed:(_, visible) => visibility.push(visible)});
+        const ws = decoder.socket;
+        ws.open();
+        ws.receive('ready');
+        strictEqual(decoder.placeGpu([0,0,3840,2160,0,0,3840,2160]), 1);
+        ws.receive(Uint8Array.from(ack).buffer);
+        deepStrictEqual(errors, ['Unexpected native HEVC presentation acknowledgement']);
+        deepStrictEqual(visibility, []);
+        strictEqual(decoder.transportStats.gpuVisible, null);
+    }
 });
 
 test('native HEVC tracks buffered DONs and emits exact planar I444 with original CICP tags', async t => {

@@ -42,6 +42,7 @@ struct Startup {
     host: Option<String>,
     port: Option<String>,
     update_failed: bool,
+    native_gpu: bool,
 }
 
 impl Startup {
@@ -54,6 +55,7 @@ impl Startup {
                 "--host" => launch.host = args.next(),
                 "--port" => launch.port = args.next(),
                 "--update-failed" => launch.update_failed = true,
+                "--native-gpu" => launch.native_gpu = true,
                 _ => {}
             }
         }
@@ -121,6 +123,7 @@ struct App {
     delete_confirmation: bool,
     wake: Option<Receiver<Result<(), String>>>,
     studio: Option<Receiver<Result<(), String>>>,
+    native_gpu: bool,
     status: Option<Notice>,
     wake_status: Option<Notice>,
     launch: Option<Startup>,
@@ -161,6 +164,7 @@ impl App {
         let locked = path
             .as_ref()
             .is_some_and(|path| path.with_file_name("hello.lock").is_file());
+        let startup = Startup::from_args();
         let mut app = Self {
             brand_icon: cc.egui_ctx.load_texture(
                 "PerchDesk",
@@ -189,7 +193,8 @@ impl App {
             studio: None,
             status: None,
             wake_status: None,
-            launch: Some(Startup::from_args()),
+            native_gpu: startup.native_gpu,
+            launch: Some(startup),
             plan: None,
             task: None,
             viewer: None,
@@ -495,6 +500,9 @@ impl App {
         command.arg("--studio");
         command.env("PERCHDESK_LANGUAGE", i18n::current().tag());
         let direct = ssh.is_none();
+        if high_performance && direct && self.native_gpu {
+            command.args(["--native-gpu", "1"]);
+        }
         let announced_ip = self
             .discovered
             .iter()

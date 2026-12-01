@@ -14,9 +14,11 @@ it('maps fractional-DPI clipped video and control holes to the same client pixel
     strictEqual(nativeOverlayPlacement(target, view, viewport, Array(9).fill(overlays[0])), null);
 });
 
-it('reveals native pictures only after commit and placement and holds the old socket until retirement', t => {
+it('keeps the classic canvas concealed and reveals native media once the real container becomes visible', t => {
     const events = [];
     const sockets = [];
+    const container = {id:'noVNC_container', style:{visibility:'visible'}, append(){}};
+    t.mock.timers.enable({apis:['setTimeout']});
     class Socket {
         static OPEN = 1;
         static CONNECTING = 0;
@@ -28,34 +30,91 @@ it('reveals native pictures only after commit and placement and holds the old so
         receive(data) { this.onmessage({data}); }
     }
     const {sink} = raster(t, 32, 24, 2, {
-        window:{ipc:{},perchDeskNativePresentation:true, addEventListener(){}, removeEventListener(){}},
+        window:{ipc:{},perchDeskNativePresentation:true, innerWidth:32, innerHeight:24, devicePixelRatio:1,
+            addEventListener(){}, removeEventListener(){}},
         location:new URL('http://127.0.0.1:8199/viewer/ard.html'), WebSocket:Socket,
+        getComputedStyle: element => ({display:'block', visibility:'visible', opacity:'1', ...element.style}),
     }, {waitForFullPicture:true, beforeReveal:()=>events.push('input geometry'), onFirstFrame:()=>events.push('visible'),
         onFirstPicture:()=>events.push('complete'), onError:error=>events.push(error)});
-    const layouts = [];
+    document.hidden = true;
+    document.querySelector = () => null;
+    document.querySelectorAll = () => [];
+    sink._target.getBoundingClientRect = () => ({left:0,top:0,width:32,height:24});
+    sink._canvas.parentElement = container;
+    sink._target.style = {opacity:'0'};
     sink._watchGpuLayout = () => {};
-    sink._align = () => layouts.push(sink._decoder.placeGpu([0,0,32,24,0,0,32,24]));
     sink._decoder = sink._configureNative(NativeHevc);
     const ws = sockets[0];
     ws.receive('ready');
-    for (let stripe=0; stripe<2; stripe++) {
-        sink.push({don:stripe, frame:0, stripe, data:Uint8Array.of(1)});
+    function deliver(don, frame, stripe) {
+        sink.push({don, frame, stripe, data:Uint8Array.of(1)});
         const header = new DataView(new ArrayBuffer(16));
-        header.setFloat64(0,stripe);
+        header.setFloat64(0,don);
         header.setUint16(8,32);
         header.setUint16(10,12);
         new Uint8Array(header.buffer,12).set([12,13,1,1]);
         ws.receive(header.buffer);
     }
+    deliver(0,0,0);
+    deliver(1,0,1);
     strictEqual(sink.stats.commits, 0);
     deepStrictEqual(events, []);
     ws.receive(Uint8Array.of(255,0).buffer);
     strictEqual(sink.stats.commits, 1);
     deepStrictEqual(events, ['input geometry']);
-    deepStrictEqual(layouts, [1]);
-    ws.receive(Uint8Array.of(255,2).buffer);
+    strictEqual(sink._gpuPlacementId, 1);
+    ws.receive(Uint8Array.of(255,2,0).buffer);
+    strictEqual(sink._fullShown, false);
+    deepStrictEqual(events, ['input geometry']);
+
+    // The opaque native atlas has fewer tokens than this fixture. Each
+    // dirty capture should commit and release its token while still hidden.
+    for (let source=1; source<=24; source++) {
+        deliver(source+1,source,source%2);
+        t.mock.timers.tick(40);
+        strictEqual(sink._bufferedStripes, 0);
+        strictEqual(sink._gpuAcks.length, 1);
+        ws.receive(Uint8Array.of(255,0).buffer);
+    }
+    strictEqual(sink.stats.commits, 25);
+    strictEqual(sink._fullShown, false);
+
+    document.hidden = false;
+    container.style.visibility = 'hidden';
+    sink._placeGpu();
+    strictEqual(sink._gpuPlacementId, 1);
+    strictEqual(sink.stats.nativeLayout.latest.disposition, 'video container hidden');
+    strictEqual(sink.stats.nativeLayout.latest.maskedBy, 'noVNC_container');
+    container.style.visibility = 'visible';
+    sink._placeGpu();
+    strictEqual(sink._gpuPlacementId, 2);
+    // A geometrically valid rectangle may still be fully occluded.
+    ws.receive(Uint8Array.of(255,2,0).buffer);
+    strictEqual(sink._gpuPlacementId, 3);
+    document.hidden = true;
+    sink._placeGpu();
+    strictEqual(sink._gpuPlacementId, 4);
+    ws.receive(Uint8Array.of(255,2,1).buffer); // A delayed earlier attachment.
+    ws.receive(Uint8Array.of(255,2,0).buffer);
+    deepStrictEqual(events, ['input geometry']);
+
+    document.hidden = false;
+    sink._placeGpu();
+    strictEqual(sink._gpuPlacementId, 5);
+    ws.receive(Uint8Array.of(255,2,1).buffer);
+    strictEqual(sink.stats.nativeLayout.firstAcknowledgement.visible, false);
+    strictEqual(sink.stats.nativeLayout.firstVisibleAcknowledgement.count, 5);
+    strictEqual(sink.stats.nativeLayout.initial.disposition, 'document hidden');
+    deepStrictEqual(events, ['input geometry','visible','complete']);
+    document.hidden = true;
+    sink._placeGpu();
+    ws.receive(Uint8Array.of(255,2,0).buffer);
+    document.hidden = false;
+    sink._placeGpu();
+    ws.receive(Uint8Array.of(255,2,1).buffer);
     deepStrictEqual(events, ['input geometry','visible','complete']);
     strictEqual(sink._canvas.style.visibility, 'hidden');
+    strictEqual(sink._target.style.opacity, '0');
     sink.holdPicture();
     strictEqual(ws.readyState, Socket.OPEN);
     sink.close();
@@ -67,7 +126,7 @@ it('falls back to shared HEVC only when a nonempty software cursor becomes visib
     const softwareCursor = {width:0, height:0, visibility:'visible'};
     const {sink} = raster(t, 32, 24, 2, {
         window:{innerWidth:32,innerHeight:24,devicePixelRatio:1, addEventListener(){}, removeEventListener(){}},
-        getComputedStyle: element => ({visibility:element.visibility}),
+        getComputedStyle: element => ({visibility:element.visibility ?? 'visible'}),
     }, {onError:(reason,kind)=>errors.push([reason,kind])});
     document.querySelector = selector => selector === '.noVNC_software_cursor' ? softwareCursor : null;
     document.querySelectorAll = () => [];

@@ -167,6 +167,8 @@ export class NativeHevc {
     #gpuPresented = 0;
     #gpuPlacements = 0;
     #gpuPlaced = 0;
+    #gpuVisiblePlacements = 0;
+    #gpuVisible = null;
     #gpuFrames = new WeakSet();
 
     static supportsSharedBuffers() { return !!localUrl() && !!sharedWebview(); }
@@ -226,6 +228,7 @@ export class NativeHevc {
         return { sharedFrames: this.#sharedFrames, socketFrames: this.#socketFrames,
             referenceOnlyFrames: this.#referenceOnlyFrames,
             gpuStages: this.#gpuStages, gpuCommits: this.#gpuCommits, gpuPresented: this.#gpuPresented, gpuPlaced: this.#gpuPlaced,
+            gpuVisiblePlacements: this.#gpuVisiblePlacements, gpuVisible: this.#gpuVisible,
             sharedSlots: this.#ringShape?.slots ?? 0, sharedSlotBytes: this.#ringShape?.slotBytes ?? 0,
             maxSentUnparsed: this.#maxUnparsed, sentPendingPictures: this.#sentPending,
             queuedPictures: this.#queued.length, queuedBytes: this.#queuedBytes,
@@ -271,16 +274,19 @@ export class NativeHevc {
                 }
                 if (data === 'unavailable') throw new Error('The HEVC device is unavailable');
                 if (!this.#ready) throw new Error('The HEVC bridge has not initialized');
-                if (this.#gpu && data instanceof ArrayBuffer && data.byteLength === 2) {
+                if (this.#gpu && data instanceof ArrayBuffer && (data.byteLength === 2 || data.byteLength === 3)) {
                     const ack = new Uint8Array(data);
-                    if (ack[0] === GPU_CONTROL && ack[1] === GPU_COMMIT && this.#gpuPresented < this.#gpuCommits) {
+                    if (ack.length === 2 && ack[0] === GPU_CONTROL && ack[1] === GPU_COMMIT && this.#gpuPresented < this.#gpuCommits) {
                         this.#gpuPresented++;
                         this.#gpu.presented?.(this.#gpuPresented);
                         return;
                     }
-                    if (ack[0] === GPU_CONTROL && ack[1] === GPU_PLACE && this.#gpuPlaced < this.#gpuPlacements) {
+                    if (ack.length === 3 && ack[0] === GPU_CONTROL && ack[1] === GPU_PLACE && ack[2] <= 1 &&
+                        this.#gpuPlaced < this.#gpuPlacements) {
                         this.#gpuPlaced++;
-                        this.#gpu.placed?.(this.#gpuPlaced);
+                        this.#gpuVisible = ack[2] === 1;
+                        if (this.#gpuVisible) this.#gpuVisiblePlacements++;
+                        this.#gpu.placed?.(this.#gpuPlaced, this.#gpuVisible);
                         return;
                     }
                     throw new Error('Unexpected native HEVC presentation acknowledgement');

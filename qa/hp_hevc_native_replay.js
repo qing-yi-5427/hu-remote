@@ -64,6 +64,11 @@
         while (!predicate() && !errors.length && performance.now()<end) await delay(10);
         return Boolean(predicate());
     }
+    function placementAcknowledged(after, visible) {
+        const transport = decoder?.transportStats;
+        // Old archived builds report only the placement count.
+        return transport?.gpuPlaced > after && (transport.gpuVisible === undefined || transport.gpuVisible === visible);
+    }
     function feed(don, source, stripe) {
         const [position, size, key] = packets[don];
         sink.push({don, frame:source, stripe, key, data:bytes.subarray(position,position+size)});
@@ -148,7 +153,7 @@
             cursor.change(pixels,4,4,9,9);
             const before = decoder?.transportStats?.gpuPlaced ?? 0;
             root.append(button);
-            const confirmed = !nativeGpu || await until(()=>decoder.transportStats.gpuPlaced>before &&
+            const confirmed = !nativeGpu || await until(()=>placementAcknowledged(before,true) &&
                 sink._gpuPlacementKey?.split(',').length===12);
             window.qaNativeReplay.controlClicks = () => clicks;
             return {confirmed,position:[105,85],placement:sink._gpuPlacementKey ?? null,
@@ -160,10 +165,10 @@
             root.append(dialog);
             const before = decoder?.transportStats?.gpuPlaced ?? 0;
             dialog.showModal();
-            const hidden = !nativeGpu || await until(()=>decoder.transportStats.gpuPlaced>before && sink._gpuPlacementKey==='hidden');
+            const hidden = !nativeGpu || await until(()=>placementAcknowledged(before,false) && sink._gpuPlacementKey==='hidden');
             const after = decoder?.transportStats?.gpuPlaced ?? 0;
             dialog.close();
-            const restored = !nativeGpu || await until(()=>decoder.transportStats.gpuPlaced>after && sink._gpuPlacementKey!=='hidden');
+            const restored = !nativeGpu || await until(()=>placementAcknowledged(after,true) && sink._gpuPlacementKey!=='hidden');
             dialog.remove();
             return {hidden,restored};
         },
