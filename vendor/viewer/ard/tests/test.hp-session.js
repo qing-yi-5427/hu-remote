@@ -1438,16 +1438,17 @@ describe('High Performance session', () => {
     });
 
     it('signals a resize while the new picture is on the way, and when it arrives', async () => {
-        await stream();
+        const events = [];
+        await stream({onResize:(active, presented) => events.push([active, presented])});
         session.reoffer();
         await until(() => offers.length === 2, 'the second offer');
-        deepStrictEqual(resizes, [true]);
+        deepStrictEqual(events, [[true,undefined]]);
         session.handleAnswer(await answerWith({
             audioSsrc: 0x11112222, videoSsrc: 0x33334444, width: 2560, height: 1440, stripes: 4 }));
         await until(() => sinks.length === 2, 'the new sink');
-        deepStrictEqual(resizes, [true]);
+        deepStrictEqual(events, [[true,undefined]]);
         sinks[1].opts.onFirstPicture();
-        deepStrictEqual(resizes, [true, false]);
+        deepStrictEqual(events, [[true,undefined], [false,true]]);
     });
 
     it('exposes only the matching stream assembler to each sink across a replacement', async () => {
@@ -1485,12 +1486,13 @@ describe('High Performance session', () => {
     });
 
     it('clears the resize signal if the re-offer is abandoned', async () => {
-        await stream();
+        const events = [];
+        await stream({onResize:(active, presented) => events.push([active, presented])});
         session.reoffer();
         await until(() => offers.length === 2, 'the second offer');
-        deepStrictEqual(resizes, [true]);
+        deepStrictEqual(events, [[true,undefined]]);
         mock.timers.tick(5000);                    // no answer
-        deepStrictEqual(resizes, [true, false]);
+        deepStrictEqual(events, [[true,undefined], [false,false]]);
         strictEqual(session.state, 'streaming');
     });
 

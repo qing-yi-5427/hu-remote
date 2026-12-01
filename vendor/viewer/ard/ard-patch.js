@@ -1675,6 +1675,7 @@ RFB.prototype._ardHpResize = function (display) {
     if (this._ardHp.reoffering() || this._mouseButtonMask) return false;
     const vd = virtualDisplayFor(display);
     const m = vd.modes[0];
+    const modeKey = `${m.width}x${m.height}/${m.pixelWidth}x${m.pixelHeight}`;
     const clamped = (m.width !== display.width || m.height !== display.height);
     Log.Info("ARD: resize — asked " + display.width + "x" + display.height +
              " pt @" + (display.scale || 2) + " -> sending " + m.width + "x" + m.height +
@@ -1683,7 +1684,9 @@ RFB.prototype._ardHpResize = function (display) {
              (clamped ? " (CLAMPED from window)" : "") +
              " [" + (m.pixelWidth * m.pixelHeight * 60 / 1e6).toFixed(0) + " Mpx/s]");
     this._ardHpDisplay = display;
-    this._ardHpPendingResize ??= { reportedSize: null };
+    this._ardHpPendingResize = {reportedSize:null, previousRequest:this._ardHpRequestedDisplay,
+        previousPicture:this._ardHpPresentedSize, modeKey, retry:this._ardHpResizeRetry === modeKey};
+    this._ardHpResizeRetry = null;
     RFB.messages.ardVirtualDisplay(this._sock, buildVirtualDisplayMessage([vd]));
     this._ardHpRequestedDisplay = display;
     this._ardHp.reoffer();
@@ -1693,11 +1696,18 @@ RFB.prototype._ardHpResize = function (display) {
 RFB.prototype._ardHpReveal = function (pixelWidth, pixelHeight) {
     const pending = this._ardHpPendingResize;
     let size = pending?.reportedSize;
+    let matchedRequest = false;
     // Macs can accept the new mode without sending another DisplayInfo2.
     // Use the confirmed mode in points, including for a 2x Retina display.
     if (this._ardHpRequestedDisplay) {
         const mode = virtualDisplayFor(this._ardHpRequestedDisplay).modes[0];
-        if (pixelWidth === mode.pixelWidth && pixelHeight === mode.pixelHeight) size = mode;
+        matchedRequest = pixelWidth === mode.pixelWidth && pixelHeight === mode.pixelHeight;
+        if (matchedRequest) size = mode;
+    }
+    if (pending) {
+        pending.prepared = true;
+        pending.unchangedPicture = !matchedRequest && pending.previousPicture?.width === pixelWidth &&
+            pending.previousPicture?.height === pixelHeight;
     }
     this._ardHpPresentedSize = { width: pixelWidth, height: pixelHeight };
     this._ardHpPointerBacking = this.ardOnVirtualDisplay() ? this._ardHpPresentedSize : null;
@@ -1706,7 +1716,31 @@ RFB.prototype._ardHpReveal = function (pixelWidth, pixelHeight) {
     } else {
         this._updateScale();
     }
-    this._ardHpPendingResize = null;
+};
+
+RFB.prototype._ardHpResizeGeometryChanged = function () {
+    const pending = this._ardHpPendingResize, size = pending?.reportedSize;
+    if (!pending) return false;
+    const video = this._ardHp?.video, before = pending.previousPicture;
+    return !!(pending.prepared || (size && (size.width !== this._fbWidth || size.height !== this._fbHeight)) ||
+        (video && before && (video.width !== before.width || video.height !== before.height)));
+};
+
+RFB.prototype._ardHpOnResizeDone = function (presented) {
+    const pending = this._ardHpPendingResize;
+    if (pending) {
+        // The first GPU commit can install geometry while its placement is
+        // still pending. Keep input locked if that replacement failed.
+        if (!presented && this._ardHpResizeGeometryChanged()) return;
+        clearTimeout(this._mouseMoveTimer);
+        this._mouseMoveTimer = null;
+        this._ardHpPendingResize = null;
+        if ((!presented || pending.unchangedPicture) && !pending.retry) {
+            this._ardHpResizeRetry = pending.modeKey;
+            this._ardHpRequestedDisplay = this._ardHpDisplay = pending.previousRequest;
+        }
+    }
+    this.dispatchEvent(new CustomEvent('ardhpresized'));
 };
 
 RFB.prototype._updateScale = function () {
@@ -1781,14 +1815,8 @@ RFB.prototype._ardHpStart = function () {
         createAudio: this._ardHpAudio === false ? null
             : () => import('./hp/audio.js').then(m => m.AudioPipeline.create()),
         onState: (state, reason) => this._ardHpOnState(state, reason),
-        geometryAwaitingPicture: () => {
-            const size = this._ardHpPendingResize?.reportedSize;
-            return !!size && (size.width !== this._fbWidth || size.height !== this._fbHeight);
-        },
-        onResize: active => {
-            const size = this._ardHpPendingResize?.reportedSize;
-            if (!active && (!size || (size.width === this._fbWidth && size.height === this._fbHeight))) this._ardHpPendingResize = null;
-        },
+        geometryAwaitingPicture: () => this._ardHpResizeGeometryChanged(),
+        onResize: (active, presented) => { if (!active) this._ardHpOnResizeDone(presented); },
         log: msg => Log.Info("ARD HP: " + msg),
         warn: msg => Log.Warn("ARD HP: " + msg),
     });
@@ -1826,6 +1854,7 @@ RFB.prototype._ardHpOnState = function (state, reason) {
 
     if (state === 'failed' || state === 'closed') {
         this._ardHpPendingResize = null;
+        this._ardHpResizeRetry = null;
         this._ardHpPointerBacking = null;
         this._ardHpPresentedSize = null;
         if (this._ardHpPixelFit) this._updateScale();

@@ -1398,6 +1398,7 @@
                     configureConsent(rfb, { mode: requestMode, name: requestName });
                 }
                 UI.rfb.addEventListener('ardhpstate', ardOnHpState);
+                UI.rfb.addEventListener('ardhpresized', ardFollowSchedule);
                 // Without the selector there would be no way back to
                 // the other displays, so stay on all of them
                 UI.rfb._ardAutoSelectDisplay = ardAutoSelectDisplay && showArdDisplaySelect;

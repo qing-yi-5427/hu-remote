@@ -683,8 +683,8 @@ export class HpSession {
     }
 
     // The resize is over, by a new picture or by giving up.
-    _resizeDone() {
-        if (this._resizeSignalled) { this._resizeSignalled = false; this._onResize(false); }
+    _resizeDone(presented = false) {
+        if (this._resizeSignalled) { this._resizeSignalled = false; this._onResize(false, presented); }
     }
 
     async _streamContexts(secrets) {
@@ -749,7 +749,7 @@ export class HpSession {
             this._presentationFallbackPending = false;
             if (oldSink && oldSink !== sink) oldSink.close();
             this._resizeOldSink = null;
-            this._resizeDone();
+            this._resizeDone(true);
             if (startup) this._firstPicturePresented(sink);
         };
         const recover = (reason, kind = 'stalled', assemblyGap = false) => {

@@ -18,6 +18,7 @@ const { default: RFB } = await import('../../noVNC/core/rfb.js');
 const { default: Websock } = await import('../../noVNC/core/websock.js');
 await import('../ard-patch.js');
 const { HpSession } = await import('../hp/session.js');
+const { windowModeChanged } = await import('../hp/virtual-display.js');
 const { downloadFile, receiveClipboardImage } = await import('../mirra-transfer.js');
 
 function serverInit(flags = 0, hp = false) {
@@ -67,6 +68,127 @@ function wireClient(t, { requireVirtual = true, highPerformance = false, readOnl
     const modes = () => sent.filter(bytes => bytes[0] === 0x0a).map(bytes => bytes[3]);
     return { rfb, sent, states, receive, modes };
 }
+
+function resizingClient(t) {
+    const h = wireClient(t, {requireVirtual:false, highPerformance:true});
+    h.receive(serverInit(0, true));
+    const rfb = h.rfb;
+    const original = {width:1280, height:720, scale:2};
+    rfb._ardHpRequestedDisplay = original;
+    rfb._ardHpPresentedSize = {width:2560, height:1440};
+    rfb._ardHpPointerBacking = rfb._ardHpPresentedSize;
+    rfb._display = {scale:2, _viewportLoc:{x:0, y:0, w:1280, h:720}, width:1280, height:720};
+    rfb._resize = function (w, h) {
+        this._fbWidth = this._display.width = this._display._viewportLoc.w = w;
+        this._fbHeight = this._display.height = this._display._viewportLoc.h = h;
+    };
+    rfb._resize(1280, 720);
+    rfb._updateScale = () => {};
+    rfb._mouseButtonMask = 0;
+    rfb._mouseMoveTimer = null;
+    rfb._ardHp = {state:'streaming', busy:false, reoffering() { return this.busy; }, reoffer() { this.busy = true; }};
+    return {...h, original, settle(presented) { rfb._ardHp.busy = false; rfb._ardHpOnResizeDone(presented); }};
+}
+
+it('keeps old-picture pointer and wheel locked until the new native surface is visible', t => {
+    const {rfb, sent, settle} = resizingClient(t);
+    const pointer = () => sent.filter(bytes => bytes[0] === 0x05);
+    strictEqual(rfb._ardHpResize({width:1520, height:840, scale:2}), true);
+    rfb._ardHpPendingResize.reportedSize = {width:3040,height:1680};
+    rfb._ardHpReveal(3040, 1680); // commit ACK, before the placement ACK.
+    strictEqual(rfb._fbWidth, 1520);
+    strictEqual(rfb._ardHpResizeGeometryChanged(), true);
+
+    rfb._mouseLastMoveTime = Date.now();
+    rfb._handleMouseMove(44, 55);
+    ok(rfb._mouseMoveTimer !== null);
+    const writes = sent.length;
+    rfb._handleWheel({stopPropagation(){},preventDefault(){}});
+    rfb._sendMouse(20, 30, 0);
+    strictEqual(sent.length, writes);
+
+    settle(true);
+    strictEqual(rfb._ardHpPendingResize, null);
+    strictEqual(rfb._mouseMoveTimer, null);
+    t.mock.timers.tick(25);
+    strictEqual(pointer().length, 0);
+    rfb._sendMouse(160, 100, 0);
+    deepStrictEqual([...pointer().at(-1)], [5,0,0,160,0,100]);
+});
+
+it('does not unblock input on a failed placement after the new geometry has been prepared', t => {
+    const {rfb, sent, settle} = resizingClient(t);
+    strictEqual(rfb._ardHpResize({width:1520, height:840, scale:2}), true);
+    rfb._ardHpReveal(3040, 1680);
+    settle(false);
+    const writes = sent.length;
+    rfb._sendMouse(20, 30, 0);
+    strictEqual(sent.length, writes);
+    strictEqual(rfb._ardHpResizeGeometryChanged(), true);
+    rfb._ardHpReveal(3040, 1680);
+    settle(true);
+    strictEqual(rfb._ardHpPendingResize, null);
+});
+
+it('keeps the guard when the media answer changed size before any picture or DisplayInfo2', t => {
+    const {rfb, sent, settle} = resizingClient(t);
+    strictEqual(rfb._ardHpResize({width:1520, height:840, scale:2}), true);
+    rfb._ardHp.video = {width:3040, height:1680};
+    settle(false);
+    const writes = sent.length;
+    rfb._sendMouse(20, 30, 0);
+    strictEqual(sent.length, writes);
+    strictEqual(rfb._ardHpResizeGeometryChanged(), true);
+    rfb._ardHpReveal(3040, 1680);
+    settle(true);
+    strictEqual(rfb._ardHpPendingResize, null);
+});
+
+it('allows one more request when the replacement presents the exact old size', t => {
+    const {rfb, original, settle} = resizingClient(t);
+    const request = {width:1520, height:840, scale:2};
+    strictEqual(rfb._ardHpResize(request), true);
+    rfb._ardHpReveal(2560, 1440);
+    settle(true);
+    strictEqual(rfb._ardHpRequestedDisplay, original);
+    strictEqual(rfb._ardHpResize(request), true);
+    rfb._ardHpReveal(2560, 1440);
+    settle(true);
+    strictEqual(rfb._ardHpRequestedDisplay, request);
+});
+
+it('retries a rejected viewport once and can still reach the latest window size', t => {
+    const {rfb, sent, original, settle} = resizingClient(t);
+    const rejected = {width:1520, height:840, scale:2};
+    const latest = {width:1660, height:920, scale:2};
+    let view = rejected;
+    const follow = () => windowModeChanged(rfb._ardHpRequestedDisplay, view, 24) && rfb._ardHpResize(view);
+    rfb.addEventListener('ardhpresized', () => setTimeout(follow, 250));
+    const requests = () => sent.filter(bytes => bytes[0] === 0x1d).length;
+    const initial = requests();
+    strictEqual(follow(), true);
+    settle(false);
+    strictEqual(rfb._ardHpRequestedDisplay, original);
+    t.mock.timers.tick(250);
+    strictEqual(requests(), initial + 2);
+    settle(false);
+    t.mock.timers.tick(250);
+    strictEqual(requests(), initial + 2);
+
+    view = original;
+    strictEqual(follow(), true);
+    view = latest;
+    strictEqual(follow(), false);
+    rfb._ardHpReveal(2560, 1440);
+    settle(true);
+    t.mock.timers.tick(250);
+    strictEqual(rfb._ardHpRequestedDisplay, latest);
+    rfb._ardHpReveal(3320, 1840);
+    settle(true);
+    t.mock.timers.tick(250);
+    strictEqual(rfb._fbWidth, 1660);
+    strictEqual(requests(), initial + 4);
+});
 
 it('refuses Standard before sending any framebuffer or control setup, without a virtual grant', t => {
     const h = wireClient(t);
