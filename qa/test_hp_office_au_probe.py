@@ -1,5 +1,6 @@
 """Offline acceptance of the HEVC decode label and the synthetic office nonce."""
 
+from base64 import b64encode
 import os
 import re
 import shutil
@@ -8,8 +9,9 @@ import unittest
 from unittest.mock import patch
 
 from hp_office_au_probe import (
-    DRAW_ROWS, GUARD_TOPS, GUARD_Y, ROI_BYTES, TICK_ROWS, WIDTH,
-    _roi_process, decode_sample, read_marker, tagged_input,
+    CHUNK_BYTES, DRAW_ROWS, GUARD_TOPS, GUARD_Y, LIMIT_AUS, LIMIT_BYTES,
+    ROI_BYTES, ROW_PAGE, TICK_ROWS, WIDTH, _roi_process, collect, decode_collected,
+    decode_sample, read_marker, sample_limits, tagged_input,
 )
 
 
@@ -65,6 +67,53 @@ class OfficeAccessUnitTests(unittest.TestCase):
         coded = tagged_input(raw, [(0,0,2,0,len(raw))], b'acf01b2399cd451e')
         self.assertTrue(coded.startswith(headers))
         self.assertTrue(coded.endswith(slice_bytes))
+
+    def test_long_sample_budgets_preserve_short_default_and_allow_timing_margin(self):
+        for seconds in (5, 10):
+            self.assertEqual(sample_limits(seconds), (LIMIT_BYTES, LIMIT_AUS))
+        for seconds in (30, 34, 60, 64):
+            self.assertGreater(sample_limits(seconds)[1], seconds * 60 * 4)
+        with self.assertRaises(ValueError):
+            sample_limits(65)
+
+    def test_collect_pages_over_loopback_then_offline_decode_consumes_stream(self):
+        count, au_size = 1500, 300
+        encoded = (b'\x00\x00\x00\x01\x26\x01' + b'\x7a' * (au_size - 6)) * count
+        rows = [[i // 4, i % 4, i, i * au_size, au_size] for i in range(count)]
+
+        class Dev:
+            pages = []
+            chunks = []
+            discarded = False
+
+            def js(self, expression, timeout=None):
+                if '.finish(' in expression:
+                    return dict(size=len(encoded), rowCount=count, seconds=34,
+                                startMs=2, deadlineMs=34002, stopReason='completed')
+                if '.discard()' in expression:
+                    self.discarded = True
+                    return None
+                method, offset, length = re.search(r'(metadata|chunk)\((\d+),(\d+)\)', expression).groups()
+                offset, length = int(offset), int(length)
+                if method == 'metadata':
+                    self.pages.append((offset, length, timeout))
+                    return rows[offset:offset+length]
+                self.chunks.append((offset, length, timeout))
+                return b64encode(encoded[offset:offset+length]).decode('ascii')
+
+        dev = Dev()
+        sample = collect(dev, 'a12bc456')
+        self.assertTrue(dev.discarded)
+        self.assertEqual([length for _, length, _ in dev.pages], [ROW_PAGE, count-ROW_PAGE])
+        self.assertEqual([length for _, length, _ in dev.chunks], [CHUNK_BYTES, len(encoded)-CHUNK_BYTES])
+        self.assertEqual(sample[1], encoded)
+        with patch('hp_office_au_probe.decode_sample', return_value={'rows':[]}) as decode:
+            decoded = decode_collected(sample, 'a12bc456')
+            self.assertEqual(decoded['compressedBytes'], len(encoded))
+            self.assertEqual(decoded['firstVclTypeCounts'], {19: count})
+            self.assertEqual(decoded['randomAccessUnits'][-1], [374, 3, 1499, 19])
+        self.assertEqual(decode.call_args.kwargs, {'seconds':34})
+        self.assertEqual(sample[1], b'')
 
     @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg not installed')
     def test_real_ffmpeg_preserves_labels_across_B_reorder_and_reads_marker_roi(self):

@@ -312,6 +312,55 @@ private final class FixturePlacementMonitor: NSObject, NSWindowDelegate {
     func windowDidResize(_ notification: Notification) { check() }
 }
 
+private final class OfficeTailMarker: NSView {
+    override var isFlipped: Bool { true }
+    private let stripe, width, tickWord, drawWord: Int
+    private let ratio: CGFloat
+    private let nonce: UInt32
+
+    init(stripe: Int, width: Int, ratio: CGFloat, tick: Int, draw: Int, nonce: UInt32) {
+        self.stripe = stripe
+        self.width = width
+        self.ratio = ratio
+        tickWord = tick
+        drawWord = draw
+        self.nonce = nonce
+        let y = stripe * 544
+        let frame = NSRect(x: 0, y: CGFloat(y) / ratio,
+                           width: CGFloat(width) / ratio, height: CGFloat(min(544, 2160 - y)) / ratio)
+        super.init(frame: frame)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        let y = stripe * 544
+        let center = [173, 801, 1269, 1853][stripe] - y
+        func tile(_ x: Int, _ localY: Int, _ w: Int, _ h: Int, _ word: UInt32, _ bit: Int) {
+            context.setFillColor((word & (UInt32(1) << bit) == 0 ? NSColor.black : NSColor.white).cgColor)
+            context.fill(CGRect(x: CGFloat(x) / ratio, y: CGFloat(localY) / ratio,
+                                width: CGFloat(w) / ratio, height: CGFloat(h) / ratio))
+        }
+        let markerOffset = stripe * 540 - y
+        let guardWord = nonce ^ (UInt32(stripe + 1) &* 0x9e3779b9) ^ (UInt32(drawWord) << 16 | UInt32(tickWord))
+        // Make the changed area large enough to register as a source update,
+        // even when only a few bits of the nonce-checked words change.
+        tile(512, 318, 192, 96, 0, 0)
+        for column in 0..<6 {
+            tile(528 + column * 28, 334, 14, 64, 1, 0)
+        }
+        for bit in 0..<16 {
+            tile(32 + bit * 21, markerOffset + 230, 17, 31, UInt32(tickWord), bit)
+            tile(32 + bit * 21, markerOffset + 268, 17, 31, UInt32(drawWord), bit)
+        }
+        for bit in 0..<32 {
+            tile(width - 234, center - 128 + 8 * bit, 16, 8, guardWord, bit)
+        }
+    }
+}
+
 private final class VisualFixture: NSView {
     override var isFlipped: Bool { true }
     private var started = CACurrentMediaTime()
@@ -322,7 +371,8 @@ private final class VisualFixture: NSView {
     private var lastDrawHost: CFTimeInterval? = nil
     private var lastDisplayTimestamp: CFTimeInterval? = nil
     private var lastTargetTimestamp: CFTimeInterval? = nil
-    private static let frameTimingLimit = 4096
+    // A one-minute paired capture also includes startup, authentication and trace readback.
+    private static let frameTimingLimit = 8192
     private let frameTiming: Bool
     private var officeFrameTimes: [(id: Int, seconds: CFTimeInterval)] = []
     private var frameTimingsTruncated = false
@@ -339,6 +389,7 @@ private final class VisualFixture: NSView {
     private let presentationNonce: UInt32?
     private let officeNonce = Int(UInt16.random(in: 1...UInt16.max))
     private var officeActions = 0, officeDraw = 0
+    private var officeTailBaseSet = false, officeTailShown = false
     private var officeArmedUntil: CFTimeInterval = 0
     private var mouseCount = 0, keyCount = 0
     private var clickX = -1, clickY = -1
@@ -564,6 +615,30 @@ private final class VisualFixture: NSView {
         fflush(stdout)
     }
 
+    func reportTailBase() {
+        guard !officeTailBaseSet else { rejectPlacement("office-tail-already-paused") }
+        officeTailBaseSet = true
+        print("ARP_OFFICE_TAIL_BASE \(drawn & 0xffff) \(tick & 0xffff)")
+        fflush(stdout)
+    }
+
+    func showTail(stripe: Int) {
+        guard officeTailBaseSet, !officeTailShown, let nonce = presentationNonce,
+              layer != nil, (0..<4).contains(stripe) else {
+            rejectPlacement("office-tail-marker-unavailable")
+        }
+        officeTailShown = true
+        let draw = (drawn + 1) & 0xffff
+        let word = (tick + 1) & 0xffff
+        let marker = OfficeTailMarker(stripe: stripe, width: Int(bounds.width * ratio), ratio: ratio,
+                                      tick: word, draw: draw, nonce: nonce)
+        addSubview(marker)
+        marker.displayIfNeeded()
+        CATransaction.flush()
+        print("ARP_OFFICE_TAIL_MARKER \(stripe) \(draw) \(word)")
+        fflush(stdout)
+    }
+
     func reportTiming(displayLink: Bool, display: CGDirectDisplayID, includeFrames: Bool) {
         func seconds(_ value: CFTimeInterval?) -> Any {
             if let value, value.isFinite { return value }
@@ -622,8 +697,12 @@ private final class VisualFixture: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        if office != nil { lastDrawHost = CACurrentMediaTime() - started }
-        drawn += 1
+        // Adding the sparse marker subview may invalidate its backing view.
+        // Keep all unchanged base pixels and marker IDs identical on repaint.
+        if !officeTailBaseSet {
+            if office != nil { lastDrawHost = CACurrentMediaTime() - started }
+            drawn += 1
+        }
         let pixelsWide = Int(bounds.width * ratio)
         let pixelsHigh = Int(bounds.height * ratio)
         if seamProbe, let context = NSGraphicsContext.current?.cgContext {
@@ -640,7 +719,7 @@ private final class VisualFixture: NSView {
             }
         }
         if let office, let context = NSGraphicsContext.current?.cgContext {
-            if frameTiming, let seconds = lastDrawHost {
+            if frameTiming, !officeTailBaseSet, let seconds = lastDrawHost {
                 if officeFrameTimes.count < Self.frameTimingLimit {
                     // Match the 16-bit draw word stamped in the source pixels.
                     officeFrameTimes.append((id: drawn & 0xffff, seconds: seconds))
@@ -790,7 +869,8 @@ func runFixture() {
     let options = Set(arguments.dropFirst(3))
     guard arguments.count >= 3, options.count == arguments.count - 3,
           options.isSubset(of: ["verified-passive-front", "display-link", "seam-wide-patch",
-                                "office-presentation-guard", "office-no-animation", "office-frame-timing"]),
+                                "office-presentation-guard", "office-no-animation", "office-frame-timing",
+                                "office-sparse-tail"]),
           let lifetime = Double(arguments[1]), lifetime.isFinite, lifetime > 0,
           let target = UInt32(arguments[2]), target != 0, target != UInt32.max else {
         rejectPlacement("expected-display-id-required")
@@ -802,8 +882,12 @@ func runFixture() {
     let presentationGuard = options.contains("office-presentation-guard")
     let noAnimation = options.contains("office-no-animation")
     let frameTiming = options.contains("office-frame-timing")
+    let sparseTail = options.contains("office-sparse-tail")
     if (presentationGuard || noAnimation || frameTiming) && (workload != "office" || !verifyPassiveFront) {
         rejectPlacement("presentation-diagnostic-requires-verified-office-panel")
+    }
+    if sparseTail && (!presentationGuard || !verifyPassiveFront || workload != "office") {
+        rejectPlacement("sparse-tail-requires-verified-office-panel")
     }
     if seamWide && (workload != "seam-probe" || !verifyPassiveFront) {
         rejectPlacement("wide-patch-requires-verified-seam-panel")
@@ -974,6 +1058,18 @@ func runFixture() {
                 DispatchQueue.main.async {
                     placement.check()
                     view.reportTiming(displayLink: displayLink, display: target, includeFrames: command == "sample-timing-frames")
+                }
+            } else if sparseTail && command == "office-tail-stop" {
+                DispatchQueue.main.async {
+                    placement.check()
+                    stopClock()
+                    view.displayIfNeeded()
+                    view.reportTailBase()
+                }
+            } else if sparseTail && command == "office-tail-draw" {
+                DispatchQueue.main.async {
+                    placement.check()
+                    view.showTail(stripe: 2)
                 }
             } else if command == "geometry" {
                 DispatchQueue.main.async { reportGeometry() }

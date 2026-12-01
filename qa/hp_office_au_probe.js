@@ -1,4 +1,22 @@
 // Bounded memory-only sample from a replacement stream on the guarded office display.
+const OFFICE_SAMPLE_MAX_SECONDS = 64;
+const OFFICE_SAMPLE_PAGE_BYTES = 384 * 1024;
+const OFFICE_SAMPLE_ROW_PAGE = 1024;
+
+function officeSampleLimits(seconds) {
+    const span = Math.max(10, seconds);
+    return {bytes:Math.floor(24 * 1024 * 1024 * span / 10), aus:Math.ceil(3072 * span / 10)};
+}
+
+function encodeOfficeSamplePage(page) {
+    if (typeof page.toBase64 === 'function') return page.toBase64();
+    let binary = '';
+    for (let at = 0; at < page.length; at += 8192) {
+        binary += String.fromCharCode(...page.subarray(at, at + 8192));
+    }
+    return btoa(binary);
+}
+
 export function independentHevc(data) {
     let types = 0, vcl = null;
     for (let i = 0; i + 4 < data.length; i++) {
@@ -18,13 +36,13 @@ export function independentHevc(data) {
 }
 
 export async function installOfficeAuProbe({nonce, display, seconds, waitForAutomatic = false}) {
+    if (!/^[0-9a-f]{8}$/.test(nonce) || !Number.isInteger(seconds) || seconds < 1 ||
+        seconds > OFFICE_SAMPLE_MAX_SECONDS || !Number.isInteger(display) || display <= 0 || display >= 0xffffffff) {
+        throw new Error('Invalid disposable office sample parameters');
+    }
     const [{default:ui}, {VideoSink}, {extendSeq}] = await Promise.all([
         import('./noVNC/app/ui.js'), import('./ard/hp/video-sink.js'), import('./ard/hp/seq.js'),
     ]);
-    if (!/^[0-9a-f]{8}$/.test(nonce) || !Number.isInteger(seconds) || seconds < 1 || seconds > 10 ||
-        !Number.isInteger(display) || display <= 0 || display >= 0xffffffff) {
-        throw new Error('Invalid disposable office sample parameters');
-    }
     const rfb = ui.rfb, session = rfb?._ardHp, old = session?._sink;
     function guarded() {
         if (!ui.connected || ui.rfb !== rfb || rfb?._ardHp !== session || !rfb?.viewOnly ||
@@ -50,8 +68,43 @@ export async function installOfficeAuProbe({nonce, display, seconds, waitForAuto
     }
     const beginReoffer = session._beginReoffer;
     const savedReoffer = Object.getOwnPropertyDescriptor(session, '_beginReoffer');
-    const storage = new Uint8Array(24 * 1024 * 1024), rows = [];
-    let size = 0, sink, start, deadline, timer, stopped, previousDon, recoveryGeneration;
+    const limits = officeSampleLimits(seconds);
+    const pages = [], rows = [];
+    let size = 0, sink, start, deadline, timer, expiry, transferDeadline;
+    let stopped, previousDon, recoveryGeneration;
+
+    function append(data) {
+        let at = 0;
+        while (at < data.length) {
+            const index = Math.floor(size / OFFICE_SAMPLE_PAGE_BYTES);
+            const startOfPage = index * OFFICE_SAMPLE_PAGE_BYTES;
+            const pageOffset = size - startOfPage;
+            const page = pages[index] ??= new Uint8Array(Math.min(OFFICE_SAMPLE_PAGE_BYTES, limits.bytes - startOfPage));
+            const count = Math.min(data.length - at, page.length - pageOffset);
+            page.set(data.subarray(at, at + count), pageOffset);
+            at += count;
+            size += count;
+        }
+    }
+
+    function keepForTransfer() {
+        const now = performance.now();
+        transferDeadline ??= now + Math.max(30_000, seconds * 2000);
+        clearTimeout(expiry);
+        expiry = setTimeout(() => handle.discard(), Math.min(20_000, Math.max(0, transferDeadline - now)));
+    }
+
+    function hasTransferScope() {
+        return guarded() && rightShape() && session._sink === sink && !session.reoffering();
+    }
+
+    function checkTransfer() {
+        if (transferDeadline === undefined || performance.now() >= transferDeadline || !hasTransferScope()) {
+            handle.discard();
+            throw new Error('The guarded HEVC sample is no longer available');
+        }
+        keepForTransfer();
+    }
 
     function freeze(reason) {
         if (stopped) return;
@@ -62,6 +115,8 @@ export async function installOfficeAuProbe({nonce, display, seconds, waitForAuto
             if (savedReoffer) Object.defineProperty(session, '_beginReoffer', savedReoffer);
             else delete session._beginReoffer;
         }
+        // A disconnected DevTools client must not leave the compressed sample in the viewer.
+        expiry = setTimeout(() => handle.discard(), 20_000);
     }
     function observeReoffer() {
         if (recoveryGeneration !== undefined || !session._recovering || !guarded()) {
@@ -88,7 +143,7 @@ export async function installOfficeAuProbe({nonce, display, seconds, waitForAuto
                     Number.isInteger(stripe) && stripe >= 0 && stripe < 4 &&
                     Number.isInteger(frame) && frame >= 0 && frame < 65536 &&
                     (sink || (key && independentHevc(data)))) {
-                    if (rows.length >= 3072 || size + data.byteLength > storage.byteLength) {
+                    if (rows.length >= limits.aus || size + data.byteLength > limits.bytes) {
                         freeze('capacity');
                     } else if (previousDon !== undefined && don !== previousDon + 1) {
                         freeze('don-discontinuity');
@@ -101,9 +156,8 @@ export async function installOfficeAuProbe({nonce, display, seconds, waitForAuto
                             timer = setTimeout(() => freeze('completed'), seconds * 1000);
                         }
                         const frameId = extendSeq(this._latestSource ?? frame, frame);
-                        storage.set(data, size);
                         rows.push([frameId, stripe, don, size, data.byteLength]);
-                        size += data.byteLength;
+                        append(data);
                         previousDon = don;
                     }
                 }
@@ -118,25 +172,39 @@ export async function installOfficeAuProbe({nonce, display, seconds, waitForAuto
         },
         finish(token) {
             if (nonce !== token) throw new Error('The fixture nonce changed');
-            if (!guarded()) {
+            if (!guarded() || (sink && !hasTransferScope())) {
                 freeze('stream-changed');
-                return {rows:[], size:0, stopReason:'stream-changed'};
+                handle.discard();
+                return {rows:[], size:0, seconds, rowCount:0, stopReason:'stream-changed'};
             }
             freeze('finished');
-            return {rows, size, startMs:start ?? null, deadlineMs:deadline ?? null, stopReason:stopped};
+            if (rows.length) keepForTransfer();
+            return {rows:seconds <= 10 ? rows : undefined, size, rowCount:rows.length, seconds,
+                startMs:start ?? null, deadlineMs:deadline ?? null, stopReason:stopped};
+        },
+        metadata(offset, count) {
+            checkTransfer();
+            if (!Number.isInteger(offset) || !Number.isInteger(count) || offset < 0 ||
+                count < 1 || count > OFFICE_SAMPLE_ROW_PAGE || offset + count > rows.length) {
+                throw new Error('Invalid office sample row range');
+            }
+            return rows.slice(offset, offset + count);
         },
         chunk(offset, length) {
-            if (!stopped || !Number.isInteger(offset) || !Number.isInteger(length) ||
-                offset < 0 || length < 1 || length > 48 * 1024 || offset + length > size) {
+            checkTransfer();
+            const index = Math.floor(offset / OFFICE_SAMPLE_PAGE_BYTES);
+            const within = offset - index * OFFICE_SAMPLE_PAGE_BYTES;
+            if (!Number.isInteger(offset) || !Number.isInteger(length) || offset < 0 || length < 1 ||
+                offset + length > size || within + length > OFFICE_SAMPLE_PAGE_BYTES) {
                 throw new Error('Invalid office sample range');
             }
-            let code = '';
-            for (let i = offset; i < offset + length; i++) code += String.fromCharCode(storage[i]);
-            return btoa(code);
+            return encodeOfficeSamplePage(pages[index].subarray(within, within + length));
         },
         discard() {
             freeze('discarded');
-            storage.fill(0, 0, size);
+            clearTimeout(expiry);
+            for (const page of pages) page.fill(0);
+            pages.length = 0;
             size = 0;
             rows.length = 0;
             if (window.qaOfficeAuProbe === handle) delete window.qaOfficeAuProbe;

@@ -119,11 +119,14 @@ def compare_bitstream_draws(report):
     by_au = {(source % 65536, stripe, don): source for source, stripe, don, _ in trace['input']}
     ack = {(source, stripe) for source, stripes, _ in trace['presented'] for stripe in stripes}
     captures = defaultdict(dict)
+    access_units = defaultdict(dict)
     for row in rows:
         stripe = row['stripe']
         source = by_au.get((row['frameId'] % 65536, stripe, row['don']))
         if source is not None:
             captures[source][stripe] = (row['draw'], row['tick'])
+            if 'encodedBytes' in row:
+                access_units[source][stripe] = (row['encodedBytes'], row['firstVclType'])
     full_ids = set(range(trace['stripes']))
     complete, mixed = {}, []
     for source, stripes in captures.items():
@@ -145,8 +148,57 @@ def compare_bitstream_draws(report):
     decoded_draws = {marker[0] for marker in decoded.values()}
     missed_after_ack = {draw for source, (draw, _) in decoded.items() if draw in missed and
                         all((source, stripe) in ack for stripe in full_ids)}
+    # A missing draw alone cannot establish where it disappeared. Locate the
+    # surrounding WGC images in this same stream by their authenticated pixels.
+    by_marker = defaultdict(list)
+    for source, marker in complete.items():
+        by_marker[marker].append(source)
+    gaps = []
+    wire = trace.get('wireTiming') or {}
+    rtp = defaultdict(list)
+    feedback = defaultdict(list)
+    for source, stripe, stamp, arrival in wire.get('rtp', []):
+        rtp[source].append((stripe, stamp, arrival))
+    for channel, packet_type, kind, when in wire.get('rtcp', []):
+        feedback[channel, packet_type, kind].append(when)
+    events = report['physical']['visibleCaptures']
+    for before, after in zip(events, events[1:]):
+        start, end = (before[3], before[2]), (after[3], after[2])
+        if not (low <= start[0] < end[0] - 1 < high):
+            continue
+        detail = {'fromDraw': start[0], 'toDraw': end[0],
+                  'windowGapMs': round((after[1] - before[1]) / 10_000, 3)}
+        gaps.append(detail)
+        first, last = sorted(by_marker[start]), sorted(by_marker[end])
+        # Consecutive protocol pictures can carry the identical Mac draw.
+        # Preserve all those copies around a gap; reject disjoint occurrences.
+        if (not first or not last or first[-1] >= last[0] or last[-1] - first[0] > 4096 or
+                first[-1] - first[0] + 1 != len(first) or last[-1] - last[0] + 1 != len(last)):
+            detail['protocolBracket'] = None
+            continue
+        bracket = range(first[0], last[-1] + 1)
+        detail.update(protocolBracket=[first[0], last[-1]],
+                      unverifiedProtocolIds=[s for s in bracket if s not in complete],
+                      captures=[{'protocolId': s, 'macDraw': complete[s][0],
+                                 'allStripesAcknowledged': all((s, stripe) in ack for stripe in full_ids)}
+                                for s in bracket if s in complete])
+        for entry in detail['captures']:
+            source = entry['protocolId']
+            if access_units[source]:
+                entry['encodedBytesByStripe'] = {s: item[0] for s, item in access_units[source].items()}
+                entry['firstVclTypeByStripe'] = {s: item[1] for s, item in access_units[source].items()}
+            if rtp[source]:
+                first_packet = min(row[2] for row in rtp[source])
+                entry['rtpTimestamps'] = sorted({row[1] for row in rtp[source]})
+                entry['firstPacketBrowserMs'] = first_packet
+                entry['precedingFeedbackMs'] = {
+                    '/'.join(map(str, key)): round(first_packet - times[pos-1], 3)
+                    for key, times in feedback.items() if (pos := bisect_right(times, first_packet))
+                }
     return {
         'boundaryDrawIds': [low, high], 'macDrawsBetweenBounds': len(mac_draws),
+        'windowDrawsOutsideCommonBounds': sorted({draw for draw, _ in window if draw < low or draw > high}),
+        'windowGapDetails': gaps,
         'completeStreamCapturesBetweenBounds': len(decoded), 'distinctStreamDrawIds': len(decoded_draws),
         'distinctWindowDrawIds': len(verified_draws), 'mixedAuthenticatedProtocolCaptureIds': sorted(mixed),
         'windowMissesPresentInCompleteStreamAndAcknowledged': sorted(missed_after_ack),

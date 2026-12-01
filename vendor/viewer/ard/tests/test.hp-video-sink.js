@@ -320,6 +320,85 @@ it('catches up only to a complete newer desktop and preserves the old picture un
     } finally { sink.close(); }
 });
 
+it('flushes the last dirty HEVC stripe when the native catch-up picture is acknowledged', t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    let now = 0, socket;
+    class Socket {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        readyState = 1;
+        bufferedAmount = 0;
+        sent = [];
+        constructor() { socket = this; }
+        close() { this.readyState = 3; }
+        send(data) { this.sent.push(data); }
+        receive(data) { this.onmessage({data}); }
+    }
+    const errors = [];
+    const {sink} = raster(t, 32, 24, 2, {
+        performance:{now:() => now}, location:new URL('http://127.0.0.1/viewer/ard.html'), WebSocket:Socket,
+        window:{ipc:{}, perchDeskNativePresentation:true, addEventListener(){}, removeEventListener(){}},
+    }, {waitForFullPicture:true, onError:error => errors.push(error)});
+    sink._watchGpuLayout = () => {};
+    sink._placeGpu = () => {};
+    sink._decoder = sink._configureNative(NativeHevc);
+    const ack = () => socket.receive(Uint8Array.of(255, 0).buffer);
+    const submit = (don, frame, stripe) => sink.push({don, frame, stripe, data:Uint8Array.of(1)});
+    const output = (don) => {
+        const header = new DataView(new ArrayBuffer(16));
+        header.setFloat64(0, don);
+        header.setUint16(8, 32);
+        header.setUint16(10, 12);
+        new Uint8Array(header.buffer, 12).set([12, 13, 1, 1]);
+        socket.receive(header.buffer);
+    };
+    const receipt = (don, kind) => {
+        const reply = new DataView(new ArrayBuffer(9));
+        reply.setFloat64(0, don);
+        reply.setUint8(8, kind);
+        socket.receive(reply.buffer);
+    };
+    try {
+        socket.receive('ready');
+        submit(0, 0, 0); submit(1, 0, 1);
+        output(0); output(1); ack();
+        strictEqual(sink.stats.commits, 1);
+
+        // A short native processing pause queues twelve captures. We have
+        // one whole new capture to catch up to, then one isolated dirty row.
+        const before = socket.sent.length;
+        for (let source = 1; source <= 12; source++) {
+            submit(2 * source, source, 0);
+            submit(2 * source + 1, source, 1);
+        }
+        now = 125;
+        submit(26, 13, 0); submit(27, 13, 1);
+        strictEqual(sink.stats.catchUps, 1);
+        submit(28, 14, 1);
+        for (let i = before; i < socket.sent.length; i++) {
+            const packet = socket.sent[i];
+            if (packet.byteLength !== 9) continue;
+            const wire = new DataView(packet.buffer).getFloat64(0);
+            if (wire < 0) receipt(-wire - 1, 1);
+            else if (wire < 26) output(wire);
+            else receipt(wire, 0);
+        }
+        // A reordered native output arrives before the whole catch-up
+        // capture, and all paint timers run before the delayed commit ACK.
+        output(28); output(26); output(27);
+        now += 40;
+        t.mock.timers.tick(40);
+        deepStrictEqual(sink._gpuAcks.map(({source,stripes}) => [source,stripes]), [[13,[0,1]]]);
+        strictEqual(sink._bufferedStripes, 1);
+        ack();
+        deepStrictEqual(sink._gpuAcks.map(({source,stripes}) => [source,stripes]), [[14,[1]]]);
+        strictEqual(sink._bufferedStripes, 0);
+        ack();
+        strictEqual(sink.stats.commits, 3);
+        deepStrictEqual(errors, []);
+    } finally { sink.close(); }
+});
+
 function avcPush(sink, don, stripe, frame, data, key = true) {
     sink.push({ don, stripe, frame, key, data: Buffer.from(data, 'hex'), codec: 'h264' });
 }
@@ -768,9 +847,10 @@ it('keeps the highest decoded DON when two outputs update the same stripe in one
         enqueue(2, 0, 1);
         const frames = [decoded(0, 4, 0, 2, 2), decoded(1, 4, 2, 2, 2), decoded(2, 4, 10, 2, 2)];
         sink._paint(frames[2]);
+        sink._paint(frames[1]);
+        deepStrictEqual(drawnRows, [10, 11, 2, 3]);
         sink._paint(frames[0]);
         strictEqual(frames[0].closed, 1);
-        sink._paint(frames[1]);
         deepStrictEqual(drawnRows, [10, 11, 2, 3]);
         strictEqual(sink.stats.commits, 1);
         deepStrictEqual(frames.map(frame => frame.closed), [1, 1, 1]);
@@ -812,6 +892,8 @@ it('adds native HEVC only after the probe and waits for one complete first captu
     });
     const errors = [];
     sink._onError = error => errors.push(error);
+    let firstPictureRows;
+    sink._onFirstPicture = () => { firstPictureRows = drawnRows.slice(); };
     const data = Uint8Array.of(0, 0, 1, 0x26, 1, 65);
     const enqueue = (don, stripe, frame) => sink.push({don, stripe, frame, key: don === 0, data});
     const output = (don, value) => {
@@ -838,18 +920,24 @@ it('adds native HEVC only after the probe and waits for one complete first captu
         strictEqual(sink._canvas.style.visibility, 'hidden');
 
         for (let stripe = 0; stripe < 4; stripe++) enqueue(stripe + 1, stripe, 2);
+        enqueue(5, 1, 3);
+        const parsed = new DataView(new ArrayBuffer(9));
+        parsed.setFloat64(0, 1);
+        sockets[1].onmessage({data:parsed.buffer});
+        output(5, 31);
         for (const stripe of [3, 1, 0]) output(stripe + 1, 20 + stripe);
         t.mock.timers.tick(80);
         strictEqual(sink.stats.commits, 0);
         output(3, 22);
-        strictEqual(sink.stats.commits, 1);
-        deepStrictEqual(drawnRows, [20, 20, 21, 21, 22, 22, 23, 23]);
-
-        enqueue(5, 1, 3);
-        output(5, 31);
-        t.mock.timers.tick(40);
+        deepStrictEqual(firstPictureRows, [20, 20, 21, 21, 22, 22, 23, 23]);
         strictEqual(sink.stats.commits, 2);
         deepStrictEqual(drawnRows, [20, 20, 31, 31, 22, 22, 23, 23]);
+
+        enqueue(6, 1, 4);
+        output(6, 41);
+        t.mock.timers.tick(40);
+        strictEqual(sink.stats.commits, 3);
+        deepStrictEqual(drawnRows, [20, 20, 41, 41, 22, 22, 23, 23]);
         deepStrictEqual(errors, []);
 
         sockets[1].onclose({code:1011, reason:'invalid NVDEC geometry'});

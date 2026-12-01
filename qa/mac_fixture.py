@@ -123,7 +123,7 @@ def parse_fixture_audit(line, target, workload):
 
 @contextmanager
 def mac_native_fixture(lifetime=90, workload='pattern', *, dev, passive_front=False, display_link=False, seam_wide=False,
-                       office_guard=False, no_office_animation=False, frame_timing=False):
+                       office_guard=False, no_office_animation=False, frame_timing=False, sparse_tail=False):
     if workload not in ('pattern', 'office', 'active-office', 'input', 'small-text', 'scale-probe', 'scale-probe-logical',
                         'seam-probe'):
         raise ValueError('Unknown AppKit fixture workload')
@@ -133,6 +133,8 @@ def mac_native_fixture(lifetime=90, workload='pattern', *, dev, passive_front=Fa
         raise ValueError('The wide-gamut column requires the verified passive seam panel')
     if (office_guard or no_office_animation or frame_timing) and (workload != 'office' or not passive_front):
         raise ValueError('Presentation diagnostics require the verified passive office panel')
+    if sparse_tail and (not office_guard or workload != 'office' or not passive_front):
+        raise ValueError('Sparse tail requires the nonce-guarded passive office panel')
     expected_display = fixture_display_id(dev)
     script = Path(__file__).with_name('visual_fixture.swift').read_bytes()
     source = b64encode(script)
@@ -151,6 +153,8 @@ def mac_native_fixture(lifetime=90, workload='pattern', *, dev, passive_front=Fa
         arguments += ' office-no-animation'
     if frame_timing:
         arguments += ' office-frame-timing'
+    if sparse_tail:
+        arguments += ' office-sparse-tail'
     command = f'''/usr/bin/xcode-select -p >/dev/null 2>&1 || exit 2
 folder=$(mktemp -d "${{TMPDIR:-/tmp}}/arp-visual.XXXXXX") || exit 1
 cleanup() {{ rm -f "$folder/fixture.swift"; rm -rf "$folder/module-cache"; rmdir "$folder" && printf 'ARP_FIXTURE_CLEANED\n'; }}
@@ -216,6 +220,20 @@ class AppKitFixture:
         self.process.stdin.write(b'geometry\n')
         self.process.stdin.flush()
         return self.read_geometry()
+
+    def office_tail(self, *, draw=False):
+        command, pattern, keys = (
+            (b'office-tail-draw\n', rb'ARP_OFFICE_TAIL_MARKER ([0-3]) ([0-9]+) ([0-9]+)', ('stripe', 'draw', 'tick')) if draw else
+            (b'office-tail-stop\n', rb'ARP_OFFICE_TAIL_BASE ([0-9]+) ([0-9]+)', ('draw', 'tick'))
+        )
+        if self.workload != 'office' or self.presentation_nonce is None:
+            raise ValueError('Sparse tail requires the nonce-guarded passive office panel')
+        self.process.stdin.write(command)
+        self.process.stdin.flush()
+        match = re.fullmatch(pattern, self.process.stdout.readline().strip())
+        if not match:
+            raise RuntimeError('The guarded office fixture did not confirm its sparse marker')
+        return dict(zip(keys, map(int, match.groups())))
 
     def motion_state(self):
         self.process.stdin.write(b'motion\n')

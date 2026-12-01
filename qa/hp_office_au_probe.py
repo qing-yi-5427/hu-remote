@@ -1,19 +1,25 @@
 """Decode a bounded, guarded office HEVC sample in memory and return marker IDs."""
 
 from base64 import b64decode
+from collections import Counter
 import json
 import os
 from pathlib import Path
 import re
 from secrets import token_hex
 import subprocess
+from threading import Thread
 import time
 from uuid import UUID
 
 
 LIMIT_BYTES = 24 * 1024 * 1024
 LIMIT_AUS = 3072
-CHUNK_BYTES = 48 * 1024
+MAX_SECONDS = 64
+# A full encoded page stays below the DevTools WebSocket's 1 MiB message cap.
+CHUNK_BYTES = 384 * 1024
+ROW_PAGE = 1024
+TRANSFER_CALL_TIMEOUT = 5
 WIDTH = 368
 STRIDE = 544
 RAIL_ROWS = (173, 801, 1269, 1853)
@@ -28,9 +34,17 @@ FRAME_LINE = re.compile(rb'\bn:\s*(\d+)\s+pts:')
 SEI_DATA = re.compile(rb'User Data=([0-9a-f]{16})$')
 
 
+def sample_limits(seconds):
+    if type(seconds) is not int or not 1 <= seconds <= MAX_SECONDS:
+        raise ValueError(f'Office HEVC samples require 1–{MAX_SECONDS} seconds')
+    span = max(seconds, 10)
+    return LIMIT_BYTES * span // 10, (LIMIT_AUS * span + 9) // 10
+
+
 def _arm(dev, nonce, display_id, seconds, *, wait_for_automatic=False):
     if not isinstance(nonce, str) or not re.fullmatch(r'[0-9a-f]{8}', nonce):
         raise ValueError('A verified office fixture nonce is required')
+    sample_limits(seconds)
     options = json.dumps(dict(nonce=nonce, display=display_id, seconds=seconds,
                               waitForAutomatic=wait_for_automatic))
     source = Path(__file__).with_suffix('.js').read_text(encoding='utf-8').replace('export ', '')
@@ -66,21 +80,20 @@ def discard(dev):
 
 def tagged_input(compressed, rows, token):
     """Attach a disposable prefix SEI label without changing any encoded slice."""
-    payload = bytearray()
+    return bytearray(b''.join(_tagged_chunks(compressed, rows, token)))
+
+
+def _tagged_chunks(compressed, rows, token):
     for index, (_, _, _, offset, length) in enumerate(rows):
         unit = memoryview(compressed)[offset:offset+length]
         vcl = FIRST_SLICE.search(unit)
         if not vcl:
             raise RuntimeError('The captured HEVC access unit contained no slice')
         before = vcl.start()
-        payload.extend(unit[:before])
+        yield unit[:before]
         # 39 = prefix SEI, 5 = unregistered user data, 24 = UUID plus eight ASCII bytes.
-        payload.extend(b'\x00\x00\x00\x01\x4e\x01\x05\x18')
-        payload.extend(token)
-        payload.extend(f'{index:08x}'.encode('ascii'))
-        payload.append(0x80)
-        payload.extend(unit[before:])
-    return payload
+        yield b'\x00\x00\x00\x01\x4e\x01\x05\x18' + token + f'{index:08x}'.encode('ascii') + b'\x80'
+        yield unit[before:]
 
 
 def _rois():
@@ -118,26 +131,70 @@ def _sample_labels(stderr, token):
     return labels
 
 
-def _roi_process(compressed, rows):
+def _roi_process(compressed, rows, *, seconds=5):
     """Read decoder labels and luma rows through local pipes."""
+    _, max_aus = sample_limits(seconds)
+    if not 0 < len(rows) <= max_aus:
+        raise RuntimeError('The decoder received an invalid office sample size')
     token = token_hex(8).encode('ascii')
-    payload = tagged_input(compressed, rows, token)
     command = ['ffmpeg','-hide_banner','-nostdin','-loglevel','info','-hwaccel','none',
-               '-threads','2','-c:v','hevc','-f','hevc','-i','pipe:0',
+               '-threads','4' if seconds > 10 else '2','-c:v','hevc','-f','hevc','-i','pipe:0',
                '-filter_complex_threads','1','-filter_complex',_rois(),'-map','[out]',
                '-fps_mode','passthrough','-frames:v',str(len(rows)+1),
                '-threads:v','1','-pix_fmt','gray','-f','rawvideo','pipe:1']
     env = {key:value for key,value in os.environ.items() if key.upper() != 'FFREPORT'}
-    try:
-        decoded = subprocess.run(command, input=payload, capture_output=True, timeout=45, env=env)
-    finally:
-        payload.clear()
-    if decoded.returncode:
+    timeout = max(45, 15 + 3 * seconds)
+    writer_errors = []
+    read_errors = []
+    outputs = [b'', b'']
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as decoder:
+        def write_access_units():
+            with decoder.stdin as pipe:
+                try:
+                    for chunk in _tagged_chunks(compressed, rows, token):
+                        pipe.write(chunk)
+                    pipe.flush()
+                except (OSError, RuntimeError) as error:
+                    writer_errors.append(str(error))
+
+        def read_bounded(pipe, limit, index):
+            with pipe:
+                try:
+                    outputs[index] = pipe.read(limit + 1)
+                    if len(outputs[index]) <= limit:
+                        return
+                    read_errors.append('FFmpeg exceeded the office sample output budget')
+                except OSError:
+                    read_errors.append('Could not read the software decoder output')
+                decoder.kill()
+
+        # Send one AU at a time and drain both bounded output pipes independently.
+        pixel_limit = (len(rows) + 1) * ROI_BYTES
+        message_limit = 1024 * 1024 + len(rows) * 2048
+        workers = [Thread(target=write_access_units),
+                   Thread(target=read_bounded, args=(decoder.stdout, pixel_limit, 0)),
+                   Thread(target=read_bounded, args=(decoder.stderr, message_limit, 1))]
+        for worker in workers:
+            worker.start()
+        try:
+            decoder.wait(timeout=timeout)
+        finally:
+            if decoder.poll() is None:
+                decoder.kill()
+                decoder.wait()
+            for worker in workers:
+                worker.join()
+    if read_errors:
+        raise RuntimeError(read_errors[0])
+    if decoder.returncode:
         raise RuntimeError('FFmpeg could not decode the independent HEVC sample')
-    labels = _sample_labels(decoded.stderr, token)
-    if len(decoded.stdout) != len(labels)*ROI_BYTES:
+    if writer_errors:
+        raise RuntimeError(writer_errors[0])
+    pixels, messages = outputs
+    labels = _sample_labels(messages, token)
+    if len(pixels) != len(labels)*ROI_BYTES:
         raise RuntimeError('The software label count did not match its luma rows')
-    return decoded.stdout, labels
+    return pixels, labels
 
 
 def _word(pixels, points):
@@ -153,8 +210,8 @@ def read_marker(pixels, nonce, stripe):
     return (draw, tick) if actual == expected else None
 
 
-def decode_sample(compressed, rows, nonce):
-    frames, positions = _roi_process(compressed, rows)
+def decode_sample(compressed, rows, nonce, *, seconds=5):
+    frames, positions = _roi_process(compressed, rows, seconds=seconds)
     accepted, seen = [], set()
     unauthenticated = 0
     for index, lookup in enumerate(positions):
@@ -175,17 +232,30 @@ def decode_sample(compressed, rows, nonce):
             'unauthenticatedDecoded':unauthenticated}
 
 
-def finish(dev, nonce):
-    """Freeze the observer, then transfer on loopback and return verified numeric markers."""
+def collect(dev, nonce):
+    """Transfer a frozen observer over loopback and wipe the browser copy."""
     compressed = bytearray()
     try:
         try:
             metadata = dev.js(f'window.qaOfficeAuProbe.finish({json.dumps(nonce)})')
-            rows, size = metadata['rows'], metadata['size']
-            if metadata['stopReason'] == 'stream-changed' or not rows:
-                return {'status':'unavailable','stopReason':metadata['stopReason'],'rows':[]}
-            if not 0 < size <= LIMIT_BYTES or len(rows) > LIMIT_AUS:
+            size, count = metadata['size'], metadata['rowCount']
+            limits = sample_limits(metadata['seconds'])
+            if metadata['stopReason'] == 'stream-changed' or not count:
+                return metadata, compressed
+            if not 0 < size <= limits[0] or not 0 < count <= limits[1]:
                 raise RuntimeError('The office sample exceeded its memory budget')
+            rows = metadata.get('rows')
+            if rows is None:
+                rows = []
+                for start in range(0, count, ROW_PAGE):
+                    page_count = min(ROW_PAGE, count - start)
+                    page = dev.js(f'window.qaOfficeAuProbe.metadata({start},{page_count})', timeout=TRANSFER_CALL_TIMEOUT)
+                    if len(page) != page_count:
+                        raise RuntimeError('The office sample row transfer was truncated')
+                    rows.extend(page)
+                metadata['rows'] = rows
+            if len(rows) != count:
+                raise RuntimeError('The office sample row count changed during transfer')
             offset = 0
             don = rows[0][2]
             for frame, stripe, current, at, length in rows:
@@ -195,16 +265,55 @@ def finish(dev, nonce):
                 don += 1
             if offset != size:
                 raise RuntimeError('The office sample length did not match its decode chain')
+            compressed = bytearray(size)
             for at in range(0, size, CHUNK_BYTES):
                 length = min(CHUNK_BYTES, size-at)
-                chunk = b64decode(dev.js(f'window.qaOfficeAuProbe.chunk({at},{length})'), validate=True)
+                block = dev.js(f'window.qaOfficeAuProbe.chunk({at},{length})', timeout=TRANSFER_CALL_TIMEOUT)
+                chunk = b64decode(block, validate=True)
                 if len(chunk) != length:
                     raise RuntimeError('An office sample transfer was truncated')
-                compressed.extend(chunk)
+                compressed[at:at+length] = chunk
+            return metadata, compressed
         finally:
             discard(dev)
-        result = decode_sample(compressed, rows, int(nonce, 16))
+    except BaseException:
+        compressed.clear()
+        raise
+
+
+def decode_collected(sample, nonce):
+    """Decode the offline sample and consume its compressed memory buffer."""
+    metadata, compressed = sample
+    try:
+        if not compressed:
+            return {'status':'unavailable','stopReason':metadata['stopReason'],'rows':[]}
+        seconds = metadata['seconds']
+        result = decode_sample(compressed, metadata['rows'], int(nonce, 16), seconds=seconds)
+        # Distinguish periodic repeated source images from an HEVC random
+        # access picture. Only numeric NAL types and AU identities survive.
+        nal_types = Counter()
+        random_access = []
+        markers_by_don = {row['don']: row for row in result['rows']}
+        for frame, stripe, don, at, size in metadata['rows']:
+            vcl = FIRST_SLICE.search(compressed, at, at + size)
+            if not vcl:
+                raise RuntimeError('Unable to classify an HEVC access unit')
+            nal_type = (compressed[vcl.end() - 1] >> 1) & 63
+            nal_types[nal_type] += 1
+            marker = markers_by_don.get(don)
+            if marker is not None:
+                marker.update(encodedBytes=size, firstVclType=nal_type)
+            if 16 <= nal_type <= 23:
+                random_access.append([frame, stripe, don, nal_type])
+        result.update(firstVclTypeCounts=dict(nal_types), randomAccessUnits=random_access)
         result.update({key:metadata[key] for key in ('startMs','deadlineMs','stopReason')})
+        result.update(secondsRequested=seconds, compressedBytes=len(compressed),
+                      byteCapacity=sample_limits(seconds)[0], accessUnitCapacity=sample_limits(seconds)[1])
         return result
     finally:
         compressed.clear()
+
+
+def finish(dev, nonce):
+    """Return verified numeric markers without saving encoded or decoded pictures."""
+    return decode_collected(collect(dev, nonce), nonce)

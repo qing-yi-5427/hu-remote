@@ -64,5 +64,11 @@ class OfficeGapTests(unittest.TestCase):
         result = compare_bitstream_draws(report)
         self.assertEqual(result['windowMissesPresentInCompleteStreamAndAcknowledged'], [120])
         self.assertEqual(result['windowMissesWithoutCompleteStreamMarker'], [])
+        gap = result['windowGapDetails'][0]
+        self.assertEqual(gap['protocolBracket'], [65549, 65551])
+        self.assertEqual([row['macDraw'] for row in gap['captures']], [119, 120, 121])
+        self.assertTrue(all(row['allStripesAcknowledged'] for row in gap['captures']))
         rows[:] = [r for r in rows if r['draw'] != 120]
-        self.assertEqual(compare_bitstream_draws(report)['windowMissesWithoutCompleteStreamMarker'], [120])
+        result = compare_bitstream_draws(report)
+        self.assertEqual(result['windowMissesWithoutCompleteStreamMarker'], [120])
+        self.assertEqual(result['windowGapDetails'][0]['unverifiedProtocolIds'], [65550])

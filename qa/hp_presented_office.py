@@ -128,8 +128,9 @@ def clock_bracket(read_ms, samples):
     return {'offsetLowMs': low, 'offsetHighMs': high, 'roundTripMs': width}
 
 
-def capture_stages(dev, options, hwnd, fixture, result):
-    from hp_office_gaps import analyze_stages, compare_bitstream_draws
+def capture_stages(dev, options, hwnd, fixture, result, pid):
+    from contextlib import nullcontext
+    from hp_office_gaps import analyze_stages
 
     source = Path(__file__).with_name('hp_office_stage_trace.js').read_text(encoding='utf-8')
     source = source.replace('export ', '')
@@ -141,7 +142,7 @@ def capture_stages(dev, options, hwnd, fixture, result):
 
     result['clockBefore'] = clocks()
     if options.software_markers:
-        from hp_office_au_probe import prepare, finish
+        from hp_office_au_probe import prepare, collect
 
         result['beforeSoftwareCapture'] = {}
         capture_markers(options, hwnd, fixture, result['beforeSoftwareCapture'], 2, result['timestampFrequency'])
@@ -150,9 +151,21 @@ def capture_stages(dev, options, hwnd, fixture, result):
         prepare(dev, fixture.presentation_nonce, fixture.audit['targetDisplay'], seconds=options.seconds + 4)
         validate(dev.js(STATE), options.native_gpu)
     duration_ms = (options.seconds + 15) * 1000
-    dev.js(f'(async()=>{{{source}\nwindow.qaOfficeStageTrace=await installOfficeStageTrace({{durationMs:{duration_ms}}}); return true;}})()')
+    trace_options = json.dumps(dict(durationMs=duration_ms, wireTiming=options.software_markers))
+    dev.js(f'(async()=>{{{source}\nwindow.qaOfficeStageTrace=await installOfficeStageTrace({trace_options}); return true;}})()')
+    capture_etw = nullcontext()
+    if options.present_etw:
+        if options.present_etw == 'dxgi':
+            from hp_dxgi_etw import capture_dxgi_etw
+            capture_etw = capture_dxgi_etw(pid)
+        else:
+            from hp_present_etw import capture_present_etw
+            capture_etw = capture_present_etw(pid)
     try:
-        capture_markers(options, hwnd, fixture, result, options.seconds, result['timestampFrequency'])
+        with capture_etw as etw:
+            capture_markers(options, hwnd, fixture, result, options.seconds, result['timestampFrequency'])
+        if etw is not None:
+            result['presentEtw'] = etw.result
     finally:
         # Transfer large traces in pages after observing the window. A 60 s
         # trace may exceed the DevTools client's per-message size limit.
@@ -167,6 +180,18 @@ def capture_stages(dev, options, hwnd, fixture, result):
                 trace[stage] = []
                 for start in range(0, length, 2000):
                     trace[stage].extend(dev.js(f'qaOfficeRows.{stage}.slice({start},{start + 2000})'))
+            wire = trace.get('wireTiming')
+            if wire:
+                for kind in ('rtp', 'rtcp'):
+                    total = wire[kind + 'Rows']
+                    page = wire['maxPageRows']
+                    wire[kind] = []
+                    for start in range(0, total, page):
+                        count = min(total - start, page)
+                        records = dev.js(f'qaOfficeStageTrace.wirePage("{kind}",{start},{count})')
+                        if len(records) != count:
+                            raise RuntimeError('The video timing trace was truncated during readback')
+                        wire[kind].extend(records)
         finally:
             dev.js('delete window.qaOfficeRows; delete window.qaOfficeStageTrace')
         result['stageTrace'] = trace
@@ -176,8 +201,7 @@ def capture_stages(dev, options, hwnd, fixture, result):
         raise RuntimeError('The viewer navigated during the timing measurement')
     result['stageAnalysis'] = analyze_stages(result)
     if options.software_markers:
-        result['softwareMarkers'] = finish(dev, fixture.presentation_nonce)
-        result['streamWindowComparison'] = compare_bitstream_draws(result)
+        return collect(dev, fixture.presentation_nonce)
 
 
 def run(options, result):
@@ -200,7 +224,7 @@ def run(options, result):
         display = fixture_display_id(dev)
         duration = options.seconds * 3 + 50 if options.endpoints else options.seconds + 38
         if options.software_markers:
-            duration += 80
+            duration += 80  # Allow for stream negotiation and loopback readback.
         if options.recover_native:
             duration += 25
         with mac_native_fixture(lifetime=duration, workload='office', dev=dev, passive_front=True,
@@ -224,7 +248,7 @@ def run(options, result):
                 result['afterCapture'] = {}
                 capture_markers(options, hwnd, fixture, result['afterCapture'], 2, result['timestampFrequency'])
             elif options.stage_trace:
-                capture_stages(dev, options, hwnd, fixture, result)
+                sample = capture_stages(dev, options, hwnd, fixture, result, pid)
             else:
                 capture_markers(options, hwnd, fixture, result, options.seconds, result['timestampFrequency'])
             result['end'] = dev.js(STATE)
@@ -234,6 +258,14 @@ def run(options, result):
             for section in (result, *(result.get(k, {}) for k in ('beforeCapture', 'afterCapture', 'recoveredWindow'))):
                 if 'captureFailure' in section:
                     raise RuntimeError(section['captureFailure'])
+    if options.software_markers:
+        from hp_office_au_probe import decode_collected
+        from hp_office_gaps import compare_bitstream_draws
+        result['softwareMarkers'] = decode_collected(sample, fixture.presentation_nonce)
+        result['streamWindowComparison'] = compare_bitstream_draws(result)
+    if options.present_etw:
+        from hp_present_etw_join import analyze_present_etw
+        result['presentComparison'] = analyze_present_etw(result)
 
 
 if __name__ == '__main__':
@@ -255,17 +287,21 @@ if __name__ == '__main__':
                         help='Disable only the disposable AppKit window show/hide animation for a paired test')
     parser.add_argument('--stage-trace', action='store_true',
                         help='Compare Mac draw IDs, media input, decode output, native ACK and authenticated WGC times')
+    parser.add_argument('--present-etw', nargs='?', const='dxgi', choices=('dxgi', 'presentmon'),
+                        help='Observe DXGI Present calls or PresentMon display events for the viewer process')
     parser.add_argument('--display-link', action='store_true',
                         help='Drive the office motion with the virtual screen display link on the Mac')
     parser.add_argument('--software-markers', action='store_true',
-                        help='Independently decode authenticated office markers in memory for a paired five-second trace')
+                        help='Independently decode the HEVC office markers for the timed window trace')
     args = parser.parse_args()
     if args.recover_native and not args.native_gpu:
         parser.error('--recover-native requires --native-gpu')
     if args.stage_trace and (args.endpoints or not args.native_gpu or not args.backend.startswith('window')):
         parser.error('--stage-trace requires native GPU window capture in continuous mode')
-    if args.software_markers and (not args.stage_trace or args.seconds != 5):
-        parser.error('--software-markers requires --stage-trace --seconds 5')
+    if args.software_markers and not args.stage_trace:
+        parser.error('--software-markers requires --stage-trace')
+    if args.present_etw and not args.stage_trace:
+        parser.error('--present-etw requires --stage-trace')
     if not args.probe.is_file():
         parser.error('Build qa/present-probe with --release --target-dir target/present-probe first')
     report = {}

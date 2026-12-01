@@ -46,12 +46,13 @@ function browserFixture() {
         ardOnVirtualDisplay:() => true, _ardDisplays:[{id:2}]};
     const ui = {connected:true, rfb};
     const install = runInNewContext(browserProbe, {window, Uint8Array, URLSearchParams,
+        btoa: value => Buffer.from(value, 'binary').toString('base64'),
         stubUi:{default:ui}, stubSink:{VideoSink}, stubSeq:{extendSeq:(_, frame) => frame},
         location:{search:'?deskClipboard=0'},
         document:{visibilityState:'visible'}, performance:{now:() => clock},
         setTimeout(fn, delay) { timers.set(fn, clock + delay); return fn; },
         clearTimeout(fn) { timers.delete(fn); }});
-    return {arm: waitForAutomatic => install({nonce:'a12bc456', display:2, seconds:2, waitForAutomatic}),
+    return {arm: (waitForAutomatic, seconds = 2) => install({nonce:'a12bc456', display:2, seconds, waitForAutomatic}),
         original, session, rfb, window, offers:() => offers,
         replace:() => (session._sink = new VideoSink()),
         restored:() => session._beginReoffer === existingBegin && VideoSink.prototype.push === savedPush,
@@ -135,4 +136,50 @@ test('the original active arm still requests a new stream and stops exporting if
     assert.equal(sample.stopReason, 'stream-changed');
     assert.equal(sample.size, 0);
     assert.equal(f.restored(), true);
+});
+
+test('30 and 60 second samples retain four stripes per capture and expose bounded pages', async () => {
+    for (const seconds of [34, 64]) {
+        const f = browserFixture();
+        const handle = await f.arm(false, seconds);
+        const replacement = f.replace();
+        const pageBytes = 384 * 1024;
+        const large = new Uint8Array(pageBytes + 7);
+        large.set(picture(0, true).data);
+        large.set([13, 14, 15], pageBytes - 1);
+        replacement.push({...picture(0, true), data:large});
+        const count = (seconds - 4) * 60 * 4;
+        for (let don = 1; don < count; don++) replacement.push(picture(don, false));
+        f.time(seconds * 1000);
+        const sample = handle.finish('a12bc456');
+        assert.equal(sample.rowCount, count);
+        assert.equal(sample.rows, undefined);
+        assert.equal(sample.deadlineMs, seconds * 1000);
+        assert.equal(handle.metadata(1, 1024).at(-1)[2], 1024);
+        assert.equal(handle.metadata(count - 1, 1)[0][2], count - 1);
+        assert.deepEqual([...Buffer.from(handle.chunk(pageBytes - 1, 1), 'base64')], [13]);
+        assert.deepEqual([...Buffer.from(handle.chunk(pageBytes, 2), 'base64')], [14, 15]);
+        assert.throws(() => handle.chunk(pageBytes - 1, 2), /range/);
+        handle.discard();
+        assert.equal(f.window.qaOfficeAuProbe, undefined);
+    }
+});
+
+test('sample retention expires without a transfer and refuses reads after switching displays', async () => {
+    const idle = browserFixture();
+    const abandoned = await idle.arm(false, 34);
+    idle.replace().push(picture(0, true));
+    idle.time(34_000);
+    idle.time(20_000);
+    assert.equal(idle.window.qaOfficeAuProbe, undefined);
+    assert.equal(abandoned.state().count, 0);
+
+    const changed = browserFixture();
+    const guarded = await changed.arm(false, 34);
+    changed.replace().push(picture(0, true));
+    guarded.finish('a12bc456');
+    changed.rfb._ardSelectedDisplay = 3;
+    assert.throws(() => guarded.chunk(0, 1), /no longer available/);
+    assert.equal(changed.window.qaOfficeAuProbe, undefined);
+    await assert.rejects(changed.arm(false, 65), /Invalid disposable/);
 });

@@ -428,7 +428,10 @@ export class VideoSink {
                 if (this._decoder !== decoder) return;
                 this.stats.nativePresented = count;
                 const commit = this._gpuAcks.shift();
+                const catchingUp = this._catchUpSource !== null;
                 this._picturePresented(commit.source, commit.fullPicture, commit.stripes);
+                // A sparse tail may have spent its entire wait behind this ACK.
+                if (catchingUp && this._catchUpSource === null) this._flushCaptures();
             },
             placed: (count, visible) => {
                 const layout = this.stats.nativeLayout;
@@ -665,19 +668,22 @@ export class VideoSink {
         for (const [don, source] of this._sourceOf) {
             const stripe = this._stripeOf.get(don);
             if (!this._newerStripe(stripe, source, don)) continue;
+            const decoded = this._captures.get(source)?.frames.get(stripe);
+            if (decoded && decoded.timestamp > don) continue;
             if (!awaiting.has(source)) awaiting.set(source, new Set());
             awaiting.get(source).add(stripe);
         }
         const sources = [...this._captures.keys()].sort((a, b) => a - b);
         const owedSources = [...awaiting.keys()];
-        // A first NVDEC picture must cover the entire desktop in one capture.
-        // Subsequent sparse updates use the same in-flight rules as WebCodecs.
-        const needFullCapture = this._decoder instanceof NativeHevc && (!this._hasCompleteSurface() || this._catchUpSource !== null);
         const ready = (source, index) => {
+            if (awaiting.has(source)) return false;
             const capture = this._captures.get(source);
-            return !awaiting.has(source) &&
-                (capture.frames.size === this._stripes || (!needFullCapture && (capture.waited || index < sources.length - 1) &&
-                    !this._blocksSparse?.(source & 0xffff)));
+            if (capture.frames.size === this._stripes) return true;
+            if (!capture.waited && index === sources.length - 1) return false;
+            // A whole capture can establish the base during this pass when
+            // using a synchronous canvas presenter.
+            if (this._decoder instanceof NativeHevc && (!this._hasCompleteSurface() || this._catchUpSource !== null)) return false;
+            return !this._blocksSparse?.(source & 0xffff);
         };
         let supersededThrough = -Infinity;
         for (let i = 0; i < sources.length && !this._holding; i++) {
