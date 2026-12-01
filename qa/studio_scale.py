@@ -344,6 +344,20 @@ def input_echo(executable):
             return samples
 
 
+def compositor_pixel(value):
+    nearest = round(value)
+    return nearest if abs(value-nearest) < 1e-6 else value
+
+
+def compositor_clip(left, top, right, bottom, dpr):
+    # CDP takes CSS coordinates, but rounds the compositor clip's origin
+    # and dimensions to whole device pixels. Choose those pixels explicitly.
+    x, y = ceil(compositor_pixel(left*dpr)), ceil(compositor_pixel(top*dpr))
+    width, height = floor(compositor_pixel(right*dpr))-x, floor(compositor_pixel(bottom*dpr))-y
+    return ({'x':x/dpr, 'y':y/dpr, 'width':width/dpr, 'height':height/dpr, 'scale':1},
+            (x, y, width, height))
+
+
 def composite_text(dev, fixture, nonce, region, raw, frame_size, *, dark=False, normalize_image=None):
     from base64 import b64decode
     from io import BytesIO
@@ -351,29 +365,35 @@ def composite_text(dev, fixture, nonce, region, raw, frame_size, *, dark=False, 
     from PIL import Image, ImageOps
 
     position = dev.js("(()=>{const r=document.querySelector('.noVNC_ard_hp_overlay').getBoundingClientRect();"
-                      "return [r.left,r.top,r.width,r.height,innerWidth,innerHeight]})()")
+                      "return [r.left,r.top,r.width,r.height,innerWidth,innerHeight,devicePixelRatio]})()")
     left, top, width, height = region
+    dpr = position[6]
     scale_x, scale_y = position[2]/frame_size[0], position[3]/frame_size[1]
     origin_x, origin_y = position[0]+left*scale_x, position[1]+top*scale_y
-    x, y = ceil(origin_x), ceil(origin_y)
-    right, bottom = floor(origin_x+width*scale_x), floor(origin_y+height*scale_y)
-    if not (0 <= x < right <= position[4] and 0 <= y < bottom <= position[5] and fixture.text_focus()):
+    right, bottom = origin_x+width*scale_x, origin_y+height*scale_y
+    clip, (x, y, capture_width, capture_height) = compositor_clip(origin_x, origin_y, right, bottom, dpr)
+    if not (capture_width > 0 and capture_height > 0 and x >= 0 and y >= 0 and
+            x+capture_width <= position[4]*dpr and y+capture_height <= position[5]*dpr and fixture.text_focus()):
         raise RuntimeError('The identified synthetic tile was not entirely inside the Windows viewport')
-    clip = {'x':x, 'y':y, 'width':right-x, 'height':bottom-y, 'scale':1}
     capture = dev.call('Page.captureScreenshot', format='png', fromSurface=True, captureBeyondViewport=False, clip=clip)
     if not fixture.text_focus():
         raise RuntimeError('The AppKit text tile lost focus during window composition readback')
     bitmap = Image.open(BytesIO(b64decode(capture['data'], validate=True)))
+    if bitmap.size != (capture_width, capture_height):
+        raise RuntimeError('The screenshot dimensions did not match the requested compositor pixels')
     color = None
+    glyph_shape_only = False
     if normalize_image is not None:
-        bitmap, color = normalize_image(bitmap)
-        if bitmap is None:
-            return {'state':'unavailable','screenshotColor':color}
+        normalized, color = normalize_image(bitmap)
+        if normalized is None:
+            glyph_shape_only = True
+        else:
+            bitmap = normalized
     bitmap = bitmap.convert('L')
     reference = Image.frombytes('L', (width, height), b64decode(raw, validate=True))
-    step_x = (right-x)/bitmap.width/scale_x
-    step_y = (bottom-y)/bitmap.height/scale_y
-    offset_x, offset_y = (x-origin_x)/scale_x, (y-origin_y)/scale_y
+    step_x, step_y = 1/compositor_pixel(scale_x*dpr), 1/compositor_pixel(scale_y*dpr)
+    offset_x = (x-compositor_pixel(origin_x*dpr))*step_x
+    offset_y = (y-compositor_pixel(origin_y*dpr))*step_y
 
     def project(x_source, y_source):
         return round((x_source-offset_x)/step_x-.5), round((y_source-offset_y)/step_y-.5)
@@ -400,8 +420,11 @@ def composite_text(dev, fixture, nonce, region, raw, frame_size, *, dark=False, 
             aligned.append((error,abs(dx)+abs(dy),dx,dy))
     _, _, dx, dy = min(aligned)
     known_reference = reference_at(dx, dy)
-    glyph_left, glyph_top = project(12,24)
-    glyph_right, glyph_bottom = project(12+CROP_WIDTH,24+CROP_HEIGHT)
+    def edge(sx, sy):
+        return ceil((sx-offset_x)/step_x-.5), ceil((sy-offset_y)/step_y-.5)
+
+    glyph_left, glyph_top = edge(12,24)
+    glyph_right, glyph_bottom = edge(12+CROP_WIDTH,24+CROP_HEIGHT)
     crop = (glyph_left,glyph_top,glyph_right,glyph_bottom)
     black = bitmap.getpixel(project(10,12))
     white = bitmap.getpixel(project(26,12))
@@ -417,9 +440,16 @@ def composite_text(dev, fixture, nonce, region, raw, frame_size, *, dark=False, 
                      width=glyph_right-glyph_left, height=glyph_bottom-glyph_top)
     for sample in result:
         sample['macLogicalPoints'] = sample.pop('fontPx')
-    return {'markerIdentityVerified':True, 'captureSizePixels':list(bitmap.size), 'clipCss':[right-x,bottom-y],
+    if glyph_shape_only:
+        # A neutral glyph mask can use the observed gray midpoint of its
+        # own black/white patches. Untagged RGB is not calibrated luma.
+        result = [{key: sample[key] for key in ('macLogicalPoints', 'referenceStrokePixels', 'strokeRecall', 'strokeF1')}
+                  for sample in result]
+    return {'markerIdentityVerified':True, 'captureSizePixels':list(bitmap.size),
+            'capturePhysicalOrigin':[x,y], 'clipCss':[clip['width'],clip['height']],
             'windowPixelsPerMacBackingPixel':[round(1/step_x,4),round(1/step_y,4)],
             'alignmentInWindowPixels':[dx,dy], 'fontMetrics':result,
+            'glyphShapeOnly':glyph_shape_only,
             **({'screenshotColor': color} if color is not None else {})}
 
 

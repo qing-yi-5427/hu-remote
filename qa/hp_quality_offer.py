@@ -52,6 +52,34 @@ SWATCHES = """(async () => {
 })()"""
 
 
+def require_media(report, phases, codec, stripes):
+    unexpected = {}
+    for phase in phases:
+        sample = report[phase]
+        viewer, diagnostic = sample['viewer'], sample['sessionAfterSample']
+        before = (viewer['codec'], viewer['stripes'])
+        after = (diagnostic['codec'], diagnostic['stripes'])
+        if before != (codec, stripes) or after != (codec, stripes) or not diagnostic['sameSink']:
+            unexpected[phase] = {'before': before, 'after': after, 'sameSink': diagnostic['sameSink'],
+                                 'codecFallback': diagnostic['codecFallback']}
+    if unexpected:
+        report.setdefault('mediaMismatch', {}).update(unexpected)
+        raise RuntimeError(f'Expected {codec}/{stripes} in {", ".join(unexpected)}')
+
+
+def require_text(report, phases):
+    missing = {}
+    for phase in phases:
+        sample = report[phase]
+        text = sample.get('text', {})
+        error = sample.get('textError') or text.get('probeError')
+        if error or not text.get('decoded') or not text.get('windowsComposed', {}).get('fontMetrics'):
+            missing[phase] = error or 'Missing glyph metrics'
+    if missing:
+        report.setdefault('textUnavailable', {}).update(missing)
+        raise RuntimeError(f'Could not measure the requested text in {", ".join(missing)}')
+
+
 def compare(exe, codec, stripes, measure_text=False, direct=False, automatic=False, lose_context=False):
     report = {'sha256': studio_release_hash(exe), 'requested': {'codec': codec, 'stripes': stripes}}
     report['automatic'] = automatic
@@ -81,6 +109,7 @@ def compare(exe, codec, stripes, measure_text=False, direct=False, automatic=Fal
                         result['text'] = small_text(dev, fixture, state, fixture.scale_screen())
                     except RuntimeError as error:
                         result['textError'] = str(error)
+                result['sessionAfterSample'] = dev.js('qaSeams.diagnostic()')
                 return result
             report['default'] = sample()
             height = report['default']['viewer']['media'][1]
@@ -101,6 +130,9 @@ def compare(exe, codec, stripes, measure_text=False, direct=False, automatic=Fal
                 report['immediate'] = sample()
                 time.sleep(10)
                 report['afterTenSeconds'] = sample()
+                require_media(report, ('immediate', 'afterTenSeconds'), codec, stripes)
+                if measure_text:
+                    require_text(report, ('default', 'immediate', 'afterTenSeconds'))
                 if lose_context:
                     dev.js("""import('./noVNC/app/ui.js').then(({default:ui})=>{
                         const r=ui.rfb, s=r._ardHp, sink=s._sink;
@@ -118,6 +150,9 @@ def compare(exe, codec, stripes, measure_text=False, direct=False, automatic=Fal
                     report['forcedContextLoss'] = wait_for(lambda: dev.js('qaRecoveredCodec()'), 18,
                                                            'Same-session single H.264 recovery did not complete')
                     report['afterRecovery'] = sample()
+                    require_media(report, ('afterRecovery',), 'h264', 1)
+                    if measure_text:
+                        require_text(report, ('afterRecovery',))
             except RuntimeError as error:
                 if not direct:
                     report['negotiated'] = dev.js('qaOfferStatus()')

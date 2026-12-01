@@ -1,13 +1,85 @@
 """Offline checks for the guarded video's native plane and PNG diagnostics."""
 
+from base64 import b64encode
 from io import BytesIO
 import json
+from math import floor
 import subprocess
+from types import SimpleNamespace
 import unittest
 
-from PIL import Image, ImageCms, PngImagePlugin
+from PIL import Image, ImageCms, ImageDraw, ImageFont, PngImagePlugin
 
+from hp_quality_offer import require_media, require_text
 from hp_seams import INSTALL, NATIVE_YUV, native_boundaries, screenshot_srgb
+from studio_scale import composite_text
+
+
+class CompositorTextTests(unittest.TestCase):
+    def test_fractional_css_clip_preserves_sharp_150_percent_raster(self):
+        width, height = 592, 336
+        nonce = 'c2aa516bf909a13b'
+        image = Image.new('L', (width, height), 255)
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((12, 24, 443, 311), fill=0)
+        for band, size in enumerate((18, 22, 26, 30)):
+            font = ImageFont.load_default(size=size)
+            draw.text((18, 27+band*72), 'WxqGl 135 lI0 clean edges //', font=font, fill=255)
+        for row, y in enumerate((8, height-16)):
+            draw.rectangle((8, y, 15, y+7), fill=0)
+            for bit in range(64):
+                if ((int(nonce, 16) >> (63-bit)) & 1) ^ row:
+                    draw.rectangle((40+8*bit, y, 47+8*bit, y+7), fill=0)
+
+        def capture(method, *, clip, **_):
+            self.assertEqual(method, 'Page.captureScreenshot')
+            # WebView2 rounds origin and dimensions independently in the
+            # physical raster. The test image itself is presented 1:1.
+            x, y, w, h = [floor(clip[key]*1.5+.5) for key in ('x','y','width','height')]
+            rect = (x-640, y-322, x-640+w, y-322+h)
+            with BytesIO() as png:
+                image.crop(rect).save(png, format='PNG')
+                return {'data':b64encode(png.getvalue()).decode()}
+
+        dev = SimpleNamespace(js=lambda _: [0, 1.3333333730697632, 2560, 1400, 2560, 1440, 1.5],
+                              call=capture)
+        fixture = SimpleNamespace(text_focus=lambda: True)
+        raw = b64encode(image.tobytes()).decode()
+        result = composite_text(dev, fixture, nonce, [640, 320, width, height], raw, [3840, 2100], dark=True)
+        self.assertEqual(result['windowPixelsPerMacBackingPixel'], [1, 1])
+        self.assertEqual(result['alignmentInWindowPixels'], [0, 0])
+        self.assertEqual([band['strokeF1'] for band in result['fontMetrics']], [1]*4)
+        shape = composite_text(dev, fixture, nonce, [640, 320, width, height], raw, [3840, 2100], dark=True,
+                               normalize_image=screenshot_srgb)
+        self.assertTrue(shape['glyphShapeOnly'])
+        self.assertEqual(shape['screenshotColor']['state'], 'unavailable')
+        for band in shape['fontMetrics']:
+            self.assertEqual(set(band), {'macLogicalPoints', 'referenceStrokePixels', 'strokeRecall', 'strokeF1'})
+            self.assertEqual(band['strokeF1'], 1)
+
+    def test_auto_fallback_fails_comparison_and_retains_both_samples(self):
+        def sample(codec, stripes, fallback=None):
+            return {'viewer': {'codec': codec, 'stripes': stripes},
+                    'sessionAfterSample': {'codec': codec, 'stripes': stripes,
+                                           'sameSink': True, 'codecFallback': fallback}}
+
+        reason = {'from': 'hevc', 'to': 'h264', 'reason': 'media-stopped'}
+        report = {'immediate': sample('hevc', 4), 'afterTenSeconds': sample('h264', 1, reason)}
+        with self.assertRaisesRegex(RuntimeError, 'Expected hevc/4 in afterTenSeconds'):
+            require_media(report, ('immediate', 'afterTenSeconds'), 'hevc', 4)
+        self.assertEqual(report['immediate']['viewer']['codec'], 'hevc')
+        self.assertEqual(report['afterTenSeconds']['viewer']['codec'], 'h264')
+        self.assertEqual(report['mediaMismatch']['afterTenSeconds']['codecFallback'], reason)
+        require_media(report, ('afterTenSeconds',), 'h264', 1)
+
+    def test_requested_text_measurement_fails_with_partial_evidence(self):
+        shape = {'glyphShapeOnly': True, 'fontMetrics': [{'strokeF1': .99}]}
+        report = {'immediate': {'text': {'decoded': [{'strokeF1': 1.0}], 'windowsComposed': shape}},
+                  'afterTenSeconds': {'textError': 'Missing guard'}}
+        with self.assertRaisesRegex(RuntimeError, 'requested text in afterTenSeconds'):
+            require_text(report, ('immediate', 'afterTenSeconds'))
+        self.assertEqual(report['textUnavailable'], {'afterTenSeconds': 'Missing guard'})
+        self.assertEqual(report['immediate']['text']['windowsComposed'], shape)
 
 
 class NativeColorProbeTests(unittest.TestCase):

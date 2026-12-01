@@ -16,7 +16,7 @@ from legacy_session import wait_for
 from mac_fixture import fixture_display_id, mac_native_fixture
 from small_text import FONT_SIZES, metrics, reference_crop
 from studio_display import snapshot, studio_release_hash, viewer, window_handle
-from studio_scale import INPUT, click, composite_text, gesture_echo, nominal_point
+from studio_scale import INPUT, click, composite_text, compositor_clip, gesture_echo, nominal_point
 
 
 NATIVE_YUV = """(() => {
@@ -224,6 +224,8 @@ INSTALL = """(async () => {
         return {sameSession:current===session,sameSink:current?._sink===sink,
             rfbConnected:!!ui.connected,encrypted:!!ui.rfb?._ardEncryptionEnabled,viewOnly:!!ui.rfb?.viewOnly,
             state:current?.state??null, reoffer:current?.reoffering()??null,recoveryCount:current?._recoveryAt?.length??null,
+            codec:current?.video?.codec??null,stripes:current?.video?.stripes??null,
+            codecFallback:current?.stats?.codecFallback??null,
             media:[current?.video?.width,current?.video?.height],lastMediaAgeMs:age(current?._lastMediaAt),
             lastPictureAgeMs:age(current?._lastPictureAt),lastVideoPacketAgeMs:age(current?._lastVideoPacketAt)};
     }
@@ -268,19 +270,20 @@ def windows_seams(dev, fixture, state, rail):
     w, h = state['media']
     origin_x, origin_y, overlay_w, overlay_h = state['overlayCss']
     sx, sy = overlay_w/w, overlay_h/h
-    x, right = ceil(origin_x+(w-719)*sx), floor(origin_x+(w-24)*sx)
+    dpr = state['dpr']
     samples = []
     for boundary in rail['nearBoundaries']:
         middle = boundary['y']
-        y, bottom = ceil(origin_y+(middle-8)*sy), floor(origin_y+(middle+9)*sy)
-        box = dict(x=x, y=y, width=right-x, height=bottom-y, scale=1)
+        box, (x, y, width, height) = compositor_clip(origin_x+(w-719)*sx, origin_y+(middle-8)*sy,
+                                                    origin_x+(w-24)*sx, origin_y+(middle+9)*sy, dpr)
         response = dev.call('Page.captureScreenshot', format='png', clip=box,
                             fromSurface=True, captureBeyondViewport=False)
         screenshot = Image.open(BytesIO(b64decode(response['data'], validate=True)))
+        if screenshot.size != (width, height):
+            raise RuntimeError('The seam screenshot dimensions did not match the requested compositor pixels')
         bitmap, color_management = screenshot_srgb(screenshot)
         image = (bitmap if bitmap is not None else screenshot).convert('L')
-        px, py = image.width/box['width'], image.height/box['height']
-        xs = [floor((origin_x+(w-216+bit*16+7.5)*sx-x)*px) for bit in range(12)]
+        xs = [floor((origin_x+(w-216+bit*16+7.5)*sx)*dpr-x) for bit in range(12)]
         rows = []
         for y_px in range(image.height):
             row = sum((image.getpixel((x_px,y_px)) > 147) << bit for bit,x_px in enumerate(xs))
@@ -288,18 +291,18 @@ def windows_seams(dev, fixture, state, rail):
             while row:
                 source_row ^= row
                 row >>= 1
-            ideal = floor((y+(y_px+.5)/py-origin_y)/sy)
+            ideal = floor((y+y_px+.5-origin_y*dpr)/(sy*dpr))
             rows.append([ideal,source_row])
-        seam_pixel = round((origin_y+middle*sy-y)*py)
+        seam_pixel = round((origin_y+middle*sy)*dpr-y)
         row_error = max(abs(expected-actual) for expected,actual in rows)
         luminance_steps = None
-        authenticated = row_error <= max(3, ceil(1/(sy*py)))
+        authenticated = row_error <= max(3, ceil(1/(sy*dpr)))
         if bitmap is not None and authenticated:
             luminance_steps = {}
             positions = {'neutralGradient':w-700, 'smoothColorGradient':w-310}
             positions.update({f'color{i}':w-640+i*62+31 for i in range(4)})
             for label,source_x in positions.items():
-                pixel_x = floor((origin_x+(source_x+.5)*sx-x)*px)
+                pixel_x = floor((origin_x+(source_x+.5)*sx)*dpr-x)
                 if 0 <= pixel_x < bitmap.width and 3 <= seam_pixel < bitmap.height-3:
                     pix = [bitmap.getpixel((pixel_x,row_y)) for row_y in range(seam_pixel-3,seam_pixel+4)]
                     luminance_steps[label] = color_step(pix)
