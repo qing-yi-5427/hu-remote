@@ -106,10 +106,12 @@ pub(crate) fn setup(
 }
 
 pub(crate) enum Input {
+    ViewportChanged,
     Pointer {
         x: u16,
         y: u16,
         buttons: u8,
+        geometry: u32,
     },
     Key {
         keysym: u32,
@@ -120,6 +122,7 @@ pub(crate) enum Input {
         y: u16,
         delta_x: i16,
         delta_y: i16,
+        geometry: u32,
     },
     TypeText(Zeroizing<String>),
     Clipboard(Zeroizing<String>),
@@ -131,29 +134,53 @@ pub(crate) enum Input {
     Refresh,
 }
 
+#[derive(Default)]
+pub(crate) struct PointerState {
+    position: (u16, u16),
+    buttons: u8,
+    released_on_resize: u8,
+}
+
 impl Input {
     pub(crate) fn send(
         self,
         writer: &Mutex<Outbound<impl Write>>,
         shared: &Shared,
-        buttons: &mut u8,
+        state: &mut PointerState,
     ) -> Result<(), Error> {
-        let (width, height) = shared.dimensions();
+        let (width, height, viewport) = shared.geometry();
         match self {
+            Self::ViewportChanged if state.buttons != 0 && width > 0 && height > 0 => {
+                let (x, y) = state.position;
+                send(writer, &pointer(x.min(width - 1), y.min(height - 1), 0))?;
+                state.released_on_resize |= std::mem::take(&mut state.buttons);
+            }
+            Self::ViewportChanged => (),
             Self::Pointer {
                 x,
                 y,
                 buttons: mask,
-            } if width > 0 && height > 0 => {
+                geometry,
+            } => {
                 let mask = if shared.native {
                     (mask & !6) | (mask & 2) << 1 | (mask & 4) >> 1
                 } else {
                     mask
                 };
-                *buttons = mask;
-                send(writer, &pointer(x.min(width - 1), y.min(height - 1), mask))?;
+                if geometry != viewport || width == 0 || height == 0 {
+                    state.released_on_resize = mask;
+                    return Ok(());
+                }
+                // A button held across a resize cannot press again until its
+                // local release. The new raster may show a different target.
+                state.released_on_resize &= mask;
+                state.buttons = mask & !state.released_on_resize;
+                state.position = (x.min(width - 1), y.min(height - 1));
+                send(
+                    writer,
+                    &pointer(state.position.0, state.position.1, state.buttons),
+                )?;
             }
-            Self::Pointer { .. } => (),
             Self::Key { keysym, pressed } => {
                 send(writer, &key_event(keysym, pressed))?;
             }
@@ -181,7 +208,8 @@ impl Input {
                 y,
                 delta_x,
                 delta_y,
-            } if width > 0 && height > 0 => {
+                geometry,
+            } if width > 0 && height > 0 && geometry == viewport => {
                 let (x, y) = (x.min(width - 1), y.min(height - 1));
                 if shared.native {
                     send(writer, &scroll(x, y, delta_x, -delta_y))?;
@@ -190,8 +218,8 @@ impl Input {
                     for (amount, negative, positive) in [(delta_y, 16, 8), (delta_x, 32, 64)] {
                         let wheel = if amount >= 0 { positive } else { negative };
                         for _ in 0..amount.unsigned_abs() {
-                            writer.send(&pointer(x, y, *buttons | wheel))?;
-                            writer.send(&pointer(x, y, *buttons))?;
+                            writer.send(&pointer(x, y, state.buttons | wheel))?;
+                            writer.send(&pointer(x, y, state.buttons))?;
                         }
                     }
                 }
@@ -373,9 +401,7 @@ impl Protocol {
             0x1f if shared.native => self.receive_clipboard(reader, shared)?,
             0x1e | 0x20 | 0x22 if shared.native => skip_transfer(reader, kind)?,
             0x51 if shared.native => {
-                if self.display_info2(reader, 0, 0)? {
-                    shared.set_dimensions(self.pixels.width, self.pixels.height);
-                }
+                self.display_info2(reader, 0, 0, shared)?;
                 request_update(writer, self.pixels.width, self.pixels.height, true)?;
             }
             _ => {
@@ -408,14 +434,14 @@ impl Protocol {
             let encoding = reader.u32()? as i32;
             match encoding {
                 -224 => break,
-                -223 => refresh |= self.resize(rect.width, rect.height)?,
+                -223 => refresh |= self.resize(rect.width, rect.height, shared)?,
                 -239 => self.rich_cursor(reader, rect, shared)?,
                 1100 if shared.native => (),
                 1101 if shared.native => {
                     let (width, height, count, _) =
                         (reader.u16()?, reader.u16()?, reader.u16()?, reader.u16()?);
                     reader.skip(count as usize * 28)?;
-                    refresh |= self.resize(width, height)?;
+                    refresh |= self.resize(width, height, shared)?;
                 }
                 1102 if shared.native => {
                     let name_len = reader.u16()? as usize;
@@ -434,7 +460,7 @@ impl Protocol {
                 }
                 1104 if shared.native => self.alpha_cursor(reader, rect, shared)?,
                 1105 if shared.native => {
-                    self.display_info2(reader, rect.width, rect.height)?;
+                    self.display_info2(reader, rect.width, rect.height, shared)?;
                     refresh = true;
                 }
                 1107 | 1109 if shared.native => {
@@ -459,14 +485,13 @@ impl Protocol {
             reader.tunnel = Some(Tunnel::new(&key, *iv));
             self.publish_cursor(shared);
         }
-        shared.set_dimensions(self.pixels.width, self.pixels.height);
         if self.codecs.stats.pixels != 0 {
             shared.record_framebuffer(std::mem::take(&mut self.codecs.stats));
         }
-        if !shared.native || reader.tunnel.is_some() {
+        if self.pixels.complete() && (!shared.native || reader.tunnel.is_some()) {
             shared.publish(&self.pixels, std::mem::take(&mut self.damage));
         }
-        if refresh {
+        if refresh || self.pixels.request_copy_refresh() {
             request_update(writer, self.pixels.width, self.pixels.height, shared.native)?;
         } else if !shared.native {
             send(
@@ -477,11 +502,12 @@ impl Protocol {
         Ok(())
     }
 
-    fn resize(&mut self, width: u16, height: u16) -> io::Result<bool> {
+    fn resize(&mut self, width: u16, height: u16, shared: &Shared) -> io::Result<bool> {
         if width == 0 && height == 0 {
             return Ok(false);
         }
         if self.pixels.resize(width, height)? {
+            shared.set_dimensions(width, height);
             self.damage.clear();
             self.damage.push(self.pixels.full());
             return Ok(true);
@@ -494,6 +520,7 @@ impl Protocol {
         reader: &mut impl Read,
         width: u16,
         height: u16,
+        shared: &Shared,
     ) -> io::Result<bool> {
         let size = reader.u16()? as usize;
         let content = reader.read_bytes(size, u16::MAX as usize)?;
@@ -507,7 +534,7 @@ impl Protocol {
         } else {
             (raw_width, raw_height)
         };
-        self.resize(width, height)
+        self.resize(width, height, shared)
     }
 
     fn decrypt_transport(&mut self, mut data: Zeroizing<[u8; 32]>) -> io::Result<TunnelMaterial> {

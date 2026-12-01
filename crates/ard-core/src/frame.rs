@@ -104,6 +104,50 @@ pub(crate) struct Pixels {
     pub(crate) width: u16,
     pub(crate) height: u16,
     pub(crate) data: Vec<u8>,
+    coverage: Option<Coverage>,
+}
+
+// Only an initializing raster needs this bitmap. Damage bounds are not
+// sufficient: merging two adjacent rectangles can include undrawn pixels.
+struct Coverage {
+    known: Vec<u64>,
+    missing: usize,
+    invalid_copy: bool,
+    copy_refresh_requested: bool,
+}
+
+impl Coverage {
+    fn mark(&mut self, mut start: usize, end: usize) {
+        while start < end {
+            let offset = start % 64;
+            let count = (end - start).min(64 - offset);
+            let mask = (u64::MAX >> (64 - count)) << offset;
+            let word = &mut self.known[start / 64];
+            self.missing -= (mask & !*word).count_ones() as usize;
+            *word |= mask;
+            start += count;
+        }
+    }
+
+    fn copy_row(&mut self, start: usize, dest: usize, width: usize) {
+        for x in 0..width {
+            let x = if start < dest { width - 1 - x } else { x };
+            let source = start + x;
+            let target = dest + x;
+            let known = self.known[source / 64] & (1 << (source % 64)) != 0;
+            let word = &mut self.known[target / 64];
+            let mask = 1 << (target % 64);
+            let was_known = *word & mask != 0;
+            if known {
+                self.missing -= usize::from(!was_known);
+                *word |= mask;
+            } else {
+                self.invalid_copy = true;
+                self.missing += usize::from(was_known);
+                *word &= !mask;
+            }
+        }
+    }
 }
 
 impl Pixels {
@@ -112,6 +156,7 @@ impl Pixels {
             width: 0,
             height: 0,
             data: Vec::new(),
+            coverage: None,
         };
         if width != 0 || height != 0 {
             pixels.resize(width, height)?;
@@ -135,7 +180,28 @@ impl Pixels {
             .iter_mut()
             .step_by(4)
             .for_each(|alpha| *alpha = 255);
+        self.coverage = Some(Coverage {
+            known: vec![0; count.div_ceil(64)],
+            missing: count,
+            invalid_copy: false,
+            copy_refresh_requested: false,
+        });
         Ok(true)
+    }
+
+    pub(crate) fn complete(&self) -> bool {
+        self.width != 0 && self.coverage.is_none()
+    }
+
+    pub(crate) fn request_copy_refresh(&mut self) -> bool {
+        if let Some(coverage) = &mut self.coverage
+            && coverage.invalid_copy
+            && !coverage.copy_refresh_requested
+        {
+            coverage.copy_refresh_requested = true;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn full(&self) -> Rect {
@@ -229,6 +295,18 @@ impl Pixels {
         };
         *count += 1;
         codecs.stats.pixels += rect.area() as u64;
+        if let Some(coverage) = &mut self.coverage {
+            if encoding != 1 {
+                let width = usize::from(self.width);
+                for row in usize::from(rect.y)..rect.bottom() {
+                    let start = row * width + usize::from(rect.x);
+                    coverage.mark(start, start + usize::from(rect.width));
+                }
+            }
+            if coverage.missing == 0 {
+                self.coverage = None;
+            }
+        }
         Ok(())
     }
 
@@ -288,6 +366,9 @@ impl Pixels {
             let dest = self.at(rect.x, rect.y + row);
             self.data
                 .copy_within(start..start + rect.width as usize * 4, dest);
+            if let Some(coverage) = &mut self.coverage {
+                coverage.copy_row(start / 4, dest / 4, usize::from(rect.width));
+            }
         }
         Ok(())
     }

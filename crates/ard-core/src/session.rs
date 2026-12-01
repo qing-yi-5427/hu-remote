@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::auth::handshake;
 use crate::frame::{Pixels, add_damage};
-use crate::protocol::{Input, Protocol, setup};
+use crate::protocol::{Input, PointerState, Protocol, setup};
 use crate::wire::{Inbound, MAX_TEXT, Outbound};
 use crate::{
     Authentication, ConnectionOptions, DesktopInfo, DisplayMode, Error, Event, Frame,
@@ -103,7 +103,7 @@ impl SessionControl {
     }
 
     pub fn take_frame(&self) -> Option<Frame> {
-        self.shared.frame.lock().unwrap().latest.take()
+        self.shared.take_frame()
     }
 
     /// Return the unmodified frame to the same session after uploading its damaged regions.
@@ -119,7 +119,12 @@ impl SessionControl {
     }
 
     pub fn pointer(&self, x: u16, y: u16, buttons: u8) -> Result<(), Error> {
-        self.shared.queue(Input::Pointer { x, y, buttons })
+        self.shared.queue(Input::Pointer {
+            x,
+            y,
+            buttons,
+            geometry: self.shared.input_geometry.load(Ordering::Acquire),
+        })
     }
 
     pub fn key(&self, keysym: u32, pressed: bool) -> Result<(), Error> {
@@ -140,6 +145,7 @@ impl SessionControl {
             y,
             delta_x: delta_x.clamp(-32, 32),
             delta_y: delta_y.clamp(-32, 32),
+            geometry: self.shared.input_geometry.load(Ordering::Acquire),
         })
     }
 
@@ -203,7 +209,8 @@ pub(crate) struct Shared {
     pub(crate) clipboard_caller_requests: AtomicBool,
     socket: TcpStream,
     closed: AtomicBool,
-    dimensions: AtomicU32,
+    viewport: AtomicU64,
+    input_geometry: AtomicU32,
     pending: Mutex<VecDeque<Input>>,
     ready: Condvar,
     frame: Mutex<Mailbox>,
@@ -223,6 +230,7 @@ struct Mailbox {
     generation: u64,
     needs_full_frame: bool,
     size: (u16, u16),
+    geometry: u32,
 }
 
 impl Mailbox {
@@ -328,15 +336,35 @@ impl Shared {
     }
 
     pub(crate) fn dimensions(&self) -> (u16, u16) {
-        let [h1, h2, w1, w2] = self.dimensions.load(Ordering::Acquire).to_be_bytes();
-        (u16::from_be_bytes([w1, w2]), u16::from_be_bytes([h1, h2]))
+        let (width, height, _) = self.geometry();
+        (width, height)
+    }
+
+    pub(crate) fn geometry(&self) -> (u16, u16, u32) {
+        let value = self.viewport.load(Ordering::Acquire);
+        (value as u16, (value >> 16) as u16, (value >> 32) as u32)
     }
 
     pub(crate) fn set_dimensions(&self, width: u16, height: u16) {
-        self.dimensions.store(
-            u32::from(width) | u32::from(height) << 16,
-            Ordering::Release,
-        );
+        let current = self.viewport.load(Ordering::Acquire);
+        let dimensions = u32::from(width) | u32::from(height) << 16;
+        if current as u32 != dimensions {
+            let generation = ((current >> 32) as u32).wrapping_add(1);
+            let _pending = self.pending.lock().unwrap();
+            self.viewport.store(
+                u64::from(generation) << 32 | u64::from(dimensions),
+                Ordering::Release,
+            );
+            self.ready.notify_one();
+        }
+    }
+
+    fn take_frame(&self) -> Option<Frame> {
+        let mut mailbox = self.frame.lock().unwrap();
+        let frame = mailbox.latest.take()?;
+        self.input_geometry
+            .store(mailbox.geometry, Ordering::Release);
+        Some(frame)
     }
 
     pub(crate) fn record_framebuffer(&self, updates: FrameDecodeStats) {
@@ -360,7 +388,11 @@ impl Shared {
             return;
         };
         let started = Instant::now();
-        let result = self.frame.lock().unwrap().update(pixels, damage, &sender);
+        let result = {
+            let mut mailbox = self.frame.lock().unwrap();
+            mailbox.geometry = self.geometry().2;
+            mailbox.update(pixels, damage, &sender)
+        };
         self.snapshot_micros
             .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         match result {
@@ -377,9 +409,18 @@ impl Shared {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
-        if let (Some(Input::Pointer { buttons: last, .. }), Input::Pointer { buttons, .. }) =
-            (pending.back(), &input)
+        if let (
+            Some(Input::Pointer {
+                buttons: last,
+                geometry: last_geometry,
+                ..
+            }),
+            Input::Pointer {
+                buttons, geometry, ..
+            },
+        ) = (pending.back(), &input)
             && last == buttons
+            && last_geometry == geometry
         {
             *pending.back_mut().unwrap() = input;
             return Ok(());
@@ -402,11 +443,16 @@ impl Shared {
         Ok(())
     }
 
-    fn receive_input(&self) -> Option<Input> {
+    fn receive_input(&self, input_geometry: &mut u32) -> Option<Input> {
         let mut pending = self.pending.lock().unwrap();
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return None;
+            }
+            let geometry = self.geometry().2;
+            if *input_geometry != geometry {
+                *input_geometry = geometry;
+                return Some(Input::ViewportChanged);
             }
             if let Some(input) = pending.pop_front() {
                 return Some(input);
@@ -606,7 +652,8 @@ fn open_session(
         clipboard_caller_requests: AtomicBool::new(false),
         socket,
         closed: AtomicBool::new(false),
-        dimensions: AtomicU32::new(0),
+        viewport: AtomicU64::new(0),
+        input_geometry: AtomicU32::new(0),
         pending: Mutex::new(VecDeque::new()),
         ready: Condvar::new(),
         frame: Mutex::new(Mailbox::default()),
@@ -650,9 +697,10 @@ fn open_session(
     thread::Builder::new()
         .name("ard send".to_owned())
         .spawn(move || {
-            let mut buttons = 0;
-            while let Some(input) = shared.receive_input() {
-                if let Err(error) = input.send(&writer, &shared, &mut buttons) {
+            let mut pointer = PointerState::default();
+            let mut geometry = 0;
+            while let Some(input) = shared.receive_input(&mut geometry) {
+                if let Err(error) = input.send(&writer, &shared, &mut pointer) {
                     shared.stop(Some(error));
                     break;
                 }
@@ -672,6 +720,273 @@ fn open_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::Tunnel;
+
+    struct MemoryRfb {
+        protocol: Protocol,
+        shared: Arc<Shared>,
+        events: mpsc::Receiver<Event>,
+        outbound: Mutex<Outbound<Vec<u8>>>,
+    }
+
+    impl MemoryRfb {
+        fn new() -> Self {
+            let (sender, events) = mpsc::sync_channel(8);
+            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                .unwrap()
+                .into();
+            let shared = Arc::new(Shared {
+                native: true,
+                clipboard_id: AtomicU32::new(0),
+                clipboard_sync: AtomicBool::new(false),
+                clipboard_caller_requests: AtomicBool::new(false),
+                socket,
+                closed: AtomicBool::new(false),
+                viewport: AtomicU64::new(0),
+                input_geometry: AtomicU32::new(0),
+                pending: Mutex::new(VecDeque::new()),
+                ready: Condvar::new(),
+                frame: Mutex::new(Mailbox::default()),
+                received_bytes: Arc::new(AtomicU64::new(0)),
+                decoded_updates: AtomicU64::new(0),
+                coalesced_frames: AtomicU64::new(0),
+                snapshot_micros: AtomicU64::new(0),
+                framebuffer: Mutex::new(FrameDecodeStats::default()),
+                events: Mutex::new(Some(sender)),
+            });
+            shared.set_dimensions(2, 1);
+            Self {
+                protocol: Protocol::new(2, 1, None).unwrap(),
+                shared,
+                events,
+                outbound: Mutex::new(Outbound {
+                    inner: Vec::new(),
+                    tunnel: None,
+                }),
+            }
+        }
+
+        fn receive(&mut self, rects: &[(i32, [u16; 4], &[u8])]) -> Result<(), Error> {
+            let mut message = vec![0, 0];
+            message.extend_from_slice(&(rects.len() as u16).to_be_bytes());
+            for (encoding, rect, payload) in rects {
+                message.extend(rect.iter().flat_map(|part| part.to_be_bytes()));
+                message.extend_from_slice(&encoding.to_be_bytes());
+                message.extend_from_slice(payload);
+            }
+            let mut encrypted = Vec::new();
+            Tunnel::new(&[17; 16], [4; 16])
+                .write(&mut encrypted, &message)
+                .unwrap();
+            let mut inbound = Inbound {
+                inner: encrypted.as_slice(),
+                tunnel: Some(Tunnel::new(&[17; 16], [4; 16])),
+            };
+            self.protocol
+                .read_message(&mut inbound, &self.outbound, &self.shared)
+        }
+
+        fn frame(&self) -> Frame {
+            assert!(matches!(self.events.try_recv(), Ok(Event::FrameReady)));
+            self.shared.take_frame().unwrap()
+        }
+
+        fn no_frame(&self) {
+            assert!(matches!(
+                self.events.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            assert!(self.shared.frame.lock().unwrap().latest.is_none());
+        }
+    }
+
+    const OLD_PIXELS: [u8; 8] = [9, 0, 0, 0, 7, 0, 0, 0];
+
+    #[test]
+    fn native_rfb_resize_metadata_alone_does_not_publish_black_pixels() {
+        let mut rfb = MemoryRfb::new();
+        rfb.receive(&[(0, [0, 0, 2, 1], &OLD_PIXELS)]).unwrap();
+        assert_eq!(rfb.frame().bgra, [9, 0, 0, 255, 7, 0, 0, 255]);
+        rfb.receive(&[(-223, [0, 0, 2, 2], &[])]).unwrap();
+        rfb.no_frame();
+        assert_eq!(rfb.shared.dimensions(), (2, 2));
+        assert_eq!(
+            &rfb.outbound.lock().unwrap().inner[..10],
+            &[3, 0, 0, 0, 0, 0, 0, 2, 0, 2],
+        );
+    }
+
+    #[test]
+    fn native_rfb_waits_for_all_pixels_of_split_first_frame_after_resize() {
+        let mut rfb = MemoryRfb::new();
+        rfb.receive(&[(0, [0, 0, 2, 1], &OLD_PIXELS)]).unwrap();
+        let _ = rfb.frame();
+        rfb.receive(&[(-223, [0, 0, 2, 2], &[]), (0, [0, 0, 2, 1], &OLD_PIXELS)])
+            .unwrap();
+        rfb.no_frame();
+        rfb.receive(&[(0, [0, 1, 2, 1], &[5, 0, 0, 0, 3, 0, 0, 0])])
+            .unwrap();
+        let frame = rfb.frame();
+        assert_eq!((frame.width, frame.height), (2, 2));
+        assert_eq!(
+            frame.bgra,
+            [9, 0, 0, 255, 7, 0, 0, 255, 5, 0, 0, 255, 3, 0, 0, 255],
+        );
+        assert_eq!(
+            frame.damage,
+            [Rect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2
+            }]
+        );
+        assert_eq!(rfb.outbound.lock().unwrap().inner.len(), 26);
+    }
+
+    #[test]
+    fn native_rfb_copies_only_initialized_pixels_and_repairs_missing_copy_source_once() {
+        let mut rfb = MemoryRfb::new();
+        rfb.receive(&[(-223, [0, 0, 4, 1], &[])]).unwrap();
+        rfb.receive(&[(0, [0, 0, 1, 1], &OLD_PIXELS[..4])]).unwrap();
+        rfb.no_frame();
+        // Overlap: x=1 gets initialized x=0. x=2 must see the old,
+        // uninitialized x=1, not the value the same CopyRect just wrote.
+        rfb.receive(&[(1, [1, 0, 2, 1], &[0, 0, 0, 0])]).unwrap();
+        rfb.no_frame();
+        assert_eq!(rfb.outbound.lock().unwrap().inner.len(), 52);
+        // Copying an uninitialized source can also invalidate an earlier tile.
+        rfb.receive(&[(1, [0, 0, 1, 1], &[0, 2, 0, 0])]).unwrap();
+        rfb.receive(&[(0, [2, 0, 2, 1], &OLD_PIXELS)]).unwrap();
+        rfb.no_frame();
+        assert_eq!(rfb.outbound.lock().unwrap().inner.len(), 52);
+        rfb.receive(&[(0, [0, 0, 1, 1], &[3, 0, 0, 0])]).unwrap();
+        assert_eq!(
+            rfb.frame().bgra,
+            [3, 0, 0, 255, 9, 0, 0, 255, 9, 0, 0, 255, 7, 0, 0, 255],
+        );
+    }
+
+    #[test]
+    fn native_rfb_discards_intermediate_size_epochs_even_when_returning_to_same_dimensions() {
+        let mut rfb = MemoryRfb::new();
+        // The mailbox keeps the complete old frame until the consumer takes it.
+        rfb.receive(&[(0, [0, 0, 2, 1], &OLD_PIXELS)]).unwrap();
+        rfb.receive(&[(-223, [0, 0, 2, 2], &[]), (0, [0, 0, 2, 1], &OLD_PIXELS)])
+            .unwrap();
+        rfb.receive(&[(-223, [0, 0, 2, 1], &[]), (0, [0, 0, 1, 1], &[5, 0, 0, 0])])
+            .unwrap();
+        assert_eq!(rfb.frame().bgra, [9, 0, 0, 255, 7, 0, 0, 255]);
+        rfb.no_frame();
+        rfb.receive(&[(0, [1, 0, 1, 1], &[3, 0, 0, 0])]).unwrap();
+        let frame = rfb.frame();
+        assert_eq!(frame.bgra, [5, 0, 0, 255, 3, 0, 0, 255]);
+        assert_eq!(
+            frame.damage,
+            [Rect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn native_rfb_malformed_resize_and_copy_source_do_not_publish_or_change_geometry() {
+        let mut rfb = MemoryRfb::new();
+        rfb.receive(&[(0, [0, 0, 2, 1], &OLD_PIXELS)]).unwrap();
+        let _ = rfb.frame();
+        assert!(rfb.receive(&[(-223, [0, 0, 0, 2], &[])]).is_err());
+        assert_eq!(rfb.shared.dimensions(), (2, 1));
+        rfb.no_frame();
+        rfb.receive(&[(-223, [0, 0, 2, 2], &[])]).unwrap();
+        assert!(rfb.receive(&[(1, [0, 0, 2, 1], &[0, 1, 0, 0])]).is_err());
+        rfb.no_frame();
+    }
+
+    #[test]
+    fn native_rfb_startup_has_no_frame_until_damage_really_covers_its_bounds() {
+        let mut rfb = MemoryRfb::new();
+        rfb.receive(&[(0, [0, 0, 1, 1], &OLD_PIXELS[..4])]).unwrap();
+        rfb.no_frame();
+        rfb.receive(&[(1, [1, 0, 1, 1], &[0, 0, 0, 0])]).unwrap();
+        assert_eq!(rfb.frame().bgra, [9, 0, 0, 255, 9, 0, 0, 255]);
+        assert!(rfb.outbound.lock().unwrap().inner.is_empty());
+    }
+
+    #[test]
+    fn native_rfb_resize_releases_drag_and_constrains_input_to_the_seen_geometry() {
+        let mut rfb = MemoryRfb::new();
+        let control = SessionControl {
+            _lifetime: Arc::new(ControlLifetime(Arc::downgrade(&rfb.shared))),
+            shared: Arc::clone(&rfb.shared),
+        };
+        let mut geometry = 0;
+        let mut mouse = PointerState::default();
+        let send_input = |rfb: &MemoryRfb, geometry: &mut u32, mouse: &mut PointerState| {
+            rfb.shared
+                .receive_input(geometry)
+                .unwrap()
+                .send(&rfb.outbound, &rfb.shared, mouse)
+                .unwrap();
+            std::mem::take(&mut rfb.outbound.lock().unwrap().inner)
+        };
+        assert!(send_input(&rfb, &mut geometry, &mut mouse).is_empty()); // initial viewport
+        control.pointer(0, 0, 1).unwrap();
+        assert!(send_input(&rfb, &mut geometry, &mut mouse).is_empty()); // no startup frame
+
+        rfb.receive(&[(0, [0, 0, 2, 1], &OLD_PIXELS)]).unwrap();
+        let _ = rfb.frame();
+        // Start with a fresh press so it reaches the old complete raster.
+        control.pointer(0, 0, 0).unwrap();
+        assert_eq!(
+            send_input(&rfb, &mut geometry, &mut mouse),
+            [5, 0, 0, 0, 0, 0]
+        );
+        control.pointer(1, 0, 1).unwrap();
+        assert_eq!(
+            send_input(&rfb, &mut geometry, &mut mouse),
+            [5, 1, 0, 1, 0, 0]
+        );
+
+        control.pointer(0, 0, 1).unwrap(); // queued in the previous geometry
+        rfb.receive(&[(-223, [0, 0, 2, 2], &[])]).unwrap();
+        assert_eq!(rfb.outbound.lock().unwrap().inner.len(), 26);
+        rfb.outbound.lock().unwrap().inner.clear();
+        assert_eq!(
+            send_input(&rfb, &mut geometry, &mut mouse),
+            [5, 0, 0, 1, 0, 0]
+        );
+        assert!(send_input(&rfb, &mut geometry, &mut mouse).is_empty());
+        control.scroll(1, 1, 0, 2).unwrap();
+        assert!(send_input(&rfb, &mut geometry, &mut mouse).is_empty());
+
+        rfb.receive(&[
+            (0, [0, 0, 2, 1], &OLD_PIXELS),
+            (1, [0, 1, 2, 1], &[0, 0, 0, 0]),
+        ])
+        .unwrap();
+        control.pointer(1, 1, 1).unwrap();
+        assert!(send_input(&rfb, &mut geometry, &mut mouse).is_empty()); // not yet consumed
+        let frame = rfb.frame();
+        assert_eq!(frame.bgra, [9, 0, 0, 255, 7, 0, 0, 255].repeat(2));
+        control.pointer(1, 1, 1).unwrap();
+        assert_eq!(
+            send_input(&rfb, &mut geometry, &mut mouse),
+            [5, 0, 0, 1, 0, 1]
+        );
+        control.pointer(1, 1, 0).unwrap();
+        assert_eq!(
+            send_input(&rfb, &mut geometry, &mut mouse),
+            [5, 0, 0, 1, 0, 1]
+        );
+        control.pointer(1, 1, 1).unwrap();
+        assert_eq!(
+            send_input(&rfb, &mut geometry, &mut mouse),
+            [5, 1, 0, 1, 0, 1]
+        );
+    }
 
     #[test]
     fn recycled_frame_keeps_patches_decoded_while_consumer_owned_it() {
