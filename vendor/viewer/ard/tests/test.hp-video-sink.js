@@ -15,6 +15,42 @@ it('maps fractional-DPI clipped video and control holes to the same client pixel
     strictEqual(nativeOverlayPlacement(target, view, viewport, Array(9).fill(overlays[0])), null);
 });
 
+it('does not send zero-device-pixel exclusions at a fractional viewport edge', () => {
+    const target = {left:200.4,top:120.4,width:608,height:456};
+    const viewport = {width:1120,height:720,dpr:1.5};
+    const left = {left:200.125,top:135,right:200.5,bottom:142};
+    const top = {left:250,top:120.125,right:255,bottom:120.5};
+    deepStrictEqual(nativeOverlayPlacement(target, null, viewport, [left, top]),
+        [301,181,912,684,301,181,912,684]);
+});
+
+it('emits updated device-pixel geometry when only the DPI changes', t => {
+    const placements = [], dpiChanges = [];
+    const {sink} = raster(t, 640, 480, 1, {
+        window:{innerWidth:1120, innerHeight:720, devicePixelRatio:1.5, addEventListener(){}, removeEventListener(){}},
+        getComputedStyle: () => ({display:'block', visibility:'visible', opacity:'1'}),
+    }, {view:() => ({x:0,y:0,w:640,h:480,fbWidth:640,fbHeight:480,scale:1}),
+        onDpiChange:dpr => dpiChanges.push(dpr)});
+    document.querySelector = () => null;
+    document.querySelectorAll = () => [];
+    sink._target.getBoundingClientRect = () => ({left:0,top:0,width:640,height:480});
+    sink._painted = true;
+    sink._fullShown = true;
+    sink._decoder = {nativePresentation:true, placeGpu(rect) { placements.push(rect); return placements.length; },
+        holdGpu() {}, close() {}};
+    sink._placeGpu();
+    window.devicePixelRatio = 1.25;
+    // No DOM resize, transition, media or mutation accompanies this DPI change.
+    sink._watch();
+    sink._watch();
+    sink.holdPicture();
+    window.devicePixelRatio = 1.75;
+    sink._watch();
+    deepStrictEqual(placements, [[0,0,960,720,0,0,960,720], [0,0,800,600,0,0,800,600], [0,0,1120,840,0,0,1120,840]]);
+    deepStrictEqual(dpiChanges, [1.25, 1.75]);
+    sink.close();
+});
+
 it('keeps the classic canvas concealed and reveals native media once the real container becomes visible', t => {
     const events = [];
     const sockets = [];

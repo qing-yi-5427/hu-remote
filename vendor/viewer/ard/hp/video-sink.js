@@ -151,11 +151,13 @@ export function nativeOverlayPlacement(target, view, viewport, overlays = []) {
     for (const {left, top, right, bottom} of overlays) {
         const box = [Math.max(clipped[0], left), Math.max(clipped[1], top), Math.min(clipped[2], right), Math.min(clipped[3], bottom)];
         if (box[2] > box[0] && box[3] > box[1]) {
-            if (exclusions.length === 8) return null;
             const [left, top, width, height] = pixels(box, true);
             const x = Math.max(left, clip[0]), y = Math.max(top, clip[1]);
-            exclusions.push([x, y, Math.min(left + width, clip[0] + clip[2]) - x,
-                Math.min(top + height, clip[1] + clip[3]) - y]);
+            const w = Math.min(left + width, clip[0] + clip[2]) - x;
+            const h = Math.min(top + height, clip[1] + clip[3]) - y;
+            if (w <= 0 || h <= 0) continue;
+            if (exclusions.length === 8) return null;
+            exclusions.push([x, y, w, h]);
         }
     }
     return [...image, ...clip, ...exclusions.flat()];
@@ -215,11 +217,13 @@ export class VideoSink {
      * blocksSparse(frame): this stream still owes an update needed by the capture
      * onError(reason):  the decoder failed; the sink is unusable afterwards
      */
-    constructor({ target, view, width, height, stripes, waitForFullPicture, beforeReveal, onFirstFrame, onFirstPicture,
+    constructor({ target, view, width, height, stripes, waitForFullPicture, beforeReveal, onDpiChange, onFirstFrame, onFirstPicture,
                   onError, blocksSparse, allowNativeAvc = true, preparedHevc = null, allowNativePresentation = true }) {
         this._target = target;
         this._view = view || (() => null);
         this._viewKey = '';
+        this._dpr = window.devicePixelRatio;
+        this._onDpiChange = onDpiChange;
         this._waitForFullPicture = waitForFullPicture;
         this._beforeReveal = beforeReveal;
         this._onFirstFrame = onFirstFrame || (() => {});
@@ -293,13 +297,19 @@ export class VideoSink {
     }
 
     _currentViewKey() {
+        const dpr = window.devicePixelRatio;
         const v = this._view();
-        return v ? [v.x, v.y, v.w, v.h, v.fbWidth, v.fbHeight, v.scale, v.left, v.top].join() : '';
+        return v ? [dpr, v.x, v.y, v.w, v.h, v.fbWidth, v.fbHeight, v.scale, v.left, v.top].join() : String(dpr);
     }
 
     // Keep the picture exactly where noVNC would draw the same pixels.
     _align() {
         const t = this._target;
+        const dpr = window.devicePixelRatio;
+        if (this._dpr !== dpr) {
+            this._dpr = dpr;
+            this._onDpiChange?.(dpr);
+        }
         this._viewKey = this._currentViewKey();
         const g = overlayGeometry(targetBox(t, this._canvas.offsetParent), this._view());
         const c = g.clip;

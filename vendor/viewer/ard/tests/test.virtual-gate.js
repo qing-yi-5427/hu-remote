@@ -90,6 +90,17 @@ function resizingClient(t) {
     return {...h, original, settle(presented) { rfb._ardHp.busy = false; rfb._ardHpOnResizeDone(presented); }};
 }
 
+it('refreshes the displayed fit and schedules viewport follow once per DPI change across sinks', t => {
+    const {rfb} = resizingClient(t);
+    const events = [];
+    const original = window.dispatchEvent;
+    window.dispatchEvent = event => events.push(event.type);
+    t.after(() => { if (original) window.dispatchEvent = original; else delete window.dispatchEvent; });
+    rfb._updateScale = () => events.push('fit');
+    for (const dpr of [1.25, 1.25, 1.75, 1.75, 1.5]) rfb._ardHpDpiChanged(dpr);
+    deepStrictEqual(events, ['fit','ardviewportdpi','fit','ardviewportdpi','fit','ardviewportdpi']);
+});
+
 it('keeps old-picture pointer and wheel locked until the new native surface is visible', t => {
     const {rfb, sent, settle} = resizingClient(t);
     const pointer = () => sent.filter(bytes => bytes[0] === 0x05);

@@ -1756,6 +1756,14 @@ RFB.prototype._updateScale = function () {
     this._canvas.style.marginTop = fit?.top == null ? 'auto' : fit.top + 'px';
 };
 
+RFB.prototype._ardHpDpiChanged = function (dpr) {
+    // Reports can come from both the held and replacement video sinks.
+    if (this._ardHpLayoutDpr === dpr) return;
+    this._ardHpLayoutDpr = dpr;
+    if (this._ardHpPresentedSize) this._updateScale();
+    window.dispatchEvent(new Event('ardviewportdpi'));
+};
+
 // The display route uses virtual-display negotiation. Only a successful
 // command 2 grant confirms virtual login, independently of media requests.
 RFB.prototype.ardOnVirtualDisplay = function () {
@@ -1809,6 +1817,7 @@ RFB.prototype._ardHpStart = function () {
             allowNativePresentation,
             view: () => this._ardHpView(),
             beforeReveal: () => this._ardHpReveal(opts.width, opts.height),
+            onDpiChange: dpr => this._ardHpDpiChanged(dpr),
         }),
         audioMuted: !!this._ardAudioMuted,
         // Loaded only when wanted: it brings a WebAssembly decoder with it.

@@ -304,14 +304,8 @@
             new ResizeObserver(ardFollowSchedule).observe(ardViewport);
         }
         window.addEventListener('resize', ardFollowSchedule);
+        window.addEventListener('ardviewportdpi', ardFollowSchedule);
         document.addEventListener('visibilitychange', ardFollowSchedule);
-        // Moving between monitors can change DPI without resizing the CSS
-        // viewport. Re-arm the query at each new ratio.
-        function ardWatchDpi() {
-            const query = window.matchMedia?.(`(resolution: ${window.devicePixelRatio}dppx)`);
-            query?.addEventListener('change', () => { ardWatchDpi(); ardFollowSchedule(); }, { once: true });
-        }
-        ardWatchDpi();
 
         // ardHpAudio: false leaves the Mac's sound unplayed
         const ardHpAudio = getParamCI('ardHpAudio') !== 'false';
