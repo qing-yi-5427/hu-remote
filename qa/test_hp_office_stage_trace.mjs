@@ -170,17 +170,24 @@ test('stops on a change of attached sink while forwarding the triggering call', 
     assert.equal(sink._paint, Sink.prototype._paint);
 });
 
-test('auto-unloads at the deadline and leaves a later replacement method intact', async () => {
+test('auto-unloads at the deadline and leaves a later replacement method intact', t => {
     const sink = new Sink();
+    let now = 100;
+    t.mock.method(performance, 'now', () => now);
+    t.mock.timers.enable({apis:['setTimeout']});
     const trace = traceOfficeSink(sink, () => true, extendSeq, {durationMs:5});
     const later = () => 'later';
     sink.push = later;
-    await new Promise(resolve => setTimeout(resolve, 15));
+    now += 4;
+    t.mock.timers.tick(4);
+    assert.notEqual(sink._paint, Sink.prototype._paint);
+    now++;
+    t.mock.timers.tick(1);
+    assert.equal(sink._paint, Sink.prototype._paint);
     const result = trace.finish();
     assert.equal(result.stopReason, 'deadline');
     assert.equal(result.endedAtMs, result.deadlineMs);
     assert.equal(sink.push, later);
-    assert.equal(sink._paint, Sink.prototype._paint);
     assert.throws(() => traceOfficeSink(sink, () => true, extendSeq, {durationMs:75_001}), /duration/);
 });
 

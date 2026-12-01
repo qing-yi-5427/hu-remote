@@ -674,13 +674,21 @@ describe('High Performance session', () => {
         strictEqual(session.state, 'waiting');
     });
 
-    it('fails on an answer it cannot read', async () => {
-        create();
+    it('fails on an answer it cannot read', {timeout:10_000}, async () => {
+        const offered = Promise.withResolvers();
+        const answered = Promise.withResolvers();
+        create({
+            sendOffer: offered.resolve,
+            onState(state, reason) {
+                states.push(reason ? state + ':' + reason : state);
+                if (state !== 'offering') answered.resolve();
+            },
+        });
         ws.open();
         session.handleMessage1(message1());
-        await settle();
+        await offered.promise;
         session.handleAnswer(new Uint8Array([0, 30, ...new Array(30).fill(7)]));
-        await until(() => session.state === 'failed', 'the failure');
+        await answered.promise;
         deepStrictEqual(states, ['offering', 'failed:bad-answer']);
     });
 
@@ -1016,14 +1024,20 @@ describe('High Performance session', () => {
         deepStrictEqual(kinds, { rctl: 20, videoReport: 1, audioReport: 1 });
     });
 
-    it('sends only the feedback it is told to', async () => {
+    it('sends only the feedback it is told to', {timeout:10_000}, async (t) => {
         const keys = await negotiate({ feedback: { reports: false, acks: false, rateControl: false } });
         const videoIn = await createContext(keys.video.fromServer.key, keys.video.fromServer.salt);
+        const received = Promise.withResolvers();
+        const push = sinks[0].push;
+        t.mock.method(sinks[0], 'push', function (picture) {
+            push.call(this, picture);
+            received.resolve();
+        });
         ws.deliver(CHANNEL_VIDEO, await videoIn.protectRtp(keyPicturePacket({ stripe: 0, seq: 1, don: 9, frame: 1 })));
-        await settle();
+        await received.promise;
         sinks[0].opts.onFirstFrame();
         mock.timers.tick(1200);
-        await settle();
+        await Promise.all(session._sendChain);
         strictEqual(sinks[0].pictures.length, 1);
         strictEqual(ws.sent.length, 0);
     });
