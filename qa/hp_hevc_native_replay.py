@@ -10,6 +10,7 @@ import tempfile
 from time import perf_counter_ns
 
 from app_executable import app_executable
+from hevc_color_reference import compare_colors
 from hp_hevc_replay import generate, measure_replay
 from hp_replay import workbench
 from legacy_session import wait_for
@@ -83,6 +84,13 @@ def run_case(exe, probe, profile, clip, packets, seconds, native_gpu, prepare_na
                 chunk = json.dumps(b64encode(part).decode('ascii'))
                 dev.js(f'window.qaReplayBytes.push(Uint8Array.from(atob({chunk}),ch=>ch.charCodeAt(0))); true')
         program = Path(__file__).with_suffix('.js').read_text(encoding='utf-8')
+        marker = 'return {viewport,dpr:devicePixelRatio,wide,prepareMs,'
+        if program.count(marker) != 1:
+            raise RuntimeError('Could not install the synthetic drawing-buffer diagnostic')
+        program = program.replace(marker, """const gl=sink._planar?._gl;
+            const webglTarget=gl?{colorSpace:gl.drawingBufferColorSpace,
+                rgbBits:[gl.RED_BITS,gl.GREEN_BITS,gl.BLUE_BITS].map(kind=>gl.getParameter(kind))}:null;
+            return {viewport,dpr:devicePixelRatio,wide,prepareMs,webglTarget,""")
         captures = seconds * 60
         options = {'packets': packets, 'captures': captures, 'nativeGpu': native_gpu, 'prepareNative': prepare_native,
                    'heartbeatRates': heartbeat_rates}
@@ -152,26 +160,44 @@ def run_case(exe, probe, profile, clip, packets, seconds, native_gpu, prepare_na
             'windowProbeError': err.strip()[:180] if not capture else None}
 
 
-def compare_colors(first, second):
-    if not first['window'] or not second['window'] or first['captureFormat'] != second['captureFormat']:
-        return None
-    a, b = (case['window']['syntheticChromaRgb'] for case in (first, second))
-    return {'format': first['captureFormat'], 'tolerance': .08 if first['captureFormat'] == 'FP16 scRGB' else 4,
-            'largestChannelDifference': max(abs(i - j) for row_a, row_b in zip(a, b)
-                                            for pixel_a, pixel_b in zip(row_a, row_b) for i, j in zip(pixel_a, pixel_b))}
+def file_hash(path):
+    with path.open('rb') as binary:
+        return hashlib.file_digest(binary, 'sha256').hexdigest()
+
+
+def analyze_capture(path, output, native_source):
+    captured = json.loads(path.read_text(encoding='utf-8'))
+    with tempfile.TemporaryDirectory(prefix='hu-native-hevc-ref-') as folder:
+        clip = Path(folder) / 'synthetic.hevc'
+        _, stream = generate(clip, captured['seconds'], 60)
+        digest = file_hash(clip)
+        if digest != captured['syntheticHevcSha256'] or stream != captured['stream']:
+            raise RuntimeError('The regenerated synthetic HEVC input did not match the measured stream')
+        result = compare_colors(captured['shared'], captured['native'], clip, stream, native_source)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    result.update(buildSha256=captured['buildSha256'], syntheticHevcSha256=digest)
+    output.write_text(json.dumps(result, indent=2)+'\n', encoding='utf-8')
+    print(json.dumps(result))
+    return int(result['status'] != 'measured')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--exe', type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--exe', type=Path)
+    mode.add_argument('--analyze-capture', type=Path, help='Analyze an existing synthetic replay offline')
     parser.add_argument('--probe', type=Path, default=Path('target/present-probe/release/hu-present-probe.exe'))
     parser.add_argument('--seconds', type=int, default=8, choices=range(3, 13), metavar='3–12')
     parser.add_argument('--prepare-native', action='store_true', help='Use the packaged GPU route warmup with exact synthetic geometry')
     parser.add_argument('--capture-format', choices=['auto', 'fp16', 'bgra8'], default='auto')
+    parser.add_argument('--native-source', choices=['extended','bounded'], default='extended',
+                        help='Expected source RGB behavior of the tested native renderer')
     parser.add_argument('--heartbeat', action='store_true',
                         help='Measure 0, 4, 10 and 60 Hz WebView paint in one native window, three seconds per phase')
     parser.add_argument('--report', type=Path, required=True)
     args = parser.parse_args()
+    if args.analyze_capture:
+        return analyze_capture(args.analyze_capture, args.report, args.native_source)
     exe = app_executable(args.exe)
     probe = args.probe.resolve(strict=True)
     heartbeat_rates = (0, 4, 10, 60) if args.heartbeat else ()
@@ -196,15 +222,20 @@ def main():
                                         gpu, prepare_native, args.capture_format, heartbeat_rates)
             except (OSError, RuntimeError) as error:
                 report[name] = {'failure': str(error)}
+        if not args.heartbeat:
+            print('Windows capture finished. Comparing the verified sample IDs to software HEVC.', flush=True)
+            report['colorComparison'] = compare_colors(report['shared'], report['native'], clip, report['stream'],
+                                                       args.native_source)
     cases = [report[name] for name, _ in modes]
     if args.heartbeat:
         report['passed'] = bool(report['native'].get('rendererAndControlsPassed') and report['native'].get('windowEventTelemetryAvailable') and
                                 len(report['native'].get('heartbeatSummary', [])) == len(heartbeat_rates))
     else:
-        report['colorComparison'] = colors = compare_colors(*cases) if all('window' in case for case in cases) else None
-        report['passed'] = all(case.get('rendererAndControlsPassed') and case.get('verifiedWindowPixels') and
-                               case.get('allSourceCapturesCommitted') for case in cases) and bool(
-                                   colors and colors['largestChannelDifference'] <= colors['tolerance'])
+        colors = report['colorComparison']
+        report['rendererChecksPassed'] = all(case.get('rendererAndControlsPassed') and case.get('verifiedWindowPixels') and
+                                             case.get('allSourceCapturesCommitted') for case in cases)
+        report['colorComparisonAvailable'] = colors['status'] == 'measured'
+        report['passed'] = report['rendererChecksPassed'] and colors.get('acceptancePass', False)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     for (name, _), case in zip(modes, cases):

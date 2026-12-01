@@ -430,10 +430,20 @@ impl Reader {
                 .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
         }
         let words = std::array::from_fn(|stripe| self.word(&mapped, stripe, 20, 32, 13, 400.0));
-        let colors = read_color.then(|| {
-            std::array::from_fn(|stripe| {
+        let colors = read_color.then(|| SyntheticColors {
+            comb: std::array::from_fn(|stripe| {
                 std::array::from_fn(|x| self.pixel(&mapped, stripe + 4, x))
-            })
+            }),
+            black: std::array::from_fn(|stripe| self.pixel(&mapped, stripe, 4)),
+            white: std::array::from_fn(|stripe| {
+                (words[stripe] != 0).then(|| {
+                    self.pixel(
+                        &mapped,
+                        stripe,
+                        20 + 32 * words[stripe].trailing_zeros() as usize,
+                    )
+                })
+            }),
         });
         unsafe { self.ctx.Unmap(&self.staging, 0) };
         Ok(SyntheticSample { words, colors })
@@ -495,9 +505,15 @@ fn half(bits: u16) -> f32 {
 
 type ChromaComb = [[[f32; 3]; 16]; 4];
 
+struct SyntheticColors {
+    comb: ChromaComb,
+    black: [[f32; 3]; 4],
+    white: [Option<[f32; 3]>; 4],
+}
+
 struct SyntheticSample {
     words: [u16; 4],
-    colors: Option<ChromaComb>,
+    colors: Option<SyntheticColors>,
 }
 
 fn synthetic_window(reader: &Reader, seconds: u64, captures: u16) -> Result<()> {
@@ -508,6 +524,8 @@ fn synthetic_window(reader: &Reader, seconds: u64, captures: u16) -> Result<()> 
     let end = Duration::from_secs(seconds);
     let mut first = None::<Instant>;
     let mut color = None;
+    let mut colors_by_id = std::collections::BTreeMap::new();
+    let color_limit = 64;
     let mut captured = 0u32;
     let mut marker_matches = 0u32;
     let mut comb_matches = 0u32;
@@ -537,12 +555,13 @@ fn synthetic_window(reader: &Reader, seconds: u64, captures: u16) -> Result<()> 
         window_events.push(tick);
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         let resource = unsafe { access.GetInterface::<IDXGIResource>()? };
-        let SyntheticSample { words, colors } = reader.read_synthetic(resource, color.is_none())?;
+        let SyntheticSample { words, colors } =
+            reader.read_synthetic(resource, colors_by_id.len() < color_limit)?;
         captured += 1;
         let source = words[0] / 4;
         let complete = words[0] % 4 == 0 && words == std::array::from_fn(|i| 4 * source + i as u16);
         if let Some(sample) = colors {
-            let comb = sample.iter().all(|row| {
+            let comb = sample.comb.iter().all(|row| {
                 row.windows(2).all(|pair| {
                     pair[0]
                         .into_iter()
@@ -552,10 +571,15 @@ fn synthetic_window(reader: &Reader, seconds: u64, captures: u16) -> Result<()> 
             });
             marker_matches += u32::from(complete && source < captures);
             comb_matches += u32::from(comb);
-            if !comb || !complete || source >= captures {
+            if color.is_none() && (!comb || !complete || source >= captures) {
                 continue;
             }
-            color = Some(sample);
+            if complete && source < captures {
+                color.get_or_insert(sample.comb);
+                colors_by_id.entry(source).or_insert_with(|| json!({
+                    "chromaGuard":comb,"comb":sample.comb,"black":sample.black,"white":sample.white
+                }));
+            }
         }
         let t = *first.get_or_insert_with(Instant::now);
         seen += 1;
@@ -584,7 +608,8 @@ fn synthetic_window(reader: &Reader, seconds: u64, captures: u16) -> Result<()> 
         "{}",
         json!({"probeAuthenticated":true,"seconds":first.unwrap().elapsed().as_secs_f64(),"windowSamples":seen,"totalWindowSamples":captured,
         "mixedStripeSamples":mixed,"outOfRangeSamples":other,"visibleCaptures":timestamps,
-        "syntheticChromaRgb":color,"observedWindowEvents":window_events})
+        "syntheticChromaRgb":color,"syntheticColorsBySourceId":colors_by_id,
+        "observedWindowEvents":window_events})
     );
     Ok(())
 }

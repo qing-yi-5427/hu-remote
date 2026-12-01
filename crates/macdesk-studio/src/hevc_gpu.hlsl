@@ -50,7 +50,13 @@ float4 color(float4 position : SV_Position) : SV_Target {
     float r = y + (2.0 - 2.0 * kr) * v;
     float b = y + (2.0 - 2.0 * kb) * u;
     float g = (y - kr * r - kb * b) / kg;
-    float3 rgb = toLinear(float3(r, g, b));
+    float3 source = float3(r, g, b);
+    if (linearOutput != 0 && primaries == 12 && transferId == 13 && matrixId == 1 && fullRange != 0) {
+        // The 8-bit Apple SDR desktop is bounded in encoded Display P3.
+        // Filter codec overshoot in that gamut before entering linear scRGB.
+        source = saturate(source);
+    }
+    float3 rgb = toLinear(source);
     if (primaries == 12) {
         // Display P3 (D65) in linear sRGB coordinates.
         rgb = mul(float3x3(1.22494, -0.22494, 0.0,

@@ -1264,7 +1264,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a local Direct3D hardware device"]
-    fn shader_keeps_display_p3_primaries_outside_srgb_in_real_fp16_texture() {
+    fn shader_bounds_sdr_source_p3_before_retaining_wide_scrgb_in_real_fp16_texture() {
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 
         fn half(value: u16) -> f32 {
@@ -1297,11 +1297,11 @@ mod tests {
             let (device, context) = (device.unwrap(), context.unwrap());
             let (mut source, mut view, mut target, mut target_view, mut staging) =
                 (None, None, None, None, None);
-            // Full-range BT.709 matrix values representing approximately
-            // encoded Display-P3 red and cyan, plus a neutral mid-gray.
-            let bytes = [54_u8, 201, 128, 99, 157, 128, 255, 1, 128];
+            // Full-range BT.709 matrix values for Display-P3 red, cyan,
+            // neutral gray and an actual decoded comb sample with B'=1.04829.
+            let bytes = [54_u8, 201, 128, 130, 99, 157, 128, 202, 255, 1, 128, 53];
             let atlas = D3D11_TEXTURE2D_DESC {
-                Width: 3,
+                Width: 4,
                 Height: 3,
                 MipLevels: 1,
                 ArraySize: 2,
@@ -1316,8 +1316,8 @@ mod tests {
             };
             let source_data = [D3D11_SUBRESOURCE_DATA {
                 pSysMem: bytes.as_ptr().cast(),
-                SysMemPitch: 3,
-                SysMemSlicePitch: 9,
+                SysMemPitch: 4,
+                SysMemSlicePitch: 12,
             }; 2];
             device
                 .CreateTexture2D(&atlas, Some(source_data.as_ptr()), Some(&mut source))
@@ -1350,7 +1350,7 @@ mod tests {
                     Some(&mut staging),
                 )
                 .unwrap();
-            let buffer = install_shader(&device, &context, 3, 1).unwrap();
+            let buffer = install_shader(&device, &context, 4, 1).unwrap();
             let constants = [
                 1,
                 1,
@@ -1358,7 +1358,7 @@ mod tests {
                 12,
                 13,
                 1,
-                1.0_f32.to_bits(),
+                3.25_f32.to_bits(),
                 0,
                 0,
                 0,
@@ -1383,21 +1383,22 @@ mod tests {
             context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .unwrap();
-            assert!(mapped.RowPitch >= 24 && !mapped.pData.is_null());
-            let pixels: Vec<_> = slice::from_raw_parts(mapped.pData.cast::<u16>(), 12)
+            assert!(mapped.RowPitch >= 32 && !mapped.pData.is_null());
+            let pixels: Vec<_> = slice::from_raw_parts(mapped.pData.cast::<u16>(), 16)
                 .iter()
                 .map(|&value| half(value))
                 .collect();
             context.Unmap(&staging, 0);
-            println!("linear scRGB FP16 (Display-P3 red, cyan, neutral): {pixels:?}");
-            // Independent ideal Display-P3 red/cyan converted to linear
-            // sRGB. 8-bit coded YUV introduces a small quantization error.
+            println!("scRGB FP16 at 3.25 white (P3 red, cyan, gray, decoded comb): {pixels:?}");
+            // Independent software YUV→bounded P3→scRGB conversion at the
+            // test display's 260-nit SDR white. The last sample's extended
+            // model would give blue 3.8945; bounded source gives 3.4902.
             for (actual, expected) in pixels.into_iter().zip([
-                1.22494, -0.04206, -0.01964, 1.0, -0.22494, 1.04206, 1.01964, 1.0, 0.21586,
-                0.21586, 0.21586, 1.0,
+                3.94531, -0.13550, -0.06305, 1.0, -0.72998, 3.38672, 3.30859, 1.0, 0.70166,
+                0.70166, 0.70166, 1.0, -0.21252, 1.05176, 3.49023, 1.0,
             ]) {
                 assert!(
-                    (actual - expected).abs() < 0.018,
+                    (actual - expected).abs() < 0.003,
                     "{actual} versus {expected}"
                 );
             }

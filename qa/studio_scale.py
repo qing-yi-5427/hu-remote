@@ -11,7 +11,7 @@ import time
 
 import win32gui
 from legacy_session import wait_for
-from mac_fixture import credential_file, mac_native_fixture, saved_mac
+from mac_fixture import credential_file, fixture_display_id, mac_native_fixture, saved_mac
 from single_file_smoke import native_window
 from small_text import CROP_HEIGHT, CROP_WIDTH, FONT_SIZES, metrics, reference_crop
 from studio_display import snapshot, studio_release_hash, viewer, window_handle
@@ -20,13 +20,20 @@ from studio_display import snapshot, studio_release_hash, viewer, window_handle
 TRACE = """(async () => {
     const {default:ui}=await import('./noVNC/app/ui.js');
     const r=ui.rfb, box=document.getElementById('noVNC_container');
+    const originalSession=r._ardHp;
     const timeline={sample:null, now:()=>performance.now(), state:()=>{
         const s=r._ardHp, canvas=r._canvas, rect=canvas.getBoundingClientRect();
+        const sink=s?._sink, layout=sink?.stats?.nativeLayout, transport=sink?._decoder?.transportStats;
         return {css:[box.clientWidth,box.clientHeight],windowCss:[innerWidth,innerHeight],dpr:devicePixelRatio,
             screenCss:[screen.width,screen.height],
             fb:[r._fbWidth,r._fbHeight],media:s?.video ? [s.video.width,s.video.height] : null,
             canvas:[rect.left,rect.top,rect.width,rect.height].map(x=>+x.toFixed(2)),
             displayModes:r._ardDisplays?.map(({w,h,scale})=>({width:w,height:h,scale}))??[],
+            renderer:sink?.stats?.renderer??null, codec:s?.video?.codec??null, commits:sink?.stats?.commits??0,
+            decodedStripeSizes:sink?.stats?.stripeSizes??null, nativeVisible:transport?.gpuVisible??null,
+            nativePlacement:layout?.acknowledgement??null, nativeClip:layout?.latest?.rect??null,
+            nativeFirstVisible:layout?.firstVisibleAcknowledgement??null, nativePictureConfirmed:sink?._fullShown??false,
+            sameSession:ui.rfb===r && r._ardHp===originalSession, virtual:r.ardOnVirtualDisplay?.()===true,
             state:s?.state??null,encrypted:!!r._ardEncryptionEnabled,connected:!!ui.connected};
     }};
     function time() { return Math.round((timeline.now()-timeline.sample.start)*10)/10; }
@@ -290,6 +297,82 @@ def dimensions(executable, mode, density):
                 sample['localPointer'] = local_pointer(dev)
             result['emulatedDpr'].append(sample)
         return result
+
+
+def native_visible(state):
+    return (state['renderer'] == 'D3D11 I444' and state['codec'] == 'hevc' and state['nativeVisible'] is True and
+            state['nativePictureConfirmed'] and state['nativeFirstVisible'] and state['nativePlacement']['current'] and
+            state['nativePlacement']['visible'] and state['nativeClip'] and state['state'] == 'streaming' and
+            state['encrypted'] and state['connected'] and state['virtual'] and state['sameSession'])
+
+
+def native_resize_fixture(dev, state, result):
+    extent = state['media']
+    with mac_native_fixture(lifetime=24, workload='scale-probe', dev=dev) as fixture:
+        wait_for(fixture.text_focus, 5, 'The disposable Mac window did not become the active key window')
+        display = fixture.scale_screen()
+        fixture_pixels = [round(n*display['backingScale']) for n in display['logicalPoints']]
+        if fixture_pixels != extent:
+            raise RuntimeError('AppKit display size did not match the negotiated media; no click sent')
+        result.update(display=display, backingPixels=fixture_pixels, isolationAudit=fixture.audit,
+                      initialGeometry=fixture.geometry())
+        def settled_geometry():
+            geometry = fixture.geometry()
+            return geometry if [geometry['width'], geometry['height']] == display['logicalPoints'] else None
+
+        geometry = wait_for(settled_geometry, 2,
+                            'The AppKit window did not settle over the full audited virtual display; no click sent')
+        before = fixture.input_state()
+        current = dev.js('scaleTrace.state()')
+        guards = {'sameVirtualDisplay':fixture_display_id(dev) == fixture.audit['targetDisplay'],
+                  'onScreen':geometry['onScreen'] == 1, 'activeSpace':bool(geometry['activeSpace']),
+                  'notExplicitlyLocked':geometry['sessionLocked'] != 1, 'keyWindow':bool(before['focused']),
+                  'focusedAppKitFixture':fixture.text_focus(), 'nativeStillVisible':bool(native_visible(current)),
+                  'mediaUnchanged':current['media'] == extent,
+                  'fullLogicalWindow':[geometry['width'], geometry['height']] == display['logicalPoints']}
+        result.update(geometry=geometry, inputGuards=guards, viewport=current)
+        if not all(guards.values()):
+            raise RuntimeError('The visible native viewport and guarded virtual input window did not agree; no click sent')
+        point = [round(extent[0]*.42), round(extent[1]*.48)]
+        css = nominal_point(dev, extent, point, True)
+        # Also verify the local hit belongs to the disposable viewer's RFB
+        # canvas. Native output has no DOM pixels; the AppKit count is the
+        # independent input receipt.
+        if not dev.js(f"(()=>{{const p={json.dumps(css)};return document.elementFromPoint(...p)===document.querySelector('#noVNC_container canvas')}})()"):
+            raise RuntimeError('Local controls cover the guarded point; no click sent')
+        click(dev, css)
+        after = wait_for(lambda: (s if (s := fixture.input_state())['clicks'] == before['clicks']+1 else None),
+                         3, 'No AppKit input receipt after the guarded click')
+        updates = wait_for(lambda: (s if (s := dev.js('scaleTrace.state()'))['commits']>current['commits'] else None),
+                           3, 'The native presenter did not commit an update after the guarded click')
+        received = [after['x'],after['y']]
+        result['input'] = {'requested':point,'received':received,'maxErrorPixels':max(abs(a-b) for a,b in zip(point,received)),
+                           'nativeCommitsAfterInput':updates['commits']-current['commits']}
+
+
+def native_resize_follow_window(executable, density, result):
+    with viewer('highperf', density, control=True, mute_audio=True, executable=executable, native_gpu=True) as (dev, pid):
+        wait_for(lambda: snapshot(dev)['streaming'], 25, 'The encrypted virtual display did not start')
+        dev.js(TRACE)
+        hwnd, rect, dpi = window(dev, pid)
+        if dpi != 144:
+            raise RuntimeError('The window is not on the actual 150% DPI Windows display')
+        result['before'] = wait_for(lambda: (s if native_visible(s := dev.js('scaleTrace.state()')) else None), 8,
+                                    'Native D3D placement did not become visible before resize')
+        result['beforeFixture'] = {}
+        try:
+            native_resize_fixture(dev, result['before'], result['beforeFixture'])
+        except RuntimeError as error:
+            result['beforeFixture']['error'] = str(error)
+        result['nativeResize'] = trace(dev, pid, lambda: resize_window(hwnd, rect), 2.3)
+        result['after'] = wait_for(lambda: (s if native_visible(s := dev.js('scaleTrace.state()')) and
+                                   s['media'] != result['before']['media'] else None),
+                                   12, 'The resized native D3D placement did not become visible at the new media size')
+        result['afterFixture'] = {}
+        try:
+            native_resize_fixture(dev, result['after'], result['afterFixture'])
+        except RuntimeError as error:
+            result['afterFixture']['error'] = str(error)
 
 
 def resize_minimize_restore(executable, density):
@@ -567,7 +650,21 @@ def default_probe(executable, density, logical_text=False, gestures=False):
 def verify_report(report):
     mode = report['mode']
     checks = report.get('checks', {})
-    if mode == 'default-probe':
+    if report.get('nativeGpu'):
+        if report.get('failure'):
+            return {'pass':False,'checks':{'nativeResizeCompleted':False}}
+        first, last = checks['before'], checks['after']
+        fixtures = [checks['beforeFixture'], checks['afterFixture']]
+        results = {
+            'sameEncryptedNativeSessionAndVisibleAcks':all(native_visible(state) for state in (first,last)),
+            'windowAndMediaChangedAtReal150Percent':checks['nativeResize']['nativeWindowDpi'] == [144,144] and
+                all(state['dpr'] == 1.5 for state in (first,last)) and first['css'] != last['css'] and first['media'] != last['media'],
+            'actualMacBackingPixelsMatchBothMediaSizes': all(state['media'] == fixture.get('backingPixels') and
+                verified_density(state,report['density'],state['dpr']) for state,fixture in zip((first,last),fixtures)),
+            'bothGuardedAppKitClicksAccurate':all(fixture.get('input',{}).get('maxErrorPixels',float('inf')) <= 3 for fixture in fixtures),
+            'presentedUpdatesAfterResize':checks['nativeResize']['updates'] > 0 and last['commits'] > 0,
+        }
+    elif mode == 'default-probe':
         state, display = checks['viewer'], checks['display']
         results = {
             'encryptedStream': state['encrypted'] and state['connected'] and state['state'] == 'streaming',
@@ -656,13 +753,24 @@ def main():
     parser.add_argument('--logical-text', action='store_true', help='Use equal Mac logical font sizes and read the composed Windows tile')
     parser.add_argument('--gestures', action='store_true', help='Verify guarded drag and wheel coordinates in the default probe')
     parser.add_argument('--verify', action='store_true', help='Exit nonzero if an observed acceptance check fails')
+    parser.add_argument('--native-gpu', action='store_true', help='Use native D3D for the guarded real 150%% window-resize check')
     options = parser.parse_args()
+    if options.native_gpu and options.mode != 'highperf':
+        parser.error('--native-gpu requires --mode highperf')
     c.windll.user32.SetProcessDpiAwarenessContext(c.c_void_p(-4))
     report = {'buildSha256':studio_release_hash(options.exe), 'mode':options.mode,'density':options.density,
               'monitors':[{'bounds':bounds,'dpi':dpi} for _,bounds,dpi in monitors()],
               'systemClipboardsUsed':False,'resolutionChangeSource':'Win32 SetWindowPos',
               'dprSimulation':'WebView2 CDP device scale at unchanged CSS window extent'}
-    if options.mode == 'input':
+    if options.native_gpu:
+        report['nativeGpu'] = True
+        report['dprSimulation'] = None
+        report['checks'] = {}
+        try:
+            native_resize_follow_window(options.exe, options.density, report['checks'])
+        except RuntimeError as error:
+            report['failure'] = str(error)
+    elif options.mode == 'input':
         report['samples'] = input_echo(options.exe)
     elif options.mode == 'default-probe':
         report['checks'] = default_probe(options.exe, options.density, options.logical_text, options.gestures)
