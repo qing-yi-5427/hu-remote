@@ -40,14 +40,17 @@ def generate(path, seconds):
 
 
 @contextmanager
-def workbench(exe, profile, *, with_pid=False):
+def workbench(exe, profile, *, with_pid=False, native_gpu=False):
     with socket.socket() as reserve:
         reserve.bind(('127.0.0.1',0))
         port = reserve.getsockname()[1]
     env = {**os.environ, 'LOCALAPPDATA':str(profile), 'WEBVIEW2_USER_DATA_FOLDER':str(profile/'webview'),
            'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS':f'--remote-debugging-port={port} --remote-debugging-address=127.0.0.1 --mute-audio'}
-    child = subprocess.Popen([*studio_command(exe),'--host','127.0.0.1','--port','9',
-                              '--autostart','0','--clipboard','0','--view-only','1'], env=env)
+    arguments = [*studio_command(exe), '--host', '127.0.0.1', '--port', '9',
+                 '--autostart', '0', '--clipboard', '0', '--view-only', '1']
+    if native_gpu:
+        arguments.extend(('--native-gpu', '1'))
+    child = subprocess.Popen(arguments, env=env)
     try:
         address = wait_for(lambda: viewer_endpoint(port,'start.html'), 15, 'The isolated packaged workbench did not open')
         with connect(address,proxy=None) as ws:

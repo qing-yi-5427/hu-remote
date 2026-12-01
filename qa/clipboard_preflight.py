@@ -19,8 +19,7 @@ class SessionInfo(c.Structure):
     _fields_ = [("level", w.DWORD), ("data", LevelData)]
 
 
-def check():
-    user = c.WinDLL("user32", use_last_error=True)
+def session_state():
     wts = c.WinDLL("wtsapi32", use_last_error=True)
     ptr, length = c.c_void_p(), w.DWORD()
     state = "unknown"
@@ -32,6 +31,12 @@ def check():
                     state = {0: "locked", 1: "unlocked"}.get(info.data.level1.flags, "unknown")
         finally:
             wts.WTSFreeMemory(ptr)
+    return state
+
+
+def check():
+    state = session_state()
+    user = c.WinDLL("user32", use_last_error=True)
     opened = bool(user.OpenClipboard(None))
     error = 0 if opened else c.get_last_error()
     if opened:

@@ -122,12 +122,17 @@ def parse_fixture_audit(line, target, workload):
 
 
 @contextmanager
-def mac_native_fixture(lifetime=90, workload='pattern', *, dev, passive_front=False, display_link=False):
+def mac_native_fixture(lifetime=90, workload='pattern', *, dev, passive_front=False, display_link=False, seam_wide=False,
+                       office_guard=False, no_office_animation=False):
     if workload not in ('pattern', 'office', 'active-office', 'input', 'small-text', 'scale-probe', 'scale-probe-logical',
                         'seam-probe'):
         raise ValueError('Unknown AppKit fixture workload')
     if display_link and (workload != 'office' or not passive_front):
         raise ValueError('Display Link requires the verified passive office panel')
+    if seam_wide and (workload != 'seam-probe' or not passive_front):
+        raise ValueError('The wide-gamut column requires the verified passive seam panel')
+    if (office_guard or no_office_animation) and (workload != 'office' or not passive_front):
+        raise ValueError('Presentation diagnostics require the verified passive office panel')
     expected_display = fixture_display_id(dev)
     script = Path(__file__).with_name('visual_fixture.swift').read_bytes()
     source = b64encode(script)
@@ -138,6 +143,12 @@ def mac_native_fixture(lifetime=90, workload='pattern', *, dev, passive_front=Fa
         arguments += ' verified-passive-front'
     if display_link:
         arguments += ' display-link'
+    if seam_wide:
+        arguments += ' seam-wide-patch'
+    if office_guard:
+        arguments += ' office-presentation-guard'
+    if no_office_animation:
+        arguments += ' office-no-animation'
     command = f'''/usr/bin/xcode-select -p >/dev/null 2>&1 || exit 2
 folder=$(mktemp -d "${{TMPDIR:-/tmp}}/arp-visual.XXXXXX") || exit 1
 cleanup() {{ rm -f "$folder/fixture.swift"; rm -rf "$folder/module-cache"; rmdir "$folder" && printf 'ARP_FIXTURE_CLEANED\n'; }}
@@ -163,7 +174,14 @@ printf '%s' "$source" | /usr/bin/base64 -D > "$folder/fixture.swift" || exit 1
             raise RuntimeError('The native AppKit test window did not start')
         try:
             audit = parse_fixture_audit(process.stdout.readline().strip(), expected_display, workload)
-            fixture = AppKitFixture(process, audit, workload)
+            nonce = None
+            if office_guard:
+                line = process.stdout.readline().strip()
+                match = re.fullmatch(rb'ARP_OFFICE_PRESENTATION_GUARD ([0-9a-f]{8})', line)
+                if not match:
+                    raise RuntimeError('The AppKit fixture did not return its presentation guard')
+                nonce = match[1].decode('ascii')
+            fixture = AppKitFixture(process, audit, workload, nonce)
             fixture.read_geometry()
             yield fixture
         finally:
@@ -173,10 +191,11 @@ printf '%s' "$source" | /usr/bin/base64 -D > "$folder/fixture.swift" || exit 1
 
 
 class AppKitFixture:
-    def __init__(self, process, audit, workload):
+    def __init__(self, process, audit, workload, presentation_nonce=None):
         self.process = process
         self.audit = audit
         self.workload = workload
+        self.presentation_nonce = presentation_nonce
 
     def read_geometry(self):
         geometry = self.process.stdout.readline().decode('ascii').split()

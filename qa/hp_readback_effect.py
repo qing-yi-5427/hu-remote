@@ -23,10 +23,12 @@ INSTALL = """(async () => {
     let timer, animation, polls, matches, lastDraw, observedCommit, lastChange, gaps, trace, receive;
 
     function counters() {
+        const presented = sink._decoder?.nativePresentation
+            ? sink._fullShown && sink._gpuPlacementKey && sink._gpuPlacementKey !== 'hidden'
+            : getComputedStyle(source).visibility === 'visible';
         if (ui.rfb !== rfb || rfb._ardHp !== session || session._sink !== sink ||
             session.state !== 'streaming' || !ui.connected || !rfb._ardEncryptionEnabled ||
-            document.visibilityState !== 'visible' || !source.isConnected ||
-            getComputedStyle(source).visibility !== 'visible') throw Error('The session changed');
+            document.visibilityState !== 'visible' || !source.isConnected || !presented) throw Error('The session changed');
         const { decoded, submitted, dropped, stripeSets, commits, paintedRefreshes } = sink.stats;
         const {pictures, videoPackets, videoBytes, authFailures} = session.stats;
         return {timeMs: performance.now(), pictures, videoPackets, videoBytes, authFailures,
@@ -89,6 +91,7 @@ INSTALL = """(async () => {
     window.qaReadbackInterval = {
         fixtureRowsVisible,
         start(readback, tracePackets) {
+            if (readback && sink._decoder?.nativePresentation) throw Error('Native output requires window capture');
             const start = counters();
             polls = matches = lastDraw = 0;
             observedCommit = start.commits;
@@ -180,13 +183,14 @@ def observe_session(dev, report):
         const changes=[];
         const failures=[];
         const failed=VideoSink.prototype._decoderFailed;
-        VideoSink.prototype._decoderFailed=function(reason) {
+        VideoSink.prototype._decoderFailed=function(reason, ...details) {
             failures.push({timeMs:performance.now(), reason, decoder:this.stats.decoder, renderer:this.stats.renderer,
                 commits:this.stats.commits, submitted:this.stats.submitted, decoded:this.stats.decoded,
                 bufferedStripes:this._bufferedStripes, pending:this._decoder?.decodeQueueSize,
-                processing:this._decoder?.processingQueueSize, transport:this._decoder?.transportStats});
+                processing:this._decoder?.processingQueueSize, transport:this._decoder?.transportStats,
+                nativeLayout:this.stats.nativeLayout});
             if(failures.length>8) failures.shift();
-            return failed.call(this,reason);
+            return failed.call(this,reason,...details);
         };
         window.qaOfficeSessionState = () => {
             const r=ui.rfb;
@@ -204,7 +208,7 @@ def observe_session(dev, report):
             return {state:session?.state, failure:session?.failure, codecFallback:session?.stats.codecFallback,
                 mediaPictures:session?.stats.pictures,
                 decoder:sink?.stats.decoder, renderer:sink?.stats.renderer, transport:sink?._decoder?.transportStats,
-                decoded:sink?.stats.decoded, commits:sink?.stats.commits,
+                decoded:sink?.stats.decoded, commits:sink?.stats.commits, nativeLayout:sink?.stats.nativeLayout,
                 transitions:changes.slice(),sinkFailures:failures.slice()};
         };
         qaOfficeSessionState();

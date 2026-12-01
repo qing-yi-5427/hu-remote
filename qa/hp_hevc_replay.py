@@ -28,7 +28,7 @@ SOCKET_ONLY = """(() => {
 })()"""
 
 
-def measure_replay(dev, pid, expression, timeout):
+def measure_replay(dev, pid, expression, timeout, on_phase=None):
     # Capture two CDP binding markers instead of polling the live renderer.
     # The reading covers the timed dense workload and its short drain only.
     dev.call('Runtime.enable')
@@ -48,6 +48,8 @@ def measure_replay(dev, pid, expression, timeout):
             phase = params.get('payload')
             if phase in ('begin', 'end'):
                 samples[phase] = snapshot(pid)
+            elif on_phase:
+                on_phase(phase)
     response = event.get('result', {})
     if 'error' in event or 'exceptionDetails' in response:
         failure = response.get('exceptionDetails', {})

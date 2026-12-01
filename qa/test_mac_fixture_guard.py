@@ -95,6 +95,21 @@ class FixtureDisplayGuardTests(unittest.TestCase):
                     self.fail('An unavailable Display Link reached the fixture body')
             remote.assert_called_once()
 
+    def test_office_guard_arrives_with_placement_without_an_input_roundtrip(self):
+        process = Mock(stdin=BytesIO())
+        process.stdout = BytesIO(b'ARP_NATIVE_READY 3840 2160\nARP_NATIVE_AUDIT passive 77 77 0 0 0\n'
+                                 b'ARP_OFFICE_PRESENTATION_GUARD 8f01a2b3\n'
+                                 b'ARP_NATIVE_GEOMETRY 77 1 0 0 3840 2160 1 0 1\n')
+        process.communicate.return_value = (b'ARP_FIXTURE_CLEANED\n', b'')
+        with patch('mac_fixture.remote_fixture_process', return_value=nullcontext(process)) as remote:
+            with mac_native_fixture(lifetime=12, workload='office', passive_front=True, office_guard=True,
+                                    no_office_animation=True,
+                                    dev=Mock(**{'js.return_value':{'selected':77,'displays':[77]}})) as fixture:
+                self.assertEqual(fixture.presentation_nonce, '8f01a2b3')
+            self.assertIn('office 12 77 verified-passive-front office-presentation-guard office-no-animation',
+                          remote.call_args.args[0])
+            self.assertEqual(process.stdin.getvalue().count(b'\n'), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

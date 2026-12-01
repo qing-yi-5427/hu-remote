@@ -329,8 +329,10 @@ private final class VisualFixture: NSView {
     private let inputMode: Bool
     private let activeOffice: Bool
     private let seamProbe: Bool
+    private let seamWide: Bool
     private let seamTexture: CGImage?
     private var seamMotion = false
+    private let presentationNonce: UInt32?
     private let officeNonce = Int(UInt16.random(in: 1...UInt16.max))
     private var officeActions = 0, officeDraw = 0
     private var officeArmedUntil: CFTimeInterval = 0
@@ -482,13 +484,16 @@ private final class VisualFixture: NSView {
     ]
 
     init(frame: NSRect, ratio: CGFloat, office: OfficeWorkspace?, smallText: SmallTextTile?,
-         inputMode: Bool, activeOffice: Bool, seamProbe: Bool) {
+         inputMode: Bool, activeOffice: Bool, seamProbe: Bool, seamWide: Bool,
+         presentationGuard: Bool) {
         self.ratio = ratio
         self.office = office
         self.smallText = smallText
         self.inputMode = inputMode
         self.activeOffice = activeOffice
         self.seamProbe = seamProbe
+        self.seamWide = seamWide
+        presentationNonce = presentationGuard ? UInt32.random(in: UInt32.min...UInt32.max) : nil
         seamTexture = seamProbe ? Self.makeSeamTexture(width: 512, height: 1024) : nil
         let rows = CGMutablePath()
         let width = Int(frame.width * ratio), height = Int(frame.height * ratio)
@@ -547,6 +552,12 @@ private final class VisualFixture: NSView {
         fflush(stdout)
     }
 
+    func reportPresentationGuard() {
+        guard let presentationNonce else { return }
+        print("ARP_OFFICE_PRESENTATION_GUARD \(String(format: "%08x", presentationNonce))")
+        fflush(stdout)
+    }
+
     func reportTiming(displayLink: Bool, display: CGDirectDisplayID) {
         func seconds(_ value: CFTimeInterval?) -> Any {
             if let value, value.isFinite { return value }
@@ -579,6 +590,26 @@ private final class VisualFixture: NSView {
                             width: CGFloat(width) / ratio, height: CGFloat(height) / ratio))
     }
 
+    private func drawPresentationGuard(in context: CGContext, width: Int, nonce: UInt32) {
+        // Stay inside the unused 20px between the office panels and fine rail.
+        let x = width - 234
+        let centers = [173, 801, 1269, 1853]
+        let marker = (UInt32(drawn & 0xffff) << 16) | UInt32(tick & 0xffff)
+        let white = CGMutablePath()
+        for (region, center) in centers.enumerated() {
+            let top = center - 128
+            let word = nonce ^ (UInt32(region + 1) &* 0x9e3779b9) ^ marker
+            fill(.black, x, top, 16, 256)
+            for bit in 0..<32 where word & (UInt32(1) << bit) != 0 {
+                white.addRect(CGRect(x: CGFloat(x)/ratio, y: CGFloat(top + 8*bit)/ratio,
+                                     width: 16/ratio, height: 8/ratio))
+            }
+        }
+        context.setFillColor(NSColor.white.cgColor)
+        context.addPath(white)
+        context.fillPath()
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         if office != nil { lastDrawHost = CACurrentMediaTime() - started }
@@ -600,6 +631,9 @@ private final class VisualFixture: NSView {
         }
         if let office, let context = NSGraphicsContext.current?.cgContext {
             office.draw(in: context, tick: tick, ratio: ratio)
+            if let presentationNonce {
+                drawPresentationGuard(in: context, width: pixelsWide, nonce: presentationNonce)
+            }
             if activeOffice {
                 let row = 192 + (officeActions % 8) * 32
                 fill(NSColor(srgbRed: 0.14, green: 0.82, blue: 0.96, alpha: 0.35), 448, row, 1660, 32)
@@ -701,6 +735,9 @@ private final class VisualFixture: NSView {
         context.strokePath()
 
         for (i, color) in palette.enumerated() { fill(color, width - 640 + i * 62, 0, 62, height) }
+        if seamWide {
+            fill(NSColor(displayP3Red: 1, green: 0, blue: 0.94, alpha: 1), width - 390, 0, 16, height)
+        }
         if seamMotion { fill(.white, width - 960 + tick % 100, 0, 12, height) }
         fill(NSColor(srgbRed: 0.98, green: 0.02, blue: 0.78, alpha: 1), 0, 0, width - 216, 32)
         fill(.black, width - 216, 0, 216, height)
@@ -734,7 +771,8 @@ func runFixture() {
     let arguments = Array(CommandLine.arguments.dropFirst())
     let options = Set(arguments.dropFirst(3))
     guard arguments.count >= 3, options.count == arguments.count - 3,
-          options.isSubset(of: ["verified-passive-front", "display-link"]),
+          options.isSubset(of: ["verified-passive-front", "display-link", "seam-wide-patch",
+                                "office-presentation-guard", "office-no-animation"]),
           let lifetime = Double(arguments[1]), lifetime.isFinite, lifetime > 0,
           let target = UInt32(arguments[2]), target != 0, target != UInt32.max else {
         rejectPlacement("expected-display-id-required")
@@ -742,6 +780,15 @@ func runFixture() {
     let workload = arguments[0]
     let displayLink = options.contains("display-link")
     let verifyPassiveFront = options.contains("verified-passive-front")
+    let seamWide = options.contains("seam-wide-patch")
+    let presentationGuard = options.contains("office-presentation-guard")
+    let noAnimation = options.contains("office-no-animation")
+    if (presentationGuard || noAnimation) && (workload != "office" || !verifyPassiveFront) {
+        rejectPlacement("presentation-diagnostic-requires-verified-office-panel")
+    }
+    if seamWide && (workload != "seam-probe" || !verifyPassiveFront) {
+        rejectPlacement("wide-patch-requires-verified-seam-panel")
+    }
     if displayLink {
         guard workload == "office" && verifyPassiveFront else {
             rejectPlacement("display-link-requires-verified-office-panel")
@@ -815,6 +862,7 @@ func runFixture() {
         window = panel
     }
     window.title = "ARP 60 Hz test"
+    if noAnimation { window.animationBehavior = .none }
     window.hasShadow = false
     window.ignoresMouseEvents = !inputMode
     window.isMovable = false
@@ -822,7 +870,8 @@ func runFixture() {
     window.level = .normal
     let view = VisualFixture(frame: content, ratio: ratio,
                              office: office, smallText: smallText, inputMode: inputMode,
-                             activeOffice: activeOffice, seamProbe: seamProbe)
+                             activeOffice: activeOffice, seamProbe: seamProbe, seamWide: seamWide,
+                             presentationGuard: presentationGuard)
     window.contentView = view
     window.setFrame(screen, display: false)
     let placement = FixturePlacementMonitor(window: window, target: target, frame: screen, scale: ratio, passive: !activate)
@@ -871,6 +920,7 @@ func runFixture() {
     print("ARP_NATIVE_READY \(width) \(height)")
     let mode = activate ? "input" : "passive"
     print("ARP_NATIVE_AUDIT \(mode) \(target) \(windowDisplay) \(app.isActive ? 1 : 0) \(window.isKeyWindow ? 1 : 0) \(window.isMainWindow ? 1 : 0)")
+    if presentationGuard { view.reportPresentationGuard() }
     func reportGeometry() {
         placement.check()
         let id = CGWindowID(window.windowNumber)

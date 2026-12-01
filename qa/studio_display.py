@@ -26,7 +26,7 @@ def studio_release_hash(executable=None):
 
 @contextmanager
 def viewer(session, density, control=False, *, mute_audio=False, ctrl_command=None, autostart=True,
-           executable=None, codec=None):
+           executable=None, codec=None, native_gpu=False):
     target = saved_mac()
     user, password = credential_file().read_text(encoding="utf-8-sig").splitlines()[:2]
     with socket.socket() as reserve:
@@ -41,6 +41,8 @@ def viewer(session, density, control=False, *, mute_audio=False, ctrl_command=No
         arguments = [*studio_command(executable), "--host", target["Host"],
             "--port", str(target["Port"]), "--autostart", "1" if autostart else "0", "--session", session, "--density", density,
             "--credentials-stdin", "1", "--view-only", "0" if control else "1", "--clipboard", "0"]
+        if native_gpu:
+            arguments.extend(('--native-gpu', '1'))
         if ctrl_command is not None:
             arguments.extend(("--ctrl-command", "1" if ctrl_command else "0"))
         if codec is not None:
