@@ -52,6 +52,25 @@ impl VirtualResolution {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    #[default]
+    Auto,
+    H264,
+    Hevc,
+}
+
+impl VideoCodec {
+    pub fn studio_argument(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::H264 => Some("h264"),
+            Self::Hevc => Some("hevc"),
+        }
+    }
+}
+
 // Profiles before 0.2.5 stored only the fixed-4K checkbox.
 fn read_resolution<'de, D: serde::Deserializer<'de>>(
     input: D,
@@ -82,6 +101,7 @@ pub struct Profile {
     pub screen: ScreenMode,
     #[serde(alias = "fixed_4k", deserialize_with = "read_resolution")]
     pub virtual_resolution: VirtualResolution,
+    pub video_codec: VideoCodec,
     pub remember: bool,
     pub clipboard: bool,
     pub reconnect: bool,
@@ -109,6 +129,7 @@ impl Default for Profile {
             auth: Auth::Mac,
             screen: ScreenMode::Dynamic,
             virtual_resolution: VirtualResolution::Auto,
+            video_codec: VideoCodec::Auto,
             remember: false,
             clipboard: true,
             reconnect: true,
@@ -323,6 +344,25 @@ mod resolution_tests {
                     .unwrap()
                     .virtual_resolution,
                 expected
+            );
+        }
+    }
+
+    #[test]
+    fn video_codec_round_trips_and_old_profiles_keep_auto() {
+        let old: Profile = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.video_codec, VideoCodec::Auto);
+        for codec in [VideoCodec::Auto, VideoCodec::H264, VideoCodec::Hevc] {
+            let profile = Profile {
+                video_codec: codec,
+                ..Default::default()
+            };
+            let stored = serde_json::to_string(&profile).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Profile>(&stored)
+                    .unwrap()
+                    .video_codec,
+                codec
             );
         }
     }

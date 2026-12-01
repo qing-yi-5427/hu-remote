@@ -79,7 +79,7 @@ export class NativeAvc {
         this.#inFlight.add(pic.don);
         const bytes=new Uint8Array(9+pic.data.byteLength);
         new DataView(bytes.buffer).setFloat64(0,pic.don);
-        bytes[8] = metadata?.noReorder ? 1 : 0;
+        bytes[8] = metadata?.canReleaseFirst ? 1 : 0;
         bytes.set(pic.data,9);
         this.#send(bytes);
     }

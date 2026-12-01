@@ -2,7 +2,7 @@ use eframe::egui::{self, Align, Color32, Layout, Sense, Stroke, Ui, Vec2, vec2};
 use zeroize::Zeroize;
 
 use crate::i18n::{self, Language, t, tf};
-use crate::profiles::{Auth, Profile, ScreenMode, VirtualResolution};
+use crate::profiles::{Auth, Profile, ScreenMode, VideoCodec, VirtualResolution};
 use crate::theme::{
     self, ACCENT, APP, DANGER, GOOD, Glyph, HOVER, LINE, MUTED, RAIL, SURFACE, TEXT,
 };
@@ -528,6 +528,20 @@ impl App {
                 field(ui, &mut self.profile.port, "5900", 5);
             },
         );
+        if self.profile.screen == ScreenMode::Dynamic && !self.profile.ssh {
+            let label = |codec| match codec {
+                VideoCodec::Auto => t("自动"),
+                VideoCodec::H264 => "H.264",
+                VideoCodec::Hevc => t("HEVC 4:4:4（实验）"),
+            };
+            egui::ComboBox::from_label(t("视频格式"))
+                .selected_text(label(self.profile.video_codec))
+                .show_ui(ui, |ui| {
+                    for codec in [VideoCodec::Auto, VideoCodec::H264, VideoCodec::Hevc] {
+                        ui.selectable_value(&mut self.profile.video_codec, codec, label(codec));
+                    }
+                });
+        }
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.profile.clipboard, t("同步剪贴板"));
             ui.checkbox(&mut self.profile.reconnect, t("自动重连"));

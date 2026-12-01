@@ -47,6 +47,7 @@
         import { encodingArdHalftone, encodingArdGray16, encodingArdThousands } from './ard/ard-constants.js';
         import { displayMenuEntries } from './ard/display-info.js';
         import { VideoSink } from './ard/hp/video-sink.js';
+        import { chooseVideoCodecs } from './ard/hp/offer-template.js';
         import { MEDIA_SUBPROTOCOL } from './ard/hp/session.js';
         import { parseDisplayRequest, windowModeChanged } from './ard/hp/virtual-display.js';
         import { reconnectDelay } from './ard/reconnect-delay.js';
@@ -330,9 +331,11 @@
             try { return localStorage.getItem('ardHpShowLocalCursor') !== '0'; } catch (e) { return true; }
         }
         let ardAvailableCodecs = [];
-        let ardCodecChoice = 'auto';
-        const activeVideoCodecs = () => ardCodecChoice === 'auto' ? ardAvailableCodecs : ardAvailableCodecs.filter(c => c === ardCodecChoice);
+        const ardCodecParam = getParamCI('ardVideoCodec');
+        let ardCodecChoice = ['h264', 'hevc'].includes(ardCodecParam) ? ardCodecParam : 'auto';
+        const activeVideoCodecs = () => chooseVideoCodecs(ardAvailableCodecs, ardCodecChoice);
         let ardHpDisabled = false;
+        let ardHevcFailure = null;
         // The connection in progress asked for High Performance:
         // { streamingSince }, null once it has failed or was not asked for
         let ardHpAttempt = null;
@@ -426,6 +429,7 @@
             const wantHp = !!choice && choice.display === 'virtual' && choice.quality === 'highperf';
             const hp = wantHp && ardHpUnusableReason() === null;
             rfb._ardRequireVirtual = !!mirraHost && !ardAskOnThisConnect && choice?.display === 'virtual';
+            rfb._ardRequireHighPerf = wantHp && ardCodecChoice === 'hevc';
             // The same choice answers the Mac's own question about which
             // session to open, unless the URL decides that. Not while the
             // dialog is still to come: an earlier choice must not answer
@@ -452,6 +456,13 @@
             return { wantHp, hp };
         }
 
+        function ardStopExplicitHevc(reason) {
+            ardHevcFailure = reason;
+            ardInhibitReconnect = true;
+            UI.inhibitReconnect = true;
+            UI.rfb?.disconnect();
+        }
+
         function ardOnHpState(e) {
             const d = e.detail;
             if (d.state === 'streaming') {
@@ -471,6 +482,10 @@
             } else if (d.state === 'failed') {
                 const why = ardHpFailureText[d.reason] || t('未知');
                 Log.Warn('ARD: High Performance failed (' + d.failure + ')');
+                if (UI.rfb?._ardRequireHighPerf) {
+                    ardStopExplicitHevc(why);
+                    return;
+                }
                 ardNotice(t('高性能模式已停止（{reason}）。已切换到标准模式。', {reason: why}), 'warn', 8000);
                 ardHpDisabled = true;
                 ardHpAttempt = null;
@@ -650,6 +665,10 @@
         function ardAnswerSession(ctx) {
             if (!UI.rfb) return;
             const applied = ardApplySessionChoice();
+            if (applied.wantHp && !applied.hp && UI.rfb._ardRequireHighPerf) {
+                ardStopExplicitHevc(ardHpUnusableReason());
+                return;
+            }
             if (applied.wantHp && !applied.hp && (!UI.rfb._ardRequireVirtual || UI.rfb._ardVirtualLoginGranted)) {
                 ardNotice(t('高性能模式不可用（{reason}）。已切换到标准模式。', {reason: ardHpUnusableReason()}), 'warn');
             }
@@ -1351,6 +1370,7 @@
                 ardHpDisabled = false;
             }
             ardHpAttempt = null;
+            ardHevcFailure = null;
 
             _origUIConnect.call(UI, evt, password);
             ardInhibitReconnect = false;
@@ -1579,10 +1599,22 @@
             const attempt = ardHpAttempt;
             ardHpAttempt = null;
             const rfb = UI.rfb;
-            const failedVirtualRoute = rfb?._ardRequireVirtual && !rfb._ardVirtualLoginGranted &&
+            if (ardHevcFailure !== null || (rfb?._ardRequireHighPerf && attempt && !e.detail.clean)) {
+                ardInhibitReconnect = true;
+                UI.inhibitReconnect = true;
+                ardReconnectCredentials = null;
+                _origDisconnectFinished.call(UI, e);
+                UI.showStatus(t('HEVC 4:4:4 连接失败（{reason}）。', {
+                    reason: ardHevcFailure ?? t('高性能连接已中断'),
+                }), 'error');
+                return;
+            }
+            const failedSingleStripeStartup = rfb?._ardHpSingleStripeStartup &&
+                (rfb._ardVirtualRejected || !e.detail.clean);
+            const failedVirtualRoute = failedSingleStripeStartup || (rfb?._ardRequireVirtual && !rfb._ardVirtualLoginGranted &&
                 (rfb._ardVirtualRejected || (!e.detail.clean && rfb._ardVirtualMediaPending) ||
                  (!e.detail.clean && attempt && attempt.streamingSince !== null &&
-                  performance.now() - attempt.streamingSince < ardHpEarlyMs));
+                  performance.now() - attempt.streamingSince < ardHpEarlyMs)));
             if (failedVirtualRoute) {
                 ardInhibitReconnect = true;
                 UI.inhibitReconnect = true;
@@ -2171,7 +2203,7 @@
                 <select id="noVNC_ard_type_scale"><option value="auto" data-studio-text="自动（清晰优先）">自动（清晰优先）</option><option value="logical" data-studio-text="匹配 Windows 工作区">匹配 Windows 工作区</option><option value="1">1×</option><option value="2">2× (HiDPI)</option></select>
             </label>
             <label data-studio-text="视频格式">Codec
-                <select id="noVNC_ard_type_codec"><option value="auto" data-studio-text="自动">Auto</option><option value="h264">H.264</option><option value="hevc">HEVC</option></select>
+                <select id="noVNC_ard_type_codec"><option value="auto" data-studio-text="自动">Auto</option><option value="h264">H.264</option><option value="hevc" data-studio-text="HEVC 4:4:4（实验）">HEVC 4:4:4（实验）</option></select>
             </label>
         </div>
         <div class="button_row">

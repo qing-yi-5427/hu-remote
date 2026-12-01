@@ -523,6 +523,12 @@ impl App {
             })
             .arg("--autostart")
             .arg("1");
+        if high_performance
+            && direct
+            && let Some(codec) = self.profile.video_codec.studio_argument()
+        {
+            command.arg("--codec").arg(codec);
+        }
         if self.profile.read_only {
             command.arg("--view-only").arg("1");
         }

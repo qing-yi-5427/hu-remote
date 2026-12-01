@@ -60,10 +60,10 @@ impl AvcDecoder {
             return Err(DecodeFailure::InvalidPicture);
         }
         let reply = match self.receive(Some((token, packet))) {
-            Ok(None) if flags == 1 && self.pending.len() == 1 => {
-                // The bundled client verified a no-reorder SPS for this AU.
-                // With only this AU pending, releasing it cannot reorder it
-                // past an earlier picture. Other streams are only flushed at EOS.
+            Ok(None) if flags == 1 && !self.started && self.pending.len() == 1 => {
+                // The first picture of an implicit-order, low-delay stream
+                // may be available before the next packet. Once references
+                // are in use, let the decoder manage its output queue.
                 self.receive(None)
             }
             Err(DecodeFailure::Codec) if skip_startup_error => {

@@ -1,9 +1,8 @@
 /*
  * noVNC-ARD: RTCP feedback for the high-performance video session
  *
- * Builders for the three packets the client sends: the receiver report,
- * the picture acknowledgement and the rate control report. Each returns
- * a plain RTCP packet; protecting it as SRTCP is the caller's job.
+ * Each builder returns a plain RTCP packet; protecting it as SRTCP is the
+ * caller's job.
  */
 
 const U8 = 0xff;
@@ -68,6 +67,15 @@ export function pictureAck({ ssrc, don }) {
     dv.setUint32(8, 0x00000005, false);     // APP name
     dv.setUint32(12, clamp(don, U32), false);
 
+    return out;
+}
+
+// Legacy Full INTRA-frame Request used by Apple's viewer (RFC 2032, §5.2.1).
+export function fullIntraRequest({ ssrc }) {
+    const out = new Uint8Array(8);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, 0x80c00001);
+    view.setUint32(4, clamp(ssrc, U32));
     return out;
 }
 

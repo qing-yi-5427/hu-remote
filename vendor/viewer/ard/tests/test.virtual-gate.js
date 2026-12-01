@@ -17,6 +17,7 @@ Object.assign(globalThis, {
 const { default: RFB } = await import('../../noVNC/core/rfb.js');
 const { default: Websock } = await import('../../noVNC/core/websock.js');
 await import('../ard-patch.js');
+const { HpSession } = await import('../hp/session.js');
 const { downloadFile, receiveClipboardImage } = await import('../mirra-transfer.js');
 
 function serverInit(flags = 0, hp = false) {
@@ -100,6 +101,44 @@ it('does not treat an HP request without a virtual display as a virtual route', 
     deepStrictEqual(hp.states, ['disconnect']);
 });
 
+for (const [windows, virtual, codec, count] of [
+    [true, true, 'h264', 1], [true, true, 'hevc', 4],
+    [false, true, 'h264', 4], [true, false, 'h264', 4],
+]) {
+    it(`uses ${count} stripes for ${windows ? 'Windows' : 'standalone'} ${virtual ? 'virtual' : 'shared'} ${codec}`, t => {
+        t.mock.method(HpSession.prototype, 'start', () => {});
+        const h = wireClient(t, { requireVirtual: virtual, highPerformance: true });
+        delete h.rfb._ardHpStart;
+        h.rfb._mirraWindowsViewer = windows;
+        h.rfb._ardHpVirtualDisplay = virtual;
+        h.rfb._ardVideoCodecs = [codec];
+        h.rfb._ardHpAudio = false;
+        h.receive(serverInit(0, true));
+        const session = h.rfb._ardHp;
+        strictEqual(session._requestedStripes, count);
+        strictEqual(session._allowStripeFallback, count === 1);
+        strictEqual(session._offerHeld, windows);
+        strictEqual(!!h.rfb._ardHpSingleStripeStartup, false);
+        session.state = 'offering';
+        session._sendOffer(Uint8Array.of(0x1c));
+        strictEqual(!!h.rfb._ardHpSingleStripeStartup, count === 1);
+    });
+}
+
+it('disconnects after failed startup compatibility without requesting Standard pixels', t => {
+    const h = wireClient(t, { highPerformance: true });
+    h.receive(serverInit(0x04, true));
+    h.receive(sessionInfo);
+    h.receive(sessionResult(0));
+    strictEqual(h.rfb._ardVirtualLoginGranted, true);
+    h.rfb._ardHpSingleStripeStartup = true;
+    const writes = h.sent.length;
+    h.rfb._ardHpOnState('failed', 'no-picture');
+    deepStrictEqual(h.states, ['connect', 'disconnect']);
+    strictEqual(h.sent.length, writes);
+    strictEqual(h.rfb._ardVirtualRejected, true);
+});
+
 it('sends and waits for cmd2 Grant before accepting Standard virtual login', t => {
     const h = wireClient(t);
     h.receive(serverInit(0x04));
@@ -135,6 +174,23 @@ it('keeps Standard fallback on a granted virtual login', t => {
     deepStrictEqual(h.states, ['connect']);
     deepStrictEqual(h.modes(), [1]);
     strictEqual(h.rfb._ardVirtualLoginGranted, true);
+});
+
+it('does not request Standard pixels for an explicit High Performance codec', t => {
+    const h = wireClient(t, { highPerformance: true });
+    h.rfb._ardRequireHighPerf = true;
+    h.receive(serverInit(0x04, true));
+    h.receive(sessionInfo);
+    h.receive(sessionResult(0));
+    strictEqual(h.rfb._ardVirtualLoginGranted, true);
+    const writes = h.sent.length;
+    let failed = false;
+    h.rfb.addEventListener('ardhpstate', ({ detail }) => {
+        failed = detail.state === 'failed' && detail.reason === 'no-message1';
+    });
+    h.rfb._ardHpOnState('failed', 'no-message1');
+    strictEqual(failed, true);
+    strictEqual(h.sent.length, writes);
 });
 
 it('allows a high-performance request but never falls back without a virtual grant', async t => {

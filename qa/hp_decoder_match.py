@@ -134,11 +134,31 @@ def passive_geometry_matches(geometry, display):
 
 def live(exe, density, idle, motion, passive_front):
     phase = 'moving' if motion else 'static'
-    with viewer('highperf', density, mute_audio=True, executable=exe) as (dev, pid):
+    with viewer('highperf', density, mute_audio=True, executable=exe, codec='h264') as (dev, pid):
         wait_for(lambda: snapshot(dev)['streaming'], 25, 'The isolated viewer did not stream')
         win32gui.ShowWindow(window_handle(pid).value, 3)
         time.sleep(2)
         display = fixture_display_id(dev)
+        # This regression compares three physical stripe boundaries. The
+        # production single-picture default has no such boundaries.
+        changed = dev.js("""import('./noVNC/app/ui.js').then(({default:ui})=>{
+            const r=ui.rfb, s=r?._ardHp;
+            if (!s || !r.viewOnly || !r.ardOnVirtualDisplay() || !r._ardEncryptionEnabled)
+                throw Error('Isolated H.264 session required');
+            if(s.video?.stripes===4) return false;
+            if(s.video?.codec!=='h264'||s.video?.stripes!==1||!('_requestedStripes' in s))
+                throw Error('Four-stripe comparison unavailable');
+            s._requestedStripes=4;
+            s.reoffer();
+            return true;
+        })""")
+        if changed:
+            wait_for(lambda: dev.js("""import('./noVNC/app/ui.js').then(({default:ui})=>{
+                const s=ui.rfb?._ardHp;
+                return s?.state==='streaming' && s.video?.stripes===4 && s._sink?.stats?.decoded>0;
+            })"""), 12, 'The four-stripe baseline did not stream')
+            if fixture_display_id(dev) != display:
+                raise RuntimeError('The virtual display changed before the comparison')
         with mac_native_fixture(lifetime=idle + 32, workload='seam-probe', dev=dev,
                                 passive_front=passive_front) as fixture:
             if fixture.audit['targetDisplay'] != display:

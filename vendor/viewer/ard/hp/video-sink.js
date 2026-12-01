@@ -11,9 +11,12 @@
 import { DEFAULT_CODEC, codecFromAnnexB } from './hevc.js';
 import { AVC_PROBE_CODEC, avcCodecFromAnnexB } from './h264.js';
 import { NativeAvc, hasAvcIdr } from './native-avc.js';
+import { NativeHevc } from './native-hevc.js';
 import { extendSeq } from './seq.js';
 
 let avcHardware = 'no-preference';
+let nativeHevcAvailable = false;
+const hevcFallback = new WeakMap();
 const STRIPE_WAIT_MS = 36;
 const IDLE_UPDATE_WAIT_MS = 12;
 const MAX_BUFFERED_STRIPES = 64;
@@ -31,6 +34,16 @@ function decoderConfig(codec) {
         optimizeForLatency: true,
         hardwareAcceleration: codec.startsWith('avc1.') ? avcHardware : 'prefer-hardware',
     };
+}
+
+function avcStartupCodec(data) {
+    const codec = avcCodecFromAnnexB(data);
+    if (!codec) return null;
+    // A fresh Annex B decoder needs the PPS referenced by the first slice too.
+    for (let i = 0; i + 3 < data.length; i++) {
+        if (!data[i] && !data[i + 1] && data[i + 2] === 1 && (data[i + 3] & 31) === 8) return codec;
+    }
+    return null;
 }
 
 /*
@@ -85,7 +98,7 @@ function targetBox(target, parent) {
 
 export class VideoSink {
     // Whether this browser can decode the streams the server sends.
-    static async supportedCodecs() {
+    static async supportedCodecs({ allowNativeHevc = true } = {}) {
         if (typeof VideoDecoder !== 'undefined') {
             try {
                 const caps = await VideoDecoder.isConfigSupported({
@@ -94,8 +107,12 @@ export class VideoSink {
                 avcHardware = caps.supported ? 'prefer-hardware' : 'no-preference';
             } catch { avcHardware = 'no-preference'; }
         }
-        const results = await Promise.all([VideoSink.isSupported(AVC_PROBE_CODEC),VideoSink.isSupported(DEFAULT_CODEC)]);
-        return ['h264','hevc'].filter((_,i)=>results[i]);
+        const [avc, webHevc, localHevc] = await Promise.all([
+            VideoSink.isSupported(AVC_PROBE_CODEC), VideoSink.isSupported(DEFAULT_CODEC),
+            allowNativeHevc && NativeHevc.isSupported(),
+        ]);
+        nativeHevcAvailable = localHevc;
+        return [avc && 'h264', (webHevc || localHevc) && 'hevc'].filter(Boolean);
     }
 
     static async isSupported(codec) {
@@ -118,10 +135,12 @@ export class VideoSink {
      * waitForFullPicture: reveal the canvas only after all stripes paint
      * onFirstFrame(): this canvas became visible
      * onFirstPicture(): a whole first picture has been painted and made visible
+     * allowNativeAvc: permit native AVC startup without an IDR
      * stripes:  how many stripes make one picture
      * onError(reason):  the decoder failed; the sink is unusable afterwards
      */
-    constructor({ target, view, width, height, stripes, waitForFullPicture, beforeReveal, onFirstFrame, onFirstPicture, onError }) {
+    constructor({ target, view, width, height, stripes, waitForFullPicture, beforeReveal, onFirstFrame, onFirstPicture,
+                  onError, allowNativeAvc = true }) {
         this._target = target;
         this._view = view || (() => null);
         this._viewKey = '';
@@ -139,6 +158,8 @@ export class VideoSink {
         this._latestStripe = Array(this._stripes).fill(null);
         this._latestStripeDon = Array(this._stripes).fill(null);
         this._decoder = null;
+        this._allowNativeAvc = allowNativeAvc;
+        this._awaitingAvcIdr = false;
         this._stripeDraws = Array(this._stripes).fill(0);
         this._painted = false;
         this._closed = false;
@@ -161,7 +182,8 @@ export class VideoSink {
             visibility: 'hidden',
         });
         const wide = window.matchMedia?.('(color-gamut: p3)').matches;
-        this._ctx = this._canvas.getContext('2d', { alpha: false, colorSpace: wide ? 'display-p3' : 'srgb' });
+        this._canvasOptions = { alpha: false, colorSpace: wide ? 'display-p3' : 'srgb' };
+        this._ctx = this._canvas.getContext('2d', this._canvasOptions);
         target.insertAdjacentElement('afterend', this._canvas);
 
         this._align = this._align.bind(this);
@@ -208,12 +230,61 @@ export class VideoSink {
 
     _configure(codec) {
         const decoder = new VideoDecoder({
-            output: frame => this._paint(frame),
+            output: frame => {
+                if (this._decoder === decoder) this._paint(frame);
+                else frame.close();
+            },
             error: (e) => {
-                this._decoderFailed('decoder: ' + (e && e.message ? e.message : e));
+                if (this._decoder === decoder) this._decoderFailed('decoder: ' + (e && e.message ? e.message : e));
             },
         });
         try { decoder.configure(decoderConfig(codec)); } catch (err) { if (decoder.state !== 'closed') decoder.close(); throw err; }
+        return decoder;
+    }
+
+    _configureNative(Decoder) {
+        const decoder = new Decoder(frame => {
+            if (this._decoder === decoder) this._paint(frame);
+            else frame.close();
+        }, timestamp => {
+            if (this._decoder !== decoder) return;
+            const stripe = this._stripeOf.get(timestamp);
+            const source = this._sourceOf.get(timestamp);
+            this._stripeOf.delete(timestamp);
+            this._sourceOf.delete(timestamp);
+            this.stats.dropped++;
+            if (this._painted && this._newerStripe(stripe, source, timestamp)) {
+                this._decoderFailed('the native decoder skipped a submitted stripe');
+            } else this._flushCaptures();
+        }, reason => {
+            if (this._decoder !== decoder) return;
+            // Try the browser on the next HEVC sink for this canvas. This
+            // fallback belongs to one replacement, not the driver's probe.
+            if (Decoder === NativeHevc) hevcFallback.set(this._target, reason);
+            this._decoderFailed(reason);
+        });
+        return decoder;
+    }
+
+    _upgradeAvc(codec) {
+        // A visible canvas must keep its whole native picture until every
+        // WebCodecs stripe has been drawn. The staging raster is never shown.
+        let replacement = null;
+        if (this._painted) {
+            const canvas = document.createElement('canvas');
+            canvas.width = this._canvas.width;
+            canvas.height = this._canvas.height;
+            const context = canvas.getContext('2d', this._canvasOptions);
+            if (!context) throw new Error('could not stage WebCodecs output');
+            replacement = { canvas, context };
+        }
+        const decoder = this._configure(codec);
+        this._discardDecoderOutput();
+        this._stripeHeight = null;
+        this._firstStripes.clear();
+        this._decoderReplacement = replacement;
+        this._decoder = decoder;
+        this.stats.decoder = 'WebCodecs';
         return decoder;
     }
 
@@ -300,10 +371,13 @@ export class VideoSink {
         }
         const sources = [...this._captures.keys()].sort((a, b) => a - b);
         const owedSources = [...awaiting.keys()];
+        // A first NVDEC picture must cover the entire desktop in one capture.
+        // Subsequent sparse updates use the same in-flight rules as WebCodecs.
+        const needFullCapture = this._decoder instanceof NativeHevc && !this._fullShown;
         const ready = (source, index) => {
             const capture = this._captures.get(source);
             return !awaiting.has(source) &&
-                (capture.frames.size === this._stripes || capture.waited || index < sources.length - 1);
+                (capture.frames.size === this._stripes || (!needFullCapture && (capture.waited || index < sources.length - 1)));
         };
         let supersededThrough = -Infinity;
         for (let i = 0; i < sources.length && !this._holding; i++) {
@@ -365,8 +439,18 @@ export class VideoSink {
             frame.close();
             this._firstStripes.add(stripe);
         }
-        this.stats.commits++;
         const fullPicture = this._firstStripes.size >= this._stripes;
+        if (this._decoderReplacement) {
+            if (!fullPicture) return;
+            try {
+                this._ctx.drawImage(this._decoderReplacement.canvas, 0, 0);
+            } catch (error) {
+                this._decoderFailed('could not present WebCodecs output: ' + error.message);
+                return;
+            }
+            this._decoderReplacement = null;
+        }
+        this.stats.commits++;
         if (!this._painted && (!this._waitForFullPicture || fullPicture)) {
             this._painted = true;
             this._beforeReveal?.();
@@ -378,6 +462,7 @@ export class VideoSink {
         }
         if (!this._fullShown && fullPicture) {
             this._fullShown = true;
+            this._hevcFallbackReason = undefined;
             // Commit before yielding to the compositor. A hidden view may
             // pause animation frames even when the decoder has finished.
             this._onFirstPicture();
@@ -394,16 +479,17 @@ export class VideoSink {
         const width = Math.min(pixelWidth, this._canvas.width);
         const height = Math.min(pixelHeight, this._stripeHeight, this._canvas.height - top);
         if (!(width > 0 && height > 0)) return;
+        const context = this._decoderReplacement?.context ?? this._ctx;
         if (width === frame.displayWidth && height === frame.displayHeight &&
             width === pixelWidth && height === pixelHeight) {
-            this._ctx.drawImage(frame, 0, top);
+            context.drawImage(frame, 0, top);
             return;
         }
         // A VideoFrame's Canvas source coordinates already address its
         // visible rectangle, scaled to the declared display size. Preserve
         // the raster dimensions of ARD and never copy codec padding.
-        this._ctx.drawImage(frame, 0, 0, width * frame.displayWidth / pixelWidth,
-                            height * frame.displayHeight / pixelHeight, 0, top, width, height);
+        context.drawImage(frame, 0, 0, width * frame.displayWidth / pixelWidth,
+                          height * frame.displayHeight / pixelHeight, 0, top, width, height);
     }
 
     // One picture from the assembler: { don, stripe, key, data }.
@@ -411,48 +497,56 @@ export class VideoSink {
         if (this._closed || this._holding) return;
         try {
             const avc = picture.codec === 'h264';
+            const idr = avc && picture.key && hasAvcIdr(picture.data);
             // The striping of the network transport does not split the codec
             // reference chain. Apple starts the ordered stream with one IDR
             // followed by non-IDR intra/inter pictures from other SSRCs.
             let decoder = this._decoder;
-            if (!decoder) {
+            if (idr && decoder instanceof NativeAvc) {
+                const codec = avcStartupCodec(picture.data);
+                if (codec) decoder = this._upgradeAvc(codec);
+            } else if (!decoder) {
                 // Decoding can only start at a key picture, which carries
                 // the parameter sets that name the codec.
                 if (!picture.key) {
                     this.stats.dropped++;
                     return;
                 }
-                const codec = avc ? avcCodecFromAnnexB(picture.data) : codecFromAnnexB(picture.data) || DEFAULT_CODEC;
+                const codec = avc ? avcStartupCodec(picture.data) : codecFromAnnexB(picture.data) || DEFAULT_CODEC;
                 if (!codec) { this.stats.dropped++; return; }
-                if (avc && window.ipc && !hasAvcIdr(picture.data)) {
-                    decoder = new NativeAvc(frame => this._paint(frame), timestamp => {
-                        const stripe = this._stripeOf.get(timestamp);
-                        const source = this._sourceOf.get(timestamp);
-                        this._stripeOf.delete(timestamp);
-                        this._sourceOf.delete(timestamp);
+                if (avc && !idr) {
+                    if (!this._allowNativeAvc || !window.ipc) {
+                        this._awaitingAvcIdr = true;
                         this.stats.dropped++;
-                        if (this._painted && this._newerStripe(stripe, source, timestamp)) {
-                            this._decoderFailed('the native decoder skipped a submitted stripe');
-                        } else this._flushCaptures();
-                    }, reason => this._decoderFailed(reason));
+                        return;
+                    }
+                    decoder = this._configureNative(NativeAvc);
+                } else if (!avc) {
+                    // The RTP assembler leaves HEVC implicit and marks only AVC.
+                    this._hevcFallbackReason = hevcFallback.get(this._target);
+                    hevcFallback.delete(this._target);
+                    decoder = nativeHevcAvailable && !this._hevcFallbackReason ?
+                        this._configureNative(NativeHevc) : this._configure(codec);
                 } else {
                     decoder = this._configure(codec);
                 }
-                this.stats.decoder = decoder instanceof NativeAvc ? 'OpenH264' : 'WebCodecs';
-                this._decoder=decoder;
+                this.stats.decoder = decoder instanceof NativeAvc ? 'OpenH264' :
+                    decoder instanceof NativeHevc ? 'NVDEC' : 'WebCodecs';
+                this._decoder = decoder;
+                this._awaitingAvcIdr = false;
             }
             this._stripeOf.set(picture.don, picture.stripe);
             const reference = this._latestSource ?? picture.frame;
             const source = extendSeq(reference, picture.frame);
             this._latestSource = Math.max(reference, source);
             this._sourceOf.set(picture.don, source);
-            if (decoder instanceof NativeAvc) {
+            if (decoder instanceof NativeAvc || decoder instanceof NativeHevc) {
                 decoder.submit(picture);
                 this.stats.submitted++;
                 return;
             }
             decoder.decode(new EncodedVideoChunk({
-                type: (avc ? picture.key && hasAvcIdr(picture.data) : picture.key) ? 'key' : 'delta',
+                type: (avc ? idr : picture.key) ? 'key' : 'delta',
                 timestamp: picture.don,
                 data: picture.data,
             }));
@@ -462,28 +556,36 @@ export class VideoSink {
         }
     }
 
-    // Unfinished decoder work. Native AVC reports when it is only holding a
+    // Unfinished decoder work. Native decoders report when they are holding a
     // decoded picture for ordering. Such a tail may need future input, so the
     // session's media/picture watchdogs and the decoder's pending limit still apply.
     get backlog() {
-        if (this._decoder instanceof NativeAvc) return this._decoder.processingQueueSize;
+        if (this._decoder instanceof NativeAvc || this._decoder instanceof NativeHevc) return this._decoder.processingQueueSize;
         // WebCodecs dequeues work when it hands it to the codec. The codec
         // may still owe all those output frames, even with an empty queue.
         return Math.max(this._stripeOf.size, this._decoder?.decodeQueueSize || 0);
     }
 
     get holding() { return this._holding; }
+    get awaitingAvcIdr() { return this._awaitingAvcIdr && !this._holding; }
+    get decoderSwitchPending() { return Boolean(this._decoderReplacement); }
 
     _decoderFailed(reason) {
         if (this._closed || this._holding) return;
         this.holdPicture();
-        this._onError(reason);
+        const first = this._hevcFallbackReason;
+        this._onError(first ? first + ' (WebCodecs fallback: ' + reason + ')' : reason);
     }
 
     // Keep the displayed canvas during recovery. No delayed output from
     // the broken prediction chain may change it after this point.
     holdPicture() {
         this._holding = true;
+        this._decoderReplacement = null;
+        this._discardDecoderOutput();
+    }
+
+    _discardDecoderOutput() {
         for (const [source, capture] of this._captures) {
             for (const frame of this._takeCapture(source, capture).values()) frame.close();
         }
@@ -491,8 +593,9 @@ export class VideoSink {
         this._pending.clear();
         this._stripeOf.clear();
         this._sourceOf.clear();
-        if (this._decoder && this._decoder.state !== 'closed') this._decoder.close();
+        const decoder = this._decoder;
         this._decoder = null;
+        if (decoder && decoder.state !== 'closed') decoder.close();
     }
 
     close() {

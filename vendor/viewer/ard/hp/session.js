@@ -16,7 +16,7 @@ import { parseMessage1, generateSecrets, buildOffer, parseAnswer, splitKeyBlock,
 import { createContext } from './srtp.js';
 import { NativeMedia, NATIVE_MEDIA, readPlainRtp } from './native-media.js';
 import { VideoAssembler } from './rtp-video.js';
-import { receiverReport, pictureAck, rateControl } from './feedback.js';
+import { receiverReport, pictureAck, rateControl, fullIntraRequest } from './feedback.js';
 import { extendSeq } from './seq.js';
 import { PAYLOAD_TYPE_HEVC, PAYLOAD_TYPE_H264 } from './offer-template.js';
 
@@ -31,6 +31,7 @@ const MESSAGE1_MS = 5000;
 const ENCRYPTION_MS = 5000;
 const ANSWER_MS = 5000;
 const FIRST_FRAME_MS = 5000;
+const AVC_IDR_GRACE_MS = 300;
 const REPORT_MS = 1000;
 const RATE_CONTROL_MS = 50;
 const IDLE_BANDWIDTH_KBIT = 60000;
@@ -99,11 +100,14 @@ export class HpSession {
      * createAudio():   optional; resolves to { push(rtp), close() } that plays the sound.
      *                  Without it, or if it fails, audio packets are counted and dropped.
      * onState(state, reason): called on every state change
-     * feedback:        { reports, acks, rateControl } — which RTCP to send
+     * feedback:        { reports, acks, rateControl, fullIntra } — which RTCP to send
      * endpoint:        how the viewer describes itself in the offer
+     * requestedStripes: 4 (default), or 1 for a single H.264 stream
+     * allowStripeFallback: use one four-stripe offer if the Windows virtual screen cannot start with one
      */
     constructor({ mediaUrl, sendOffer, holdOffer, createSink, createAudio, audioMuted, onState,
-                  onResize, geometryAwaitingPicture, feedback, endpoint, videoCodecs = ['hevc'],
+                  onResize, geometryAwaitingPicture, feedback, endpoint, videoCodecs = ['hevc'], requestedStripes = 4,
+                  allowStripeFallback = false,
                   visibility = globalThis.document, WebSocketImpl, now, log, warn }) {
         this._mediaUrl = mediaUrl;
         this._sendOffer = sendOffer;
@@ -116,11 +120,22 @@ export class HpSession {
         this._onResize = onResize || (() => {});
         this._geometryAwaitingPicture = geometryAwaitingPicture || (() => false);
         this._visibility = visibility;
-        this._onVisibilityChange = () => this._resumeVisibleWatchdogs();
+        this._onVisibilityChange = () => {
+            this._resumeVisibleWatchdogs();
+            if (!this._visibility?.hidden && this._deferredInitialFailure) {
+                const resume = this._deferredInitialFailure;
+                this._deferredInitialFailure = null;
+                resume();
+            }
+        };
         this._presentationDeadline = null;
-        this._feedback = Object.assign({ reports: true, acks: true, rateControl: true }, feedback);
+        this._avcIdrDeadline = null;
+        this._avcIdrRequested = false;
+        this._feedback = Object.assign({ reports: true, acks: true, rateControl: true, fullIntra: true }, feedback);
         this._endpoint = endpoint;
-        this._videoCodecs = [...new Set(videoCodecs)].filter(c => c === 'hevc' || c === 'h264');
+        this._requestedStripes = requestedStripes;
+        this._allowStripeFallback = allowStripeFallback;
+        this._videoCodecs = [...new Set(videoCodecs)].filter(c => c === 'h264' || (c === 'hevc' && requestedStripes !== 1));
         this._WebSocket = WebSocketImpl || globalThis.WebSocket;
         this._now = now || (() => performance.now());
         this._log = log || (() => {});
@@ -239,6 +254,7 @@ export class HpSession {
     _teardown() {
         this._visibility?.removeEventListener('visibilitychange', this._onVisibilityChange);
         this._presentationDeadline = null;
+        this._avcIdrDeadline = null;
         for (const t of this._timers) clearTimeout(t);
         for (const t of this._intervals) clearInterval(t);
         this._timers.clear();
@@ -256,6 +272,7 @@ export class HpSession {
             this._audio = null;
         }
         this._torn = true;
+        this._deferredInitialFailure = null;
         this._reoffering = false;
         this._pendingSecrets = null;
         this._nativeMedia?.abandon();
@@ -308,6 +325,10 @@ export class HpSession {
         const now = this._now();
         const deadline = this._presentationDeadline;
         if (deadline) deadline.at = now + deadline.duration;
+        if (this._avcIdrDeadline !== null) {
+            this._avcIdrDeadline = now + AVC_IDR_GRACE_MS;
+            this._requestAvcIdr();
+        }
         if (this._lastMediaAt !== null) this._lastMediaAt = now;
         if (this._lastPictureAt !== null) this._lastPictureAt = now;
         this._overloadedSince = null;
@@ -348,19 +369,51 @@ export class HpSession {
     _maybeOffer() {
         if (this.state !== 'idle' || !this._message1 || !this._wsOpen || this._offerHeld) return;
         this._setState('offering');
-        this._secrets = generateSecrets();
-        this._prepareOffer(this._secrets).then((offer) => {
-            if (this.state !== 'offering') return;
-            this._sendOffer(offer);
-            this._timeout(ANSWER_MS, () => {
-                if (this.state === 'offering') this._fail('no-answer');
-            });
-        }, e => this._fail('offer', e.message));
+        this._sendInitialOffer();
+    }
+
+    _sendInitialOffer() {
+        const secrets = this._secrets = generateSecrets();
+        this._answerExpected = false;
+        this._prepareOffer(secrets).then((offer) => {
+            const send = () => {
+                if (this.state !== 'offering' || this._secrets !== secrets) return;
+                if (this._allowStripeFallback && this._startupRetryUsed && this._visibility?.hidden) {
+                    this._deferredInitialFailure = send;
+                    return;
+                }
+                this._answerExpected = true;
+                this._sendOffer(offer);
+                this._timeout(ANSWER_MS, () => this._initialAnswerFailed(secrets, 'no-answer'));
+            };
+            send();
+        }, error => {
+            if (this.state === 'offering' && this._secrets === secrets) this._fail('offer', error.message);
+        });
+    }
+
+    _initialAnswerFailed(secrets, reason, detail) {
+        if (this.state !== 'offering' || this._secrets !== secrets) return;
+        if (this._allowStripeFallback && this._visibility?.hidden) {
+            this._deferredInitialFailure = () => this._initialAnswerFailed(secrets, reason, detail);
+            return;
+        }
+        if (!this._canFallbackToFourStripes()) {
+            this._fail(reason, detail);
+            return;
+        }
+        this._useFourStripes();
+        this._answering = false;
+        this._early = null;
+        this._nativeMedia?.abandon();
+        this._sendInitialOffer();
     }
 
     async _prepareOffer(secrets) {
         const [offer] = await Promise.all([
-            buildOffer(secrets, { endpoint: this._endpoint, videoCodecs: this._videoCodecs }),
+            buildOffer(secrets, {
+                endpoint: this._endpoint, videoCodecs: this._videoCodecs, requestedStripes: this._requestedStripes,
+            }),
             this._nativeMedia?.prepare(secrets),
         ]);
         return offer;
@@ -382,7 +435,7 @@ export class HpSession {
         // without disturbing the picture on screen. Its failure is not the
         // session's; the old stream stays.
         if (this._reoffering) {
-            if (this._answeringReoffer) return;
+            if (!this._answerExpected || this._answeringReoffer) return;
             this._answeringReoffer = true;
             const gen = this._reofferGen;
             this._swapMedia(payload, gen).catch((e) => {
@@ -393,9 +446,10 @@ export class HpSession {
             });
             return;
         }
-        if (this.state !== 'offering' || this._answering) return;
+        if (this.state !== 'offering' || !this._answerExpected || this._answering) return;
         this._answering = true;
-        this._startMedia(payload).catch(e => this._fail('bad-answer', e.message));
+        const secrets = this._secrets;
+        this._startMedia(payload, secrets).catch(e => this._initialAnswerFailed(secrets, 'bad-answer', e.message));
     }
 
     // Ask the server for a new picture size on the open connection: send a
@@ -416,6 +470,7 @@ export class HpSession {
     _beginReoffer() {
         const startup = this.state === 'waiting';
         this._reoffering = true;
+        this._answerExpected = false;
         const gen = ++this._reofferGen;
         // The switch gap is not silence and not a freeze.
         this._lastMediaAt = this._now();
@@ -430,6 +485,7 @@ export class HpSession {
                     this._watchPresentation(0, send);
                     return;
                 }
+                this._answerExpected = true;
                 this._sendOffer(offer);
                 this._watchPresentation(ANSWER_MS, () => {
                     if (this._reofferGen !== gen || !this._reoffering) return;
@@ -445,21 +501,54 @@ export class HpSession {
         });
     }
 
+    _canFallbackToFourStripes() {
+        return this._allowStripeFallback && this._requestedStripes === 1 && !this._startupRetryUsed;
+    }
+
+    _useFourStripes() {
+        this._requestedStripes = 4;
+        this._startupRetryUsed = true;
+        this._log('startup: trying four H.264 stripes on the same session');
+    }
+
     _retryFirstPicture() {
         if (this.state !== 'waiting' || this._startupRetryUsed || this.reoffering()) return false;
-        const { packets, ignored, malformed, duplicates } = this._assembler.stats;
-        if (packets <= ignored + malformed + duplicates) return false;
-        this._startupRetryUsed = true;
+        if (this._canFallbackToFourStripes()) this._useFourStripes();
+        else {
+            const { packets, ignored, malformed, duplicates } = this._assembler.stats;
+            if (packets <= ignored + malformed + duplicates) return false;
+            this._startupRetryUsed = true;
+            this._log('startup: retrying media before showing a picture');
+        }
+        this._avcIdrDeadline = null;
         this._recovering = true;
         this._sink?.holdPicture?.();
-        this._log('startup: retrying media before showing a picture');
         this._beginReoffer();
         return true;
+    }
+
+    _startupVideoFailed(reason, detail) {
+        if (this._canFallbackToFourStripes() && this.state === 'waiting') {
+            if (this.reoffering()) return;
+            if (this._visibility?.hidden) {
+                this._watchPresentation(0, () => this._startupVideoFailed(reason, detail));
+                return;
+            }
+            if (this._retryFirstPicture()) return;
+        }
+        this._fail(reason, detail);
+    }
+
+    _requestAvcIdr() {
+        if (!this._feedback.fullIntra || this._avcIdrRequested || this._visibility?.hidden) return;
+        this._avcIdrRequested = true;
+        this._sendRtcp(CHANNEL_VIDEO, fullIntraRequest({ ssrc: this._secrets.videoSsrc }));
     }
 
     _firstPicturePresented(sink) {
         if (this.state !== 'waiting' || this._sink !== sink || this.reoffering()) return;
         this._presentationDeadline = null;
+        this._avcIdrDeadline = null;
         this._lastPictureAt = this._now();
         this._setState('streaming');
     }
@@ -572,7 +661,7 @@ export class HpSession {
         const state = this.state;
         const startup = state === 'waiting';
         const secrets = this._pendingSecrets;
-        const answer = await parseAnswer(payload);
+        const answer = await parseAnswer(payload, { requestedStripes: this._requestedStripes });
         const ctx = await this._streamContexts(secrets);
         if (!this._reoffering || this._reofferGen !== gen || this.state !== state) return;
 
@@ -612,6 +701,7 @@ export class HpSession {
             height: answer.video.height,
             stripes: answer.video.stripes,
             waitForFullPicture: true,
+            allowNativeAvc: true,
             onFirstPicture: showNew,
             onError: recover,
         });
@@ -650,10 +740,11 @@ export class HpSession {
                   ', ' + answer.video.stripes + ' stripes');
     }
 
-    async _startMedia(payload) {
-        const answer = await parseAnswer(payload);
-        const ctx = await this._streamContexts(this._secrets);
-        if (this.state !== 'offering') return;
+    async _startMedia(payload, secrets = this._secrets) {
+        const answer = await parseAnswer(payload, { requestedStripes: this._requestedStripes });
+        if (this.state !== 'offering' || this._secrets !== secrets) return;
+        const ctx = await this._streamContexts(secrets);
+        if (this.state !== 'offering' || this._secrets !== secrets) return;
 
         this._answer = answer;
         this._ctx = ctx;
@@ -663,11 +754,12 @@ export class HpSession {
             height: answer.video.height,
             stripes: answer.video.stripes,
             waitForFullPicture: true,
+            allowNativeAvc: false,
             onFirstFrame: () => this._firstPicturePresented(sink),
             onError: reason => {
                 if (this._sink !== sink || this.reoffering()) return;
                 if (this.state !== 'streaming') {
-                    this._fail('decoder', reason);
+                    this._startupVideoFailed('decoder', reason);
                 } else if (this._visibility?.hidden) {
                     this._watchPresentation(0, () => this._streamingFail('decoder', reason));
                 } else {
@@ -782,14 +874,16 @@ export class HpSession {
             if (this._audio) this._audio.push(rtp);
             return;
         }
+        const expectedSsrc = ((rtp.ssrc - this.video.ssrc) >>> 0) < this.video.stripes;
         const codec = rtp.payloadType === PAYLOAD_TYPE_HEVC ? 'hevc' : rtp.payloadType === PAYLOAD_TYPE_H264 ? 'h264' : null;
-        if (!this._videoCodecs.includes(codec) || (this.video.codec && this.video.codec !== codec)) {
-            this._fail('unsupported-video', 'payload type ' + rtp.payloadType);
+        if (expectedSsrc && (!this._videoCodecs.includes(codec) || (this.video.codec && this.video.codec !== codec))) {
+            if (this.state === 'waiting' && this.reoffering()) return;
+            this._startupVideoFailed('unsupported-video', 'payload type ' + rtp.payloadType);
             return;
         }
         this.stats.videoPackets++;
         this.stats.videoBytes += rtp.payload.length;
-        if (((rtp.ssrc - this.video.ssrc) >>> 0) >= this.video.stripes) return;
+        if (!expectedSsrc) return;
         this.video.codec = codec;
         this._assembler.codec = codec;
         this._lastVideoPacketAt = now;
@@ -802,6 +896,14 @@ export class HpSession {
         this._lastPictureAt = this._now();
         if (picture.key) this.stats.keyPictures++;
         if (this._sink) this._sink.push(picture);
+        if (this.state === 'waiting' && !this._startupRetryUsed && !this.reoffering()) {
+            // Give the same stream a chance to deliver an independent AVC
+            // picture before spending the only startup re-offer.
+            if (this._sink?.awaitingAvcIdr) {
+                this._avcIdrDeadline ??= this._lastPictureAt + AVC_IDR_GRACE_MS;
+                this._requestAvcIdr();
+            } else this._avcIdrDeadline = null;
+        }
         if (this._feedback.acks) {
             this._sendRtcp(CHANNEL_VIDEO, pictureAck({
                 ssrc: this._secrets.videoSsrc,
@@ -815,10 +917,12 @@ export class HpSession {
     // Packets on one channel are protected and sent strictly in order, so
     // the SRTCP index on the wire never goes backwards.
     _sendRtcp(channel, plain) {
-        const ctx = channel === CHANNEL_VIDEO ? this._ctx.videoOut : this._ctx.audioOut;
+        const media = this._ctx;
+        const ctx = channel === CHANNEL_VIDEO ? media.videoOut : media.audioOut;
         this._sendChain[channel] = this._sendChain[channel].then(async () => {
+            if (this._ctx !== media || !this._ws || !this._wsOpen) return;
             const packet = await ctx.protectRtcp(plain);
-            if (!this._ws || !this._wsOpen) return;
+            if (this._ctx !== media || !this._ws || !this._wsOpen) return;
             const msg = new Uint8Array(packet.length + 1);
             msg[0] = channel;
             msg.set(packet, 1);
@@ -836,8 +940,9 @@ export class HpSession {
         }
         const backlog = (this._sink && this._sink.backlog) || 0;
         const commits = this._sink?.stats?.commits;
-        if (this.state === 'streaming' && backlog && commits !== undefined) {
-            if (this._pendingOutputSince === null || commits !== this._lastCommits) {
+        const decoder = this._sink?.stats?.decoder;
+        if (this.state === 'streaming' && (backlog || this._sink?.decoderSwitchPending) && commits !== undefined) {
+            if (this._pendingOutputSince === null || commits !== this._lastCommits || decoder !== this._lastDecoder) {
                 this._pendingOutputSince = now;
             } else if (now - this._pendingOutputSince >= PICTURE_STALL_MS) {
                 this._sink.holdPicture?.();
@@ -848,6 +953,7 @@ export class HpSession {
             this._pendingOutputSince = null;
         }
         this._lastCommits = commits;
+        this._lastDecoder = decoder;
         if (backlog <= OVERLOAD_PICTURES && this._decrypting <= OVERLOAD_PACKETS) {
             this._overloadedSince = null;
         } else if (this._overloadedSince === null) {
@@ -877,6 +983,10 @@ export class HpSession {
             this._presentationDeadline = null;
             deadline.onElapsed();
             return;
+        }
+        if (this._avcIdrDeadline !== null && now >= this._avcIdrDeadline) {
+            this._avcIdrDeadline = null;
+            if (this._sink?.awaitingAvcIdr && this._retryFirstPicture()) return;
         }
         if (this._assembler) this._assembler.tick(now);
         this._checkLoad(now);

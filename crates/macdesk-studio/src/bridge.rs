@@ -76,6 +76,7 @@ pub async fn start(
         .route("/wire", get(wire))
         .route("/media", get(media))
         .route("/avc", get(decode_avc))
+        .route("/hevc", get(decode_hevc))
         .route(
             "/clipboard-image",
             post(clipboard_image).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
@@ -128,6 +129,25 @@ async fn decode_avc(
         .on_upgrade(move |ws| async move {
             let _permit = permit;
             crate::avc::serve(ws).await
+        })
+        .into_response()
+}
+
+async fn decode_hevc(
+    State(s): State<Session>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !s.allow_media || !same_origin(&s, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(permit) = s.decoders.try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    ws.max_message_size(8 << 20)
+        .on_upgrade(move |ws| async move {
+            let _permit = permit;
+            crate::hevc::serve(ws).await;
         })
         .into_response()
 }

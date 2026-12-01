@@ -53,6 +53,9 @@ Mac 账户名称	Mac account name
 匹配窗口物理像素	Match window pixels
 Retina（2×）	Retina (2×)
 虚拟屏分辨率	Virtual display resolution
+视频格式	Video codec
+HEVC 4:4:4（实验）	HEVC 4:4:4 (experimental)
+自动	Auto
 固定 4K 分辨率	Fixed 4K resolution
 连接名称	Connection name
 端口	Port

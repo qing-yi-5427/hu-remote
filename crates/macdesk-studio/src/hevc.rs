@@ -1,0 +1,636 @@
+//! Local NVDEC relay for one Annex B HEVC 8-bit 4:4:4 stream per socket.
+//!
+//! After `ready`, input is [f64 BE DON][access unit]. Output is
+//! [f64 BE DON][u16 BE width][u16 BE height][primaries, transfer, matrix,
+//! fullRange][Y][U][V]. Planes are tightly packed at visible dimensions.
+//! Nine bytes (DON and zero) acknowledge buffered input. Eight bytes mark
+//! an undisplayed DON at end of stream. Text `drain` ends with `drained`.
+
+use std::{
+    collections::BTreeSet,
+    ffi::{OsString, c_int, c_uint, c_void},
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
+    ptr,
+    sync::OnceLock,
+};
+
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use futures_util::{SinkExt, StreamExt};
+use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
+use mini_cuda::{CUDA_MEMCPY2D_st, CUcontext, CUdevice, CUmemorytype, CUresult};
+use mini_nvcodec::cuvid_sys::*;
+use tokio::sync::mpsc;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+const MAX_WIDTH: u32 = 4096;
+const MAX_HEIGHT: u32 = 2304;
+const MAX_PENDING: usize = 64;
+const MAX_TIMESTAMP: f64 = (1_u64 << 53) as f64 - 1.0;
+const OUTPUT_HEADER: usize = 16;
+const SURFACES: usize = MAX_NUM_REGISTERED_DECODE_SURFACES as usize;
+type Report<T> = Result<T, &'static str>;
+
+struct Driver {
+    _cuda: Library,
+    _nvcuvid: Library,
+    init: unsafe extern "C" fn(c_uint) -> CUresult,
+    device_count: unsafe extern "C" fn(*mut c_int) -> CUresult,
+    device: unsafe extern "C" fn(*mut CUdevice, c_int) -> CUresult,
+    create_context: unsafe extern "C" fn(*mut CUcontext, c_uint, CUdevice) -> CUresult,
+    destroy_context: unsafe extern "C" fn(CUcontext) -> CUresult,
+    copy_2d: unsafe extern "C" fn(*const CUDA_MEMCPY2D_st) -> CUresult,
+    caps: tcuvidGetDecoderCaps,
+    create_parser: tcuvidCreateVideoParser,
+    parse: tcuvidParseVideoData,
+    destroy_parser: tcuvidDestroyVideoParser,
+    create_decoder: tcuvidCreateDecoder,
+    decode: tcuvidDecodePicture,
+    status: tcuvidGetDecodeStatus,
+    destroy_decoder: tcuvidDestroyDecoder,
+    map: tcuvidMapVideoFrame64,
+    unmap: tcuvidUnmapVideoFrame64,
+}
+
+impl Driver {
+    fn load() -> Option<Self> {
+        let mut directory = [0_u16; 260];
+        // SAFETY: GetSystemDirectoryW writes at most the declared capacity.
+        let length = unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) };
+        let length = usize::try_from(length).ok()?;
+        if length == 0 || length >= directory.len() {
+            return None;
+        }
+        let system = PathBuf::from(OsString::from_wide(&directory[..length]));
+        // SAFETY: Only OS-owned driver paths and the System32 dependency
+        // search are used. The handles outlive all resolved SDK entrypoints.
+        unsafe {
+            let cuda =
+                Library::load_with_flags(system.join("nvcuda.dll"), LOAD_LIBRARY_SEARCH_SYSTEM32)
+                    .ok()?;
+            let nvcuvid =
+                Library::load_with_flags(system.join("nvcuvid.dll"), LOAD_LIBRARY_SEARCH_SYSTEM32)
+                    .ok()?;
+            Some(Self {
+                init: *cuda.get(b"cuInit\0").ok()?,
+                device_count: *cuda.get(b"cuDeviceGetCount\0").ok()?,
+                device: *cuda.get(b"cuDeviceGet\0").ok()?,
+                create_context: *cuda.get(b"cuCtxCreate_v2\0").ok()?,
+                destroy_context: *cuda.get(b"cuCtxDestroy_v2\0").ok()?,
+                copy_2d: *cuda.get(b"cuMemcpy2D_v2\0").ok()?,
+                caps: *nvcuvid.get(b"cuvidGetDecoderCaps\0").ok()?,
+                create_parser: *nvcuvid.get(b"cuvidCreateVideoParser\0").ok()?,
+                parse: *nvcuvid.get(b"cuvidParseVideoData\0").ok()?,
+                destroy_parser: *nvcuvid.get(b"cuvidDestroyVideoParser\0").ok()?,
+                create_decoder: *nvcuvid.get(b"cuvidCreateDecoder\0").ok()?,
+                decode: *nvcuvid.get(b"cuvidDecodePicture\0").ok()?,
+                status: *nvcuvid.get(b"cuvidGetDecodeStatus\0").ok()?,
+                destroy_decoder: *nvcuvid.get(b"cuvidDestroyDecoder\0").ok()?,
+                map: *nvcuvid.get(b"cuvidMapVideoFrame64\0").ok()?,
+                unmap: *nvcuvid.get(b"cuvidUnmapVideoFrame64\0").ok()?,
+                _cuda: cuda,
+                _nvcuvid: nvcuvid,
+            })
+        }
+    }
+}
+
+fn check(status: CUresult, detail: &'static str) -> Report<()> {
+    if status == CUresult::CUDA_SUCCESS {
+        Ok(())
+    } else {
+        Err(detail)
+    }
+}
+
+struct Context {
+    driver: &'static Driver,
+    handle: CUcontext,
+}
+
+impl Context {
+    fn open() -> Option<(Self, CUVIDDECODECAPS)> {
+        static DRIVER: OnceLock<Option<Driver>> = OnceLock::new();
+        let driver = DRIVER.get_or_init(Driver::load).as_ref()?;
+        let mut count = 0;
+        // SAFETY: The owned blocking thread calls driver init first and
+        // retains the chosen CUDA context as current until it is destroyed.
+        unsafe {
+            check((driver.init)(0), "CUDA initialization").ok()?;
+            check((driver.device_count)(&mut count), "CUDA device count").ok()?;
+            for number in 0..count {
+                let mut device = 0;
+                if (driver.device)(&mut device, number) != CUresult::CUDA_SUCCESS {
+                    continue;
+                }
+                let mut handle = ptr::null_mut();
+                if (driver.create_context)(&mut handle, 0, device) != CUresult::CUDA_SUCCESS {
+                    continue;
+                }
+                let context = Self { driver, handle };
+                // The POD capability structure permits initialization to zero.
+                let mut caps: CUVIDDECODECAPS = std::mem::zeroed();
+                caps.eCodecType = cudaVideoCodec::HEVC;
+                caps.eChromaFormat = cudaVideoChromaFormat::YUV444;
+                if (driver.caps)(&mut caps) == CUresult::CUDA_SUCCESS && supports_4k(&caps) {
+                    return Some((context, caps));
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        // SAFETY: This thread is the sole context owner. Parser and decoder
+        // are destroyed before the context by Decoder::drop.
+        unsafe { (self.driver.destroy_context)(self.handle) };
+    }
+}
+
+fn fits_caps(caps: &CUVIDDECODECAPS, width: u32, height: u32) -> bool {
+    width >= u32::from(caps.nMinWidth)
+        && height >= u32::from(caps.nMinHeight)
+        && width <= caps.nMaxWidth
+        && height <= caps.nMaxHeight
+        && width.div_ceil(16) * height.div_ceil(16) <= caps.nMaxMBCount
+}
+
+fn supports_4k(caps: &CUVIDDECODECAPS) -> bool {
+    caps.bIsSupported != 0
+        && caps.nOutputFormatMask & (1 << cudaVideoSurfaceFormat::YUV444.0) != 0
+        && fits_caps(caps, 3840, 2160)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Geometry {
+    coded_width: u32,
+    coded_height: u32,
+    left: usize,
+    top: usize,
+    width: u16,
+    height: u16,
+}
+
+impl Geometry {
+    fn from_format(format: &CUVIDEOFORMAT, caps: &CUVIDDECODECAPS) -> Option<Self> {
+        let (coded_width, coded_height) = (format.coded_width, format.coded_height);
+        let area = format.display_area;
+        if coded_width == 0
+            || coded_height == 0
+            || coded_width > MAX_WIDTH
+            || coded_height > MAX_HEIGHT
+            || (coded_width | coded_height) & 1 != 0
+            || !fits_caps(caps, coded_width, coded_height)
+            || area.left < 0
+            || area.top < 0
+            || area.right <= area.left
+            || area.bottom <= area.top
+            || area.right as u32 > coded_width
+            || area.bottom as u32 > coded_height
+        {
+            return None;
+        }
+        Some(Self {
+            coded_width,
+            coded_height,
+            left: area.left as usize,
+            top: area.top as usize,
+            width: (area.right - area.left) as u16,
+            height: (area.bottom - area.top) as u16,
+        })
+    }
+}
+
+struct Flow {
+    driver: &'static Driver,
+    caps: CUVIDDECODECAPS,
+    decoder: CUvideodecoder,
+    geometry: Option<Geometry>,
+    surface_count: c_int,
+    color: [u8; 4],
+    colors: [Option<[u8; 4]>; SURFACES],
+    pending: BTreeSet<i64>,
+    output: mpsc::Sender<Message>,
+    callback_error: Option<&'static str>,
+}
+
+impl Flow {
+    fn sequence(&mut self, format: &CUVIDEOFORMAT) -> Report<c_int> {
+        if format.codec != cudaVideoCodec::HEVC
+            || format.chroma_format != cudaVideoChromaFormat::YUV444
+            || format.bit_depth_luma_minus8 != 0
+            || format.bit_depth_chroma_minus8 != 0
+            || format.progressive_sequence == 0
+        {
+            return Err("NVDEC requires progressive HEVC 8-bit 4:4:4");
+        }
+        let geometry = Geometry::from_format(format, &self.caps).ok_or("invalid NVDEC geometry")?;
+        let surfaces = c_int::from(format.min_num_decode_surfaces).max(2);
+        if surfaces as usize > SURFACES {
+            return Err("too many NVDEC decode surfaces");
+        }
+        let vui = format.video_signal_description;
+        self.color = [
+            vui.color_primaries,
+            vui.transfer_characteristics,
+            vui.matrix_coefficients,
+            vui.video_full_range_flag() as u8,
+        ];
+        if let Some(current) = self.geometry {
+            if current != geometry || surfaces > self.surface_count {
+                return Err("NVDEC stream changed geometry");
+            }
+            return Ok(self.surface_count);
+        }
+        // SAFETY: All reserved fields of this POD SDK struct must be zero.
+        let mut request: CUVIDDECODECREATEINFO = unsafe { std::mem::zeroed() };
+        request.CodecType = cudaVideoCodec::HEVC;
+        request.ChromaFormat = cudaVideoChromaFormat::YUV444;
+        request.OutputFormat = cudaVideoSurfaceFormat::YUV444;
+        request.DeinterlaceMode = cudaVideoDeinterlaceMode::WEAVE;
+        request.ulCreationFlags = cudaVideoCreate_PreferCUVID;
+        request.ulWidth = geometry.coded_width;
+        request.ulHeight = geometry.coded_height;
+        request.ulNumDecodeSurfaces = surfaces as u32;
+        request.ulNumOutputSurfaces = 1;
+        // Keep the coded raster. The copy below applies only the conformance
+        // crop, with no driver scaling, padding sampling or chroma conversion.
+        request.ulTargetWidth = geometry.coded_width;
+        request.ulTargetHeight = geometry.coded_height;
+        request.display_area = CUVIDRECT {
+            left: 0,
+            top: 0,
+            right: geometry.coded_width as i16,
+            bottom: geometry.coded_height as i16,
+        };
+        // SAFETY: The current CUDA context is held by the relay worker.
+        check(
+            unsafe { (self.driver.create_decoder)(&mut self.decoder, &mut request) },
+            "NVDEC decoder creation",
+        )?;
+        self.geometry = Some(geometry);
+        self.surface_count = surfaces;
+        Ok(surfaces)
+    }
+
+    fn decode(&mut self, picture: &mut CUVIDPICPARAMS) -> Report<c_int> {
+        let index = picture_index(picture.CurrPicIdx, self.surface_count)?;
+        if self.decoder.is_null() || picture.field_pic_flag != 0 {
+            return Err("invalid NVDEC picture");
+        }
+        // SAFETY: The SDK parser owns picture and its bitstream until this
+        // synchronous callback returns; the same worker owns the decoder.
+        check(
+            unsafe { (self.driver.decode)(self.decoder, picture) },
+            "NVDEC decode",
+        )?;
+        self.colors[index] = Some(self.color);
+        Ok(1)
+    }
+
+    fn display(&mut self, info: &CUVIDPARSERDISPINFO) -> Report<c_int> {
+        let index = picture_index(info.picture_index, self.surface_count)?;
+        let geometry = self.geometry.ok_or("missing NVDEC geometry")?;
+        let color = self.colors[index]
+            .take()
+            .ok_or("missing NVDEC picture color")?;
+        if !self.pending.remove(&info.timestamp) {
+            return Err("unknown NVDEC picture timestamp");
+        }
+        let width = usize::from(geometry.width);
+        let height = usize::from(geometry.height);
+        let length = OUTPUT_HEADER + 3 * width * height;
+        let mut reply = Vec::new();
+        reply
+            .try_reserve_exact(length)
+            .map_err(|_| "NVDEC frame allocation")?;
+        reply.extend_from_slice(&timestamp(info.timestamp));
+        reply.extend_from_slice(&geometry.width.to_be_bytes());
+        reply.extend_from_slice(&geometry.height.to_be_bytes());
+        reply.extend_from_slice(&color);
+        reply.resize(length, 0);
+
+        // SAFETY: CUVIDPROCPARAMS is POD and all unused fields must be zero.
+        let mut params: CUVIDPROCPARAMS = unsafe { std::mem::zeroed() };
+        params.progressive_frame = 1;
+        let (mut device_pointer, mut pitch) = (0, 0);
+        // SAFETY: The index is a valid decoded surface, and all output
+        // pointers remain alive for the synchronous map call.
+        check(
+            unsafe {
+                (self.driver.map)(
+                    self.decoder,
+                    info.picture_index,
+                    &mut device_pointer,
+                    &mut pitch,
+                    &mut params,
+                )
+            },
+            "NVDEC map",
+        )?;
+        let copied = self.copy_frame(
+            info.picture_index,
+            geometry,
+            device_pointer,
+            pitch as usize,
+            &mut reply[OUTPUT_HEADER..],
+        );
+        // SAFETY: Mapping succeeded; release that exact surface regardless of
+        // copy/decoder status before publishing the frame to the socket.
+        let unmapped = unsafe { (self.driver.unmap)(self.decoder, device_pointer) };
+        copied?;
+        check(unmapped, "NVDEC unmap")?;
+        self.send(Message::Binary(reply.into()))?;
+        Ok(1)
+    }
+
+    fn copy_frame(
+        &self,
+        index: c_int,
+        geometry: Geometry,
+        device: u64,
+        pitch: usize,
+        output: &mut [u8],
+    ) -> Report<()> {
+        // SAFETY: All fields of this driver-written POD struct may be zeroed.
+        let mut status: CUVIDGETDECODESTATUS = unsafe { std::mem::zeroed() };
+        // SAFETY: This surface has been mapped and remains owned by the decoder.
+        check(
+            unsafe { (self.driver.status)(self.decoder, index, &mut status) },
+            "NVDEC decode status",
+        )?;
+        if status.decodeStatus != cuvidDecodeStatus::SUCCESS
+            || device == 0
+            || pitch < geometry.coded_width as usize
+        {
+            return Err("NVDEC rejected or concealed a picture");
+        }
+        let (width, height) = (usize::from(geometry.width), usize::from(geometry.height));
+        for (plane, target) in output.chunks_exact_mut(width * height).enumerate() {
+            let copy = CUDA_MEMCPY2D_st {
+                srcXInBytes: geometry.left,
+                srcY: plane * geometry.coded_height as usize + geometry.top,
+                srcMemoryType: CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                srcHost: ptr::null(),
+                srcDevice: device,
+                srcArray: ptr::null_mut(),
+                srcPitch: pitch,
+                dstXInBytes: 0,
+                dstY: 0,
+                dstMemoryType: CUmemorytype::CU_MEMORYTYPE_HOST,
+                dstHost: target.as_mut_ptr().cast(),
+                dstDevice: 0,
+                dstArray: ptr::null_mut(),
+                dstPitch: width,
+                WidthInBytes: width,
+                Height: height,
+            };
+            // SAFETY: NVDEC YUV444 stores Y, U and V with equal pitch and
+            // surface height. Geometry bounds the source crop and target.
+            check(unsafe { (self.driver.copy_2d)(&copy) }, "NVDEC plane copy")?;
+        }
+        Ok(())
+    }
+
+    fn send(&self, message: Message) -> Report<()> {
+        self.output
+            .blocking_send(message)
+            .map_err(|_| "viewer disconnected")
+    }
+
+    fn record(&mut self, result: Report<c_int>) -> c_int {
+        match result {
+            Ok(value) => value,
+            Err(detail) => {
+                self.callback_error = Some(detail);
+                0
+            }
+        }
+    }
+}
+
+fn picture_index(index: c_int, surfaces: c_int) -> Report<usize> {
+    if index < 0 || index >= surfaces {
+        return Err("invalid NVDEC surface index");
+    }
+    Ok(index as usize)
+}
+
+unsafe extern "C" fn sequence(user: *mut c_void, format: *mut CUVIDEOFORMAT) -> c_int {
+    // SAFETY: The worker owns the boxed Flow indefinitely across parser
+    // callbacks. The SDK calls synchronously with a valid format pointer.
+    let (flow, format) = unsafe { (&mut *user.cast::<Flow>(), &*format) };
+    if flow.callback_error.is_some() {
+        return 0;
+    }
+    let result = flow.sequence(format);
+    flow.record(result)
+}
+
+unsafe extern "C" fn decode(user: *mut c_void, picture: *mut CUVIDPICPARAMS) -> c_int {
+    // SAFETY: These are live, exclusively borrowed for the parser callback.
+    let (flow, picture) = unsafe { (&mut *user.cast::<Flow>(), &mut *picture) };
+    if flow.callback_error.is_some() {
+        return 0;
+    }
+    let result = flow.decode(picture);
+    flow.record(result)
+}
+
+unsafe extern "C" fn display(user: *mut c_void, info: *mut CUVIDPARSERDISPINFO) -> c_int {
+    // SAFETY: The worker owns Flow. Null display info is reserved for an
+    // explicit NOTIFY_EOS packet, which this protocol does not send.
+    let (flow, info) = unsafe { (&mut *user.cast::<Flow>(), info.as_ref()) };
+    if flow.callback_error.is_some() {
+        return 0;
+    }
+    let result = info.map_or(Err("missing NVDEC display data"), |info| flow.display(info));
+    flow.record(result)
+}
+
+struct Decoder {
+    context: Context,
+    parser: CUvideoparser,
+    flow: Box<Flow>,
+}
+
+impl Decoder {
+    fn new(output: mpsc::Sender<Message>) -> Option<Self> {
+        let (context, caps) = Context::open()?;
+        let mut this = Self {
+            parser: ptr::null_mut(),
+            flow: Box::new(Flow {
+                driver: context.driver,
+                caps,
+                decoder: ptr::null_mut(),
+                geometry: None,
+                surface_count: 0,
+                color: [2, 2, 2, 0],
+                colors: [None; SURFACES],
+                pending: BTreeSet::new(),
+                output,
+                callback_error: None,
+            }),
+            context,
+        };
+        // SAFETY: Zeroed reserved fields and nullable callback pointers in the SDK POD.
+        let mut params: CUVIDPARSERPARAMS = unsafe { std::mem::zeroed() };
+        params.CodecType = cudaVideoCodec::HEVC;
+        params.ulMaxNumDecodeSurfaces = 1;
+        params.ulMaxDisplayDelay = 0;
+        params.pUserData = (&raw mut *this.flow).cast();
+        params.pfnSequenceCallback = Some(sequence);
+        params.pfnDecodePicture = Some(decode);
+        params.pfnDisplayPicture = Some(display);
+        // SAFETY: One parser on this thread uses the stable boxed callbacks;
+        // the parser is destroyed before its callbacks or context.
+        check(
+            unsafe { (this.context.driver.create_parser)(&mut this.parser, &mut params) },
+            "NVDEC parser creation",
+        )
+        .ok()?;
+        Some(this)
+    }
+
+    fn submit(&mut self, input: &[u8]) -> Report<()> {
+        let (token, data) = request(input)?;
+        if self.flow.pending.len() >= MAX_PENDING || !self.flow.pending.insert(token) {
+            return Err("NVDEC input queue or timestamp");
+        }
+        let mut packet = CUVIDSOURCEDATAPACKET {
+            flags: CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE,
+            payload_size: data.len() as u32,
+            payload: data.as_ptr(),
+            timestamp: token,
+        };
+        self.parse(&mut packet)?;
+        if self.flow.pending.contains(&token) {
+            let mut ack = timestamp(token).to_vec();
+            ack.push(0);
+            self.flow.send(Message::Binary(ack.into()))?;
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Report<()> {
+        let mut packet = CUVIDSOURCEDATAPACKET {
+            flags: CUVID_PKT_ENDOFSTREAM,
+            payload_size: 0,
+            payload: ptr::null(),
+            timestamp: 0,
+        };
+        self.parse(&mut packet)?;
+        for token in &self.flow.pending {
+            self.flow
+                .send(Message::Binary(timestamp(*token).to_vec().into()))?;
+        }
+        self.flow.send(Message::Text("drained".into()))
+    }
+
+    fn parse(&mut self, packet: &mut CUVIDSOURCEDATAPACKET) -> Report<()> {
+        // SAFETY: The SDK reads packet and invokes callbacks within this call
+        // on the sole thread that owns this context and parser.
+        let status = unsafe { (self.context.driver.parse)(self.parser, packet) };
+        if let Some(detail) = self.flow.callback_error.take() {
+            return Err(detail);
+        }
+        check(status, "NVDEC parse")
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // SAFETY: Both handles were created and used on this worker. No
+        // callbacks or mappings remain before destruction.
+        unsafe {
+            if !self.parser.is_null() {
+                (self.context.driver.destroy_parser)(self.parser);
+            }
+            if !self.flow.decoder.is_null() {
+                (self.context.driver.destroy_decoder)(self.flow.decoder);
+            }
+        }
+    }
+}
+
+fn request(input: &[u8]) -> Report<(i64, &[u8])> {
+    let (header, data) = input
+        .split_first_chunk::<8>()
+        .ok_or("invalid NVDEC request")?;
+    let don = f64::from_be_bytes(*header);
+    if !(0.0..=MAX_TIMESTAMP).contains(&don)
+        || don.fract() != 0.0
+        || !data.starts_with(&[0, 0, 0, 1]) && !data.starts_with(&[0, 0, 1])
+    {
+        return Err("invalid NVDEC timestamp or Annex B access unit");
+    }
+    Ok((don as i64 + 1, data))
+}
+
+fn timestamp(token: i64) -> [u8; 8] {
+    ((token - 1) as f64).to_be_bytes()
+}
+
+fn run(mut commands: mpsc::Receiver<Message>, output: mpsc::Sender<Message>) {
+    let Some(mut decoder) = Decoder::new(output.clone()) else {
+        let _ = output.blocking_send(Message::Text("unavailable".into()));
+        return;
+    };
+    if decoder.flow.send(Message::Text("ready".into())).is_err() {
+        return;
+    }
+    while let Some(message) = commands.blocking_recv() {
+        let (result, drained) = match message {
+            Message::Binary(data) => (decoder.submit(&data), false),
+            Message::Text(text) if text.as_str() == "drain" => (decoder.drain(), true),
+            _ => (Err("unsupported NVDEC command"), false),
+        };
+        if let Err(reason) = result {
+            let _ = output.blocking_send(Message::Close(Some(CloseFrame {
+                code: 1011,
+                reason: reason.into(),
+            })));
+            return;
+        }
+        if drained {
+            return;
+        }
+    }
+}
+
+pub async fn serve(socket: WebSocket) {
+    // Bounded in both directions, with only the parser's DPB retaining decoded
+    // references. One blocking worker keeps the CUDA context on one thread.
+    let (commands, reader) = mpsc::channel(1);
+    let (output, mut replies) = mpsc::channel(1);
+    tokio::task::spawn_blocking(move || run(reader, output));
+    let (mut writer, mut reader) = socket.split();
+    let receive = async {
+        while let Some(Ok(message)) = reader.next().await {
+            match message {
+                Message::Close(_) => break,
+                Message::Ping(_) | Message::Pong(_) => continue,
+                message => {
+                    if commands.send(message).await.is_err() {
+                        // Let buffered terminal output reach the client first.
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        }
+    };
+    let send = async {
+        while let Some(message) = replies.recv().await {
+            if writer.send(message).await.is_err() {
+                return;
+            }
+        }
+        let _ = writer.close().await;
+    };
+    tokio::select! {
+        () = receive => {}
+        () = send => {}
+    }
+}

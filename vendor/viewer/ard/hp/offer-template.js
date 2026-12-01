@@ -24,6 +24,13 @@ export const MODE_VIDEO = 7;
 export const PAYLOAD_TYPE_HEVC = 100;
 export const PAYLOAD_TYPE_H264 = 123;
 
+// Some Macs end virtual-display negotiation when both codecs are offered.
+export function chooseVideoCodecs(available, choice) {
+    const preferred = choice === 'h264' || choice === 'hevc'
+        ? choice : available.includes('h264') ? 'h264' : 'hevc';
+    return available.includes(preferred) ? [preferred] : [];
+}
+
 const FEATURES_H264 = 'FLS;MS:-1;LF:-1;LTR;CABAC;POS:0;EOD:1;HTS:2;RR:3;SW:4;AR:8/5,5/8;XR:8/5,5/8;';
 const FEATURES_HEVC = 'FLS;LF:-1;POS:5;EOD:1;HTS:2;RR:3;POSE:4;SW:0;AR:8/5,5/8;XR:8/5,5/8;';
 
@@ -80,8 +87,13 @@ export function audioBlobFields({ ssrc, ntpTime }) {
     ];
 }
 
-export function videoBlobFields({ ssrc, ntpTime, videoCodecs = ['h264','hevc'] }) {
+export function videoBlobFields({ ssrc, ntpTime, videoCodecs = ['h264','hevc'], requestedStripes = 4 }) {
     if (!Array.isArray(videoCodecs) || !videoCodecs.some(c=>c==='h264' || c==='hevc')) throw new Error('No usable video codec');
+    if (requestedStripes !== 1 && requestedStripes !== 4) throw new Error('Unsupported requested stripe count');
+    if (requestedStripes === 1) {
+        if (!videoCodecs.includes('h264')) throw new Error('Single-stripe video requires H.264');
+        videoCodecs = ['h264'];
+    }
     return [
         [1, 1],
         [2, 1],
@@ -90,7 +102,7 @@ export function videoBlobFields({ ssrc, ntpTime, videoCodecs = ['h264','hevc'] }
             [2, 0],
             ...(videoCodecs.includes('h264') ? [[3, payloadEntry(PAYLOAD_TYPE_H264, [1, 2, 1, 2], FEATURES_H264, 1)]] : []),
             ...(videoCodecs.includes('hevc') ? [[3, payloadEntry(PAYLOAD_TYPE_HEVC, [1, 2], FEATURES_HEVC, 14)]] : []),
-            [6, 4],
+            [6, requestedStripes],
             [7, 1],
             [8, 255],
             [9, 1],

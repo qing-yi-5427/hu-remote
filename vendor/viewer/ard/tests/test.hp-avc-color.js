@@ -15,6 +15,15 @@ const annex = (...units) => Uint8Array.from(Buffer.from(units.map(unit => `00000
 const rgb709 = { fullRange: true, primaries: 'bt709', transfer: 'bt709', matrix: 'bt709' };
 const rgb601 = { fullRange: false, primaries: 'smpte170m', transfer: 'smpte170m', matrix: 'smpte170m' };
 
+test('restricts first-picture release to low-delay SPS with implicit picture order', () => {
+    const parameters = new AvcColor();
+    // 96×64 Baseline SPS, one reference frame, no cropping or VUI.
+    const implicit = '6742c00ada1899'; // pic_order_cnt_type 2
+    const explicit = '6742c00af43132'; // pic_order_cnt_type 0
+    assert.equal(parameters.metadataForPicture(annex(implicit, full[1], full[2])).canReleaseFirst, true);
+    assert.equal(parameters.metadataForPicture(annex(explicit, full[1], full[2])).canReleaseFirst, false);
+});
+
 test('uses the active PPS and SPS rather than merely the latest color declaration', () => {
     const color = new AvcColor();
     assert.deepEqual(color.forPicture(annex(...full)), rgb709);

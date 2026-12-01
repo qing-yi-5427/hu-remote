@@ -155,6 +155,7 @@ RFB.prototype._negotiateProtocolVersion = function () {
             this._ardSessionType = null;  // 1=ShareDisplay, 2=VirtualDisplay
             this._ardVirtualLoginGranted = false;
             this._ardVirtualDisplayAsked = false;   // message 0x1d was sent
+            this._ardHpSingleStripeStartup = false;
             this._ardVirtualLogin = this._ardVirtualLogin ?? 1; // 0=always share, 1=show picker, 2=always virtual
             this._ardDeferredFBURequest = false;
             // The server pushes updates (AutoFBUpdate), so noVNC's own
@@ -1744,13 +1745,20 @@ RFB.prototype._ardHpStart = function () {
     if (!holdOffer && !this._ardEncryptionEnabled) {
         Log.Warn("ARD HP: this connection is not encrypted, so the media keys are not either");
     }
+    const singleStripe = this._mirraWindowsViewer && this.ardOnVirtualDisplay() &&
+        this._ardHpVirtualDisplay !== false && this._ardVideoCodecs?.includes('h264');
     this._ardHp = new HpSession({
         mediaUrl: this._ardHpMediaUrl,
         holdOffer,
         feedback: this._ardHpFeedback,
         videoCodecs: this._ardVideoCodecs,
+        requestedStripes: singleStripe ? 1 : 4,
+        allowStripeFallback: !!singleStripe,
         endpoint: this._ardHpEndpoint,
-        sendOffer: bytes => RFB.messages.ardMediaStreamNegotiation(this._sock, bytes),
+        sendOffer: bytes => {
+            if (singleStripe && this._ardHp?.state === 'offering') this._ardHpSingleStripeStartup = true;
+            RFB.messages.ardMediaStreamNegotiation(this._sock, bytes);
+        },
         createSink: opts => new VideoSink({
             ...opts,
             target: this._canvas,
@@ -1797,6 +1805,7 @@ RFB.prototype._ardHpOnState = function (state, reason) {
     // TCP during media, exactly as Apple's own viewer does. Silencing it too
     // let the subscription lapse after ~3s and froze the cursor.
     this._sock._ardHpQuiet = state === 'waiting' || state === 'streaming';
+    if (state === 'streaming') this._ardHpSingleStripeStartup = false;
 
     if (state === 'streaming' && this._ardVirtualMediaPending && this._ardEncryptionEnabled) {
         this._ardVirtualMediaPending = false;
@@ -1814,11 +1823,13 @@ RFB.prototype._ardHpOnState = function (state, reason) {
         // Not again on this connection.
         this._ardHpFailed = true;
         this._ardHp = null;
-        if (this._ardRequireVirtual && !this._ardVirtualLoginGranted) return this._ardRejectVirtual();
+        if (this._ardHpSingleStripeStartup || (this._ardRequireVirtual && !this._ardVirtualLoginGranted)) {
+            return this._ardRejectVirtual();
+        }
         // The server never opened the negotiation, so this is an ordinary
         // session: carry on in it. Any later failure leaves the server in a
         // state not yet understood; the page reconnects.
-        if (reason === 'no-message1' && this._rfbConnectionState === 'connected') {
+        if (reason === 'no-message1' && this._rfbConnectionState === 'connected' && !this._ardRequireHighPerf) {
             this._ardQualitySwitch();
         }
     }

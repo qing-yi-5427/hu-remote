@@ -7,7 +7,7 @@
 import { describe, it } from 'node:test';
 import { deepStrictEqual, strictEqual, ok } from 'node:assert';
 
-import { receiverReport, pictureAck, rateControl } from '../hp/feedback.js';
+import { receiverReport, pictureAck, rateControl, fullIntraRequest } from '../hp/feedback.js';
 
 // Helper: hex string → Uint8Array
 function hex(s) {
@@ -27,6 +27,10 @@ function u16(bytes, offset) {
 function u32(bytes, offset) {
     return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(offset, false);
 }
+
+it('encodes the legacy Full INTRA-frame Request with the requester SSRC', () => {
+    deepStrictEqual(fullIntraRequest({ ssrc: 0xa1b2c3d4 }), hex('80 c0 00 01 a1 b2 c3 d4'));
+});
 
 // Walk a compound packet, checking each RTCP length field (words − 1)
 // against the bytes that are actually there. Returns the packet types.

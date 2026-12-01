@@ -110,6 +110,10 @@ import { openStudioLicenses } from './ard/studio-licenses.js';
         params.set('deskClipboard',q.get('clipboard')==='0'?'0':'1');
         params.set('deskCtrlCommand',q.get('ctrlCommand')==='0'?'0':'1');
         params.set('deskReconnect',q.get('reconnect')==='0'?'0':'1');
+        const codec = q.get('codec');
+        if (params.get('ardSessionType') === 'highperf' && ['h264', 'hevc'].includes(codec)) {
+            params.set('ardVideoCodec', codec);
+        }
         if(ssh || q.get('reducedColor')==='1') params.set('ardQuality','thousands');
         if(ssh) params.set('ardAllowHighPerf','false');
         location.assign('ard.html?'+params);

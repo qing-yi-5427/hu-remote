@@ -1,7 +1,8 @@
-(async ({packets, seconds, sparseCount}) => {
+(async ({packets, seconds, sparseCount, codec = 'h264', denseReadbackPeriodMs = 0, warmFirstCapture = false, fps = 60}) => {
     const {VideoSink} = await import('./ard/hp/video-sink.js');
     const supportedCodecs = await VideoSink.supportedCodecs();
-    if (!supportedCodecs.includes('h264')) throw new Error('The release WebView2 did not advertise H.264');
+    if (!supportedCodecs.includes(codec)) throw new Error('The packaged viewer did not advertise ' + codec);
+    const codecTag = codec === 'h264' ? {codec} : {};
     const bytes = new Uint8Array(window.qaReplayBytes.reduce((size, part) => size + part.length, 0));
     let offset = 0;
     for (const part of window.qaReplayBytes) {
@@ -11,7 +12,7 @@
     delete window.qaReplayBytes;
 
     const width = 3840, height = 2160, stripeHeight = 544, stripeCount = 4;
-    const period = 1000/60, captures = seconds*60, densePackets = captures*stripeCount;
+    const period = 1000/fps, captures = seconds*fps, densePackets = captures*stripeCount;
     const root = document.createElement('main'), target = document.createElement('canvas');
     Object.assign(root.style, {position:'relative', width:'min(100vw, 177.78vh)', aspectRatio:'16 / 9',
                               margin:'auto', background:'#12181c'});
@@ -25,15 +26,28 @@
     const timeline = new Map(), errors = [];
     let maxBacklog = 0, maxDecodeQueue = 0, firstPicture = null, raf, observed = 0;
     let rafUpdates = 0, lastCommit = 0, rafEqualCapture = -1, lastDenseSample;
+    let denseSamplingAt = -Infinity;
     let mixedVisible = 0, unreadable = 0;
     const denseSource = new Set(), denseVisible = new Set();
+    const fullCommitTimes = [];
     const decodedFormats = new Set();
+    let firstColorSpace, nativeChroma, nativeChromaTask;
     const extra = new Map();
     const sink = new VideoSink({target, width, height, stripes:stripeCount, waitForFullPicture:true,
         onFirstPicture:() => { firstPicture = performance.now(); }, onError:error => errors.push(String(error))});
     const present = sink._present.bind(sink), paint = sink._paint.bind(sink);
     sink._paint = frame => {
         decodedFormats.add(frame.format??'unknown');
+        if (codec === 'hevc' && frame.format === 'I444' && !nativeChromaTask) {
+            firstColorSpace = frame.colorSpace.toJSON();
+            const sample = frame.clone();
+            const options = {rect:{x:516,y:84,width:16,height:4}};
+            const bytes = new Uint8Array(sample.allocationSize(options));
+            nativeChromaTask = sample.copyTo(bytes, options).then(layout => {
+                const row = index => Array.from(bytes.slice(layout[index].offset, layout[index].offset + 16));
+                nativeChroma = {Cb:row(1), Cr:row(2)};
+            }).catch(error => errors.push('HEVC sample: ' + error.name)).finally(() => sample.close());
+        }
         const info = timeline.get(frame.timestamp);
         if (info) info.decoded = performance.now();
         return paint(frame);
@@ -43,7 +57,10 @@
         present();
         if (sink.stats.commits === before) return;
         const now = performance.now();
-        if (source < captures && stripes.length === stripeCount) denseSource.add(source);
+        if (source < captures && stripes.length === stripeCount && !denseSource.has(source)) {
+            denseSource.add(source);
+            fullCommitTimes.push(now);
+        }
         if (extra.has(source)) Object.assign(extra.get(source), {committed:now, paintedStripes:stripes});
     };
 
@@ -63,10 +80,23 @@
             return word;
         });
     }
+    function canvasChroma() {
+        return Array.from({length:stripeCount}, (_,stripe) => {
+            read.drawImage(sink._canvas,516,stripeHeight*stripe+84,16,1,0,0,16,1);
+            const rgb=read.getImageData(0,0,16,1).data;
+            return Array.from({length:16}, (_,i) => Array.from(rgb.slice(i*4,i*4+3)));
+        });
+    }
     function observe() {
         observed++;
         if (sink.stats.commits !== lastCommit && sink._painted) {
             rafUpdates++;
+            if (!extra.size && denseReadbackPeriodMs && performance.now() - denseSamplingAt < denseReadbackPeriodMs) {
+                lastCommit = sink.stats.commits;
+                raf = requestAnimationFrame(observe);
+                return;
+            }
+            denseSamplingAt = performance.now();
             lastCommit=sink.stats.commits;
             const rows=markRows();
             const frame=rows[0]>>2;
@@ -107,7 +137,7 @@
         function send(start,end) {
             for(let i=start;i<end;i++){
                 const [offset,size,key]=packets[i];
-                check.push({codec:'h264',don:i,frame:i>>2,stripe:i%4,key,data:bytes.subarray(offset,offset+size)});
+                check.push({...codecTag,don:i,frame:i>>2,stripe:i%4,key,data:bytes.subarray(offset,offset+size)});
             }
         }
         async function until(predicate) {
@@ -147,7 +177,7 @@
         const info={index, stripe, submitted:performance.now()};
         timeline.set(index, info);
         if (index>=densePackets) extra.set(frame,info);
-        sink.push({codec:'h264',don:index,frame,stripe,key:packet[2],data:bytes.subarray(packet[0], packet[0]+packet[1])});
+        sink.push({...codecTag,don:index,frame,stripe,key:packet[2],data:bytes.subarray(packet[0], packet[0]+packet[1])});
         maxBacklog=Math.max(maxBacklog,sink.backlog);
         maxDecodeQueue=Math.max(maxDecodeQueue,sink._decoder?.decodeQueueSize??0);
         return info;
@@ -158,12 +188,22 @@
         const sorted=[...values].sort((a,b)=>a-b);
         return elapsed(sorted[Math.max(0,Math.ceil(sorted.length*p)-1)]);
     };
-    const start=performance.now();
+    const launch=performance.now();
+    let start=launch;
     let maxTickerOverrun=0;
     observe();
     try {
-        for(let frame=0;frame<captures;frame++) {
-            const expected=start+frame*period;
+        if (warmFirstCapture) {
+            for (let stripe=0; stripe<stripeCount; stripe++) push(stripe,0,stripe);
+            const deadline = performance.now() + 2000;
+            while (!sink._fullShown && !errors.length && performance.now() < deadline) await sleep(10);
+            if (!sink._fullShown && !errors.length) errors.push('No warm-up capture');
+            if (!errors.length) await sleep(150);
+            start = performance.now();
+        }
+        const firstTimedCapture=warmFirstCapture?1:0;
+        for(let frame=firstTimedCapture;frame<captures;frame++) {
+            const expected=start+(frame-firstTimedCapture)*period;
             const wait=expected-performance.now();
             if(wait>0) await sleep(wait);
             maxTickerOverrun=Math.max(maxTickerOverrun,performance.now()-expected);
@@ -171,18 +211,27 @@
             for(let stripe=0;stripe<stripeCount;stripe++)push(frame*stripeCount+stripe,frame,stripe);
         }
         await sleep(300);
+        if (denseReadbackPeriodMs && !errors.length && sink._painted) lastDenseSample = markRows();
+        if (nativeChromaTask) await nativeChromaTask;
         const history=[...timeline.values()].map(info=>info.decoded-info.submitted).filter(Number.isFinite);
+        const timedCommits=fullCommitTimes.slice(firstTimedCapture);
+        const gaps=timedCommits.slice(1).map((time,i)=>time-timedCommits[i]);
+        const observedFps=gaps.length?elapsed(1000*gaps.length/(timedCommits.at(-1)-timedCommits[0])):null;
         const dense={expectedCaptures:captures,submitted:sink.stats.submitted,decoded:sink.stats.decoded,
             dropped:sink.stats.dropped,lateStripes:sink.stats.lateStripes,decoder:sink.stats.decoder,
             decodedFormats:[...decodedFormats],
             decodedStripeSizes:sink.stats.stripeSizes,fullCanvasCommits:denseSource.size,
             totalCanvasCommits:sink.stats.commits,rafCallbacks:observed,rafSawNewCanvas:rafUpdates,
             rafReadbackMatchedCompleteCaptures:denseVisible.size,rafReadbackMixedCaptureStates:mixedVisible,
-            lastDenseSample,hiddenBeforeAllStripesCallbacks:unreadable,configuredDurationSeconds:seconds,
-            elapsedWithDrainMs:elapsed(performance.now()-start),firstFullPictureMs:firstPicture===null?null:elapsed(firstPicture-start),
+            lastDenseSample,hiddenBeforeAllStripesCallbacks:unreadable,configuredDurationSeconds:seconds,targetFps:fps,
+            measuredFullCommitFps:observedFps,fullCommitGapP95Ms:percentile(gaps,.95),fullCommitGapMaxMs:percentile(gaps,1),
+            elapsedWithDrainMs:elapsed(performance.now()-start),firstFullPictureMs:firstPicture===null?null:elapsed(firstPicture-launch),
+            warmFirstCapture, measuredRunSubmittedFirstCapture:firstTimedCapture,
             maxTickOverrunMs:elapsed(maxTickerOverrun),maxOutstandingPictures:maxBacklog,maxBrowserDecodeQueue:maxDecodeQueue,
             decodeLatencyP95Ms:percentile(history,.95),decodeLatencyMaxMs:percentile(history,1),
             backlogAfterDrain:sink.backlog, visibilityAfterRun:document.visibilityState};
+        if (codec === 'hevc') Object.assign(dense, {firstColorSpace, nativeChroma,
+            canvasChromaComb: sink._painted ? canvasChroma() : null});
         const sparse=[];
         if (!errors.length && dense.decoded === densePackets && dense.backlogAfterDrain===0) {
             for (let c=0;c<sparseCount;c++) {

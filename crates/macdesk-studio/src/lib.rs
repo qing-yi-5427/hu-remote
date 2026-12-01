@@ -1,6 +1,7 @@
 mod avc;
 mod bridge;
 mod clipboard;
+mod hevc;
 mod image_clipboard;
 mod locale;
 mod settings;
@@ -163,6 +164,7 @@ fn run(
             ("--requester", "requester"),
             ("--session", "session"),
             ("--density", "density"),
+            ("--codec", "codec"),
             ("--autostart", "start"),
             ("--view-only", "readOnly"),
             ("--clipboard", "clipboard"),

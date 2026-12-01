@@ -12,7 +12,7 @@ import { deepStrictEqual, strictEqual, ok } from 'node:assert';
 
 import * as protobuf from '../hp/protobuf.js';
 import * as plist from '../hp/plist.js';
-import { deflate } from '../hp/zlib.js';
+import { deflate, inflate } from '../hp/zlib.js';
 import { createContext } from '../hp/srtp.js';
 import { splitKeyBlock } from '../hp/negotiation.js';
 import { pictureAck } from '../hp/feedback.js';
@@ -20,6 +20,7 @@ import { PAYLOAD_TYPE_H264 } from '../hp/offer-template.js';
 import { HpSession, CHANNEL_AUDIO, CHANNEL_VIDEO } from '../hp/session.js';
 import { codecFromAnnexB, splitAnnexB, DEFAULT_CODEC } from '../hp/hevc.js';
 import { overlayGeometry, VideoSink } from '../hp/video-sink.js';
+import { hasAvcIdr } from '../hp/native-avc.js';
 
 const SERVER_AUDIO_SSRC = 0x579aea87;
 const SERVER_VIDEO_SSRC = 0x12671595;
@@ -47,7 +48,7 @@ async function until(condition, what = 'condition') {
 class FakeWebSocket {
     constructor(url, protocol) {
         this.url = url;
-        this.protocol = FakeWebSocket.refuseProtocol ? '' : protocol;
+        this.protocol = FakeWebSocket.refuseProtocol ? '' : Array.isArray(protocol) ? protocol[0] : protocol;
         this.sent = [];
         this.closed = false;
         FakeWebSocket.last = this;
@@ -104,7 +105,7 @@ async function answer() {
     return new Uint8Array([...u16(body.length), ...body]);
 }
 
-// An answer with chosen SSRCs and picture size, for a re-offer.
+// An answer with chosen SSRCs and picture size, optionally omitting stripe count.
 async function answerWith({ audioSsrc, videoSsrc, width, height, stripes }) {
     const audio = await answerStream([
         { field: 3, value: protobuf.encode([{ field: 1, value: audioSsrc }]) },
@@ -114,7 +115,7 @@ async function answerWith({ audioSsrc, videoSsrc, width, height, stripes }) {
             { field: 1, value: videoSsrc },
             { field: 4, value: width },
             { field: 5, value: height },
-            { field: 6, value: stripes },
+            ...(stripes === undefined ? [] : [{ field: 6, value: stripes }]),
         ]) },
     ]);
     const body = [
@@ -138,6 +139,18 @@ function keysFromOffer(offer) {
     return {
         audio: splitKeyBlock(offer.slice(36, 128)),
         video: splitKeyBlock(offer.slice(128 + audioSize, 220 + audioSize)),
+    };
+}
+
+async function offeredVideo(offer) {
+    const view = new DataView(offer.buffer, offer.byteOffset);
+    const start = 220 + view.getUint16(10);
+    const dict = plist.decode(offer.subarray(start, start + view.getUint16(12)));
+    const blob = protobuf.decode(await inflate(dict.avcMediaStreamNegotiatorMediaBlob));
+    const video = protobuf.decode(protobuf.get(blob, 5));
+    return {
+        stripes: protobuf.get(video, 6),
+        codecs: protobuf.getAll(video, 3).map(entry => protobuf.get(protobuf.decode(entry), 1)),
     };
 }
 
@@ -294,6 +307,9 @@ describe('Overlay geometry', () => {
 });
 
 describe('High Performance session', () => {
+    const compatibleSingle = { requestedStripes: 1, allowStripeFallback: true, videoCodecs: ['h264'] };
+    const singleAnswer = () => answerWith({ audioSsrc: SERVER_AUDIO_SSRC, videoSsrc: SERVER_VIDEO_SSRC,
+                                            width: 3840, height: 2160 });
     let states, offers, sinks, session, ws, resizes;
 
     function create(extra = {}) {
@@ -322,12 +338,12 @@ describe('High Performance session', () => {
     }
 
     // Bring a session to 'waiting': media channel open, offer sent, answer in.
-    async function negotiate(extra) {
+    async function negotiate(extra, response = answer) {
         create(extra);
         ws.open();
         session.handleMessage1(message1());
         await until(() => offers.length === 1, 'the offer');
-        session.handleAnswer(await answer());
+        session.handleAnswer(await response());
         await until(() => session.state !== 'offering', 'the answer to be handled');
         return keysFromOffer(offers[0]);
     }
@@ -457,6 +473,131 @@ describe('High Performance session', () => {
         deepStrictEqual(states, ['offering', 'failed:no-answer']);
     });
 
+    it('retries a rejected one-stripe offer once on the existing media channel', async () => {
+        create({ ...compatibleSingle, holdOffer: true });
+        ws.open();
+        session.handleMessage1(message1());
+        strictEqual(offers.length, 0);
+        session.releaseOffer();
+        await until(() => offers.length === 1, 'the encrypted initial offer');
+        deepStrictEqual(await offeredVideo(offers[0]), { stripes: 1, codecs: [123] });
+        const initialKeys = session._secrets;
+        session.handleAnswer(await answer()); // Explicitly four stripes, incompatible with the first offer.
+        await until(() => offers.length === 2, 'the compatible offer');
+        strictEqual(session._ws, ws);
+        strictEqual(ws.closed, false);
+        ok(session._secrets !== initialKeys);
+        deepStrictEqual(await offeredVideo(offers[1]), { stripes: 4, codecs: [123] });
+        deepStrictEqual(states, ['offering']);
+        strictEqual(sinks.length, 0);
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 1, 'the compatible sink');
+        strictEqual(sinks[0].opts.stripes, 4);
+        deepStrictEqual(states, ['offering', 'waiting']);
+        sinks[0].opts.onFirstFrame();
+        deepStrictEqual(states, ['offering', 'waiting', 'streaming']);
+    });
+
+    it('abandons the rejected native media keys and commits the four-stripe replacement epoch', async t => {
+        const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+        Object.defineProperty(globalThis, 'window', { configurable: true, value: { ipc: {} } });
+        t.after(() => original ? Object.defineProperty(globalThis, 'window', original) : delete globalThis.window);
+        create(compatibleSingle);
+        strictEqual(ws.protocol, 'ard-media-native');
+        ws.open();
+        session.handleMessage1(message1());
+        const prepare = async index => {
+            await until(() => ws.sent.length > index, 'the native SRTP configuration');
+            const message = ws.sent[index];
+            strictEqual(message[0], 3);
+            const epoch = new DataView(message.buffer, message.byteOffset).getUint32(1);
+            ws.onmessage({ data: Uint8Array.of(4, ...u32(epoch)).buffer });
+            return epoch;
+        };
+        strictEqual(await prepare(0), 1);
+        await until(() => offers.length === 1, 'the first native offer');
+        session.handleAnswer(await answer());
+        const replacementEpoch = await prepare(1);
+        strictEqual(replacementEpoch, 2);
+        await until(() => offers.length === 2, 'the compatible native offer');
+        session.handleAnswer(await answer());
+        await until(() => ws.sent.length === 3, 'the native SRTP commit');
+        deepStrictEqual(ws.sent[2], Uint8Array.of(6, ...u32(replacementEpoch)));
+        strictEqual(sinks[0].opts.stripes, 4);
+        deepStrictEqual(states, ['offering', 'waiting']);
+    });
+
+    it('retries once when an answered one-stripe session starts with no video packets', async () => {
+        await negotiate(compatibleSingle, singleAnswer);
+        mock.timers.tick(4999);
+        strictEqual(offers.length, 1);
+        mock.timers.tick(1);
+        await until(() => offers.length === 2, 'the four-stripe offer after the first-picture deadline');
+        strictEqual(sinks[0].held, true);
+        strictEqual(session._ws, ws);
+        deepStrictEqual(await offeredVideo(offers[1]), { stripes: 4, codecs: [123] });
+        sinks[0].opts.onFirstFrame();
+        deepStrictEqual(states, ['offering', 'waiting']);
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2, 'the four-stripe replacement sink');
+        strictEqual(sinks[1].opts.stripes, 4);
+        strictEqual(sinks[1].opts.waitForFullPicture, true);
+        strictEqual(sinks[0].closed, false);
+        sinks[1].opts.onFirstPicture();
+        deepStrictEqual(states, ['offering', 'waiting', 'streaming']);
+        strictEqual(sinks[0].closed, true);
+    });
+
+    it('ends the startup after a failed single-stripe and four-stripe attempt', async () => {
+        await negotiate(compatibleSingle, singleAnswer);
+        sinks[0].opts.onError('cannot decode the first picture');
+        await until(() => offers.length === 2, 'the compatible offer after a decoder error');
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2, 'the four-stripe replacement sink');
+        mock.timers.tick(5000);
+        deepStrictEqual(states, ['offering', 'waiting', 'failed:no-picture']);
+        strictEqual(offers.length, 2);
+        ok(sinks[0].closed && sinks[1].closed && ws.closed);
+    });
+
+    it('defers the second initial offer while hidden and cancels it on close', async () => {
+        const visibility = Object.assign(new EventTarget(), { hidden: false });
+        const setHidden = hidden => {
+            visibility.hidden = hidden;
+            visibility.dispatchEvent(new Event('visibilitychange'));
+        };
+        create({ ...compatibleSingle, visibility });
+        ws.open();
+        session.handleMessage1(message1());
+        await until(() => offers.length === 1, 'the initial offer');
+        setHidden(true);
+        mock.timers.tick(10000);
+        strictEqual(offers.length, 1);
+        deepStrictEqual(states, ['offering']);
+        session.close();
+        setHidden(false);
+        session.handleAnswer(await answer());
+        await settle();
+        strictEqual(offers.length, 1);
+        deepStrictEqual(states, ['offering', 'closed']);
+    });
+
+    it('resumes a deferred four-stripe initial offer and bounds its answer wait', async () => {
+        const visibility = Object.assign(new EventTarget(), { hidden: true });
+        create({ ...compatibleSingle, visibility });
+        ws.open();
+        session.handleMessage1(message1());
+        await until(() => offers.length === 1, 'the initial offer');
+        mock.timers.tick(5000);
+        strictEqual(offers.length, 1);
+        visibility.hidden = false;
+        visibility.dispatchEvent(new Event('visibilitychange'));
+        await until(() => offers.length === 2, 'the compatible offer once visible');
+        mock.timers.tick(5000);
+        deepStrictEqual(states, ['offering', 'failed:no-answer']);
+        strictEqual(offers.length, 2);
+    });
+
     it('does not take the ports notice for an answer', async () => {
         create();
         ws.open();
@@ -492,6 +633,50 @@ describe('High Performance session', () => {
         strictEqual(sinks[0].opts.waitForFullPicture, true);
     });
 
+    it('receives individual and fragmented H.264 NALs on the requested single SSRC', async () => {
+        const keys = await negotiate({ ...compatibleSingle, videoCodecs: ['hevc', 'h264'] }, singleAnswer);
+        deepStrictEqual(session.video, { ssrc: SERVER_VIDEO_SSRC, width: 3840, height: 2160, stripes: 1 });
+        strictEqual(sinks[0].opts.waitForFullPicture, true);
+        const server = await createContext(keys.video.fromServer.key, keys.video.fromServer.salt);
+        const send = async ({ seq, frame, count, data, marker = false, ssrc = SERVER_VIDEO_SSRC, type = PAYLOAD_TYPE_H264 }) => {
+            const packet = Uint8Array.of(
+                0x90, type | (marker ? 0x80 : 0), ...u16(seq), ...u32(frame * 400), ...u32(ssrc),
+                0x93, 0x11, 0, 1, ...u16(count), ...u16(frame), ...data);
+            ws.deliver(CHANNEL_VIDEO, await server.protectRtp(packet));
+        };
+        const sps = Buffer.from('674d400ae9bd8088000003000800000301e0789129c0', 'hex');
+        const pps = Buffer.from('68ef84f2', 'hex');
+        const idr = Buffer.from('65888401fff6628e75d9aedf', 'hex');
+        const predicted = Buffer.from('419a2631ff8680', 'hex');
+        const annexB = (...nals) => Uint8Array.of(...nals.flatMap(nal => [0, 0, 0, 1, ...nal]));
+        await send({ seq: 700, frame: 0xffff, count: 1, data: idr, ssrc: SERVER_VIDEO_SSRC + 1, type: 100 });
+        await send({ seq: 810, frame: 0xffff, count: 4, data: sps });
+        await send({ seq: 811, frame: 0xffff, count: 4, data: pps });
+        await send({ seq: 813, frame: 0xffff, count: 4, data: [0x7c, 0x45, ...idr.subarray(4)], marker: true });
+        await until(() => session.stats.videoPackets === 4, 'the incomplete single picture');
+        strictEqual(sinks[0].pictures.length, 0);
+        await send({ seq: 812, frame: 0xffff, count: 4, data: [0x7c, 0x85, ...idr.subarray(1, 4)] });
+        await until(() => sinks[0].pictures.length === 1, 'the completed FU-A picture');
+        deepStrictEqual(sinks[0].pictures[0], { don: 65535, frame: 65535, stripe: 0, key: true,
+                                             data: annexB(sps, pps, idr), codec: 'h264' });
+        await send({ seq: 814, frame: 0, count: 1, data: predicted, marker: true });
+        await until(() => sinks[0].pictures.length === 2, 'the single NAL picture across frame ID rollover');
+        deepStrictEqual(sinks[0].pictures[1], { don: 65536, frame: 0, stripe: 0, key: false,
+                                             data: annexB(predicted), codec: 'h264' });
+        strictEqual(session.state, 'waiting');
+        sinks[0].opts.onFirstFrame();
+        strictEqual(session.state, 'streaming');
+        session.reoffer();
+        await until(() => offers.length === 2, 'the same single-stripe re-offer');
+        deepStrictEqual(await offeredVideo(offers[1]), { stripes: 1, codecs: [123] });
+        session.handleAnswer(await singleAnswer());
+        await until(() => sinks.length === 2, 'the omitted single-stripe re-offer answer');
+        strictEqual(sinks[1].opts.stripes, 1);
+        strictEqual(sinks[0].closed, false);
+        sinks[1].opts.onFirstPicture();
+        strictEqual(sinks[0].closed, true);
+    });
+
     it('fails when no picture follows the answer, and closes the sink', async () => {
         await negotiate();
         mock.timers.tick(5000);
@@ -505,6 +690,84 @@ describe('High Performance session', () => {
         for (const picture of pictures) ws.deliver(CHANNEL_VIDEO, await server.protectRtp(keyPicturePacket(picture)));
         await until(() => session.stats.videoPackets === pictures.length, 'video before the first picture');
     }
+
+    function deliverAvc(frame, idr) {
+        // SPS/PPS and I pictures emitted by a 16×16 libx264 open-GOP encode.
+        const nals = ['674d400ae9bd8088000003000800000301e0789129c0', '68ef84f2',
+                      idr ? '65888401fff6628e75d9aedf' : '41889207fff6628e75d9aedf'].map(nal => Buffer.from(nal, 'hex'));
+        session._onPlainRtp(CHANNEL_VIDEO, {
+            ssrc: SERVER_VIDEO_SSRC, seq: frame, payloadType: PAYLOAD_TYPE_H264,
+            extension: Uint8Array.of(0x93, 0x11, 0, 1, 0, 1, ...u16(frame)),
+            payload: Uint8Array.of(24, ...nals.flatMap(nal => [...u16(nal.length), ...nal])),
+        });
+    }
+
+    async function negotiateAvc() {
+        const keys = await negotiate({ videoCodecs: ['h264'],
+                                       feedback: { reports: false, acks: false, rateControl: false } });
+        const initial = sinks[0];
+        strictEqual(initial.opts.allowNativeAvc, false);
+        const push = initial.push;
+        initial.push = function(picture) {
+            push.call(this, picture);
+            this.awaitingAvcIdr = !hasAvcIdr(picture.data);
+        };
+        return keys;
+    }
+
+    it('sends one SRTCP FIR and re-offers once if the AVC startup grace runs out', async () => {
+        const keys = await negotiateAvc();
+        deliverAvc(1, false);
+        deliverAvc(2, false);
+        await until(() => ws.sent.length === 1, 'the encrypted Full INTRA-frame Request');
+        strictEqual(ws.sent[0][0], CHANNEL_VIDEO);
+        const reader = await createContext(keys.video.toServer.key, keys.video.toServer.salt);
+        const plain = await reader.unprotectRtcp(ws.sent[0].subarray(1));
+        deepStrictEqual(plain, Uint8Array.of(0x80, 0xc0, 0, 1, ...u32(session._secrets.videoSsrc)));
+
+        mock.timers.tick(250);
+        strictEqual(offers.length, 1);
+        mock.timers.tick(50);
+        await until(() => offers.length === 2, 'the AVC startup retry offer');
+        strictEqual(sinks[0].held, true);
+        strictEqual(ws.sent.length, 1);
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2, 'the startup replacement sink');
+        strictEqual(sinks[1].opts.allowNativeAvc, true);
+        sinks[0].opts.onFirstFrame();
+        strictEqual(session.state, 'waiting');
+        sinks[1].opts.onFirstPicture();
+        strictEqual(session.state, 'streaming');
+        strictEqual(offers.length, 2);
+    });
+
+    it('keeps the original AVC media if a true IDR arrives within the grace period', async () => {
+        await negotiateAvc();
+        deliverAvc(1, false);
+        mock.timers.tick(100);
+        deliverAvc(2, true);
+        mock.timers.tick(300);
+        strictEqual(offers.length, 1);
+        strictEqual(sinks[0].held, false);
+        deepStrictEqual(sinks[0].pictures.map(picture => hasAvcIdr(picture.data)), [false, true]);
+        sinks[0].opts.onFirstFrame();
+        strictEqual(session.state, 'streaming');
+    });
+
+    it('discards a delayed FIR encryption result after replacing its media epoch', async () => {
+        await negotiateAvc();
+        let encrypted;
+        session._ctx.videoOut.protectRtcp = () => new Promise(resolve => { encrypted = resolve; });
+        deliverAvc(1, false);
+        await until(() => Boolean(encrypted), 'the queued FIR encryption');
+        mock.timers.tick(300);
+        await until(() => offers.length === 2, 'the startup retry offer');
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2, 'the startup replacement media epoch');
+        encrypted(Uint8Array.of(0x80, 0xc0));
+        await settle();
+        strictEqual(ws.sent.length, 0);
+    });
 
     it('retries once after valid video without an independent first picture', async () => {
         const keys = await negotiate();
@@ -781,6 +1044,29 @@ describe('High Performance session', () => {
         strictEqual(session.state, 'streaming');
     });
 
+    it('gives a WebCodecs upgrade its own watchdog interval while the last whole picture is held', async () => {
+        await stream();
+        const sink = sinks[0];
+        sink.stats = { commits: 1, decoder: 'OpenH264' };
+        sink.backlog = 1;
+        const keepMediaAlive = duration => {
+            for (let t = 0; t < duration; t += 50) {
+                session._lastMediaAt = session._lastPictureAt = Date.now();
+                pass(50);
+            }
+        };
+        keepMediaAlive(2800);
+        sink.stats.decoder = 'WebCodecs';
+        sink.backlog = 0;
+        sink.decoderSwitchPending = true;
+        keepMediaAlive(2900);
+        strictEqual(sink.held, false);
+        strictEqual(offers.length, 1);
+        keepMediaAlive(200);
+        await until(() => offers.length === 2, 'recovery after an incomplete decoder upgrade');
+        strictEqual(sink.held, true);
+    });
+
     it('does not fail for a backlog that clears, and recovers one that does not', async () => {
         await negotiate();
         sinks[0].opts.onFirstFrame();
@@ -798,8 +1084,7 @@ describe('High Performance session', () => {
 
         // Behind and staying there: it re-offers to recover, still streaming.
         pass(200);
-        await settle();
-        strictEqual(offers.length, 2, 'the recovery re-offer');
+        await until(() => offers.length === 2, 'the recovery re-offer');
         strictEqual(session.state, 'streaming');
         // No answer to the recovery: falls back.
         pass(5000);
@@ -812,8 +1097,7 @@ describe('High Performance session', () => {
         strictEqual(session.state, 'streaming');
         // No new picture completes: it re-offers to recover, still streaming.
         pass(3100);
-        await settle();
-        strictEqual(offers.length, 2, 'the recovery re-offer');
+        await until(() => offers.length === 2, 'the recovery re-offer');
         strictEqual(session.state, 'streaming');
         // No answer to the recovery: falls back.
         pass(5000);
@@ -1199,8 +1483,7 @@ describe('High Performance session', () => {
             await until(() => session.stats.audioPackets === seq + 1, 'the audio packet');
             pass(1600);
         }
-        await settle();
-        strictEqual(offers.length, 2, 'the recovery re-offer');
+        await until(() => offers.length === 2, 'the recovery re-offer');
         strictEqual(session.state, 'streaming');
     });
 

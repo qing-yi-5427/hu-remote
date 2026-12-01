@@ -24,7 +24,8 @@ def studio_release_hash(executable=None):
 
 
 @contextmanager
-def viewer(session, density, control=False, *, mute_audio=False, ctrl_command=None, autostart=True, executable=None):
+def viewer(session, density, control=False, *, mute_audio=False, ctrl_command=None, autostart=True,
+           executable=None, codec=None):
     target = saved_mac()
     user, password = credential_file().read_text(encoding="utf-8-sig").splitlines()[:2]
     with socket.socket() as reserve:
@@ -41,6 +42,10 @@ def viewer(session, density, control=False, *, mute_audio=False, ctrl_command=No
             "--credentials-stdin", "1", "--view-only", "0" if control else "1", "--clipboard", "0"]
         if ctrl_command is not None:
             arguments.extend(("--ctrl-command", "1" if ctrl_command else "0"))
+        if codec is not None:
+            if codec not in ('h264', 'hevc'):
+                raise ValueError('Unknown video codec')
+            arguments.extend(('--codec', codec))
         child = subprocess.Popen(arguments, stdin=subprocess.PIPE, env=env)
         try:
             child.stdin.write(json.dumps({"username": user, "password": password}).encode())

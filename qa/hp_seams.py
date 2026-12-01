@@ -186,13 +186,13 @@ INSTALL = """(async () => {
         };
     }
 
-    function assembled() {
+    function assembled(comparisonRows = []) {
         if (!guard()) throw Error('Synthetic frame guard not present');
         const rows=rail(source,width,height);
         const nonIdentity=rows.flatMap((from,y)=>from===y?[]:[[y,from]]);
         const placements=sink._stripeLayouts??sink._stripeGeometry??null;
         const stride=sink._stripeHeight??Math.ceil(height/4);
-        const boundaries=[...new Set(Array.from({length:3},(_,i)=>[(i+1)*stride,Math.floor((i+1)*height/4)]).flat())]
+        const boundaries=[...new Set([...comparisonRows,...Array.from({length:3},(_,i)=>[(i+1)*stride,Math.floor((i+1)*height/4)]).flat()])]
             .filter(y=>y>10&&y+10<height).sort((a,b)=>a-b);
         return {stride,placements,incorrectRows:nonIdentity.length,firstIncorrect:nonIdentity.slice(0,18),
             lastIncorrect:nonIdentity.slice(-18),bottom:rows.slice(-12),nearBoundaries:boundaries.map(y=>{

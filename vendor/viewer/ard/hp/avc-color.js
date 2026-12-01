@@ -136,7 +136,7 @@ function readSpsMetadata(r, profile) {
     r.bits(); // direct_8x8_inference_flag
     if (r.bits()) for (let i = 0; i < 4; i++) r.unsigned(); // conformance crop
     const baseline = profile === 66; // Baseline does not permit B slices.
-    if (!r.bits()) return { noReorder: baseline }; // vui_parameters_present_flag
+    if (!r.bits()) return { canReleaseFirst: baseline && pictureOrder === 2 }; // vui_parameters_present_flag
 
     if (r.bits() && r.bits(8) === 255) r.bits(32); // extended sample aspect ratio
     if (r.bits()) r.bits(); // overscan
@@ -148,7 +148,9 @@ function readSpsMetadata(r, profile) {
         try { noReorder = readNoReorder(r, maxReferences); }
         catch (error) { if (error !== BAD_RBSP) throw error; }
     }
-    return { colorSpace, noReorder };
+    // OpenH264's initial low-latency release is only used for implicit
+    // picture order. Explicit POC streams keep their reference queue intact.
+    return { colorSpace, canReleaseFirst: noReorder && pictureOrder === 2 };
 }
 
 function unitStart(bytes, from, end) {
@@ -180,7 +182,7 @@ export class AvcColor {
                     r.unsigned(); // first_mb_in_slice
                     const sliceType = r.unsigned(9) % 5;
                     const sps = this.#sps.get(this.#pps.get(r.unsigned(255)));
-                    return sps && { colorSpace: sps.colorSpace, noReorder: sps.noReorder && sliceType !== 1 };
+                    return sps && { colorSpace: sps.colorSpace, canReleaseFirst: sps.canReleaseFirst && sliceType !== 1 };
                 } catch (error) {
                     if (error !== BAD_RBSP) throw error;
                     return undefined;

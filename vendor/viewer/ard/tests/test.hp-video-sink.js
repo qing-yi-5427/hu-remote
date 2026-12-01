@@ -2,25 +2,34 @@ import { it } from 'node:test';
 import { deepStrictEqual, strictEqual } from 'node:assert';
 import { VideoSink } from '../hp/video-sink.js';
 
-function raster(t, width, height, stripes, browser = {}) {
+function raster(t, width, height, stripes, browser = {}, options = {}) {
     // A 2D context retaining one pixel per row. Its source coordinates use
     // VideoFrame's display size, which may differ from the coded raster.
     const drawnRows = Array(height).fill(null);
     const copies = [];
-    const context = {
-        drawImage(frame, ...args) {
-            const [sx, sy, sw, sh, dx, dy, dw, dh] = args.length === 2 ?
-                [0, 0, frame.displayWidth, frame.displayHeight, ...args, frame.displayWidth, frame.displayHeight] : args;
-            copies.push([sy, sw, sh, dx, dy, dw, dh]);
-            for (let row = 0; row < dh && dy + row < height; ++row) {
-                const sourceRow = frame.visibleRect.y + Math.floor((sy + (row + 0.5) * sh / dh) * frame.visibleRect.height / frame.displayHeight);
-                drawnRows[dy + row] = frame.rows[sourceRow];
-            }
-        },
-    };
+    let canvasCount = 0;
+    function canvas() {
+        const rows = canvasCount++ ? Array(height).fill(null) : drawnRows;
+        const context = {
+            drawImage(frame, ...args) {
+                if (!frame.visibleRect) {
+                    rows.splice(0, height, ...frame.rows);
+                    return;
+                }
+                const [sx, sy, sw, sh, dx, dy, dw, dh] = args.length === 2 ?
+                    [0, 0, frame.displayWidth, frame.displayHeight, ...args, frame.displayWidth, frame.displayHeight] : args;
+                copies.push([sy, sw, sh, dx, dy, dw, dh]);
+                for (let row = 0; row < dh && dy + row < height; ++row) {
+                    const sourceRow = frame.visibleRect.y + Math.floor((sy + (row + 0.5) * sh / dh) * frame.visibleRect.height / frame.displayHeight);
+                    rows[dy + row] = frame.rows[sourceRow];
+                }
+            },
+        };
+        return { rows, style: {}, getContext: () => context, remove() {} };
+    }
     const target = { offsetLeft: 0, offsetTop: 0, clientWidth: width, clientHeight: height, insertAdjacentElement() {} };
     const fixtures = {
-        document: { createElement: () => ({ style: {}, getContext: () => context, remove() {} }) },
+        document: { createElement: canvas },
         window: { addEventListener() {}, removeEventListener() {} },
         ResizeObserver: class { observe() {} disconnect() {} },
         EncodedVideoChunk: class { constructor(attrs) { Object.assign(this, attrs); } },
@@ -33,7 +42,7 @@ function raster(t, width, height, stripes, browser = {}) {
         Object.defineProperty(globalThis, key, { configurable: true, value });
         t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
     }
-    const sink = new VideoSink({ target, width, height, stripes });
+    const sink = new VideoSink({ target, width, height, stripes, ...options });
     sink._decoder = { decode() {}, close() { this.state = 'closed'; } };
     const enqueue = (timestamp, stripe, frame) => sink.push({ don: timestamp, stripe, frame });
     return { sink, drawnRows, copies, enqueue };
@@ -49,6 +58,57 @@ function decoded(timestamp, width, start, contentHeight, visibleHeight, options 
         closed: 0,
         close() { this.closed++; },
     };
+}
+
+// Unmodified SPS/PPS and I pictures from a 16×16 libx264 open-GOP encode.
+const AVC_PARAMS = '00000001674d400ae9bd8088000003000800000301e0789129c00000000168ef84f2';
+const NON_IDR = '0000000141889207fff6628e75d9aedf';
+const IDR = '0000000165888401fff6628e75d9aedf';
+const PREDICTED = '00000001419a2631ff8680';
+
+function decoderBrowser() {
+    const web = [], native = [];
+    class VideoDecoder {
+        constructor(callbacks) { this.callbacks = callbacks; this.chunks = []; web.push(this); }
+        configure() { this.state = 'configured'; }
+        decode(chunk) { this.chunks.push(chunk); }
+        close() { this.state = 'closed'; }
+    }
+    class Socket {
+        static OPEN = 1;
+        readyState = 1;
+        send(data) { native.push(data); }
+        close() { this.closed = true; }
+    }
+    const browser = {
+        window: { ipc: {}, addEventListener() {}, removeEventListener() {} },
+        location: { href: 'http://127.0.0.1/viewer/ard.html' },
+        WebSocket: Socket, VideoDecoder,
+    };
+    return { browser, web, native };
+}
+
+it('decodes one H.264 stripe as the entire 4K desktop without stripe padding', (t) => {
+    const { browser, web } = decoderBrowser();
+    const { sink, drawnRows, copies } = raster(t, 3840, 2160, 1, browser, { waitForFullPicture: true });
+    try {
+        sink._decoder = null;
+        sink.push({ don: 25, frame: 25, stripe: 0, codec: 'h264', key: true,
+                    data: Uint8Array.from(Buffer.from(AVC_PARAMS + IDR, 'hex')) });
+        strictEqual(sink.stats.decoder, 'WebCodecs');
+        strictEqual(web[0].chunks.length, 1);
+        strictEqual(sink._canvas.style.visibility, 'hidden');
+        const fullRaster = decoded(25, 3840, 0, 2160, 2160);
+        web[0].callbacks.output(fullRaster);
+        deepStrictEqual(drawnRows, Array.from({ length: 2160 }, (_, row) => row));
+        deepStrictEqual(copies, [[0, 3840, 2160, 0, 0, 3840, 2160]]);
+        strictEqual(sink._canvas.style.visibility, 'visible');
+        strictEqual(fullRaster.closed, 1);
+    } finally { sink.close(); }
+});
+
+function avcPush(sink, don, stripe, frame, data, key = true) {
+    sink.push({ don, stripe, frame, key, data: Buffer.from(data, 'hex'), codec: 'h264' });
 }
 
 it('preserves individually coded 4K seam rows and clips the final 16 padding rows', (t) => {
@@ -164,6 +224,74 @@ it('still selects the native AVC decoder for initial parameter sets without an I
         sink.close();
     }
 });
+
+it('waits for an independent AVC picture before creating a decoder during first startup', (t) => {
+    const { browser, web, native } = decoderBrowser();
+    const { sink } = raster(t, 4, 8, 2, browser, { allowNativeAvc: false, waitForFullPicture: true });
+    try {
+        sink._decoder = null;
+        avcPush(sink, 1, 0, 1, AVC_PARAMS + NON_IDR);
+        strictEqual(sink.awaitingAvcIdr, true);
+        strictEqual(sink.stats.submitted, 0);
+        strictEqual(native.length + web.length, 0);
+        avcPush(sink, 2, 1, 1, IDR);
+        strictEqual(sink.awaitingAvcIdr, true, 'a new decoder does not yet have the parameter sets');
+        avcPush(sink, 3, 0, 2, AVC_PARAMS + IDR);
+        strictEqual(sink.awaitingAvcIdr, false);
+        strictEqual(sink.stats.decoder, 'WebCodecs');
+        deepStrictEqual(web[0].chunks.map(({ timestamp, type }) => [timestamp, type]), [[3, 'key']]);
+    } finally {
+        sink.close();
+    }
+});
+
+for (const wasVisible of [false, true]) {
+    it('upgrades native AVC atomically when an independent WebCodecs picture follows ' +
+       (wasVisible ? 'visible native output' : 'a partial native startup'), (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const { browser, web, native } = decoderBrowser();
+        const { sink, drawnRows } = raster(t, 4, 8, 2, browser, { waitForFullPicture: true });
+        try {
+            sink._decoder = null;
+            avcPush(sink, 1, 0, 1, AVC_PARAMS + NON_IDR);
+            const old = sink._decoder;
+            const lateReply = old.socket.onmessage;
+            sink._paint(decoded(1, 4, 10, 4, 4));
+            if (wasVisible) {
+                avcPush(sink, 2, 1, 1, PREDICTED, false);
+                sink._paint(decoded(2, 4, 14, 4, 4));
+            } else t.mock.timers.tick(60);
+            const previous = drawnRows.slice();
+            const expectedVisibility = wasVisible ? 'visible' : 'hidden';
+            strictEqual(sink._canvas.style.visibility, expectedVisibility);
+            avcPush(sink, 3, 0, 2, IDR);
+            strictEqual(sink._decoder, old);
+
+            avcPush(sink, 4, 0, 3, AVC_PARAMS + IDR);
+            strictEqual(sink.stats.decoder, 'WebCodecs');
+            strictEqual(old.socket.closed, true);
+            strictEqual(native.at(-1).length, 9 + IDR.length / 2);
+            const late = new ArrayBuffer(9);
+            new DataView(late).setFloat64(0, 3);
+            lateReply({ data: late });
+            strictEqual(sink.holding, false);
+            deepStrictEqual(web[0].chunks.map(({ timestamp, type }) => [timestamp, type]), [[4, 'key']]);
+            web[0].callbacks.output(decoded(4, 4, 30, 5, 5));
+            t.mock.timers.tick(60);
+            strictEqual(sink._canvas.style.visibility, expectedVisibility);
+            if (wasVisible) deepStrictEqual(drawnRows, previous);
+
+            avcPush(sink, 5, 1, 4, PREDICTED, false);
+            web[0].callbacks.output(decoded(5, 4, 35, 3, 3));
+            t.mock.timers.tick(60);
+            strictEqual(sink._canvas.style.visibility, 'visible');
+            strictEqual(sink.decoderSwitchPending, false);
+            deepStrictEqual(drawnRows, [30, 31, 32, 33, 34, 35, 36, 37]);
+        } finally {
+            sink.close();
+        }
+    });
+}
 
 it('retains the displayed picture and discards delayed output after decoder failure', (t) => {
     const { sink, drawnRows, enqueue } = raster(t, 2, 4, 2);
@@ -367,4 +495,105 @@ it('keeps the highest decoded DON when two outputs update the same stripe in one
         strictEqual(sink.stats.commits, 1);
         deepStrictEqual(frames.map(frame => frame.closed), [1, 1, 1]);
     } finally { sink.close(); }
+});
+
+it('adds native HEVC only after the probe and waits for one complete first capture', async t => {
+    const sockets = [];
+    class WebSocket {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        readyState = 1;
+        bounded = [];
+        bufferedAmount = 0;
+        constructor(url) {
+            sockets.push(this);
+            if (url.search === '?probe') setImmediate(() => this.onmessage?.({data: 'ready'}));
+        }
+        send(data) { this.bounded.push(data); }
+        close() { this.readyState = 3; }
+    }
+    class VideoDecoder {
+        static async isConfigSupported({codec}) { return {supported: codec.startsWith('avc1.')}; }
+        constructor({error}) { this.error = error; this.state = 'configured'; }
+        configure() {}
+        decode() {}
+        close() { this.state = 'closed'; }
+    }
+    class VideoFrame {
+        constructor(bytes, {format, codedWidth, codedHeight, timestamp}) {
+            Object.assign(this, decoded(timestamp, codedWidth, 0, codedHeight, codedHeight));
+            this.format = format;
+            this.rows = Array.from({length: codedHeight}, (_, y) => bytes[y * codedWidth]);
+        }
+    }
+    const { sink, drawnRows } = raster(t, 4, 8, 4, {
+        window: { ipc: {}, addEventListener() {}, removeEventListener() {} }, WebSocket, VideoDecoder, VideoFrame,
+        location: new URL('http://127.0.0.1/ard.html'),
+    });
+    const errors = [];
+    sink._onError = error => errors.push(error);
+    const data = Uint8Array.of(0, 0, 1, 0x26, 1, 65);
+    const enqueue = (don, stripe, frame) => sink.push({don, stripe, frame, key: don === 0, data});
+    const output = (don, value) => {
+        const bytes = new ArrayBuffer(40);
+        const view = new DataView(bytes);
+        view.setFloat64(0, don);
+        view.setUint16(8, 4);
+        view.setUint16(10, 2);
+        new Uint8Array(bytes, 12, 4).fill(1);
+        new Uint8Array(bytes, 16).fill(value);
+        sockets[1].onmessage({data:bytes});
+    };
+    try {
+        deepStrictEqual(await VideoSink.supportedCodecs({allowNativeHevc:false}), ['h264']);
+        deepStrictEqual(await VideoSink.supportedCodecs(), ['h264', 'hevc']);
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        sink._decoder = null;
+        enqueue(0, 0, 1);
+        strictEqual(sink.stats.decoder, 'NVDEC');
+        sockets[1].onmessage({data:'ready'});
+        output(0, 10);
+        t.mock.timers.tick(80);
+        strictEqual(sink.stats.commits, 0);
+        strictEqual(sink._canvas.style.visibility, 'hidden');
+
+        for (let stripe = 0; stripe < 4; stripe++) enqueue(stripe + 1, stripe, 2);
+        for (const stripe of [3, 1, 0]) output(stripe + 1, 20 + stripe);
+        t.mock.timers.tick(80);
+        strictEqual(sink.stats.commits, 0);
+        output(3, 22);
+        strictEqual(sink.stats.commits, 1);
+        deepStrictEqual(drawnRows, [20, 20, 21, 21, 22, 22, 23, 23]);
+
+        enqueue(5, 1, 3);
+        output(5, 31);
+        t.mock.timers.tick(40);
+        strictEqual(sink.stats.commits, 2);
+        deepStrictEqual(drawnRows, [20, 20, 31, 31, 22, 22, 23, 23]);
+        deepStrictEqual(errors, []);
+
+        sockets[1].onclose({code:1011, reason:'invalid NVDEC geometry'});
+        deepStrictEqual(errors, ['NVDEC: invalid NVDEC geometry']);
+        const options = {target: sink._target, width:4, height:8, stripes:4, onError:error => errors.push(error)};
+        const fallback = new VideoSink(options);
+        const next = new VideoSink(options);
+        const firstPicture = {don:0, stripe:0, frame:1, key:true, data};
+        try {
+            fallback.push(firstPicture);
+            strictEqual(fallback.stats.decoder, 'WebCodecs');
+            fallback._decoder.error(new Error('Unsupported configuration'));
+            deepStrictEqual(errors, [
+                'NVDEC: invalid NVDEC geometry',
+                'NVDEC: invalid NVDEC geometry (WebCodecs fallback: decoder: Unsupported configuration)',
+            ]);
+            next.push(firstPicture);
+            strictEqual(next.stats.decoder, 'NVDEC');
+        } finally {
+            fallback.close();
+            next.close();
+        }
+    } finally {
+        sink.close();
+        await VideoSink.supportedCodecs({allowNativeHevc:false});
+    }
 });

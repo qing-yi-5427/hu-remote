@@ -17,7 +17,8 @@ import {
 
 export const MSG_MEDIA_STREAM_NEGOTIATION = 0x1c;
 export const OFFER_VERSION = 3;
-export const OFFER_FLAGS = 0x0000000d;
+// One video stream, with a 60 Hz receiver. Keep the server's cursor support.
+export const OFFER_FLAGS = 1;
 export const KEY_BLOCK_LENGTH = 92;
 
 const KEY_BLOB = 'avcMediaStreamNegotiatorMediaBlob';
@@ -136,7 +137,7 @@ async function buildStreamOffer(mode, blobFields, callId, endpoint) {
  * The complete 0x1c message: header, session id, then for audio and for
  * video a key block followed by that stream's offer.
  */
-export async function buildOffer(secrets, { ntpTime, endpoint = DEFAULT_ENDPOINT, videoCodecs } = {}) {
+export async function buildOffer(secrets, { ntpTime, endpoint = DEFAULT_ENDPOINT, videoCodecs, requestedStripes } = {}) {
     if (ntpTime === undefined) ntpTime = ntpFromUnixMs(Date.now());
     if (secrets.audioKeys.length !== KEY_BLOCK_LENGTH ||
         secrets.videoKeys.length !== KEY_BLOCK_LENGTH ||
@@ -148,7 +149,7 @@ export async function buildOffer(secrets, { ntpTime, endpoint = DEFAULT_ENDPOINT
         MODE_AUDIO, audioBlobFields({ ssrc: secrets.audioSsrc, ntpTime }),
         secrets.callIds[0], endpoint);
     const video = await buildStreamOffer(
-        MODE_VIDEO, videoBlobFields({ ssrc: secrets.videoSsrc, ntpTime, videoCodecs }),
+        MODE_VIDEO, videoBlobFields({ ssrc: secrets.videoSsrc, ntpTime, videoCodecs, requestedStripes }),
         secrets.callIds[1], endpoint);
 
     const total = 36 + KEY_BLOCK_LENGTH + audio.length + KEY_BLOCK_LENGTH + video.length;
@@ -161,7 +162,8 @@ export async function buildOffer(secrets, { ntpTime, endpoint = DEFAULT_ENDPOINT
     msg[0] = MSG_MEDIA_STREAM_NEGOTIATION;
     view.setUint16(2, total - 4);
     view.setUint16(4, OFFER_VERSION);
-    view.setUint32(6, OFFER_FLAGS);
+    // The flags word is host-endian on the Mac. The surrounding lengths are big-endian.
+    view.setUint32(6, OFFER_FLAGS, true);
     view.setUint16(10, audio.length);
     view.setUint16(12, video.length);
     // Three further stream sizes stay 0.
@@ -184,8 +186,9 @@ async function readBlob(bytes, what) {
     return protobuf.decode(await inflate(blob));
 }
 
-function requireNumber(value, what) {
-    if (typeof value !== 'number') throw new Error('answer: missing ' + what);
+function requireNumber(value, what, min, max) {
+    if (value === undefined) throw new Error('answer: missing ' + what);
+    if (!Number.isInteger(value) || value < min || value > max) throw new Error('answer: invalid ' + what);
     return value;
 }
 
@@ -220,7 +223,8 @@ export function parseStreamPorts(payload) {
  * The answer. `payload` is the rectangle's payload, starting with its
  * 16-bit length. Resolves to the server's SSRCs and the picture size.
  */
-export async function parseAnswer(payload) {
+export async function parseAnswer(payload, { requestedStripes = 4 } = {}) {
+    if (requestedStripes !== 1 && requestedStripes !== 4) throw new Error('Unsupported requested stripe count');
     if (payload.length < 2) throw new Error('answer: truncated');
     const length = u16(payload, 0);
     if (payload.length < 2 + length || length < 18) throw new Error('answer: truncated');
@@ -243,17 +247,23 @@ export async function parseAnswer(payload) {
 
     const audio = protobuf.decode(audioParams);
     const video = protobuf.decode(videoParams);
+    const counts = protobuf.getAll(video, 6);
+    if (counts.length > 1) throw new Error('answer: repeated stripe count');
+    // A single AVC stream can omit field 6. A multi-stripe offer needs an
+    // explicit count to map the answer's SSRC range to the desktop.
+    const stripes = requestedStripes === 1 && !counts.length ? 1 :
+        requireNumber(counts[0], 'stripe count', 1, requestedStripes);
 
     return {
         version: u16(body, 0),
         audio: {
-            ssrc: requireNumber(protobuf.get(audio, 1), 'audio SSRC') >>> 0,
+            ssrc: requireNumber(protobuf.get(audio, 1), 'audio SSRC', 0, 0xffffffff),
         },
         video: {
-            ssrc: requireNumber(protobuf.get(video, 1), 'video SSRC') >>> 0,
-            width: requireNumber(protobuf.get(video, 4), 'width'),
-            height: requireNumber(protobuf.get(video, 5), 'height'),
-            stripes: requireNumber(protobuf.get(video, 6), 'stripe count'),
+            ssrc: requireNumber(protobuf.get(video, 1), 'video SSRC', 0, 0xffffffff),
+            width: requireNumber(protobuf.get(video, 4), 'width', 1, 0xffff),
+            height: requireNumber(protobuf.get(video, 5), 'height', 1, 0xffff),
+            stripes,
         },
     };
 }

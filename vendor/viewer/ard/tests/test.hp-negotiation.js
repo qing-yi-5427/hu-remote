@@ -145,7 +145,7 @@ describe('Offer (message 0x1c)', () => {
         strictEqual(msg[1], 0);
         strictEqual(view.getUint16(2), msg.length - 4);
         strictEqual(view.getUint16(4), 3);
-        strictEqual(view.getUint32(6), 0x0000000d);
+        deepStrictEqual([...msg.subarray(6, 10)], [1, 0, 0, 0]);
         const audioSize = view.getUint16(10);
         const videoSize = view.getUint16(12);
         deepStrictEqual([view.getUint16(14), view.getUint16(16), view.getUint16(18)], [0, 0, 0]);
@@ -223,6 +223,22 @@ describe('Offer (message 0x1c)', () => {
         strictEqual(protobuf.get(entries[1], 4), 14);
     });
 
+    it('offers one H.264 stream only when explicitly requested', async () => {
+        const options = { ntpTime, requestedStripes: 1 };
+        const msg = await buildOffer(fixedSecrets(), options);
+        const view = new DataView(msg.buffer);
+        const start = 220 + view.getUint16(10);
+        const dict = plist.decode(msg.subarray(start, start + view.getUint16(12)));
+        const blob = protobuf.decode(await inflate(dict.avcMediaStreamNegotiatorMediaBlob));
+        const video = protobuf.decode(protobuf.get(blob, 5));
+        strictEqual(protobuf.get(video, 6), 1);
+        deepStrictEqual(protobuf.getAll(video, 3).map(entry => protobuf.get(protobuf.decode(entry), 1)), [123]);
+        await rejects(buildOffer(fixedSecrets(), { ...options, videoCodecs: ['hevc'] }), /requires H.264/);
+        for (const requestedStripes of [0, 2, 5, '1']) {
+            await rejects(buildOffer(fixedSecrets(), { ntpTime, requestedStripes }), /unsupported requested stripe count/i);
+        }
+    });
+
     it('refuses malformed secrets', async () => {
         const s = fixedSecrets();
         s.audioKeys = new Uint8Array(10);
@@ -254,6 +270,26 @@ describe('Answer', () => {
         const a = await parseAnswer(payload);
         strictEqual(a.audio.ssrc, 0xa656a732);
         strictEqual(a.video.ssrc, 0x9d81196f);
+    });
+
+    it('infers an omitted stripe count only for a valid explicitly single-stripe answer', async () => {
+        const audio = await answerStream(audioBlob(1));
+        const answer = async fields => answerPayload(audio, await answerStream(videoBlob(fields)));
+        const fields = videoFields.slice(0, 3);
+        const omitted = await answer(fields);
+        await rejects(parseAnswer(omitted), /missing stripe count/);
+        const options = { requestedStripes: 1 };
+        strictEqual((await parseAnswer(omitted, options)).video.stripes, 1);
+        strictEqual((await parseAnswer(await answer([...fields, { field: 6, value: 1 }]), options)).video.stripes, 1);
+        strictEqual((await parseAnswer(await answer([...fields, { field: 6, value: 2 }]))).video.stripes, 2);
+        await rejects(parseAnswer(await answer(videoFields), options), /invalid stripe count/);
+        await rejects(parseAnswer(await answer([...fields, { field: 6, value: 0 }]), options), /invalid stripe count/);
+        await rejects(parseAnswer(await answer([...fields, { field: 6, value: '1' }]), options), /invalid stripe count/);
+        await rejects(parseAnswer(await answer([...fields, { field: 6, value: 1 }, videoFields[3]]), options),
+                      /repeated stripe count/);
+        await rejects(parseAnswer(await answer(fields.slice(0, 2)), options), /missing height/);
+        await rejects(parseAnswer(await answer([fields[0], { field: 4, value: 0 }, fields[2]]), options), /invalid width/);
+        await rejects(parseAnswer(await answer([{ field: 1, value: 0x100000000 }, ...fields.slice(1)]), options), /invalid video SSRC/);
     });
 
     it('rejects truncated, empty and incomplete answers', async () => {
