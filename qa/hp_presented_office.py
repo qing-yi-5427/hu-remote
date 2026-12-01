@@ -45,20 +45,27 @@ def summarize(capture, frequency):
     if len(events) < 2:
         raise RuntimeError('Fewer than two distinct frame IDs reached the Windows display')
     gaps = [(end[1] - start[1]) * 1000 / frequency for start, end in zip(events, events[1:])]
-    if min(gaps) <= 0:
-        raise RuntimeError('Presentation timestamps did not advance')
-    ordered = sorted(gaps)
+    if min(gaps) < 0 or max(gaps) <= 0:
+        raise RuntimeError('Presentation timestamps reversed or did not advance throughout capture')
+    # WGC may deliver two different authenticated startup surfaces stamped at
+    # one compositor tick. Count both IDs, but just one timed update there.
+    ordered = sorted(gap for gap in gaps if gap > 0)
     ids = [event[3] for event in events]
     deltas = [(end - start) % 65536 for start, end in zip(ids, ids[1:])]
     segments = [0] * math.floor(capture['seconds'] / 5)
-    for elapsed_us, _, _, _ in events:
+    prior_stamp = None
+    for elapsed_us, stamp, _, _ in events:
+        if stamp == prior_stamp:
+            continue
+        prior_stamp = stamp
         segment = elapsed_us // 5_000_000
         if segment < len(segments):
             segments[segment] += 1
     return {
         'observedPictures': len(events),
+        'picturesSharingCompositorTimestamp': len(gaps) - len(ordered),
         'fiveSecondRates': [count / 5 for count in segments],
-        'updatesPerSecond': round((len(events) - 1) * frequency / (events[-1][1] - events[0][1]), 3),
+        'updatesPerSecond': round(len(ordered) * frequency / (events[-1][1] - events[0][1]), 3),
         'gapMs': {label: round(ordered[math.ceil(len(ordered) * quantile) - 1], 3)
                   for label, quantile in [('p50', .5), ('p95', .95), ('p99', .99), ('max', 1)]},
         'missedSourceIds': sum(delta - 1 for delta in deltas if 0 < delta < 32768),

@@ -28,13 +28,23 @@ FRAME_LINE = re.compile(rb'\bn:\s*(\d+)\s+pts:')
 SEI_DATA = re.compile(rb'User Data=([0-9a-f]{16})$')
 
 
-def prepare(dev, nonce, display_id, *, seconds=5):
-    """Arm after WGC has verified the live office nonce on this display."""
+def _arm(dev, nonce, display_id, seconds, *, wait_for_automatic=False):
     if not isinstance(nonce, str) or not re.fullmatch(r'[0-9a-f]{8}', nonce):
         raise ValueError('A verified office fixture nonce is required')
-    options = json.dumps(dict(nonce=nonce, display=display_id, seconds=seconds))
+    options = json.dumps(dict(nonce=nonce, display=display_id, seconds=seconds,
+                              waitForAutomatic=wait_for_automatic))
     source = Path(__file__).with_suffix('.js').read_text(encoding='utf-8').replace('export ', '')
     dev.js(f'(async()=>{{{source}\nawait installOfficeAuProbe({options}); return true;}})()')
+
+
+def arm_next_stream(dev, nonce, display_id, *, seconds=10):
+    """Arm for the next automatic recovery after WGC verifies this display's fixture."""
+    _arm(dev, nonce, display_id, seconds, wait_for_automatic=True)
+
+
+def prepare(dev, nonce, display_id, *, seconds=5):
+    """Arm after WGC has verified the live office nonce on this display."""
+    _arm(dev, nonce, display_id, seconds)
     deadline = time.monotonic() + 13
     try:
         while time.monotonic() < deadline:

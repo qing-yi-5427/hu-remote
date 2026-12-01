@@ -6,7 +6,7 @@ use std::{
     ffi::c_void,
     mem::size_of_val,
     ptr, slice,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -156,8 +156,85 @@ struct WindowState {
     device: IDCompositionDevice,
     target: IDCompositionTarget,
     next: u64,
+    root: RootState<IDCompositionVisual>,
+}
+
+#[derive(Clone)]
+pub(super) struct PresentationPeer {
+    media: Option<Arc<Mutex<bool>>>,
+    socket: Arc<Mutex<bool>>,
+}
+
+pub(crate) struct PresentationLifetime(Arc<Mutex<bool>>);
+
+impl PresentationLifetime {
+    fn revoke(state: &Mutex<bool>) {
+        if let Ok(mut alive) = state.lock() {
+            *alive = false;
+        }
+    }
+}
+
+impl Drop for PresentationLifetime {
+    fn drop(&mut self) {
+        Self::revoke(&self.0);
+    }
+}
+
+impl PresentationPeer {
+    pub(super) fn socket_lifetime(&self) -> PresentationLifetime {
+        PresentationLifetime(self.socket.clone())
+    }
+
+    fn with_previous(&self, previous: &Self, restore: impl FnOnce() -> bool) -> Option<bool> {
+        let media = self.media.as_ref()?;
+        if !Arc::ptr_eq(media, previous.media.as_ref()?)
+            || Arc::ptr_eq(&self.socket, &previous.socket)
+        {
+            return None;
+        }
+        let media = media.lock().ok()?;
+        let current = self.socket.lock().ok()?;
+        let old = previous.socket.lock().ok()?;
+        // Order restore against transport teardown and native navigation.
+        (*media && *current && *old).then(restore)
+    }
+}
+
+struct RootState<R> {
     active: u64,
-    attached: bool,
+    attached: Option<(R, PresentationPeer)>,
+}
+
+impl<R> RootState<R> {
+    fn finish_attach(
+        &mut self,
+        generation: u64,
+        root: R,
+        peer: &PresentationPeer,
+        finish: impl FnOnce() -> Report<()>,
+        mut replace: impl FnMut(Option<&R>) -> Report<()>,
+    ) -> Report<()> {
+        let result = finish();
+        if result.is_err() {
+            let restored = self.attached.as_ref().is_some_and(|(old_root, previous)| {
+                peer.with_previous(previous, || replace(Some(old_root)).is_ok()) == Some(true)
+            });
+            if restored {
+                return result;
+            }
+            if replace(None).is_ok() {
+                self.active = generation;
+                self.attached = None;
+                return result;
+            }
+            // The target's actual root is uncertain. Let the failed presenter
+            // retry clearing it on drop, and fence off older generations.
+        }
+        self.active = generation;
+        self.attached = Some((root, peer.clone()));
+        result
+    }
 }
 
 // DirectComposition documents that its objects are thread-safe. All visual
@@ -193,21 +270,23 @@ fn root_change(
     }
 }
 
-#[derive(Default)]
-struct PlacementResult {
-    visible: bool,
-    newly_attached: bool,
-}
-
 impl WindowState {
     fn publish(
         &mut self,
         generation: u64,
         root: &IDCompositionVisual,
+        peer: &PresentationPeer,
         show: bool,
         layout: bool,
-    ) -> Report<PlacementResult> {
-        let action = root_change(self.active, self.attached, generation, show, layout);
+        replay: impl FnOnce() -> Report<()>,
+    ) -> Report<bool> {
+        let action = root_change(
+            self.root.active,
+            self.root.attached.is_some(),
+            generation,
+            show,
+            layout,
+        );
         // SAFETY: The target and all its visuals belong to this device.
         // WindowSurface::state serializes each transaction, including any
         // geometry edits the caller made before publishing the root.
@@ -218,16 +297,30 @@ impl WindowState {
                     self.target
                         .SetRoot(root)
                         .map_err(|_| "DirectComposition set video root")?;
-                    self.device
-                        .Commit()
-                        .map_err(|_| "DirectComposition attach video")?;
-                    self.active = generation;
-                    self.attached = true;
-                    if first {
-                        self.device
-                            .WaitForCommitCompletion()
-                            .map_err(|_| "DirectComposition wait for first video root")?;
-                    }
+                    self.root.finish_attach(
+                        generation,
+                        root.clone(),
+                        peer,
+                        || {
+                            self.device
+                                .Commit()
+                                .map_err(|_| "DirectComposition attach video")?;
+                            if first {
+                                self.device
+                                    .WaitForCommitCompletion()
+                                    .map_err(|_| "DirectComposition wait for first video root")?;
+                            }
+                            replay()
+                        },
+                        |previous| {
+                            self.target
+                                .SetRoot(previous)
+                                .map_err(|_| "DirectComposition restore video root")?;
+                            self.device
+                                .Commit()
+                                .map_err(|_| "DirectComposition commit restored video root")
+                        },
+                    )?;
                 }
                 RootChange::Detach => {
                     self.target
@@ -236,7 +329,7 @@ impl WindowState {
                     self.device
                         .Commit()
                         .map_err(|_| "DirectComposition detach video")?;
-                    self.attached = false;
+                    self.root.attached = None;
                 }
                 RootChange::Reclip => {
                     self.device
@@ -245,16 +338,14 @@ impl WindowState {
                 }
             }
         }
-        Ok(PlacementResult {
-            visible: self.active == generation && self.attached,
-            newly_attached: matches!(action, RootChange::Attach { .. }),
-        })
+        Ok(self.root.active == generation && self.root.attached.is_some())
     }
 }
 
 pub(crate) struct WindowSurface {
     hwnd: isize,
     state: Mutex<Option<WindowState>>,
+    media: Mutex<Weak<Mutex<bool>>>,
 }
 
 impl WindowSurface {
@@ -262,7 +353,33 @@ impl WindowSurface {
         Arc::new(Self {
             hwnd,
             state: Mutex::new(None),
+            media: Mutex::new(Weak::new()),
         })
+    }
+
+    pub(crate) fn begin_media(&self) -> Option<PresentationLifetime> {
+        let mut media = self.media.lock().ok()?;
+        if let Some(old) = media.upgrade() {
+            PresentationLifetime::revoke(&old);
+        }
+        let alive = Arc::new(Mutex::new(true));
+        *media = Arc::downgrade(&alive);
+        Some(PresentationLifetime(alive))
+    }
+
+    pub(crate) fn navigating(&self) {
+        if let Ok(mut media) = self.media.lock()
+            && let Some(alive) = std::mem::take(&mut *media).upgrade()
+        {
+            PresentationLifetime::revoke(&alive);
+        }
+    }
+
+    pub(super) fn peer(&self) -> PresentationPeer {
+        PresentationPeer {
+            media: self.media.lock().ok().and_then(|media| media.upgrade()),
+            socket: Arc::new(Mutex::new(true)),
+        }
     }
 
     fn reserve(&self) -> Report<(u64, Visuals)> {
@@ -280,8 +397,10 @@ impl WindowSurface {
                 device,
                 target,
                 next: 1,
-                active: 0,
-                attached: false,
+                root: RootState {
+                    active: 0,
+                    attached: None,
+                },
             });
         }
         let state = state.as_mut().ok_or("missing native video window state")?;
@@ -661,6 +780,7 @@ fn select_stripes(
 pub(super) struct Presenter {
     window: Arc<WindowSurface>,
     generation: u64,
+    peer: PresentationPeer,
     api: Interop,
     context: ID3D11DeviceContext,
     visuals: Visuals,
@@ -690,6 +810,7 @@ impl Presenter {
     ) -> Report<Self> {
         let GpuTarget {
             window,
+            peer,
             width,
             height,
             stripes,
@@ -732,6 +853,7 @@ impl Presenter {
         Ok(Self {
             window,
             generation,
+            peer,
             api,
             context,
             visuals,
@@ -759,9 +881,10 @@ impl Presenter {
         perf: &mut PerfTrace,
     ) -> Report<bool> {
         self.check_output_mode(perf)?;
-        let update = self.window.update(|state| {
-            if self.generation < state.active {
-                return Ok(PlacementResult::default());
+        let window = self.window.clone();
+        window.update(|state| {
+            if self.generation < state.root.active {
+                return Ok(false);
             }
             let changed = self.placement != placement;
             if changed {
@@ -776,29 +899,16 @@ impl Presenter {
             state.publish(
                 self.generation,
                 &self.visuals.root,
+                &self.peer,
                 self.stride.is_some() && self.regions_visible,
                 changed,
+                || self.replay_after_attachment(perf),
             )
-        })?;
-        self.replay_after_attachment(&update, perf)?;
-        if update.newly_attached {
-            // A newer decoder may have taken the window while the old
-            // worker re-presented its last picture to its own swap chain.
-            return self
-                .window
-                .update(|state| Ok(state.active == self.generation && state.attached));
-        }
-        Ok(update.visible)
+        })
     }
 
-    fn replay_after_attachment(
-        &self,
-        update: &PlacementResult,
-        perf: &mut PerfTrace,
-    ) -> Report<()> {
-        if update.newly_attached
-            && let Some(stride) = self.stride
-        {
+    fn replay_after_attachment(&self, perf: &mut PerfTrace) -> Report<()> {
+        if let Some(stride) = self.stride {
             // The previous Present ran with no visible target for this
             // chain. Submit the retained complete picture after attachment
             // so quiet desktops and panel dismissal require no new media.
@@ -896,10 +1006,16 @@ impl Presenter {
         self.active = next;
         let first = self.stride.replace(stripe_rows).is_none();
         if first && self.regions_visible {
-            let update = self
-                .window
-                .update(|state| state.publish(self.generation, &self.visuals.root, true, false))?;
-            self.replay_after_attachment(&update, perf)?;
+            self.window.update(|state| {
+                state.publish(
+                    self.generation,
+                    &self.visuals.root,
+                    &self.peer,
+                    true,
+                    false,
+                    || self.replay_after_attachment(perf),
+                )
+            })?;
         }
         Ok(())
     }
@@ -1032,9 +1148,17 @@ impl Presenter {
 
 impl Drop for Presenter {
     fn drop(&mut self) {
-        let _ = self
-            .window
-            .update(|state| state.publish(self.generation, &self.visuals.root, false, false));
+        PresentationLifetime::revoke(&self.peer.socket);
+        let _ = self.window.update(|state| {
+            state.publish(
+                self.generation,
+                &self.visuals.root,
+                &self.peer,
+                false,
+                false,
+                || Ok(()),
+            )
+        });
         // SAFETY: Release immediate-context bindings before the CUDA
         // registered texture drops. The window may already have closed.
         unsafe {
@@ -1225,6 +1349,131 @@ mod tests {
             RootChange::Attach { first: false }
         );
         assert_eq!(root_change(0, false, 1, false, true), RootChange::Unchanged);
+    }
+
+    #[test]
+    fn failed_replacement_restores_the_live_visible_root() {
+        let window = WindowSurface::new(0);
+        let _media = window.begin_media().unwrap();
+        let previous = window.peer();
+        let replacement = window.peer();
+        for failure in ["attach commit", "attach wait", "first replay"] {
+            let mut roots = RootState {
+                active: 1,
+                attached: Some(("old", previous.clone())),
+            };
+            let mut restored = Vec::new();
+            assert_eq!(
+                roots.finish_attach(
+                    2,
+                    "new",
+                    &replacement,
+                    || Err(failure),
+                    |root| {
+                        restored.push(root.copied());
+                        Ok(())
+                    }
+                ),
+                Err(failure)
+            );
+            assert_eq!(restored, [Some("old")]);
+            assert_eq!(roots.active, 1);
+            assert_eq!(roots.attached.map(|(root, _)| root), Some("old"));
+            assert_eq!(root_change(1, true, 2, false, false), RootChange::Unchanged);
+        }
+    }
+
+    #[test]
+    fn failed_replacement_never_restores_a_hidden_or_closed_root() {
+        for condition in [
+            "hidden",
+            "no media",
+            "navigation",
+            "media ended",
+            "new media",
+            "unrelated live media",
+            "old socket closed",
+            "new socket closed",
+        ] {
+            let window = WindowSurface::new(0);
+            let unrelated_window = WindowSurface::new(0);
+            let mut media = (condition != "no media").then(|| window.begin_media().unwrap());
+            let _unrelated_media = unrelated_window.begin_media().unwrap();
+            let previous = window.peer();
+            let mut replacement = window.peer();
+            match condition {
+                "navigation" => window.navigating(),
+                "media ended" => drop(media.take()),
+                "new media" => {
+                    media = window.begin_media();
+                    replacement = window.peer();
+                }
+                "unrelated live media" => replacement = unrelated_window.peer(),
+                "old socket closed" => drop(previous.socket_lifetime()),
+                "new socket closed" => drop(replacement.socket_lifetime()),
+                _ => {}
+            }
+            let mut roots = RootState {
+                active: 1,
+                attached: (condition != "hidden").then_some(("old", previous)),
+            };
+            let mut restored = Vec::new();
+            assert_eq!(
+                roots.finish_attach(
+                    2,
+                    "new",
+                    &replacement,
+                    || Err("failed"),
+                    |root| {
+                        restored.push(root.copied());
+                        Ok(())
+                    }
+                ),
+                Err("failed")
+            );
+            assert_eq!(restored, [None], "{condition}");
+            assert_eq!(roots.active, 2);
+            assert!(roots.attached.is_none());
+            drop(media);
+        }
+    }
+
+    #[test]
+    fn successful_replacement_fences_off_old_root_and_failed_cleanup_can_retry() {
+        let window = WindowSurface::new(0);
+        let _media = window.begin_media().unwrap();
+        let new = window.peer();
+        let mut roots = RootState {
+            active: 1,
+            attached: Some(("old", window.peer())),
+        };
+        assert_eq!(
+            roots.finish_attach(2, "new", &new, || Ok(()), |_| panic!("unexpected rollback")),
+            Ok(())
+        );
+        assert_eq!(
+            root_change(roots.active, true, 1, true, true),
+            RootChange::Unchanged
+        );
+        let mut replacements = Vec::new();
+        assert_eq!(
+            roots.finish_attach(
+                3,
+                "failed",
+                &window.peer(),
+                || Err("replay"),
+                |root| {
+                    replacements.push(root.copied());
+                    Err("restore/clear failed")
+                }
+            ),
+            Err("replay")
+        );
+        assert_eq!(replacements, [Some("new"), None]);
+        assert_eq!(
+            root_change(roots.active, roots.attached.is_some(), 3, false, false),
+            RootChange::Detach
+        );
     }
 
     #[test]

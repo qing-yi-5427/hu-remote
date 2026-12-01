@@ -909,6 +909,7 @@ fn picture_header(token: i64, geometry: Geometry, color: [u8; 4]) -> [u8; OUTPUT
 
 pub(crate) struct GpuTarget {
     window: Arc<gpu::WindowSurface>,
+    peer: gpu::PresentationPeer,
     width: u16,
     height: u16,
     stripes: u8,
@@ -932,6 +933,7 @@ impl GpuTarget {
             return None;
         }
         Some(Self {
+            peer: window.peer(),
             window,
             width,
             height,
@@ -1107,6 +1109,7 @@ fn run(
 }
 
 pub async fn serve(socket: WebSocket, shared: Option<Arc<Peer>>, gpu: Option<GpuTarget>) {
+    let socket_lifetime = gpu.as_ref().map(|target| target.peer.socket_lifetime());
     // Only the native renderer batches compressed commands. The decoder's
     // DPB retains the surfaces; the worker queue stores only display metadata.
     // One blocking worker keeps the CUDA context and all device work together.
@@ -1164,6 +1167,7 @@ pub async fn serve(socket: WebSocket, shared: Option<Arc<Peer>>, gpu: Option<Gpu
         () = receive => {}
         () = send => {}
     }
+    drop(socket_lifetime);
     if let Some(peer) = shared {
         peer.close();
     }

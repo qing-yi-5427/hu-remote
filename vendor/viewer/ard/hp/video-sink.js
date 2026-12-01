@@ -212,10 +212,11 @@ export class VideoSink {
      * onFirstPicture(): a whole first picture has been painted and made visible
      * allowNativeAvc: permit native AVC startup without an IDR
      * stripes:  how many stripes make one picture
+     * blocksSparse(frame): this stream still owes an update needed by the capture
      * onError(reason):  the decoder failed; the sink is unusable afterwards
      */
     constructor({ target, view, width, height, stripes, waitForFullPicture, beforeReveal, onFirstFrame, onFirstPicture,
-                  onError, allowNativeAvc = true, preparedHevc = null, allowNativePresentation = true }) {
+                  onError, blocksSparse, allowNativeAvc = true, preparedHevc = null, allowNativePresentation = true }) {
         this._target = target;
         this._view = view || (() => null);
         this._viewKey = '';
@@ -224,6 +225,7 @@ export class VideoSink {
         this._onFirstFrame = onFirstFrame || (() => {});
         this._onFirstPicture = onFirstPicture || (() => {});
         this._stripes = stripes || 1;
+        this._blocksSparse = blocksSparse;
         this._firstStripes = new Set();
         this._fullShown = false;
         this._onError = onError || (() => {});
@@ -674,7 +676,8 @@ export class VideoSink {
         const ready = (source, index) => {
             const capture = this._captures.get(source);
             return !awaiting.has(source) &&
-                (capture.frames.size === this._stripes || (!needFullCapture && (capture.waited || index < sources.length - 1)));
+                (capture.frames.size === this._stripes || (!needFullCapture && (capture.waited || index < sources.length - 1) &&
+                    !this._blocksSparse?.(source & 0xffff)));
         };
         let supersededThrough = -Infinity;
         for (let i = 0; i < sources.length && !this._holding; i++) {
@@ -706,6 +709,10 @@ export class VideoSink {
             this._pendingSource = source;
             this._present();
         }
+    }
+
+    assemblyProgress() {
+        this._flushCaptures();
     }
 
     _present() {

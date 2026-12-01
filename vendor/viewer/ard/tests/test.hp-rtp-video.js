@@ -524,6 +524,30 @@ describe('VideoAssembler ordering', () => {
 //  Stall
 // ===================================================================
 describe('VideoAssembler stall', () => {
+    it('distinguishes missing DONs from known future captures across both counter wraps', () => {
+        let progress = 0;
+        const h = harness({onAssemblyProgress:() => progress++});
+        h.push(keyPicture(65534, {frame:65535}));
+        strictEqual(h.asm.blocksSparse(65535), false);
+
+        // The later DON is in another capture. The unknown hole could
+        // still belong to the capture about to be presented.
+        h.push(trailPicture(0, {frame:1}));
+        strictEqual(h.asm.blocksSparse(65535), true);
+        const unit = fragments(nal(TRAIL, 12), 65535, 2);
+        const [start, end] = picture({frame:0}, unit);
+        h.push([start]);
+        strictEqual(progress, 1);
+        strictEqual(h.asm.blocksSparse(65535), false);
+        strictEqual(h.asm.blocksSparse(0), true);
+        strictEqual(h.asm.blocksSparse(1), true);
+
+        h.push([end]);
+        strictEqual(progress, 2);
+        strictEqual(h.asm.blocksSparse(1), false);
+        deepStrictEqual(h.pictures.map(({don}) => don), [65534, 65535, 65536]);
+    });
+
     it('fires onStall once when a picture is missing for longer than stallMs', () => {
         const h = harness();
         h.push(keyPicture(10), 1000);
@@ -566,15 +590,58 @@ describe('VideoAssembler stall', () => {
         strictEqual(h.stalls.length, 0);
     });
 
-    it('does not stall on an incomplete picture with nothing waiting behind it', () => {
+    it('allows fragmented HEVC to complete while new parts keep arriving', () => {
         const h = harness();
-        const slow = picture({ stripe: 1 }, fragments(nal(TRAIL, 60), 11, 2));
+        const slow = picture({ stripe: 1 }, fragments(nal(TRAIL, 60), 11, 3));
         h.push(keyPicture(10), 0);
         h.push([slow[0]], 10);
-        h.asm.tick(5000);
+        h.push([slow[1]], 800);
+        h.asm.tick(1500);
         strictEqual(h.stalls.length, 0);
-        h.push([slow[1]], 5001);
+        h.push([slow[2]], 1600);
         deepStrictEqual(h.pictures.map(p => p.don), [10, 11]);
+        h.asm.tick(10_000);
+        deepStrictEqual(h.stalls, []);
+    });
+
+    it('expires a lone HEVC picture after its last unique fragment goes idle', () => {
+        const h = harness({ allowResync: false });
+        const parts = picture({ stripe: 3 }, fragments(nal(TRAIL, 60), 11, 2));
+        h.push(keyPicture(10), 0);
+        h.push([parts[0]], 10);
+        h.push([parts[0]], 950);
+        h.asm.tick(1010);
+        deepStrictEqual(h.stalls, []);
+        h.asm.tick(1011);
+        deepStrictEqual(h.stalls, [{ expectedDon: 11, buffered: 1 }]);
+        h.push([parts[1]], 1040);
+        h.asm.tick(5000);
+        deepStrictEqual(h.pictures.map(p => p.don), [10]);
+        strictEqual(h.asm.diag.buffered, 0);
+        strictEqual(h.stalls.length, 1);
+    });
+
+    it('expires an unassemblable HEVC picture when no later update arrives', () => {
+        const h = harness();
+        const [, end] = fragments(nal(TRAIL, 20), 11, 2);
+        h.push(keyPicture(10), 0);
+        h.push(picture({}, [end]), 10);
+        strictEqual(h.asm.stats.malformed, 1);
+        h.asm.tick(1011);
+        deepStrictEqual(h.stalls, [{ expectedDon: 11, buffered: 1 }]);
+        deepStrictEqual(h.pictures.map(p => p.don), [10]);
+    });
+
+    it('uses a buffered HEVC random-access picture when partial-picture expiry permits resync', () => {
+        const h = harness({ stripes: 1, stallMs: 10_000 });
+        const parts = picture({}, fragments(nal(TRAIL, 60), 11, 2));
+        h.push(keyPicture(10), 0);
+        h.push([parts[0]], 10);
+        h.push(keyPicture(12), 1000);
+        h.asm.tick(1011);
+        deepStrictEqual(h.pictures.map(p => p.don), [10, 12]);
+        strictEqual(h.asm.stats.skipped, 1);
+        deepStrictEqual(h.stalls, []);
     });
 
     it('honours stallMs', () => {

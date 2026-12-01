@@ -1091,6 +1091,110 @@ describe('High Performance session', () => {
         for (let t = 0; t < ms; t += 50) mock.timers.tick(50);
     }
 
+    function hevcPacket(ssrc, don, idr = false) {
+        session._onPlainRtp(CHANNEL_VIDEO, {
+            ssrc, seq: don, timestamp: don * 400, payloadType: 100,
+            extension: Uint8Array.of(0x93, 0x11, 0, 1, 0, 1, ...u16(don)),
+            payload: Uint8Array.of(idr ? 0x28 : 0x02, 1, ...u16(don), 0x80),
+        });
+    }
+
+    async function answerHevcReplacement(ssrc, count) {
+        session.handleAnswer(await answerWith({
+            audioSsrc: ssrc - 1, videoSsrc: ssrc, width: 3840, height: 2160, stripes: 4,
+        }));
+        await until(() => sinks.length === count, 'the HEVC replacement sink');
+    }
+
+    it('keeps HEVC for the first two assembly gaps after presentation and caps continued loss', async () => {
+        await stream({ autoHevcFallback: true });
+        const hevc = await offeredVideo(offers[0]);
+        hevcPacket(SERVER_VIDEO_SSRC, 10, true);
+        hevcPacket(SERVER_VIDEO_SSRC, 12);
+        pass(250);
+        await until(() => offers.length === 2, 'the first assembly recovery');
+        deepStrictEqual(await offeredVideo(offers[1]), hevc);
+
+        const ssrc = 0x2222;
+        await answerHevcReplacement(ssrc, 2);
+        hevcPacket(ssrc, 20, true);
+        sinks[1].opts.onFirstPicture();
+        for (let don = 21; don <= 28; don++) {
+            pass(1000);
+            hevcPacket(ssrc, don);
+        }
+        hevcPacket(ssrc, 30);
+        pass(250);
+        await until(() => offers.length === 3, 'the second independent assembly recovery');
+        deepStrictEqual(await offeredVideo(offers[2]), hevc);
+        strictEqual(session.stats.codecFallback, undefined);
+
+        const thirdSsrc = 0x3333;
+        await answerHevcReplacement(thirdSsrc, 3);
+        hevcPacket(thirdSsrc, 40, true);
+        sinks[2].opts.onFirstPicture();
+        hevcPacket(thirdSsrc, 42);
+        pass(250);
+        await until(() => offers.length === 4, 'the final recovery within the rolling window');
+        deepStrictEqual(await offeredVideo(offers[3]), { stripes: 1, codecs: [123] });
+        session.handleAnswer(await singleAnswer());
+        await until(() => sinks.length === 4, 'the H.264 replacement');
+        sinks[3].opts.onFirstPicture();
+        const avcPacket = (frame, idr) => session._onPlainRtp(CHANNEL_VIDEO, {
+            ssrc: SERVER_VIDEO_SSRC, seq: frame, payloadType: PAYLOAD_TYPE_H264,
+            extension: Uint8Array.of(0x93, 0x11, 0, 1, 0, 1, ...u16(frame)),
+            payload: Uint8Array.of(idr ? 0x65 : 0x41, 0x88),
+        });
+        avcPacket(50, true);
+        avcPacket(52, false);
+        pass(250);
+        await until(() => session.state === 'failed', 'the rolling recovery limit');
+        strictEqual(offers.length, 4);
+    });
+
+    it('retains H.264 fallback for a watchdog stall after recovery despite continuing audio', async () => {
+        await stream({ autoHevcFallback: true });
+        hevcPacket(SERVER_VIDEO_SSRC, 10, true);
+        hevcPacket(SERVER_VIDEO_SSRC, 12);
+        pass(250);
+        await until(() => offers.length === 2, 'the assembly recovery');
+        const ssrc = 0x2222;
+        await answerHevcReplacement(ssrc, 2);
+        hevcPacket(ssrc, 20, true);
+        sinks[1].opts.onFirstPicture();
+        for (let seq = 1; seq <= 4; seq++) {
+            session._onPlainRtp(CHANNEL_AUDIO, { seq, payload: Uint8Array.of(0) });
+            pass(850);
+        }
+        await until(() => offers.length === 3, 'the watchdog recovery');
+        deepStrictEqual(await offeredVideo(offers[2]), { stripes: 1, codecs: [123] });
+        strictEqual(session.stats.codecFallback.detail, 'no new picture');
+    });
+
+    for (const pendingFailure of ['deadline', 'assembly gap']) {
+        it('switches to H.264 if the HEVC recovery has no complete first picture: ' + pendingFailure, async () => {
+            await stream({ autoHevcFallback: true });
+            hevcPacket(SERVER_VIDEO_SSRC, 10, true);
+            hevcPacket(SERVER_VIDEO_SSRC, 12);
+            pass(250);
+            await until(() => offers.length === 2, 'the HEVC recovery offer');
+            const ssrc = 0x2222;
+            await answerHevcReplacement(ssrc, 2);
+
+            if (pendingFailure === 'assembly gap') {
+                hevcPacket(ssrc, 20, true);
+                hevcPacket(ssrc, 22);
+                pass(250);
+            } else {
+                pass(2600);
+            }
+            await until(() => offers.length === 3, 'a fallback for the incomplete HEVC replacement');
+            deepStrictEqual(await offeredVideo(offers[2]), { stripes: 1, codecs: [123] });
+            ok(!sinks[0].closed, 'retain the last complete picture');
+            ok(sinks[1].closed, 'discard the failed HEVC replacement');
+        });
+    }
+
     it('recovers a decoder that accepts new pictures without returning any output', async () => {
         await negotiate();
         sinks[0].opts.onFirstFrame();
@@ -1344,6 +1448,40 @@ describe('High Performance session', () => {
         deepStrictEqual(resizes, [true]);
         sinks[1].opts.onFirstPicture();
         deepStrictEqual(resizes, [true, false]);
+    });
+
+    it('exposes only the matching stream assembler to each sink across a replacement', async () => {
+        await stream();
+        const first = session._assembler;
+        const key = ssrc => ({ssrc, seq:100, extension:Uint8Array.of(0x93,0x11,0,1,0,1,0,10),
+            payload:Uint8Array.of(40,1,0,100,0x80)});
+        const fragment = (ssrc, end = false) => ({ssrc:ssrc+1, seq:end ? 5 : 4,
+            extension:Uint8Array.of(0x93,0x11,0,1,0,2,0,10),
+            payload:Uint8Array.of(98,1,(end ? 0x40 : 0x80) | 1,0,101,0x80)});
+        first.push(key(SERVER_VIDEO_SSRC), 0);
+        first.push(fragment(SERVER_VIDEO_SSRC), 0);
+        strictEqual(sinks[0].opts.blocksSparse(10), true);
+
+        const replacementSsrc = 0x33334444;
+        session.reoffer();
+        await until(() => offers.length === 2, 'the replacement offer');
+        session.handleAnswer(await answerWith({audioSsrc:0x11112222, videoSsrc:replacementSsrc,
+            width:2560, height:1440, stripes:4}));
+        await until(() => sinks.length === 2, 'the new sink');
+        strictEqual(sinks[0].opts.blocksSparse(10), true);
+        strictEqual(sinks[1].opts.blocksSparse(10), false);
+
+        // The abandoned assembler still has its own state. Neither its
+        // pending update nor a late packet can affect the replacement.
+        first.push(fragment(SERVER_VIDEO_SSRC, true), 50);
+        deepStrictEqual(sinks[1].pictures, []);
+        session._assembler.push(key(replacementSsrc), 50);
+        session._assembler.push(fragment(replacementSsrc), 50);
+        strictEqual(sinks[0].opts.blocksSparse(10), false);
+        strictEqual(sinks[1].opts.blocksSparse(10), true);
+        deepStrictEqual(sinks[1].pictures.map(({don}) => don), [100]);
+        sinks[1].opts.onFirstPicture();
+        strictEqual(sinks[0].closed, true);
     });
 
     it('clears the resize signal if the re-offer is abandoned', async () => {

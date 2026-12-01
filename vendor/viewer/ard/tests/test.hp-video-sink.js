@@ -3,6 +3,7 @@ import { deepStrictEqual, strictEqual } from 'node:assert';
 import { VideoSink, nativeOverlayPlacement } from '../hp/video-sink.js';
 import { NativeHevc } from '../hp/native-hevc.js';
 import { HevcPlanarRenderer } from '../hp/hevc-planar.js';
+import { VideoAssembler } from '../hp/rtp-video.js';
 
 it('maps fractional-DPI clipped video and control holes to the same client pixels', () => {
     const target = {left:8.25, top:16.5, width:80, height:40};
@@ -604,6 +605,73 @@ it('holds a partially decoded capture across the timer if another submitted stri
     } finally { sink.close(); }
 });
 
+for (const missing of ['one fragment', 'one whole access unit']) {
+    it(`keeps the last desktop when a four-stripe capture loses ${missing} before decode`, (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const baseSsrc = 0x5a000010;
+        let now = 0;
+        const { sink, drawnRows } = raster(t, 4, 8, 4, { performance: { now: () => now } },
+            { blocksSparse: frame => assembler.blocksSparse(frame), waitForFullPicture: true });
+        const stalls = [], outputs = [];
+        const assembler = new VideoAssembler({ baseSsrc, stripes:4, allowResync:false,
+            onPicture(picture) {
+                sink.push(picture);
+                const frame = decoded(picture.don, 4, (picture.frame - 7391) * 20 + picture.stripe * 2, 2, 2);
+                outputs.push(frame);
+                sink._paint(frame);
+            },
+            onStall(gap) { stalls.push(gap); sink.holdPicture(); },
+            onAssemblyProgress: () => sink.assemblyProgress(),
+        });
+        const advance = ms => { now += ms; t.mock.timers.tick(ms); };
+        function rtp(don, stripe, frame, fragment) {
+            const nal = don === 3823 ? 20 : 1;
+            const donBytes = [(don >> 8) & 255, don & 255];
+            const payload = fragment === undefined ? [nal << 1, 1, ...donBytes, 0xab] :
+                [49 << 1, 1, nal | fragment, ...donBytes, 0xab];
+            assembler.push({ssrc:baseSsrc + stripe, seq:fragment === 0x40 ? 1 : 0,
+                extension:Uint8Array.of(0x93,0x11,0,1,0,fragment === undefined ? 1 : 2,frame >> 8,frame & 255),
+                payload:Uint8Array.from(payload)}, now);
+        }
+        try {
+            // Complete base, then a genuine isolated update after idle.
+            for (let stripe = 0; stripe < 4; stripe++) rtp(3823 + stripe, stripe, 7391);
+            strictEqual(sink._fullShown, true);
+            advance(100);
+            rtp(3827, 0, 7392);
+            advance(15);
+            const last = [20, 21, 2, 3, 4, 5, 6, 7];
+            deepStrictEqual(drawnRows, last);
+            strictEqual(sink.stats.commits, 2);
+
+            // Apple capture 7393 has decoded its first two stripes. Stripe
+            // 2 was seen in the assembler, or only proved by the later DON.
+            rtp(3828, 0, 7393);
+            rtp(3829, 1, 7393);
+            if (missing === 'one fragment') rtp(3830, 2, 7393, 0x80);
+            else rtp(3831, 3, 7393);
+            advance(40);
+            deepStrictEqual(drawnRows, last);
+            strictEqual(sink.stats.commits, 2);
+
+            if (missing === 'one fragment') {
+                advance(1001);
+                assembler.tick(now);
+                deepStrictEqual(stalls, [{expectedDon:3830, buffered:1}]);
+                deepStrictEqual(drawnRows, last);
+                strictEqual(outputs.every(frame => frame.closed === 1), true);
+            } else {
+                // Reordering, rather than permanent loss. All four update
+                // immediately on receipt of the missing DON.
+                rtp(3830, 2, 7393);
+                deepStrictEqual(drawnRows, [40, 41, 42, 43, 44, 45, 46, 47]);
+                strictEqual(sink.stats.commits, 3);
+                deepStrictEqual(stalls, []);
+            }
+        } finally { sink.close(); }
+    });
+}
+
 it('keeps both captures intact when WebCodecs outputs their stripes interleaved', (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const { sink, drawnRows, enqueue } = raster(t, 4, 4, 2);
@@ -629,7 +697,7 @@ it('keeps both captures intact when WebCodecs outputs their stripes interleaved'
 });
 
 it('closes a partial capture once a newer complete desktop supersedes it', (t) => {
-    const { sink, drawnRows, enqueue } = raster(t, 4, 4, 2);
+    const { sink, drawnRows, enqueue } = raster(t, 4, 4, 2, {}, { blocksSparse: () => true });
     const frames = Array.from({ length: 4 }, (_, don) => {
         enqueue(don, don % 2, Math.floor(don / 2));
         return decoded(don, 4, Math.floor(don / 2) * 20 + don % 2 * 2, 2, 2);

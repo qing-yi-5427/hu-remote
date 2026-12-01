@@ -730,6 +730,8 @@ fn run() -> Result<()> {
     let mut same_draw_captures = Vec::new();
     let mut same_draw_capture_count = 0_u64;
     const SAME_DRAW_CAPTURE_LIMIT: usize = 4096;
+    let mut mixed_stripe_captures = Vec::new();
+    const MIXED_STRIPE_CAPTURE_LIMIT: usize = 256;
     let mut invalid = 0;
     let mut invalid_row_masks = [0u32; 16];
     let mut invalid_consistent = 0u32;
@@ -861,6 +863,14 @@ fn run() -> Result<()> {
         accumulated += info.AccumulatedFrames.saturating_sub(1);
         if !consistent {
             mixed += 1;
+            if nonce.is_some() && mixed_stripe_captures.len() < MIXED_STRIPE_CAPTURE_LIMIT {
+                mixed_stripe_captures.push((
+                    t.elapsed().as_micros() as u64,
+                    info.LastPresentTime,
+                    *tick,
+                    *draw,
+                ));
+            }
         } else if last_word.is_none_or(|v| v != draw[0]) {
             events.push((
                 t.elapsed().as_micros() as u64,
@@ -907,6 +917,11 @@ fn run() -> Result<()> {
         "sameDrawCaptures":same_draw_captures,"sameDrawCaptureCount":same_draw_capture_count,
         "sameDrawCapturesTruncated":same_draw_capture_count > same_draw_captures.len() as u64,
         "mixedStripeSamples":mixed,"coalescedDesktopUpdates":if window_only {None} else {Some(accumulated)},"visibleCaptures":events});
+    if nonce.is_some() {
+        report["mixedStripeCaptures"] = json!(mixed_stripe_captures);
+        report["mixedStripeCapturesTruncated"] =
+            json!(mixed as usize > mixed_stripe_captures.len());
+    }
     if let Some(cadence) = &reader.office_wgc_cadence {
         report["wgcCadence"] = cadence.report();
     }

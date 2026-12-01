@@ -156,7 +156,7 @@ fn run(
             !read_only,
             clipboard_owner,
             shared.clone(),
-            presentation,
+            presentation.clone(),
         ))
         .map_err(|error| locale.error("无法打开高级共享：{error}", error))?;
     let reduced_color = tunnel.is_some()
@@ -216,6 +216,7 @@ fn run(
         format!("{initial_script} window.perchDeskQaObserveClipboard = {observe_clipboard};");
     let mut context = wry::WebContext::new(Some(profile));
     let navigation_prefix = prefix.clone();
+    let navigation_presentation = presentation.clone();
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(url.as_str())
         .with_initialization_script(initial_script)
@@ -229,6 +230,9 @@ fn run(
                 return false;
             }
             shared.navigating();
+            if let Some(presentation) = &navigation_presentation {
+                presentation.navigating();
+            }
             true
         })
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
@@ -268,10 +272,20 @@ fn run(
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => *flow = ControlFlow::Exit,
+            } => {
+                if let Some(presentation) = &presentation {
+                    presentation.navigating();
+                }
+                *flow = ControlFlow::Exit;
+            }
             Event::UserEvent(StudioEvent::HevcShared(request)) => request.complete(&view, &prefix),
             Event::UserEvent(StudioEvent::Action(action)) => match action.as_str() {
-                "close" => *flow = ControlFlow::Exit,
+                "close" => {
+                    if let Some(presentation) = &presentation {
+                        presentation.navigating();
+                    }
+                    *flow = ControlFlow::Exit;
+                }
                 "signin" => {
                     if let Some(value)=signin.take()
                         && let Ok(data)=serde_json::to_string(&value) {

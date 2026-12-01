@@ -17,7 +17,7 @@ export function independentHevc(data) {
     return types === 7 && vcl >= 17 && vcl <= 20;
 }
 
-export async function installOfficeAuProbe({nonce, display, seconds}) {
+export async function installOfficeAuProbe({nonce, display, seconds, waitForAutomatic = false}) {
     const [{default:ui}, {VideoSink}, {extendSeq}] = await Promise.all([
         import('./noVNC/app/ui.js'), import('./ard/hp/video-sink.js'), import('./ard/hp/seq.js'),
     ]);
@@ -48,17 +48,35 @@ export async function installOfficeAuProbe({nonce, display, seconds}) {
     if (typeof saved?.value !== 'function' || window.qaOfficeAuProbe) {
         throw new Error('Cannot install the office HEVC observer');
     }
+    const beginReoffer = session._beginReoffer;
+    const savedReoffer = Object.getOwnPropertyDescriptor(session, '_beginReoffer');
     const storage = new Uint8Array(24 * 1024 * 1024), rows = [];
-    let size = 0, sink, start, deadline, timer, stopped, previousDon;
+    let size = 0, sink, start, deadline, timer, stopped, previousDon, recoveryGeneration;
 
     function freeze(reason) {
         if (stopped) return;
         stopped = reason;
         clearTimeout(timer);
         if (proto.push === observe) Object.defineProperty(proto, 'push', saved);
+        if (session._beginReoffer === observeReoffer) {
+            if (savedReoffer) Object.defineProperty(session, '_beginReoffer', savedReoffer);
+            else delete session._beginReoffer;
+        }
+    }
+    function observeReoffer() {
+        if (recoveryGeneration !== undefined || !session._recovering || !guarded()) {
+            freeze('stream-changed');
+        } else {
+            recoveryGeneration = session._reofferGen + 1;
+            clearTimeout(timer);
+            timer = setTimeout(() => freeze('no-independent-picture'), 10_000);
+        }
+        return Reflect.apply(beginReoffer, this, arguments);
     }
     function observe(picture) {
-        if (!stopped && this === session._sink && this !== old) {
+        const approved = !waitForAutomatic || (recoveryGeneration !== undefined &&
+            session._reofferGen === recoveryGeneration);
+        if (!stopped && approved && this === session._sink && this !== old) {
             const now = performance.now();
             if (!guarded() || !rightShape() || (sink && this !== sink)) {
                 freeze('stream-changed');
@@ -100,7 +118,10 @@ export async function installOfficeAuProbe({nonce, display, seconds}) {
         },
         finish(token) {
             if (nonce !== token) throw new Error('The fixture nonce changed');
-            if (!guarded()) freeze('stream-changed');
+            if (!guarded()) {
+                freeze('stream-changed');
+                return {rows:[], size:0, stopReason:'stream-changed'};
+            }
             freeze('finished');
             return {rows, size, startMs:start ?? null, deadlineMs:deadline ?? null, stopReason:stopped};
         },
@@ -124,8 +145,13 @@ export async function installOfficeAuProbe({nonce, display, seconds}) {
     Object.defineProperty(proto, 'push', {...saved, value:observe});
     window.qaOfficeAuProbe = handle;
     try {
-        timer = setTimeout(() => freeze('no-independent-picture'), 10_000);
-        session.reoffer();
+        if (waitForAutomatic) {
+            session._beginReoffer = observeReoffer;
+            timer = setTimeout(() => freeze('no-automatic-reoffer'), 5_000);
+        } else {
+            timer = setTimeout(() => freeze('no-independent-picture'), 10_000);
+            session.reoffer();
+        }
     } catch (error) {
         handle.discard();
         throw error;

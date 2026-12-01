@@ -23,6 +23,7 @@ import { parseAvcPayload, avcParameterPacket, avcParameterUnits } from './h264.j
 const MAX_BYTES = 64 * 1024 * 1024;
 
 const MAX_BUFFERED = 512;       // pictures collecting or waiting; more means the stream is lost
+const INCOMPLETE_IDLE_MS = 1000;
 
 const TYPE_AGGREGATION = 48;
 const TYPE_FRAGMENT = 49;
@@ -209,7 +210,7 @@ export class VideoAssembler {
     //   data:  the picture's NAL units as Annex B (00 00 00 01 start codes)
     // onStall({ expectedDon, buffered })
     //   expectedDon: the picture that never completed, null if no key picture came
-    constructor({ baseSsrc, stripes, onPicture, onStall, allowResync = true, stallMs = 200, codec = "hevc" }) {
+    constructor({ baseSsrc, stripes, onPicture, onStall, onAssemblyProgress, allowResync = true, stallMs = 200, codec = "hevc" }) {
         this.codec = codec;
         this._bytes = 0;
         this._params = new Map();       // stripe and extended RTP sequence → orphan avcC
@@ -218,6 +219,7 @@ export class VideoAssembler {
         this._stripes = stripes;
         this._onPicture = onPicture;
         this._onStall = onStall;
+        this._onAssemblyProgress = onAssemblyProgress;
         this._allowResync = allowResync;
         this._stallMs = stallMs;
 
@@ -226,6 +228,7 @@ export class VideoAssembler {
         this._first = null;             // DON of the first key picture
         this._next = null;              // next DON to emit; null until the first key picture
         this._stalled = false;
+        this._sparseDeferred = false;
 
         this.stats = {
             packets: 0,         // every push
@@ -248,6 +251,26 @@ export class VideoAssembler {
         };
     }
 
+    blocksSparse(frame) {
+        if (this._stalled) return true;
+        if (this._next === null || !this._pictures.size) return false;
+        let last = this._next - 1;
+        for (const pic of this._pictures.values()) {
+            // Decode order can interleave captures. A pending earlier dirty
+            // region also prevents a later sparse update from superseding it.
+            if (seqDelta(pic.frame, frame) <= 0) {
+                this._sparseDeferred = true;
+                return true;
+            }
+            last = Math.max(last, pic.don);
+        }
+        // A later received DON proves a hole even if no fragment identifies
+        // its capture. Every sparse update waits until that hole is located.
+        const unknownGap = last - this._next + 1 > this._pictures.size;
+        this._sparseDeferred ||= unknownGap;
+        return unknownGap;
+    }
+
     // One decrypted RTP packet. The marker bit is not needed: the extension
     // carries the picture's packet count.
     push({ ssrc, seq, extension, payload }, nowMs) {
@@ -256,8 +279,13 @@ export class VideoAssembler {
             this.stats.ignored++;
             return;
         }
+        const next = this._next, buffered = this._pictures.size;
         this._collect(ssrc, seq, extension, payload, nowMs);
         this._checkStall(nowMs);
+        if (this._sparseDeferred && !this._stalled && (this._next !== next || this._pictures.size !== buffered)) {
+            this._sparseDeferred = false;
+            this._onAssemblyProgress?.();
+        }
     }
 
     tick(nowMs) {
@@ -418,10 +446,14 @@ export class VideoAssembler {
 
         let stall = this._pictures.size > MAX_BUFFERED;
         if (!stall && this._next !== null) {
-            // The expected picture is not complete, so every complete picture
-            // held here is a later one waiting for it
+            // Complete pictures here are waiting for an earlier DON.
+            // An incomplete picture can also be the last update on a static
+            // desktop. Give both codecs time to receive its remaining parts.
             for (const pic of this._pictures.values()) {
-                if ((pic.data !== null && nowMs - pic.doneAt > this._stallMs) || (this.codec==='h264' && !pic.data && nowMs-pic.lastPartAt>1000)) {
+                const stalled = pic.data === null
+                    ? nowMs - pic.lastPartAt > INCOMPLETE_IDLE_MS
+                    : nowMs - pic.doneAt > this._stallMs;
+                if (stalled) {
                     stall = true;
                     break;
                 }

@@ -377,8 +377,16 @@ async fn media(
     let native = ws
         .selected_protocol()
         .is_some_and(|protocol| protocol == srtp::SUBPROTOCOL);
+    let lifetime = if native {
+        s.hevc_gpu
+            .as_ref()
+            .and_then(|relay| relay.window.begin_media())
+    } else {
+        None
+    };
     ws.on_upgrade(move |ws| async move {
         let _slot = slot;
+        let _lifetime = lifetime;
         let _ = relay_media(ws, &udp, s.mac.ip(), native).await;
     })
     .into_response()

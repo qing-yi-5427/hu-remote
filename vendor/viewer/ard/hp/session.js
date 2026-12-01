@@ -635,7 +635,7 @@ export class HpSession {
             ' dropped=' + ss.dropped + ' backlog=' + backlog;
     }
 
-    _streamingFail(reason, detail) {
+    _streamingFail(reason, detail, shownStreamAssemblyGap = false) {
         // A re-offer (resize or an earlier recovery) is already in flight and
         // will replace the stream; a glitch from the old one meanwhile — the
         // old assembler stalling, say — is its to resolve, not a reason to end,
@@ -646,14 +646,17 @@ export class HpSession {
         this._warn('glitch ' + reason + (detail ? ' (' + detail + ')' : '') + ' — ' + this._diagLine());
         const now = this._now();
         this._recoveryAt = this._recoveryAt.filter(t => now - t < RECOVERY_WINDOW_MS);
+        const attempts = this._recoveryAt.length;
         if (RECOVERABLE.has(reason) && this.state === 'streaming' &&
-            this._recoveryAt.length < RECOVERY_MAX) {
-            // A lost RTP picture can briefly stall either codec. Recover the
-            // same stream first. Switch immediately for a typed renderer
-            // failure, sustained overload, or when a recovery has just failed.
+            attempts < RECOVERY_MAX) {
+            // Reserve the first two attempts for the same codec when an
+            // already visible stream has a confirmed gap in its assembler.
+            // An incomplete replacement or a watchdog stall keeps the
+            // normal repeated-stall fallback and the same overall cap.
+            const assemblyRetry = shownStreamAssemblyGap && attempts < RECOVERY_MAX - 1;
+            const repeatedStall = reason === 'stalled' && attempts > 0 && !assemblyRetry;
             const shared = this._retrySharedHevc(reason, detail);
-            if (!shared && (reason === 'decoder' || reason === 'presentation' || reason === 'overloaded' ||
-                 (reason === 'stalled' && this._recoveryAt.length)) &&
+            if (!shared && (reason === 'decoder' || reason === 'presentation' || reason === 'overloaded' || repeatedStall) &&
                 this._switchAutoHevc(reason, detail)) this._sink?.holdPicture?.();
             this._recoveryAt.push(now);
             this._warn('recovering from ' + reason + (detail ? ' (' + detail + ')' : '') +
@@ -697,16 +700,26 @@ export class HpSession {
         return { audioIn, audioOut, videoIn, videoOut };
     }
 
-    _createAssembler(video, onStall = reason => {
+    _createAssembler(video, getSink, onStall = (reason, assemblyGap) => {
         if (this.reoffering()) return;
         this._sink?.holdPicture?.();
-        this._streamingFail('stalled', reason);
+        this._streamingFail('stalled', reason, assemblyGap);
     }) {
         return new VideoAssembler({
             baseSsrc: video.ssrc,
             stripes: video.stripes,
-            onPicture: picture => this._onPicture(picture),
-            onStall: info => onStall('waiting for picture ' + info.expectedDon),
+            onPicture: picture => {
+                if (this._sink === getSink()) this._onPicture(picture);
+            },
+            onAssemblyProgress: () => {
+                const sink = getSink();
+                if (this._sink === sink) sink.assemblyProgress?.();
+            },
+            onStall: ({expectedDon, buffered}) => {
+                if (this._sink === getSink()) {
+                    onStall('waiting for picture ' + expectedDon, expectedDon !== null && buffered > 0);
+                }
+            },
             // A random-access picture resets the decoder. With stripes it
             // does not guarantee repainting the screen region we missed.
             allowResync: video.stripes === 1,
@@ -739,13 +752,14 @@ export class HpSession {
             this._resizeDone();
             if (startup) this._firstPicturePresented(sink);
         };
-        const recover = (reason, kind = 'stalled') => {
+        const recover = (reason, kind = 'stalled', assemblyGap = false) => {
             if (this._sink !== sink) return;
             if (this._visibility?.hidden) {
-                this._watchPresentation(0, () => recover(reason, kind));
+                this._watchPresentation(0, () => recover(reason, kind, assemblyGap));
                 return;
             }
-            if (finish()) {
+            const beforeFirstPicture = finish();
+            if (beforeFirstPicture) {
                 sink.close();
                 this._sink = null;
                 this._resizeDone();
@@ -753,25 +767,26 @@ export class HpSession {
             // Keep the last complete image while the normal recovery budget
             // handles a failed decoder or a replacement that never paints.
             if (startup && this.state === 'waiting') this._startupVideoFailed(kind === 'presentation' ? kind : 'no-picture', reason);
-            else this._streamingFail(kind, reason);
+            else this._streamingFail(kind, reason, assemblyGap && !beforeFirstPicture);
         };
+        // The native relay can deliver early packets synchronously during
+        // activation. Let the stream finish committing before recovery.
+        const assembler = this._createAssembler(answer.video, () => sink, (reason, assemblyGap) => queueMicrotask(() => {
+            if (this._sink !== sink || (settled && this.reoffering())) return;
+            (this._resizeOldSink || sink).holdPicture?.();
+            recover(reason, 'stalled', assemblyGap);
+        }));
         const sink = this._createSink({
             preparedHevc: this._takePreparedHevc(),
             width: answer.video.width,
             height: answer.video.height,
             stripes: answer.video.stripes,
             waitForFullPicture: true,
+            blocksSparse: frame => assembler.blocksSparse(frame),
             allowNativeAvc: true,
             onFirstPicture: showNew,
             onError: (reason, kind = 'decoder') => recover(reason, kind),
         });
-        // The native relay can deliver early packets synchronously during
-        // activation. Let the stream finish committing before recovery.
-        const assembler = this._createAssembler(answer.video, reason => queueMicrotask(() => {
-            if (this._sink !== sink || (settled && this.reoffering())) return;
-            (this._resizeOldSink || sink).holdPicture?.();
-            recover(reason);
-        }));
         // From here the new keys, streams and sink are the session's.
         this._secrets = secrets;
         this._ctx = ctx;
@@ -811,13 +826,14 @@ export class HpSession {
         this._answer = answer;
         this._ctx = ctx;
         this._acceptedVideoCodecs = this._videoCodecs;
-        this._assembler = this._createAssembler(answer.video);
+        const assembler = this._createAssembler(answer.video, () => sink);
         const sink = this._createSink({
             preparedHevc: this._takePreparedHevc(),
             width: answer.video.width,
             height: answer.video.height,
             stripes: answer.video.stripes,
             waitForFullPicture: true,
+            blocksSparse: frame => assembler.blocksSparse(frame),
             allowNativeAvc: false,
             onFirstFrame: () => this._firstPicturePresented(sink),
             onError: (reason, kind = 'decoder') => {
@@ -831,6 +847,7 @@ export class HpSession {
                 }
             },
         });
+        this._assembler = assembler;
         this._sink = sink;
         this._log('answer: ' + answer.video.width + 'x' + answer.video.height +
                   ', ' + answer.video.stripes + ' stripes');
