@@ -4,6 +4,7 @@ import { VideoSink, nativeOverlayPlacement } from '../hp/video-sink.js';
 import { NativeHevc } from '../hp/native-hevc.js';
 import { HevcPlanarRenderer } from '../hp/hevc-planar.js';
 import { VideoAssembler } from '../hp/rtp-video.js';
+import { avcVideoMode } from '../hp/avc-color-pool.js';
 
 it('maps fractional-DPI clipped video and control holes to the same client pixels', () => {
     const target = {left:8.25, top:16.5, width:80, height:40};
@@ -249,7 +250,11 @@ const NON_IDR = '0000000141889207fff6628e75d9aedf';
 const IDR = '0000000165888401fff6628e75d9aedf';
 const PREDICTED = '00000001419a2631ff8680';
 
-function avcPlaybackFixture(t) {
+const AVC_709 = {primaries:'bt709',transfer:'iec61966-2-1',matrix:'bt709',fullRange:true};
+const AVC_P3 = {...AVC_709,primaries:'smpte432'};
+const AVC_RGB = {...AVC_709,matrix:'rgb'};
+
+function avcPlaybackFixture(t, extraBrowser = {}) {
     const writes = [], video = new EventTarget();
     const lifecycle = {paused:0,stopped:0,removed:0};
     let resume, advances = 15, time = 0;
@@ -270,12 +275,14 @@ function avcPlaybackFixture(t) {
         MediaStreamTrackGenerator:Track, MediaStream:class {},
         VideoFrame: class { constructor(frame, {timestamp}) { Object.assign(this, frame, {originalTimestamp:frame.timestamp, timestamp}); } },
         performance:{now:()=>{ time += advances; return time; }},
+        ...extraBrowser,
     });
     const create = document.createElement;
     document.createElement = tag => tag === 'video' ? video : create(tag);
     sink._decoder = null;
-    const display = timestamp => {
+    const display = (timestamp, colorSpace = AVC_709) => {
         const frame = decoded(timestamp, 16, timestamp * 20, 12, 12, {codedHeight:16});
+        frame.colorSpace = colorSpace;
         frame.clone = function () { return {...this, closed:0}; };
         const data = Buffer.from(timestamp ? PREDICTED : AVC_PARAMS + IDR, 'hex');
         sink.push({don:timestamp, frame:timestamp, stripe:0, codec:'h264', key:timestamp === 0, data});
@@ -379,6 +386,133 @@ it('holds the same playing AVC surface until retirement and drops any queued pre
     sink.close();
     strictEqual(video.srcObject,null);
     deepStrictEqual(lifecycle,{paused:1,stopped:1,removed:1});
+});
+
+function avcWorkersFixture(t, failAfter = Infinity) {
+    const workers = [];
+    class Worker {
+        constructor(url) {
+            strictEqual(url.pathname.endsWith('/avc-color-worker.js'),true);
+            if (workers.length === failAfter) throw Error('could not start worker');
+            workers.push(this);
+        }
+        postMessage({frame,sequence}, transfer) {
+            deepStrictEqual(transfer,[frame]);
+            this.job = {frame,sequence};
+        }
+        finish(job = this.job) {
+            job.frame.close();
+            const frame = {...job.frame,colorSpace:AVC_RGB,closed:0};
+            this.onmessage({data:{frame,sequence:job.sequence}});
+            return frame;
+        }
+        terminate() { this.terminated = true; }
+    }
+    return {...avcPlaybackFixture(t,{Worker,OffscreenCanvas:class {}}),workers};
+}
+
+it('converts only tagged P3 SDR to sRGB and rejects gamut changes or unrecognized colors', t => {
+    const {sink} = avcWorkersFixture(t);
+    strictEqual(avcVideoMode(AVC_P3,'srgb'),'p3-srgb');
+    strictEqual(avcVideoMode(AVC_P3,'display-p3'),null);
+    strictEqual(avcVideoMode({...AVC_P3,fullRange:false},'srgb'),null);
+    strictEqual(avcVideoMode({...AVC_P3,transfer:'pq'},'srgb'),null);
+    strictEqual(avcVideoMode(AVC_709,'srgb'),'bt709');
+    strictEqual(avcVideoMode({...AVC_709,transfer:'bt709',fullRange:false},'srgb'),'bt709');
+    strictEqual(avcVideoMode(null,'srgb'),null);
+    sink.close();
+});
+
+it('uses a bounded P3 worker pool, preserves handoff order, and keeps the converted static tail', async t => {
+    const {sink,drawnRows,video,writes,display,settled,play,workers} = avcWorkersFixture(t);
+    for (let id=0; id<10; ++id) display(id,AVC_P3);
+    const presenter = sink._videoPresenter;
+    strictEqual(presenter.mode,'p3-srgb');
+    strictEqual(workers.length,3);
+    deepStrictEqual(workers.map(w=>w.job.frame.timestamp),[6,7,8]);
+    const superseded = presenter._conversion._pending.frame;
+    display(10,AVC_P3);
+    strictEqual(superseded.closed,1);
+    strictEqual(drawnRows[0],10*20);
+
+    play();
+    workers[1].finish(); // source 7 completes before 6, and starts latest pending 10
+    strictEqual(workers[1].job.frame.timestamp,10);
+    writes[0].resolve();
+    await settled();
+    strictEqual(video.style.visibility,'hidden');
+    strictEqual(workers[0].finish().closed,1);
+    display(11,AVC_P3);
+    strictEqual(drawnRows[0],10*20);
+    strictEqual(workers[0].job.frame.timestamp,11);
+    workers[0].finish();
+    writes[1].resolve();
+    await settled();
+    deepStrictEqual(writes.map(entry=>entry.don),[7,11]);
+    strictEqual(video.style.visibility,'visible');
+    deepStrictEqual(presenter._trackInput.frame.colorSpace,AVC_RGB);
+    strictEqual(presenter._published.source,11);
+    strictEqual(workers[1].finish().closed,1);
+    const stale = workers[2].job;
+    sink.holdPicture();
+    strictEqual(sink._videoPresenter,presenter);
+    strictEqual(workers.every(worker=>worker.terminated),true);
+    strictEqual(workers[2].finish(stale).closed,1);
+    strictEqual(video.style.visibility,'visible');
+    strictEqual(sink._canvas.style.visibility,'hidden');
+    sink.close();
+});
+
+it('returns failed AVC color conversion to the newest original Canvas frame', async t => {
+    const {sink,drawnRows,video,writes,display,settled,play,workers} = avcWorkersFixture(t);
+    for (let id=0; id<7; ++id) display(id,AVC_P3);
+    play();
+    workers[0].finish();
+    writes[0].resolve();
+    await settled();
+    strictEqual(video.style.visibility,'visible');
+    display(7,AVC_P3);
+    workers[0].onerror({});
+    strictEqual(sink._videoPresenter,null);
+    strictEqual(sink._canvas.style.visibility,'visible');
+    strictEqual(drawnRows[0],7*20);
+    strictEqual(workers.every(worker=>worker.terminated),true);
+    display(8,AVC_709);
+    strictEqual(drawnRows[0],8*20);
+    strictEqual(sink._videoPresenter,null);
+    sink.close();
+});
+
+it('retires AVC conversion when a later frame has different color metadata', async t => {
+    const {sink,drawnRows,video,writes,display,settled,play,workers} = avcWorkersFixture(t);
+    for (let id=0; id<8; ++id) display(id,AVC_P3);
+    play();
+    workers[1].finish();
+    writes[0].resolve();
+    await settled();
+    strictEqual(video.style.visibility,'visible');
+    const late = workers[0].job;
+
+    display(8,{...AVC_709,primaries:'bt2020'});
+    strictEqual(sink._videoPresenter,null);
+    strictEqual(sink._canvas.style.visibility,'visible');
+    strictEqual(drawnRows[0],8*20);
+    strictEqual(workers.every(worker=>worker.terminated),true);
+    strictEqual(workers[0].finish(late).closed,1);
+    strictEqual(writes.length,1);
+    sink.close();
+});
+
+it('disposes a partly started AVC worker pool and keeps the Canvas current', t => {
+    const {sink,drawnRows,display,workers,lifecycle} = avcWorkersFixture(t,1);
+    for (let id=0; id<8; ++id) display(id,AVC_P3);
+    strictEqual(sink._videoPresenter,undefined);
+    strictEqual(sink._canvas.style.visibility,'visible');
+    strictEqual(drawnRows[0],7*20);
+    strictEqual(workers.length,1);
+    strictEqual(workers[0].terminated,true);
+    deepStrictEqual(lifecycle,{paused:1,stopped:0,removed:1});
+    sink.close();
 });
 
 function decoderBrowser() {

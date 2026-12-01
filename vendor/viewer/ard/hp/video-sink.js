@@ -14,6 +14,7 @@ import { NativeAvc, hasAvcIdr } from './native-avc.js';
 import { NativeHevc } from './native-hevc.js';
 import { HevcPlanarRenderer } from './hevc-planar.js';
 import { AvcVideoPresenter } from './avc-video.js';
+import { avcVideoMode } from './avc-color-pool.js';
 import { extendSeq } from './seq.js';
 
 let avcHardware = 'no-preference';
@@ -271,7 +272,8 @@ export class VideoSink {
             pointerEvents: 'none',
             visibility: 'hidden',
         });
-        const wide = window.matchMedia?.('(color-gamut: p3)').matches;
+        this._wideGamut = window.matchMedia?.('(color-gamut: p3)');
+        const wide = this._wideGamut?.matches;
         this._canvasOptions = { alpha: false, colorSpace: wide ? 'display-p3' : 'srgb' };
         this._allowGpu = allowNativePresentation && VideoSink.nativePresentationAllowed(target);
         this._ctx = this._canvas.getContext('2d', this._canvasOptions);
@@ -809,30 +811,31 @@ export class VideoSink {
         const wholeAvc = this._allowAvcVideo && this._avcWebCodecs && !this._decoderReplacement && frame &&
             frame.displayWidth === this._canvas.width && frame.displayHeight === this._canvas.height &&
             frame.visibleRect?.width === frame.displayWidth && frame.visibleRect?.height === frame.displayHeight;
-        if (wholeAvc && !this._videoPresenter && this._avcSlowDraws >= AVC_SLOW_DRAWS && this._fullShown) {
-            this._startAvcVideo();
+        const videoMode = wholeAvc && !this._wideGamut?.matches && avcVideoMode(frame.colorSpace,this._canvasOptions.colorSpace);
+        if (videoMode && !this._videoPresenter && this._avcSlowDraws >= AVC_SLOW_DRAWS && this._fullShown) {
+            this._startAvcVideo(videoMode);
         }
         if (this._videoPresenter) {
-            if (wholeAvc) {
+            if (this._videoPresenter.mode === videoMode) {
                 const presenter = this._videoPresenter;
-                const ready = presenter.ready;
+                const controlsPresentation = presenter.controlsPresentation;
                 presenter.offer(frame.clone(), source);
                 // The track may need a second frame to start playback. Keep
                 // the Canvas current even if this is the final update.
-                if (ready) return true;
+                if (controlsPresentation) return true;
             } else {
                 this._restoreAvcCanvas();
             }
         }
-        const start = wholeAvc ? performance.now() : 0;
+        const start = videoMode ? performance.now() : 0;
         for (const [stripe, picture] of this._pending) this._drawStripe(picture, stripe);
-        this._avcSlowDraws = wholeAvc && performance.now() - start >= AVC_SLOW_DRAW_MS ? this._avcSlowDraws + 1 : 0;
+        this._avcSlowDraws = videoMode && performance.now() - start >= AVC_SLOW_DRAW_MS ? this._avcSlowDraws + 1 : 0;
         return false;
     }
 
-    _startAvcVideo() {
+    _startAvcVideo(mode) {
         try {
-            const presenter = new AvcVideoPresenter(this._canvas, () => {
+            const presenter = new AvcVideoPresenter(this._canvas, mode, () => {
                 presenter.video.style.visibility = 'visible';
                 this._canvas.style.visibility = 'hidden';
                 this.stats.renderer = 'Video compositor';
