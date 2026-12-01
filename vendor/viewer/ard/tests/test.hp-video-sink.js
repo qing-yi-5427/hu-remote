@@ -284,41 +284,46 @@ it('keeps the Canvas until slow one-stripe AVC can play, then presents the newes
     for (let id=0; id<8; ++id) { advances = 7; display(id); }
     strictEqual(sink._videoPresenter, undefined);
     advances = 15;
-    for (let id=8; id<15; ++id) display(id);
+    for (let id=8; id<14; ++id) display(id);
+    // Several outputs can share one performance clock tick.
+    advances = 0;
+    display(14);
     const presenter = sink._videoPresenter;
     strictEqual(presenter.video, video);
-    strictEqual(drawnRows[0], 13*20);
+    strictEqual(drawnRows[0], 14*20);
     strictEqual(sink._canvas.style.visibility, 'visible');
     strictEqual(video.style.visibility, 'hidden');
     strictEqual(video.style.width, sink._canvas.style.width);
     deepStrictEqual(writes.map(entry=>entry.don),[14]);
     strictEqual(writes[0].timestamp > 1000, true);
 
-    // Decoder callbacks can share one clock tick, while their original DONs
-    // still identify distinct outputs and must remain unchanged.
-    advances = 0;
     display(15);
     const superseded = presenter._latest.frame;
     display(16);
     strictEqual(superseded.closed, 1);
+    // A stream that stops at the handoff still shows its latest frame on Canvas.
+    strictEqual(drawnRows[0], 16*20);
     writes[0].resolve();
     await settled();
     deepStrictEqual(writes.map(entry=>entry.don),[14,16]);
     strictEqual(writes[1].timestamp, writes[0].timestamp + 1);
-    strictEqual(sink.stats.commits, 14);
+    strictEqual(sink.stats.commits, 17);
     video.readyState = 2;
     resume();
+    await settled();
+    strictEqual(sink._canvas.style.visibility, 'visible');
+    strictEqual(video.style.visibility, 'hidden');
+    writes[1].resolve();
     await settled();
     strictEqual(sink._canvas.style.visibility, 'hidden');
     strictEqual(video.style.visibility, 'visible');
     strictEqual(sink.stats.renderer, 'Video compositor');
-    writes[1].resolve();
-    await settled();
-    strictEqual(sink.stats.commits, 16);
+    strictEqual(sink.stats.commits, 17);
     strictEqual(sink._latestStripeDon[0],16);
     strictEqual(sink.backlog,0);
 
     display(17);
+    strictEqual(drawnRows[0],16*20);
     video.dispatchEvent(new Event('error'));
     strictEqual(sink._canvas.style.visibility, 'visible');
     strictEqual(sink.stats.renderer, 'Canvas 2D');
@@ -327,7 +332,7 @@ it('keeps the Canvas until slow one-stripe AVC can play, then presents the newes
     strictEqual(removed,1);
     writes[2].resolve();
     await settled();
-    strictEqual(sink.stats.commits,17);
+    strictEqual(sink.stats.commits,18);
     display(18);
     strictEqual(drawnRows[0],18*20);
     strictEqual(web[0].chunks.length,19);

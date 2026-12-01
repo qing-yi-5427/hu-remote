@@ -814,10 +814,15 @@ export class VideoSink {
         }
         if (this._videoPresenter) {
             if (wholeAvc) {
-                this._videoPresenter.offer(frame.clone(), source);
-                return true;
+                const presenter = this._videoPresenter;
+                const ready = presenter.ready;
+                presenter.offer(frame.clone(), source);
+                // The track may need a second frame to start playback. Keep
+                // the Canvas current even if this is the final update.
+                if (ready) return true;
+            } else {
+                this._restoreAvcCanvas();
             }
-            this._restoreAvcCanvas();
         }
         const start = wholeAvc ? performance.now() : 0;
         for (const [stripe, picture] of this._pending) this._drawStripe(picture, stripe);
@@ -1025,7 +1030,21 @@ export class VideoSink {
     // Keep the displayed canvas during recovery. No delayed output from
     // the broken prediction chain may change it after this point.
     holdPicture() {
+        if (this._holding) return;
         this._holding = true;
+        const presenter = this._videoPresenter;
+        if (!this._closed && presenter?.video.style.visibility === 'visible') {
+            try {
+                if (presenter.copyLatest(frame => this._drawStripe(frame, 0))) {
+                    // Keep this sink in its current stacking position. A newer
+                    // sink can already be preparing an overlay above it.
+                    this._canvas.style.visibility = 'visible';
+                    this._videoPresenter = null;
+                    this.stats.renderer = 'Canvas 2D';
+                    presenter.close();
+                }
+            } catch (_) { /* Preserve the existing picture if Canvas is lost. */ }
+        }
         this._videoPresenter?.hold();
         this._preparedHevc?.close();
         this._preparedHevc = null;

@@ -5,6 +5,8 @@ export class AvcVideoPresenter {
         return typeof MediaStreamTrackGenerator === 'function' && typeof MediaStream === 'function';
     }
 
+    get ready() { return this._ready && !this._held; }
+
     constructor(canvas, onReady, onAccepted, onFailure) {
         this.video = document.createElement('video');
         this.video.className = canvas.className;
@@ -81,13 +83,18 @@ export class AvcVideoPresenter {
         if (this._held || !this._playing || this.video.readyState < 2 ||
             !this._written || this._published === this._written) return;
         if (!this._ready) {
+            if (this._written !== this._latest) return;
             if (this.video.videoWidth !== this.video.width || this.video.videoHeight !== this.video.height) {
                 this._fail();
                 return;
             }
             this._ready = true;
             clearTimeout(this._startup);
+            // Canvas already presented this frame while the track was
+            // starting, so this publication is only a handoff.
+            this._published = this._written;
             this._onReady();
+            return;
         }
         this._published = this._written;
         this._onAccepted(this._written.source);
@@ -95,8 +102,14 @@ export class AvcVideoPresenter {
 
     _fail() {
         if (this._held) return;
-        try { this._onFailure(this._latest); }
+        try { this._onFailure(this._ready ? this._latest : null); }
         finally { this.close(); }
+    }
+
+    copyLatest(draw) {
+        if (!this.ready || !this._latest) return false;
+        draw(this._latest.frame);
+        return true;
     }
 
     hold() {
