@@ -29,6 +29,8 @@ STATE = """Promise.all([import('./noVNC/app/ui.js'),import('./noVNC/core/util/br
         placement:s._gpuPlacementKey, nativePictureConfirmed:s._fullShown, nativeLayout:s.stats.nativeLayout,
         decoded:s.stats.decoded, dropped:s.stats.dropped, pictures:h.stats.pictures,
         autoCodecOffer:r._ardVideoCodecs, codecFallback:h.stats.codecFallback ?? null,
+        mediaGeneration:h._reofferGen, recovering:h._recovering, pendingReoffer:h.reoffering(),
+        sameAutomaticSession:window.qaAutomaticH264Session?.(r,h), sinkIdentity:window.qaOfficeSinkIdentity?.(s),
         authFailures:h.stats.authFailures, transport:s._decoder?.transportStats};
 })"""
 
@@ -53,6 +55,34 @@ def validate_automatic_h264(state):
     if (state['stripes'] not in (1, 4) or not state['nativePictureConfirmed'] or
             not state.get('renderer') or not state.get('decoder') or state['authFailures'] != 0):
         raise RuntimeError('Automatic H.264 had no complete picture or had a media authentication failure')
+    if state.get('sameAutomaticSession') is False:
+        raise RuntimeError('The automatic H.264 session changed during capture')
+    return state
+
+
+def automatic_h264_summary(result):
+    end = result['end']
+    summary = {'renderer':end['renderer'], 'decoder':end['decoder'], 'stripes':end['stripes'],
+               'media':end['media'], 'authenticationFailures':end['authFailures']}
+
+    def describe_window(sample):
+        return {'visibleFps':sample['summary']['updatesPerSecond'],
+                'captureDevice':sample['physical'].get('captureDevice'),
+                'mixedSamples':sample['physical']['mixedStripeSamples'],
+                'reversedSourceIds':sample['summary']['reversedSourceIds']}
+
+    if 'beforeCapture' in result:
+        summary['windowEndpoints'] = {name:describe_window(result[key]) for name,key in
+                                      (('before','beforeCapture'),('after','afterCapture'))}
+        summary['withoutCapture'] = [
+            {'seconds':span['viewerIntervalSeconds'], 'sourceDrawsPerSecond':span['sourceDrawsPerSecond'],
+             'commitsPerSecond':span['counterRates']['commits'], 'rafRefreshesPerSecond':span['counterRates']['paintedRefreshes'],
+             'commits':span['counterDeltas']['commits'], 'rafRefreshes':span['counterDeltas']['paintedRefreshes'],
+             'sinkIdentity':span['startState']['sinkIdentity'], 'mediaGeneration':span['startState']['mediaGeneration']}
+            for span in result['withoutCapture']]
+    else:
+        summary.update(describe_window(result))
+    return summary
 
 
 def summarize(capture, frequency):
@@ -243,7 +273,13 @@ def run(options, result):
             validate_state(initial)
             dev.js("""import('./noVNC/app/ui.js').then(({default:ui})=>{
                 const r=ui.rfb, session=r._ardHp;
-                window.qaSameAutomaticH264Session=()=>ui.rfb===r && r._ardHp===session;
+                const sinks=new WeakMap();
+                let nextIdentity=1;
+                window.qaAutomaticH264Session=(currentRfb,currentSession)=>currentRfb===r && currentSession===session;
+                window.qaOfficeSinkIdentity=sink=>{
+                    if (!sinks.has(sink)) sinks.set(sink,nextIdentity++);
+                    return sinks.get(sink);
+                };
             })""")
         display = fixture_display_id(dev)
         duration = options.seconds * 3 + 50 if options.endpoints else options.seconds + 38
@@ -262,15 +298,37 @@ def run(options, result):
             dev.js(INSTALL)
             hwnd = window_handle(pid).value
             if options.endpoints:
-                result['beforeCapture'] = {}
-                capture_markers(options, hwnd, fixture, result['beforeCapture'], 2, result['timestampFrequency'])
+                def capture_endpoint(key):
+                    endpoint = result[key] = {}
+                    if options.expect_h264_fallback:
+                        endpoint['viewerBeforeWgc'] = validate_state(dev.js(STATE))
+                    capture_markers(options, hwnd, fixture, endpoint, 2, result['timestampFrequency'])
+                    if options.expect_h264_fallback:
+                        endpoint['viewerAfterWgc'] = validate_state(dev.js(STATE))
+
+                capture_endpoint('beforeCapture')
                 time.sleep(1)
                 result['withoutCapture'] = []
+                scheduler = 'display-link' if options.display_link else 'timer'
                 for _ in range(3):
-                    interval = measure(dev, fixture, pid, options.seconds, False, False, 'timer')
+                    interval = {}
                     result['withoutCapture'].append(interval)
-                result['afterCapture'] = {}
-                capture_markers(options, hwnd, fixture, result['afterCapture'], 2, result['timestampFrequency'])
+                    if options.expect_h264_fallback:
+                        interval['startState'] = validate_state(dev.js(STATE))
+                        # Rebind at the phase boundary if WGC was followed by
+                        # a media replacement. Never subtract across sinks.
+                        dev.js(INSTALL)
+                    try:
+                        interval.update(measure(dev, fixture, pid, options.seconds, False, False, scheduler))
+                    finally:
+                        if options.expect_h264_fallback:
+                            interval['endState'] = dev.js(STATE)
+                    if options.expect_h264_fallback:
+                        validate_state(interval['endState'])
+                        if (interval['startState']['sinkIdentity'] != interval['endState']['sinkIdentity'] or
+                                interval['viewerStart']['authFailures'] or interval['viewerEnd']['authFailures']):
+                            raise RuntimeError('The H.264 sink changed or media authentication failed within a quiet interval')
+                capture_endpoint('afterCapture')
             elif options.stage_trace:
                 sample = capture_stages(dev, options, hwnd, fixture, result, pid)
             else:
@@ -278,15 +336,10 @@ def run(options, result):
             result['end'] = dev.js(STATE)
             validate_state(result['end'])
             if options.expect_h264_fallback:
-                if (not dev.js('qaSameAutomaticH264Session()') or fixture_display_id(dev) != display or
+                if (not result['end']['sameAutomaticSession'] or fixture_display_id(dev) != display or
                         window_handle(pid).value != hwnd):
                     raise RuntimeError('The automatic H.264 session, virtual display, or window changed during capture')
-                result['automaticH264'] = {'renderer':result['end']['renderer'], 'decoder':result['end']['decoder'],
-                                           'stripes':result['end']['stripes'], 'media':result['end']['media'],
-                                           'visibleFps':result['summary']['updatesPerSecond'],
-                                           'authenticationFailures':result['end']['authFailures'],
-                                           'mixedSamples':result['physical']['mixedStripeSamples'],
-                                           'reversedSourceIds':result['summary']['reversedSourceIds']}
+                result['automaticH264'] = automatic_h264_summary(result)
             if options.recover_native:
                 recover_shared(dev, options, hwnd, fixture, result)
             for section in (result, *(result.get(k, {}) for k in ('beforeCapture', 'afterCapture', 'recoveredWindow'))):
@@ -331,8 +384,8 @@ if __name__ == '__main__':
                         help='Independently decode the HEVC office markers for the timed window trace')
     args = parser.parse_args()
     if args.expect_h264_fallback:
-        if args.native_gpu is True or args.recover_native or args.endpoints or args.stage_trace or args.backend == 'desktop':
-            parser.error('--expect-h264-fallback requires continuous WGC window capture and the automatic GPU policy')
+        if args.native_gpu is True or args.recover_native or args.stage_trace or args.backend == 'desktop':
+            parser.error('--expect-h264-fallback requires WGC window capture and the automatic GPU policy')
         args.native_gpu = 'auto'
     if args.recover_native and not args.native_gpu:
         parser.error('--recover-native requires --native-gpu')
@@ -350,6 +403,6 @@ if __name__ == '__main__':
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         report['failure'] = str(error)
     args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    print(report.get('failure') or report.get('summary')
+    print(report.get('failure') or report.get('automaticH264') or report.get('summary')
           or [s['counterRates']['paintedRefreshes'] for s in report.get('withoutCapture', [])])
     raise SystemExit(int('failure' in report))

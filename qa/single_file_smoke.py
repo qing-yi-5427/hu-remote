@@ -12,16 +12,22 @@ import socket
 import struct
 import subprocess
 import tempfile
+from threading import Event
 import time
 import uuid
 
 import win32cred
 import win32gui
+import win32process
 from app_executable import app_executable
 from launcher_live import run as live_launcher, session_credential
 from legacy_session import wait_for
 from studio_display import window_handle
 from studio_smoke import run as studio_smoke
+
+
+DEFAULT_WINDOW_PROBE = (Path(__file__).resolve().parent.parent / 'target/window-clarity-probe'
+                        / 'release/hu-dcomp-placement.exe')
 
 
 @contextmanager
@@ -71,7 +77,7 @@ def check_home(executable):
         return {'visible': True, 'windowTitle': '互'}
 
 
-def serve_native_frame(server, width, height, rgb):
+def serve_native_frame(server, width, height, rgb, acknowledged):
     with server.accept()[0] as session, session.makefile('rb') as source:
         session.settimeout(8)
         session.sendall(b'RFB 003.003\n')
@@ -92,39 +98,63 @@ def serve_native_frame(server, width, height, rgb):
         pixel = bytes([rgb[2], rgb[1], rgb[0], 0])
         session.sendall(b'\x00\x00\x00\x01' + request + bytes(4) + pixel * (width * height))
         assert source.read(10) == b'\x03\x01' + request
+        acknowledged.set()
         # Hold the connection until WM_CLOSE, so the frame stays in the viewer.
         source.read(1)
 
 
-def check_original(executable):
+def verify_window_center(hwnd, probe):
+    if not probe.is_file():
+        raise RuntimeError('Build the hu-dcomp-placement QA probe for occluded-window pixel verification')
+    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    result = subprocess.run([str(probe), str(hwnd), str(pid), 'original-center'], capture_output=True,
+                            timeout=6, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode('utf-8', 'replace').strip() or 'WGC pixel verification failed')
+    if json.loads(result.stdout).get('centerMatches') is not True:
+        raise RuntimeError('WGC did not verify the synthetic center pixel')
+
+
+def check_original(executable, window_probe=None):
     with socket.socket() as fixture, ThreadPoolExecutor(1) as threads:
         fixture.bind(('127.0.0.1', 0))
         fixture.listen()
         fixture.settimeout(8)
         width, height = 640, 400
         rgb = (240, 40, 180)
-        response = threads.submit(serve_native_frame, fixture, width, height, rgb)
+        acknowledged = Event()
+        response = threads.submit(serve_native_frame, fixture, width, height, rgb, acknowledged)
         settings = {'host': '127.0.0.1', 'port': str(fixture.getsockname()[1]), 'screen': 'Original',
                     'auth': 'Vnc', 'remember': True, 'clipboard': False, 'reconnect': False, 'read_only': True}
         with native_window(executable, settings) as hwnd:
             def rendered():
                 if response.done():
                     response.result()
+                if not acknowledged.is_set():
+                    return None
                 left, top, right, bottom = win32gui.GetClientRect(hwnd)
+                point = (left + right) // 2, (top + bottom) // 2
+                hit = win32gui.WindowFromPoint(win32gui.ClientToScreen(hwnd, point))
+                if hit != hwnd:
+                    return 'WGC'
                 dc = win32gui.GetDC(hwnd)
                 try:
-                    pixel = win32gui.GetPixel(dc, (left + right) // 2, (top + bottom) // 2)
-                    return tuple((pixel >> shift) & 255 for shift in (0, 8, 16)) == rgb
+                    pixel = win32gui.GetPixel(dc, *point)
+                    if win32gui.WindowFromPoint(win32gui.ClientToScreen(hwnd, point)) != hwnd:
+                        return 'WGC'
+                    return 'GDI' if tuple((pixel >> shift) & 255 for shift in (0, 8, 16)) == rgb else None
                 finally:
                     win32gui.ReleaseDC(hwnd, dc)
 
-            wait_for(rendered, 6, 'The native viewer did not paint the synthetic framebuffer')
+            pixel_source = wait_for(rendered, 6, 'The native viewer did not paint the synthetic framebuffer')
+            if pixel_source == 'WGC':
+                verify_window_center(hwnd, window_probe or DEFAULT_WINDOW_PROBE)
         response.result(timeout=3)
         return {'transport': 'loopback VNC framebuffer fixture', 'framebuffer': [width, height],
-                'paintedSyntheticPixel': True, 'receivedIncrementalRequest': True}
+                'paintedSyntheticPixel': True, 'pixelSource': pixel_source, 'receivedIncrementalRequest': True}
 
 
-def run(executable, live_mac):
+def run(executable, live_mac, window_probe=None):
     with tempfile.TemporaryDirectory(prefix='perchdesk-single-file-', ignore_cleanup_errors=True) as scratch:
         binary = Path(scratch) / 'hu-remote.exe'
         shutil.copyfile(executable, binary)
@@ -132,7 +162,7 @@ def run(executable, live_mac):
         with binary.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         result = {'releaseSha256': digest, 'isolatedFiles': [binary.name], 'systemClipboardsUsed': False,
-                  'home': check_home(binary), 'original': check_original(binary),
+                  'home': check_home(binary), 'original': check_original(binary, window_probe),
                   'studio': studio_smoke(binary, check_licenses=True)}
         if live_mac:
             result['highPerformance'] = live_launcher(binary, require_single=True)
@@ -146,9 +176,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path)
     parser.add_argument('--live-mac', action='store_true')
+    parser.add_argument('--window-probe', type=Path)
     parser.add_argument('--report', type=Path)
     opts = parser.parse_args()
-    output = json.dumps(run(app_executable(opts.exe), opts.live_mac), ensure_ascii=False, indent=2)
+    output = json.dumps(run(app_executable(opts.exe), opts.live_mac, opts.window_probe), ensure_ascii=False, indent=2)
     if opts.report:
         opts.report.write_text(output + '\n', encoding='utf-8')
     print(output)

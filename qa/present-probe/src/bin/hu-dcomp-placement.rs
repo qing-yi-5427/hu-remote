@@ -1,4 +1,4 @@
-//! Read only guarded color markers in a disposable Studio window.
+//! Read only guarded color markers in a disposable viewer window.
 
 use std::{
     sync::mpsc::sync_channel,
@@ -86,15 +86,12 @@ fn capture_adapter(hwnd: HWND) -> Result<IDXGIAdapter1> {
 
 fn sample() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [hwnd, pid, points] = args.as_slice() else {
-        return Err("Expected a test HWND, PID, and JSON points".into());
+    let [hwnd, pid, selection] = args.as_slice() else {
+        return Err("Expected a test HWND, PID, and JSON points or original-center".into());
     };
     let hwnd = HWND(hwnd.parse::<usize>()? as *mut _);
     let pid: u32 = pid.parse()?;
-    let points: Vec<[u32; 2]> = serde_json::from_str(points)?;
-    if points.is_empty() || points.len() > 12 {
-        return Err("Invalid bounded test sample list".into());
-    }
+    let original_center = selection == "original-center";
     // SAFETY: The PID and layout guards bind capture to the disposable fixture.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
@@ -107,8 +104,20 @@ fn sample() -> Result<()> {
             || IsIconic(hwnd).as_bool()
             || !IsWindowVisible(hwnd).as_bool()
         {
-            return Err("The guarded Studio test HWND is not visible".into());
+            return Err("The guarded viewer test HWND is not visible".into());
         }
+        let (guard, points) = if original_center {
+            (
+                &[][..],
+                vec![[rect.right as u32 / 2, rect.bottom as u32 / 2]],
+            )
+        } else {
+            let points: Vec<[u32; 2]> = serde_json::from_str(selection)?;
+            if points.is_empty() || points.len() > 12 {
+                return Err("Invalid bounded test sample list".into());
+            }
+            (&GUARD[..], points)
+        };
         let dpi = GetDpiForWindow(hwnd);
         RoInitialize(RO_INIT_MULTITHREADED).map_err(|e| format!("WinRT initialization: {e}"))?;
         let interop: IGraphicsCaptureItemInterop =
@@ -140,7 +149,7 @@ fn sample() -> Result<()> {
         }
         let dx = client_origin.x - frame_bounds.left;
         let dy = client_origin.y - frame_bounds.top;
-        let projected: Vec<_> = GUARD
+        let projected: Vec<_> = guard
             .iter()
             .chain(&points)
             .map(|&[x, y]| {
@@ -190,7 +199,7 @@ fn sample() -> Result<()> {
         let dxgi: IDXGIDevice = device.cast()?;
         let winrt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
         let description = D3D11_TEXTURE2D_DESC {
-            Width: (GUARD.len() + points.len()) as u32,
+            Width: projected.len() as u32,
             Height: 1,
             MipLevels: 1,
             ArraySize: 1,
@@ -228,6 +237,8 @@ fn sample() -> Result<()> {
             .StartCapture()
             .map_err(|e| format!("WGC start: {e}"))?;
         let deadline = Instant::now() + Duration::from_secs(3);
+        let mut sampled_center = 0;
+        let mut nontransparent_center = 0;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             if arrive.recv_timeout(left).is_err() {
                 break;
@@ -260,10 +271,22 @@ fn sample() -> Result<()> {
             }
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let pixels = std::slice::from_raw_parts(
-                mapped.pData.cast::<[u8; 4]>(),
-                GUARD.len() + points.len(),
-            );
+            let pixels =
+                std::slice::from_raw_parts(mapped.pData.cast::<[u8; 4]>(), projected.len());
+            if original_center {
+                // BGR order in the capture texture. Report only test success,
+                // never the captured pixel if the fixture cannot authenticate.
+                let center = pixels[0];
+                sampled_center += 1;
+                nontransparent_center += usize::from(center[3] != 0);
+                let matches = center == [180, 40, 240, 255];
+                context.Unmap(&staging, 0);
+                if matches {
+                    println!("{}", serde_json::json!({"centerMatches":true}));
+                    return Ok(());
+                }
+                continue;
+            }
             let labels: Vec<_> = pixels.iter().copied().map(classify).collect();
             context.Unmap(&staging, 0);
             if labels[..4] == ["white", "red", "green", "blue"] {
@@ -274,6 +297,11 @@ fn sample() -> Result<()> {
                 );
                 return Ok(());
             }
+        }
+        if original_center {
+            return Err(format!(
+                "WGC did not verify the exact synthetic original-viewer center pixel ({nontransparent_center} nontransparent of {sampled_center} frames)"
+            ).into());
         }
     }
     Err("The isolated fixture did not pass its WGC color guard".into())
