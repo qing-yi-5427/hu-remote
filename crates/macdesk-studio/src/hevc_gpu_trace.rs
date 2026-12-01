@@ -90,6 +90,7 @@ impl PerfTrace {
                     path: path.into(),
                     start: Instant::now(),
                     phases: std::array::from_fn(|_| Samples::default()),
+                    decode_batch_sizes: [0; 4],
                 }),
         }
     }
@@ -126,6 +127,14 @@ impl PerfTrace {
         self.end(sample);
         result
     }
+
+    pub(crate) fn decode_batch(&mut self, size: usize) {
+        let _ = size;
+        #[cfg(feature = "qa")]
+        if let Some(output) = &mut self.output {
+            output.decode_batch_sizes[size - 1] += 1;
+        }
+    }
 }
 
 impl Drop for PerfTrace {
@@ -145,6 +154,7 @@ impl Drop for PerfTrace {
                     "sampleEvery": SAMPLE_EVERY,
                     "allCalls": ["displayColorRefresh"],
                     "workerLifetimeMs": output.start.elapsed().as_secs_f64() * 1000.0,
+                    "decodeAheadBatchCountsForSizes1To4": output.decode_batch_sizes,
                     "parserSubmitIncludesCallbacks": true,
                     "phases": phases,
                 }),
@@ -183,6 +193,7 @@ struct PerfOutput {
     path: PathBuf,
     start: Instant,
     phases: [Samples; PHASE_NAMES.len()],
+    decode_batch_sizes: [u64; 4],
 }
 
 #[cfg(feature = "qa")]

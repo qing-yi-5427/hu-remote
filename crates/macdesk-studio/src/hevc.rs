@@ -16,7 +16,7 @@
 //! [0xff, 2] respectively.
 
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
     ffi::{OsString, c_int, c_uint, c_void},
     mem::MaybeUninit,
     os::windows::ffi::OsStringExt,
@@ -26,6 +26,7 @@ use std::{
 };
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
 use mini_cuda::{CUDA_MEMCPY2D_st, CUcontext, CUdevice, CUmemorytype, CUresult};
@@ -43,6 +44,9 @@ const MAX_WIDTH: u32 = 4096;
 const MAX_HEIGHT: u32 = 2304;
 const MAX_STRIPES: usize = 4;
 const MAX_PENDING: usize = 64;
+// Matches the browser's four sent-but-unparsed HEVC access units. Shared
+// and raw-picture transports retain their one-command, immediate path.
+const NATIVE_DECODE_BATCH: usize = 4;
 const MAX_TIMESTAMP: f64 = (1_u64 << 53) as f64 - 1.0;
 const OUTPUT_HEADER: usize = 16;
 const SURFACES: usize = MAX_NUM_REGISTERED_DECODE_SURFACES as usize;
@@ -251,6 +255,25 @@ enum PictureOutput {
     ReferenceOnly,
 }
 
+struct DisplayedPicture {
+    info: CUVIDPARSERDISPINFO,
+    geometry: Geometry,
+    color: [u8; 4],
+    output: PictureOutput,
+}
+
+enum Delivery {
+    Picture(DisplayedPicture),
+    Buffered(i64),
+}
+
+fn outputs_before_reuse(outputs: &VecDeque<Delivery>, index: c_int) -> usize {
+    outputs
+        .iter()
+        .position(|output| matches!(output, Delivery::Picture(picture) if picture.info.picture_index == index))
+        .map_or(0, |position| position + 1)
+}
+
 struct Flow {
     driver: &'static Driver,
     caps: CUVIDDECODECAPS,
@@ -265,6 +288,7 @@ struct Flow {
     shared: Option<Arc<Peer>>,
     mapping: Option<Mapping>,
     gpu: Option<gpu::Presenter>,
+    deferred_outputs: VecDeque<Delivery>,
     cold_gpu: gpu::ColdTrace,
     gpu_perf: gpu::PerfTrace,
 }
@@ -351,6 +375,13 @@ impl Flow {
         if self.decoder.is_null() || picture.field_pic_flag != 0 {
             return Err("invalid NVDEC picture");
         }
+        if self.gpu.is_some() {
+            // Returning from the display callback does not reserve the
+            // decode surface. Finish every earlier output through this
+            // index before NVDEC may overwrite it.
+            let consume = outputs_before_reuse(&self.deferred_outputs, picture.CurrPicIdx);
+            self.flush_outputs(consume)?;
+        }
         // SAFETY: The SDK parser owns picture and its bitstream until this
         // synchronous callback returns; the same worker owns the decoder.
         check(
@@ -373,6 +404,50 @@ impl Flow {
             .pending
             .remove(&info.timestamp)
             .ok_or("unknown NVDEC picture timestamp")?;
+        let displayed = DisplayedPicture {
+            info: *info,
+            geometry,
+            color,
+            output,
+        };
+        if self.gpu.is_some() {
+            self.cold_gpu.point("first-display");
+            self.queue_output(Delivery::Picture(displayed))?;
+        } else {
+            self.deliver_picture(displayed)?;
+        }
+        Ok(1)
+    }
+
+    fn queue_output(&mut self, output: Delivery) -> Report<()> {
+        if self.deferred_outputs.len() == NATIVE_DECODE_BATCH {
+            self.flush_outputs(1)?;
+        }
+        self.deferred_outputs.push_back(output);
+        Ok(())
+    }
+
+    fn flush_outputs(&mut self, count: usize) -> Report<()> {
+        for _ in 0..count {
+            match self
+                .deferred_outputs
+                .pop_front()
+                .ok_or("missing NVDEC output")?
+            {
+                Delivery::Picture(picture) => self.deliver_picture(picture)?,
+                Delivery::Buffered(token) => self.send(receipt(token, Receipt::Buffered))?,
+            }
+        }
+        Ok(())
+    }
+
+    fn deliver_picture(&mut self, picture: DisplayedPicture) -> Report<()> {
+        let DisplayedPicture {
+            info,
+            geometry,
+            color,
+            output,
+        } = picture;
         if output == PictureOutput::ReferenceOnly {
             // A concealed reference can corrupt later pictures. Map to
             // synchronize its decode and check the status, then omit bytes.
@@ -384,16 +459,14 @@ impl Flow {
                 None,
                 &mut self.gpu_perf,
             )?;
-            self.send(receipt(info.timestamp, Receipt::ReferenceOnly))?;
-            return Ok(1);
+            return self.send(receipt(info.timestamp, Receipt::ReferenceOnly));
         }
         let header = picture_header(info.timestamp, geometry, color);
         if let Some(presenter) = &mut self.gpu {
-            self.cold_gpu.point("first-display");
             presenter.stage(
                 self.driver,
                 self.decoder,
-                info,
+                &info,
                 geometry,
                 color,
                 &mut self.gpu_perf,
@@ -401,7 +474,7 @@ impl Flow {
             self.cold_gpu.point("first-stage");
             self.send(Message::Binary(header.to_vec().into()))?;
             self.cold_gpu.point("first-reply");
-            return Ok(1);
+            return Ok(());
         }
         let width = usize::from(geometry.width);
         let height = usize::from(geometry.height);
@@ -445,8 +518,7 @@ impl Flow {
             // the three planes in the reserved spare capacity.
             unsafe { reply.set_len(length) };
         }
-        self.send(Message::Binary(reply.into()))?;
-        Ok(1)
+        self.send(Message::Binary(reply.into()))
     }
 
     fn read_surface(
@@ -632,6 +704,7 @@ impl Decoder {
                 shared,
                 mapping: None,
                 gpu,
+                deferred_outputs: VecDeque::new(),
                 cold_gpu,
                 gpu_perf: gpu::PerfTrace::new(native),
             }),
@@ -682,9 +755,41 @@ impl Decoder {
         self.flow.gpu_perf.end(sample);
         parsed?;
         if self.flow.pending.contains_key(&token) {
-            self.flow.send(receipt(token, Receipt::Buffered))?;
+            if self.flow.deferred_outputs.is_empty() {
+                self.flow.send(receipt(token, Receipt::Buffered))?;
+            } else {
+                // A parser-held acknowledgment stays behind earlier
+                // display callbacks even while their mappings are deferred.
+                self.flow.queue_output(Delivery::Buffered(token))?;
+            }
         }
         Ok(())
+    }
+
+    fn submit_native_batch(
+        &mut self,
+        first: &[u8],
+        commands: &mut mpsc::Receiver<Message>,
+    ) -> Report<Option<Message>> {
+        self.submit(first)?;
+        let mut fence = None;
+        let mut count = 1;
+        for _ in 1..NATIVE_DECODE_BATCH {
+            match next_queued_native(commands, self.last_gpu_token) {
+                Some(DecodeAhead::AccessUnit(data)) => {
+                    self.submit(&data)?;
+                    count += 1;
+                }
+                Some(DecodeAhead::Fence(message)) => {
+                    fence = Some(message);
+                    break;
+                }
+                None => break,
+            }
+        }
+        self.flow.flush_outputs(self.flow.deferred_outputs.len())?;
+        self.flow.gpu_perf.decode_batch(count);
+        Ok(fence)
     }
 
     fn drain(&mut self) -> Report<()> {
@@ -695,6 +800,7 @@ impl Decoder {
             timestamp: 0,
         };
         self.parse(&mut packet)?;
+        self.flow.flush_outputs(self.flow.deferred_outputs.len())?;
         for (token, _) in std::mem::take(&mut self.flow.pending) {
             self.flow
                 .send(Message::Binary(timestamp(token).to_vec().into()))?;
@@ -925,6 +1031,25 @@ fn receipt(token: i64, kind: Receipt) -> Message {
     Message::Binary(bytes.into())
 }
 
+enum DecodeAhead {
+    AccessUnit(Bytes),
+    Fence(Message),
+}
+
+fn next_queued_native(
+    commands: &mut mpsc::Receiver<Message>,
+    last_token: i64,
+) -> Option<DecodeAhead> {
+    // An empty queue is an immediate flush boundary. Consume neither an
+    // extra command nor any future media to create a bigger batch.
+    Some(match commands.try_recv().ok()? {
+        Message::Binary(data) if request(&data).is_ok_and(|(token, _, _)| token > last_token) => {
+            DecodeAhead::AccessUnit(data)
+        }
+        command => DecodeAhead::Fence(command),
+    })
+}
+
 fn run(
     mut commands: mpsc::Receiver<Message>,
     output: mpsc::Sender<Message>,
@@ -941,15 +1066,20 @@ fn run(
     }
     let has_presenter = decoder.flow.gpu.is_some();
     let mut drained = false;
-    while let Some(message) = decoder
-        .flow
-        .gpu_perf
-        .time(Phase::CommandIdle, || commands.blocking_recv())
-    {
+    let mut next = None;
+    while let Some(message) = next.take().or_else(|| {
+        decoder
+            .flow
+            .gpu_perf
+            .time(Phase::CommandIdle, || commands.blocking_recv())
+    }) {
         let result = match message {
             Message::Binary(data) if has_presenter && data.first() == Some(&0xff) => {
                 decoder.gpu_command(&data)
             }
+            Message::Binary(data) if has_presenter && !drained => decoder
+                .submit_native_batch(&data, &mut commands)
+                .map(|fence| next = fence),
             Message::Binary(data) if !drained => decoder.submit(&data),
             Message::Text(text) if !drained && text.as_str() == "drain" => {
                 drained = true;
@@ -972,9 +1102,14 @@ fn run(
 }
 
 pub async fn serve(socket: WebSocket, shared: Option<Arc<Peer>>, gpu: Option<GpuTarget>) {
-    // Bounded in both directions, with only the parser's DPB retaining decoded
-    // references. One blocking worker keeps the CUDA context on one thread.
-    let (commands, reader) = mpsc::channel(1);
+    // Only the native renderer batches compressed commands. The decoder's
+    // DPB retains the surfaces; the worker queue stores only display metadata.
+    // One blocking worker keeps the CUDA context and all device work together.
+    let (commands, reader) = mpsc::channel(if gpu.is_some() {
+        NATIVE_DECODE_BATCH
+    } else {
+        1
+    });
     let (output, mut replies) = mpsc::channel(1);
     let shared_worker = shared.clone();
     let wait_for_presenter_drop = gpu.is_some();
@@ -1037,6 +1172,96 @@ mod tests {
     use super::*;
 
     const AU: [u8; 5] = [0, 0, 0, 1, 0x02];
+
+    #[test]
+    fn native_lookahead_consumes_only_present_ascending_access_units() {
+        let (tx, mut rx) = mpsc::channel(NATIVE_DECODE_BATCH);
+        assert!(next_queued_native(&mut rx, 1).is_none());
+        tx.try_send(Message::Binary(Bytes::copy_from_slice(&packet(1.0))))
+            .unwrap();
+        tx.try_send(Message::Binary(Bytes::copy_from_slice(&packet(-3.0))))
+            .unwrap();
+        tx.try_send(Message::Binary(Bytes::from_static(&[0xff, 2])))
+            .unwrap();
+        tx.try_send(Message::Binary(Bytes::copy_from_slice(&packet(3.0))))
+            .unwrap();
+
+        let Some(DecodeAhead::AccessUnit(normal)) = next_queued_native(&mut rx, 1) else {
+            panic!("normal queued input should be parsed");
+        };
+        assert_eq!(&normal[..], &packet(1.0));
+        let Some(DecodeAhead::AccessUnit(reference)) = next_queued_native(&mut rx, 2) else {
+            panic!("reference-only input should also be parsed");
+        };
+        assert_eq!(request(&reference).unwrap().1, PictureOutput::ReferenceOnly);
+        assert!(matches!(next_queued_native(&mut rx, 3),
+            Some(DecodeAhead::Fence(Message::Binary(bytes))) if bytes[..] == [0xff, 2]));
+        assert_eq!(rx.len(), 1, "commands after the placement stay queued");
+        assert!(matches!(
+            next_queued_native(&mut rx, 3),
+            Some(DecodeAhead::AccessUnit(_))
+        ));
+        tx.try_send(Message::Binary(Bytes::copy_from_slice(&packet(3.0))))
+            .unwrap();
+        assert!(matches!(
+            next_queued_native(&mut rx, 4),
+            Some(DecodeAhead::Fence(_))
+        ));
+        tx.try_send(Message::Text("drain".into())).unwrap();
+        assert!(matches!(next_queued_native(&mut rx, 4),
+            Some(DecodeAhead::Fence(Message::Text(text))) if text.as_str() == "drain"));
+    }
+
+    #[test]
+    fn reusing_a_surface_flushes_its_prior_pictures_and_receipts_in_fifo_order() {
+        let picture = |index, token, height, output| {
+            Delivery::Picture(DisplayedPicture {
+                info: CUVIDPARSERDISPINFO {
+                    picture_index: index,
+                    timestamp: token,
+                    progressive_frame: 1,
+                    top_field_first: 0,
+                    repeat_first_field: 0,
+                },
+                geometry: Geometry {
+                    coded_width: 3840,
+                    coded_height: 544,
+                    left: 0,
+                    top: 0,
+                    width: 3840,
+                    height,
+                },
+                color: [12, 13, 1, 1],
+                output,
+            })
+        };
+        let mut outputs = VecDeque::from([
+            picture(3, 3, 544, PictureOutput::Pixels),
+            Delivery::Buffered(8),
+            picture(0, 6, 528, PictureOutput::ReferenceOnly),
+            picture(5, 8, 544, PictureOutput::Pixels),
+        ]);
+        assert_eq!(outputs_before_reuse(&outputs, 7), 0);
+        assert_eq!(outputs_before_reuse(&outputs, 3), 1);
+        let reuse = outputs_before_reuse(&outputs, 0);
+        assert_eq!(reuse, 3);
+        let emitted: Vec<_> = outputs
+            .drain(..reuse)
+            .map(|entry| match entry {
+                Delivery::Picture(picture) => {
+                    if picture.info.timestamp == 6 {
+                        assert_eq!(picture.geometry.height, 528);
+                        assert_eq!(picture.output, PictureOutput::ReferenceOnly);
+                    }
+                    picture.info.timestamp
+                }
+                Delivery::Buffered(token) => token,
+            })
+            .collect();
+        assert_eq!(emitted, [3, 8, 6]);
+        assert_eq!(outputs_before_reuse(&outputs, 0), 0);
+        assert_eq!(outputs_before_reuse(&outputs, 5), 1);
+    }
 
     #[test]
     fn full_height_i444_combines_planes_even_with_horizontal_crop() {
