@@ -106,7 +106,7 @@ def main():
     for p in files(ROOT/"qa"):
         if p.relative_to(ROOT/"qa").parts[0] in {"desktop","results"}:
             continue
-        if p.suffix in {".py",".ps1",".rs",".toml",".lock",".js",".html",".swift",".m"}:
+        if p.suffix in {".py",".ps1",".rs",".toml",".lock",".js",".mjs",".html",".swift",".m"}:
             sources.append(p)
     source=OUT/"互-源码.zip"
     archive(source,[(p,p.relative_to(ROOT)) for p in sources])

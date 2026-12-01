@@ -123,7 +123,7 @@ def parse_fixture_audit(line, target, workload):
 
 @contextmanager
 def mac_native_fixture(lifetime=90, workload='pattern', *, dev, passive_front=False, display_link=False, seam_wide=False,
-                       office_guard=False, no_office_animation=False):
+                       office_guard=False, no_office_animation=False, frame_timing=False):
     if workload not in ('pattern', 'office', 'active-office', 'input', 'small-text', 'scale-probe', 'scale-probe-logical',
                         'seam-probe'):
         raise ValueError('Unknown AppKit fixture workload')
@@ -131,7 +131,7 @@ def mac_native_fixture(lifetime=90, workload='pattern', *, dev, passive_front=Fa
         raise ValueError('Display Link requires the verified passive office panel')
     if seam_wide and (workload != 'seam-probe' or not passive_front):
         raise ValueError('The wide-gamut column requires the verified passive seam panel')
-    if (office_guard or no_office_animation) and (workload != 'office' or not passive_front):
+    if (office_guard or no_office_animation or frame_timing) and (workload != 'office' or not passive_front):
         raise ValueError('Presentation diagnostics require the verified passive office panel')
     expected_display = fixture_display_id(dev)
     script = Path(__file__).with_name('visual_fixture.swift').read_bytes()
@@ -149,6 +149,8 @@ def mac_native_fixture(lifetime=90, workload='pattern', *, dev, passive_front=Fa
         arguments += ' office-presentation-guard'
     if no_office_animation:
         arguments += ' office-no-animation'
+    if frame_timing:
+        arguments += ' office-frame-timing'
     command = f'''/usr/bin/xcode-select -p >/dev/null 2>&1 || exit 2
 folder=$(mktemp -d "${{TMPDIR:-/tmp}}/arp-visual.XXXXXX") || exit 1
 cleanup() {{ rm -f "$folder/fixture.swift"; rm -rf "$folder/module-cache"; rmdir "$folder" && printf 'ARP_FIXTURE_CLEANED\n'; }}
@@ -181,7 +183,7 @@ printf '%s' "$source" | /usr/bin/base64 -D > "$folder/fixture.swift" || exit 1
                 if not match:
                     raise RuntimeError('The AppKit fixture did not return its presentation guard')
                 nonce = match[1].decode('ascii')
-            fixture = AppKitFixture(process, audit, workload, nonce)
+            fixture = AppKitFixture(process, audit, workload, nonce, frame_timing=frame_timing)
             fixture.read_geometry()
             yield fixture
         finally:
@@ -191,11 +193,12 @@ printf '%s' "$source" | /usr/bin/base64 -D > "$folder/fixture.swift" || exit 1
 
 
 class AppKitFixture:
-    def __init__(self, process, audit, workload, presentation_nonce=None):
+    def __init__(self, process, audit, workload, presentation_nonce=None, *, frame_timing=False):
         self.process = process
         self.audit = audit
         self.workload = workload
         self.presentation_nonce = presentation_nonce
+        self.frame_timing = frame_timing
 
     def read_geometry(self):
         geometry = self.process.stdout.readline().decode('ascii').split()
@@ -238,10 +241,13 @@ class AppKitFixture:
             raise RuntimeError('The AppKit fixture did not return source animation counts')
         return dict(zip(('elapsedMs', 'nominalTicks', 'drawCalls'), map(int, sample[1:])))
 
-    def sample_timing(self):
+    def sample_timing(self, *, include_frames=False):
+        """Read the source clock and, if requested, its stamped draw IDs and times."""
         if self.workload != 'office':
             raise ValueError('Source timing is available for the passive office fixture')
-        self.process.stdin.write(b'sample-timing\n')
+        if include_frames and not self.frame_timing:
+            raise ValueError('Enable frame_timing before starting the office fixture')
+        self.process.stdin.write(b'sample-timing-frames\n' if include_frames else b'sample-timing\n')
         self.process.stdin.flush()
         marker, _, payload = self.process.stdout.readline().partition(b' ')
         if marker == b'ARP_NATIVE_SOURCE_TIMING':

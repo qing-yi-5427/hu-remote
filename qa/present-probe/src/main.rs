@@ -1,9 +1,15 @@
 //! Read the row and frame identifiers of the fullscreen 4K synthetic office fixture.
 //! Only fixed marker strips and optional nonce columns are copied to CPU memory.
 use serde_json::json;
+use std::ffi::OsStr;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+    mpsc::TrySendError,
+};
 use std::time::{Duration, Instant};
 use windows::{
-    Foundation::TypedEventHandler,
+    Foundation::{TimeSpan, TypedEventHandler},
     Graphics::{
         Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
@@ -186,6 +192,53 @@ struct Reader {
     staging: ID3D11Texture2D,
     ctx: ID3D11DeviceContext,
     fp16: bool,
+    office_wgc_cadence: Option<OfficeWgcCadence>,
+}
+
+struct OfficeWgcCadence {
+    default_interval: windows::core::Result<TimeSpan>,
+    zero_requested: bool,
+    set_zero: Option<windows::core::Result<()>>,
+    read_back: Option<windows::core::Result<TimeSpan>>,
+    full_notifications: Arc<AtomicU64>,
+}
+
+impl OfficeWgcCadence {
+    fn configure(session: &GraphicsCaptureSession) -> Self {
+        let default_interval = session.MinUpdateInterval();
+        let zero_requested =
+            std::env::var_os("HU_QA_WGC_INTERVAL_100NS").as_deref() == Some(OsStr::new("0"));
+        let (set_zero, read_back) = if zero_requested && default_interval.is_ok() {
+            let set_zero = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
+            (Some(set_zero), Some(session.MinUpdateInterval()))
+        } else {
+            (None, None)
+        };
+        Self {
+            default_interval,
+            zero_requested,
+            set_zero,
+            read_back,
+            full_notifications: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn report(&self) -> serde_json::Value {
+        let interval =
+            |value: &windows::core::Result<TimeSpan>| value.as_ref().ok().map(|span| span.Duration);
+        let effective = interval(self.read_back.as_ref().unwrap_or(&self.default_interval));
+        json!({
+            "minUpdateIntervalSupported": self.default_interval.is_ok(),
+            "defaultMinUpdateInterval100ns": interval(&self.default_interval),
+            "effectiveMinUpdateInterval100ns": effective,
+            "zeroIntervalRequested": self.zero_requested,
+            "zeroIntervalApplied": self.set_zero.as_ref().is_some_and(|status| status.is_ok()) && effective == Some(0),
+            "defaultGetHresult": self.default_interval.as_ref().err().map(|error| error.code().0),
+            "setZeroHresult": self.set_zero.as_ref().and_then(|status| status.as_ref().err()).map(|error| error.code().0),
+            "readBackHresult": self.read_back.as_ref().and_then(|status| status.as_ref().err()).map(|error| error.code().0),
+            "frameArrivedQueueFullNotifications": self.full_notifications.load(Ordering::Relaxed),
+        })
+    }
 }
 
 enum Source {
@@ -219,6 +272,7 @@ impl Reader {
         let (adapter, output) = attached_output(rect)?;
         let mut device = None;
         let mut ctx = None;
+        let mut office_wgc_cadence = None;
         unsafe {
             D3D11CreateDevice(
                 &adapter,
@@ -255,9 +309,18 @@ impl Reader {
                 )?;
                 let session = pool.CreateCaptureSession(&item)?;
                 session.SetIsCursorCaptureEnabled(false)?;
+                office_wgc_cadence = office_guard.then(|| OfficeWgcCadence::configure(&session));
+                let full_notifications = office_wgc_cadence
+                    .as_ref()
+                    .map(|cadence| Arc::clone(&cadence.full_notifications));
                 let (tx, rx) = std::sync::mpsc::sync_channel(3);
                 let token = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
-                    let _ = tx.try_send(());
+                    let sent = tx.try_send(());
+                    if let (Err(TrySendError::Full(())), Some(count)) = (sent, &full_notifications)
+                    {
+                        // The channel carries wake-up tokens, never captured frames.
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
                     Ok(())
                 }))?;
                 session.StartCapture()?;
@@ -290,6 +353,7 @@ impl Reader {
                 staging: staging.ok_or("no staging texture")?,
                 ctx: ctx.ok_or("no D3D11 context")?,
                 fp16,
+                office_wgc_cadence,
             })
         }
     }
@@ -663,6 +727,9 @@ fn run() -> Result<()> {
         return synthetic_window(&reader, seconds, captures);
     }
     let mut events = Vec::new();
+    let mut same_draw_captures = Vec::new();
+    let mut same_draw_capture_count = 0_u64;
+    const SAME_DRAW_CAPTURE_LIMIT: usize = 4096;
     let mut invalid = 0;
     let mut invalid_row_masks = [0u32; 16];
     let mut invalid_consistent = 0u32;
@@ -802,15 +869,26 @@ fn run() -> Result<()> {
                 draw[0],
             ));
             last_word = Some(draw[0]);
+        } else if window_only && guard.is_some() {
+            // Repeated source IDs are evidence only after the full nonce
+            // and coherent-stripe checks. Capture timestamps use the same
+            // 100-nanosecond QPC clock as the distinct visible captures.
+            same_draw_capture_count += 1;
+            if same_draw_captures.len() < SAME_DRAW_CAPTURE_LIMIT {
+                same_draw_captures.push((
+                    t.elapsed().as_micros() as u64,
+                    info.LastPresentTime,
+                    tick[0],
+                    draw[0],
+                ));
+            }
         }
     }
     let elapsed = first_valid
         .ok_or_else(|| format!("the physical screen did not authenticate the office fixture: {desktops} desktop updates, {flat_rails} constant rails, at most {best_matching_rows}/4 exact rows; smallest max row error {nearest_max_row_error}"))?
         .elapsed()
         .as_secs_f64();
-    println!(
-        "{}",
-        json!({"seconds":elapsed,"surfaceSamples":observations,"unverifiedAfterStart":invalid,
+    let mut report = json!({"seconds":elapsed,"surfaceSamples":observations,"unverifiedAfterStart":invalid,
         "unverifiedMatchingRowMasks":invalid_row_masks,"unverifiedConsistentDrawTick":invalid_consistent,
         "fineRailFailuresAfterStart":marker_errors.fine,
         "fineRailBitErrorsByStripeLowToHigh":marker_errors.fine_rails,
@@ -826,8 +904,13 @@ fn run() -> Result<()> {
         })),
         "firstUnverifiedElapsedUs":first_invalid_us,"lastUnverifiedElapsedUs":last_invalid_us,
         "capturePixelFormat":if reader.fp16 {"RGBA16F scRGB"} else {"BGRA8"},
-        "mixedStripeSamples":mixed,"coalescedDesktopUpdates":if window_only {None} else {Some(accumulated)},"visibleCaptures":events})
-    );
+        "sameDrawCaptures":same_draw_captures,"sameDrawCaptureCount":same_draw_capture_count,
+        "sameDrawCapturesTruncated":same_draw_capture_count > same_draw_captures.len() as u64,
+        "mixedStripeSamples":mixed,"coalescedDesktopUpdates":if window_only {None} else {Some(accumulated)},"visibleCaptures":events});
+    if let Some(cadence) = &reader.office_wgc_cadence {
+        report["wgcCadence"] = cadence.report();
+    }
+    println!("{report}");
     Ok(())
 }
 

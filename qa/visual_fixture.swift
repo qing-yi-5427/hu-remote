@@ -322,6 +322,10 @@ private final class VisualFixture: NSView {
     private var lastDrawHost: CFTimeInterval? = nil
     private var lastDisplayTimestamp: CFTimeInterval? = nil
     private var lastTargetTimestamp: CFTimeInterval? = nil
+    private static let frameTimingLimit = 4096
+    private let frameTiming: Bool
+    private var officeFrameTimes: [(id: Int, seconds: CFTimeInterval)] = []
+    private var frameTimingsTruncated = false
     private let ratio: CGFloat
     private let rowCode: CGPath
     private let office: OfficeWorkspace?
@@ -485,7 +489,7 @@ private final class VisualFixture: NSView {
 
     init(frame: NSRect, ratio: CGFloat, office: OfficeWorkspace?, smallText: SmallTextTile?,
          inputMode: Bool, activeOffice: Bool, seamProbe: Bool, seamWide: Bool,
-         presentationGuard: Bool) {
+         presentationGuard: Bool, frameTiming: Bool) {
         self.ratio = ratio
         self.office = office
         self.smallText = smallText
@@ -493,6 +497,7 @@ private final class VisualFixture: NSView {
         self.activeOffice = activeOffice
         self.seamProbe = seamProbe
         self.seamWide = seamWide
+        self.frameTiming = frameTiming
         presentationNonce = presentationGuard ? UInt32.random(in: UInt32.min...UInt32.max) : nil
         seamTexture = seamProbe ? Self.makeSeamTexture(width: 512, height: 1024) : nil
         let rows = CGMutablePath()
@@ -513,6 +518,7 @@ private final class VisualFixture: NSView {
         }
         rowCode = rows
         super.init(frame: frame)
+        if frameTiming { officeFrameTimes.reserveCapacity(Self.frameTimingLimit) }
         wantsLayer = true
     }
 
@@ -558,14 +564,14 @@ private final class VisualFixture: NSView {
         fflush(stdout)
     }
 
-    func reportTiming(displayLink: Bool, display: CGDirectDisplayID) {
+    func reportTiming(displayLink: Bool, display: CGDirectDisplayID, includeFrames: Bool) {
         func seconds(_ value: CFTimeInterval?) -> Any {
             if let value, value.isFinite { return value }
             return NSNull()
         }
         let mode = CGDisplayCopyDisplayMode(display)
         let refresh = mode?.refreshRate ?? 0
-        let sample: [String: Any] = [
+        var sample: [String: Any] = [
             "scheduler": displayLink ? "display-link" : "timer",
             "elapsedMs": (CACurrentMediaTime() - started) * 1000,
             "nominalTicks": tick,
@@ -578,6 +584,10 @@ private final class VisualFixture: NSView {
             "cgModeRefreshHz": seconds(refresh > 0 ? refresh : nil),
             "cgModePixels": mode.map { [$0.pixelWidth, $0.pixelHeight] } ?? []
         ]
+        if includeFrames {
+            sample["frameTimings"] = officeFrameTimes.map { [$0.id, $0.seconds] as [Any] }
+            sample["frameTimingsTruncated"] = frameTimingsTruncated
+        }
         let payload = try! JSONSerialization.data(withJSONObject: sample, options: [.sortedKeys])
         print("ARP_NATIVE_SOURCE_TIMING \(String(decoding: payload, as: UTF8.self))")
         fflush(stdout)
@@ -630,6 +640,14 @@ private final class VisualFixture: NSView {
             }
         }
         if let office, let context = NSGraphicsContext.current?.cgContext {
+            if frameTiming, let seconds = lastDrawHost {
+                if officeFrameTimes.count < Self.frameTimingLimit {
+                    // Match the 16-bit draw word stamped in the source pixels.
+                    officeFrameTimes.append((id: drawn & 0xffff, seconds: seconds))
+                } else {
+                    frameTimingsTruncated = true
+                }
+            }
             office.draw(in: context, tick: tick, ratio: ratio)
             if let presentationNonce {
                 drawPresentationGuard(in: context, width: pixelsWide, nonce: presentationNonce)
@@ -772,7 +790,7 @@ func runFixture() {
     let options = Set(arguments.dropFirst(3))
     guard arguments.count >= 3, options.count == arguments.count - 3,
           options.isSubset(of: ["verified-passive-front", "display-link", "seam-wide-patch",
-                                "office-presentation-guard", "office-no-animation"]),
+                                "office-presentation-guard", "office-no-animation", "office-frame-timing"]),
           let lifetime = Double(arguments[1]), lifetime.isFinite, lifetime > 0,
           let target = UInt32(arguments[2]), target != 0, target != UInt32.max else {
         rejectPlacement("expected-display-id-required")
@@ -783,7 +801,8 @@ func runFixture() {
     let seamWide = options.contains("seam-wide-patch")
     let presentationGuard = options.contains("office-presentation-guard")
     let noAnimation = options.contains("office-no-animation")
-    if (presentationGuard || noAnimation) && (workload != "office" || !verifyPassiveFront) {
+    let frameTiming = options.contains("office-frame-timing")
+    if (presentationGuard || noAnimation || frameTiming) && (workload != "office" || !verifyPassiveFront) {
         rejectPlacement("presentation-diagnostic-requires-verified-office-panel")
     }
     if seamWide && (workload != "seam-probe" || !verifyPassiveFront) {
@@ -871,7 +890,7 @@ func runFixture() {
     let view = VisualFixture(frame: content, ratio: ratio,
                              office: office, smallText: smallText, inputMode: inputMode,
                              activeOffice: activeOffice, seamProbe: seamProbe, seamWide: seamWide,
-                             presentationGuard: presentationGuard)
+                             presentationGuard: presentationGuard, frameTiming: frameTiming)
     window.contentView = view
     window.setFrame(screen, display: false)
     let placement = FixturePlacementMonitor(window: window, target: target, frame: screen, scale: ratio, passive: !activate)
@@ -951,10 +970,10 @@ func runFixture() {
         while let command = readLine(), command != "done" {
             if command == "sample" {
                 DispatchQueue.main.async { view.report() }
-            } else if command == "sample-timing" && workload == "office" {
+            } else if workload == "office" && (command == "sample-timing" || (frameTiming && command == "sample-timing-frames")) {
                 DispatchQueue.main.async {
                     placement.check()
-                    view.reportTiming(displayLink: displayLink, display: target)
+                    view.reportTiming(displayLink: displayLink, display: target, includeFrames: command == "sample-timing-frames")
                 }
             } else if command == "geometry" {
                 DispatchQueue.main.async { reportGeometry() }

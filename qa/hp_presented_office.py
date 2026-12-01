@@ -107,6 +107,72 @@ def recover_shared(dev, options, hwnd, fixture, result):
     result['recoveredState'] = validate(dev.js(STATE), False)
 
 
+def clock_bracket(read_ms, samples):
+    # On Windows Python's perf counter is QPC, the same clock used by WGC.
+    # The remote sample must lie between our send and receive times. Keep the
+    # tightest bound, including link latency for the separate Mac clock.
+    bounds = []
+    for _ in range(samples):
+        begin = time.perf_counter_ns() / 1e6
+        stamp = read_ms()
+        end = time.perf_counter_ns() / 1e6
+        bounds.append((end - begin, begin - stamp, end - stamp))
+    width, low, high = min(bounds)
+    return {'offsetLowMs': low, 'offsetHighMs': high, 'roundTripMs': width}
+
+
+def capture_stages(dev, options, hwnd, fixture, result):
+    from hp_office_gaps import analyze_stages, compare_bitstream_draws
+
+    source = Path(__file__).with_name('hp_office_stage_trace.js').read_text(encoding='utf-8')
+    source = source.replace('export ', '')
+
+    def clocks():
+        return {'pageTimeOrigin': dev.js('performance.timeOrigin'),
+                'browser': clock_bracket(lambda: dev.js('performance.now()'), 10),
+                'mac': clock_bracket(lambda: fixture.sample_timing()['elapsedMs'], 4)}
+
+    result['clockBefore'] = clocks()
+    if options.software_markers:
+        from hp_office_au_probe import prepare, finish
+
+        result['beforeSoftwareCapture'] = {}
+        capture_markers(options, hwnd, fixture, result['beforeSoftwareCapture'], 2, result['timestampFrequency'])
+        if 'captureFailure' in result['beforeSoftwareCapture']:
+            raise RuntimeError('The office window did not pass pre-capture authentication')
+        prepare(dev, fixture.presentation_nonce, fixture.audit['targetDisplay'], seconds=options.seconds + 4)
+        validate(dev.js(STATE), options.native_gpu)
+    duration_ms = (options.seconds + 15) * 1000
+    dev.js(f'(async()=>{{{source}\nwindow.qaOfficeStageTrace=await installOfficeStageTrace({{durationMs:{duration_ms}}}); return true;}})()')
+    try:
+        capture_markers(options, hwnd, fixture, result, options.seconds, result['timestampFrequency'])
+    finally:
+        # Transfer large traces in pages after observing the window. A 60 s
+        # trace may exceed the DevTools client's per-message size limit.
+        trace = dev.js("""(() => {
+            const {input, decoded, presented, ...meta} = window.qaOfficeStageTrace.finish();
+            window.qaOfficeRows = {input, decoded, presented};
+            return meta;
+        })()""")
+        try:
+            for stage in ('input', 'decoded', 'presented'):
+                length = dev.js(f'qaOfficeRows.{stage}.length')
+                trace[stage] = []
+                for start in range(0, length, 2000):
+                    trace[stage].extend(dev.js(f'qaOfficeRows.{stage}.slice({start},{start + 2000})'))
+        finally:
+            dev.js('delete window.qaOfficeRows; delete window.qaOfficeStageTrace')
+        result['stageTrace'] = trace
+    result['drawTiming'] = fixture.sample_timing(include_frames=True)
+    result['clockAfter'] = clocks()
+    if result['clockBefore']['pageTimeOrigin'] != result['clockAfter']['pageTimeOrigin']:
+        raise RuntimeError('The viewer navigated during the timing measurement')
+    result['stageAnalysis'] = analyze_stages(result)
+    if options.software_markers:
+        result['softwareMarkers'] = finish(dev, fixture.presentation_nonce)
+        result['streamWindowComparison'] = compare_bitstream_draws(result)
+
+
 def run(options, result):
     frequency = ctypes.c_longlong()
     if not ctypes.windll.kernel32.QueryPerformanceFrequency(ctypes.byref(frequency)):
@@ -126,10 +192,13 @@ def run(options, result):
                  30, 'The default session did not present fullscreen 4K')
         display = fixture_display_id(dev)
         duration = options.seconds * 3 + 50 if options.endpoints else options.seconds + 38
+        if options.software_markers:
+            duration += 80
         if options.recover_native:
             duration += 25
         with mac_native_fixture(lifetime=duration, workload='office', dev=dev, passive_front=True,
-                                office_guard=window_capture, no_office_animation=options.no_fixture_animation) as fixture:
+                                office_guard=window_capture, no_office_animation=options.no_fixture_animation,
+                                frame_timing=options.stage_trace, display_link=options.display_link) as fixture:
             result['isolationAudit'] = fixture.audit
             if fixture.audit['targetDisplay'] != display:
                 raise RuntimeError('Test window placement changed')
@@ -147,6 +216,8 @@ def run(options, result):
                     result['withoutCapture'].append(interval)
                 result['afterCapture'] = {}
                 capture_markers(options, hwnd, fixture, result['afterCapture'], 2, result['timestampFrequency'])
+            elif options.stage_trace:
+                capture_stages(dev, options, hwnd, fixture, result)
             else:
                 capture_markers(options, hwnd, fixture, result, options.seconds, result['timestampFrequency'])
             result['end'] = dev.js(STATE)
@@ -175,9 +246,19 @@ if __name__ == '__main__':
     parser.add_argument('--backend', choices=['desktop', 'window', 'window-fp16'], default='window')
     parser.add_argument('--no-fixture-animation', action='store_true',
                         help='Disable only the disposable AppKit window show/hide animation for a paired test')
+    parser.add_argument('--stage-trace', action='store_true',
+                        help='Compare Mac draw IDs, media input, decode output, native ACK and authenticated WGC times')
+    parser.add_argument('--display-link', action='store_true',
+                        help='Drive the office motion with the virtual screen display link on the Mac')
+    parser.add_argument('--software-markers', action='store_true',
+                        help='Independently decode authenticated office markers in memory for a paired five-second trace')
     args = parser.parse_args()
     if args.recover_native and not args.native_gpu:
         parser.error('--recover-native requires --native-gpu')
+    if args.stage_trace and (args.endpoints or not args.native_gpu or not args.backend.startswith('window')):
+        parser.error('--stage-trace requires native GPU window capture in continuous mode')
+    if args.software_markers and (not args.stage_trace or args.seconds != 5):
+        parser.error('--software-markers requires --stage-trace --seconds 5')
     if not args.probe.is_file():
         parser.error('Build qa/present-probe with --release --target-dir target/present-probe first')
     report = {}
