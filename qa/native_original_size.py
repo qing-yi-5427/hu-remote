@@ -1,18 +1,21 @@
 """Distinguish native original-screen source dimensions from local resize and UIA sampling."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import ctypes
 import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
+from subprocess import TimeoutExpired
 import time
 
 from pywinauto.uia_element_info import UIAElementInfo
 import win32gui
 from websockets.exceptions import ConnectionClosed
 
-from mac_fixture import credential_file, saved_mac
+from mac_fixture import credential_file, remote_fixture_process, saved_mac
 from legacy_session import wait_for
 from single_file_smoke import native_window
 from studio_display import viewer, window_handle
@@ -21,6 +24,102 @@ from studio_display import viewer, window_handle
 ROOT = Path(__file__).resolve().parent.parent
 EXE = ROOT / 'target/gpu-probe-isolated/hu-remote.exe'
 DIMENSIONS = re.compile(r'^(\d+) × (\d+)$')
+
+# Query-only Quartz entry points. Each round trip is bracketed on the same
+# Windows monotonic clock as the toolbar. No GUI or pixel surfaces are opened.
+MAC_DISPLAY_PROBE = r'''
+import ctypes as c
+import json
+import select
+import sys
+import time
+
+cg = c.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
+u32 = c.c_uint32
+pointer = c.c_void_p
+
+class Point(c.Structure):
+    _fields_ = [('x', c.c_double), ('y', c.c_double)]
+
+class Size(c.Structure):
+    _fields_ = [('width', c.c_double), ('height', c.c_double)]
+
+class Rect(c.Structure):
+    _fields_ = [('origin', Point), ('size', Size)]
+
+def function(name, result, *arguments):
+    method = getattr(cg, name)
+    method.restype = result
+    method.argtypes = arguments
+    return method
+
+active = function('CGGetActiveDisplayList', c.c_int32, u32, c.POINTER(u32), c.POINTER(u32))
+bounds = function('CGDisplayBounds', Rect, u32)
+copy_mode = function('CGDisplayCopyDisplayMode', pointer, u32)
+release_mode = function('CGDisplayModeRelease', None, pointer)
+width = function('CGDisplayModeGetWidth', c.c_size_t, pointer)
+height = function('CGDisplayModeGetHeight', c.c_size_t, pointer)
+pixel_width = function('CGDisplayModeGetPixelWidth', c.c_size_t, pointer)
+pixel_height = function('CGDisplayModeGetPixelHeight', c.c_size_t, pointer)
+refresh = function('CGDisplayModeGetRefreshRate', c.c_double, pointer)
+mode_id = function('CGDisplayModeGetIODisplayModeID', c.c_int32, pointer)
+main = function('CGDisplayIsMain', u32, u32)
+builtin = function('CGDisplayIsBuiltin', u32, u32)
+
+def snapshot():
+    before = time.monotonic_ns()
+    ids = (u32 * 32)()
+    count = u32()
+    error = active(len(ids), ids, c.byref(count))
+    displays = []
+    if not error:
+        for display in sorted(ids[:count.value]):
+            rect = bounds(display)
+            mode = copy_mode(display)
+            entry = {'id':display, 'main':bool(main(display)), 'builtIn':bool(builtin(display)),
+                     'bounds':[rect.origin.x,rect.origin.y,rect.size.width,rect.size.height], 'mode':None}
+            if mode:
+                try:
+                    entry['mode'] = {'logical':[width(mode),height(mode)],
+                                     'pixel':[pixel_width(mode),pixel_height(mode)],
+                                     'refreshHz':refresh(mode),'ioDisplayModeId':mode_id(mode)}
+                finally:
+                    release_mode(mode)
+            displays.append(entry)
+    return {'cgError':error,'displays':displays,'atMacMonotonicNs':before,
+            'queryMacNs':time.monotonic_ns()-before,'possiblyTruncated':count.value==len(ids)}
+
+for _ in range(300):
+    if not select.select([sys.stdin], [], [], 7)[0] or sys.stdin.readline() != 'sample\n':
+        break
+    print(json.dumps(snapshot(), allow_nan=False), flush=True)
+'''
+
+
+@contextmanager
+def mac_display_sampler(report, elapsed):
+    command = '/usr/bin/python3 -u -c ' + shlex.quote(MAC_DISPLAY_PROBE)
+    rows = report['macDisplaySamples'] = []
+    with remote_fixture_process(command, capture_errors=True) as process:
+        def sample_display(phase):
+            before = elapsed()
+            process.stdin.write(b'sample\n')
+            process.stdin.flush()
+            response = process.stdout.readline(16_384)
+            after = elapsed()
+            if not response.endswith(b'\n'):
+                raise RuntimeError('Read-only Quartz display query did not return a complete sample')
+            rows.append({'tMs':before, 'finishedMs':after, 'phase':phase, **json.loads(response)})
+
+        try:
+            yield sample_display
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=10)
+            except TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
 
 # Read only the sizes from the bundled standard viewer's existing protocol log.
 # Do not save the rest of the display payload (IDs, names, formats or pixels).
@@ -68,7 +167,7 @@ def sample(hwnd):
     return {'readOnly': read_only, 'sourceCandidates': extents, 'clientPixels': [width, height]}
 
 
-def run(report, expected_sha, standard_wire=False):
+def run(report, expected_sha, standard_wire=False, mac_displays=False):
     with EXE.open('rb') as binary:
         digest = hashlib.file_digest(binary, 'sha256').hexdigest()
     if digest != expected_sha.lower():
@@ -115,10 +214,17 @@ def run(report, expected_sha, standard_wire=False):
                'clipboard':False, 'read_only':True}
     origin = time.monotonic()
     elapsed = lambda: round(1000 * (time.monotonic() - origin))
-    with native_window(EXE, profile, password) as hwnd:
+    with ExitStack() as scopes:
+        if mac_displays:
+            probe = scopes.enter_context(mac_display_sampler(report, elapsed))
+            probe('before native launch')
+        hwnd = scopes.enter_context(native_window(EXE, profile, password))
+
         def collect(seconds, phase):
             deadline = time.monotonic() + seconds
             while time.monotonic() < deadline:
+                if mac_displays:
+                    probe(phase)
                 started = elapsed()
                 row = sample(hwnd)
                 report['samples'].append({'tMs':started, 'finishedMs':elapsed(), 'phase':phase, **row})
@@ -142,13 +248,16 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--report', type=Path, required=True)
     cli.add_argument('--expected-sha', required=True, help='SHA-256 of the build at the fixed QA path')
-    cli.add_argument('--standard-wire', action='store_true',
+    path = cli.add_mutually_exclusive_group()
+    path.add_argument('--standard-wire', action='store_true',
                      help='Observe only protocol dimensions using the same executable in Standard share mode')
+    path.add_argument('--mac-displays', action='store_true',
+                      help='Pair native toolbar sampling with read-only Mac active-display metadata over SSH')
     args = cli.parse_args()
     report = {}
     try:
-        run(report, args.expected_sha, standard_wire=args.standard_wire)
-    except (ConnectionClosed, RuntimeError, ValueError, OSError, win32gui.error) as error:
+        run(report, args.expected_sha, standard_wire=args.standard_wire, mac_displays=args.mac_displays)
+    except (ConnectionClosed, RuntimeError, ValueError, OSError, TimeoutExpired, win32gui.error) as error:
         report['failure'] = str(error)
     finally:
         args.report.parent.mkdir(parents=True, exist_ok=True)
