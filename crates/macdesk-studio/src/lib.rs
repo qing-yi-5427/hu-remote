@@ -271,7 +271,7 @@ fn run(
     .join("WebView");
     let preferences = profile.with_file_name("studio-controls.json");
     let initial = settings::load(&preferences);
-    let clipboard_page = format!("{prefix}ard.html?");
+    let session_page = format!("{prefix}ard.html?");
     let settings_page = format!("{prefix}start.html");
     let mut clipboard = clipboard::Clipboard::new(clipboard_owner);
     #[cfg(feature = "qa")]
@@ -339,7 +339,12 @@ fn run(
                 return;
             }
             if msg.body().starts_with("text-clipboard:")
-                && (read_only || !msg.uri().to_string().starts_with(&clipboard_page))
+                && (read_only || !msg.uri().to_string().starts_with(&session_page))
+            {
+                return;
+            }
+            if msg.body() == "virtual-display-ended"
+                && !msg.uri().to_string().starts_with(&session_page)
             {
                 return;
             }
@@ -375,7 +380,7 @@ fn run(
             }
             Event::UserEvent(StudioEvent::HevcShared(request)) => request.complete(&view, &prefix),
             Event::UserEvent(StudioEvent::Action(action)) => match action.as_str() {
-                "close" => {
+                "close" | "virtual-display-ended" => {
                     remembered_size.save();
                     if let Some(presentation) = &presentation {
                         presentation.navigating();

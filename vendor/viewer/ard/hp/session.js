@@ -786,7 +786,7 @@ export class HpSession {
             stripes: answer.video.stripes,
             captureWithoutCursor: secrets.captureWithoutCursor,
             waitForFullPicture: true,
-            blocksSparse: frame => assembler.blocksSparse(frame),
+            blocksSparse: (frame, includeFuture) => assembler.blocksSparse(frame, includeFuture),
             allowNativeAvc: true,
             onFirstPicture: showNew,
             onError: (reason, kind = 'decoder') => recover(reason, kind),
@@ -838,7 +838,7 @@ export class HpSession {
             stripes: answer.video.stripes,
             captureWithoutCursor: secrets.captureWithoutCursor,
             waitForFullPicture: true,
-            blocksSparse: frame => assembler.blocksSparse(frame),
+            blocksSparse: (frame, includeFuture) => assembler.blocksSparse(frame, includeFuture),
             allowNativeAvc: false,
             onFirstFrame: () => this._firstPicturePresented(sink),
             onError: (reason, kind = 'decoder') => {

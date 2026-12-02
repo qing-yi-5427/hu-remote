@@ -1443,6 +1443,9 @@
                 UI.rfb._ardControlMode = ardInitialControlMode;
                 if(readOnly) UI.rfb.viewOnly=true;
                 UI.rfb._mirraWindowsViewer = !!mirraHost;
+                // Coalesce high-polling mice while letting a drag reach the Mac
+                // ahead of the next 60 Hz capture on the desktop LAN client.
+                if (mirraHost) UI.rfb._mouseMoveInterval = 8;
                 if (mirraHost) UI.rfb._ardVerifyHost = async der => {
                     const reply = await fetch('host-identity', {method:'POST', body:der});
                     if (!reply.ok) throw new Error(t((await reply.text()) || '无法读取或保存 Mac 的登录密钥。请检查本地配置目录。'));
@@ -1668,6 +1671,18 @@
             const attempt = ardHpAttempt;
             ardHpAttempt = null;
             const rfb = UI.rfb;
+            if (mirraHost && this === rfb && rfb?._ardRemoteVirtualEnd) {
+                ardInhibitReconnect = true;
+                UI.inhibitReconnect = true;
+                ardReconnectCredentials = null;
+                if (ardReconnectCallback) {
+                    clearTimeout(ardReconnectCallback);
+                    ardReconnectCallback = null;
+                }
+                _origDisconnectFinished.call(UI, e);
+                window.ipc.postMessage('virtual-display-ended');
+                return;
+            }
             const accountError = rfb?._ardHostError || rfb?._ardAccountError;
             if (accountError) {
                 ardInhibitReconnect = true;

@@ -593,6 +593,14 @@ RFB.prototype._normalMsg = function () {
     }
 
     const result = _origNormalMsg.call(this);
+    if (result && this._ardVirtualPixelsReady && this._FBU.rects === 0) {
+        this._ardVirtualPixelsReady = false;
+        const presented = () => {
+            if (this._rfbConnectionState === 'connected') this._ardPresentedVirtualDisplay = true;
+        };
+        if (this._display.pending()) this._display.flush().then(presented);
+        else presented();
+    }
 
     // Deferred FBU: when session select completes and server sends a
     // DisplayInfo or DesktopSize with real dimensions, send FBUpdateRequest
@@ -634,6 +642,25 @@ RFB.prototype._normalMsg = function () {
 // ===== (f) ARD S→C message handlers (stubs) =====
 
 // StateChange: [type(1)][pad(1)][size(2)][flags(2)][status(2)][extra...]
+const DISPLAY_SLEEP_DEBOUNCE_MS = 500;
+
+function isEncryptedStudioSession(rfb) {
+    return rfb._mirraWindowsViewer && rfb._ardEncryptionEnabled &&
+        rfb._rfbConnectionState === 'connected';
+}
+
+function cancelDisplaySleep(rfb) {
+    clearTimeout(rfb._ardDisplaySleepTimer);
+    rfb._ardDisplaySleepTimer = null;
+}
+
+function confirmHpVirtualPicture(rfb) {
+    if (rfb._ardEncryptionEnabled && (rfb._ardVirtualLoginGranted ||
+        (rfb._ardVirtualDisplayAsked && rfb._ardCursorVirtualDisplay === true))) {
+        // Preserve ownership across a media re-offer and its display metadata.
+        rfb._ardPresentedVirtualDisplay = true;
+    }
+}
 // Size field is variable — may contain more than 4 bytes of payload
 // NOTE: type byte already consumed by _normalMsg dispatcher
 RFB.prototype._ardHandleStateChange = function () {
@@ -667,6 +694,10 @@ RFB.prototype._ardHandleStateChange = function () {
     switch (status) {
         case stateLocalUserClosed:
             Log.Info("ARD: Local user closed session");
+            if (isEncryptedStudioSession(this) &&
+                (this._ardVirtualLoginGranted || this._ardPresentedVirtualDisplay)) {
+                this._ardRemoteVirtualEnd = true;
+            }
             this.disconnect();
             break;
 
@@ -697,6 +728,18 @@ RFB.prototype._ardHandleStateChange = function () {
 
         case stateSleep:
         case stateWake:
+            if (status === stateWake) {
+                cancelDisplaySleep(this);
+            } else if (isEncryptedStudioSession(this) && this._ardPresentedVirtualDisplay &&
+                       this._ardDisplaySleepTimer == null) {
+                // A quick wake can accompany display reconfiguration.
+                this._ardDisplaySleepTimer = setTimeout(() => {
+                    this._ardDisplaySleepTimer = null;
+                    if (!isEncryptedStudioSession(this) || !this._ardPresentedVirtualDisplay) return;
+                    this._ardRemoteVirtualEnd = true;
+                    this.disconnect();
+                }, DISPLAY_SLEEP_DEBOUNCE_MS);
+            }
             this.dispatchEvent(new CustomEvent("ardstatechange", {
                 detail: { status: status, name: status === stateSleep ? 'sleep' : 'wake' }
             }));
@@ -1179,6 +1222,7 @@ RFB.prototype._ardApplyDisplayInfo2 = function (info, rectW, rectH) {
     if (info === null) return;
     if (info.version === 5 && (info.flags & 5)) {
         this._ardCursorVirtualDisplay = Boolean(info.flags & 1);
+        if (this._ardHp?.state === 'streaming') confirmHpVirtualPicture(this);
     }
 
     // Ask for the whole picture after every DisplayInfo2, as Apple's viewer
@@ -1620,7 +1664,13 @@ RFB.prototype._handleRect = function () {
                 return this._ardHandleMediaStreamRect('answer');
         }
     }
-    return _origHandleRect.call(this);
+    const handled = _origHandleRect.call(this);
+    if (handled && this._ardVirtualLoginGranted && !this._ardPresentedVirtualDisplay &&
+        isEncryptedStudioSession(this) && this._FBU.encoding >= 0 &&
+        this._FBU.encoding !== encodings.encodingCopyRect && this._FBU.width && this._FBU.height) {
+        this._ardVirtualPixelsReady = true;
+    }
+    return handled;
 };
 
 // ===== High Performance mode (ARD protocol spec, Section 14) =====
@@ -1923,6 +1973,7 @@ RFB.prototype._ardHpOnState = function (state, reason) {
     this._sock._ardHpQuiet = state === 'waiting' || state === 'streaming';
     if (state === 'streaming') this._ardHpSingleStripeStartup = false;
 
+    if (state === 'streaming') confirmHpVirtualPicture(this);
     if (state === 'streaming' && this._ardVirtualMediaPending && this._ardEncryptionEnabled) {
         this._ardVirtualMediaPending = false;
         this.viewOnly = this._ardVirtualReadOnly;
@@ -2006,10 +2057,13 @@ RFB.messages.fbUpdateRequest = function (sock, incremental, ...args) {
 };
 
 RFB.prototype._updateConnectionState = function (state) {
-    if ((state === 'disconnecting' || state === 'disconnected') && this._ardHp) {
-        const session = this._ardHp;
-        this._ardHp = null;
-        session.close();
+    if (state === 'disconnecting' || state === 'disconnected') {
+        if (this._ardDisplaySleepTimer != null) cancelDisplaySleep(this);
+        if (this._ardHp) {
+            const session = this._ardHp;
+            this._ardHp = null;
+            session.close();
+        }
     }
     return _origUpdateConnectionState.call(this, state);
 };

@@ -24,6 +24,9 @@ const useCanvas2dNext = new WeakSet();
 const useSharedHevcNext = new WeakSet();
 const STRIPE_WAIT_MS = 36;
 const IDLE_UPDATE_WAIT_MS = 12;
+const REPEATED_STRIPE_WAIT_MS = 8;
+const REPEATED_STRIPE_MINIMUM = 3;
+const REPEATED_STRIPE_MAX_GAP_MS = 120;
 const MAX_BUFFERED_STRIPES = 64;
 const CATCH_UP_AFTER_PICTURES = 24;
 // Six slow draws indicate sustained loss of the ~18 ms deadline at 55 Hz.
@@ -226,7 +229,8 @@ export class VideoSink {
      * onFirstPicture(): a whole first picture has been painted and made visible
      * allowNativeAvc: permit native AVC startup without an IDR
      * stripes:  how many stripes make one picture
-     * blocksSparse(frame): this stream still owes an update needed by the capture
+     * blocksSparse(frame, includeFuture): the assembler still owes needed work,
+     *   or any pending work when checking an expedited sparse capture
      * onError(reason):  the decoder failed; the sink is unusable afterwards
      */
     constructor({ target, view, width, height, stripes, waitForFullPicture, beforeReveal, onDpiChange, onFirstFrame, onFirstPicture,
@@ -267,6 +271,8 @@ export class VideoSink {
         this._pending = new Map();
         this._pendingSource = null;
         this._lastOutputAt = null;
+        this._sparseRun = null;
+        this._lastNativeCapture = null;
         this._catchUpSource = null;
         this._minimumSource = null;
 
@@ -660,14 +666,31 @@ export class VideoSink {
         // capture ID until every already-submitted stripe in the update arrives.
         let capture = this._captures.get(source);
         if (!capture) {
-            capture = { frames: new Map(), timer: null, waited: false };
+            capture = { frames: new Map(), timer: null, waited: false, shortWaited: false };
             this._captures.set(source, capture);
             if (this._stripes > 1) {
-                capture.timer = setTimeout(() => {
+                const normalWait = afterIdle ? IDLE_UPDATE_WAIT_MS : STRIPE_WAIT_MS;
+                const finishedWaiting = () => {
                     capture.timer = null;
                     capture.waited = true;
                     this._flushCaptures();
-                }, afterIdle ? IDLE_UPDATE_WAIT_MS : STRIPE_WAIT_MS);
+                };
+                // The next capture can be decoded before the previous
+                // commit is acknowledged. Reserve a short check, then
+                // require that acknowledgement and exact adjacency below.
+                if (this._sparseRun?.count >= REPEATED_STRIPE_MINIMUM &&
+                    this._continuesSparseRun(source, stripe, now, 2)) {
+                    capture.timer = setTimeout(() => {
+                        capture.timer = null;
+                        capture.shortWaited = true;
+                        this._flushCaptures();
+                        if (this._captures.get(source) === capture) {
+                            capture.timer = setTimeout(finishedWaiting, Math.max(0, normalWait - (performance.now() - now)));
+                        }
+                    }, REPEATED_STRIPE_WAIT_MS);
+                } else {
+                    capture.timer = setTimeout(finishedWaiting, normalWait);
+                }
             }
         }
         if (previousFrame) previousFrame.close();
@@ -697,6 +720,12 @@ export class VideoSink {
         return this._decoder?.nativePresentation ? this._firstStripes.size === this._stripes : this._fullShown;
     }
 
+    _continuesSparseRun(source, stripe, now, maxAhead = 1) {
+        const run = this._sparseRun;
+        return run && stripe === run.stripe && source > run.source && source <= run.source + maxAhead &&
+            now - run.at <= REPEATED_STRIPE_MAX_GAP_MS;
+    }
+
     _flushCaptures() {
         if (this._closed || this._holding || !this._stripeHeight || !this._captures.size) return;
         const awaiting = new Map();
@@ -714,7 +743,17 @@ export class VideoSink {
             if (awaiting.has(source)) return false;
             const capture = this._captures.get(source);
             if (capture.frames.size === this._stripes) return true;
-            if (!capture.waited && index === sources.length - 1) return false;
+            if (!capture.waited && index === sources.length - 1) {
+                // The RTP count closes one stripe, not the Mac's desktop
+                // capture. Soften the wait only on a known repeating region
+                // with a visible base and no decoder or assembler work owed.
+                if (!capture.shortWaited || sources.length !== 1 || capture.frames.size !== 1 ||
+                    !this._fullShown || this._catchUpSource !== null || this._gpuAcks?.length ||
+                    source !== this._latestSource || awaiting.size ||
+                    this._sparseRun?.count < REPEATED_STRIPE_MINIMUM ||
+                    !this._continuesSparseRun(source, capture.frames.keys().next().value, performance.now())) return false;
+                return Boolean(this._blocksSparse) && !this._blocksSparse(source & 0xffff, true);
+            }
             // A whole capture can establish the base during this pass when
             // using a synchronous canvas presenter.
             if (this._decoder instanceof NativeHevc && (!this._hasCompleteSurface() || this._catchUpSource !== null)) return false;
@@ -881,6 +920,16 @@ export class VideoSink {
 
     _picturePresented(source, fullPicture, nativeStripes) {
         this.stats.commits++;
+        const newNativeCapture = nativeStripes && (this._lastNativeCapture === null || source > this._lastNativeCapture);
+        if (newNativeCapture) this._lastNativeCapture = source;
+        if (newNativeCapture && nativeStripes.length === 1 && this._stripes > 1 && this._fullShown && this._catchUpSource === null) {
+            const [stripe] = nativeStripes;
+            const at = performance.now();
+            const count = this._continuesSparseRun(source, stripe, at) ? this._sparseRun.count + 1 : 1;
+            this._sparseRun = {source, stripe, at, count};
+        } else {
+            this._sparseRun = null;
+        }
         if (fullPicture && this._nativeRevealing) this._nativeRevealing.fullPicture = true;
         if (this._catchUpSource !== null && source >= this._catchUpSource) this._catchUpSource = null;
         if (!this._painted && (!this._waitForFullPicture || fullPicture)) {
@@ -1064,6 +1113,8 @@ export class VideoSink {
     }
 
     _discardDecoderOutput(keepNativePicture = false) {
+        this._sparseRun = null;
+        this._lastNativeCapture = null;
         for (const [source, capture] of this._captures) {
             for (const frame of this._takeCapture(source, capture).values()) frame.close();
         }

@@ -114,14 +114,17 @@ function parsePayload(p) {
 // shorter than half the sequence space, so distances from any one of its
 // packets order it correctly across the 65535 → 0 wrap.
 function inSequenceOrder(parts) {
-    const entries = [];
-    let first = null;
-    for (const [seq, part] of parts) {
-        if (first === null) first = seq;
-        entries.push([seqDelta(seq, first), part]);
+    const first = parts.keys().next().value;
+    let previous = 0;
+    for (const seq of parts.keys()) {
+        const distance = seqDelta(seq, first);
+        if (distance < previous) {
+            const ordered = [...parts.keys()].sort((a, b) => seqDelta(a, first) - seqDelta(b, first));
+            return ordered.map(key => parts.get(key));
+        }
+        previous = distance;
     }
-    entries.sort((a, b) => a[0] - b[0]);
-    return entries.map(entry => entry[1]);
+    return parts.values();
 }
 
 // Join the ordered parts of a picture into Annex B. Returns null when the
@@ -251,9 +254,13 @@ export class VideoAssembler {
         };
     }
 
-    blocksSparse(frame) {
+    blocksSparse(frame, includeFuture = false) {
         if (this._stalled) return true;
         if (this._next === null || !this._pictures.size) return false;
+        if (includeFuture) {
+            this._sparseDeferred = true;
+            return true;
+        }
         let last = this._next - 1;
         for (const pic of this._pictures.values()) {
             // Decode order can interleave captures. A pending earlier dirty
