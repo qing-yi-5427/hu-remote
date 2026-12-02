@@ -148,7 +148,7 @@ body:not(.deskShowControls) #noVNC_control_bar_anchor {visibility:hidden}
 .deskViewer:is(.noVNC_connecting,.noVNC_reconnecting,.noVNC_loading,.noVNC_disconnecting) #noVNC_connect_dlg {display:none}
 .deskViewer:has(#noVNC_credentials_dlg.noVNC_open,#noVNC_ard_type_dlg.noVNC_open,#noVNC_verify_server_dlg.noVNC_open) #noVNC_transition>* {visibility:hidden}
 .deskFullscreen #noVNC_container {top:0!important;height:100%!important}
-.deskFullscreen #deskBar {transform:translateY(calc(-100% + 2px));transition:transform .12s}
-.deskFullscreen #deskBar:hover,.deskFullscreen #deskBar:has(:focus-visible),
-.deskFullscreen:has(#deskTools:not([hidden])) #deskBar {transform:none}
+.deskFullscreen #deskBar {transform:translateY(-100%);transition:transform .12s;pointer-events:none}
+.deskFullscreen #deskBar:is(.deskBarRevealed,:hover,:has(:focus-visible)),
+.deskFullscreen:has(#deskTools:not([hidden])) #deskBar {transform:none;pointer-events:auto}
 .deskFullscreen #noVNC_transition {top:0}

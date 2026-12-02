@@ -1,6 +1,6 @@
 import { applyStaticTranslations, language, t } from './locale/studio.js';
 import { openStudioLicenses } from './ard/studio-licenses.js';
-import { bindTitleBar } from './ard/studio-title-bar.js';
+import { bindFullscreenReveal, bindTitleBar } from './ard/studio-title-bar.js';
 import { FIXED_WINDOW_DEFAULT, fixedWindowCss, parseFixedWindow } from './ard/studio-fixed-window.js';
 
 (() => {
@@ -93,6 +93,7 @@ import { FIXED_WINDOW_DEFAULT, fixedWindowCss, parseFixedWindow } from './ard/st
     button(caps,'\ue8bb','',t('关闭窗口'),()=>send('close')).className='deskClose';
     bindTitleBar(bar, send);
     document.body.prepend(bar);
+    if (window.ipc) bindFullscreenReveal(bar);
     if (fixedWindow) {
         const root = document.documentElement;
         const align = () => {
