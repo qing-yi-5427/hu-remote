@@ -2,5 +2,26 @@
 resolver = "3"
 members = ["crates/*"]
 
+# Versions every crate agrees on. Crates still pick their own features.
+[workspace.dependencies]
+aes = { version = "0.8", features = ["zeroize"] }
+serde = { version = "1", features = ["derive"] }
+sha1 = "0.10"
+sha2 = "0.10"
+socket2 = "0.6"
+tempfile = "3"
+zeroize = "1"
+
+# Documented unsafe blocks and explicit `unsafe` inside `unsafe fn` are cheap to
+# enforce now and expensive to retrofit; the workspace has 60+ unsafe blocks.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
 [profile.release]
 strip = "debuginfo"
+# Spend build time on runtime: this binary spends its life in decode and upload loops.
+lto = "thin"
+codegen-units = 1

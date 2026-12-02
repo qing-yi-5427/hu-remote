@@ -8,8 +8,9 @@ mod wire;
 
 pub use frame::{Cursor, Frame, Rect};
 pub use session::{
-    ConnectCancellation, Session, SessionControl, connect, connect_to_display, connect_with_cancel,
-    connect_with_dialer_by_peer, connect_with_quality, connect_with_quality_by_peer,
+    ConnectCancellation, RecvError, Session, SessionControl, connect, connect_to_display,
+    connect_with_cancel, connect_with_dialer_by_peer, connect_with_quality,
+    connect_with_quality_by_peer,
 };
 
 use std::fmt;
@@ -19,6 +20,10 @@ pub struct ConnectionOptions {
     pub host: String,
     pub port: u16,
     pub auth: Authentication,
+    /// SHA-256 of the RSA1 login key this Mac presented last time. A mismatch
+    /// aborts the handshake, because the account/password is encrypted with a
+    /// key the server supplies. `None` trusts and reports the key instead.
+    pub pinned_server_key: Option<[u8; 32]>,
 }
 
 pub enum Authentication {
@@ -95,6 +100,7 @@ pub enum Error {
     Authentication(&'static str),
     Protocol(&'static str),
     Io(io::Error),
+    ServerKey(&'static str),
     Cancelled,
     Closed,
     QueueFull,
@@ -115,9 +121,10 @@ impl From<io::Error> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Input(message) | Self::Authentication(message) | Self::Protocol(message) => {
-                formatter.write_str(message)
-            }
+            Self::Input(message)
+            | Self::Authentication(message)
+            | Self::Protocol(message)
+            | Self::ServerKey(message) => formatter.write_str(message),
             Self::Address(error) => write!(formatter, "无法连接到 Mac（{error}）。"),
             Self::Io(error) if error.kind() == io::ErrorKind::TimedOut => {
                 formatter.write_str("等待 Mac 屏幕共享超时。")

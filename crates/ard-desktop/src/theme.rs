@@ -327,8 +327,10 @@ pub fn set_taskbar_icon(hwnd: isize) {
         UI::WindowsAndMessaging::{ICON_BIG, LoadIconW, SendMessageW, WM_SETICON},
     };
 
-    // Winresource installs the application ICO as resource 1. The shared
+    // SAFETY: Winresource installs the application ICO as resource 1. The shared
     // handle lives for the process, independently of the viewport's small icon.
+    // A null module name selects this executable, and hwnd is the caller's live
+    // top-level window.
     unsafe {
         let module = GetModuleHandleW(std::ptr::null());
         let icon = LoadIconW(module, std::ptr::without_provenance(1));

@@ -10,6 +10,7 @@ use flate2::{Compress, Compression, FlushCompress};
 use rand::rngs::OsRng;
 use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey, pkcs8::EncodePublicKey};
 
+use sha2::{Digest, Sha256};
 use crate::frame::{Codecs, Pixels};
 use crate::wire::{Inbound, ReadWire, Tunnel};
 use crate::{
@@ -36,6 +37,7 @@ fn accept(listener: TcpListener) -> TcpStream {
 
 fn native_options(port: u16) -> ConnectionOptions {
     ConnectionOptions {
+        pinned_server_key: None,
         host: "127.0.0.1".into(),
         port,
         auth: Authentication::MacAccount {
@@ -164,6 +166,7 @@ fn explicit_vnc_uses_challenge_and_requests_incremental_frames() {
         socket.write_all(&[3, 0, 0, 0, 0, 0, 0, 1, 0xe9]).unwrap();
     });
     let session = connect(ConnectionOptions {
+        pinned_server_key: None,
         host: "127.0.0.1".into(),
         port,
         auth: Authentication::VncPassword("fixture".into()),
@@ -507,4 +510,69 @@ fn lossless_decode_throughput() {
             );
         }
     }
+}
+
+#[test]
+fn a_changed_login_key_aborts_before_the_password_is_sent() {
+    let (listener, port) = fixture();
+    let server = thread::spawn(move || {
+        let mut socket = accept(listener);
+        socket.write_all(b"RFB 003.889\n").unwrap();
+        assert_eq!(&socket.array::<12>().unwrap(), b"RFB 003.889\n");
+        socket.write_all(&[2, 30, 33]).unwrap();
+        assert_eq!(
+            socket.array::<15>().unwrap(),
+            [33, 0, 0, 0, 10, 1, 0, b'R', b'S', b'A', b'1', 0, 0, 0, 0]
+        );
+        let private = RsaPrivateKey::new(&mut OsRng, 1024).unwrap();
+        let public = RsaPublicKey::from(&private).to_public_key_der().unwrap();
+        let der = public.as_bytes();
+        socket
+            .write_all(&((6 + der.len()) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&[2, 0, 0, 0]).unwrap();
+        socket.write_all(&(der.len() as u16).to_be_bytes()).unwrap();
+        socket.write_all(der).unwrap();
+        // Nothing may follow: the account and password stay on this side.
+        let mut trailing = Vec::new();
+        let _ = socket.read_to_end(&mut trailing);
+        assert!(trailing.is_empty(), "credentials were sent anyway");
+    });
+    let mut options = native_options(port);
+    options.pinned_server_key = Some([0; 32]);
+    assert!(matches!(connect(options), Err(Error::ServerKey(_))));
+    server.join().unwrap();
+}
+
+#[test]
+fn a_remembered_login_key_accepts_the_matching_mac() {
+    let (listener, port) = fixture();
+    let private = RsaPrivateKey::new(&mut OsRng, 1024).unwrap();
+    let public = RsaPublicKey::from(&private).to_public_key_der().unwrap();
+    let pin: [u8; 32] = Sha256::digest(public.as_bytes()).into();
+    let der = public.as_bytes().to_vec();
+    let server = thread::spawn(move || {
+        let mut socket = accept(listener);
+        socket.write_all(b"RFB 003.889\n").unwrap();
+        assert_eq!(&socket.array::<12>().unwrap(), b"RFB 003.889\n");
+        socket.write_all(&[2, 30, 33]).unwrap();
+        assert_eq!(
+            socket.array::<15>().unwrap(),
+            [33, 0, 0, 0, 10, 1, 0, b'R', b'S', b'A', b'1', 0, 0, 0, 0]
+        );
+        socket
+            .write_all(&((6 + der.len()) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&[2, 0, 0, 0]).unwrap();
+        socket.write_all(&(der.len() as u16).to_be_bytes()).unwrap();
+        socket.write_all(&der).unwrap();
+        // The credentials arrive encrypted for this key, so the pin matched.
+        let len = socket.u32().unwrap() as usize;
+        let blob = socket.read_bytes(len, 1024).unwrap();
+        assert_eq!(&blob[..8], &[1, 0, b'R', b'S', b'A', b'1', 0, 1]);
+    });
+    let mut options = native_options(port);
+    options.pinned_server_key = Some(pin);
+    assert!(!matches!(connect(options), Err(Error::ServerKey(_))));
+    server.join().unwrap();
 }

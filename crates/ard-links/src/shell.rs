@@ -22,6 +22,9 @@ use windows_future::IAsyncOperation;
 struct Apartment;
 impl Apartment {
     fn new() -> windows::core::Result<Self> {
+        // SAFETY: `RoInitialize` is the documented way to enter a WinRT
+        // apartment; the matching `RoUninitialize` runs in this type's `Drop`,
+        // so every worker thread balances its own initialization exactly once.
         unsafe {
             RoInitialize(RO_INIT_MULTITHREADED)?;
         }
@@ -30,6 +33,7 @@ impl Apartment {
 }
 impl Drop for Apartment {
     fn drop(&mut self) {
+        // SAFETY: pairs with the `RoInitialize` in `new`, on the same thread.
         unsafe { RoUninitialize() };
     }
 }
@@ -46,6 +50,9 @@ pub fn verify_user(hwnd: isize, message: &str) -> Result<(), String> {
             return Ok(false);
         }
         let verifier: IUserConsentVerifierInterop = factory::<UserConsentVerifier, _>()?;
+        // SAFETY: `verify_user` rejected a null handle, and the caller passes the
+        // live HWND of the initiating desktop window. The apartment above owns
+        // the WinRT objects this call touches.
         let request: IAsyncOperation<UserConsentVerificationResult> = unsafe {
             verifier
                 .RequestVerificationForWindowAsync(HWND(hwnd as *mut _), &HSTRING::from(message))?
@@ -77,6 +84,9 @@ pub fn create_named_shortcut(label: &str, profile: &str) -> io::Result<PathBuf> 
     // Shell APIs run in their own initialized apartment, also when called by a GUI STA.
     std::thread::spawn(move || -> io::Result<PathBuf> {
         let _apartment = Apartment::new().map_err(io::Error::other)?;
+        // SAFETY: the thread entered its own apartment above. `SHGetKnownFolderPath`
+        // returns a `CoTaskMemAlloc` string that is copied out and freed exactly
+        // once here; `CoCreateInstance` creates the in-process shell link object.
         unsafe {
             let desktop = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)
                 .map_err(io::Error::other)?;

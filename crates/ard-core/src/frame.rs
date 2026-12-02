@@ -255,8 +255,7 @@ impl Pixels {
                 if length == 0 || length > limit {
                     return Err(invalid("压缩图像大小不受支持。"));
                 }
-                codecs.compressed.resize(length, 0);
-                reader.read_exact(&mut codecs.compressed)?;
+                read_payload(reader, &mut codecs.compressed, length)?;
                 let started = Instant::now();
                 let area = rect.area();
                 let tiles =
@@ -569,7 +568,8 @@ fn read_bgrx(reader: &mut impl Read, output: &mut [u8]) -> io::Result<()> {
 fn expand_bgr(input: &[u8], output: &mut [u8]) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("ssse3") {
-        // `expand_bgr_ssse3` checks the length of each unaligned vector load.
+        // SAFETY: SSSE3 was detected above, and `expand_bgr_ssse3` bounds every
+        // unaligned load and store by the slice lengths it is given.
         unsafe { expand_bgr_ssse3(input, output) };
         return;
     }
@@ -599,7 +599,10 @@ unsafe fn expand_bgr_ssse3(input: &[u8], output: &mut [u8]) {
     let alpha = _mm_set1_epi32(i32::from_le_bytes([0, 0, 0, 255]));
     let groups = (input.len().saturating_sub(4) / 12).min(output.len() / 16);
     for i in 0..groups {
-        // The source has four extra bytes for the wide load. The destination is exactly 16 bytes.
+        // SAFETY: `groups` is capped so the 16-byte source load starting at
+        // `i * 12` stays inside `input` (which has four spare bytes) and the
+        // 16-byte store stays inside `output`. SSSE3 is this function's
+        // `target_feature` precondition.
         unsafe {
             let rgb = _mm_loadu_si128(input.as_ptr().add(i * 12).cast());
             let rgba = _mm_or_si128(_mm_shuffle_epi8(rgb, order), alpha);
@@ -641,6 +644,20 @@ fn run(reader: &mut impl Read, max: usize) -> io::Result<usize> {
     }
 }
 
+/// Read exactly `length` bytes into `buffer`, growing it in chunks. A server that
+/// announces a huge payload cannot make the client commit that much up front.
+fn read_payload(reader: &mut impl Read, buffer: &mut Vec<u8>, length: usize) -> io::Result<()> {
+    const CHUNK: usize = 64 * 1024;
+    buffer.clear();
+    while buffer.len() < length {
+        let start = buffer.len();
+        let want = (length - start).min(CHUNK);
+        buffer.resize(start + want, 0);
+        reader.read_exact(&mut buffer[start..])?;
+    }
+    Ok(())
+}
+
 pub(crate) struct Codecs {
     compressed: Vec<u8>,
     zrle: Inflate,
@@ -659,6 +676,14 @@ impl Codecs {
             stats: FrameDecodeStats::default(),
         }
     }
+
+    /// Release buffers sized for a larger framebuffer after a resize.
+    pub(crate) fn release_peak(&mut self) {
+        self.compressed = Vec::new();
+        self.zrle.release_peak();
+        self.zlib.release_peak();
+        self.reduced_color.release_peak();
+    }
 }
 
 pub(crate) struct Inflate {
@@ -674,6 +699,11 @@ impl Inflate {
             output: Vec::new(),
             written: 0,
         }
+    }
+
+    fn release_peak(&mut self) {
+        self.output = Vec::new();
+        self.written = 0;
     }
 
     pub(crate) fn output(&self) -> &[u8] {
@@ -750,5 +780,20 @@ mod tests {
             expand_bgr_scalar(&input, &mut expected);
             assert_eq!(actual, expected, "width {width}");
         }
+    }
+
+    #[test]
+    fn payload_reader_reuses_the_buffer_and_stops_short_reads() {
+        let mut buffer = vec![0xff; 4096];
+        read_payload(&mut &b"abcdefgh"[..], &mut buffer, 8).unwrap();
+        assert_eq!(buffer, b"abcdefgh");
+        assert!(read_payload(&mut &b"abc"[..], &mut buffer, 8).is_err());
+    }
+
+    #[test]
+    fn an_announced_payload_cannot_reserve_memory_before_it_arrives() {
+        let mut buffer = Vec::new();
+        assert!(read_payload(&mut &[][..], &mut buffer, 160 * 1024 * 1024).is_err());
+        assert!(buffer.capacity() <= 128 * 1024, "{}", buffer.capacity());
     }
 }

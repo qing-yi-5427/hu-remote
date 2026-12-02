@@ -4,9 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-sha2 = "0.10"
-tempfile = "3"
+serde.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 windows-sys = {version="0.61", features=["Win32_NetworkManagement_Dns","Win32_Foundation"]}
 windows = {version="0.61",features=["Security_Credentials_UI","Win32_System_WinRT","Win32_System_Com","Win32_UI_Shell"]}
 windows-future = "0.2"
+
+[lints]
+workspace = true

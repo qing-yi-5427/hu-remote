@@ -7,7 +7,7 @@ edition = "2024"
 qa = []
 
 [dependencies]
-aes = { version = "0.8", features = ["zeroize"] }
+aes.workspace = true
 arboard = { version = "3.6", default-features = false, features = ["image-data"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
 ard-links = { path = "../ard-links" }
@@ -18,8 +18,8 @@ futures-util = "0.3"
 hmac = "0.12"
 mime_guess = "2"
 rfd = "0.15"
-socket2 = "0.6"
-sha1 = "0.10"
+socket2.workspace = true
+sha1.workspace = true
 subtle = "2"
 tao = "0.37"
 tokio = { version = "1", features = ["rt-multi-thread","macros","net","io-util","time","sync","process"] }
@@ -35,8 +35,11 @@ mini-cuda = "=0.2.0"
 mini-nvcodec = "=0.2.0"
 openh264 = "0.9"
 openh264-sys2 = { version = "0.9", default-features = false }
-serde = {version="1", features=["derive"]}
+serde.workspace = true
 serde_json = "1"
-tempfile = "3"
+tempfile.workspace = true
 zeroize = {version="1",features=["derive"]}
 rust-embed = { version="8",features=["include-exclude","debug-embed"] }
+
+[lints]
+workspace = true

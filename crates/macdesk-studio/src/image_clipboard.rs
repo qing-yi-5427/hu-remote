@@ -24,10 +24,14 @@ static PNG_FORMAT: OnceLock<u32> = OnceLock::new();
 const DIBV5_HEADER_BYTES: usize = 124;
 
 fn sequence() -> u32 {
+    // SAFETY: GetClipboardSequenceNumber takes no arguments and only reads
+    // the clipboard's global counter; it is callable from any thread.
     unsafe { GetClipboardSequenceNumber() }
 }
 
 fn png_format() -> u32 {
+    // SAFETY: PNG_NAME is a NUL-terminated static UTF-16 string, and the
+    // call does not retain the pointer.
     *PNG_FORMAT.get_or_init(|| unsafe { RegisterClipboardFormatW(PNG_NAME.as_ptr()) })
 }
 
@@ -146,11 +150,15 @@ struct ClipboardMemory(HGLOBAL);
 
 impl ClipboardMemory {
     fn from_bytes(bytes: Vec<u8>) -> Result<Self, StatusCode> {
+        // SAFETY: GlobalAlloc has no pointer arguments; a null result is
+        // rejected below and a valid handle is freed by ClipboardMemory::drop.
         let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()) };
         if handle.is_null() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let memory = Self(handle);
+        // SAFETY: handle is the non-null movable allocation owned by memory;
+        // a null lock result is rejected below.
         let destination = unsafe { GlobalLock(handle) };
         if destination.is_null() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -166,6 +174,8 @@ impl ClipboardMemory {
     }
 
     fn publish(mut self, format: u32) -> Result<(), StatusCode> {
+        // SAFETY: self.0 is a live movable HGLOBAL owned by self, and the caller
+        // holds the clipboard open; ownership transfers only on success.
         if unsafe { SetClipboardData(format, self.0) }.is_null() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -178,6 +188,8 @@ impl ClipboardMemory {
 impl Drop for ClipboardMemory {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: self.0 is a non-null HGLOBAL still owned by self, because
+            // publish nulls it once Windows takes ownership. It is freed once.
             unsafe { GlobalFree(self.0) };
         }
     }

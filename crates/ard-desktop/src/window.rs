@@ -217,11 +217,15 @@ fn work_area(hwnd: isize) -> Option<Rect> {
     if hwnd == 0 {
         return None;
     }
+    // SAFETY: MonitorFromWindow takes the HWND by value and returns null for an
+    // invalid window; it has no pointer arguments.
     let monitor = unsafe { MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    // SAFETY: monitor is non-null here, and info is a local MONITORINFO with
+    // cbSize set that outlives the synchronous call.
     if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
         return None;
     }

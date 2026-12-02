@@ -10,6 +10,7 @@ use rsa::{
     Pkcs1v15Encrypt, RsaPublicKey, pkcs1::DecodeRsaPublicKey, pkcs8::DecodePublicKey,
     traits::PublicKeyParts,
 };
+use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::wire::{ReadWire, invalid};
@@ -21,6 +22,9 @@ pub(crate) struct Handshake {
     pub(crate) name: String,
     pub(crate) width: u16,
     pub(crate) height: u16,
+    /// SHA-256 of the RSA key that encrypted the account credentials, when the
+    /// server used RSA1. The DH path carries no server identity.
+    pub(crate) server_key: Option<[u8; 32]>,
 }
 
 fn rng(buffer: &mut [u8]) -> io::Result<()> {
@@ -28,6 +32,10 @@ fn rng(buffer: &mut [u8]) -> io::Result<()> {
 }
 
 fn credentials(username: &str, password: &str) -> io::Result<Zeroizing<[u8; 128]>> {
+    // 64-byte fixed fields, each NUL-terminated, so 63 bytes is the ceiling.
+    if username.len() > 63 || password.len() > 63 {
+        return Err(invalid("Mac 账户名或密码过长。"));
+    }
     let mut data = Zeroizing::new([0; 128]);
     rng(&mut *data)?;
     data[..username.len()].copy_from_slice(username.as_bytes());
@@ -89,7 +97,8 @@ fn ard_rsa(
     writer: &mut impl Write,
     username: &str,
     password: &str,
-) -> io::Result<Zeroizing<[u8; 16]>> {
+    pinned: Option<[u8; 32]>,
+) -> Result<(Zeroizing<[u8; 16]>, [u8; 32]), Error> {
     writer.write_all(&[33, 0, 0, 0, 10, 1, 0, b'R', b'S', b'A', b'1', 0, 0, 0, 0])?;
     let len = reader.u32()? as usize;
     let reply = reader.read_bytes(len, 8192)?;
@@ -98,14 +107,24 @@ fn ard_rsa(
     let _response = header.u16()?;
     let key_len = header.u16()? as usize;
     if key_len > header.len() {
-        return Err(invalid("Mac RSA 登录应答无效。"));
+        return Err(invalid("Mac RSA 登录应答无效。").into());
     }
     let der = &header[..key_len];
+    let fingerprint: [u8; 32] = Sha256::digest(der).into();
+    // Verify the key before anything under it leaves this side: an impostor that
+    // supplies its own key would otherwise hold the account and password.
+    if let Some(expected) = pinned
+        && expected != fingerprint
+    {
+        return Err(Error::ServerKey(
+            "这台 Mac 的登录密钥与上次保存的不一致。可能有人在冒充它，也可能 Mac 重装过系统；确认无误后，请重新信任已保存配置里的这台 Mac。",
+        ));
+    }
     let server = RsaPublicKey::from_pkcs1_der(der)
         .or_else(|_| RsaPublicKey::from_public_key_der(der))
         .map_err(|_| invalid("Mac RSA 登录密钥无效。"))?;
     if !(1024..=4096).contains(&server.n().bits()) {
-        return Err(invalid("Mac RSA 登录密钥长度不受支持。"));
+        return Err(invalid("Mac RSA 登录密钥长度不受支持。").into());
     }
     let mut key = Zeroizing::new([0; 16]);
     rng(&mut *key)?;
@@ -123,10 +142,10 @@ fn ard_rsa(
     writer.write_all(&blob)?;
     let size = reader.u32()? as usize;
     if size > 8192 {
-        return Err(invalid("Mac RSA 登录应答无效。"));
+        return Err(invalid("Mac RSA 登录应答无效。").into());
     }
     reader.skip(size)?;
-    Ok(key)
+    Ok((key, fingerprint))
 }
 
 fn vnc(reader: &mut impl Read, writer: &mut impl Write, password: &str) -> io::Result<()> {
@@ -186,6 +205,7 @@ pub(crate) fn handshake(
     writer: &mut impl Write,
     auth: &Authentication,
     display: DisplayMode,
+    pinned: Option<[u8; 32]>,
 ) -> Result<Handshake, Error> {
     let banner = reader.array::<12>()?;
     if !banner.starts_with(b"RFB 003.")
@@ -234,13 +254,14 @@ pub(crate) fn handshake(
         }
         reader.read_bytes(count as usize, 255)?
     };
-    let key = match auth {
+    let (key, server_key) = match auth {
         Authentication::MacAccount { username, password } if offered.contains(&33) => {
-            Some(ard_rsa(reader, writer, username, password)?)
+            let (key, fingerprint) = ard_rsa(reader, writer, username, password, pinned)?;
+            (Some(key), Some(fingerprint))
         }
         Authentication::MacAccount { username, password } if offered.contains(&30) => {
             writer.write_all(&[30])?;
-            Some(ard_dh(reader, writer, username, password)?)
+            (Some(ard_dh(reader, writer, username, password)?), None)
         }
         Authentication::MacAccount { .. } => {
             return Err(Error::Authentication("Mac 未提供受支持的账户登录方式。"));
@@ -250,7 +271,7 @@ pub(crate) fn handshake(
                 writer.write_all(&[2])?;
             }
             vnc(reader, writer, password)?;
-            None
+            (None, None)
         }
         Authentication::VncPassword(_) => {
             return Err(Error::Authentication("Mac 未启用 VNC 专用密码登录。"));
@@ -285,8 +306,22 @@ pub(crate) fn handshake(
     Ok(Handshake {
         native,
         key,
+        server_key,
         name: String::from_utf8_lossy(title).into_owned(),
         width,
         height,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_reject_overlong_fields_instead_of_panicking() {
+        assert!(credentials("user", "pass").is_ok());
+        assert!(credentials(&"u".repeat(63), &"p".repeat(63)).is_ok());
+        assert!(credentials(&"u".repeat(64), "pass").is_err());
+        assert!(credentials("user", &"p".repeat(64)).is_err());
+    }
 }

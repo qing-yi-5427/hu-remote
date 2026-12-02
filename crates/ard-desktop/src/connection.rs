@@ -179,7 +179,7 @@ impl Plan {
 
 pub enum Update {
     Attempting(String),
-    Connected(DesktopInfo, SessionControl),
+    Connected(DesktopInfo, SessionControl, Option<[u8; 32]>),
     Event(Event),
     Ended {
         reason: String,
@@ -277,7 +277,11 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
         }
     };
     drop(plan);
-    if !publish(Update::Connected(session.info, session.control.clone())) {
+    if !publish(Update::Connected(
+        session.info.clone(),
+        session.control.clone(),
+        session.server_key,
+    )) {
         session.control.disconnect();
         return;
     }
@@ -346,6 +350,7 @@ fn open(
         .then_some(plan.discovery_hint)
         .flatten();
     let options = ConnectionOptions {
+        pinned_server_key: plan.profile.pinned_server_key(),
         host,
         port,
         auth: plan.authentication(),

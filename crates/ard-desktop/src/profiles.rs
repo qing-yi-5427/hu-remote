@@ -121,6 +121,11 @@ pub struct Profile {
     pub ssh_user: String,
     pub ssh_identity: String,
     pub wake_mac: String,
+    /// SHA-256 of the RSA login key this Mac presented on the first trusted
+    /// connection, stored as `host:port#hex`. A pin recorded for another
+    /// address is ignored, so editing the address never locks a profile out.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pinned_server_key: String,
 }
 
 impl Default for Profile {
@@ -150,6 +155,7 @@ impl Default for Profile {
             ssh_user: String::new(),
             ssh_identity: String::new(),
             wake_mac: String::new(),
+            pinned_server_key: String::new(),
         }
     }
 }
@@ -176,6 +182,55 @@ impl Profile {
                     && self.ssh_user.trim() == original.ssh_user.trim()
                     && self.ssh_identity.trim() == original.ssh_identity.trim()))
     }
+
+    fn pin_endpoint(&self) -> String {
+        format!(
+            "{}:{}#",
+            self.host.trim().to_ascii_lowercase(),
+            self.port.trim()
+        )
+    }
+
+    /// The pin for the current address. `None` means this Mac is not trusted yet.
+    pub fn pinned_server_key(&self) -> Option<[u8; 32]> {
+        let hex = self
+            .pinned_server_key
+            .strip_prefix(self.pin_endpoint().as_str())?;
+        if hex.len() != 64 {
+            return None;
+        }
+        let mut key = [0u8; 32];
+        for (slot, pair) in key.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+            *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+        }
+        Some(key)
+    }
+
+    /// Remember the key this Mac authenticated with, so a later impersonation is
+    /// refused instead of silently accepting the account and password.
+    pub fn set_pinned_server_key(&mut self, key: Option<[u8; 32]>) {
+        self.pinned_server_key = match key {
+            Some(bytes) => {
+                let mut pin = self.pin_endpoint();
+                for byte in bytes {
+                    pin.push_str(&format!("{byte:02x}"));
+                }
+                pin
+            }
+            None => String::new(),
+        };
+    }
+}
+
+/// Record the login key of a saved profile without touching its other fields.
+pub fn pin_server_key(path: &Path, id: &str, pin: &str) -> io::Result<()> {
+    let _lock = lock_store(path)?;
+    let mut latest = load(path)?;
+    let Some(profile) = latest.iter_mut().find(|profile| profile.id == id) else {
+        return Ok(());
+    };
+    profile.pinned_server_key = pin.to_owned();
+    store(path, &latest)
 }
 
 pub fn new_id() -> String {
@@ -231,6 +286,8 @@ pub fn store(path: &Path, value: &(impl Serialize + ?Sized)) -> io::Result<()> {
         drop(file);
         let source = wide_path(&temporary);
         let destination = wide_path(path);
+        // SAFETY: both paths are NUL-terminated UTF-16 buffers that outlive the
+        // call, and MoveFileExW keeps neither pointer.
         let moved = unsafe {
             MoveFileExW(
                 source.as_ptr(),
@@ -263,10 +320,13 @@ fn target(id: &str) -> Vec<u16> {
 pub fn read_password(id: &str) -> io::Result<Zeroizing<String>> {
     let target = target(id);
     let mut credential = std::ptr::null_mut();
-    // CredReadW owns the returned credential and blob until CredFree.
+    // SAFETY: `target` is NUL-terminated and outlives the call; on success
+    // CredReadW stores a credential it owns until the CredFree below.
     if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: CredReadW succeeded, so `credential` points to a valid CREDENTIALW
+    // whose blob holds `CredentialBlobSize` bytes until CredFree.
     let result = unsafe {
         let credential_ref = &*credential;
         if credential_ref.CredentialBlobSize == 0 {
@@ -283,6 +343,8 @@ pub fn read_password(id: &str) -> io::Result<Zeroizing<String>> {
             result
         }
     };
+    // SAFETY: frees the credential CredReadW returned, exactly once; the blob
+    // borrowed above is no longer used.
     unsafe { CredFree(credential.cast()) };
     result
 }
@@ -306,6 +368,8 @@ pub fn save_password(id: &str, password: &str) -> io::Result<()> {
         UserName: username.as_mut_ptr(),
         ..Default::default()
     };
+    // SAFETY: every pointer in `credential` refers to a local buffer that lives
+    // until the call returns; CredWriteW copies them.
     if unsafe { CredWriteW(&credential, 0) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -314,6 +378,7 @@ pub fn save_password(id: &str, password: &str) -> io::Result<()> {
 
 pub fn delete_password(id: &str) -> io::Result<()> {
     let target = target(id);
+    // SAFETY: `target` is NUL-terminated and outlives the call.
     if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(1168) {
@@ -441,5 +506,23 @@ mod resolution_tests {
                 codec
             );
         }
+    }
+
+    #[test]
+    fn a_login_key_pin_belongs_to_the_address_it_was_recorded_for() {
+        let mut profile = Profile {
+            host: "Mini.local".into(),
+            ..Profile::default()
+        };
+        assert_eq!(profile.pinned_server_key(), None);
+        profile.set_pinned_server_key(Some([0xab; 32]));
+        assert_eq!(profile.pinned_server_key(), Some([0xab; 32]));
+        let stored: Profile =
+            serde_json::from_str(&serde_json::to_string(&profile).unwrap()).unwrap();
+        assert_eq!(stored.pinned_server_key(), Some([0xab; 32]));
+        profile.host = "other.local".into();
+        assert_eq!(profile.pinned_server_key(), None);
+        profile.set_pinned_server_key(None);
+        assert!(profile.pinned_server_key.is_empty());
     }
 }

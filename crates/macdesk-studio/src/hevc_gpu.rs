@@ -240,7 +240,7 @@ impl<R> RootState<R> {
     }
 }
 
-// DirectComposition documents that its objects are thread-safe. All visual
+// SAFETY: DirectComposition documents that its objects are thread-safe. All visual
 // edits, root replacement, and Commit are serialized by WindowSurface::state.
 // Each Presenter's D3D immediate context remains on its decoder thread.
 unsafe impl Send for WindowState {}
@@ -393,6 +393,8 @@ impl WindowSurface {
             let device: IDCompositionDevice =
                 unsafe { DCompositionCreateDevice(None::<&IDXGIDevice>) }
                     .map_err(|_| "DirectComposition unavailable")?;
+            // SAFETY: device is the live DirectComposition device created above,
+            // and Studio owns self.hwnd for the lifetime of this WindowSurface.
             let target =
                 unsafe { device.CreateTargetForHwnd(HWND(self.hwnd as *mut c_void), true) }
                     .map_err(|_| "DirectComposition window target")?;

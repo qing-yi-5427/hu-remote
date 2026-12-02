@@ -187,7 +187,7 @@ fn run(
     let mut fixed_window = fixed_defaults
         .filter(|_| {
             options.get("--autostart").is_some_and(|v| v == "1")
-                && !options.get("--session").is_some_and(|v| v == "share")
+                && options.get("--session").is_none_or(|v| v != "share")
                 && !options
                     .get("--consent")
                     .is_some_and(|v| v == "control" || v == "observe")
@@ -412,16 +412,17 @@ fn run(
                 "drag" => {
                     let _ = window.drag_window();
                 }
-                "fixed-window:reset" => {
-                    if fixed_window.take().is_some() {
-                        window.set_resizable(true);
-                        window.set_maximizable(true);
-                        window.set_min_inner_size(Some(window_size::MINIMUM));
-                        if window.fullscreen().is_none() {
-                            window.set_inner_size(initial_size);
-                        }
+                "fixed-window:reset" if fixed_window.take().is_some() => {
+                    window.set_resizable(true);
+                    window.set_maximizable(true);
+                    window.set_min_inner_size(Some(window_size::MINIMUM));
+                    if window.fullscreen().is_none() {
+                        window.set_inner_size(initial_size);
                     }
                 }
+                // Without a fixed window, reset is a no-op and must not reach
+                // the generic `fixed-window:` arm below.
+                "fixed-window:reset" => {}
                 request if request.starts_with("fixed-window:") => {
                     let requested = FixedWindow::parse(&request[13..]);
                     let applied = requested.is_some_and(|target| {

@@ -4,17 +4,21 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-aes = { version = "0.8", features = ["zeroize"] }
+aes.workspace = true
 des = "0.8"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 md-5 = "0.10"
 num-bigint = "0.4"
 rand = "0.8"
 rsa = "0.9"
-sha1 = "0.10"
-socket2 = "0.6"
+sha1.workspace = true
+sha2.workspace = true
+socket2.workspace = true
 subtle = "2"
-zeroize = "1"
+zeroize.workspace = true
 
 [dev-dependencies]
 miniz_oxide = "0.9"
+
+[lints]
+workspace = true

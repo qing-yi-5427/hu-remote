@@ -26,7 +26,7 @@ use std::{
 };
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
 use mini_cuda::{CUDA_MEMCPY2D_st, CUcontext, CUdevice, CUmemorytype, CUresult};
@@ -49,6 +49,9 @@ const MAX_PENDING: usize = 64;
 const NATIVE_DECODE_BATCH: usize = 4;
 const MAX_TIMESTAMP: f64 = (1_u64 << 53) as f64 - 1.0;
 const OUTPUT_HEADER: usize = 16;
+// Host pixel replies kept for reuse. With a one-message output queue, the
+// writer releases a reply at most two pictures later.
+const HOST_FRAMES: usize = 2;
 const SURFACES: usize = MAX_NUM_REGISTERED_DECODE_SURFACES as usize;
 type Report<T> = Result<T, &'static str>;
 
@@ -291,6 +294,7 @@ struct Flow {
     deferred_outputs: VecDeque<Delivery>,
     cold_gpu: gpu::ColdTrace,
     gpu_perf: gpu::PerfTrace,
+    host_frames: [Option<Bytes>; HOST_FRAMES],
 }
 
 impl Flow {
@@ -350,8 +354,8 @@ impl Flow {
             right: geometry.coded_width as i16,
             bottom: geometry.coded_height as i16,
         };
-        // SAFETY: The current CUDA context is held by the relay worker.
         check(
+            // SAFETY: The current CUDA context is held by the relay worker.
             unsafe { (self.driver.create_decoder)(&mut self.decoder, &mut request) },
             "NVDEC decoder creation",
         )?;
@@ -382,9 +386,9 @@ impl Flow {
             let consume = outputs_before_reuse(&self.deferred_outputs, picture.CurrPicIdx);
             self.flush_outputs(consume)?;
         }
-        // SAFETY: The SDK parser owns picture and its bitstream until this
-        // synchronous callback returns; the same worker owns the decoder.
         check(
+            // SAFETY: The SDK parser owns picture and its bitstream until this
+            // synchronous callback returns; the same worker owns the decoder.
             self.gpu_perf.time(Phase::NvdecDecode, || unsafe {
                 (self.driver.decode)(self.decoder, picture)
             }),
@@ -481,10 +485,11 @@ impl Flow {
         let pixels = 3 * width * height;
         let lease = self.shared.as_ref().and_then(|shared| shared.acquire());
         let length = OUTPUT_HEADER + if lease.is_some() { 8 } else { pixels };
-        let mut reply = Vec::new();
-        reply
-            .try_reserve_exact(length)
-            .map_err(|_| "NVDEC frame allocation")?;
+        let mut reply = if lease.is_some() {
+            BytesMut::with_capacity(length)
+        } else {
+            self.host_frame(length)?
+        };
         reply.extend_from_slice(&header);
         let target = if let Some(lease) = lease {
             reply.extend_from_slice(&lease.index.to_be_bytes());
@@ -518,7 +523,45 @@ impl Flow {
             // the three planes in the reserved spare capacity.
             unsafe { reply.set_len(length) };
         }
-        self.send(Message::Binary(reply.into()))
+        let reply = reply.freeze();
+        if lease.is_none() {
+            // Keep a handle so the allocation returns once the writer drops it.
+            if let Some(slot) = self.host_frames.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(reply.clone());
+            }
+        }
+        self.send(Message::Binary(reply))
+    }
+
+    /// Returns an empty buffer of at least `length` bytes, reusing a sent
+    /// host picture the writer has released. Steady geometry allocates nothing.
+    fn host_frame(&mut self, length: usize) -> Report<BytesMut> {
+        for slot in &mut self.host_frames {
+            let Some(frame) = slot.take() else { continue };
+            match frame.try_into_mut() {
+                Ok(mut buffer) if buffer.capacity() >= length => {
+                    buffer.clear();
+                    return Ok(buffer);
+                }
+                // Too small for this geometry; free it.
+                Ok(_) => {}
+                Err(frame) => *slot = Some(frame),
+            }
+        }
+        // Every retained picture is still queued or being written. Forget
+        // the oldest handle; the writer frees it after sending.
+        if self.host_frames.iter().all(Option::is_some) {
+            self.host_frames[0] = self.host_frames[1].take();
+        }
+        let mut reply = Vec::new();
+        reply
+            .try_reserve_exact(length)
+            .map_err(|_| "NVDEC frame allocation")?;
+        let mut reply = BytesMut::from(Bytes::from(reply));
+        // Share the allocation once; later freeze/reclaim cycles then only
+        // adjust its reference count instead of allocating bookkeeping.
+        drop(reply.split());
+        Ok(reply)
     }
 
     fn read_surface(
@@ -533,9 +576,9 @@ impl Flow {
         let mut params: CUVIDPROCPARAMS = unsafe { std::mem::zeroed() };
         params.progressive_frame = 1;
         let (mut device, mut pitch) = (0, 0);
-        // SAFETY: The display callback owns this valid surface index until
-        // unmap. The pointers remain alive for the synchronous map call.
         check(
+            // SAFETY: The display callback owns this valid surface index until
+            // unmap. The pointers remain alive for the synchronous map call.
             perf.time(Phase::NvdecMap, || unsafe {
                 (driver.map)(decoder, index, &mut device, &mut pitch, &mut params)
             }),
@@ -546,6 +589,8 @@ impl Flow {
             // synchronized decode completion before we query its result.
             let mut status: CUVIDGETDECODESTATUS = unsafe { std::mem::zeroed() };
             check(
+                // SAFETY: The surface stays mapped until the unmap below, and
+                // status outlives the synchronous query.
                 perf.time(Phase::NvdecStatus, || unsafe {
                     (driver.status)(decoder, index, &mut status)
                 }),
@@ -712,6 +757,7 @@ impl Decoder {
                 deferred_outputs: VecDeque::new(),
                 cold_gpu,
                 gpu_perf: gpu::PerfTrace::new(native),
+                host_frames: [const { None }; HOST_FRAMES],
             }),
             context,
         };
@@ -724,9 +770,9 @@ impl Decoder {
         params.pfnSequenceCallback = Some(sequence);
         params.pfnDecodePicture = Some(decode);
         params.pfnDisplayPicture = Some(display);
-        // SAFETY: One parser on this thread uses the stable boxed callbacks;
-        // the parser is destroyed before its callbacks or context.
         check(
+            // SAFETY: One parser on this thread uses the stable boxed callbacks;
+            // the parser is destroyed before its callbacks or context.
             unsafe { (this.context.driver.create_parser)(&mut this.parser, &mut params) },
             "NVDEC parser creation",
         )

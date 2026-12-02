@@ -11,7 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use rust_embed::RustEmbed;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -501,6 +501,8 @@ async fn relay_media(
     let relay = async {
         let mut ports = [5900u16, 5901];
         let mut srtp = MediaReceiver::default();
+        // Written batches release their buffer, so later batches reuse it.
+        let mut batch = BytesMut::new();
         loop {
             tokio::select! {
                 biased;
@@ -523,8 +525,8 @@ async fn relay_media(
                             ready[1..].copy_from_slice(&epoch.to_be_bytes());
                             sink.send(Message::Binary(Bytes::copy_from_slice(&ready))).await.map_err(io::Error::other)?;
                         }
-                        Some(Ok(Message::Binary(b))) if native && b.first() == Some(&srtp::COMMIT) => {
-                            if !srtp.commit(&b) { return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid media stream switch")); }
+                        Some(Ok(Message::Binary(b))) if native && b.first() == Some(&srtp::COMMIT) && !srtp.commit(&b) => {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid media stream switch"));
                         }
                         None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
                         _ => ()
@@ -532,7 +534,6 @@ async fn relay_media(
                 }
                 first = packets.recv() => {
                     let Some(first) = first else { break; };
-                    let mut batch = BytesMut::new();
                     for mut packet in std::iter::once(first).chain(std::iter::from_fn(|| packets.try_recv().ok())).take(64) {
                         if !native {
                             sink.feed(Message::Binary(packet.freeze())).await.map_err(io::Error::other)?;
@@ -544,7 +545,10 @@ async fn relay_media(
                                 batch[1..5].copy_from_slice(&srtp.rejected().to_be_bytes());
                                 sink.feed(Message::Binary(batch.split().freeze())).await.map_err(io::Error::other)?;
                             }
-                            if batch.is_empty() { batch.extend_from_slice(&[srtp::BATCH, 0, 0, 0, 0]); }
+                            if batch.is_empty() {
+                                batch.reserve(65_536);
+                                batch.extend_from_slice(&[srtp::BATCH, 0, 0, 0, 0]);
+                            }
                             batch.extend_from_slice(&epoch.to_be_bytes());
                             batch.extend_from_slice(&[channel]);
                             batch.extend_from_slice(&(length as u16).to_be_bytes());
@@ -553,7 +557,7 @@ async fn relay_media(
                     }
                     if !batch.is_empty() {
                         batch[1..5].copy_from_slice(&srtp.rejected().to_be_bytes());
-                        sink.feed(Message::Binary(batch.freeze())).await.map_err(io::Error::other)?;
+                        sink.feed(Message::Binary(batch.split().freeze())).await.map_err(io::Error::other)?;
                     }
                     sink.flush().await.map_err(io::Error::other)?;
                 }
@@ -570,17 +574,20 @@ async fn capture_packets(
     mac: IpAddr,
     sender: tokio::sync::mpsc::Sender<BytesMut>,
 ) -> io::Result<()> {
-    let mut packet = vec![0; 65536];
-    packet[0] = index;
+    // Datagrams land in place in a shared arena and are split off, so a
+    // packet costs neither its own allocation nor a copy.
+    let mut arena = BytesMut::with_capacity(4 * 65536);
     loop {
-        let (len, addr) = socket.recv_from(&mut packet[1..]).await?;
-        if len > 0
-            && addr.ip() == mac
-            && sender
-                .send(BytesMut::from(&packet[..1 + len]))
-                .await
-                .is_err()
-        {
+        arena.reserve(65536);
+        arena.extend_from_slice(&[index]);
+        let (len, addr) = socket
+            .recv_buf_from(&mut (&mut arena).limit(65535))
+            .await?;
+        if len == 0 || addr.ip() != mac {
+            arena.clear();
+            continue;
+        }
+        if sender.send(arena.split()).await.is_err() {
             return Ok(());
         }
     }

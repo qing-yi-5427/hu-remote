@@ -84,14 +84,7 @@ impl RemoteInput {
         options: &InputOptions,
         clipboard: &mut Clipboard,
     ) {
-        let (events, current_mods, focused, hover) = ctx.input(|input| {
-            (
-                input.raw.events.clone(),
-                input.modifiers,
-                input.focused,
-                input.pointer.hover_pos(),
-            )
-        });
+        let (current_mods, focused) = ctx.input(|input| (input.modifiers, input.focused));
         if !focused || options.read_only || options.blocked {
             self.release(control, options.mac_shortcuts);
             return;
@@ -99,166 +92,180 @@ impl RemoteInput {
         let mut pointer_motion = None;
         let mut ignore_text = None;
         let mut pointer = None;
-        // Collapse sequential motion without moving a press, release, or wheel event out of order.
-        for (index, event) in events.iter().enumerate() {
-            if let Event::PointerMoved(pos) = event {
-                pointer = Some(*pos);
-                if screen.contains(*pos) || self.buttons != 0 {
-                    pointer_motion = Some(screen.map(*pos));
-                }
-                continue;
-            }
-            if let Some(position) = pointer_motion.take() {
-                self.set_pointer(control, position, false);
-            }
-            match event {
-                Event::PointerButton {
-                    pos,
-                    button,
-                    pressed,
-                    modifiers,
-                } => {
+        let mut repaint_after = None;
+        // 事件在 InputState 的借用期内直接遍历，不再每帧克隆整份 raw 事件列表。
+        // 需要 ctx 的动作（请求重绘）留到借用结束之后，避免在 ctx.input 内部再锁一次 Context。
+        ctx.input(|input| {
+            let hover = input.pointer.hover_pos();
+            // Collapse sequential motion without moving a press, release, or wheel event out of order.
+            for (index, event) in input.raw.events.iter().enumerate() {
+                if let Event::PointerMoved(pos) = event {
                     pointer = Some(*pos);
-                    let bit = match button {
-                        PointerButton::Primary => 1,
-                        PointerButton::Middle => 2,
-                        PointerButton::Secondary => 4,
-                        PointerButton::Extra1 => 128,
-                        PointerButton::Extra2 => 0,
-                    };
-                    if *pressed && screen.contains(*pos) {
-                        self.captured = true;
-                        self.modifiers(control, *modifiers, options.mac_shortcuts);
-                        self.buttons |= bit;
-                        self.set_pointer(control, screen.map(*pos), true);
-                    } else if !pressed && self.buttons & bit != 0 {
-                        self.buttons &= !bit;
-                        self.set_pointer(control, screen.map(*pos), true);
-                    } else if *pressed && !screen.contains(*pos) {
-                        self.release(control, options.mac_shortcuts);
+                    if screen.contains(*pos) || self.buttons != 0 {
+                        pointer_motion = Some(screen.map(*pos));
                     }
+                    continue;
                 }
-                Event::MouseWheel {
-                    unit,
-                    delta,
-                    modifiers,
-                } => {
-                    if let Some(pos) = pointer.or(hover).filter(|&pos| screen.contains(pos)) {
-                        self.modifiers(control, *modifiers, options.mac_shortcuts);
-                        let multiplier = match unit {
-                            egui::MouseWheelUnit::Point => 1.0 / 24.0,
-                            egui::MouseWheelUnit::Line => 1.0,
-                            egui::MouseWheelUnit::Page => 6.0,
+                if let Some(position) = pointer_motion.take() {
+                    self.set_pointer(control, position, false);
+                }
+                match event {
+                    Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers,
+                    } => {
+                        pointer = Some(*pos);
+                        let bit = match button {
+                            PointerButton::Primary => 1,
+                            PointerButton::Middle => 2,
+                            PointerButton::Secondary => 4,
+                            PointerButton::Extra1 => 128,
+                            PointerButton::Extra2 => 0,
                         };
-                        self.scroll += *delta * multiplier;
-                        let x = self.scroll.x.trunc().clamp(-48.0, 48.0) as i16;
-                        let y = self.scroll.y.trunc().clamp(-48.0, 48.0) as i16;
-                        self.scroll = Vec2::new(self.scroll.x.fract(), self.scroll.y.fract());
-                        if x != 0 || y != 0 {
-                            let (px, py) = screen.map(pos);
-                            let _ = control.scroll(px, py, x, y);
+                        if *pressed && screen.contains(*pos) {
+                            self.captured = true;
+                            self.modifiers(control, *modifiers, options.mac_shortcuts);
+                            self.buttons |= bit;
+                            self.set_pointer(control, screen.map(*pos), true);
+                        } else if !pressed && self.buttons & bit != 0 {
+                            self.buttons &= !bit;
+                            self.set_pointer(control, screen.map(*pos), true);
+                        } else if *pressed && !screen.contains(*pos) {
+                            self.release(control, options.mac_shortcuts);
                         }
                     }
-                }
-                Event::Key {
-                    key,
-                    physical_key,
-                    pressed,
-                    modifiers,
-                    ..
-                } if self.captured => {
-                    if (*key == Key::F11 || (*key == Key::F10 && options.fullscreen))
-                        && modifiers.is_none()
-                    {
-                        continue;
-                    }
-                    self.modifiers(control, *modifiers, options.mac_shortcuts);
-                    let identity = physical_key.unwrap_or(*key);
-                    if *pressed {
-                        let following_text = events.get(index + 1).and_then(|event| match event {
-                            Event::Text(text) => Some(text.as_str()),
-                            _ => None,
-                        });
-                        let single_symbol = following_text.and_then(|text| {
-                            let mut chars = text.chars();
-                            match (chars.next(), chars.next()) {
-                                (Some(ch), None) if !ch.is_control() => Some(ch),
-                                _ => None,
+                    Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                    } => {
+                        if let Some(pos) = pointer.or(hover).filter(|&pos| screen.contains(pos)) {
+                            self.modifiers(control, *modifiers, options.mac_shortcuts);
+                            let multiplier = match unit {
+                                egui::MouseWheelUnit::Point => 1.0 / 24.0,
+                                egui::MouseWheelUnit::Line => 1.0,
+                                egui::MouseWheelUnit::Page => 6.0,
+                            };
+                            self.scroll += *delta * multiplier;
+                            let x = self.scroll.x.trunc().clamp(-48.0, 48.0) as i16;
+                            let y = self.scroll.y.trunc().clamp(-48.0, 48.0) as i16;
+                            self.scroll = Vec2::new(self.scroll.x.fract(), self.scroll.y.fract());
+                            if x != 0 || y != 0 {
+                                let (px, py) = screen.map(pos);
+                                let _ = control.scroll(px, py, x, y);
                             }
-                        });
-                        if single_symbol.is_some() {
-                            ignore_text = Some(index + 1);
                         }
-                        let symbol = match following_text {
-                            Some(_) => single_symbol.map(unicode),
-                            None => keysym(*key, modifiers.shift),
-                        };
-                        if let Some(symbol) = symbol {
-                            if let Some(previous) = self
-                                .pressed
-                                .insert(identity, symbol)
-                                .filter(|&previous| previous != symbol)
+                    }
+                    Event::Key {
+                        key,
+                        physical_key,
+                        pressed,
+                        modifiers,
+                        ..
+                    } if self.captured => {
+                        if (*key == Key::F11 || (*key == Key::F10 && options.fullscreen))
+                            && modifiers.is_none()
+                        {
+                            continue;
+                        }
+                        self.modifiers(control, *modifiers, options.mac_shortcuts);
+                        let identity = physical_key.unwrap_or(*key);
+                        if *pressed {
+                            let following_text =
+                                input.raw.events.get(index + 1).and_then(|event| match event {
+                                    Event::Text(text) => Some(text.as_str()),
+                                    _ => None,
+                                });
+                            let single_symbol = following_text.and_then(|text| {
+                                let mut chars = text.chars();
+                                match (chars.next(), chars.next()) {
+                                    (Some(ch), None) if !ch.is_control() => Some(ch),
+                                    _ => None,
+                                }
+                            });
+                            if single_symbol.is_some() {
+                                ignore_text = Some(index + 1);
+                            }
+                            let symbol = match following_text {
+                                Some(_) => single_symbol.map(unicode),
+                                None => keysym(*key, modifiers.shift),
+                            };
+                            if let Some(symbol) = symbol {
+                                if let Some(previous) = self
+                                    .pressed
+                                    .insert(identity, symbol)
+                                    .filter(|&previous| previous != symbol)
+                                {
+                                    let _ = control.key(previous, false);
+                                }
+                                let _ = control.key(symbol, true);
+                            }
+                        } else {
+                            if let Some(symbol) = self.pressed.remove(&identity) {
+                                let _ = control.key(symbol, false);
+                            } else if *key == Key::V
+                                && modifiers.ctrl
+                                && !self.paste_pending_release
                             {
-                                let _ = control.key(previous, false);
+                                // The desktop integration omits Paste when Windows has no text.
+                                tap(control, u32::from(b'v'));
                             }
-                            let _ = control.key(symbol, true);
-                        }
-                    } else {
-                        if let Some(symbol) = self.pressed.remove(&identity) {
-                            let _ = control.key(symbol, false);
-                        } else if *key == Key::V && modifiers.ctrl && !self.paste_pending_release {
-                            // The desktop integration omits Paste when Windows has no text.
-                            tap(control, u32::from(b'v'));
-                        }
-                        if *key == Key::V {
-                            self.paste_pending_release = false;
+                            if *key == Key::V {
+                                self.paste_pending_release = false;
+                            }
                         }
                     }
-                }
-                Event::Text(text) if self.captured && ignore_text != Some(index) => {
-                    let _ = control.type_text(text);
-                }
-                Event::Ime(egui::ImeEvent::Commit(text)) if self.captured => {
-                    let _ = control.type_text(text);
-                }
-                Event::Copy | Event::Cut | Event::Paste(_) if self.captured => {
-                    self.modifiers(control, current_mods, options.mac_shortcuts);
-                    let symbol = match event {
-                        Event::Copy => b'c',
-                        Event::Cut => b'x',
-                        _ => b'v',
-                    };
-                    if symbol == b'v' {
-                        self.paste_pending_release = true;
-                        if options.sync_clipboard && options.mac_shortcuts {
-                            clipboard.paste(control);
+                    Event::Text(text) if self.captured && ignore_text != Some(index) => {
+                        let _ = control.type_text(text);
+                    }
+                    Event::Ime(egui::ImeEvent::Commit(text)) if self.captured => {
+                        let _ = control.type_text(text);
+                    }
+                    Event::Copy | Event::Cut | Event::Paste(_) if self.captured => {
+                        self.modifiers(control, current_mods, options.mac_shortcuts);
+                        let symbol = match event {
+                            Event::Copy => b'c',
+                            Event::Cut => b'x',
+                            _ => b'v',
+                        };
+                        if symbol == b'v' {
+                            self.paste_pending_release = true;
+                            if options.sync_clipboard && options.mac_shortcuts {
+                                clipboard.paste(control);
+                            }
+                        }
+                        let modifier = if options.mac_shortcuts {
+                            COMMAND
+                        } else {
+                            CONTROL
+                        };
+                        let temporary = !self.mods.ctrl;
+                        if temporary {
+                            let _ = control.key(modifier, true);
+                        }
+                        tap(control, u32::from(symbol));
+                        if temporary {
+                            let _ = control.key(modifier, false);
+                        }
+                        if symbol != b'v'
+                            && options.sync_clipboard
+                            && options.mac_shortcuts
+                            && !current_mods.alt
+                            && !current_mods.shift
+                            && let Some(delay) = clipboard.copied_on_mac(control)
+                        {
+                            repaint_after = Some(delay);
                         }
                     }
-                    let modifier = if options.mac_shortcuts {
-                        COMMAND
-                    } else {
-                        CONTROL
-                    };
-                    let temporary = !self.mods.ctrl;
-                    if temporary {
-                        let _ = control.key(modifier, true);
-                    }
-                    tap(control, u32::from(symbol));
-                    if temporary {
-                        let _ = control.key(modifier, false);
-                    }
-                    if symbol != b'v'
-                        && options.sync_clipboard
-                        && options.mac_shortcuts
-                        && !current_mods.alt
-                        && !current_mods.shift
-                    {
-                        clipboard.copied_on_mac(ctx, control);
-                    }
+                    Event::WindowFocused(false) => self.release(control, options.mac_shortcuts),
+                    _ => {}
                 }
-                Event::WindowFocused(false) => self.release(control, options.mac_shortcuts),
-                _ => {}
             }
+        });
+        if let Some(delay) = repaint_after {
+            ctx.request_repaint_after(delay);
         }
         if let Some(position) = pointer_motion {
             self.set_pointer(control, position, false);

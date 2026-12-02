@@ -10,6 +10,10 @@ use zeroize::Zeroizing;
 const LOCAL_POLL: Duration = Duration::from_millis(200);
 const REMOTE_POLL: Duration = Duration::from_millis(1500);
 const NON_TEXT_POLL: Duration = Duration::from_secs(5);
+/// 最近这段时间内有剪贴板活动时保持快速换取。
+const REMOTE_ACTIVE_WINDOW: Duration = Duration::from_secs(20);
+/// 确认过同步后再空闲时的换取间隔：不再每 1.5s 往返一次。
+const REMOTE_IDLE_POLL: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(1300);
 const RETRY_WINDOW: Duration = Duration::from_secs(2);
 
@@ -202,6 +206,8 @@ pub struct Clipboard {
     state: State,
     next_work: Instant,
     next_remote: Instant,
+    /// 最近一次本地或远端剪贴板活动的时间，用来决定远端换取的间隔。
+    last_activity: Option<Instant>,
 }
 
 impl Clipboard {
@@ -212,6 +218,7 @@ impl Clipboard {
             state: State::new(),
             next_work: now,
             next_remote: now,
+            last_activity: None,
         }
     }
 
@@ -227,14 +234,18 @@ impl Clipboard {
         };
         if self.state.update(enabled, focused, sequence) {
             let _ = control.set_clipboard_notifications(self.state.active);
-            self.next_work = Instant::now();
-            self.next_remote = self.next_work;
+            let now = Instant::now();
+            self.next_work = now;
+            self.next_remote = now;
+            self.note_activity(now);
         }
     }
 
     pub fn changed(&mut self) {
         if self.state.active {
-            self.next_remote = Instant::now();
+            let now = Instant::now();
+            self.next_remote = now;
+            self.note_activity(now);
         }
     }
 
@@ -244,10 +255,14 @@ impl Clipboard {
         text: Option<String>,
     ) -> Option<&'static str> {
         let now = Instant::now();
+        self.note_activity(now);
         if text.is_none() {
             self.next_remote = now + NON_TEXT_POLL;
-        } else if self.next_remote > now + REMOTE_POLL {
-            self.next_remote = now + REMOTE_POLL;
+        } else {
+            let interval = self.remote_interval(now);
+            if self.next_remote > now + interval {
+                self.next_remote = now + interval;
+            }
         }
         let sequence = if self.state.active {
             raw::seq_num()
@@ -262,16 +277,20 @@ impl Clipboard {
         )
     }
 
-    pub fn copied_on_mac(&mut self, ctx: &egui::Context, control: &SessionControl) {
+    /// 记录「在 Mac 上复制」，返回需要延迟重绘的时长（None 表示不需要重绘）。
+    pub fn copied_on_mac(&mut self, control: &SessionControl) -> Option<Duration> {
         if !self.state.active {
-            return;
+            return None;
         }
         let delay = Duration::from_millis(220);
-        self.state.mac_copy(raw::seq_num(), Instant::now() + delay);
+        let now = Instant::now();
+        self.state.mac_copy(raw::seq_num(), now + delay);
+        self.note_activity(now);
         if control.supports_clipboard_requests() {
-            ctx.request_repaint_after(delay);
+            Some(delay)
         } else {
-            self.state.deliberate = Some((RequestKind::Copy, Instant::now() + RETRY_WINDOW));
+            self.state.deliberate = Some((RequestKind::Copy, now + RETRY_WINDOW));
+            None
         }
     }
 
@@ -287,7 +306,9 @@ impl Clipboard {
             return Err("VNC 模式会接收远端主动发送的文本。");
         }
         self.state.invalidate_receive();
-        self.state.deliberate = Some((RequestKind::Manual, Instant::now()));
+        let now = Instant::now();
+        self.state.deliberate = Some((RequestKind::Manual, now));
+        self.note_activity(now);
         ctx.request_repaint();
         Ok(())
     }
@@ -323,6 +344,7 @@ impl Clipboard {
         match control.clipboard(&text) {
             Ok(()) => {
                 self.state.local_handled(sequence, Some(fingerprint));
+                self.note_activity(Instant::now());
                 Ok(())
             }
             Err(error) => {
@@ -353,6 +375,7 @@ impl Clipboard {
                     notice = Some("Windows 剪贴板已更新，保留了新内容。");
                 }
                 self.state.invalidate_receive();
+                self.note_activity(now);
                 let _ = self.send(control, false);
             } else if self.state.seen_windows.is_none() {
                 self.state.seen_windows = sequence;
@@ -384,7 +407,7 @@ impl Clipboard {
             };
             if let Some(kind) = kind {
                 self.state.deliberate = None;
-                self.next_remote = now + REMOTE_POLL;
+                self.next_remote = now + self.remote_interval(now);
                 if control.request_clipboard().is_ok() {
                     self.state.begin_request(kind, raw::seq_num(), now);
                 }
@@ -405,6 +428,23 @@ impl Clipboard {
         }
         ctx.request_repaint_after(next.saturating_duration_since(now));
         notice
+    }
+
+    /// 记录一次剪贴板活动，把远端换取间隔切回快速档。
+    fn note_activity(&mut self, now: Instant) {
+        self.last_activity = Some(now);
+    }
+
+    /// 远端换取间隔：最近一段时间内有活动时快速换取，空闲后退避。
+    fn remote_interval(&self, now: Instant) -> Duration {
+        if self
+            .last_activity
+            .is_some_and(|at| now.saturating_duration_since(at) < REMOTE_ACTIVE_WINDOW)
+        {
+            REMOTE_POLL
+        } else {
+            REMOTE_IDLE_POLL
+        }
     }
 
     fn apply_incoming(&mut self, now: Instant) -> Option<&'static str> {

@@ -20,6 +20,8 @@ unsafe extern "system" {
 
 fn system_powershell() -> io::Result<PathBuf> {
     let mut buffer = [0; 260];
+    // SAFETY: GetSystemDirectoryW writes at most buffer.len() UTF-16 units into
+    // the local buffer and does not retain the pointer.
     let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
     if length == 0 {
         return Err(io::Error::last_os_error());

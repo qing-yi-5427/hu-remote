@@ -1,7 +1,7 @@
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read};
-use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::thread;
@@ -72,6 +72,35 @@ pub struct Session {
     pub info: DesktopInfo,
     pub events: mpsc::Receiver<Event>,
     pub control: SessionControl,
+    /// SHA-256 of the RSA login key this Mac presented, when it used RSA1.
+    pub server_key: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecvError {
+    /// No event arrived within the timeout.
+    Timeout,
+    /// The session ended without a recorded reason.
+    Closed,
+}
+
+impl Session {
+    /// Receive the next event, draining events that did not fit in the bounded
+    /// channel first. A closed channel reports the reason recorded by `stop`
+    /// instead of a generic text.
+    pub fn recv_event(&self, timeout: Duration) -> Result<Event, RecvError> {
+        if let Some(event) = self.control.take_overflow() {
+            return Ok(event);
+        }
+        match self.events.recv_timeout(timeout) {
+            Ok(event) => Ok(event),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(RecvError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => match self.control.close_reason() {
+                Some(reason) => Ok(Event::Disconnected(reason)),
+                None => Err(RecvError::Closed),
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -104,6 +133,20 @@ impl SessionControl {
 
     pub fn take_frame(&self) -> Option<Frame> {
         self.shared.take_frame()
+    }
+
+    /// True while an undelivered frame waits in the mailbox. Callers that repaint
+    /// on this signal never miss a frame whose notification was dropped.
+    pub fn has_pending_frame(&self) -> bool {
+        self.shared.frame.lock().unwrap().latest.is_some()
+    }
+
+    fn take_overflow(&self) -> Option<Event> {
+        self.shared.take_overflow()
+    }
+
+    fn close_reason(&self) -> Option<String> {
+        self.shared.close_reason.lock().unwrap().clone()
     }
 
     /// Return the unmodified frame to the same session after uploading its damaged regions.
@@ -220,8 +263,23 @@ pub(crate) struct Shared {
     snapshot_micros: AtomicU64,
     framebuffer: Mutex<FrameDecodeStats>,
     events: Mutex<Option<mpsc::SyncSender<Event>>>,
+    overflow: Mutex<VecDeque<Event>>,
+    close_reason: Mutex<Option<String>>,
 }
 
+/// Events a user can notice are parked here when the bounded channel is full.
+const EVENT_OVERFLOW_LIMIT: usize = 32;
+/// Pending inputs before the session treats the queue as stuck.
+const PENDING_LIMIT: usize = 512;
+/// Pending clipboard updates before the session treats the queue as stuck.
+const CLIPBOARD_LIMIT: usize = 4;
+/// Per-axis cap for one coalesced scroll report.
+const COALESCED_SCROLL: i16 = 48;
+
+/// Pointers and scrolls supersede themselves, so the newest one carries the intent.
+fn is_supersedable(input: &Input) -> bool {
+    matches!(input, Input::Pointer { .. } | Input::Scroll { .. })
+}
 #[derive(Default)]
 struct Mailbox {
     latest: Option<Frame>,
@@ -272,50 +330,46 @@ impl Mailbox {
             latest.generation = generation;
             return Ok(true);
         }
-        match events.try_send(Event::FrameReady) {
-            Ok(()) => {
-                let frame = if let Some(mut frame) = self.recycled.take() {
-                    let same_size = (frame.width, frame.height) == size;
-                    let history = self
-                        .journal
-                        .front()
-                        .is_some_and(|(first, _)| frame.generation + 1 >= *first);
-                    if same_size && history && frame.bgra.len() == pixels.data.len() {
-                        let mut buffer_damage = Vec::new();
-                        for (_, changes) in
-                            self.journal.iter().filter(|(id, _)| *id > frame.generation)
-                        {
-                            for rect in changes {
-                                add_damage(&mut buffer_damage, *rect);
-                            }
-                        }
-                        for rect in buffer_damage {
-                            pixels.copy_damage_to(&mut frame.bgra, rect);
-                        }
-                    } else {
-                        frame.bgra.clone_from(&pixels.data);
+        // Store the frame even when the bounded channel rejects the notification:
+        // a dropped `FrameReady` may delay the upload but must never lose a frame.
+        let notified = events.try_send(Event::FrameReady);
+        let frame = if let Some(mut frame) = self.recycled.take() {
+            let same_size = (frame.width, frame.height) == size;
+            let history = self
+                .journal
+                .front()
+                .is_some_and(|(first, _)| frame.generation + 1 >= *first);
+            if same_size && history && frame.bgra.len() == pixels.data.len() {
+                let mut buffer_damage = Vec::new();
+                for (_, changes) in self.journal.iter().filter(|(id, _)| *id > frame.generation) {
+                    for rect in changes {
+                        add_damage(&mut buffer_damage, *rect);
                     }
-                    frame.width = pixels.width;
-                    frame.height = pixels.height;
-                    frame.damage = damage;
-                    frame.generation = generation;
-                    frame
-                } else {
-                    Frame {
-                        width: pixels.width,
-                        height: pixels.height,
-                        bgra: pixels.data.clone(),
-                        damage,
-                        generation,
-                    }
-                };
-                self.latest = Some(frame);
-                Ok(false)
+                }
+                for rect in buffer_damage {
+                    pixels.copy_damage_to(&mut frame.bgra, rect);
+                }
+            } else {
+                frame.bgra.clone_from(&pixels.data);
             }
-            Err(mpsc::TrySendError::Full(_)) => {
-                self.needs_full_frame = true;
-                Ok(true)
+            frame.width = pixels.width;
+            frame.height = pixels.height;
+            frame.damage = damage;
+            frame.generation = generation;
+            frame
+        } else {
+            Frame {
+                width: pixels.width,
+                height: pixels.height,
+                bgra: pixels.data.clone(),
+                damage,
+                generation,
             }
+        };
+        self.latest = Some(frame);
+        match notified {
+            Ok(()) => Ok(false),
+            Err(mpsc::TrySendError::Full(_)) => Ok(true),
             Err(mpsc::TrySendError::Disconnected(_)) => Err(()),
         }
     }
@@ -330,9 +384,31 @@ impl Shared {
         let Some(sender) = self.event_sender() else {
             return;
         };
-        if let Err(mpsc::TrySendError::Disconnected(_)) = sender.try_send(event) {
-            self.stop(None);
+        match sender.try_send(event) {
+            Ok(()) => (),
+            Err(mpsc::TrySendError::Full(event)) => self.keep_event(event),
+            Err(mpsc::TrySendError::Disconnected(_)) => self.stop(None),
         }
+    }
+
+    /// Park an event whose loss a user would notice. Cursor, bell and clipboard
+    /// change events supersede themselves, so a full queue may drop those.
+    fn keep_event(&self, event: Event) {
+        if !matches!(
+            event,
+            Event::Clipboard(_) | Event::ClipboardUnavailable | Event::Disconnected(_)
+        ) {
+            return;
+        }
+        let mut overflow = self.overflow.lock().unwrap();
+        if overflow.len() == EVENT_OVERFLOW_LIMIT {
+            overflow.pop_front();
+        }
+        overflow.push_back(event);
+    }
+
+    fn take_overflow(&self) -> Option<Event> {
+        self.overflow.lock().unwrap().pop_front()
     }
 
     pub(crate) fn dimensions(&self) -> (u16, u16) {
@@ -409,34 +485,94 @@ impl Shared {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
-        if let (
-            Some(Input::Pointer {
-                buttons: last,
-                geometry: last_geometry,
-                ..
-            }),
-            Input::Pointer {
-                buttons, geometry, ..
-            },
-        ) = (pending.back(), &input)
-            && last == buttons
-            && last_geometry == geometry
-        {
-            *pending.back_mut().unwrap() = input;
-            return Ok(());
+        if let Some(last) = pending.back() {
+            if matches!(
+                (last, &input),
+                (
+                    Input::Pointer {
+                        buttons: last_buttons,
+                        geometry: last_geometry,
+                        ..
+                    },
+                    Input::Pointer {
+                        buttons,
+                        geometry,
+                        ..
+                    },
+                ) if last_buttons == buttons && last_geometry == geometry
+            ) {
+                *pending.back_mut().unwrap() = input;
+                return Ok(());
+            }
+            let merged = match (last, &input) {
+                (
+                    Input::Scroll {
+                        delta_x: last_x,
+                        delta_y: last_y,
+                        geometry: last_geometry,
+                        ..
+                    },
+                    Input::Scroll {
+                        delta_x,
+                        delta_y,
+                        geometry,
+                        ..
+                    },
+                ) if last_geometry == geometry => Some((
+                    last_x.saturating_add(*delta_x),
+                    last_y.saturating_add(*delta_y),
+                )),
+                _ => None,
+            };
+            if let Some((delta_x, delta_y)) = merged
+                && let Input::Scroll {
+                    x, y, delta_x: _, ..
+                } = input
+            {
+                // A wheel burst collapses into one report so a slow link cannot
+                // fill the queue with individual scroll events.
+                if let Some(Input::Scroll {
+                    x: current_x,
+                    y: current_y,
+                    delta_x: current_delta_x,
+                    delta_y: current_delta_y,
+                    ..
+                }) = pending.back_mut()
+                {
+                    *current_x = x;
+                    *current_y = y;
+                    *current_delta_x = delta_x.clamp(-COALESCED_SCROLL, COALESCED_SCROLL);
+                    *current_delta_y = delta_y.clamp(-COALESCED_SCROLL, COALESCED_SCROLL);
+                }
+                return Ok(());
+            }
         }
         let new_clipboard = matches!(&input, Input::Clipboard(_));
-        if pending.len() >= 512
+        if pending.len() >= PENDING_LIMIT
             || (new_clipboard
                 && pending
                     .iter()
                     .filter(|item| matches!(item, Input::Clipboard(_)))
                     .count()
-                    >= 4)
+                    >= CLIPBOARD_LIMIT)
         {
-            drop(pending);
-            self.stop(Some(Error::QueueFull));
-            return Err(Error::QueueFull);
+            // Supersedable input is dropped oldest-first: the newest pointer
+            // position still arrives, and a slow link cannot tear the session down.
+            let victim = if is_supersedable(&input) {
+                pending.iter().position(is_supersedable)
+            } else {
+                None
+            };
+            match victim {
+                Some(index) => {
+                    pending.remove(index);
+                }
+                None => {
+                    drop(pending);
+                    self.stop(Some(Error::QueueFull));
+                    return Err(Error::QueueFull);
+                }
+            }
         }
         pending.push_back(input);
         self.ready.notify_one();
@@ -466,10 +602,13 @@ impl Shared {
         if !self.closed.swap(true, Ordering::AcqRel) {
             pending.clear();
             let _ = self.socket.shutdown(Shutdown::Both);
+            let message = reason.unwrap_or(Error::Closed).to_string();
+            // Record the reason beside the channel: a full queue must not replace
+            // it with a generic text, and the receiver reads it when it closes.
+            *self.close_reason.lock().unwrap() = Some(message.clone());
+            self.overflow.lock().unwrap().clear();
             if let Some(sender) = self.events.lock().unwrap().take() {
-                let _ = sender.try_send(Event::Disconnected(
-                    reason.unwrap_or(Error::Closed).to_string(),
-                ));
+                let _ = sender.try_send(Event::Disconnected(message));
             }
             self.ready.notify_all();
         }
@@ -509,13 +648,51 @@ impl Read for ReadDeadline {
     }
 }
 
+/// Resolve `host` without letting a stuck name server outlive the deadline or the
+/// cancellation flag: `to_socket_addrs` honours neither.
+fn resolve(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    cancel: &ConnectCancellation,
+) -> Result<Vec<SocketAddr>, Error> {
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(address, port)]);
+    }
+    let (sender, receiver) = mpsc::channel();
+    let target = host.to_owned();
+    thread::Builder::new()
+        .name("ard resolve".to_owned())
+        .spawn(move || {
+            let resolved = (target.as_str(), port)
+                .to_socket_addrs()
+                .map(|addresses| addresses.collect::<Vec<_>>());
+            let _ = sender.send(resolved);
+        })?;
+    loop {
+        cancel.check()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Address(io::ErrorKind::TimedOut.into()));
+        }
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(Ok(addresses)) => return Ok(addresses),
+            Ok(Err(error)) => return Err(Error::Address(error)),
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Error::Address(io::ErrorKind::Other.into()));
+            }
+        }
+    }
+}
+
 fn open(
     host: &str,
     port: u16,
     deadline: Instant,
     cancel: &ConnectCancellation,
 ) -> Result<TcpStream, Error> {
-    let addrs = (host, port).to_socket_addrs().map_err(Error::Address)?;
+    let addrs = resolve(host, port, deadline, cancel)?;
     let mut last = io::Error::new(io::ErrorKind::NotFound, "找不到 Mac 地址");
     for addr in addrs {
         cancel.check()?;
@@ -531,7 +708,6 @@ fn open(
     cancel.check()?;
     Err(Error::Address(last))
 }
-
 pub fn connect(options: ConnectionOptions) -> Result<Session, Error> {
     connect_with_cancel(options, &ConnectCancellation::default())
 }
@@ -654,7 +830,13 @@ fn open_session(
         inner: socket.try_clone()?,
         tunnel: None,
     };
-    let init = handshake(&mut reader, &mut writer.inner, &options.auth, display)?;
+    let init = handshake(
+        &mut reader,
+        &mut writer.inner,
+        &options.auth,
+        display,
+        options.pinned_server_key,
+    )?;
     drop(options);
     let native = init.native;
     let (events, receiver) = mpsc::sync_channel(32);
@@ -676,6 +858,8 @@ fn open_session(
         snapshot_micros: AtomicU64::new(0),
         framebuffer: Mutex::new(FrameDecodeStats::default()),
         events: Mutex::new(Some(events)),
+        overflow: Mutex::new(VecDeque::new()),
+        close_reason: Mutex::new(None),
     });
     let mut protocol = Protocol::new(init.width, init.height, init.key)?;
     shared.set_dimensions(init.width, init.height);
@@ -727,6 +911,7 @@ fn open_session(
         },
         events: receiver,
         control,
+        server_key: init.server_key,
     })
 }
 
@@ -766,6 +951,8 @@ mod tests {
                 snapshot_micros: AtomicU64::new(0),
                 framebuffer: Mutex::new(FrameDecodeStats::default()),
                 events: Mutex::new(Some(sender)),
+                overflow: Mutex::new(VecDeque::new()),
+                close_reason: Mutex::new(None),
             });
             shared.set_dimensions(2, 1);
             Self {
@@ -811,6 +998,141 @@ mod tests {
             ));
             assert!(self.shared.frame.lock().unwrap().latest.is_none());
         }
+    }
+
+    fn control(shared: &Arc<Shared>) -> SessionControl {
+        SessionControl {
+            shared: Arc::clone(shared),
+            _lifetime: Arc::new(ControlLifetime(Arc::downgrade(shared))),
+        }
+    }
+
+    #[test]
+    fn a_rejected_frame_notification_still_leaves_the_frame_to_upload() {
+        let mut rfb = MemoryRfb::new();
+        for _ in 0..8 {
+            rfb.shared.send_event(Event::Bell);
+        }
+        rfb.receive(&[(0, [0, 0, 2, 1], &OLD_PIXELS)]).unwrap();
+        // The channel stayed full, so no FrameReady arrived, yet the frame is kept.
+        assert!(matches!(rfb.events.try_recv(), Ok(Event::Bell)));
+        let frame = rfb.shared.take_frame().unwrap();
+        assert_eq!(frame.bgra, [9, 0, 0, 255, 7, 0, 0, 255]);
+    }
+
+    #[test]
+    fn clipboard_events_survive_a_full_event_queue() {
+        let rfb = MemoryRfb::new();
+        for _ in 0..8 {
+            rfb.shared.send_event(Event::Bell);
+        }
+        rfb.shared.send_event(Event::Clipboard("mac".into()));
+        assert!(matches!(
+            rfb.shared.take_overflow(),
+            Some(Event::Clipboard(text)) if text == "mac"
+        ));
+    }
+
+    #[test]
+    fn a_wheel_burst_collapses_into_one_scroll() {
+        let rfb = MemoryRfb::new();
+        let control = control(&rfb.shared);
+        for _ in 0..40 {
+            control.scroll(1, 1, 4, 6).unwrap();
+        }
+        let pending = rfb.shared.pending.lock().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            pending.front(),
+            Some(Input::Scroll {
+                delta_x: COALESCED_SCROLL,
+                delta_y: COALESCED_SCROLL,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_stalled_queue_drops_stale_pointers_instead_of_ending_the_session() {
+        let rfb = MemoryRfb::new();
+        let control = control(&rfb.shared);
+        control.pointer(1, 1, 0).unwrap();
+        for _ in 0..PENDING_LIMIT - 1 {
+            control.key(0x61, true).unwrap();
+        }
+        assert_eq!(rfb.shared.pending.lock().unwrap().len(), PENDING_LIMIT);
+        control.pointer(7, 9, 0).unwrap();
+        assert!(!rfb.shared.closed.load(Ordering::Acquire));
+        let pending = rfb.shared.pending.lock().unwrap();
+        assert_eq!(pending.len(), PENDING_LIMIT);
+        assert!(matches!(pending.front(), Some(Input::Key { .. })));
+        assert!(matches!(
+            pending.back(),
+            Some(Input::Pointer { x: 7, y: 9, .. })
+        ));
+    }
+
+    #[test]
+    fn a_stalled_queue_still_ends_a_session_that_cannot_take_input() {
+        let rfb = MemoryRfb::new();
+        let control = control(&rfb.shared);
+        for _ in 0..PENDING_LIMIT {
+            control.key(0x61, true).unwrap();
+        }
+        assert!(matches!(
+            control.key(0x62, true),
+            Err(Error::QueueFull)
+        ));
+        assert!(rfb.shared.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_closed_channel_reports_the_recorded_reason() {
+        let rfb = MemoryRfb::new();
+        for _ in 0..8 {
+            rfb.shared.send_event(Event::Bell);
+        }
+        rfb.shared.stop(Some(Error::QueueFull));
+        let MemoryRfb {
+            shared, events, ..
+        } = rfb;
+        let session = Session {
+            info: DesktopInfo {
+                name: String::new(),
+                width: 2,
+                height: 1,
+            },
+            events,
+            control: control(&shared),
+            server_key: None,
+        };
+        let mut reason = None;
+        while reason.is_none() {
+            match session.recv_event(Duration::from_millis(50)) {
+                Ok(Event::Disconnected(text)) => reason = Some(text),
+                Ok(_) => (),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            reason.as_deref(),
+            Some("Mac 未及时接收操作，屏幕共享已断开。")
+        );
+    }
+
+    #[test]
+    fn name_resolution_honours_cancellation() {
+        let cancel = ConnectCancellation::default();
+        cancel.cancel();
+        assert!(matches!(
+            resolve(
+                "mac-mini.invalid.test",
+                5900,
+                Instant::now() + Duration::from_secs(5),
+                &cancel,
+            ),
+            Err(Error::Cancelled)
+        ));
     }
 
     const OLD_PIXELS: [u8; 8] = [9, 0, 0, 0, 7, 0, 0, 0];

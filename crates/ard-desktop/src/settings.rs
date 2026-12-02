@@ -5,7 +5,7 @@ use tempfile::TempPath;
 
 use crate::i18n::{t, tf};
 use crate::theme::{self, DANGER};
-use crate::updates::{self, DownloadCancellation, Release};
+use crate::updates::{self, DownloadCancellation, Release, UpdateError};
 use crate::{background, poll_background, update_install};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -16,15 +16,16 @@ pub struct Settings {
     close_pending: bool,
 }
 
-type CheckResult = Result<Option<Release>, String>;
+type CheckResult = Result<Option<Release>, UpdateError>;
 
 enum DownloadOutcome {
     Ready(Release, TempPath),
-    Failed(Release, String),
+    Failed(Release, UpdateError),
 }
 
 enum InstallOutcome {
     Restart,
+    /// 安装助手仍以字符串报告失败原因（见 `update_install`）。
     Failed(Release, String),
 }
 
@@ -35,12 +36,12 @@ enum Update {
     Checking(Receiver<CheckResult>),
     Current,
     Available(Release),
-    CheckFailed(String),
+    CheckFailed(UpdateError),
     Interrupted,
     Downloading {
         version: String,
         cancellation: Arc<DownloadCancellation>,
-        result: Receiver<Result<DownloadOutcome, String>>,
+        result: Receiver<Result<DownloadOutcome, UpdateError>>,
     },
     HandingOff {
         version: String,
@@ -113,7 +114,7 @@ impl Settings {
                     Update::HandingOff { version, result }
                 }
                 Some(Ok(DownloadOutcome::Failed(release, error))) => {
-                    Update::InstallFailed(release, error)
+                    Update::InstallFailed(release, error.to_string())
                 }
                 Some(Err(error)) => Update::CheckFailed(error),
                 None => return false,
@@ -124,7 +125,7 @@ impl Settings {
                 Some(Ok(InstallOutcome::Failed(release, error))) => {
                     Update::InstallFailed(release, error)
                 }
-                Some(Err(error)) => Update::CheckFailed(error),
+                Some(Err(error)) => Update::CheckFailed(UpdateError::Background(error)),
                 None => return false,
             },
             _ => return false,
@@ -163,7 +164,7 @@ impl Settings {
         let cancellation = Arc::new(DownloadCancellation::default());
         let worker_cancellation = cancellation.clone();
         let result = background(ctx, move || {
-            Ok(match updates::download(&release, &worker_cancellation) {
+            Ok::<_, UpdateError>(match updates::download(&release, &worker_cancellation) {
                 Ok(candidate) => DownloadOutcome::Ready(release, candidate),
                 Err(error) => DownloadOutcome::Failed(release, error),
             })
@@ -251,8 +252,17 @@ impl Settings {
                 ui.add(egui::Label::new(egui::RichText::new(description).size(13.0)).wrap());
             });
         }
-        if let Update::CheckFailed(error) | Update::InstallFailed(_, error) = &self.update
-            && let Some(message) = update_detail(error)
+        if let Update::CheckFailed(error) = &self.update
+            && let Some(message) = check_detail(error)
+        {
+            ui.add(
+                egui::Label::new(egui::RichText::new(t(message)).size(13.0).color(DANGER))
+                    .wrap()
+                    .selectable(true),
+            );
+        }
+        if let Update::InstallFailed(_, error) = &self.update
+            && let Some(message) = install_detail(error)
         {
             ui.add(
                 egui::Label::new(egui::RichText::new(t(message)).size(13.0).color(DANGER))
@@ -298,22 +308,26 @@ impl Settings {
     }
 }
 
-fn update_detail(error: &str) -> Option<&'static str> {
+/// 检查/下载失败的本地化说明，按错误变体匹配，不再比对英文原文。
+fn check_detail(error: &UpdateError) -> Option<&'static str> {
     match error {
-        "Could not connect to the official GitHub update service." => {
-            Some("无法连接官方更新服务。")
+        UpdateError::CurlConnect => Some("无法连接官方更新服务。"),
+        UpdateError::CurlTimeout => Some("连接更新服务超时，请重试。"),
+        UpdateError::CurlRefused => Some("暂时无法从 GitHub 获取更新。"),
+        UpdateError::CurlTls => Some("无法验证与更新服务的安全连接。"),
+        UpdateError::DownloadChecksum | UpdateError::DownloadSize | UpdateError::DownloadTooLarge => {
+            Some("更新文件校验失败。")
         }
-        "The update request timed out." => Some("连接更新服务超时，请重试。"),
-        "GitHub refused the update request or the update file is unavailable." => {
-            Some("暂时无法从 GitHub 获取更新。")
-        }
-        "Could not verify the HTTPS connection to the update service." => {
-            Some("无法验证与更新服务的安全连接。")
-        }
-        "The update file failed SHA-256 verification."
-        | "The update download does not match the official file size."
-        | "The update download is larger than the official file size."
-        | "更新文件的 SHA-256 无效。" => Some("更新文件校验失败。"),
+        // 后台通道转述的字符串来自安装助手，沿用它的本地化规则。
+        UpdateError::Background(message) => install_detail(message),
+        _ => None,
+    }
+}
+
+/// 安装助手的失败说明：它仍以字符串报告原因，暂无枚举可用。
+fn install_detail(error: &str) -> Option<&'static str> {
+    match error {
+        "更新文件的 SHA-256 无效。" => Some("更新文件校验失败。"),
         "请关闭其他互窗口和高级会话后再次更新。" => {
             Some("请关闭其他互窗口和高级会话后再次更新。")
         }
@@ -381,7 +395,7 @@ mod tests {
         };
         assert!(settings.defer_close());
         assert!(!settings.poll(&ctx));
-        assert!(sender.send(Err("An interrupted download".into())).is_ok());
+        assert!(sender.send(Err(String::from("An interrupted download").into())).is_ok());
         assert!(settings.poll(&ctx));
         assert!(matches!(settings.update, Update::Closing));
         assert!(!settings.defer_close());

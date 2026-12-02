@@ -190,7 +190,9 @@ impl App {
                     if ui
                         .add_enabled_ui(!busy, |ui| theme::command(ui, Glyph::Lock, caption))
                         .inner
-                        .on_hover_text(t("启动时通过 Windows Hello 验证身份"))
+                        .on_hover_text(t(
+                            "启动时遮挡界面并要求 Windows Hello 验证。它不加密配置文件；保存的密码由 Windows 凭据管理器保护。",
+                        ))
                         .clicked()
                     {
                         self.verify(
@@ -751,6 +753,17 @@ impl App {
         });
         if let Some(status) = &self.wake_status {
             show_notice(ui, status);
+        }
+        if self.profile.pinned_server_key().is_some() {
+            field_label(ui, t("登录密钥"));
+            theme::hint(
+                ui,
+                t("已记住这台 Mac 的登录密钥；密钥变化时会拒绝发送密码。Mac 重装系统后，请重新信任。"),
+            );
+            if ui.button(t("重新信任这台 Mac")).clicked() {
+                // 下一次成功连接会记住新的密钥。
+                self.profile.set_pinned_server_key(None);
+            }
         }
     }
 

@@ -203,6 +203,8 @@ pub fn observe(view: &wry::WebView, json: &str) {
 }
 
 fn sequence() -> u32 {
+    // SAFETY: GetClipboardSequenceNumber takes no arguments and only reads
+    // the clipboard's global counter; it is callable from any thread.
     unsafe { GetClipboardSequenceNumber() }
 }
 

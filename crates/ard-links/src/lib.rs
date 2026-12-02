@@ -1,8 +1,9 @@
+use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::time::{Duration, Instant};
 mod address;
 mod shell;
@@ -60,6 +61,27 @@ pub struct SshConfig {
     pub identity: Option<PathBuf>,
     pub rfb_port: u16,
 }
+/// Bytes of OpenSSH diagnostics kept for a startup failure message.
+const STDERR_TAIL: usize = 8192;
+/// Reads stderr until ssh exits so a full pipe can never block its main
+/// loop. Returns only the last `STDERR_TAIL` bytes.
+fn drain_stderr(mut stderr: ChildStderr) -> VecDeque<u8> {
+    let mut tail = VecDeque::with_capacity(STDERR_TAIL);
+    let mut chunk = [0; 1024];
+    loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let overflow = (tail.len() + n).saturating_sub(STDERR_TAIL);
+                tail.drain(..overflow);
+                tail.extend(&chunk[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    tail
+}
 pub struct Tunnel {
     child: Child,
     port: u16,
@@ -106,6 +128,8 @@ impl Tunnel {
             "ServerAliveInterval=30",
             "-o",
             "ServerAliveCountMax=2",
+            "-o",
+            "LogLevel=ERROR",
             "-p",
             &c.port.to_string(),
             "-l",
@@ -126,14 +150,25 @@ impl Tunnel {
             child: cmd.spawn()?,
             port,
         };
+        let stderr = tunnel
+            .child
+            .stderr
+            .take()
+            .map(|stderr| {
+                std::thread::Builder::new()
+                    .name("ssh-stderr".into())
+                    .spawn(move || drain_stderr(stderr))
+            })
+            .transpose()?;
         let end = Instant::now() + Duration::from_secs(12);
         let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
         loop {
             if tunnel.child.try_wait()?.is_some() {
-                let mut message = String::new();
-                if let Some(stderr) = tunnel.child.stderr.take() {
-                    let _ = stderr.take(8192).read_to_string(&mut message);
-                }
+                // ssh has exited; the reader ends at EOF with its last output.
+                let mut tail = stderr
+                    .and_then(|reader| reader.join().ok())
+                    .unwrap_or_default();
+                let message = String::from_utf8_lossy(tail.make_contiguous());
                 return Err(io::Error::other(format!("OpenSSH: {}", message.trim())));
             }
             if TcpStream::connect_timeout(&addr.into(), Duration::from_millis(80)).is_ok() {

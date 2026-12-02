@@ -508,6 +508,8 @@ impl Protocol {
         }
         if self.pixels.resize(width, height)? {
             shared.set_dimensions(width, height);
+            // Buffers sized for the previous framebuffer would keep the old peak.
+            self.codecs.release_peak();
             self.damage.clear();
             self.damage.push(self.pixels.full());
             return Ok(true);

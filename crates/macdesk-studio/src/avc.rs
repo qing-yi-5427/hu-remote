@@ -1,6 +1,7 @@
-use std::{collections::BTreeSet, ptr, slice};
+use std::{collections::BTreeSet, ptr, slice, sync::mpsc as std_mpsc};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use bytes::{Bytes, BytesMut};
 use openh264::decoder::Decoder;
 use openh264_sys2::{SBufferInfo, dsFramePending, videoFormatI420};
 
@@ -12,6 +13,8 @@ struct AvcDecoder {
     decoder: Decoder,
     pending: BTreeSet<u64>,
     started: bool,
+    // A released reply buffer reused for the next picture.
+    spare: Option<BytesMut>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -22,7 +25,7 @@ enum DecodeFailure {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Submission {
-    reply: Option<Vec<u8>>,
+    reply: Option<Bytes>,
     buffered: Option<u64>,
 }
 
@@ -32,6 +35,7 @@ impl AvcDecoder {
             decoder: Decoder::new()?,
             pending: BTreeSet::new(),
             started: false,
+            spare: None,
         })
     }
 
@@ -69,7 +73,7 @@ impl AvcDecoder {
             Err(DecodeFailure::Codec) if skip_startup_error => {
                 // Some Apple streams start on an undecodable non-IDR picture.
                 self.pending.remove(&token);
-                Ok(Some(encode_timestamp(token).to_vec()))
+                Ok(Some(Bytes::copy_from_slice(&encode_timestamp(token))))
             }
             result => result,
         }?;
@@ -79,7 +83,7 @@ impl AvcDecoder {
         })
     }
 
-    fn receive(&mut self, input: Option<(u64, &[u8])>) -> Result<Option<Vec<u8>>, DecodeFailure> {
+    fn receive(&mut self, input: Option<(u64, &[u8])>) -> Result<Option<Bytes>, DecodeFailure> {
         let mut planes = [ptr::null_mut(); 3];
         let mut info = SBufferInfo::default();
         let status = if let Some((token, packet)) = input {
@@ -127,7 +131,20 @@ impl AvcDecoder {
         {
             return Err(DecodeFailure::InvalidPicture);
         }
-        let mut reply = Vec::with_capacity(12 + w * h * 3 / 2);
+        let length = 12 + w * h * 3 / 2;
+        let mut reply = match self.spare.take() {
+            Some(mut spare) if spare.capacity() >= length => {
+                spare.clear();
+                spare
+            }
+            _ => {
+                let mut fresh = BytesMut::with_capacity(length);
+                // Share the allocation once; later freeze/reclaim cycles
+                // then only adjust its reference count.
+                drop(fresh.split());
+                fresh
+            }
+        };
         reply.extend_from_slice(&encode_timestamp(token));
         reply.extend_from_slice(&(w as u16).to_be_bytes());
         reply.extend_from_slice(&(h as u16).to_be_bytes());
@@ -154,33 +171,105 @@ impl AvcDecoder {
             }
         }
         self.started = true;
-        Ok(Some(reply))
+        Ok(Some(reply.freeze()))
     }
+
+    fn recycle(&mut self, buffer: Option<BytesMut>) {
+        if let Some(buffer) = buffer
+            && self
+                .spare
+                .as_ref()
+                .is_none_or(|spare| spare.capacity() < buffer.capacity())
+        {
+            self.spare = Some(buffer);
+        }
+    }
+}
+
+enum Job {
+    Submit(Bytes, Option<BytesMut>),
+    Flush(Option<BytesMut>),
+    Finish,
+}
+
+enum Done {
+    Submitted(Result<Submission, DecodeFailure>),
+    Flushed(Result<Option<Bytes>, DecodeFailure>),
+    Finished(BTreeSet<u64>),
+}
+
+/// One decoder thread per socket, alive until the socket drops its worker.
+struct Worker {
+    jobs: std_mpsc::Sender<Job>,
+    done: tokio::sync::mpsc::Receiver<Done>,
+}
+
+impl Worker {
+    fn spawn(mut decoder: AvcDecoder) -> Option<Self> {
+        let (jobs, inbox) = std_mpsc::channel();
+        let (outbox, done) = tokio::sync::mpsc::channel(1);
+        std::thread::Builder::new()
+            .name("avc-decoder".into())
+            .spawn(move || {
+                // Ends once the worker is dropped, including mid-job.
+                while let Ok(job) = inbox.recv() {
+                    let result = match job {
+                        Job::Submit(data, spare) => {
+                            decoder.recycle(spare);
+                            Done::Submitted(decoder.submit(&data))
+                        }
+                        // At most one frame per pending input.
+                        Job::Flush(_) if decoder.pending.is_empty() => Done::Flushed(Ok(None)),
+                        Job::Flush(spare) => {
+                            decoder.recycle(spare);
+                            Done::Flushed(decoder.receive(None))
+                        }
+                        Job::Finish => Done::Finished(std::mem::take(&mut decoder.pending)),
+                    };
+                    if outbox.blocking_send(result).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { jobs, done })
+    }
+
+    async fn call(&mut self, job: Job) -> Option<Done> {
+        self.jobs.send(job).ok()?;
+        self.done.recv().await
+    }
+}
+
+/// Sends a picture and reclaims its buffer once the socket has copied it.
+async fn send_picture(ws: &mut WebSocket, payload: Bytes) -> Result<Option<BytesMut>, ()> {
+    ws.send(Message::Binary(payload.clone()))
+        .await
+        .map_err(|_| ())?;
+    Ok(payload.try_into_mut().ok())
 }
 
 fn encode_timestamp(token: u64) -> [u8; 8] {
     ((token - 1) as f64).to_be_bytes()
 }
 
-async fn drain(ws: &mut WebSocket, mut decoder: AvcDecoder) -> Result<(), ()> {
+async fn drain(ws: &mut WebSocket, mut worker: Worker) -> Result<(), ()> {
     // At most one frame per pending input. Copy and send each separately so
     // even an idle, slow caller cannot accumulate an entire decoded stream.
-    for _ in 0..decoder.pending.len() {
-        let (next, reply) = tokio::task::spawn_blocking(move || {
-            let result = decoder.receive(None);
-            (decoder, result)
-        })
-        .await
-        .map_err(|_| ())?;
-        decoder = next;
+    let mut spare = None;
+    loop {
+        let Some(Done::Flushed(reply)) = worker.call(Job::Flush(spare.take())).await else {
+            return Err(());
+        };
         let Some(payload) = reply.map_err(|_| ())? else {
             break;
         };
-        ws.send(Message::Binary(payload.into()))
-            .await
-            .map_err(|_| ())?;
+        spare = send_picture(ws, payload).await?;
     }
-    for token in decoder.pending {
+    let Some(Done::Finished(pending)) = worker.call(Job::Finish).await else {
+        return Err(());
+    };
+    for token in pending {
         ws.send(Message::Binary(encode_timestamp(token).to_vec().into()))
             .await
             .map_err(|_| ())?;
@@ -191,26 +280,26 @@ async fn drain(ws: &mut WebSocket, mut decoder: AvcDecoder) -> Result<(), ()> {
 }
 
 pub async fn serve(mut ws: WebSocket) {
-    let Ok(mut decoder) = AvcDecoder::new() else {
+    let Some(mut worker) = AvcDecoder::new().ok().and_then(Worker::spawn) else {
         return;
     };
+    let mut spare = None;
     while let Some(Ok(message)) = ws.recv().await {
         match message {
             Message::Binary(data) => {
-                let result = tokio::task::spawn_blocking(move || {
-                    let reply = decoder.submit(&data);
-                    (decoder, reply)
-                })
-                .await;
-                let Ok((next, reply)) = result else { break };
-                decoder = next;
+                let Some(Done::Submitted(reply)) =
+                    worker.call(Job::Submit(data, spare.take())).await
+                else {
+                    break;
+                };
                 let Ok(Submission { reply, buffered }) = reply else {
                     break;
                 };
-                if let Some(payload) = reply
-                    && ws.send(Message::Binary(payload.into())).await.is_err()
-                {
-                    return;
+                if let Some(payload) = reply {
+                    let Ok(buffer) = send_picture(&mut ws, payload).await else {
+                        return;
+                    };
+                    spare = buffer;
                 }
                 if let Some(token) = buffered {
                     // A nine-byte reply confirms the codec received the access unit
@@ -223,7 +312,7 @@ pub async fn serve(mut ws: WebSocket) {
                 }
             }
             Message::Text(text) if text == "drain" => {
-                if drain(&mut ws, decoder).await.is_ok() {
+                if drain(&mut ws, worker).await.is_ok() {
                     return;
                 }
                 break;
@@ -253,7 +342,7 @@ mod tests {
         assert_eq!(
             decoder.submit(&missing_pps),
             Ok(Submission {
-                reply: Some(42f64.to_be_bytes().to_vec()),
+                reply: Some(Bytes::copy_from_slice(&42f64.to_be_bytes())),
                 buffered: None,
             })
         );

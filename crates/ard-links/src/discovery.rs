@@ -23,25 +23,36 @@ struct Records(*const DNS_RECORDW);
 impl Drop for Records {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: 非空的 self.0 是 DNSAPI 回调交给我们的记录链表头，只由本守卫释放一次，
+            // 且释放后不再访问；DnsFreeRecordList 与该链表的分配方式匹配。
             unsafe { DnsFree(self.0.cast(), DnsFreeRecordList) };
         }
     }
 }
 
+/// # Safety
+/// `ptr` 必须为空，或指向在本调用期间有效、以 NUL 结尾的 UTF-16 字符串（最多读取 1024 个单元）。
 unsafe fn name(ptr: *const u16) -> String {
     if ptr.is_null() {
         return String::new();
     }
     // DNSAPI owns these NUL-terminated UTF-16 names until DnsFree.
     let mut len = 0;
+    // SAFETY: 调用方保证 ptr 非空且指向以 NUL 结尾的字符串；循环在遇到 NUL 或 1024 处
+    // 停止，读取不会越过结尾 NUL。
     while len < 1024 && unsafe { *ptr.add(len) } != 0 {
         len += 1;
     }
+    // SAFETY: 上面的循环已确认 [ptr, ptr+len) 均为有效且已初始化的 u16，借用不超出本语句，
+    // 字符串内容在 DnsFree 之前不会被修改。
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
         .trim_end_matches('.')
         .to_owned()
 }
 
+/// # Safety
+/// 仅由 DnsServiceBrowse 作为回调调用：`head` 为空或指向 DNSAPI 分配、以 pNext 串联的记录链表，
+/// 其所有权转交给本函数；`context` 是 discover 传入的数字键，不会被解引用。
 unsafe extern "system" fn found(status: u32, context: *const c_void, head: *const DNS_RECORDW) {
     let _records = Records(head);
     if status != 0 {
@@ -50,23 +61,29 @@ unsafe extern "system" fn found(status: u32, context: *const c_void, head: *cons
     let mut targets = Vec::new();
     let mut addresses: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
     let mut record = head;
+    // SAFETY: record 为空或指向链表中仍有效的记录；_records 在函数结束前才释放整条链表。
     while let Some(rr) = unsafe { record.as_ref() } {
+        // SAFETY: pName 由 DNSAPI 填写，为空或以 NUL 结尾，生命期同链表。
         let owner = unsafe { name(rr.pName) };
         match rr.wType {
             DNS_TYPE_SRV => {
                 // Each union field is selected by the record's type tag.
+                // SAFETY: wType 为 DNS_TYPE_SRV 时，DNSAPI 写入的正是 Data.SRV 这一联合体成员。
                 let srv = unsafe { rr.Data.SRV };
+                // SAFETY: SRV 目标名由 DNSAPI 填写，为空或以 NUL 结尾，生命期同链表。
                 targets.push((owner, unsafe { name(srv.pNameTarget) }, srv.wPort, rr.dwTtl));
             }
             DNS_TYPE_A => addresses
                 .entry(owner.to_lowercase())
                 .or_default()
                 .push(IpAddr::V4(Ipv4Addr::from(
+                    // SAFETY: wType 为 DNS_TYPE_A 时有效成员是 Data.A；u32 读取无无效位模式。
                     unsafe { rr.Data.A.IpAddress }.to_ne_bytes(),
                 ))),
             DNS_TYPE_AAAA => addresses
                 .entry(owner.to_lowercase())
                 .or_default()
+                // SAFETY: wType 为 DNS_TYPE_AAAA 时有效成员是 Data.AAAA；字节数组无无效位模式。
                 .push(IpAddr::V6(Ipv6Addr::from(unsafe {
                     rr.Data.AAAA.Ip6Address.IP6Byte
                 }))),
@@ -135,9 +152,12 @@ pub fn discover(duration: Duration) -> io::Result<Vec<Discovered>> {
     let mut cancel = DNS_SERVICE_CANCEL::default();
     // Windows performs DNS-SD on behalf of this desktop application.
     // A numeric context also makes late callbacks after cancellation harmless.
+    // SAFETY: request 与 cancel 在调用期间有效；QueryName 是静态 UTF-16 字面量，回调 found
+    // 的签名与 PDNS_SERVICE_BROWSE_CALLBACK 一致，上下文只是数字键，不指向任何栈内存。
     let status = unsafe { DnsServiceBrowse(&request, &mut cancel) };
     if status == windows_sys::Win32::Foundation::DNS_REQUEST_PENDING {
         std::thread::sleep(duration);
+        // SAFETY: cancel 由上面成功（PENDING）的 DnsServiceBrowse 填写，且只取消这一次。
         unsafe { DnsServiceBrowseCancel(&cancel) };
     }
     let devices = BROWSES
@@ -153,8 +173,10 @@ pub fn discover(duration: Duration) -> io::Result<Vec<Discovered>> {
 
 fn record_ip(record: &DNS_RECORDA) -> Option<IpAddr> {
     match record.wType {
+        // SAFETY: wType 为 DNS_TYPE_A 时有效成员是 Data.A；u32 读取无无效位模式。
         DNS_TYPE_A => Some(Ipv4Addr::from(unsafe { record.Data.A.IpAddress }.to_ne_bytes()).into()),
         DNS_TYPE_AAAA => {
+            // SAFETY: wType 为 DNS_TYPE_AAAA 时有效成员是 Data.AAAA；字节数组无无效位模式。
             let ip = Ipv6Addr::from(unsafe { record.Data.AAAA.Ip6Address.IP6Byte });
             // DNS_QUERY_RESULT does not identify the response interface. The
             // system resolver can still supply scoped link-local IPv6 addresses.
@@ -170,10 +192,15 @@ fn answer_matches(record: &DNS_RECORDA, host: &str) -> bool {
     }
     // Windows sets DNS_RECORD_FLAGS.CharSet (bits 3–4). The generated
     // DNS_QUERY_RESULT type uses an ANSI pointer independent of that tag.
+    // SAFETY: Flags 联合体的两个成员都是 32 位整数视图，任何位模式读取 DW 都有效。
     let charset = ((unsafe { record.Flags.DW } >> 3) & 3) as i32;
     if charset == DnsCharSetUnicode {
+        // SAFETY: CharSet 为 Unicode 时 pName（上面已判非空）指向 DNSAPI 或调用方提供的
+        // 以 NUL 结尾的 UTF-16 名称，在 record 借用期间有效。
         host.eq_ignore_ascii_case(&unsafe { name(record.pName.cast()) })
     } else if charset == DnsCharSetUtf8 || charset == DnsCharSetAnsi {
+        // SAFETY: CharSet 为 UTF-8/ANSI 时 pName（上面已判非空）指向以 NUL 结尾的字节串，
+        // 在 record 借用期间有效。
         unsafe { CStr::from_ptr(record.pName.cast()) }
             .to_str()
             .is_ok_and(|owner| host.eq_ignore_ascii_case(owner.trim_end_matches('.')))
@@ -182,11 +209,15 @@ fn answer_matches(record: &DNS_RECORDA, host: &str) -> bool {
     }
 }
 
+/// # Safety
+/// 仅由 DnsStartMulticastQuery 作为回调调用：`result` 为空或指向本次回调期间有效的结果，
+/// 其中记录链表的所有权转交给本函数；`context` 是 lookup_host 传入的数字键，不会被解引用。
 unsafe extern "system" fn host_answer(
     context: *const c_void,
     _handle: *mut MDNS_QUERY_HANDLE,
     result: *mut DNS_QUERY_RESULT,
 ) {
+    // SAFETY: DNSAPI 保证 result 为空或在本回调期间指向有效的 DNS_QUERY_RESULT。
     let Some(result) = (unsafe { result.as_ref() }) else {
         return;
     };
@@ -202,6 +233,7 @@ unsafe extern "system" fn host_answer(
         return;
     };
     let mut record = head;
+    // SAFETY: record 为空或指向链表中仍有效的记录；_records 在函数结束前才释放整条链表。
     while let Some(rr) = unsafe { record.as_ref() } {
         if answer_matches(rr, hostname)
             && let Some(ip) = record_ip(rr)
@@ -238,7 +270,11 @@ pub(super) fn lookup_host(
     let mut started = [false; 2];
     // DNSAPI owns the asynchronous operation. Keep the UTF-16 query and
     // handles in place until stopped; a late callback sees only a numeric key.
+    // SAFETY: requests 中的 Query 指向 query_name（NUL 结尾），它与 handles 都活到下面的
+    // DnsStopMulticastQuery 之后；回调 host_answer 的签名与 SDK 一致。
     for i in 0..handles.len() {
+        // SAFETY: requests 的 Query 指向 query_name（NUL 结尾），它与 handles 都活到
+        // 下面的 DnsStopMulticastQuery 之后；回调 host_answer 的签名与 SDK 一致。
         started[i] = unsafe { DnsStartMulticastQuery(&requests[i], &mut handles[i]) } == 0;
     }
     let mut ips = Vec::new();
@@ -259,6 +295,7 @@ pub(super) fn lookup_host(
     }
     for (handle, active) in handles.iter_mut().zip(started) {
         if active {
+            // SAFETY: handle 由成功启动的 DnsStartMulticastQuery 填写，且每个只停止一次。
             unsafe { DnsStopMulticastQuery(handle) };
         }
     }

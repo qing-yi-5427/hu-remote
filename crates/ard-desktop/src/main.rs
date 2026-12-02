@@ -18,7 +18,7 @@ mod window;
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -156,6 +156,8 @@ struct App {
     advanced: bool,
     delete_confirmation: bool,
     wake: Option<Receiver<Result<(), String>>>,
+    /// 后台进行的连接配置保存；结果回到 UI 线程后才生效。
+    profile_save: Option<Receiver<Result<SavedProfile, String>>>,
     studio: Option<Receiver<Result<Option<String>, String>>>,
     native_gpu: Option<bool>,
     status: Option<Notice>,
@@ -194,6 +196,7 @@ impl App {
     ) -> Self {
         i18n::load(path.as_deref());
         theme::install(&cc.egui_ctx);
+        // SAFETY: GetDoubleClickTime takes no arguments and only reads a system setting.
         window::set_double_click_time(&cc.egui_ctx, unsafe { GetDoubleClickTime() });
         let hwnd = cc
             .window_handle()
@@ -234,6 +237,7 @@ impl App {
             advanced: false,
             delete_confirmation: false,
             wake: None,
+            profile_save: None,
             studio: None,
             status: None,
             wake_status: None,
@@ -416,7 +420,24 @@ impl App {
         }
     }
 
+    /// 保存连接配置：校验留在 UI 线程，文件锁与凭据读写同步执行。
+    /// 连接成功后的自动保存走 `start_profile_save`，不再阻塞 UI 线程。
     fn save_profile_inner(&mut self) -> Result<(), String> {
+        let (path, profile) = self.prepare_profile_save()?;
+        // 之前那次后台保存先落地，同一 profile 的两次保存结果才不会颠倒。
+        let pending = self.join_profile_save();
+        let password = self.password.clone();
+        let error = self
+            .apply_profile_save(store_profile(&path, profile, &password))
+            .or(pending);
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// 保存前的校验与规范化：不触碰磁盘，可以在 UI 线程执行。
+    fn prepare_profile_save(&self) -> Result<(PathBuf, Profile), String> {
         connection::endpoint(&self.profile)?;
         let mut profile = self.profile.clone();
         if profile.screen == ScreenMode::Dynamic
@@ -426,54 +447,69 @@ impl App {
         }
         let path = self
             .path
-            .as_ref()
-            .ok_or(t("找不到 Windows 本地数据目录。"))?;
-        let _lock =
-            profiles::lock_store(path).map_err(|error| tf("无法锁定配置文件。{}", &[&error]))?;
-        let mut latest =
-            profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
-        if profile.id.is_empty() {
-            profile.id = profiles::new_id();
-        }
-        profile.name = profile.title().to_owned();
-        profile.username = profile.username.trim().to_owned();
-        if profile.remember && self.password.is_empty() {
-            return Err(t("请输入要保存的密码，或取消选中「记住密码」。").to_owned());
-        }
-        let previous_password = if profile.remember {
-            let previous = profiles::read_password(&profile.id).ok();
-            profiles::save_password(&profile.id, &self.password)
-                .map_err(|error| tf("无法将密码保存到 Windows 凭据管理器。{}", &[&error]))?;
-            previous
-        } else {
-            None
+            .clone()
+            .ok_or_else(|| t("找不到 Windows 本地数据目录。").to_owned())?;
+        Ok((path, profile))
+    }
+
+    /// 在后台保存连接配置，返回无法派发时立刻拿到的问题。
+    fn start_profile_save(&mut self, ctx: &egui::Context) -> Option<String> {
+        let (path, profile) = match self.prepare_profile_save() {
+            Ok(prepared) => prepared,
+            Err(error) => return Some(error),
         };
-        if let Some(existing) = latest.iter_mut().find(|existing| existing.id == profile.id) {
-            *existing = profile.clone();
-        } else {
-            latest.push(profile.clone());
-        }
-        if let Err(error) = profiles::store(path, &latest) {
-            if profile.remember {
-                match previous_password {
-                    Some(ref password) => {
-                        let _ = profiles::save_password(&profile.id, password);
-                    }
-                    None => {
-                        let _ = profiles::delete_password(&profile.id);
-                    }
-                }
+        // 同一 profile 的后一次保存必须看到前一次结果，所以先把还在跑的保存落地。
+        let pending = self.join_profile_save();
+        let password = self.password.clone();
+        self.profile_save = Some(background(ctx, move || {
+            store_profile(&path, profile, &password)
+        }));
+        pending
+    }
+
+    /// 等待仍在后台进行的保存并应用其结果，返回需要提示的问题。
+    fn join_profile_save(&mut self) -> Option<String> {
+        let receiver = self.profile_save.take()?;
+        let result = receiver
+            .recv()
+            .unwrap_or_else(|_| Err(t("后台操作已中止。").to_owned()));
+        self.apply_profile_save(result)
+    }
+
+    /// 应用一次保存结果，返回需要提示给用户的问题（`None` 表示已保存）。
+    fn apply_profile_save(&mut self, result: Result<SavedProfile, String>) -> Option<String> {
+        match result {
+            Ok(SavedProfile {
+                profile,
+                profiles,
+                warning,
+            }) => {
+                self.profile = profile;
+                self.profiles = profiles;
+                self.credential_source = self.profile.remember.then(|| self.profile.clone());
+                warning
             }
-            return Err(tf("无法保存连接配置。{}", &[&error]));
+            Err(error) => Some(error),
         }
-        self.profile = profile;
-        self.profiles = latest;
-        self.credential_source = self.profile.remember.then(|| self.profile.clone());
-        if !self.profile.remember {
-            profiles::delete_password(&self.profile.id)
-                .map_err(|error| tf("配置已保存，但无法删除旧密码。{}", &[&error]))?;
+    }
+
+    /// Pin the login key in the form, the saved list and the stored file.
+    fn trust_server_key(&mut self, ctx: &egui::Context, key: [u8; 32]) {
+        self.profile.set_pinned_server_key(Some(key));
+        let pin = self.profile.pinned_server_key.clone();
+        if self.profile.id.is_empty() {
+            return;
         }
-        Ok(())
+        if let Some(saved) = self.profiles.iter_mut().find(|p| p.id == self.profile.id) {
+            saved.pinned_server_key = pin.clone();
+        }
+        if let Some(path) = self.path.clone() {
+            let id = self.profile.id.clone();
+            // 写盘要拿文件锁，放到后台；失败只意味着下次连接重新记住。
+            let _ = background(ctx, move || {
+                profiles::pin_server_key(&path, &id, &pin).map_err(|error| error.to_string())
+            });
+        }
     }
 
     fn fixed_window_size(&self) -> Result<FixedWindowSize, String> {
@@ -998,6 +1034,16 @@ impl App {
                 },
             });
         }
+        if let Some(result) = self.profile_save.as_ref().and_then(poll_background) {
+            self.profile_save = None;
+            if let Some(error) = self.apply_profile_save(result) {
+                if let Some(viewer) = &mut self.viewer {
+                    viewer.show_notice(ctx, error);
+                } else {
+                    self.fail(error);
+                }
+            }
+        }
         if let Some((action, result)) = self.verify.as_ref().and_then(|(action, receiver)| {
             poll_background(receiver).map(|result| (*action, result))
         }) {
@@ -1044,7 +1090,7 @@ impl App {
         for update in updates {
             match update {
                 Update::Attempting(label) => self.label = label,
-                Update::Connected(info, control) => {
+                Update::Connected(info, control, server_key) => {
                     self.mark_original_window(ctx);
                     #[cfg(feature = "qa")]
                     if let Some(qa) = &mut self.qa {
@@ -1054,8 +1100,15 @@ impl App {
                     if self.qa.is_some() && std::env::var_os("MACDESK_QA_MINI").is_some() {
                         self.set_mini(ctx, true);
                     }
+                    // 首次连上这台 Mac：记住它的登录密钥，之后换了密钥就拒绝发送密码。
+                    if let Some(key) = server_key
+                        && self.profile.pinned_server_key() != Some(key)
+                    {
+                        self.trust_server_key(ctx, key);
+                    }
+                    // 保存要拿文件锁、读写凭据管理器并同步落盘，交给后台线程执行。
                     let save_error = if self.profile.remember && self.credential_source.is_none() {
-                        self.save_profile_inner().err()
+                        self.start_profile_save(ctx)
                     } else {
                         None
                     };
@@ -1227,6 +1280,73 @@ impl App {
     }
 }
 
+/// 一次连接配置保存的结果；由后台线程产出，回到 UI 线程后才生效。
+struct SavedProfile {
+    profile: Profile,
+    profiles: Vec<Profile>,
+    /// 配置已落盘但仍需提示的问题（例如旧密码删除失败）。
+    warning: Option<String>,
+}
+
+/// 保存连接配置的 IO 部分：加锁、读写配置与 Windows 凭据，可在后台线程执行。
+fn store_profile(
+    path: &Path,
+    mut profile: Profile,
+    password: &Zeroizing<String>,
+) -> Result<SavedProfile, String> {
+    let _lock =
+        profiles::lock_store(path).map_err(|error| tf("无法锁定配置文件。{}", &[&error]))?;
+    let mut latest =
+        profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
+    if profile.id.is_empty() {
+        profile.id = profiles::new_id();
+    }
+    profile.name = profile.title().to_owned();
+    profile.username = profile.username.trim().to_owned();
+    if profile.remember && password.is_empty() {
+        return Err(t("请输入要保存的密码，或取消选中「记住密码」。").to_owned());
+    }
+    let previous_password = if profile.remember {
+        let previous = profiles::read_password(&profile.id).ok();
+        profiles::save_password(&profile.id, password)
+            .map_err(|error| tf("无法将密码保存到 Windows 凭据管理器。{}", &[&error]))?;
+        previous
+    } else {
+        None
+    };
+    if let Some(existing) = latest.iter_mut().find(|existing| existing.id == profile.id) {
+        *existing = profile.clone();
+    } else {
+        latest.push(profile.clone());
+    }
+    if let Err(error) = profiles::store(path, &latest) {
+        if profile.remember {
+            match &previous_password {
+                Some(password) => {
+                    let _ = profiles::save_password(&profile.id, password);
+                }
+                None => {
+                    let _ = profiles::delete_password(&profile.id);
+                }
+            }
+        }
+        return Err(tf("无法保存连接配置。{}", &[&error]));
+    }
+    // 配置已经落盘；旧密码删除失败只作为提示，不推翻这次保存。
+    let warning = if profile.remember {
+        None
+    } else {
+        profiles::delete_password(&profile.id)
+            .err()
+            .map(|error| tf("配置已保存，但无法删除旧密码。{}", &[&error]))
+    };
+    Ok(SavedProfile {
+        profile,
+        profiles: latest,
+        warning,
+    })
+}
+
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         LINE.to_normalized_gamma_f32()
@@ -1307,10 +1427,12 @@ impl Drop for App {
     }
 }
 
-fn background<T: Send + 'static>(
+/// 在后台线程执行一次可能失败的 IO。错误类型由调用方决定，但必须能承载
+/// 派发失败与通道中断这两条本地消息。
+fn background<T: Send + 'static, E: From<String> + Send + 'static>(
     ctx: &egui::Context,
-    run: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Receiver<Result<T, String>> {
+    run: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Receiver<Result<T, E>> {
     let (sender, receiver) = mpsc::channel();
     let worker_sender = sender.clone();
     let ctx = ctx.clone();
@@ -1321,15 +1443,17 @@ fn background<T: Send + 'static>(
             ctx.request_repaint();
         })
     {
-        let _ = sender.send(Err(error.to_string()));
+        let _ = sender.send(Err(E::from(error.to_string())));
     }
     receiver
 }
 
-fn poll_background<T>(receiver: &Receiver<Result<T, String>>) -> Option<Result<T, String>> {
+fn poll_background<T, E: From<String>>(receiver: &Receiver<Result<T, E>>) -> Option<Result<T, E>> {
     match receiver.try_recv() {
         Ok(result) => Some(result),
-        Err(mpsc::TryRecvError::Disconnected) => Some(Err(t("后台操作已中止。").into())),
+        Err(mpsc::TryRecvError::Disconnected) => {
+            Some(Err(E::from(t("后台操作已中止。").to_owned())))
+        }
         Err(mpsc::TryRecvError::Empty) => None,
     }
 }
@@ -1610,6 +1734,7 @@ mod launcher_tests {
         let (mut app, ctx) = launcher(&[], Startup::default(), false);
         assert_eq!(
             ctx.options(|options| options.input_options.max_double_click_delay),
+            // SAFETY: GetDoubleClickTime takes no arguments and only reads a system setting.
             f64::from(unsafe { super::GetDoubleClickTime() }) / 1000.0,
         );
         super::window::set_double_click_time(&ctx, 500);
@@ -1804,6 +1929,25 @@ mod launcher_tests {
                 && node.label() == Some("LAN fixture")
                 && node.toggled() == Some(Toggled::False)
         }));
+    }
+
+    #[test]
+    fn a_trusted_mac_offers_re_trust_only_for_the_pinned_address() {
+        let mut saved = profile("pinned", "Pinned fixture", "pinned.example");
+        saved.set_pinned_server_key(Some([7; 32]));
+        let (mut app, ctx) = launcher(&[saved], Startup::default(), false);
+        app.advanced = true;
+        let re_trust = |screen: &TreeUpdate| {
+            screen.nodes.iter().any(|(_, node)| {
+                node.role() == Role::Button && node.label() == Some("重新信任这台 Mac")
+            })
+        };
+        assert!(re_trust(&first_screen(&mut app, &ctx)));
+        assert_eq!(app.profile.pinned_server_key(), Some([7; 32]));
+        // A different address has no pin, so it can neither be blocked nor reset.
+        app.profile.host = "other.example".into();
+        assert!(!re_trust(&first_screen(&mut app, &ctx)));
+        assert_eq!(app.profile.pinned_server_key(), None);
     }
 
     #[test]

@@ -260,3 +260,9 @@ Windows 原生界面	Native Windows interface
 程序所在文件夹必须可写。	Choose a writable folder for the app before updating.
 无法启动更新助手。	Could not start the updater.
 无法移交更新文件。	Could not pass the downloaded file to the updater.
+启动时遮挡界面并要求 Windows Hello 验证。它不加密配置文件；保存的密码由 Windows 凭据管理器保护。	Covers the window at startup and asks for Windows Hello. It does not encrypt your connections; saved passwords are protected by Windows Credential Manager.
+登录密钥	Login key
+已记住这台 Mac 的登录密钥；密钥变化时会拒绝发送密码。Mac 重装系统后，请重新信任。	This Mac's login key is remembered; if it changes, your password is not sent. Trust it again after reinstalling macOS.
+重新信任这台 Mac	Trust this Mac again
+这台 Mac 的登录密钥与上次保存的不一致。可能有人在冒充它，也可能 Mac 重装过系统；确认无误后，请重新信任已保存配置里的这台 Mac。	This Mac's login key differs from the saved one. Someone may be impersonating it, or macOS was reinstalled; once you are sure, trust this Mac again in its saved connection.
+Mac 账户名或密码过长。	The Mac account name or password is too long.

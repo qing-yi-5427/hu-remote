@@ -1,9 +1,10 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ard_core::{Cursor, DesktopInfo, Event, Frame, Rect as Damage, SessionControl};
 use eframe::egui::{
-    self, Color32, ColorImage, PointerButton, Pos2, Rect, Sense, TextureFilter, TextureHandle,
-    TextureOptions, Vec2, pos2, vec2,
+    self, Color32, ColorImage, ImageData, PointerButton, Pos2, Rect, Sense, TextureFilter,
+    TextureHandle, TextureOptions, Vec2, pos2, vec2,
 };
 
 use crate::clipboard::Clipboard;
@@ -51,6 +52,12 @@ struct DesktopTexture {
     handle: TextureHandle,
     options: TextureOptions,
     first_pixel: Color32,
+    /// 上传像素时复用的缓冲池：整帧与脏区共用同一批容量，避免每帧重新分配。
+    pool: Vec<Arc<ColorImage>>,
+    /// 最近一次上传帧的时间，用来判断远端是否还在频繁变化。
+    last_frame: Instant,
+    /// 最近一次上传跳过了 mipmap 生成，静止后需要补一次。
+    mipmap_stale: bool,
 }
 
 #[derive(Default)]
@@ -175,9 +182,9 @@ impl Viewer {
     }
 
     fn next_frame(&mut self) -> Option<Frame> {
-        if !std::mem::take(&mut self.frame_ready) {
-            return None;
-        }
+        // A frame can wait without a notification: the session drops
+        // `FrameReady` when its queue is full but always keeps the frame.
+        self.frame_ready = false;
         let frame = self.control.take_frame()?;
         let width = usize::from(frame.width);
         let height = usize::from(frame.height);
@@ -193,22 +200,35 @@ impl Viewer {
     }
 
     fn paint_frame(&mut self, ctx: &egui::Context, frame: Option<Frame>, options: TextureOptions) {
+        let now = Instant::now();
         let Some(frame) = frame else {
             if let Some(texture) = &mut self.texture {
                 texture.set_filter(options);
+                texture.refresh_mipmaps(options);
             }
             return;
         };
         let first_pixel = opaque(frame.bgra.first_chunk::<4>().expect("validated frame"));
         match &mut self.texture {
-            Some(texture) => texture.update(&frame, options, first_pixel),
+            Some(texture) => texture.update(&frame, options, first_pixel, now),
             None => {
                 self.texture = Some(DesktopTexture {
                     handle: ctx.load_texture("macdesk-desktop", full_frame(&frame), options),
                     options,
                     first_pixel,
+                    pool: Vec::new(),
+                    last_frame: now,
+                    mipmap_stale: false,
                 })
             }
+        }
+        if self
+            .texture
+            .as_ref()
+            .is_some_and(|texture| texture.mipmap_stale)
+        {
+            // 远端暂停后由这条空闲重绘补上 mipmap，静止时必须走到一次。
+            ctx.request_repaint_after(MIPMAP_IDLE);
         }
         #[cfg(feature = "qa")]
         self.qa.observe(frame.width, frame.height);
@@ -719,6 +739,9 @@ fn desktop_filter(actual_size: bool, scale_px: f32) -> TextureOptions {
     }
 }
 
+/// 远端持续变化时跳过 mipmap 生成的空闲阈值；也用作静止后补生成的重绘延迟。
+const MIPMAP_IDLE: Duration = Duration::from_millis(200);
+
 impl DesktopTexture {
     fn set_filter(&mut self, options: TextureOptions) {
         if options != self.options {
@@ -730,50 +753,92 @@ impl DesktopTexture {
                 options,
             );
             self.options = options;
+            // 这次上传已经按新采样参数重建了 mip 链。
+            self.mipmap_stale = false;
         }
     }
 
-    fn update(&mut self, frame: &Frame, options: TextureOptions, first_pixel: Color32) {
+    /// 远端静止后补一次 mipmap：1×1 的部分上传只重建 mip 链，不重建纹理存储。
+    fn refresh_mipmaps(&mut self, options: TextureOptions) {
+        if !self.mipmap_stale {
+            return;
+        }
+        if options.mipmap_mode.is_none() {
+            // 采样不再使用 mipmap，无需补生成。
+            self.mipmap_stale = false;
+            return;
+        }
+        self.handle.set_partial(
+            [0, 0],
+            ColorImage::filled([1, 1], self.first_pixel),
+            options,
+        );
+        self.options = options;
+        self.mipmap_stale = false;
+    }
+
+    fn update(&mut self, frame: &Frame, options: TextureOptions, first_pixel: Color32, now: Instant) {
         let size = [usize::from(frame.width), usize::from(frame.height)];
+        // 远端仍在频繁变化时先不生成 mipmap：整张纹理重建 mip 链的开销换不来画质。
+        // 静止后由 refresh_mipmaps 补一次，锐利层不会一直缺失。
+        let throttle = options.mipmap_mode.is_some()
+            && now.saturating_duration_since(self.last_frame) < MIPMAP_IDLE;
+        let upload_options = if throttle {
+            options.with_mipmap_mode(None)
+        } else {
+            options
+        };
+        self.last_frame = now;
+        self.mipmap_stale = throttle;
         let damage = &frame.damage;
         let area: usize = damage
             .iter()
             .map(|rect| usize::from(rect.width) * usize::from(rect.height))
             .sum();
-        if self.handle.size() != size
-            || damage.is_empty()
+        let resize = self.handle.size() != size;
+        let full = damage.is_empty()
             || damage.len() > 24
             || area > size[0] * size[1] / 2
             || !damage
                 .iter()
-                .all(|rect| valid_damage(rect, size[0], size[1]))
-        {
-            self.handle.set(full_frame(frame), options);
+                .all(|rect| valid_damage(rect, size[0], size[1]));
+        if resize || full {
+            let image = upload_image(&mut self.pool, 0, size, |pixels| {
+                pixels.extend(frame.bgra.as_chunks::<4>().0.iter().map(opaque));
+            });
+            if resize {
+                // 尺寸变化只能重建纹理存储。
+                self.handle.set(image, upload_options);
+            } else {
+                // 尺寸未变时改走部分上传：glTexSubImage2D 不重新分配纹理存储，也就不会丢 mipmap。
+                self.handle.set_partial([0, 0], image, upload_options);
+            }
         } else {
             for (index, rect) in damage.iter().enumerate() {
                 let [x, y, w, h] = [rect.x, rect.y, rect.width, rect.height].map(usize::from);
-                let mut pixels = Vec::with_capacity(w * h);
-                for row in y..y + h {
-                    let offset = (row * size[0] + x) * 4;
-                    pixels.extend(
-                        frame.bgra[offset..offset + w * 4]
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(opaque),
-                    );
-                }
+                let image = upload_image(&mut self.pool, index + 1, [w, h], |pixels| {
+                    for row in y..y + h {
+                        let offset = (row * size[0] + x) * 4;
+                        pixels.extend(
+                            frame.bgra[offset..offset + w * 4]
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(opaque),
+                        );
+                    }
+                });
                 // Glow applies every patch before drawing. Rebuild mipmaps only after the final patch.
                 let patch_options = if index + 1 == damage.len() {
-                    options
+                    upload_options
                 } else {
-                    options.with_mipmap_mode(None)
+                    upload_options.with_mipmap_mode(None)
                 };
-                self.handle
-                    .set_partial([x, y], ColorImage::new([w, h], pixels), patch_options);
+                self.handle.set_partial([x, y], image, patch_options);
             }
         }
-        self.options = options;
+        // 记录真正下发的采样参数：被降级后 set_filter 能发现差异并补回 mipmap。
+        self.options = upload_options;
         self.first_pixel = first_pixel;
     }
 }
@@ -788,6 +853,30 @@ fn full_frame(frame: &Frame) -> ColorImage {
         size,
         frame.bgra.as_chunks::<4>().0.iter().map(opaque).collect(),
     )
+}
+
+/// 复用像素缓冲：epaint 的上传接口要求移交像素所有权，所以缓冲以 `Arc<ColorImage>`
+/// 交出；只有当我们仍是唯一持有者时才原地复用它的容量，避免每帧重新分配。
+fn upload_image(
+    pool: &mut Vec<Arc<ColorImage>>,
+    index: usize,
+    size: [usize; 2],
+    fill: impl FnOnce(&mut Vec<Color32>),
+) -> ImageData {
+    if pool.len() <= index {
+        pool.resize_with(index + 1, || Arc::new(ColorImage::default()));
+    }
+    if Arc::strong_count(&pool[index]) > 1 {
+        // 上一帧的像素还排在 epaint 的上传队列里，不能原地改写；旧缓冲随后自行释放。
+        pool[index] = Arc::new(ColorImage::default());
+    }
+    let image = Arc::get_mut(&mut pool[index]).expect("sole owner of the pixel buffer");
+    image.size = size;
+    image.source_size = vec2(size[0] as f32, size[1] as f32);
+    image.pixels.clear();
+    fill(&mut image.pixels);
+    debug_assert_eq!(image.pixels.len(), size[0] * size[1]);
+    ImageData::Color(Arc::clone(&pool[index]))
 }
 
 fn valid_damage(rect: &Damage, width: usize, height: usize) -> bool {
