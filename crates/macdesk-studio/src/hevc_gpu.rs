@@ -37,6 +37,9 @@ pub(super) use trace::{ColdTrace, PerfTrace, Phase};
 const MAX_STRIPES: usize = 4;
 const MAX_REGIONS: usize = 32;
 const MAX_EXCLUSIONS: usize = 8;
+const MAX_ROUNDED_REGIONS: usize = 4 * MAX_REGIONS;
+const CORNER_ROWS: i32 = 16;
+const SUBPIXEL: f64 = 256.0;
 const MAX_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_LAYERS: usize = 24;
 
@@ -423,6 +426,13 @@ pub(crate) struct Placement {
     pub(crate) image: [i32; 4],
     pub(crate) clip: [i32; 4],
     pub(crate) exclusions: Vec<[i32; 4]>,
+    pub(crate) rounded_menu: Option<RoundedExclusion>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RoundedExclusion {
+    edges: [i32; 4],
+    radius: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,6 +516,86 @@ impl Bounds {
     }
 }
 
+impl RoundedExclusion {
+    pub(super) fn new(edges: [i32; 4], radius: i32) -> Report<Self> {
+        let shape = Self { edges, radius };
+        let [left, top, right, bottom] = shape.physical_edges();
+        if left >= right || top >= bottom || !(1..=32768).contains(&radius) {
+            return Err("invalid rounded native video exclusion");
+        }
+        shape.outer_bounds()?;
+        Ok(shape)
+    }
+
+    fn physical_edges(self) -> [f64; 4] {
+        self.edges.map(|value| f64::from(value) / SUBPIXEL)
+    }
+
+    fn outer_bounds(self) -> Report<Bounds> {
+        let [left, top, right, bottom] = self.physical_edges();
+        let x = left.floor() as i32;
+        let y = top.floor() as i32;
+        Bounds::from_rect([x, y, right.ceil() as i32 - x, bottom.ceil() as i32 - y])
+    }
+
+    fn opaque_bands(self) -> Vec<Bounds> {
+        let [left, top, right, bottom] = self.physical_edges();
+        let radius = (f64::from(self.radius) / SUBPIXEL)
+            .min((right - left) / 2.0)
+            .min((bottom - top) / 2.0);
+        let mut y = top.ceil() as i32;
+        let end = bottom.floor() as i32;
+        let upper = ((top + radius).ceil() as i32).min(end);
+        let lower = ((bottom - radius).floor() as i32).max(upper);
+        let stride = (radius.ceil() as i32 + CORNER_ROWS - 1) / CORNER_ROWS;
+        let mut bands: Vec<Bounds> = Vec::new();
+        while y < end {
+            let next = if y < upper {
+                (y + stride).min(upper)
+            } else if y < lower {
+                lower
+            } else {
+                (y + stride).min(end)
+            };
+            // The outside edge of this band defines the narrowest point of
+            // the curved corner. Any pixel touched by translucent WebView
+            // antialiasing remains covered by the topmost video.
+            let distance = (top + radius - f64::from(y))
+                .max(f64::from(next) - (bottom - radius))
+                .max(0.0);
+            let inset = radius - (radius * radius - distance * distance).max(0.0).sqrt();
+            let x = (left + inset).ceil() as i32;
+            let right = (right - inset).floor() as i32;
+            if x < right {
+                if let Some(previous) = bands.last_mut()
+                    && previous.x == x
+                    && previous.right == right
+                    && previous.bottom == y
+                {
+                    previous.bottom = next;
+                } else {
+                    bands.push(Bounds {
+                        x,
+                        y,
+                        right,
+                        bottom: next,
+                    });
+                }
+            }
+            y = next;
+        }
+        bands
+    }
+}
+
+fn subtract_exclusion(regions: Vec<Bounds>, exclusion: Bounds) -> Vec<Bounds> {
+    let mut remaining = Vec::new();
+    for region in regions {
+        region.subtract(exclusion, &mut remaining);
+    }
+    remaining
+}
+
 impl Placement {
     fn regions(&self) -> Report<Vec<Bounds>> {
         if self.exclusions.len() > MAX_EXCLUSIONS {
@@ -515,17 +605,24 @@ impl Placement {
         let window = Bounds::from_rect(self.clip)?;
         let mut regions: Vec<_> = image.intersection(window).into_iter().collect();
         for exclude in &self.exclusions {
-            let exclusion = Bounds::from_rect(*exclude)?;
-            let mut remaining = Vec::new();
-            for region in regions {
-                region.subtract(exclusion, &mut remaining);
-            }
-            if remaining.len() > MAX_REGIONS {
+            regions = subtract_exclusion(regions, Bounds::from_rect(*exclude)?);
+            if regions.len() > MAX_REGIONS {
                 // Only hide in the bounded pathological case; never paint
                 // over an excluded control or allocate unbounded visuals.
                 return Ok(Vec::new());
             }
-            regions = remaining;
+        }
+        if let Some(menu) = self.rounded_menu {
+            let mut rounded = regions.clone();
+            for band in menu.opaque_bands() {
+                rounded = subtract_exclusion(rounded, band);
+                if rounded.len() > MAX_ROUNDED_REGIONS {
+                    // Complex overlapping controls still get their holes.
+                    // Use just the menu's outer rectangle in that case.
+                    return Ok(subtract_exclusion(regions, menu.outer_bounds()?));
+                }
+            }
+            return Ok(rounded);
         }
         Ok(regions)
     }
@@ -1310,6 +1407,7 @@ mod tests {
             image: [-2, 2, 26, 18],
             clip: [0, 3, 20, 16],
             exclusions: vec![[0, 3, 20, 3], [14, 5, 6, 9], [10, 8, 8, 4]],
+            rounded_menu: None,
         };
         let rects = placement.regions().unwrap();
         assert!(!rects.is_empty());
@@ -1331,6 +1429,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rounded_menu_keeps_video_at_partial_pixels_and_other_controls_opaque() {
+        for dpr in [1.25, 1.5, 2.0] {
+            let shape = [32.25, 20.5, 72.75, 74.5, 7.0]
+                .map(|value| (value * dpr * SUBPIXEL).round() as i32);
+            let rounded = RoundedExclusion::new(shape[..4].try_into().unwrap(), shape[4]).unwrap();
+            let placement = Placement {
+                image: [0, 0, 200, 180],
+                clip: [0, 0, 200, 180],
+                exclusions: vec![[0, 0, 200, 15], [17, 38, 60, 12]],
+                rounded_menu: Some(rounded),
+            };
+            let regions = placement.regions().unwrap();
+            let [left, top, right, bottom] = rounded.physical_edges();
+            let radius = f64::from(rounded.radius) / SUBPIXEL;
+            for y in 0..180 {
+                for x in 0..200 {
+                    let written = regions
+                        .iter()
+                        .filter(|r| x >= r.x && x < r.right && y >= r.y && y < r.bottom)
+                        .count();
+                    let opaque = [x, x + 1].into_iter().all(|x| {
+                        [y, y + 1].into_iter().all(|y| {
+                            let (x, y) = (f64::from(x), f64::from(y));
+                            let cx = x.clamp(left + radius, right - radius);
+                            let cy = y.clamp(top + radius, bottom - radius);
+                            (x - cx).hypot(y - cy) <= radius + 1e-9
+                        })
+                    });
+                    let ordinary = y < 15 || ((17..77).contains(&x) && (38..50).contains(&y));
+                    assert_eq!(written, usize::from(!opaque && !ordinary), "{dpr} {x} {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_menu_does_not_consume_rectangular_exclusion_budget() {
+        let placement = Placement {
+            image: [0, 0, 1000, 720],
+            clip: [0, 0, 1000, 720],
+            exclusions: (0..MAX_EXCLUSIONS)
+                .map(|i| [0, i as i32 * 50, 1000, 2])
+                .collect(),
+            rounded_menu: Some(
+                RoundedExclusion::new([301, 26, 640, 610].map(|n| n * 256), 56 * 256).unwrap(),
+            ),
+        };
+        let regions = placement.regions().unwrap();
+        let visible = |x, y| {
+            regions
+                .iter()
+                .any(|r| x >= r.x && x < r.right && y >= r.y && y < r.bottom)
+        };
+        assert!(visible(301, 26));
+        assert!(!visible(320, 50));
+        assert!(!visible(500, 192));
+        assert!(visible(900, 619));
+        assert!((1..=MAX_ROUNDED_REGIONS).contains(&regions.len()));
     }
 
     #[test]

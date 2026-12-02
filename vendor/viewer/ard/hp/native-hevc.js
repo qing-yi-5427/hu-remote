@@ -438,7 +438,8 @@ export class NativeHevc {
 
     placeGpu(rect) {
         if (!this.#gpu || !this.#ready || this.state === 'closed' ||
-            (rect && (rect.length < 8 || rect.length > 40 || rect.length % 4 ||
+            (rect && (rect.length < 8 || rect.length > 45 ||
+                (rect.length % 4 === 0 ? rect.length > 40 : rect.length < 13 || rect.length % 4 !== 1) ||
                 !rect.every(value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647)))) return false;
         const bytes = new Uint8Array(2 + (rect?.length ?? 0) * 4);
         bytes.set([GPU_CONTROL, GPU_PLACE]);

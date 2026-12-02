@@ -1000,16 +1000,33 @@ fn gpu_command(input: &[u8]) -> Report<GpuCommand> {
         }
         [0xff, 1, payload @ ..] => Ok(GpuCommand::Release(gpu_don(payload)?)),
         [0xff, 2] => Ok(GpuCommand::Place(None)),
-        [0xff, 2, payload @ ..]
-            if (32..=160).contains(&payload.len()) && payload.len().is_multiple_of(16) =>
-        {
-            let mut rects = payload.as_chunks::<16>().0.iter().map(gpu_rect);
+        [0xff, 2, payload @ ..] => {
+            // One menu may append four edges and its radius in 1/256 client
+            // pixels. Every other exclusion keeps the established rectangle.
+            let (rectangles, rounded_menu) = if payload.len() % 16 == 4 && payload.len() >= 52 {
+                let (rectangles, shape) = payload.split_at(payload.len() - 20);
+                let fields: &[[u8; 4]; 5] = shape
+                    .as_chunks::<4>()
+                    .0
+                    .try_into()
+                    .expect("rounded exclusion size");
+                let [left, top, right, bottom, radius] = fields.map(i32::from_be_bytes);
+                let shape = gpu::RoundedExclusion::new([left, top, right, bottom], radius)?;
+                (rectangles, Some(shape))
+            } else {
+                (payload, None)
+            };
+            if !(32..=160).contains(&rectangles.len()) || !rectangles.len().is_multiple_of(16) {
+                return Err("invalid GPU placement length");
+            }
+            let mut rects = rectangles.as_chunks::<16>().0.iter().map(gpu_rect);
             let image = rects.next().expect("image rectangle")?;
             let clip = rects.next().expect("clip rectangle")?;
             Ok(GpuCommand::Place(Some(gpu::Placement {
                 image,
                 clip,
                 exclusions: rects.collect::<Report<Vec<_>>>()?,
+                rounded_menu,
             })))
         }
         _ => Err("unknown GPU command"),
@@ -1475,6 +1492,24 @@ mod tests {
         assert_eq!(placed.image, image);
         assert_eq!(placed.clip, clip);
         assert_eq!(placed.exclusions, vec![tray]);
+        assert_eq!(placed.rounded_menu, None);
+        let edges = [64, 512, 8192, 23040];
+        let mut rounded = encode(&[image, clip, tray]);
+        rounded.extend(
+            edges
+                .into_iter()
+                .chain([13 * 256])
+                .flat_map(i32::to_be_bytes),
+        );
+        let Ok(GpuCommand::Place(Some(placed))) = gpu_command(&rounded) else {
+            panic!("could not decode rounded tool menu");
+        };
+        assert_eq!(placed.exclusions, vec![tray]);
+        assert_eq!(
+            placed.rounded_menu,
+            Some(gpu::RoundedExclusion::new(edges, 13 * 256).unwrap())
+        );
+        assert!(gpu_command(&rounded[..rounded.len() - 1]).is_err());
         assert!(gpu_command(&encode(&[image])).is_err());
         assert!(gpu_command(&encode(&[image; 11])).is_err());
         assert!(gpu_command(&encode(&[image, [0, 0, 0, 12]])).is_err());

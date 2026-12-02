@@ -153,19 +153,26 @@ export function nativeOverlayPlacement(target, view, viewport, overlays = []) {
     const clip = pixels(clipped);
     if (image[2] <= 0 || image[3] <= 0 || clip[2] <= 0 || clip[3] <= 0) return null;
     const exclusions = [];
-    for (const {left, top, right, bottom} of overlays) {
+    let roundedMenu = [];
+    for (const {left, top, right, bottom, radius = 0} of overlays) {
         const box = [Math.max(clipped[0], left), Math.max(clipped[1], top), Math.min(clipped[2], right), Math.min(clipped[3], bottom)];
         if (box[2] > box[0] && box[3] > box[1]) {
-            const [left, top, width, height] = pixels(box, true);
-            const x = Math.max(left, clip[0]), y = Math.max(top, clip[1]);
-            const w = Math.min(left + width, clip[0] + clip[2]) - x;
-            const h = Math.min(top + height, clip[1] + clip[3]) - y;
+            if (radius > 0 && roundedMenu.length === 0) {
+                // Preserve the uncut arc and subpixel geometry. Native placement
+                // exposes only the opaque menu, including at fractional DPI.
+                roundedMenu = [left, top, right, bottom, radius].map(value => Math.round(value * dpr * 256));
+                continue;
+            }
+            const [leftPx, topPx, widthPx, heightPx] = pixels(box, true);
+            const x = Math.max(leftPx, clip[0]), y = Math.max(topPx, clip[1]);
+            const w = Math.min(leftPx + widthPx, clip[0] + clip[2]) - x;
+            const h = Math.min(topPx + heightPx, clip[1] + clip[3]) - y;
             if (w <= 0 || h <= 0) continue;
             if (exclusions.length === 8) return null;
             exclusions.push([x, y, w, h]);
         }
     }
-    return [...image, ...clip, ...exclusions.flat()];
+    return [...image, ...clip, ...exclusions.flat(), ...roundedMenu];
 }
 
 export class VideoSink {
@@ -403,7 +410,14 @@ export class VideoSink {
                 const style = getComputedStyle(element);
                 return style.display !== 'none' && style.visibility === 'visible' && Number(style.opacity) > 0;
             });
-            rect = nativeOverlayPlacement(target, this._view(), viewport, overlays.map(element => element.getBoundingClientRect()));
+            rect = nativeOverlayPlacement(target, this._view(), viewport, overlays.map(element => {
+                const bounds = element.getBoundingClientRect();
+                if (element.id !== 'deskTools') return bounds;
+                const radius = getComputedStyle(element).borderRadius;
+                if (!/^\d+(?:\.\d+)?px$/.test(radius)) return bounds;
+                const {left, top, right, bottom} = bounds;
+                return {left, top, right, bottom, radius:parseFloat(radius)};
+            }));
             if (!rect) disposition = 'no valid viewport';
         }
         const key = rect?.join() ?? 'hidden';

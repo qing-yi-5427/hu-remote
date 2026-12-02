@@ -52,22 +52,60 @@ const VIRTUAL_DISPLAY_OPTIONS: [(VirtualResolution, &str, &str); 6] = [
     ),
 ];
 
+const DISPLAY_CHOICE_WIDTH: f32 = 185.0;
+
 fn virtual_display_choice(ui: &mut Ui, selected: &mut VirtualResolution) {
     let (_, label, hint) = VIRTUAL_DISPLAY_OPTIONS
         .iter()
         .find(|(mode, _, _)| mode == selected)
         .expect("every resolution has a display label");
-    egui::ComboBox::new("virtual-display-resolution", t("虚拟屏分辨率"))
-        .width(185.0)
-        .selected_text(t(label))
+    let caption = t(label);
+    let response = egui::ComboBox::from_id_salt("virtual-display-resolution")
+        .width(ui.available_width().min(DISPLAY_CHOICE_WIDTH))
+        .wrap_mode(egui::TextWrapMode::Truncate)
+        .selected_text(caption)
         .show_ui(ui, |ui| {
             for (mode, label, hint) in VIRTUAL_DISPLAY_OPTIONS {
                 ui.selectable_value(selected, mode, t(label))
                     .on_hover_text(t(hint));
             }
         })
-        .response
-        .on_hover_text(t(hint));
+        .response;
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(
+            egui::WidgetType::ComboBox,
+            response.enabled(),
+            t("虚拟屏分辨率"),
+        );
+        info.current_text_value = Some(caption.to_owned());
+        info
+    });
+    response.on_hover_text(t(hint));
+}
+
+fn display_mode_heading(ui: &mut Ui, screen: ScreenMode, selected: &mut VirtualResolution) {
+    if screen == ScreenMode::Original {
+        field_label(ui, t("显示方式"));
+        return;
+    }
+    let mut pick = |ui: &mut Ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            virtual_display_choice(ui, selected);
+        });
+    };
+    let fits_inline = ui
+        .horizontal(|ui| {
+            field_label(ui, t("显示方式"));
+            let fits = ui.available_width() >= DISPLAY_CHOICE_WIDTH;
+            if fits {
+                pick(ui);
+            }
+            fits
+        })
+        .inner;
+    if !fits_inline {
+        pick(ui);
+    }
 }
 
 impl App {
@@ -523,8 +561,12 @@ impl App {
     }
 
     fn mode_picker(&mut self, ui: &mut Ui) {
+        display_mode_heading(
+            ui,
+            self.profile.screen,
+            &mut self.profile.virtual_resolution,
+        );
         let fixed = self.profile.virtual_resolution == VirtualResolution::FixedWindow;
-        field_label(ui, t("显示方式"));
         egui::Frame::new()
             .fill(APP)
             .corner_radius(6)
@@ -564,31 +606,30 @@ impl App {
                     }
                 });
             });
-        if self.profile.screen == ScreenMode::Dynamic {
-            virtual_display_choice(ui, &mut self.profile.virtual_resolution);
-            if self.profile.virtual_resolution == VirtualResolution::FixedWindow {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    let label = ui.label(
-                        egui::RichText::new(t("远程画面区（物理像素）"))
-                            .color(TEXT)
-                            .size(13.0)
-                            .strong(),
-                    );
-                    let response = ui
-                        .add_sized(
-                            [138.0, 34.0],
-                            egui::TextEdit::singleline(&mut self.fixed_window_input)
-                                .hint_text(t("宽 × 高"))
-                                .char_limit(32)
-                                .margin(egui::Margin::symmetric(10, 6)),
-                        )
-                        .labelled_by(label.id);
-                    underline(ui, &response);
-                });
-                if let Err(error) = self.fixed_window_size() {
-                    ui.label(egui::RichText::new(error).size(13.0).color(DANGER));
-                }
+        if self.profile.screen == ScreenMode::Dynamic
+            && self.profile.virtual_resolution == VirtualResolution::FixedWindow
+        {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label(
+                    egui::RichText::new(t("远程画面区（物理像素）"))
+                        .color(TEXT)
+                        .size(13.0)
+                        .strong(),
+                );
+                let response = ui
+                    .add_sized(
+                        [138.0, 34.0],
+                        egui::TextEdit::singleline(&mut self.fixed_window_input)
+                            .hint_text(t("宽 × 高"))
+                            .char_limit(32)
+                            .margin(egui::Margin::symmetric(10, 6)),
+                    )
+                    .labelled_by(label.id);
+                underline(ui, &response);
+            });
+            if let Err(error) = self.fixed_window_size() {
+                ui.label(egui::RichText::new(error).size(13.0).color(DANGER));
             }
         }
     }
@@ -994,6 +1035,79 @@ fn show_notice(ui: &mut Ui, notice: &Notice) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::accesskit::{Role, TreeUpdate};
+
+    fn render_display_heading(width: f32, mode: ScreenMode) -> TreeUpdate {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut choice = VirtualResolution::FixedWindow;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width, 180.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| display_mode_heading(ui, mode, &mut choice));
+            },
+        )
+        .platform_output
+        .accesskit_update
+        .unwrap()
+    }
+
+    #[test]
+    fn display_choice_is_right_aligned_and_wraps_without_a_visible_label() {
+        let choice_name = t("虚拟屏分辨率");
+        for (width, inline) in [(430.0, true), (205.0, false)] {
+            let tree = render_display_heading(width, ScreenMode::Dynamic);
+            let title = tree
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.role() == Role::Label && node.value() == Some(t("显示方式")))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap();
+            let choice = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::ComboBox)
+                .unwrap()
+                .1
+                .clone();
+            assert_eq!(choice.label(), Some(choice_name));
+            assert_eq!(choice.value(), Some(t("固定窗口尺寸")));
+            assert!(!tree.nodes.iter().any(|(_, node)| {
+                node.role() == Role::Label && node.value() == Some(choice_name)
+            }));
+            let bounds = choice.bounds().unwrap();
+            assert!(
+                bounds.x1 <= f64::from(width) && bounds.x1 > f64::from(width - 14.0),
+                "{bounds:?}"
+            );
+            if inline {
+                assert!(
+                    title.x1 < bounds.x0 && bounds.y0 <= title.y0 && bounds.y1 >= title.y1,
+                    "{title:?}, {bounds:?}"
+                );
+            } else {
+                assert!(title.y1 <= bounds.y0, "{title:?}, {bounds:?}");
+            }
+        }
+        let original = render_display_heading(430.0, ScreenMode::Original);
+        assert!(
+            !original
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::ComboBox)
+        );
+    }
 
     #[test]
     fn virtual_display_menu_shows_the_individual_description_on_hover() {
