@@ -28,6 +28,9 @@ fn rng(buffer: &mut [u8]) -> io::Result<()> {
 }
 
 fn credentials(username: &str, password: &str) -> io::Result<Zeroizing<[u8; 128]>> {
+    if username.len() > 63 || password.len() > 63 {
+        return Err(invalid("Mac 账户名或密码过长。"));
+    }
     let mut data = Zeroizing::new([0; 128]);
     rng(&mut *data)?;
     data[..username.len()].copy_from_slice(username.as_bytes());
@@ -89,6 +92,7 @@ fn ard_rsa(
     writer: &mut impl Write,
     username: &str,
     password: &str,
+    identity: Option<&crate::identity::HostIdentity>,
 ) -> io::Result<Zeroizing<[u8; 16]>> {
     writer.write_all(&[33, 0, 0, 0, 10, 1, 0, b'R', b'S', b'A', b'1', 0, 0, 0, 0])?;
     let len = reader.u32()? as usize;
@@ -106,6 +110,9 @@ fn ard_rsa(
         .map_err(|_| invalid("Mac RSA 登录密钥无效。"))?;
     if !(1024..=4096).contains(&server.n().bits()) {
         return Err(invalid("Mac RSA 登录密钥长度不受支持。"));
+    }
+    if let Some(identity) = identity {
+        identity.verify(&server)?;
     }
     let mut key = Zeroizing::new([0; 16]);
     rng(&mut *key)?;
@@ -186,6 +193,7 @@ pub(crate) fn handshake(
     writer: &mut impl Write,
     auth: &Authentication,
     display: DisplayMode,
+    identity: Option<&crate::identity::HostIdentity>,
 ) -> Result<Handshake, Error> {
     let banner = reader.array::<12>()?;
     if !banner.starts_with(b"RFB 003.")
@@ -236,9 +244,12 @@ pub(crate) fn handshake(
     };
     let key = match auth {
         Authentication::MacAccount { username, password } if offered.contains(&33) => {
-            Some(ard_rsa(reader, writer, username, password)?)
+            Some(ard_rsa(reader, writer, username, password, identity)?)
         }
         Authentication::MacAccount { username, password } if offered.contains(&30) => {
+            if identity.is_some() {
+                return Err(Error::Authentication(crate::identity::NO_IDENTITY));
+            }
             writer.write_all(&[30])?;
             Some(ard_dh(reader, writer, username, password)?)
         }
@@ -289,4 +300,21 @@ pub(crate) fn handshake(
         width,
         height,
     })
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::credentials;
+
+    #[test]
+    fn fixed_credentials_fields_reserve_space_for_their_nul() {
+        let field = format!("{}a", "é".repeat(31));
+        let payload = credentials(&field, &field).unwrap();
+        assert_eq!(&payload[..63], field.as_bytes());
+        assert_eq!(&payload[64..127], field.as_bytes());
+        assert_eq!((payload[63], payload[127]), (0, 0));
+        let too_long = "é".repeat(32);
+        assert!(credentials(&too_long, "fixture").is_err());
+        assert!(credentials("fixture", &too_long).is_err());
+    }
 }

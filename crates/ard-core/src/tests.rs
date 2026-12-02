@@ -36,6 +36,7 @@ fn accept(listener: TcpListener) -> TcpStream {
 
 fn native_options(port: u16) -> ConnectionOptions {
     ConnectionOptions {
+        identity: None,
         host: "127.0.0.1".into(),
         port,
         auth: Authentication::MacAccount {
@@ -164,6 +165,7 @@ fn explicit_vnc_uses_challenge_and_requests_incremental_frames() {
         socket.write_all(&[3, 0, 0, 0, 0, 0, 0, 1, 0xe9]).unwrap();
     });
     let session = connect(ConnectionOptions {
+        identity: None,
         host: "127.0.0.1".into(),
         port,
         auth: Authentication::VncPassword("fixture".into()),

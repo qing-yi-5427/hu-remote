@@ -1,11 +1,14 @@
 mod auth;
+mod events;
 mod frame;
+pub mod identity;
 mod protocol;
 mod session;
 #[cfg(test)]
 mod tests;
 mod wire;
 
+pub use events::{EventReceiver, RecvError};
 pub use frame::{Cursor, Frame, Rect};
 pub use session::{
     ConnectCancellation, Session, SessionControl, connect, connect_to_display, connect_with_cancel,
@@ -19,6 +22,7 @@ pub struct ConnectionOptions {
     pub host: String,
     pub port: u16,
     pub auth: Authentication,
+    pub identity: Option<identity::HostIdentity>,
 }
 
 pub enum Authentication {
@@ -98,6 +102,7 @@ pub enum Error {
     Cancelled,
     Closed,
     QueueFull,
+    EventQueueFull,
 }
 
 impl Error {
@@ -129,6 +134,9 @@ impl fmt::Display for Error {
             Self::Cancelled => formatter.write_str("已取消连接。"),
             Self::Closed => formatter.write_str("屏幕共享已断开。"),
             Self::QueueFull => formatter.write_str("Mac 未及时接收操作，屏幕共享已断开。"),
+            Self::EventQueueFull => {
+                formatter.write_str("未及时处理 Mac 的剪贴板更新，屏幕共享已断开。")
+            }
         }
     }
 }

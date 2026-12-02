@@ -11,14 +11,17 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use rust_embed::RustEmbed;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -47,9 +50,18 @@ pub(crate) enum Target {
     },
 }
 
+struct CancelAddressLookup(Arc<AtomicBool>);
+
+impl Drop for CancelAddressLookup {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 impl Target {
     async fn connect(&self) -> io::Result<TcpStream> {
         let deadline = Duration::from_secs(10);
+        let end = Instant::now() + deadline;
         tokio::time::timeout(deadline, async {
             match self {
                 Self::Fixed(address) => TcpStream::connect(address).await,
@@ -59,14 +71,12 @@ impl Target {
                     discovered,
                 } => {
                     let (host, port, discovered) = (host.clone(), *port, *discovered);
+                    let cancel = CancelAddressLookup(Arc::new(AtomicBool::new(false)));
+                    let cancelled = Arc::clone(&cancel.0);
                     let stream = tokio::task::spawn_blocking(move || {
-                        ard_links::connect_local(
-                            &host,
-                            port,
-                            discovered,
-                            Instant::now() + deadline,
-                            || false,
-                        )
+                        ard_links::connect_local(&host, port, discovered, end, || {
+                            cancelled.load(Ordering::Acquire)
+                        })
                     })
                     .await
                     .map_err(io::Error::other)??;
@@ -90,6 +100,7 @@ impl Drop for WirePeer {
 #[derive(Clone)]
 struct Session {
     target: Target,
+    identity: Option<ard_core::identity::HostIdentity>,
     peer: Arc<Mutex<Option<SocketAddr>>>,
     authority: String,
     origin: String,
@@ -123,6 +134,7 @@ struct HevcGpuQuery {
 
 pub async fn start(
     target: Target,
+    identity: Option<ard_core::identity::HostIdentity>,
     allow_media: bool,
     allow_clipboard: bool,
     clipboard_owner: isize,
@@ -135,6 +147,7 @@ pub async fn start(
     let prefix = format!("/{}", uuid::Uuid::new_v4().simple());
     let state = Session {
         target,
+        identity,
         peer: Arc::new(Mutex::new(None)),
         authority,
         origin: origin.clone(),
@@ -156,6 +169,10 @@ pub async fn start(
     };
     let routes = Router::new()
         .route("/wire", get(wire))
+        .route(
+            "/host-identity",
+            post(host_identity).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
         .route("/media", get(media))
         .route("/avc", get(decode_avc))
         .route("/hevc", get(decode_hevc))
@@ -324,6 +341,22 @@ async fn asset(Path(path): Path<String>, method: Method) -> Response {
 fn same_origin(s: &Session, h: &HeaderMap) -> bool {
     h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) == Some(&s.origin)
 }
+async fn host_identity(State(s): State<Session>, headers: HeaderMap, bytes: Bytes) -> Response {
+    if !same_origin(&s, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(identity) = s.identity else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    if bytes.is_empty() {
+        return (StatusCode::FORBIDDEN, ard_core::identity::NO_IDENTITY).into_response();
+    }
+    match tokio::task::spawn_blocking(move || identity.verify_der(&bytes)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(err)) => (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
 async fn clipboard_image(State(s): State<Session>, headers: HeaderMap, bytes: Bytes) -> Response {
     if !s.allow_clipboard || !same_origin(&s, &headers) {
         return StatusCode::FORBIDDEN.into_response();
@@ -366,7 +399,27 @@ async fn wire(State(s): State<Session>, h: HeaderMap, ws: WebSocketUpgrade) -> R
         .max_message_size(32 << 20)
         .on_upgrade(move |ws| async move {
             let _slot = slot;
-            let Ok(tcp) = s.target.connect().await else {
+            let (mut rx, mut tx) = ws.split();
+            let dial = s.target.connect();
+            tokio::pin!(dial);
+            let mut early_input = None;
+            let connected = tokio::select! {
+                result = &mut dial => result,
+                message = async {
+                    loop {
+                        match tx.next().await {
+                            Some(Ok(Message::Binary(data))) => break Some(data),
+                            Some(Ok(Message::Ping(_) | Message::Pong(_))) => (),
+                            _ => break None,
+                        }
+                    }
+                } => {
+                    let Some(data) = message else { return; };
+                    early_input = Some(data);
+                    dial.await
+                }
+            };
+            let Ok(tcp) = connected else {
                 return;
             };
             let Ok(peer) = tcp.peer_addr() else {
@@ -377,7 +430,6 @@ async fn wire(State(s): State<Session>, h: HeaderMap, ws: WebSocketUpgrade) -> R
             // the peer while this one is still carrying RFB.
             let _peer = WirePeer(s.peer.clone());
             let _ = tcp.set_nodelay(true);
-            let (mut rx, mut tx) = ws.split();
             let (mut read, mut write) = tcp.into_split();
             let outgoing = async {
                 let mut buf = BytesMut::with_capacity(65536);
@@ -392,6 +444,9 @@ async fn wire(State(s): State<Session>, h: HeaderMap, ws: WebSocketUpgrade) -> R
                 }
             };
             let incoming = async {
+                if let Some(data) = early_input {
+                    write.write_all(&data).await?;
+                }
                 while let Some(Ok(msg)) = tx.next().await {
                     match msg {
                         Message::Binary(b) => write.write_all(&b).await?,
@@ -570,18 +625,53 @@ async fn capture_packets(
     mac: IpAddr,
     sender: tokio::sync::mpsc::Sender<BytesMut>,
 ) -> io::Result<()> {
-    let mut packet = vec![0; 65536];
-    packet[0] = index;
+    const DATAGRAM: usize = u16::MAX as usize;
+    const ARENA_BYTES: usize = 4 * (DATAGRAM + 1);
+    // Split the initialized packet off in place. A burst shares one allocation
+    // until the writer has sent or authenticated its packets.
+    let mut arena = BytesMut::with_capacity(ARENA_BYTES);
     loop {
-        let (len, addr) = socket.recv_from(&mut packet[1..]).await?;
-        if len > 0
-            && addr.ip() == mac
-            && sender
-                .send(BytesMut::from(&packet[..1 + len]))
-                .await
-                .is_err()
-        {
+        if !arena.try_reclaim(DATAGRAM + 1) {
+            // reserve() on a shared tail allocates only the minimum, which
+            // would put the next packet back on the allocation path.
+            arena = BytesMut::with_capacity(ARENA_BYTES);
+        }
+        arena.extend_from_slice(&[index]);
+        let (len, addr) = socket
+            .recv_buf_from(&mut (&mut arena).limit(DATAGRAM))
+            .await?;
+        if len == 0 || addr.ip() != mac {
+            arena.clear();
+            continue;
+        }
+        if sender.send(arena.split()).await.is_err() {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn udp_capture_splits_exact_lengths_and_ignores_empty_packets() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(async move { capture_packets(1, &socket, address.ip(), tx).await });
+        for packet in [&[4, 5, 6][..], &[], &[8][..]] {
+            source.send_to(packet, address).await.unwrap();
+        }
+        let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+            (rx.recv().await.unwrap(), rx.recv().await.unwrap())
+        })
+        .await
+        .unwrap();
+        // The first allocation is still held while later packets land.
+        assert_eq!(&first[..], &[1, 4, 5, 6]);
+        assert_eq!(&second[..], &[1, 8]);
+        task.abort();
     }
 }

@@ -506,7 +506,11 @@ impl Protocol {
         if width == 0 && height == 0 {
             return Ok(false);
         }
+        let old_area = self.pixels.full().area();
         if self.pixels.resize(width, height)? {
+            if self.pixels.full().area() < old_area {
+                self.codecs.release_peak();
+            }
             shared.set_dimensions(width, height);
             self.damage.clear();
             self.damage.push(self.pixels.full());

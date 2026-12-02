@@ -14,7 +14,7 @@ zh-CN	en
 语言	Language
 已启用启动保护	Startup lock on
 启动保护	Startup lock
-启动时通过 Windows Hello 验证身份	Verify with Windows Hello at startup
+启动时通过 Windows Hello 解锁界面。连接配置保存在普通文件中，记住的密码由 Windows 凭据管理器保护。	Windows Hello unlocks the app at startup. Connection profiles are stored in a regular file, and saved passwords are protected by Windows Credential Manager.
 手动连接	Connect manually
 已保存	Saved
 暂无连接	No saved connections
@@ -162,6 +162,13 @@ Windows 剪贴板暂不可用。	The Windows clipboard is temporarily unavailabl
 无法加载保存的密码，请重新输入。{}	Could not load the saved password. Enter it again. {}
 找不到快捷方式指定的连接配置。	The connection specified by the shortcut was not found.
 连接配置已保存。	Connection saved.
+正在保存连接配置…	Saving connection…
+此连接配置已在其他窗口更改。请重新打开互后重试。	Another window changed this connection profile. Reopen 互 and try again.
+此连接配置已在其他窗口更改。请重新选择。	Another window changed this connection profile. Select the connection again.
+正在保存连接配置。请稍后重新选择。	Connection profiles are being saved. Select the connection again once saving finishes.
+正在保存连接配置。请稍后再试。	Connection profiles are being saved. Try again shortly.
+无法更新已保存的密码，请新建连接配置。	Could not update the saved password. Create a new connection profile.
+{} 已停用旧密码，请重新打开互并重新输入。	{} The old password was disabled. Reopen 互 and enter the password again.
 找不到 Windows 本地数据目录。	The Windows local data folder was not found.
 无法锁定配置文件。{}	Could not lock the configuration file. {}
 请输入要保存的密码，或取消选中「记住密码」。	Enter a password to save, or turn off Remember password.
@@ -210,6 +217,7 @@ Mac 已断开连接。	The Mac disconnected.
 已取消连接。	Connection canceled.
 屏幕共享已断开。	Screen sharing disconnected.
 Mac 未及时接收操作，屏幕共享已断开。	The Mac did not respond to input in time. Screen sharing disconnected.
+未及时处理 Mac 的剪贴板更新，屏幕共享已断开。	The app could not process the Mac clipboard updates in time. Screen sharing disconnected.
 Mac 未授权此显示会话。	The Mac did not authorize this display session.
 Mac 拒绝了屏幕共享会话。	The Mac rejected the screen sharing session.
 这个地址没有提供受支持的屏幕共享服务。	This address does not offer a supported screen sharing service.
@@ -257,6 +265,16 @@ Windows 原生界面	Native Windows interface
 更新文件校验失败。	The update file could not be verified.
 请关闭其他互窗口和高级会话后再次更新。	Close other 互 windows and advanced sessions, then try again.
 更新助手未能准备就绪。	The updater could not get ready.
+Mac 登录密钥已改变。请在 Mac 上核实身份，再到高级设置中重置信任。	The Mac login key has changed. Verify the Mac's identity, then reset trust in Advanced settings.
+此 Mac 的登录方式无法验证主机身份。请通过 SSH 隧道连接。	This Mac's login method cannot verify its identity. Connect through an SSH tunnel.
+无法读取或保存 Mac 的登录密钥。请检查本地配置目录。	Could not read or save the Mac login key. Check your local configuration folder.
+Mac RSA 登录密钥无效。	The Mac sent an invalid RSA login key.
+Mac RSA 登录密钥长度不受支持。	The Mac's RSA login key length is unsupported.
+Mac RSA 登录应答无效。	The Mac sent an invalid RSA login response.
+重置 Mac 身份信任	Reset Mac identity trust
+核实 {} 是你的 Mac 后，再忘记此地址的登录密钥。	Verify that {} is your Mac before forgetting its login key.
+忘记登录密钥	Forget login key
+下次连接将重新记住这台 Mac 的登录密钥。	The Mac's login key will be recorded on the next connection.
 程序所在文件夹必须可写。	Choose a writable folder for the app before updating.
 无法启动更新助手。	Could not start the updater.
 无法移交更新文件。	Could not pass the downloaded file to the updater.

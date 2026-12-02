@@ -92,7 +92,7 @@ fn read_resolution<'de, D: serde::Deserializer<'de>>(
     })
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
     pub id: String,
@@ -109,6 +109,7 @@ pub struct Profile {
     pub fixed_window: FixedWindowSize,
     pub video_codec: VideoCodec,
     pub remember: bool,
+    pub credential_revision: u64,
     pub clipboard: bool,
     pub reconnect: bool,
     pub mac_shortcuts: bool,
@@ -138,6 +139,7 @@ impl Default for Profile {
             fixed_window: FixedWindowSize::default(),
             video_codec: VideoCodec::Auto,
             remember: false,
+            credential_revision: 0,
             clipboard: true,
             reconnect: true,
             mac_shortcuts: true,
@@ -205,15 +207,47 @@ pub fn load(path: &Path) -> io::Result<Vec<Profile>> {
 }
 
 pub fn lock_store(path: &Path) -> io::Result<fs::File> {
+    let lock = store_lock_file(path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub fn try_lock_store(path: &Path) -> io::Result<fs::File> {
+    let lock = store_lock_file(path)?;
+    lock.try_lock().map_err(io::Error::from)?;
+    Ok(lock)
+}
+
+fn store_lock_file(path: &Path) -> io::Result<fs::File> {
     let directory = path.parent().expect("profile directory");
     fs::create_dir_all(directory)?;
-    let lock = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(directory.join("profiles.lock"))?;
-    lock.lock()?;
-    Ok(lock)
+        .open(directory.join("profiles.lock"))
+}
+
+pub fn read_bound_password(
+    path: &Path,
+    selected: &Profile,
+    read: impl FnOnce(&str) -> io::Result<Zeroizing<String>>,
+) -> io::Result<Option<Zeroizing<String>>> {
+    // A profile selection must remain responsive while another connection saves.
+    let _lock = try_lock_store(path)?;
+    let latest = load(path)?;
+    if selected.id.is_empty()
+        || !latest.iter().any(|saved| {
+            saved.id == selected.id
+                && saved.remember
+                && saved.credential_revision == selected.credential_revision
+                && selected.matches_credential(saved)
+        })
+    {
+        return Ok(None);
+    }
+    // Hold the same store lock as the writer so a rebind cannot occur before CredReadW.
+    read(&selected.id).map(Some)
 }
 
 pub fn store(path: &Path, value: &(impl Serialize + ?Sized)) -> io::Result<()> {
@@ -441,5 +475,87 @@ mod resolution_tests {
                 codec
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    #[test]
+    fn stored_password_reads_require_the_current_binding_and_hold_the_store_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        let selected = Profile {
+            id: "fixture-id".into(),
+            host: "fixture.example".into(),
+            username: "fixture-user".into(),
+            fallback: "192.0.2.10:5900".into(),
+            ssh: true,
+            ssh_host: "old-gateway.example".into(),
+            remember: true,
+            ..Profile::default()
+        };
+        let do_not_read = |_: &str| panic!("credential read for an outdated binding");
+        for updated in [
+            Profile {
+                host: "new.example".into(),
+                ..selected.clone()
+            },
+            Profile {
+                username: "different-user".into(),
+                ..selected.clone()
+            },
+            Profile {
+                auth: Auth::Vnc,
+                ..selected.clone()
+            },
+            Profile {
+                fallback: "192.0.2.11:5900".into(),
+                ..selected.clone()
+            },
+            Profile {
+                ssh_host: "new-gateway.example".into(),
+                ..selected.clone()
+            },
+            Profile {
+                remember: false,
+                ..selected.clone()
+            },
+            Profile {
+                credential_revision: 1,
+                ..selected.clone()
+            },
+        ] {
+            store(&path, &[updated]).unwrap();
+            assert!(
+                read_bound_password(&path, &selected, do_not_read)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        store(&path, &[] as &[Profile]).unwrap();
+        assert!(
+            read_bound_password(&path, &selected, do_not_read)
+                .unwrap()
+                .is_none()
+        );
+
+        store(&path, std::slice::from_ref(&selected)).unwrap();
+        let active_writer = lock_store(&path).unwrap();
+        let busy = read_bound_password(&path, &selected, do_not_read).unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        drop(active_writer);
+
+        let password = read_bound_password(&path, &selected, |id| {
+            assert_eq!(id, "fixture-id");
+            let lock = store_lock_file(&path)?;
+            let busy = lock.try_lock().map_err(io::Error::from).unwrap_err();
+            assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+            Ok(Zeroizing::new("fixture-only".into()))
+        })
+        .unwrap()
+        .expect("current binding is allowed to read the secret");
+        assert!(&*password == "fixture-only");
     }
 }

@@ -5,18 +5,13 @@ mod hevc;
 mod hevc_shared;
 mod image_clipboard;
 mod locale;
+mod picture_buffer;
 mod settings;
 mod srtp;
 mod window_size;
 use ard_links::window_size::{FixedWindowSize, MachineKey};
 use std::io::Read;
-use std::{
-    collections::HashMap,
-    error::Error,
-    net::{SocketAddr, ToSocketAddrs},
-    path::PathBuf,
-    rc::Rc,
-};
+use std::{collections::HashMap, error::Error, net::SocketAddr, path::PathBuf, rc::Rc};
 use tao::{
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size},
     event::{Event, WindowEvent},
@@ -148,11 +143,16 @@ fn run(
             discovered: options.get("--discovery-ip").and_then(|ip| ip.parse().ok()),
         },
         None => bridge::Target::Fixed(
-            (host, port)
-                .to_socket_addrs()
-                .map_err(|error| locale.error("无法解析 Mac 地址：{error}", error))?
-                .min_by_key(|a| a.is_ipv6())
-                .ok_or(locale.text("无法解析 Mac 地址"))?,
+            ard_links::resolve_host(
+                host,
+                port,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                || false,
+            )
+            .map_err(|error| locale.error("无法解析 Mac 地址：{error}", error))?
+            .into_iter()
+            .min_by_key(|a| a.is_ipv6())
+            .ok_or(locale.text("无法解析 Mac 地址"))?,
         ),
     };
     let reduced_color = tunnel.is_some()
@@ -220,6 +220,11 @@ fn run(
     let prefix = runtime
         .block_on(bridge::start(
             mac,
+            if tunnel.is_none() {
+                Some(ard_core::identity::HostIdentity::for_endpoint(host, port)?)
+            } else {
+                None
+            },
             tunnel.is_none(),
             !read_only,
             clipboard_owner,

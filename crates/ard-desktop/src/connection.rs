@@ -3,10 +3,11 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
 
+use crate::clipboard::ClipboardReply;
 use crate::i18n::{connection_error, t, tf};
 use ard_core::{
     Authentication, ConnectCancellation, ConnectionOptions, DesktopInfo, DisplayMode, Event,
-    FrameQuality, Session, SessionControl,
+    FrameQuality, RecvError, Session, SessionControl,
 };
 use ard_links::{Discovered, SshConfig, Tunnel};
 use eframe::egui;
@@ -181,12 +182,15 @@ pub enum Update {
     Attempting(String),
     Connected(DesktopInfo, SessionControl),
     Event(Event),
+    Clipboard(ClipboardReply),
     Ended {
         reason: String,
         established: bool,
         retryable: bool,
     },
 }
+
+pub const UPDATE_CAPACITY: usize = 16;
 
 pub struct Task {
     cancel: ConnectCancellation,
@@ -206,7 +210,8 @@ struct ConnectError {
 }
 
 pub fn start(plan: &Plan, ctx: &egui::Context) -> std::io::Result<Task> {
-    let (sender, updates) = mpsc::sync_channel(64);
+    // Leave the larger coalescing event mailbox in the session instead of draining it into the UI.
+    let (sender, updates) = mpsc::sync_channel(UPDATE_CAPACITY);
     let cancel = ConnectCancellation::default();
     let worker_cancel = cancel.clone();
     let worker_plan = Plan {
@@ -226,12 +231,21 @@ pub fn start(plan: &Plan, ctx: &egui::Context) -> std::io::Result<Task> {
 }
 
 fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egui::Context) {
-    let publish = |update| {
-        let sent = tx.send(update).is_ok();
-        if sent {
-            ctx.request_repaint();
+    let publish = |mut update| {
+        while !cancel.is_cancelled() {
+            match tx.try_send(update) {
+                Ok(()) => {
+                    ctx.request_repaint();
+                    return true;
+                }
+                Err(mpsc::TrySendError::Full(pending)) => {
+                    update = pending;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => break,
+            }
         }
-        sent
+        false
     };
     if !plan.profile.wake_mac.trim().is_empty() {
         publish(Update::Attempting(tf(
@@ -277,12 +291,15 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
         }
     };
     drop(plan);
-    if !publish(Update::Connected(session.info, session.control.clone())) {
+    if !publish(Update::Connected(
+        session.info.clone(),
+        session.control.clone(),
+    )) {
         session.control.disconnect();
         return;
     }
     loop {
-        match session.events.recv_timeout(Duration::from_millis(250)) {
+        match session.recv_event(Duration::from_millis(250)) {
             Ok(Event::Disconnected(reason)) => {
                 publish(Update::Ended {
                     reason,
@@ -292,18 +309,24 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
                 return;
             }
             Ok(event) => {
-                if !publish(Update::Event(event)) {
+                // Core permits larger clipboard replies than the desktop can use.
+                let update = match event {
+                    Event::Clipboard(text) => Update::Clipboard(ClipboardReply::from_text(text)),
+                    Event::ClipboardUnavailable => Update::Clipboard(ClipboardReply::Missing),
+                    event => Update::Event(event),
+                };
+                if !publish(update) {
                     session.control.disconnect();
                     return;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(RecvError::Timeout) => {
                 if cancel.is_cancelled() {
                     session.control.disconnect();
                     return;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(RecvError::Closed) => {
                 publish(Update::Ended {
                     reason: t("连接已关闭。").into(),
                     established: true,
@@ -349,6 +372,17 @@ fn open(
         host,
         port,
         auth: plan.authentication(),
+        identity: if tunnel.is_none() && plan.profile.auth == Auth::Mac {
+            Some(
+                ard_core::identity::HostIdentity::for_endpoint(&plan.main.host, plan.main.port)
+                    .map_err(|err| ConnectError {
+                        message: t(&err.to_string()).into(),
+                        fallback: false,
+                    })?,
+            )
+        } else {
+            None
+        },
     };
     let apple_mode = plan.profile.auth == Auth::Mac;
     let display = if apple_mode && plan.profile.virtual_display {

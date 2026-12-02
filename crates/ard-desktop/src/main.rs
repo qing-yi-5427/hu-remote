@@ -18,7 +18,7 @@ mod window;
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -156,6 +156,8 @@ struct App {
     advanced: bool,
     delete_confirmation: bool,
     wake: Option<Receiver<Result<(), String>>>,
+    profile_save: Option<PendingProfileSave>,
+    close_after_save: bool,
     studio: Option<Receiver<Result<Option<String>, String>>>,
     native_gpu: Option<bool>,
     status: Option<Notice>,
@@ -234,6 +236,8 @@ impl App {
             advanced: false,
             delete_confirmation: false,
             wake: None,
+            profile_save: None,
+            close_after_save: false,
             studio: None,
             status: None,
             wake_status: None,
@@ -311,10 +315,23 @@ impl App {
         self.status = None;
         self.wake_status = None;
         if self.profile.remember {
-            match profiles::read_password(&self.profile.id) {
-                Ok(password) => {
+            let Some(path) = self.path.as_ref() else {
+                return;
+            };
+            match profiles::read_bound_password(path, &self.profile, profiles::read_password) {
+                Ok(Some(password)) => {
                     self.credential_source = Some(self.profile.clone());
                     self.password = password;
+                }
+                Ok(None) => {
+                    if let Ok(latest) = profiles::load(path) {
+                        self.profiles = latest;
+                    }
+                    self.select_profile(Profile::default());
+                    self.fail(t("此连接配置已在其他窗口更改。请重新选择。"));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.inform(t("正在保存连接配置。请稍后重新选择。"));
                 }
                 Err(error) => self.fail(tf("无法加载保存的密码，请重新输入。{}", &[&error])),
             }
@@ -417,6 +434,15 @@ impl App {
     }
 
     fn save_profile_inner(&mut self) -> Result<(), String> {
+        if self.profile_save.is_some() {
+            return Err(t("正在保存连接配置…").into());
+        }
+        let (path, profile, previous) = self.prepare_profile_save()?;
+        let saved = store_profile(&path, profile, previous.as_ref(), &self.password, false)?;
+        self.apply_profile_save(saved, true).map_or(Ok(()), Err)
+    }
+
+    fn prepare_profile_save(&self) -> Result<(PathBuf, Profile, Option<Profile>), String> {
         connection::endpoint(&self.profile)?;
         let mut profile = self.profile.clone();
         if profile.screen == ScreenMode::Dynamic
@@ -424,56 +450,72 @@ impl App {
         {
             profile.fixed_window = self.fixed_window_size()?;
         }
+        if profile.remember && self.password.is_empty() {
+            return Err(t("请输入要保存的密码，或取消选中「记住密码」。").into());
+        }
         let path = self
             .path
-            .as_ref()
+            .clone()
             .ok_or(t("找不到 Windows 本地数据目录。"))?;
-        let _lock =
-            profiles::lock_store(path).map_err(|error| tf("无法锁定配置文件。{}", &[&error]))?;
-        let mut latest =
-            profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
-        if profile.id.is_empty() {
-            profile.id = profiles::new_id();
+        let previous = self
+            .profiles
+            .iter()
+            .find(|saved| saved.id == profile.id)
+            .cloned();
+        Ok((path, profile, previous))
+    }
+
+    fn start_profile_save(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        if self.profile_save.is_some() {
+            // An automatic reconnect may finish before the same form's save.
+            return Ok(());
         }
-        profile.name = profile.title().to_owned();
-        profile.username = profile.username.trim().to_owned();
-        if profile.remember && self.password.is_empty() {
-            return Err(t("请输入要保存的密码，或取消选中「记住密码」。").to_owned());
-        }
-        let previous_password = if profile.remember {
-            let previous = profiles::read_password(&profile.id).ok();
-            profiles::save_password(&profile.id, &self.password)
-                .map_err(|error| tf("无法将密码保存到 Windows 凭据管理器。{}", &[&error]))?;
-            previous
-        } else {
-            None
-        };
-        if let Some(existing) = latest.iter_mut().find(|existing| existing.id == profile.id) {
-            *existing = profile.clone();
-        } else {
-            latest.push(profile.clone());
-        }
-        if let Err(error) = profiles::store(path, &latest) {
-            if profile.remember {
-                match previous_password {
-                    Some(ref password) => {
-                        let _ = profiles::save_password(&profile.id, password);
-                    }
-                    None => {
-                        let _ = profiles::delete_password(&profile.id);
-                    }
-                }
-            }
-            return Err(tf("无法保存连接配置。{}", &[&error]));
-        }
-        self.profile = profile;
-        self.profiles = latest;
-        self.credential_source = self.profile.remember.then(|| self.profile.clone());
-        if !self.profile.remember {
-            profiles::delete_password(&self.profile.id)
-                .map_err(|error| tf("配置已保存，但无法删除旧密码。{}", &[&error]))?;
-        }
+        let (path, profile, previous) = self.prepare_profile_save()?;
+        let password = self.password.clone();
+        let result = background(ctx, move || {
+            store_profile(&path, profile, previous.as_ref(), &password, true)
+        });
+        self.profile_save = Some(PendingProfileSave {
+            draft: self.profile.clone(),
+            fixed_window_input: self.fixed_window_input.clone(),
+            password: self.password.clone(),
+            result,
+        });
         Ok(())
+    }
+
+    fn apply_profile_save(&mut self, saved: SavedProfile, current: bool) -> Option<String> {
+        self.profiles = saved.profiles;
+        if current {
+            self.profile = saved.profile;
+            self.credential_source = self.profile.remember.then(|| self.profile.clone());
+        }
+        saved.warning
+    }
+
+    fn poll_profile_save(&mut self, ctx: &egui::Context) {
+        let Some(result) = self
+            .profile_save
+            .as_ref()
+            .and_then(|save| poll_background(&save.result))
+        else {
+            return;
+        };
+        let save = self.profile_save.take().expect("polled a pending save");
+        let current = save.draft == self.profile
+            && save.fixed_window_input == self.fixed_window_input
+            && save.password == self.password;
+        let warning = match result {
+            Ok(saved) => self.apply_profile_save(saved, current),
+            Err(error) => Some(error),
+        };
+        if let Some(message) = warning {
+            if let Some(viewer) = &mut self.viewer {
+                viewer.show_notice(ctx, message);
+            } else {
+                self.fail(message);
+            }
+        }
     }
 
     fn fixed_window_size(&self) -> Result<FixedWindowSize, String> {
@@ -519,8 +561,7 @@ impl App {
         {
             return Ok(());
         }
-        let _lock =
-            profiles::lock_store(path).map_err(|error| tf("无法锁定配置文件。{}", &[&error]))?;
+        let _lock = profiles::try_lock_store(path).map_err(profile_lock_error)?;
         let mut latest =
             profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
         if let Some(stored) = latest
@@ -542,20 +583,29 @@ impl App {
     }
 
     fn delete_profile(&mut self) {
+        if self.profile_save.is_some() {
+            self.inform(t("正在保存连接配置…"));
+            return;
+        }
         let Some(path) = &self.path else { return };
         let id = self.profile.id.clone();
-        let result = (|| -> std::io::Result<_> {
-            let _lock = profiles::lock_store(path)?;
-            let mut rows = profiles::load(path)?;
+        let result = (|| -> Result<_, String> {
+            let _lock = profiles::try_lock_store(path).map_err(profile_lock_error)?;
+            let mut rows =
+                profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
+            let expected = self.profiles.iter().find(|row| row.id == id);
+            if expected.is_none() || rows.iter().find(|row| row.id == id) != expected {
+                return Err(t("此连接配置已在其他窗口更改。请重新打开互后重试。").into());
+            }
             rows.retain(|profile| profile.id != id);
-            profiles::store(path, &rows)?;
-            Ok(rows)
+            profiles::store(path, &rows).map_err(|error| tf("无法删除连接配置。{}", &[&error]))?;
+            Ok((rows, profiles::delete_password(&id)))
         })();
         match result {
-            Ok(rows) => {
+            Ok((rows, password)) => {
                 self.profiles = rows;
                 self.select_profile(Profile::default());
-                match profiles::delete_password(&id) {
+                match password {
                     Ok(()) => self.inform(t("连接配置已删除。")),
                     Err(error) => self.fail(tf(
                         "配置已删除，但无法删除 Windows 中保存的密码。{}",
@@ -563,7 +613,7 @@ impl App {
                     )),
                 }
             }
-            Err(error) => self.fail(tf("无法删除连接配置。{}", &[&error])),
+            Err(error) => self.fail(error),
         }
     }
 
@@ -590,6 +640,15 @@ impl App {
     }
 
     fn launch_studio(&mut self, ctx: &egui::Context, high_performance: bool) {
+        if self.profile_save.is_some() {
+            let message = t("正在保存连接配置…");
+            if let Some(viewer) = &mut self.viewer {
+                viewer.show_notice(ctx, message);
+            } else {
+                self.inform(message);
+            }
+            return;
+        }
         if self.studio.is_some() {
             return;
         }
@@ -751,6 +810,10 @@ impl App {
     }
 
     fn connect_native(&mut self, ctx: &egui::Context, compatibility: bool) {
+        if self.profile_save.is_some() {
+            self.inform(t("正在保存连接配置…"));
+            return;
+        }
         self.status = None;
         match Plan::new(&self.profile, &self.password) {
             Ok(mut plan) => {
@@ -1033,15 +1096,17 @@ impl App {
                 }
             }
         }
-        let updates: Vec<_> = self
-            .task
-            .as_ref()
-            .map(|task| task.updates.try_iter().take(48).collect())
-            .unwrap_or_default();
-        if updates.len() == 48 {
-            ctx.request_repaint();
-        }
-        for update in updates {
+        for handled in 1..=connection::UPDATE_CAPACITY {
+            let Some(update) = self
+                .task
+                .as_ref()
+                .and_then(|task| task.updates.try_recv().ok())
+            else {
+                break;
+            };
+            if handled == connection::UPDATE_CAPACITY {
+                ctx.request_repaint();
+            }
             match update {
                 Update::Attempting(label) => self.label = label,
                 Update::Connected(info, control) => {
@@ -1055,7 +1120,7 @@ impl App {
                         self.set_mini(ctx, true);
                     }
                     let save_error = if self.profile.remember && self.credential_source.is_none() {
-                        self.save_profile_inner().err()
+                        self.start_profile_save(ctx).err()
                     } else {
                         None
                     };
@@ -1082,6 +1147,11 @@ impl App {
                 Update::Event(event) => {
                     if let Some(viewer) = &mut self.viewer {
                         viewer.event(ctx, event);
+                    }
+                }
+                Update::Clipboard(reply) => {
+                    if let Some(viewer) = &mut self.viewer {
+                        viewer.receive_clipboard(ctx, reply);
                     }
                 }
                 Update::Ended {
@@ -1227,6 +1297,157 @@ impl App {
     }
 }
 
+struct PendingProfileSave {
+    draft: Profile,
+    fixed_window_input: String,
+    password: Zeroizing<String>,
+    result: Receiver<Result<SavedProfile, String>>,
+}
+
+struct SavedProfile {
+    profile: Profile,
+    profiles: Vec<Profile>,
+    warning: Option<String>,
+}
+
+fn store_profile(
+    path: &Path,
+    profile: Profile,
+    previous: Option<&Profile>,
+    password: &Zeroizing<String>,
+    background: bool,
+) -> Result<SavedProfile, String> {
+    let _lock = if background {
+        profiles::lock_store(path)
+    } else {
+        profiles::try_lock_store(path)
+    }
+    .map_err(profile_lock_error)?;
+    store_profile_using(
+        path,
+        profile,
+        previous,
+        password,
+        profiles::read_password,
+        profiles::save_password,
+        profiles::delete_password,
+    )
+}
+
+fn profile_lock_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return t("正在保存连接配置。请稍后再试。").into();
+    }
+    tf("无法锁定配置文件。{}", &[&error])
+}
+
+// The caller holds the profile-store lock across each credential and JSON phase.
+fn store_profile_using(
+    path: &Path,
+    mut profile: Profile,
+    previous: Option<&Profile>,
+    password: &Zeroizing<String>,
+    read_password: impl FnOnce(&str) -> std::io::Result<Zeroizing<String>>,
+    write_password: impl Fn(&str, &str) -> std::io::Result<()>,
+    delete_password: impl Fn(&str) -> std::io::Result<()>,
+) -> Result<SavedProfile, String> {
+    let mut latest =
+        profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
+    let existing = if profile.id.is_empty() {
+        None
+    } else {
+        latest.iter().position(|saved| saved.id == profile.id)
+    };
+    if !profile.id.is_empty() && (existing.is_none() || existing.map(|i| &latest[i]) != previous) {
+        return Err(t("此连接配置已在其他窗口更改。请重新打开互后重试。").into());
+    }
+    if profile.id.is_empty() {
+        profile.id = profiles::new_id();
+    }
+    profile.name = profile.title().to_owned();
+    profile.username = profile.username.trim().to_owned();
+    let previous_password = if profile.remember {
+        match read_password(&profile.id) {
+            Ok(password) => Some(password),
+            Err(error)
+                if error.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_NOT_FOUND as i32) =>
+            {
+                None
+            }
+            Err(error) => return Err(tf("无法加载保存的密码，请重新输入。{}", &[&error])),
+        }
+    } else {
+        None
+    };
+
+    let writes_password = profile.remember
+        && (previous_password.as_ref() != Some(password)
+            || previous.is_none_or(|old| !old.remember || !profile.matches_credential(old)));
+    profile.credential_revision = previous.map_or(0, |old| old.credential_revision);
+    if writes_password {
+        profile.credential_revision = profile
+            .credential_revision
+            .checked_add(1)
+            .ok_or_else(|| t("无法更新已保存的密码，请新建连接配置。").to_owned())?;
+    }
+    let staged = existing.filter(|&index| writes_password && latest[index].remember);
+    let store = |rows: &[Profile]| {
+        profiles::store(path, rows).map_err(|error| tf("无法保存连接配置。{}", &[&error]))
+    };
+    if let Some(index) = staged {
+        // Retire the old binding before overwriting its credential. An interrupted
+        // update then requires re-entry instead of loading a newly written password.
+        latest[index].remember = false;
+        store(&latest)?;
+    }
+
+    let result = (|| {
+        if writes_password {
+            write_password(&profile.id, password)
+                .map_err(|error| tf("无法将密码保存到 Windows 凭据管理器。{}", &[&error]))?;
+        }
+        if let Some(index) = existing {
+            latest[index] = profile.clone();
+        } else {
+            latest.push(profile.clone());
+        }
+        store(&latest)
+    })();
+    if let Err(error) = result {
+        if writes_password {
+            let restored = previous_password
+                .as_deref()
+                .is_some_and(|old| write_password(&profile.id, old).is_ok());
+            if !restored {
+                let _ = delete_password(&profile.id);
+            }
+            if let Some(index) = staged {
+                if restored {
+                    latest[index] = previous.expect("staged an existing record").clone();
+                    if store(&latest).is_ok() {
+                        return Err(error);
+                    }
+                }
+                return Err(tf("{} 已停用旧密码，请重新打开互并重新输入。", &[&error]));
+            }
+        }
+        return Err(error);
+    }
+    let warning = if profile.remember {
+        None
+    } else {
+        delete_password(&profile.id)
+            .err()
+            .map(|error| tf("配置已保存，但无法删除旧密码。{}", &[&error]))
+    };
+    Ok(SavedProfile {
+        profile,
+        profiles: latest,
+        warning,
+    })
+}
+
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         LINE.to_normalized_gamma_f32()
@@ -1246,15 +1467,20 @@ impl eframe::App for App {
             self.mode.fullscreen || self.mode.mini,
             HOME_MIN,
         );
-        if ctx.input(|input| input.viewport().close_requested()) && self.settings.defer_close() {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.close_after_save |= self.profile_save.is_some();
+            if self.settings.defer_close() || self.close_after_save {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
         }
-        let close = self.settings.poll(ctx);
+        self.close_after_save |= self.settings.poll(ctx);
         #[cfg(feature = "qa")]
         if let Some(qa) = &mut self.qa {
             qa.update_phase(self.settings.phase());
         }
-        if close {
+        self.poll_profile_save(ctx);
+        if self.close_after_save && self.profile_save.is_none() && !self.settings.defer_close() {
+            self.close_after_save = false;
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -1303,6 +1529,10 @@ impl Drop for App {
         self.placement.leave_original();
         if let Some(viewer) = &mut self.viewer {
             viewer.stop();
+        }
+        if let Some(save) = self.profile_save.take() {
+            // Also keep the credential and configuration writes together if the windowing host exits early.
+            let _ = save.result.recv();
         }
     }
 }
@@ -1419,6 +1649,281 @@ mod launcher_tests {
         let mut args = launch.command.get_args();
         args.find(|arg| *arg == setting)?;
         args.next().map(|arg| arg.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn delayed_auto_save_preserves_selection_and_password_of_the_new_draft() {
+        let a = Profile {
+            remember: true,
+            ..profile("a", "First fixture", "a.example")
+        };
+        let b = profile("b", "Second fixture", "b.example");
+        let (mut app, ctx) = launcher(&[a.clone(), b.clone()], Startup::default(), false);
+        app.profile = a.clone();
+        app.password = super::Zeroizing::new("fixture-a-secret".into());
+        let (finish_save, result) = super::mpsc::channel();
+        app.profile_save = Some(super::PendingProfileSave {
+            draft: a.clone(),
+            fixed_window_input: app.fixed_window_input.clone(),
+            password: app.password.clone(),
+            result,
+        });
+        app.stop(&ctx);
+
+        let sidebar = first_screen(&mut app, &ctx);
+        let b_button = sidebar
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some("Second fixture"))
+            .expect("saved fixture B is selectable while A saves")
+            .0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, super::HOME_MIN)),
+            events: vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target: b_button,
+                    data: None,
+                },
+            )],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.update(ctx, &mut eframe::Frame::_new_kittest())
+        });
+        assert!(app.profile == b);
+        app.password = super::Zeroizing::new("fixture-b-secret".into());
+
+        let saved = Profile {
+            name: "Saved A".into(),
+            ..a
+        };
+        finish_save
+            .send(Ok(super::SavedProfile {
+                profiles: vec![saved.clone(), b.clone()],
+                profile: saved.clone(),
+                warning: None,
+            }))
+            .unwrap();
+        first_screen(&mut app, &ctx);
+        assert!(app.profiles[0] == saved);
+        assert!(app.profile == b);
+        assert!(app.credential_source.is_none());
+        assert!(&*app.password == "fixture-b-secret");
+    }
+
+    #[test]
+    fn normal_close_waits_for_the_profile_transaction() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let (finish_save, result) = super::mpsc::channel();
+        app.profile_save = Some(super::PendingProfileSave {
+            draft: app.profile.clone(),
+            fixed_window_input: app.fixed_window_input.clone(),
+            password: app.password.clone(),
+            result,
+        });
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let paused = ctx.run(input, |ctx| {
+            app.update(ctx, &mut eframe::Frame::_new_kittest())
+        });
+        let before = &paused.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(before.contains(&ViewportCommand::CancelClose));
+        assert!(!before.contains(&ViewportCommand::Close));
+
+        finish_save.send(Err("fixture error".into())).unwrap();
+        let closed = ctx.run(egui::RawInput::default(), |ctx| {
+            app.update(ctx, &mut eframe::Frame::_new_kittest())
+        });
+        assert!(
+            closed.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::Close)
+        );
+        assert!(app.profile_save.is_none());
+    }
+
+    #[test]
+    fn save_rejects_a_concurrently_changed_or_deleted_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        let original = Profile {
+            remember: true,
+            ..profile("a", "First fixture", "a.example")
+        };
+        let draft = Profile {
+            name: "Old draft".into(),
+            ..original.clone()
+        };
+        let newer = Profile {
+            host: "changed.example".into(),
+            ..original.clone()
+        };
+        let password = super::Zeroizing::new("fixture-secret".into());
+        for existing in [vec![newer], Vec::new()] {
+            profiles::store(&path, &existing).unwrap();
+            let error =
+                super::store_profile(&path, draft.clone(), Some(&original), &password, false).err();
+            assert_eq!(
+                error.as_deref(),
+                Some(super::t("此连接配置已在其他窗口更改。请重新打开互后重试。"))
+            );
+            assert!(profiles::load(&path).unwrap() == existing);
+        }
+    }
+
+    #[test]
+    fn password_only_write_changes_revision_and_rejects_another_windows_stale_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        let old = Profile {
+            remember: true,
+            ..profile("shared", "Fixture", "same.example")
+        };
+        profiles::store(&path, std::slice::from_ref(&old)).unwrap();
+        let old = profiles::load(&path).unwrap().remove(0);
+        let new_password = super::Zeroizing::new("new fixture secret".into());
+        let saved = {
+            let _lock = profiles::lock_store(&path).unwrap();
+            super::store_profile_using(
+                &path,
+                old.clone(),
+                Some(&old),
+                &new_password,
+                |_| Ok(super::Zeroizing::new("old fixture secret".into())),
+                |_, password| {
+                    let during = profiles::load(&path).unwrap().remove(0);
+                    assert!(!during.remember && during.matches_credential(&old));
+                    assert!(password == &**new_password);
+                    Ok(())
+                },
+                |_| panic!("success must not clear credentials"),
+            )
+            .expect("credential-only write must succeed")
+        };
+        assert!(saved.profile.credential_revision > old.credential_revision);
+        assert!(saved.profile.matches_credential(&old) && saved.profile.remember);
+
+        let old_password = super::Zeroizing::new("old fixture secret".into());
+        let stale_draft = Profile {
+            clipboard: false,
+            ..old.clone()
+        };
+        let error =
+            super::store_profile(&path, stale_draft, Some(&old), &old_password, false).err();
+        assert_eq!(
+            error.as_deref(),
+            Some(super::t("此连接配置已在其他窗口更改。请重新打开互后重试。"))
+        );
+        assert!(profiles::load(&path).unwrap() == saved.profiles);
+    }
+
+    #[test]
+    fn rebinding_retires_the_old_route_before_write_and_only_restores_a_matching_secret() {
+        use std::cell::{Cell, RefCell};
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        let old = Profile {
+            remember: true,
+            credential_revision: 1,
+            ..profile("shared", "Fixture", "old.example")
+        };
+        let new = Profile {
+            host: "new.example".into(),
+            ..old.clone()
+        };
+        let new_password = super::Zeroizing::new("new fixture secret".into());
+        for restore_old_secret in [true, false] {
+            profiles::store(&path, std::slice::from_ref(&old)).unwrap();
+            let _lock = profiles::lock_store(&path).unwrap();
+            let json_open = RefCell::new(None);
+            let deleted = Cell::new(false);
+            let error = super::store_profile_using(
+                &path,
+                new.clone(),
+                Some(&old),
+                &new_password,
+                |_| Ok(super::Zeroizing::new("old fixture secret".into())),
+                |_, password| {
+                    let during = profiles::load(&path).unwrap().remove(0);
+                    assert!(!during.remember && during.matches_credential(&old));
+                    if password == &**new_password {
+                        // The credential write succeeds but final atomic JSON replacement fails.
+                        *json_open.borrow_mut() = Some(
+                            fs::OpenOptions::new()
+                                .read(true)
+                                .share_mode(FILE_SHARE_READ)
+                                .open(&path)
+                                .unwrap(),
+                        );
+                        return Ok(());
+                    }
+                    json_open.borrow_mut().take();
+                    assert!(password == "old fixture secret");
+                    if restore_old_secret {
+                        Ok(())
+                    } else {
+                        Err(std::io::ErrorKind::PermissionDenied.into())
+                    }
+                },
+                |_| {
+                    deleted.set(true);
+                    Ok(())
+                },
+            )
+            .err();
+            assert!(error.is_some());
+            let durable = profiles::load(&path).unwrap().remove(0);
+            assert!(durable.matches_credential(&old));
+            assert_eq!(durable.credential_revision, old.credential_revision);
+            assert_eq!(durable.remember, restore_old_secret);
+            assert_eq!(deleted.get(), !restore_old_secret);
+        }
+    }
+
+    #[test]
+    fn manual_save_reports_a_busy_store_without_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        let _other_window = profiles::lock_store(&path).unwrap();
+        let password = super::Zeroizing::new("fixture secret".into());
+        let result = super::store_profile(&path, Profile::default(), None, &password, false);
+        assert_eq!(
+            result.err().as_deref(),
+            Some(super::t("正在保存连接配置。请稍后再试。"))
+        );
+    }
+
+    #[test]
+    fn selecting_an_outdated_password_binding_clears_the_form_and_refreshes_the_list() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        let old = Profile {
+            remember: true,
+            ..profile("shared", "Old fixture", "old.example")
+        };
+        let current = Profile {
+            host: "new.example".into(),
+            ..old.clone()
+        };
+        let second = profile("other", "Other fixture", "other.example");
+        let (mut app, ctx) = launcher(&[old.clone(), second.clone()], Startup::default(), false);
+        first_screen(&mut app, &ctx);
+        profiles::store(&path, &[current.clone(), second]).unwrap();
+        app.path = Some(path);
+        app.select_profile(old);
+        assert!(app.profile.id.is_empty());
+        assert!(app.password.is_empty() && app.credential_source.is_none());
+        assert!(app.profiles[0] == current);
+        assert!(app.status.as_ref().is_some_and(|status| status.error));
     }
 
     #[test]

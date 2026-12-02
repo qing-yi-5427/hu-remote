@@ -10,10 +10,32 @@ use zeroize::Zeroizing;
 const LOCAL_POLL: Duration = Duration::from_millis(200);
 const REMOTE_POLL: Duration = Duration::from_millis(1500);
 const NON_TEXT_POLL: Duration = Duration::from_secs(5);
+const REMOTE_ACTIVE_WINDOW: Duration = Duration::from_secs(20);
+const REMOTE_IDLE_POLL: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(1300);
 const RETRY_WINDOW: Duration = Duration::from_secs(2);
+const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 type Sequence = Option<NonZeroU32>;
+
+pub enum ClipboardReply {
+    Text(Zeroizing<String>),
+    Missing,
+    TooLarge,
+}
+
+impl ClipboardReply {
+    pub fn from_text(text: String) -> Self {
+        let mut text = Zeroizing::new(text);
+        if text.len() > MAX_TEXT_BYTES {
+            return Self::TooLarge;
+        }
+        if text.capacity() > MAX_TEXT_BYTES {
+            text.shrink_to_fit();
+        }
+        Self::Text(text)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RequestKind {
@@ -132,7 +154,7 @@ impl State {
 
     fn accept(
         &mut self,
-        text: Option<Zeroizing<String>>,
+        reply: ClipboardReply,
         native: bool,
         sequence: Sequence,
         now: Instant,
@@ -161,19 +183,24 @@ impl State {
         if !self.active || self.local_changed(sequence) {
             return None;
         }
-        let fingerprint = text.as_deref().map(|text| signature(text));
+        let fingerprint = match &reply {
+            ClipboardReply::Text(text) => Some(signature(text)),
+            ClipboardReply::Missing | ClipboardReply::TooLarge => None,
+        };
         let previous = self.seen_mac.replace(fingerprint);
         if kind == RequestKind::Baseline {
             return None;
         }
-        let Some(text) = text else {
-            self.incoming = None;
-            return (kind == RequestKind::Manual).then_some("Mac 剪贴板中没有可接收的文本。");
+        let text = match reply {
+            ClipboardReply::Text(text) if !text.contains('\0') => text,
+            reply => {
+                self.incoming = None;
+                return (kind == RequestKind::Manual).then_some(match reply {
+                    ClipboardReply::Missing => "Mac 剪贴板中没有可接收的文本。",
+                    _ => "Mac 剪贴板文本超过支持范围。",
+                });
+            }
         };
-        if text.len() > 1024 * 1024 || text.contains('\0') {
-            self.incoming = None;
-            return (kind == RequestKind::Manual).then_some("Mac 剪贴板文本超过支持范围。");
-        }
         if kind == RequestKind::Automatic
             && (previous == Some(fingerprint)
                 || self
@@ -202,6 +229,7 @@ pub struct Clipboard {
     state: State,
     next_work: Instant,
     next_remote: Instant,
+    last_activity: Instant,
 }
 
 impl Clipboard {
@@ -212,6 +240,7 @@ impl Clipboard {
             state: State::new(),
             next_work: now,
             next_remote: now,
+            last_activity: now,
         }
     }
 
@@ -229,37 +258,62 @@ impl Clipboard {
             let _ = control.set_clipboard_notifications(self.state.active);
             self.next_work = Instant::now();
             self.next_remote = self.next_work;
+            self.last_activity = self.next_work;
         }
     }
 
     pub fn changed(&mut self) {
         if self.state.active {
             self.next_remote = Instant::now();
+            self.note_activity(self.next_remote);
         }
     }
 
     pub fn incoming(
         &mut self,
         control: &SessionControl,
-        text: Option<String>,
+        reply: ClipboardReply,
     ) -> Option<&'static str> {
-        let now = Instant::now();
-        if text.is_none() {
-            self.next_remote = now + NON_TEXT_POLL;
-        } else if self.next_remote > now + REMOTE_POLL {
-            self.next_remote = now + REMOTE_POLL;
-        }
         let sequence = if self.state.active {
             raw::seq_num()
         } else {
             None
         };
-        self.state.accept(
-            text.map(Zeroizing::new),
+        self.incoming_at(
+            reply,
             control.supports_clipboard_requests(),
             sequence,
-            now,
+            Instant::now(),
         )
+    }
+
+    fn incoming_at(
+        &mut self,
+        reply: ClipboardReply,
+        native: bool,
+        sequence: Sequence,
+        now: Instant,
+    ) -> Option<&'static str> {
+        let empty_reply = matches!(reply, ClipboardReply::Missing)
+            && native
+            && self.state.active
+            && !self.state.local_changed(sequence)
+            && self
+                .state
+                .requested
+                .as_ref()
+                .is_some_and(|request| !request.stale && request.sequence == sequence);
+        let previous = self.state.seen_mac;
+        let notice = self.state.accept(reply, native, sequence, now);
+        // A response to a poll is not new activity when the pasteboard is unchanged.
+        if previous != self.state.seen_mac {
+            self.note_activity(now);
+        }
+        if empty_reply && self.next_remote > now {
+            // Do not delay a prompt recheck already requested by a change notification.
+            self.next_remote = now + self.remote_interval(now).max(NON_TEXT_POLL);
+        }
+        notice
     }
 
     pub fn copied_on_mac(&mut self, ctx: &egui::Context, control: &SessionControl) {
@@ -267,11 +321,13 @@ impl Clipboard {
             return;
         }
         let delay = Duration::from_millis(220);
-        self.state.mac_copy(raw::seq_num(), Instant::now() + delay);
+        let now = Instant::now();
+        self.note_activity(now);
+        self.state.mac_copy(raw::seq_num(), now + delay);
         if control.supports_clipboard_requests() {
             ctx.request_repaint_after(delay);
         } else {
-            self.state.deliberate = Some((RequestKind::Copy, Instant::now() + RETRY_WINDOW));
+            self.state.deliberate = Some((RequestKind::Copy, now + RETRY_WINDOW));
         }
     }
 
@@ -287,7 +343,9 @@ impl Clipboard {
             return Err("VNC 模式会接收远端主动发送的文本。");
         }
         self.state.invalidate_receive();
-        self.state.deliberate = Some((RequestKind::Manual, Instant::now()));
+        let now = Instant::now();
+        self.note_activity(now);
+        self.state.deliberate = Some((RequestKind::Manual, now));
         ctx.request_repaint();
         Ok(())
     }
@@ -323,6 +381,7 @@ impl Clipboard {
         match control.clipboard(&text) {
             Ok(()) => {
                 self.state.local_handled(sequence, Some(fingerprint));
+                self.note_activity(Instant::now());
                 Ok(())
             }
             Err(error) => {
@@ -384,7 +443,7 @@ impl Clipboard {
             };
             if let Some(kind) = kind {
                 self.state.deliberate = None;
-                self.next_remote = now + REMOTE_POLL;
+                self.next_remote = now + self.remote_interval(now);
                 if control.request_clipboard().is_ok() {
                     self.state.begin_request(kind, raw::seq_num(), now);
                 }
@@ -405,6 +464,19 @@ impl Clipboard {
         }
         ctx.request_repaint_after(next.saturating_duration_since(now));
         notice
+    }
+
+    fn note_activity(&mut self, now: Instant) {
+        self.last_activity = now;
+        self.next_remote = self.next_remote.min(now + REMOTE_POLL);
+    }
+
+    fn remote_interval(&self, now: Instant) -> Duration {
+        if now.saturating_duration_since(self.last_activity) < REMOTE_ACTIVE_WINDOW {
+            REMOTE_POLL
+        } else {
+            REMOTE_IDLE_POLL
+        }
     }
 
     fn apply_incoming(&mut self, now: Instant) -> Option<&'static str> {
@@ -499,8 +571,96 @@ fn signature(text: &str) -> u64 {
 mod tests {
     use super::*;
 
-    fn text(value: &str) -> Option<Zeroizing<String>> {
-        Some(Zeroizing::new(value.to_owned()))
+    fn text(value: &str) -> ClipboardReply {
+        ClipboardReply::from_text(value.to_owned())
+    }
+
+    #[test]
+    fn oversized_native_reply_is_bounded_and_reports_the_manual_limit() {
+        let mut clipboard = Clipboard::new(0);
+        let now = clipboard.last_activity;
+        let sequence = NonZeroU32::new(7);
+        clipboard.state.update(true, true, sequence);
+        clipboard
+            .state
+            .begin_request(RequestKind::Manual, sequence, now);
+        let reply = ClipboardReply::from_text("x".repeat(MAX_TEXT_BYTES + 1));
+        assert!(matches!(reply, ClipboardReply::TooLarge));
+        assert_eq!(
+            clipboard.incoming_at(reply, true, sequence, now),
+            Some("Mac 剪贴板文本超过支持范围。")
+        );
+        assert!(clipboard.state.requested.is_none() && clipboard.state.incoming.is_none());
+
+        let mut candidate = String::with_capacity(MAX_TEXT_BYTES * 2);
+        candidate.push_str("within limit");
+        let ClipboardReply::Text(candidate) = ClipboardReply::from_text(candidate) else {
+            panic!("small payload must survive clipping its unused capacity");
+        };
+        assert!(&*candidate == "within limit" && candidate.capacity() <= MAX_TEXT_BYTES);
+    }
+
+    #[test]
+    fn duplicate_mac_replies_do_not_keep_remote_polling_active() {
+        let mut clipboard = Clipboard::new(0);
+        let start = clipboard.last_activity;
+        let sequence = NonZeroU32::new(7);
+        clipboard.state.update(true, true, sequence);
+        clipboard
+            .state
+            .begin_request(RequestKind::Baseline, sequence, start);
+        clipboard.incoming_at(text("unchanged"), true, sequence, start);
+
+        for step in 1..=14 {
+            let now = start + REMOTE_POLL * step;
+            clipboard
+                .state
+                .begin_request(RequestKind::Automatic, sequence, now);
+            clipboard.incoming_at(text("unchanged"), true, sequence, now);
+            assert_eq!(clipboard.last_activity, start);
+        }
+        let idle = start + REMOTE_ACTIVE_WINDOW;
+        assert_eq!(clipboard.remote_interval(idle), REMOTE_IDLE_POLL);
+
+        let now = start + REMOTE_POLL * 15;
+        clipboard.next_remote = now + REMOTE_IDLE_POLL;
+        clipboard
+            .state
+            .begin_request(RequestKind::Automatic, sequence, now);
+        clipboard.incoming_at(text("fresh copy"), true, sequence, now);
+        assert_eq!(clipboard.next_remote, now + REMOTE_POLL);
+        assert_eq!(clipboard.remote_interval(now), REMOTE_POLL);
+    }
+
+    #[test]
+    fn unchanged_non_text_replies_back_off_without_delaying_a_notification() {
+        let mut clipboard = Clipboard::new(0);
+        let start = clipboard.last_activity;
+        let sequence = NonZeroU32::new(7);
+        clipboard.state.update(true, true, sequence);
+        clipboard.next_remote = start + REMOTE_POLL;
+        clipboard
+            .state
+            .begin_request(RequestKind::Baseline, sequence, start);
+        clipboard.incoming_at(ClipboardReply::Missing, true, sequence, start);
+        assert_eq!(clipboard.next_remote, start + NON_TEXT_POLL);
+
+        let now = start + REMOTE_ACTIVE_WINDOW;
+        clipboard.next_remote = now + REMOTE_IDLE_POLL;
+        clipboard
+            .state
+            .begin_request(RequestKind::Automatic, sequence, now);
+        clipboard.incoming_at(ClipboardReply::Missing, true, sequence, now);
+        assert_eq!(clipboard.next_remote, now + REMOTE_IDLE_POLL);
+
+        // A clipboard change notification arrives while an older request is still in flight.
+        clipboard
+            .state
+            .begin_request(RequestKind::Automatic, sequence, now);
+        clipboard.changed();
+        let prompt = clipboard.next_remote;
+        clipboard.incoming_at(ClipboardReply::Missing, true, sequence, prompt);
+        assert_eq!(clipboard.next_remote, prompt);
     }
 
     #[test]

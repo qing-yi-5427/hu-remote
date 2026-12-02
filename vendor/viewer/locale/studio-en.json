@@ -332,5 +332,11 @@
   "剪贴板与文件传输协议参考": "Clipboard and file transfer protocol reference",
   "H.264 视频备用解码": "Fallback H.264 video decoding",
   "AAC-ELD 音频解码": "AAC-ELD audio decoding",
-  "Windows 原生界面": "Native Windows interface"
+  "Windows 原生界面": "Native Windows interface",
+  "Mac 登录密钥已改变。请在 Mac 上核实身份，再到高级设置中重置信任。": "The Mac login key has changed. Verify the Mac's identity, then reset trust in Advanced settings.",
+  "此 Mac 的登录方式无法验证主机身份。请通过 SSH 隧道连接。": "This Mac's login method cannot verify its identity. Connect through an SSH tunnel.",
+  "无法读取或保存 Mac 的登录密钥。请检查本地配置目录。": "Could not read or save the Mac login key. Check your local configuration folder.",
+  "Mac RSA 登录密钥无效。": "The Mac sent an invalid RSA login key.",
+  "Mac 发送的 RSA 登录应答格式无效。": "The Mac sent a malformed RSA sign-in response.",
+  "Mac 用户名和密码各需 1 到 63 个 UTF-8 字节，且不能包含空字符。": "The Mac username and password must each be 1–63 UTF-8 bytes, without NUL characters."
 }

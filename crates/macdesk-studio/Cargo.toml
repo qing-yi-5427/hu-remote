@@ -1,6 +1,6 @@
 [package]
 name = "macdesk-studio"
-version = "0.2.13"
+version = "0.2.14"
 edition = "2024"
 
 [features]
@@ -11,6 +11,7 @@ aes = { version = "0.8", features = ["zeroize"] }
 arboard = { version = "3.6", default-features = false, features = ["image-data"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
 ard-links = { path = "../ard-links" }
+ard-core = { path = "../ard-core" }
 axum = { version = "0.8", features = ["ws"] }
 bytes = "1"
 clipboard-win = "5.4"

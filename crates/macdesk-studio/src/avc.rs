@@ -1,8 +1,11 @@
 use std::{collections::BTreeSet, ptr, slice};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use bytes::Bytes;
 use openh264::decoder::Decoder;
 use openh264_sys2::{SBufferInfo, dsFramePending, videoFormatI420};
+
+use crate::picture_buffer::PictureBuffers;
 
 const MAX_PENDING: usize = 64;
 const MAX_PIXELS: usize = 8_388_608;
@@ -12,6 +15,7 @@ struct AvcDecoder {
     decoder: Decoder,
     pending: BTreeSet<u64>,
     started: bool,
+    pictures: PictureBuffers<1>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -22,7 +26,7 @@ enum DecodeFailure {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Submission {
-    reply: Option<Vec<u8>>,
+    reply: Option<Bytes>,
     buffered: Option<u64>,
 }
 
@@ -32,6 +36,7 @@ impl AvcDecoder {
             decoder: Decoder::new()?,
             pending: BTreeSet::new(),
             started: false,
+            pictures: PictureBuffers::default(),
         })
     }
 
@@ -69,7 +74,7 @@ impl AvcDecoder {
             Err(DecodeFailure::Codec) if skip_startup_error => {
                 // Some Apple streams start on an undecodable non-IDR picture.
                 self.pending.remove(&token);
-                Ok(Some(encode_timestamp(token).to_vec()))
+                Ok(Some(Bytes::copy_from_slice(&encode_timestamp(token))))
             }
             result => result,
         }?;
@@ -79,7 +84,7 @@ impl AvcDecoder {
         })
     }
 
-    fn receive(&mut self, input: Option<(u64, &[u8])>) -> Result<Option<Vec<u8>>, DecodeFailure> {
+    fn receive(&mut self, input: Option<(u64, &[u8])>) -> Result<Option<Bytes>, DecodeFailure> {
         let mut planes = [ptr::null_mut(); 3];
         let mut info = SBufferInfo::default();
         let status = if let Some((token, packet)) = input {
@@ -127,7 +132,10 @@ impl AvcDecoder {
         {
             return Err(DecodeFailure::InvalidPicture);
         }
-        let mut reply = Vec::with_capacity(12 + w * h * 3 / 2);
+        let mut reply = self
+            .pictures
+            .allocate(12 + w * h * 3 / 2)
+            .map_err(|_| DecodeFailure::InvalidPicture)?;
         reply.extend_from_slice(&encode_timestamp(token));
         reply.extend_from_slice(&(w as u16).to_be_bytes());
         reply.extend_from_slice(&(h as u16).to_be_bytes());
@@ -154,6 +162,8 @@ impl AvcDecoder {
             }
         }
         self.started = true;
+        let reply = reply.freeze();
+        self.pictures.remember(&reply);
         Ok(Some(reply))
     }
 }
@@ -176,9 +186,7 @@ async fn drain(ws: &mut WebSocket, mut decoder: AvcDecoder) -> Result<(), ()> {
         let Some(payload) = reply.map_err(|_| ())? else {
             break;
         };
-        ws.send(Message::Binary(payload.into()))
-            .await
-            .map_err(|_| ())?;
+        ws.send(Message::Binary(payload)).await.map_err(|_| ())?;
     }
     for token in decoder.pending {
         ws.send(Message::Binary(encode_timestamp(token).to_vec().into()))
@@ -208,7 +216,7 @@ pub async fn serve(mut ws: WebSocket) {
                     break;
                 };
                 if let Some(payload) = reply
-                    && ws.send(Message::Binary(payload.into())).await.is_err()
+                    && ws.send(Message::Binary(payload)).await.is_err()
                 {
                     return;
                 }
@@ -253,7 +261,7 @@ mod tests {
         assert_eq!(
             decoder.submit(&missing_pps),
             Ok(Submission {
-                reply: Some(42f64.to_be_bytes().to_vec()),
+                reply: Some(Bytes::copy_from_slice(&42f64.to_be_bytes())),
                 buffered: None,
             })
         );

@@ -1,12 +1,14 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ard_core::{Cursor, DesktopInfo, Event, Frame, Rect as Damage, SessionControl};
 use eframe::egui::{
-    self, Color32, ColorImage, PointerButton, Pos2, Rect, Sense, TextureFilter, TextureHandle,
-    TextureOptions, Vec2, pos2, vec2,
+    self, Color32, ColorImage, ImageData, PointerButton, Pos2, Rect, Sense, TextureFilter,
+    TextureHandle, TextureOptions, Vec2, pos2, vec2,
 };
 
-use crate::clipboard::Clipboard;
+use crate::clipboard::{Clipboard, ClipboardReply};
 use crate::i18n::t;
 use crate::input::{self, InputOptions, RemoteInput, Screen};
 use crate::profiles::Profile;
@@ -27,7 +29,6 @@ pub struct Viewer {
     profile: Profile,
     label: String,
     texture: Option<DesktopTexture>,
-    frame_ready: bool,
     cursor: Option<CursorImage>,
     cursor_icon: egui::CursorIcon,
     input: RemoteInput,
@@ -51,6 +52,7 @@ struct DesktopTexture {
     handle: TextureHandle,
     options: TextureOptions,
     first_pixel: Color32,
+    uploads: UploadCache,
 }
 
 #[derive(Default)]
@@ -107,7 +109,6 @@ impl Viewer {
             profile,
             label,
             texture: None,
-            frame_ready: false,
             cursor: None,
             cursor_icon: egui::CursorIcon::Default,
             input: RemoteInput::default(),
@@ -142,9 +143,6 @@ impl Viewer {
 
     pub fn event(&mut self, ctx: &egui::Context, event: Event) {
         match event {
-            Event::FrameReady => self.frame_ready = true,
-            Event::Clipboard(text) => self.receive_clipboard(ctx, Some(text)),
-            Event::ClipboardUnavailable => self.receive_clipboard(ctx, None),
             Event::ClipboardChanged => {
                 self.update_clipboard_focus(ctx);
                 self.clipboard.changed();
@@ -159,9 +157,9 @@ impl Viewer {
         }
     }
 
-    fn receive_clipboard(&mut self, ctx: &egui::Context, text: Option<String>) {
+    pub fn receive_clipboard(&mut self, ctx: &egui::Context, reply: ClipboardReply) {
         self.update_clipboard_focus(ctx);
-        if let Some(notice) = self.clipboard.incoming(&self.control, text) {
+        if let Some(notice) = self.clipboard.incoming(&self.control, reply) {
             self.notice(ctx, notice);
         }
     }
@@ -175,9 +173,7 @@ impl Viewer {
     }
 
     fn next_frame(&mut self) -> Option<Frame> {
-        if !std::mem::take(&mut self.frame_ready) {
-            return None;
-        }
+        // FrameReady schedules a redraw. A redraw already in progress can also take the newest frame.
         let frame = self.control.take_frame()?;
         let width = usize::from(frame.width);
         let height = usize::from(frame.height);
@@ -203,10 +199,14 @@ impl Viewer {
         match &mut self.texture {
             Some(texture) => texture.update(&frame, options, first_pixel),
             None => {
+                let mut uploads = UploadCache::default();
+                let size = frame_size(&frame);
+                let image = uploads.copy(&frame.bgra, size, [0, 0], size);
                 self.texture = Some(DesktopTexture {
-                    handle: ctx.load_texture("macdesk-desktop", full_frame(&frame), options),
+                    handle: ctx.load_texture("macdesk-desktop", image, options),
                     options,
                     first_pixel,
+                    uploads,
                 })
             }
         }
@@ -734,13 +734,17 @@ impl DesktopTexture {
     }
 
     fn update(&mut self, frame: &Frame, options: TextureOptions, first_pixel: Color32) {
-        let size = [usize::from(frame.width), usize::from(frame.height)];
+        let size = frame_size(frame);
+        let resized = self.handle.size() != size;
+        if resized {
+            self.uploads = UploadCache::default();
+        }
         let damage = &frame.damage;
         let area: usize = damage
             .iter()
             .map(|rect| usize::from(rect.width) * usize::from(rect.height))
             .sum();
-        if self.handle.size() != size
+        if resized
             || damage.is_empty()
             || damage.len() > 24
             || area > size[0] * size[1] / 2
@@ -748,29 +752,23 @@ impl DesktopTexture {
                 .iter()
                 .all(|rect| valid_damage(rect, size[0], size[1]))
         {
-            self.handle.set(full_frame(frame), options);
+            let image = self.uploads.copy(&frame.bgra, size, [0, 0], size);
+            if resized {
+                self.handle.set(image, options);
+            } else {
+                self.handle.set_partial([0, 0], image, options);
+            }
         } else {
             for (index, rect) in damage.iter().enumerate() {
                 let [x, y, w, h] = [rect.x, rect.y, rect.width, rect.height].map(usize::from);
-                let mut pixels = Vec::with_capacity(w * h);
-                for row in y..y + h {
-                    let offset = (row * size[0] + x) * 4;
-                    pixels.extend(
-                        frame.bgra[offset..offset + w * 4]
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(opaque),
-                    );
-                }
+                let image = self.uploads.copy(&frame.bgra, size, [x, y], [w, h]);
                 // Glow applies every patch before drawing. Rebuild mipmaps only after the final patch.
                 let patch_options = if index + 1 == damage.len() {
                     options
                 } else {
                     options.with_mipmap_mode(None)
                 };
-                self.handle
-                    .set_partial([x, y], ColorImage::new([w, h], pixels), patch_options);
+                self.handle.set_partial([x, y], image, patch_options);
             }
         }
         self.options = options;
@@ -782,12 +780,79 @@ fn opaque(pixel: &[u8; 4]) -> Color32 {
     Color32::from_rgb(pixel[2], pixel[1], pixel[0])
 }
 
-fn full_frame(frame: &Frame) -> ColorImage {
-    let size = [usize::from(frame.width), usize::from(frame.height)];
-    ColorImage::new(
-        size,
-        frame.bgra.as_chunks::<4>().0.iter().map(opaque).collect(),
-    )
+fn frame_size(frame: &Frame) -> [usize; 2] {
+    [usize::from(frame.width), usize::from(frame.height)]
+}
+
+#[derive(Default)]
+struct UploadCache {
+    buffers: VecDeque<Arc<ColorImage>>,
+    retained_pixels: usize,
+}
+
+impl UploadCache {
+    fn copy(
+        &mut self,
+        source: &[u8],
+        raster: [usize; 2],
+        origin: [usize; 2],
+        size: [usize; 2],
+    ) -> ImageData {
+        let [width, height] = size;
+        let [source_width, source_height] = raster;
+        let [x, y] = origin;
+        let count = width * height;
+        let best = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, image)| {
+                Arc::strong_count(image) == 1
+                    && (count..=count * 2).contains(&image.pixels.capacity())
+            })
+            .min_by_key(|(_, image)| image.pixels.capacity())
+            .map(|(index, _)| index);
+        let mut buffer = match best.and_then(|index| self.buffers.remove(index)) {
+            Some(image) => {
+                self.retained_pixels -= image.pixels.capacity();
+                image
+            }
+            None => Arc::new(ColorImage::new([0, 0], Vec::with_capacity(count))),
+        };
+        let image = Arc::get_mut(&mut buffer).expect("only reclaim unqueued uploads");
+        image.size = size;
+        image.source_size = vec2(width as f32, height as f32);
+        image.pixels.clear();
+        if width == source_width {
+            let offset = y * source_width * 4;
+            let source = &source[offset..offset + count * 4];
+            image
+                .pixels
+                .extend(source.as_chunks::<4>().0.iter().map(opaque));
+        } else {
+            for row in y..y + height {
+                let offset = (row * source_width + x) * 4;
+                let source = &source[offset..offset + width * 4];
+                image
+                    .pixels
+                    .extend(source.as_chunks::<4>().0.iter().map(opaque));
+            }
+        }
+
+        // Retain one full raster and at most a half raster of disjoint patches.
+        // Busy uploads own independent references and remain safe after eviction.
+        let budget = source_width * source_height * 3 / 2;
+        let capacity = image.pixels.capacity();
+        while self.retained_pixels + capacity > budget || self.buffers.len() >= 25 {
+            let Some(evicted) = self.buffers.pop_front() else {
+                break;
+            };
+            self.retained_pixels -= evicted.pixels.capacity();
+        }
+        self.buffers.push_back(Arc::clone(&buffer));
+        self.retained_pixels += capacity;
+        ImageData::Color(buffer)
+    }
 }
 
 fn valid_damage(rect: &Damage, width: usize, height: usize) -> bool {
@@ -843,6 +908,41 @@ fn standard_cursor(id: u8) -> egui::CursorIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_cache_preserves_queued_patches_and_reuses_released_pixels_within_budget() {
+        let mut uploads = UploadCache::default();
+        let first = [1, 2, 3, 14].repeat(32);
+        let second = [7, 8, 9, 15].repeat(32);
+        let ImageData::Color(full) = uploads.copy(&first, [8, 4], [0, 0], [8, 4]);
+        let pixels = full.pixels.as_ptr();
+        let mut queued = Vec::new();
+        for _ in 0..16 {
+            queued.push(uploads.copy(&second, [8, 4], [1, 1], [4, 2]));
+            assert!(uploads.retained_pixels <= 48);
+        }
+        assert!(
+            full.pixels
+                .iter()
+                .all(|&color| color == Color32::from_rgb(3, 2, 1))
+        );
+        let ImageData::Color(patch) = &queued[0];
+        assert!(
+            patch
+                .pixels
+                .iter()
+                .all(|&color| color == Color32::from_rgb(9, 8, 7))
+        );
+
+        let mut uploads = UploadCache::default();
+        let ImageData::Color(initial) = uploads.copy(&first, [8, 4], [0, 0], [8, 4]);
+        let reusable = initial.pixels.as_ptr();
+        assert_ne!(pixels, reusable);
+        drop(initial);
+        let ImageData::Color(next) = uploads.copy(&second, [8, 4], [0, 0], [8, 4]);
+        assert_eq!(reusable, next.pixels.as_ptr());
+        assert_eq!(next.pixels[0], Color32::from_rgb(9, 8, 7));
+    }
 
     fn hover_frame(
         ctx: &egui::Context,

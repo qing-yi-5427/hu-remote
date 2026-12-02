@@ -84,18 +84,42 @@ impl RemoteInput {
         options: &InputOptions,
         clipboard: &mut Clipboard,
     ) {
-        let (events, current_mods, focused, hover) = ctx.input(|input| {
-            (
-                input.raw.events.clone(),
-                input.modifiers,
-                input.focused,
-                input.pointer.hover_pos(),
-            )
-        });
-        if !focused || options.read_only || options.blocked {
+        if options.read_only || options.blocked {
             self.release(control, options.mac_shortcuts);
             return;
         }
+        let clipboard_frame = ctx.input(|input| {
+            if !input.focused {
+                self.release(control, options.mac_shortcuts);
+                return None;
+            }
+            // Native clipboard access and copy-triggered repaint must run outside
+            // the Context lock. Leave the ordinary input burst borrowed.
+            let state = (input.modifiers, input.pointer.hover_pos());
+            let events = &input.raw.events;
+            if events
+                .iter()
+                .any(|event| matches!(event, Event::Copy | Event::Cut | Event::Paste(_)))
+            {
+                return Some((events.clone(), state));
+            }
+            self.process_events(ctx, (events, state), control, screen, options, clipboard);
+            None
+        });
+        if let Some((events, state)) = clipboard_frame {
+            self.process_events(ctx, (&events, state), control, screen, options, clipboard);
+        }
+    }
+
+    fn process_events(
+        &mut self,
+        ctx: &egui::Context,
+        (events, (current_mods, hover)): (&[Event], (Modifiers, Option<Pos2>)),
+        control: &SessionControl,
+        screen: &Screen,
+        options: &InputOptions,
+        clipboard: &mut Clipboard,
+    ) {
         let mut pointer_motion = None;
         let mut ignore_text = None;
         let mut pointer = None;

@@ -26,7 +26,7 @@ use std::{
 };
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
 use mini_cuda::{CUDA_MEMCPY2D_st, CUcontext, CUdevice, CUmemorytype, CUresult};
@@ -35,6 +35,7 @@ use tokio::sync::mpsc;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use crate::hevc_shared::{Mapping, Peer};
+use crate::picture_buffer::PictureBuffers;
 
 #[path = "hevc_gpu.rs"]
 pub(crate) mod gpu;
@@ -291,6 +292,7 @@ struct Flow {
     deferred_outputs: VecDeque<Delivery>,
     cold_gpu: gpu::ColdTrace,
     gpu_perf: gpu::PerfTrace,
+    host_pictures: PictureBuffers<2>,
 }
 
 impl Flow {
@@ -481,10 +483,15 @@ impl Flow {
         let pixels = 3 * width * height;
         let lease = self.shared.as_ref().and_then(|shared| shared.acquire());
         let length = OUTPUT_HEADER + if lease.is_some() { 8 } else { pixels };
-        let mut reply = Vec::new();
-        reply
-            .try_reserve_exact(length)
-            .map_err(|_| "NVDEC frame allocation")?;
+        let mut reply = if lease.is_some() {
+            // A normal shared-slot path doesn't retain earlier raw fallback frames.
+            self.host_pictures.clear();
+            BytesMut::with_capacity(length)
+        } else {
+            self.host_pictures
+                .allocate(length)
+                .map_err(|_| "NVDEC frame allocation")?
+        };
         reply.extend_from_slice(&header);
         let target = if let Some(lease) = lease {
             reply.extend_from_slice(&lease.index.to_be_bytes());
@@ -518,7 +525,11 @@ impl Flow {
             // the three planes in the reserved spare capacity.
             unsafe { reply.set_len(length) };
         }
-        self.send(Message::Binary(reply.into()))
+        let reply = reply.freeze();
+        if lease.is_none() {
+            self.host_pictures.remember(&reply);
+        }
+        self.send(Message::Binary(reply))
     }
 
     fn read_surface(
@@ -712,6 +723,7 @@ impl Decoder {
                 deferred_outputs: VecDeque::new(),
                 cold_gpu,
                 gpu_perf: gpu::PerfTrace::new(native),
+                host_pictures: PictureBuffers::default(),
             }),
             context,
         };

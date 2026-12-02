@@ -24,7 +24,7 @@ impl Rect {
         })
     }
 
-    fn area(self) -> usize {
+    pub(crate) fn area(self) -> usize {
         self.width as usize * self.height as usize
     }
 
@@ -174,8 +174,12 @@ impl Pixels {
         }
         self.width = width;
         self.height = height;
-        self.data.clear();
-        self.data.resize(count * 4, 0);
+        if count * 4 < self.data.len() {
+            self.data = vec![0; count * 4];
+        } else {
+            self.data.clear();
+            self.data.resize(count * 4, 0);
+        }
         self.data[3..]
             .iter_mut()
             .step_by(4)
@@ -255,8 +259,7 @@ impl Pixels {
                 if length == 0 || length > limit {
                     return Err(invalid("压缩图像大小不受支持。"));
                 }
-                codecs.compressed.resize(length, 0);
-                reader.read_exact(&mut codecs.compressed)?;
+                read_payload(reader, &mut codecs.compressed, length)?;
                 let started = Instant::now();
                 let area = rect.area();
                 let tiles =
@@ -641,6 +644,32 @@ fn run(reader: &mut impl Read, max: usize) -> io::Result<usize> {
     }
 }
 
+fn read_payload(reader: &mut impl Read, buffer: &mut Vec<u8>, length: usize) -> io::Result<()> {
+    if length <= buffer.capacity() {
+        buffer.resize(length, 0);
+        return reader.read_exact(buffer);
+    }
+    let mut chunk = [0; 64 * 1024];
+    buffer.clear();
+    while buffer.len() < length {
+        let count = chunk.len().min(length - buffer.len());
+        reader.read_exact(&mut chunk[..count])?;
+        let required = buffer.len() + count;
+        if required > buffer.capacity() {
+            let capacity = buffer
+                .capacity()
+                .saturating_mul(2)
+                .max(required)
+                .min(length);
+            buffer
+                .try_reserve_exact(capacity - buffer.len())
+                .map_err(io::Error::other)?;
+        }
+        buffer.extend_from_slice(&chunk[..count]);
+    }
+    Ok(())
+}
+
 pub(crate) struct Codecs {
     compressed: Vec<u8>,
     zrle: Inflate,
@@ -657,6 +686,14 @@ impl Codecs {
             zlib: Inflate::new(),
             reduced_color: Inflate::new(),
             stats: FrameDecodeStats::default(),
+        }
+    }
+
+    pub(crate) fn release_peak(&mut self) {
+        self.compressed = Vec::new();
+        for inflater in [&mut self.zlib, &mut self.zrle, &mut self.reduced_color] {
+            inflater.output = Vec::new();
+            inflater.written = 0;
         }
     }
 }
@@ -737,6 +774,51 @@ impl Inflate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_storage_grows_only_after_complete_chunks() {
+        let mut buffer = Vec::new();
+        let announced = 160 * 1024 * 1024;
+        assert!(read_payload(&mut &[][..], &mut buffer, announced).is_err());
+        assert_eq!(buffer.capacity(), 0);
+        let received = vec![42; 70 * 1024];
+        assert!(read_payload(&mut &received[..], &mut buffer, announced).is_err());
+        assert_eq!(buffer, received[..64 * 1024]);
+        assert_eq!(buffer.capacity(), 64 * 1024);
+        read_payload(&mut &received[..], &mut buffer, received.len()).unwrap();
+        assert_eq!(buffer, received);
+        assert_eq!(buffer.capacity(), received.len());
+    }
+
+    #[test]
+    fn releasing_codec_storage_preserves_the_zlib_stream() {
+        use flate2::{Compress, Compression, FlushCompress};
+
+        let pixels = (0..4096u32).flat_map(u32::to_be_bytes).collect::<Vec<_>>();
+        let mut encoder = Compress::new(Compression::default(), true);
+        let mut first = Vec::with_capacity(32768);
+        encoder
+            .compress_vec(&pixels, &mut first, FlushCompress::Sync)
+            .unwrap();
+        let mut second = Vec::with_capacity(32768);
+        encoder
+            .compress_vec(&pixels, &mut second, FlushCompress::Sync)
+            .unwrap();
+        assert!(second.len() < first.len() / 4);
+
+        let mut codecs = Codecs::new();
+        codecs.compressed = first;
+        codecs
+            .zlib
+            .expand(&codecs.compressed, pixels.len())
+            .unwrap();
+        assert_eq!(codecs.zlib.output(), pixels);
+        codecs.release_peak();
+        assert_eq!(codecs.compressed.capacity(), 0);
+        assert_eq!(codecs.zlib.output.capacity(), 0);
+        codecs.zlib.expand(&second, pixels.len()).unwrap();
+        assert_eq!(codecs.zlib.output(), pixels);
+    }
 
     #[test]
     fn bgr_expansion_preserves_every_pixel_including_odd_tail_widths() {

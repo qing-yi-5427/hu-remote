@@ -1,5 +1,5 @@
 use std::io;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 pub fn is_local_name(host: &str) -> bool {
@@ -36,7 +36,7 @@ pub fn connect_local(
                 .map(|ip| SocketAddr::new(ip, port))
                 .collect()
         },
-        || (host, port).to_socket_addrs().map(Iterator::collect),
+        |deadline, cancelled| ard_resolve::resolve(host, port, deadline, cancelled),
         discovered.map(|ip| SocketAddr::new(ip, port)),
         |address, timeout| TcpStream::connect_timeout(&address, timeout),
     )
@@ -46,7 +46,7 @@ fn connect_local_with<T, C: Fn() -> bool>(
     deadline: Instant,
     cancelled: C,
     multicast: impl FnOnce(Instant, &C) -> Vec<SocketAddr>,
-    mut system: impl FnMut() -> io::Result<Vec<SocketAddr>>,
+    mut system: impl FnMut(Instant, &C) -> io::Result<Vec<SocketAddr>>,
     discovered: Option<SocketAddr>,
     mut dial: impl FnMut(SocketAddr, Duration) -> io::Result<T>,
 ) -> io::Result<T> {
@@ -72,7 +72,7 @@ fn connect_local_with<T, C: Fn() -> bool>(
         check()?;
         let mut addresses = match source {
             Some(addrs) => addrs,
-            None => match system() {
+            None => match system(end, &cancelled) {
                 Ok(addrs) => addrs,
                 Err(error) => {
                     last = error;
@@ -142,7 +142,7 @@ mod tests {
             Instant::now() + Duration::from_secs(1),
             || false,
             |_, _| vec![address("[2001:db8::16]:5905"), mac],
-            || panic!("a system/proxy answer cannot preempt a working multicast address"),
+            |_, _| panic!("a system/proxy answer cannot preempt a working multicast address"),
             Some(old),
             |target, _| Ok(target),
         )
@@ -159,7 +159,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(1),
                 || false,
                 |_, _| vec![current],
-                || Ok(vec![old]),
+                |_, _| Ok(vec![old]),
                 Some(old),
                 |target, _| Ok(target),
             )
@@ -179,7 +179,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(1),
                 || false,
                 |_, _| vec![stale],
-                || {
+                |_, _| {
                     if system_works {
                         Ok(vec![stale, system])
                     } else {
@@ -209,8 +209,30 @@ mod tests {
             Instant::now() + Duration::from_secs(1),
             || true,
             |_, _| panic!("cancelled multicast"),
-            || panic!("cancelled system lookup"),
+            |_, _| panic!("cancelled system lookup"),
             None,
+            |_, _| panic!("cancelled TCP attempt"),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn cancellation_after_system_resolution_prevents_dialing_the_result() {
+        use std::cell::Cell;
+
+        let cancelled = Cell::new(false);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let result = connect_local_with::<SocketAddr, _>(
+            deadline,
+            || cancelled.get(),
+            |_, _| vec![],
+            |resolver_deadline, is_cancelled| {
+                assert_eq!(resolver_deadline, deadline);
+                assert!(!is_cancelled());
+                cancelled.set(true);
+                Ok(vec![address("192.0.2.16:5905")])
+            },
+            Some(address("192.0.2.18:5905")),
             |_, _| panic!("cancelled TCP attempt"),
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);

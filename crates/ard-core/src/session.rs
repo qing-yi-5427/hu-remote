@@ -1,7 +1,7 @@
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read};
-use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::thread;
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use crate::auth::handshake;
+use crate::events::{Admission, EventQueue, EventReceiver, RecvError};
 use crate::frame::{Pixels, add_damage};
 use crate::protocol::{Input, PointerState, Protocol, setup};
 use crate::wire::{Inbound, MAX_TEXT, Outbound};
@@ -70,8 +71,17 @@ impl Drop for HandshakeRegistration<'_> {
 
 pub struct Session {
     pub info: DesktopInfo,
-    pub events: mpsc::Receiver<Event>,
+    pub events: EventReceiver,
     pub control: SessionControl,
+}
+
+impl Session {
+    pub fn recv_event(&self, time: Duration) -> Result<Event, RecvError> {
+        self.events.recv_timeout(time).map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => RecvError::Timeout,
+            mpsc::RecvTimeoutError::Disconnected => RecvError::Closed,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -109,10 +119,11 @@ impl SessionControl {
     /// Return the unmodified frame to the same session after uploading its damaged regions.
     pub fn recycle_frame(&self, frame: Frame) {
         let mut mailbox = self.shared.frame.lock().unwrap();
-        if mailbox
-            .recycled
-            .as_ref()
-            .is_none_or(|other| other.generation < frame.generation)
+        if mailbox.size == (frame.width, frame.height)
+            && mailbox
+                .recycled
+                .as_ref()
+                .is_none_or(|other| other.generation < frame.generation)
         {
             mailbox.recycled = Some(frame);
         }
@@ -211,7 +222,7 @@ pub(crate) struct Shared {
     closed: AtomicBool,
     viewport: AtomicU64,
     input_geometry: AtomicU32,
-    pending: Mutex<VecDeque<Input>>,
+    pending: Mutex<PendingInputs>,
     ready: Condvar,
     frame: Mutex<Mailbox>,
     received_bytes: Arc<AtomicU64>,
@@ -219,7 +230,58 @@ pub(crate) struct Shared {
     coalesced_frames: AtomicU64,
     snapshot_micros: AtomicU64,
     framebuffer: Mutex<FrameDecodeStats>,
-    events: Mutex<Option<mpsc::SyncSender<Event>>>,
+    events: Arc<EventQueue>,
+}
+
+const INPUT_LIMIT: usize = 512;
+
+#[derive(Default)]
+struct PendingInputs {
+    queue: VecDeque<QueuedInput>,
+    last_pointer: Option<(u32, u8)>,
+}
+
+struct QueuedInput {
+    input: Input,
+    motion: bool,
+}
+
+fn merge_scroll(previous: &mut Input, next: &Input) -> bool {
+    let (
+        Input::Scroll {
+            x,
+            y,
+            delta_x: dx,
+            delta_y: dy,
+            geometry,
+        },
+        Input::Scroll {
+            x: nx,
+            y: ny,
+            delta_x: ndx,
+            delta_y: ndy,
+            geometry: ng,
+        },
+    ) = (previous, next)
+    else {
+        return false;
+    };
+    let same_horizontal = *dy == 0 && *ndy == 0 && dx.signum() == ndx.signum();
+    let same_vertical = *dx == 0 && *ndx == 0 && dy.signum() == ndy.signum();
+    let (sum_x, sum_y) = (*dx + *ndx, *dy + *ndy);
+    if x == nx
+        && y == ny
+        && geometry == ng
+        && (same_horizontal || same_vertical)
+        && (-32..=32).contains(&sum_x)
+        && (-32..=32).contains(&sum_y)
+    {
+        *dx = sum_x;
+        *dy = sum_y;
+        true
+    } else {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -228,30 +290,21 @@ struct Mailbox {
     recycled: Option<Frame>,
     journal: VecDeque<(u64, Vec<Rect>)>,
     generation: u64,
-    needs_full_frame: bool,
     size: (u16, u16),
     geometry: u32,
 }
 
 impl Mailbox {
-    fn update(
-        &mut self,
-        pixels: &Pixels,
-        mut damage: Vec<Rect>,
-        events: &mpsc::SyncSender<Event>,
-    ) -> Result<bool, ()> {
+    fn update(&mut self, pixels: &Pixels, mut damage: Vec<Rect>) -> bool {
         self.generation += 1;
         let generation = self.generation;
         let size = (pixels.width, pixels.height);
         if self.size != size {
             self.journal.clear();
             self.size = size;
-            self.needs_full_frame = true;
-        }
-        if self.needs_full_frame {
+            self.recycled = None;
             damage.clear();
             damage.push(pixels.full());
-            self.needs_full_frame = false;
         }
         if self.journal.len() == 12 {
             self.journal.pop_front();
@@ -266,72 +319,59 @@ impl Mailbox {
             } else {
                 latest.width = pixels.width;
                 latest.height = pixels.height;
-                latest.bgra.clone_from(&pixels.data);
+                latest.bgra = pixels.data.clone();
                 latest.damage = vec![pixels.full()];
             }
             latest.generation = generation;
-            return Ok(true);
+            return true;
         }
-        match events.try_send(Event::FrameReady) {
-            Ok(()) => {
-                let frame = if let Some(mut frame) = self.recycled.take() {
-                    let same_size = (frame.width, frame.height) == size;
-                    let history = self
-                        .journal
-                        .front()
-                        .is_some_and(|(first, _)| frame.generation + 1 >= *first);
-                    if same_size && history && frame.bgra.len() == pixels.data.len() {
-                        let mut buffer_damage = Vec::new();
-                        for (_, changes) in
-                            self.journal.iter().filter(|(id, _)| *id > frame.generation)
-                        {
-                            for rect in changes {
-                                add_damage(&mut buffer_damage, *rect);
-                            }
-                        }
-                        for rect in buffer_damage {
-                            pixels.copy_damage_to(&mut frame.bgra, rect);
-                        }
-                    } else {
-                        frame.bgra.clone_from(&pixels.data);
+        let frame = if let Some(mut frame) = self.recycled.take() {
+            let same_size = (frame.width, frame.height) == size;
+            let history = self
+                .journal
+                .front()
+                .is_some_and(|(first, _)| frame.generation + 1 >= *first);
+            if same_size && history && frame.bgra.len() == pixels.data.len() {
+                let mut buffer_damage = Vec::new();
+                for (_, changes) in self.journal.iter().filter(|(id, _)| *id > frame.generation) {
+                    for rect in changes {
+                        add_damage(&mut buffer_damage, *rect);
                     }
-                    frame.width = pixels.width;
-                    frame.height = pixels.height;
-                    frame.damage = damage;
-                    frame.generation = generation;
-                    frame
-                } else {
-                    Frame {
-                        width: pixels.width,
-                        height: pixels.height,
-                        bgra: pixels.data.clone(),
-                        damage,
-                        generation,
-                    }
-                };
-                self.latest = Some(frame);
-                Ok(false)
+                }
+                for rect in buffer_damage {
+                    pixels.copy_damage_to(&mut frame.bgra, rect);
+                }
+            } else {
+                frame.bgra.clone_from(&pixels.data);
             }
-            Err(mpsc::TrySendError::Full(_)) => {
-                self.needs_full_frame = true;
-                Ok(true)
+            frame.width = pixels.width;
+            frame.height = pixels.height;
+            frame.damage = damage;
+            frame.generation = generation;
+            frame
+        } else {
+            Frame {
+                width: pixels.width,
+                height: pixels.height,
+                bgra: pixels.data.clone(),
+                damage,
+                generation,
             }
-            Err(mpsc::TrySendError::Disconnected(_)) => Err(()),
-        }
+        };
+        self.latest = Some(frame);
+        false
     }
 }
 
 impl Shared {
-    fn event_sender(&self) -> Option<mpsc::SyncSender<Event>> {
-        self.events.lock().unwrap().clone()
-    }
-
     pub(crate) fn send_event(&self, event: Event) {
-        let Some(sender) = self.event_sender() else {
+        if self.closed.load(Ordering::Acquire) {
             return;
-        };
-        if let Err(mpsc::TrySendError::Disconnected(_)) = sender.try_send(event) {
-            self.stop(None);
+        }
+        match self.events.push(event) {
+            Admission::Accepted => (),
+            Admission::Full => self.stop(Some(Error::EventQueueFull)),
+            Admission::Closed => self.stop(None),
         }
     }
 
@@ -384,23 +424,27 @@ impl Shared {
             return;
         }
         self.decoded_updates.fetch_add(1, Ordering::Relaxed);
-        let Some(sender) = self.event_sender() else {
-            return;
-        };
         let started = Instant::now();
         let result = {
             let mut mailbox = self.frame.lock().unwrap();
-            mailbox.geometry = self.geometry().2;
-            mailbox.update(pixels, damage, &sender)
+            if self.closed.load(Ordering::Acquire)
+                || (mailbox.latest.is_none()
+                    && self.events.push(Event::FrameReady) == Admission::Closed)
+            {
+                None
+            } else {
+                mailbox.geometry = self.geometry().2;
+                Some(mailbox.update(pixels, damage))
+            }
         };
         self.snapshot_micros
             .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         match result {
-            Ok(true) => {
+            Some(true) => {
                 self.coalesced_frames.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(false) => (),
-            Err(()) => self.stop(None),
+            Some(false) => (),
+            None => self.stop(None),
         }
     }
 
@@ -409,36 +453,65 @@ impl Shared {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
-        if let (
-            Some(Input::Pointer {
-                buttons: last,
-                geometry: last_geometry,
-                ..
-            }),
-            Input::Pointer {
-                buttons, geometry, ..
-            },
-        ) = (pending.back(), &input)
-            && last == buttons
-            && last_geometry == geometry
+        let motion = if let Input::Pointer {
+            buttons, geometry, ..
+        } = &input
         {
-            *pending.back_mut().unwrap() = input;
-            return Ok(());
+            let buttons = *buttons;
+            let geometry = *geometry;
+            let previous_buttons = pending.last_pointer.map_or(0, |(_, buttons)| buttons);
+            let motion = buttons == previous_buttons
+                && (buttons == 0 || pending.last_pointer == Some((geometry, buttons)));
+            pending.last_pointer = Some((geometry, buttons));
+            motion
+        } else {
+            false
+        };
+        if let Some(last) = pending.queue.back_mut() {
+            if motion
+                && last.motion
+                && matches!((&input, &last.input), (
+                    Input::Pointer{geometry, ..}, Input::Pointer{geometry: previous, ..}
+                ) if geometry == previous)
+            {
+                last.input = input;
+                return Ok(());
+            }
+            if merge_scroll(&mut last.input, &input) {
+                return Ok(());
+            }
         }
         let new_clipboard = matches!(&input, Input::Clipboard(_));
-        if pending.len() >= 512
-            || (new_clipboard
-                && pending
-                    .iter()
-                    .filter(|item| matches!(item, Input::Clipboard(_)))
-                    .count()
-                    >= 4)
+        let clipboard_full = new_clipboard
+            && pending
+                .queue
+                .iter()
+                .filter(|item| matches!(item.input, Input::Clipboard(_)))
+                .count()
+                >= 4;
+        if pending.queue.len() == INPUT_LIMIT
+            && !motion
+            && let Some(index) = pending
+                .queue
+                .iter()
+                .position(|item| item.motion || matches!(item.input, Input::Scroll { .. }))
+        {
+            pending.queue.remove(index);
+        }
+        if clipboard_full
+            || (pending.queue.len() == INPUT_LIMIT
+                && !motion
+                && !matches!(input, Input::Scroll { .. }))
         {
             drop(pending);
             self.stop(Some(Error::QueueFull));
             return Err(Error::QueueFull);
         }
-        pending.push_back(input);
+        if pending.queue.len() == INPUT_LIMIT {
+            // A motion or wheel report must not evict a button edge or end a drag.
+            return Ok(());
+        }
+        pending.queue.push_back(QueuedInput { input, motion });
         self.ready.notify_one();
         Ok(())
     }
@@ -454,25 +527,26 @@ impl Shared {
                 *input_geometry = geometry;
                 return Some(Input::ViewportChanged);
             }
-            if let Some(input) = pending.pop_front() {
-                return Some(input);
+            if let Some(input) = pending.queue.pop_front() {
+                return Some(input.input);
             }
             pending = self.ready.wait(pending).unwrap();
         }
     }
 
     fn stop(&self, reason: Option<Error>) {
-        let mut pending = self.pending.lock().unwrap();
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            pending.clear();
-            let _ = self.socket.shutdown(Shutdown::Both);
-            if let Some(sender) = self.events.lock().unwrap().take() {
-                let _ = sender.try_send(Event::Disconnected(
-                    reason.unwrap_or(Error::Closed).to_string(),
-                ));
+        let discarded = {
+            let mut pending = self.pending.lock().unwrap();
+            if self.closed.swap(true, Ordering::AcqRel) {
+                return;
             }
             self.ready.notify_all();
-        }
+            std::mem::take(&mut pending.queue)
+        };
+        let _ = self.socket.shutdown(Shutdown::Both);
+        self.events
+            .close(reason.unwrap_or(Error::Closed).to_string());
+        drop(discarded);
     }
 }
 
@@ -515,7 +589,9 @@ fn open(
     deadline: Instant,
     cancel: &ConnectCancellation,
 ) -> Result<TcpStream, Error> {
-    let addrs = (host, port).to_socket_addrs().map_err(Error::Address)?;
+    let addrs = ard_resolve::resolve(host, port, deadline, || cancel.is_cancelled())
+        .map_err(Error::Address)?;
+    cancel.check()?;
     let mut last = io::Error::new(io::ErrorKind::NotFound, "找不到 Mac 地址");
     for addr in addrs {
         cancel.check()?;
@@ -654,10 +730,16 @@ fn open_session(
         inner: socket.try_clone()?,
         tunnel: None,
     };
-    let init = handshake(&mut reader, &mut writer.inner, &options.auth, display)?;
+    let init = handshake(
+        &mut reader,
+        &mut writer.inner,
+        &options.auth,
+        display,
+        options.identity.as_ref(),
+    )?;
     drop(options);
     let native = init.native;
-    let (events, receiver) = mpsc::sync_channel(32);
+    let (events, receiver) = EventQueue::channel();
     let shared = Arc::new(Shared {
         native,
         clipboard_id: AtomicU32::new(0),
@@ -667,7 +749,7 @@ fn open_session(
         closed: AtomicBool::new(false),
         viewport: AtomicU64::new(0),
         input_geometry: AtomicU32::new(0),
-        pending: Mutex::new(VecDeque::new()),
+        pending: Mutex::new(PendingInputs::default()),
         ready: Condvar::new(),
         frame: Mutex::new(Mailbox::default()),
         received_bytes,
@@ -675,7 +757,7 @@ fn open_session(
         coalesced_frames: AtomicU64::new(0),
         snapshot_micros: AtomicU64::new(0),
         framebuffer: Mutex::new(FrameDecodeStats::default()),
-        events: Mutex::new(Some(events)),
+        events,
     });
     let mut protocol = Protocol::new(init.width, init.height, init.key)?;
     shared.set_dimensions(init.width, init.height);
@@ -738,13 +820,13 @@ mod tests {
     struct MemoryRfb {
         protocol: Protocol,
         shared: Arc<Shared>,
-        events: mpsc::Receiver<Event>,
+        events: EventReceiver,
         outbound: Mutex<Outbound<Vec<u8>>>,
     }
 
     impl MemoryRfb {
         fn new() -> Self {
-            let (sender, events) = mpsc::sync_channel(8);
+            let (sender, events) = EventQueue::channel();
             let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
                 .unwrap()
                 .into();
@@ -757,7 +839,7 @@ mod tests {
                 closed: AtomicBool::new(false),
                 viewport: AtomicU64::new(0),
                 input_geometry: AtomicU32::new(0),
-                pending: Mutex::new(VecDeque::new()),
+                pending: Mutex::new(PendingInputs::default()),
                 ready: Condvar::new(),
                 frame: Mutex::new(Mailbox::default()),
                 received_bytes: Arc::new(AtomicU64::new(0)),
@@ -765,7 +847,7 @@ mod tests {
                 coalesced_frames: AtomicU64::new(0),
                 snapshot_micros: AtomicU64::new(0),
                 framebuffer: Mutex::new(FrameDecodeStats::default()),
-                events: Mutex::new(Some(sender)),
+                events: sender,
             });
             shared.set_dimensions(2, 1);
             Self {
@@ -1003,7 +1085,6 @@ mod tests {
 
     #[test]
     fn recycled_frame_keeps_patches_decoded_while_consumer_owned_it() {
-        let (events, receiver) = mpsc::sync_channel(8);
         let mut mailbox = Mailbox::default();
         let mut pixels = Pixels::new(3, 1).unwrap();
         let left = Rect {
@@ -1014,22 +1095,154 @@ mod tests {
         };
         let right = Rect { x: 2, ..left };
 
-        mailbox
-            .update(&pixels, vec![pixels.full()], &events)
-            .unwrap();
-        assert!(matches!(receiver.try_recv(), Ok(Event::FrameReady)));
+        assert!(!mailbox.update(&pixels, vec![pixels.full()]));
         let first = mailbox.latest.take().unwrap();
 
         pixels.data[0] = 34;
-        mailbox.update(&pixels, vec![left], &events).unwrap();
-        assert!(matches!(receiver.try_recv(), Ok(Event::FrameReady)));
+        assert!(!mailbox.update(&pixels, vec![left]));
         mailbox.latest.take();
         mailbox.recycled = Some(first);
 
         pixels.data[8] = 12;
-        mailbox.update(&pixels, vec![right], &events).unwrap();
+        assert!(!mailbox.update(&pixels, vec![right]));
         let final_frame = mailbox.latest.take().unwrap();
         assert_eq!(final_frame.bgra, pixels.data);
         assert_eq!(final_frame.damage, vec![right]);
+    }
+
+    #[test]
+    fn full_event_queue_keeps_latest_pixels_and_delivers_terminal_after_clipboard() {
+        let mut rfb = MemoryRfb::new();
+        for index in 0..32 {
+            rfb.shared.send_event(Event::Clipboard(index.to_string()));
+        }
+        rfb.shared.send_event(Event::SystemCursor(1));
+        rfb.receive(&[(0, [0, 0, 2, 1], &OLD_PIXELS)]).unwrap();
+        rfb.receive(&[(0, [1, 0, 1, 1], &[42, 0, 0, 0])]).unwrap();
+        rfb.shared.send_event(Event::SystemCursor(2));
+        rfb.shared.send_event(Event::ClipboardUnavailable);
+        for index in 0..32 {
+            assert!(
+                matches!(rfb.events.try_recv(), Ok(Event::Clipboard(text)) if text == index.to_string())
+            );
+        }
+        assert_eq!(rfb.frame().bgra, [9, 0, 0, 255, 42, 0, 0, 255]);
+        assert!(matches!(rfb.events.try_recv(), Ok(Event::SystemCursor(2))));
+        assert!(
+            matches!(rfb.events.try_recv(), Ok(Event::Disconnected(reason)) if reason == Error::EventQueueFull.to_string())
+        );
+        assert!(matches!(
+            rfb.events.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn releasing_button_evicts_only_motion_when_queue_is_full() {
+        let rfb = MemoryRfb::new();
+        let mut geometry = rfb.shared.geometry().2;
+        let pointer = |x, buttons| Input::Pointer {
+            x,
+            y: 0,
+            buttons,
+            geometry: rfb.shared.geometry().2,
+        };
+        rfb.shared.queue(pointer(1, 1)).unwrap();
+        rfb.shared.queue(pointer(2, 1)).unwrap();
+        rfb.shared.queue(pointer(3, 1)).unwrap();
+        for code in 0..INPUT_LIMIT as u32 - 2 {
+            rfb.shared
+                .queue(Input::Key {
+                    keysym: code,
+                    pressed: true,
+                })
+                .unwrap();
+        }
+        rfb.shared.queue(pointer(4, 1)).unwrap();
+        rfb.shared.queue(pointer(5, 0)).unwrap();
+        assert!(matches!(
+            rfb.shared.receive_input(&mut geometry),
+            Some(Input::Pointer {
+                x: 1,
+                buttons: 1,
+                ..
+            })
+        ));
+        for expected in 0..INPUT_LIMIT as u32 - 2 {
+            assert!(
+                matches!(rfb.shared.receive_input(&mut geometry), Some(Input::Key { keysym, .. }) if keysym == expected)
+            );
+        }
+        assert!(matches!(
+            rfb.shared.receive_input(&mut geometry),
+            Some(Input::Pointer {
+                x: 5,
+                buttons: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_wheel_cannot_discard_the_only_pending_release_or_disconnect() {
+        let rfb = MemoryRfb::new();
+        let mut geometry = rfb.shared.geometry().2;
+        for buttons in [1, 0] {
+            rfb.shared
+                .queue(Input::Pointer {
+                    x: 0,
+                    y: 0,
+                    buttons,
+                    geometry,
+                })
+                .unwrap();
+            if buttons == 1 {
+                rfb.shared.receive_input(&mut geometry).unwrap();
+            }
+        }
+        for keysym in 1..INPUT_LIMIT as u32 {
+            rfb.shared
+                .queue(Input::Key {
+                    keysym,
+                    pressed: true,
+                })
+                .unwrap();
+        }
+        rfb.shared
+            .queue(Input::Scroll {
+                x: 0,
+                y: 0,
+                delta_x: 0,
+                delta_y: 1,
+                geometry,
+            })
+            .unwrap();
+        assert!(matches!(
+            rfb.shared.receive_input(&mut geometry),
+            Some(Input::Pointer { buttons: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn scroll_coalesces_only_compatible_deltas_and_keeps_every_unit() {
+        let rfb = MemoryRfb::new();
+        let mut geometry = rfb.shared.geometry().2;
+        for (x, dy) in [(0, 12), (0, 12), (0, 16), (1, 4), (1, -4)] {
+            rfb.shared
+                .queue(Input::Scroll {
+                    x,
+                    y: 0,
+                    delta_x: 0,
+                    delta_y: dy,
+                    geometry,
+                })
+                .unwrap();
+        }
+        for (x, dy) in [(0, 24), (0, 16), (1, 4), (1, -4)] {
+            assert!(
+                matches!(rfb.shared.receive_input(&mut geometry), Some(Input::Scroll { x: actual_x, delta_y: actual_y, .. }) if (actual_x, actual_y) == (x, dy))
+            );
+        }
+        assert!(rfb.shared.pending.lock().unwrap().queue.is_empty());
     }
 }

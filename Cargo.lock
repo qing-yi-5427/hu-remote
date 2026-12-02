@@ -199,6 +199,7 @@ name = "ard-core"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "ard-resolve",
  "des",
  "flate2",
  "md-5",
@@ -207,14 +208,16 @@ dependencies = [
  "rand 0.8.8",
  "rsa",
  "sha1",
+ "sha2 0.10.9",
  "socket2",
  "subtle",
+ "tempfile",
  "zeroize",
 ]
 
 [[package]]
 name = "ard-desktop"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "ard-core",
  "ard-links",
@@ -237,6 +240,7 @@ dependencies = [
 name = "ard-links"
 version = "0.1.0"
 dependencies = [
+ "ard-resolve",
  "serde",
  "sha2 0.10.9",
  "tempfile",
@@ -244,6 +248,10 @@ dependencies = [
  "windows-future 0.2.1",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "ard-resolve"
+version = "0.1.0"
 
 [[package]]
 name = "as-raw-xcb-connection"
@@ -2586,10 +2594,11 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "macdesk-studio"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "aes",
  "arboard",
+ "ard-core",
  "ard-links",
  "axum",
  "bytes",

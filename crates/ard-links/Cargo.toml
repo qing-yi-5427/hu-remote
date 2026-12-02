@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ard-resolve = { path = "../ard-resolve" }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 tempfile = "3"

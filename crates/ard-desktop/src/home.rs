@@ -190,7 +190,7 @@ impl App {
                     if ui
                         .add_enabled_ui(!busy, |ui| theme::command(ui, Glyph::Lock, caption))
                         .inner
-                        .on_hover_text(t("启动时通过 Windows Hello 验证身份"))
+                        .on_hover_text(t("启动时通过 Windows Hello 解锁界面。连接配置保存在普通文件中，记住的密码由 Windows 凭据管理器保护。"))
                         .clicked()
                     {
                         self.verify(
@@ -218,7 +218,9 @@ impl App {
                                 {
                                     self.scan(ctx);
                                 }
-                                if theme::command(ui, Glyph::Save, t("保存配置")).clicked() {
+                                if ui.add_enabled_ui(self.profile_save.is_none(), |ui| {
+                                    theme::command(ui, Glyph::Save, t("保存配置"))
+                                }).inner.clicked() {
                                     self.save_profile();
                                 }
                                 theme::command_menu(ui, Glyph::More, "", |ui| {
@@ -245,7 +247,7 @@ impl App {
                                     }
                                     if ui
                                         .add_enabled(
-                                            exists,
+                                            exists && self.profile_save.is_none(),
                                             egui::Button::new(
                                                 egui::RichText::new(t("删除配置…")).color(DANGER),
                                             ),
@@ -480,6 +482,9 @@ impl App {
                 } else if self.studio.is_some() {
                     ui.spinner();
                     theme::hint(ui, t("正在打开会话…"));
+                } else if self.profile_save.is_some() {
+                    ui.spinner();
+                    theme::hint(ui, t("正在保存连接配置…"));
                 } else {
                     ui.add_enabled_ui(!busy, |ui| {
                         let chevron = if self.advanced {
@@ -536,6 +541,7 @@ impl App {
         }
         if matches!(action, FormAction::None)
             && !busy
+            && self.profile_save.is_none()
             && self.can_connect()
             && ctx.input(|input| input.key_pressed(egui::Key::Enter))
             && !egui::Popup::is_any_open(ctx)
@@ -692,6 +698,31 @@ impl App {
             320,
         );
         ui.checkbox(&mut self.profile.ssh, t("通过 SSH 隧道连接"));
+        if !self.profile.ssh
+            && self.profile.auth == Auth::Mac
+            && let Ok(endpoint) = crate::connection::endpoint(&self.profile)
+        {
+            ui.menu_button(t("重置 Mac 身份信任"), |ui| {
+                ui.label(tf(
+                    "核实 {} 是你的 Mac 后，再忘记此地址的登录密钥。",
+                    &[&endpoint.label()],
+                ));
+                if ui.button(t("忘记登录密钥")).clicked() {
+                    match ard_core::identity::HostIdentity::for_endpoint(
+                        &endpoint.host,
+                        endpoint.port,
+                    )
+                    .and_then(|identity| identity.forget())
+                    {
+                        Ok(()) => {
+                            self.inform(t("下次连接将重新记住这台 Mac 的登录密钥。").to_owned())
+                        }
+                        Err(_) => self.fail(t(ard_core::identity::UNAVAILABLE).to_owned()),
+                    }
+                    ui.close();
+                }
+            });
+        }
         if self.profile.ssh {
             row(
                 ui,

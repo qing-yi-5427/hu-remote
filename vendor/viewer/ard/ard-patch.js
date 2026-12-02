@@ -17,7 +17,7 @@ import { t } from '../locale/studio.js';
 import RFB from '../noVNC/core/rfb.js';
 import Websock from '../noVNC/core/websock.js';
 import * as Log from '../noVNC/core/util/logging.js';
-import { encodeUTF8, decodeUTF8 } from '../noVNC/core/util/strings.js';
+import { decodeUTF8 } from '../noVNC/core/util/strings.js';
 import { encodings } from '../noVNC/core/encodings.js';
 import legacyCrypto from '../noVNC/core/crypto/crypto.js';
 import { RSACipher } from '../noVNC/core/crypto/rsa.js';
@@ -27,6 +27,7 @@ import Deflator from '../noVNC/core/deflator.js';
 import { AES128ECB, AES128CBC } from './crypto/aes128.js';
 import { parsePKCS1PublicKey } from './crypto/pkcs1.js';
 import { SHA1 } from './crypto/sha1.js';
+import { ACCOUNT_FIELDS_ERROR, RSA_RECORD_ERROR, accountFields, rsaKeyLength, rsaPayloadLength } from './account-auth.js';
 
 import ArdHalftoneDecoder from './decoders/zlib-halftone.js';
 import ArdGray16Decoder from './decoders/zlib-16gray.js';
@@ -135,6 +136,10 @@ RFB.prototype._negotiateProtocolVersion = function () {
     if (this._sock.rQlen() >= 12) {
         const versionBytes = this._sock.rQpeekBytes(12);
         const sversion = String.fromCharCode.apply(null, versionBytes).substr(4, 7);
+        if (sversion !== '003.889' && this._ardVerifyHost && !this._ardHostVerified) {
+            this._ardCheckHost(null);
+            return false;
+        }
         if (sversion === '003.889') {
             // Initialize ARD state on first detection
             this._rfbAppleARD = true;
@@ -2057,22 +2062,13 @@ RFB.prototype._handleSecurityResult = function () {
 // as _ardAuthKey for use by EncryptedEvent and encoding 1103.
 
 RFB.prototype._negotiateARDAuthAsync = async function (keyLength, serverPublicKey, clientKey) {
+    const credentials = window.crypto.getRandomValues(new Uint8Array(128));
+    if (!accountFields(this._rfbCredentials, credentials)) {
+        return failAccountAuthentication(this, ACCOUNT_FIELDS_ERROR);
+    }
     const clientPublicKey = legacyCrypto.exportKey("raw", clientKey.publicKey);
     const sharedKey = legacyCrypto.deriveBits(
         { name: "DH", public: serverPublicKey }, clientKey.privateKey, keyLength * 8);
-
-    const username = encodeUTF8(this._rfbCredentials.username).substring(0, 63);
-    const password = encodeUTF8(this._rfbCredentials.password).substring(0, 63);
-
-    const credentials = window.crypto.getRandomValues(new Uint8Array(128));
-    for (let i = 0; i < username.length; i++) {
-        credentials[i] = username.charCodeAt(i);
-    }
-    credentials[username.length] = 0;
-    for (let i = 0; i < password.length; i++) {
-        credentials[64 + i] = password.charCodeAt(i);
-    }
-    credentials[64 + password.length] = 0;
 
     const key = await legacyCrypto.digest("MD5", sharedKey);
 
@@ -2083,12 +2079,18 @@ RFB.prototype._negotiateARDAuthAsync = async function (keyLength, serverPublicKe
     const cipher = await legacyCrypto.importKey(
         "raw", key, { name: "AES-ECB" }, false, ["encrypt"]);
     const encrypted = await legacyCrypto.encrypt({ name: "AES-ECB" }, cipher, credentials);
+    credentials.fill(0);
 
     this._rfbCredentials.ardCredentials = encrypted;
     this._rfbCredentials.ardPublicKey = clientPublicKey;
 
     this._resumeAuthentication();
 };
+
+function failAccountAuthentication(rfb, message) {
+    rfb._ardAccountError = t(message);
+    return rfb._fail(rfb._ardAccountError);
+}
 
 // Lazily create sync ECB cipher from auth key
 RFB.prototype._getArdECBCipher = function () {
@@ -2267,7 +2269,26 @@ RFB.prototype._negotiateAuthentication = function () {
     if (this._rfbAuthScheme === securityTypeRSATunnel) {
         return this._negotiateRSATunnelAuth();
     }
+    if (this._ardVerifyHost && !this._ardHostVerified) {
+        this._ardCheckHost(null);
+        return false;
+    }
     return _origNegotiateAuthentication.call(this);
+};
+
+RFB.prototype._ardCheckHost = function (der) {
+    if (this._ardHostChecking) return;
+    this._ardHostChecking = true;
+    this._ardVerifyHost(der).then(() => {
+        if (this._rfbConnectionState !== 'connecting') return;
+        this._ardHostVerified = true;
+        if (der) this._ardRSATunnelStage = 10;
+        this._resumeAuthentication();
+    }).catch(error => {
+        if (this._rfbConnectionState !== 'connecting') return;
+        this._ardHostError = error.message;
+        this._fail(error.message);
+    });
 };
 
 // RSATunnel state machine
@@ -2304,28 +2325,14 @@ RFB.prototype._negotiateRSATunnelAuth = function () {
             // Read server's RSA public key response
             if (this._sock.rQwait("RSATunnel key header", 4)) { return false; }
 
-            const hdr = this._sock.rQpeekBytes(4);
-            const payloadLen = (hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
+            const payloadLen = rsaPayloadLength(this._sock.rQpeekBytes(4, false), true);
+            if (payloadLen === null) return failAccountAuthentication(this, RSA_RECORD_ERROR);
+            if (this._sock.rQwait("RSATunnel key fields", 10)) { return false; }
+            const keyDataLen = rsaKeyLength(this._sock.rQpeekBytes(10, false), payloadLen);
+            if (keyDataLen === null) return failAccountAuthentication(this, RSA_RECORD_ERROR);
             if (this._sock.rQwait("RSATunnel key payload", 4 + payloadLen)) { return false; }
 
-            this._sock.rQskipBytes(4); // consume payloadLen header
-
-            Log.Info("ARD: RSATunnel — server key payload: " + payloadLen + " bytes");
-
-            // Dump first bytes for debugging
-            if (payloadLen >= 6) {
-                const peek = this._sock.rQpeekBytes(Math.min(payloadLen, 16));
-                Log.Debug("ARD: RSATunnel — payload head: " +
-                          Array.from(peek).map(b => b.toString(16).padStart(2, '0')).join(' '));
-            }
-
-            const version = this._sock.rQshift8() | (this._sock.rQshift8() << 8); // u16le
-            const respType = this._sock.rQshift8() | (this._sock.rQshift8() << 8); // u16le
-            const keyDataLen = this._sock.rQshift16(); // u16be
-
-            Log.Info("ARD: RSATunnel — key response: ver=" + version +
-                     ", type=" + respType + ", keyLen=" + keyDataLen);
-
+            this._sock.rQskipBytes(10); // outer length and six-byte key header
             const keyData = this._sock.rQshiftBytes(keyDataLen);
             // Skip trailing NUL or any remaining bytes
             const remaining = payloadLen - 6 - keyDataLen;
@@ -2336,14 +2343,19 @@ RFB.prototype._negotiateRSATunnelAuth = function () {
             // Parse PKCS#1 DER public key
             try {
                 this._ardRSATunnelKey = parsePKCS1PublicKey(keyData);
-                this._ardCacheRSAKey(keyData);
+                if (!this._ardVerifyHost) this._ardCacheRSAKey(keyData);
                 Log.Info("ARD: RSATunnel — parsed server RSA key (" +
                          this._ardRSATunnelKey.n.length * 8 + "-bit)");
-            } catch (e) {
-                return this._fail("ARD: RSATunnel — failed to parse server key: " + e.message);
+            } catch {
+                return failAccountAuthentication(this, 'Mac RSA 登录密钥无效。');
             }
 
             // Now check credentials — prompt if needed
+            if (this._ardVerifyHost) {
+                this._ardRSATunnelStage = 99;
+                this._ardCheckHost(keyData.slice());
+                return false;
+            }
             this._ardRSATunnelStage = 10;
             return this._negotiateRSATunnelAuth();
         }
@@ -2399,8 +2411,8 @@ RFB.prototype._negotiateRSATunnelAuth = function () {
             // Read server response — peek at payloadLen first
             if (this._sock.rQwait("RSATunnel response", 4)) { return false; }
 
-            const rhdr = this._sock.rQpeekBytes(4);
-            const payloadLen = (rhdr[0] << 24) | (rhdr[1] << 16) | (rhdr[2] << 8) | rhdr[3];
+            const payloadLen = rsaPayloadLength(this._sock.rQpeekBytes(4, false), false);
+            if (payloadLen === null) return failAccountAuthentication(this, RSA_RECORD_ERROR);
             if (this._sock.rQwait("RSATunnel response payload", 4 + payloadLen)) { return false; }
 
             this._sock.rQskipBytes(4); // consume payloadLen header
@@ -2421,28 +2433,19 @@ RFB.prototype._negotiateRSATunnelAuth = function () {
 // Async part of RSATunnel: generate key, encrypt credentials, encrypt key
 RFB.prototype._negotiateRSATunnelAuthAsync = async function (serverKey) {
     try {
+        const credentials = window.crypto.getRandomValues(new Uint8Array(128));
+        if (!accountFields(this._rfbCredentials, credentials)) {
+            return failAccountAuthentication(this, ACCOUNT_FIELDS_ERROR);
+        }
         // Generate 16 random bytes as AES key (raw, NOT MD5)
         const aesKey = window.crypto.getRandomValues(new Uint8Array(16));
         this._ardAuthKey = aesKey;
         Log.Info("ARD: RSATunnel — generated 16-byte AES key");
 
-        // Pack credentials (128 bytes: user[64] + pass[64])
-        const username = encodeUTF8(this._rfbCredentials.username).substring(0, 63);
-        const password = encodeUTF8(this._rfbCredentials.password).substring(0, 63);
-
-        const credentials = window.crypto.getRandomValues(new Uint8Array(128));
-        for (let i = 0; i < username.length; i++) {
-            credentials[i] = username.charCodeAt(i);
-        }
-        credentials[username.length] = 0;
-        for (let i = 0; i < password.length; i++) {
-            credentials[64 + i] = password.charCodeAt(i);
-        }
-        credentials[64 + password.length] = 0;
-
         // AES-ECB encrypt credentials with the random key
         const ecb = new AES128ECB(aesKey);
         const encryptedCreds = ecb.encrypt(credentials);
+        credentials.fill(0);
         this._ardRSATunnelCreds = encryptedCreds;
 
         // RSA-PKCS1v1.5 encrypt the AES key with server's public key
