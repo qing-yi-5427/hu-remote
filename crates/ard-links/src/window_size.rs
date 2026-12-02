@@ -1,8 +1,59 @@
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
+
+/// Size of the remote picture inside a Windows window, in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixedWindowSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for FixedWindowSize {
+    fn default() -> Self {
+        Self {
+            width: 2560,
+            height: 1440,
+        }
+    }
+}
+
+impl FixedWindowSize {
+    pub fn new(width: u32, height: u32) -> Option<Self> {
+        ((640..=16384).contains(&width) && (480..=16384).contains(&height))
+            .then_some(Self { width, height })
+    }
+
+    pub fn from_dimensions(width: &str, height: &str) -> Option<Self> {
+        fn pixels(value: &str) -> Option<u32> {
+            let value = value.trim();
+            if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            value.parse().ok()
+        }
+        Self::new(pixels(width)?, pixels(height)?)
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let (width, height) = text.split_once(['×', 'x', 'X', '*'])?;
+        Self::from_dimensions(width, height)
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl fmt::Display for FixedWindowSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} × {}", self.width, self.height)
+    }
+}
 
 /// The configured host and RFB port identify the same Mac across viewer modes.
 pub struct MachineKey(String);

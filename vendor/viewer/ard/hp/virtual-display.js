@@ -180,6 +180,43 @@ export function parseDisplayRequest(text, viewport) {
     return { width: Number(m[1]), height: Number(m[2]), scale: m[3] ? Number(m[3]) : 2 };
 }
 
+export function fixedWindowDisplay(size, dpr, screen) {
+    let request = parseDisplayRequest('window@auto', {
+        width: size.width / dpr, height: size.height / dpr, dpr,
+        screenWidth: screen.width, screenHeight: screen.height,
+    });
+    if (!request) return null;
+    let mode = virtualDisplayFor(request).modes[0];
+
+    // The native Windows HEVC paths accept up to 4096×2304, even if a
+    // wider or taller picture would otherwise fit the encoder area budget.
+    const maxWidth = 4096, maxHeight = 2304;
+    const fit = Math.min(1, maxWidth / mode.pixelWidth, maxHeight / mode.pixelHeight);
+    if (fit < 1) {
+        const pixelsWide = mode.pixelWidth * fit, pixelsHigh = mode.pixelHeight * fit;
+        const retina = request.scale === 2 && pixelsWide >= 2 * MIN_WIDTH && pixelsHigh >= 2 * MIN_HEIGHT_HIDPI;
+        const scale = retina ? 2 : 1;
+        const evenPoints = pixels => Math.floor(pixels / scale / 2) * 2;
+        request = {...request, scale, width: Math.max(MIN_WIDTH, evenPoints(pixelsWide)),
+            height: Math.max(retina ? MIN_HEIGHT_HIDPI : MIN_HEIGHT, evenPoints(pixelsHigh))};
+        mode = virtualDisplayFor(request).modes[0];
+    }
+    if (mode.width * size.height === mode.height * size.width) return request;
+
+    // Use a nearby even mode with the exact aspect when possible. A slight
+    // difference in the Mac's aspect otherwise leaves a one-pixel border.
+    let divisor = size.width, remainder = size.height;
+    while (remainder) [divisor, remainder] = [remainder, divisor % remainder];
+    const stepWidth = 2 * size.width / divisor, stepHeight = 2 * size.height / divisor;
+    const steps = Math.round(Math.min(mode.width / stepWidth, mode.height / stepHeight));
+    const width = stepWidth * steps, height = stepHeight * steps;
+    if (Math.abs(width - mode.width) > mode.width * 0.01 || Math.abs(height - mode.height) > mode.height * 0.01) return request;
+    const exact = {...request, width, height};
+    const legal = virtualDisplayFor(exact).modes[0];
+    return legal.width === width && legal.height === height && legal.pixelWidth <= maxWidth && legal.pixelHeight <= maxHeight
+        ? exact : request;
+}
+
 // Compare what ARD would actually get, including dimension/area caps and
 // video rounding. Scale changes matter even if the window has not moved.
 export function windowModeChanged(previous, next, minimumChange) {

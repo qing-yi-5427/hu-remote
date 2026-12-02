@@ -11,5 +11,8 @@
     <option value="physical" data-studio-text="逐像素显示（1×）" data-studio-description="按 Windows 窗口的实际像素数创建 1× 桌面，界面元素可能更小。">逐像素显示（1×）</option>
     <option value="retina" data-studio-text="始终使用 Retina（2×）" data-studio-description="始终请求 2× Retina，达到分辨率上限时工作区可能缩小。">始终使用 Retina（2×）</option>
     <option value="4k" data-studio-text="固定 4K 桌面" data-studio-description="请求固定 3840 × 2160 桌面，改变窗口大小时只缩放画面。">固定 4K 桌面</option>
+    <option value="fixed-window" data-studio-text="固定窗口尺寸" data-studio-description="按物理像素固定 Windows 远程画面区，标题栏不计入。">固定窗口尺寸</option>
 </select></label>
+<div id="fixedWindowDimensions" hidden><label data-studio-text="内容区宽 × 高">内容区宽 × 高<input id="fixedWindowSize" value="2560 × 1440" maxlength="24" aria-describedby="fixedWindowHelp"></label>
+<small id="fixedWindowHelp" data-studio-text="固定 Windows 内容区的像素尺寸，不含标题栏。Mac 虚拟屏采用清晰优先，切换小窗或全屏时仅缩放画面。">固定 Windows 内容区的像素尺寸，不含标题栏。Mac 虚拟屏采用清晰优先，切换小窗或全屏时仅缩放画面。</small></div>
 <div class="launcherActions"><button id="deskLicenseOpen" type="button" data-studio-text="开源许可">开源许可</button><button class="primary" data-studio-text="连接">连接</button></div></form></main></body></html>

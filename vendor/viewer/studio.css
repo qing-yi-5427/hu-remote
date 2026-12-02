@@ -18,6 +18,8 @@
 .deskHeading p {color:var(--muted);margin:3px 0 0;font:13px var(--ui);overflow-wrap:anywhere}
 .launcher form {padding:0 30px 24px}
 .launcher label {display:grid;gap:7px;margin:0 0 16px;font:14px var(--ui)}
+#fixedWindowDimensions label {margin-bottom:4px}
+#fixedWindowHelp {display:block;color:var(--muted);font:12px/1.4 var(--ui)}
 .launcher [hidden], #deskTools[hidden] {display:none!important}
 .launcher select,.launcher input, #mirraWinPanel :is(input,select,textarea), #noVNC_credentials_dlg :is(input:not([type=submit])) {
     appearance:auto; box-sizing:border-box; font:14px var(--ui); color:var(--text); background:var(--surface);
@@ -63,6 +65,7 @@
 #deskBar button,#deskTools button {appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:8px;
     color:inherit;background:transparent;border:0;border-radius:4px;cursor:pointer;font:13px var(--ui);height:30px;min-width:34px;padding:0 9px}
 #deskBar button:hover,#deskTools button:hover {background:var(--hover)}
+#deskBar button:disabled {opacity:.45;cursor:default;background:transparent}
 .deskCaption {height:100%;display:flex;align-items:stretch;margin-left:6px}
 #deskBar .deskCaption button {height:100%;width:43px;border-radius:0;font-size:10px}
 #deskBar .deskCaption #deskFullscreenButton {font-size:12px}
@@ -73,6 +76,8 @@
 #deskTools button {display:flex;width:100%;justify-content:flex-start;height:32px;text-align:left;gap:12px;padding:0 12px}
 #deskTools i {font-size:16px;width:18px} #deskTools hr {border:0;border-top:1px solid var(--stroke);margin:4px 2px}
 #noVNC_container {position:absolute;left:0;top:38px!important;height:calc(100% - 38px)!important}
+.deskFixedWindow:not(.deskFullscreen, .deskMini) #noVNC_container {
+    top:var(--desk-fixed-top)!important;width:var(--desk-fixed-width);height:var(--desk-fixed-height)!important}
 .deskViewer #noVNC_container {border-radius:0;background:var(--base)}
 .deskViewer.noVNC_connected #noVNC_container {background:#111317}
 body:not(.deskShowControls) #noVNC_control_bar_anchor {visibility:hidden}

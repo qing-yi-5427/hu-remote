@@ -1384,10 +1384,11 @@ const UI = {
     applyResizeMode() {
         if (!UI.rfb) return;
 
-        const mini = document.documentElement.classList.contains('deskMini');
+        const classes = document.documentElement.classList;
+        const localOnly = classes.contains('deskMini') || classes.contains('deskFixedWindow');
         const mode = UI.getSetting('resize');
-        UI.rfb.resizeSession = !mini && mode === 'remote';
-        UI.rfb.scaleViewport = mini || mode === 'scale';
+        UI.rfb.resizeSession = !localOnly && mode === 'remote';
+        UI.rfb.scaleViewport = localOnly || mode === 'scale';
     },
 
 /* ------^-------

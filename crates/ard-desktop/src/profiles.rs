@@ -4,6 +4,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use ard_links::window_size::FixedWindowSize;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Security::Credentials::{
     CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW,
@@ -36,6 +37,8 @@ pub enum VirtualResolution {
     Logical,
     Physical,
     Retina,
+    #[serde(rename = "fixed-window")]
+    FixedWindow,
     #[serde(rename = "4k")]
     Fixed4k,
 }
@@ -47,6 +50,7 @@ impl VirtualResolution {
             Self::Logical => "logical",
             Self::Physical => "physical",
             Self::Retina => "retina",
+            Self::FixedWindow => "fixed-window",
             Self::Fixed4k => "4k",
         }
     }
@@ -101,6 +105,8 @@ pub struct Profile {
     pub screen: ScreenMode,
     #[serde(alias = "fixed_4k", deserialize_with = "read_resolution")]
     pub virtual_resolution: VirtualResolution,
+    #[serde(skip_serializing_if = "FixedWindowSize::is_default")]
+    pub fixed_window: FixedWindowSize,
     pub video_codec: VideoCodec,
     pub remember: bool,
     pub clipboard: bool,
@@ -129,6 +135,7 @@ impl Default for Profile {
             auth: Auth::Mac,
             screen: ScreenMode::Dynamic,
             virtual_resolution: VirtualResolution::Auto,
+            fixed_window: FixedWindowSize::default(),
             video_codec: VideoCodec::Auto,
             remember: false,
             clipboard: true,
@@ -340,9 +347,14 @@ mod resolution_tests {
                 VirtualResolution::Retina,
             ),
             (r#"{"virtual_resolution":"4k"}"#, VirtualResolution::Fixed4k),
+            (
+                r#"{"virtual_resolution":"fixed-window"}"#,
+                VirtualResolution::FixedWindow,
+            ),
         ] {
             let profile: Profile = serde_json::from_str(json).unwrap();
             assert_eq!(profile.virtual_resolution, expected);
+            assert_eq!(profile.fixed_window, FixedWindowSize::default());
             let saved = serde_json::to_string(&profile).unwrap();
             assert!(!saved.contains("fixed_4k"));
             assert_eq!(
@@ -356,6 +368,60 @@ mod resolution_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn fixed_window_sizes_are_exact_local_pixels_and_round_trip() {
+        for input in [" 2560*1440 ", "2560x1440", "2560 X 1440", "2560 × 1440"] {
+            assert_eq!(
+                FixedWindowSize::parse(input),
+                Some(FixedWindowSize::default())
+            );
+        }
+        for (input, width, height) in [
+            ("640×480", 640, 480),
+            ("16384×16384", 16384, 16384),
+            ("1441×5123", 1441, 5123),
+        ] {
+            assert_eq!(
+                FixedWindowSize::parse(input),
+                Some(FixedWindowSize { width, height })
+            );
+        }
+        for input in [
+            "",
+            "1920",
+            "640*480*1",
+            "639x480",
+            "640x479",
+            "16385x480",
+            "640x16385",
+            "6.4e2x480",
+            "-640x480",
+            "640x0",
+        ] {
+            assert_eq!(FixedWindowSize::parse(input), None, "{input}");
+        }
+        let profile = Profile {
+            virtual_resolution: VirtualResolution::FixedWindow,
+            fixed_window: FixedWindowSize {
+                width: 1441,
+                height: 5123,
+            },
+            ..Profile::default()
+        };
+        let json = serde_json::to_value(profile).unwrap();
+        assert_eq!(
+            json["fixed_window"],
+            serde_json::json!({"width":1441,"height":5123})
+        );
+        assert_eq!(
+            serde_json::from_value::<Profile>(json)
+                .unwrap()
+                .fixed_window
+                .to_string(),
+            "1441 × 5123"
+        );
     }
 
     #[test]

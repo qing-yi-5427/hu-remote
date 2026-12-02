@@ -8,7 +8,7 @@ mod locale;
 mod settings;
 mod srtp;
 mod window_size;
-use ard_links::window_size::MachineKey;
+use ard_links::window_size::{FixedWindowSize, MachineKey};
 use std::io::Read;
 use std::{
     collections::HashMap,
@@ -18,12 +18,13 @@ use std::{
     rc::Rc,
 };
 use tao::{
-    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
     window::{Fullscreen, Icon, WindowBuilder},
 };
+use window_size::FixedWindow;
 use wry::{WebViewBuilder, WebViewBuilderExtWindows};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -71,6 +72,25 @@ fn run(
     while let Some(key) = args.next() {
         options.insert(key, args.next().ok_or(locale.text("参数缺少值"))?);
     }
+    let fixed_defaults = if options
+        .get("--density")
+        .is_some_and(|v| v == "fixed-window")
+    {
+        let defaults = FixedWindowSize::default();
+        Some(
+            FixedWindowSize::from_dimensions(
+                options
+                    .get("--content-width")
+                    .map_or(&defaults.width.to_string(), String::as_str),
+                options
+                    .get("--content-height")
+                    .map_or(&defaults.height.to_string(), String::as_str),
+            )
+            .ok_or(locale.text("请输入 640 × 480 至 16384 × 16384 像素的内容区尺寸。"))?,
+        )
+    } else {
+        None
+    };
     let mut signin: Option<SignIn> = None;
     if options.get("--credentials-stdin").is_some_and(|s| s == "1") {
         let mut input = Zeroizing::new(Vec::new());
@@ -159,17 +179,36 @@ fn run(
     let (width, height) = image.dimensions();
     let icon = Icon::from_rgba(image.into_raw(), width, height)?;
     let machine = MachineKey::new(host, port);
-    let initial_size = window_size::initial_size(machine.as_ref(), events.primary_monitor());
-    let window = Rc::new(
-        WindowBuilder::new()
-            .with_title(locale.text("互 · 高级共享"))
-            .with_window_icon(Some(icon.clone()))
-            .with_taskbar_icon(Some(icon))
-            .with_decorations(false)
+    let monitor = events.primary_monitor();
+    let initial_scale = monitor
+        .as_ref()
+        .map_or(1.0, |monitor| monitor.scale_factor());
+    let initial_size = window_size::initial_size(machine.as_ref(), monitor);
+    let mut fixed_window = fixed_defaults
+        .filter(|_| {
+            options.get("--autostart").is_some_and(|v| v == "1")
+                && !options.get("--session").is_some_and(|v| v == "share")
+                && !options
+                    .get("--consent")
+                    .is_some_and(|v| v == "control" || v == "observe")
+        })
+        .map(FixedWindow::before_page_load);
+    let builder = WindowBuilder::new()
+        .with_title(locale.text("互 · 高级共享"))
+        .with_window_icon(Some(icon.clone()))
+        .with_taskbar_icon(Some(icon))
+        .with_decorations(false);
+    let builder = if let Some(fixed) = fixed_window {
+        builder
+            .with_inner_size(Size::Physical(fixed.client_size(initial_scale)))
+            .with_resizable(false)
+            .with_maximizable(false)
+    } else {
+        builder
             .with_inner_size(initial_size)
             .with_min_inner_size(window_size::MINIMUM)
-            .build(&events)?,
-    );
+    };
+    let window = Rc::new(builder.build(&events)?);
     let mut remembered_size = window_size::RememberedSize::new(machine, &window);
     let clipboard_owner = window.hwnd();
     let gpu_mode = options.get("--native-gpu").map(String::as_str);
@@ -198,6 +237,10 @@ fn run(
         if reduced_color {
             q.append_pair("reducedColor", "1");
         }
+        if let Some(size) = fixed_defaults {
+            q.append_pair("contentWidth", &size.width.to_string());
+            q.append_pair("contentHeight", &size.height.to_string());
+        }
         for (cli, param) in [
             ("--consent", "consent"),
             ("--requester", "requester"),
@@ -224,6 +267,7 @@ fn run(
     let preferences = profile.with_file_name("studio-controls.json");
     let initial = settings::load(&preferences);
     let clipboard_page = format!("{prefix}ard.html?");
+    let settings_page = format!("{prefix}start.html");
     let mut clipboard = clipboard::Clipboard::new(clipboard_owner);
     #[cfg(feature = "qa")]
     let observe_clipboard = options
@@ -280,6 +324,15 @@ fn run(
             }
         })
         .with_ipc_handler(move |msg| {
+            if msg.body().starts_with("fixed-window:")
+                && !msg
+                    .uri()
+                    .to_string()
+                    .strip_prefix(&settings_page)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('?'))
+            {
+                return;
+            }
             if msg.body().starts_with("text-clipboard:")
                 && (read_only || !msg.uri().to_string().starts_with(&clipboard_page))
             {
@@ -306,7 +359,15 @@ fn run(
             Event::WindowEvent {
                 event: WindowEvent::Resized(size),
                 ..
-            } => remembered_size.observe(&window, size, mini.is_some()),
+            } => remembered_size.observe(&window, size, fixed_window.is_some() || mini.is_some()),
+            Event::WindowEvent {
+                event: WindowEvent::ScaleFactorChanged { scale_factor, new_inner_size },
+                ..
+            } if mini.is_none() && window.fullscreen().is_none() && !window.is_minimized() => {
+                if let Some(fixed) = fixed_window {
+                    *new_inner_size = fixed.client_size(scale_factor);
+                }
+            }
             Event::UserEvent(StudioEvent::HevcShared(request)) => request.complete(&view, &prefix),
             Event::UserEvent(StudioEvent::Action(action)) => match action.as_str() {
                 "close" => {
@@ -351,8 +412,45 @@ fn run(
                 "drag" => {
                     let _ = window.drag_window();
                 }
+                "fixed-window:reset" => {
+                    if fixed_window.take().is_some() {
+                        window.set_resizable(true);
+                        window.set_maximizable(true);
+                        window.set_min_inner_size(Some(window_size::MINIMUM));
+                        if window.fullscreen().is_none() {
+                            window.set_inner_size(initial_size);
+                        }
+                    }
+                }
+                request if request.starts_with("fixed-window:") => {
+                    let requested = FixedWindow::parse(&request[13..]);
+                    let applied = requested.is_some_and(|target| {
+                        remembered_size.save();
+                        window.set_fullscreen(None);
+                        window.set_maximized(false);
+                        let previous = if fixed_window.is_some() {
+                            initial_size.into()
+                        } else {
+                            Size::Physical(window.inner_size())
+                        };
+                        if target.apply(&window) {
+                            fixed_window = Some(target);
+                            return true;
+                        }
+                        fixed_window = None;
+                        window.set_resizable(true);
+                        window.set_maximizable(true);
+                        window.set_min_inner_size(Some(window_size::MINIMUM));
+                        window.set_inner_size(previous);
+                        false
+                    });
+                    let scale = window.scale_factor();
+                    let _ = view.evaluate_script(&format!(
+                        "window.dispatchEvent(new CustomEvent('deskfixedready', {{detail:{{applied:{applied},scale:{scale}}}}}));"
+                    ));
+                }
                 "minimize" => window.set_minimized(true),
-                "maximize" if window.fullscreen().is_none() => {
+                "maximize" if fixed_window.is_none() && window.fullscreen().is_none() => {
                     window.set_maximized(!window.is_maximized());
                 }
                 "fullscreen" | "window-state" => {
@@ -360,6 +458,9 @@ fn run(
                     if action == "fullscreen" {
                         fullscreen = !fullscreen;
                         window.set_fullscreen(fullscreen.then(|| Fullscreen::Borderless(window.current_monitor())));
+                        if !fullscreen && mini.is_none() && let Some(fixed) = fixed_window {
+                            fixed.apply(&window);
+                        }
                     }
                     let _ = view.evaluate_script(&format!(
                         "document.documentElement.classList.toggle('deskFullscreen', {fullscreen});\
@@ -377,6 +478,9 @@ fn run(
                             window.set_outer_position(pos);
                         }
                         window.set_maximized(saved.maximized);
+                        if let Some(fixed) = fixed_window {
+                            fixed.apply(&window);
+                        }
                         notify_mini_state(&view, false, window.inner_size().to_logical(window.scale_factor()));
                     } else {
                         let size = window.inner_size();
@@ -387,6 +491,10 @@ fn run(
                         });
                         notify_mini_state(&view, true, size.to_logical(window.scale_factor()));
                         window.set_maximized(false);
+                        if fixed_window.is_some() {
+                            window.set_resizable(true);
+                            window.set_min_inner_size(Some(window_size::MINIMUM));
+                        }
                         window.set_inner_size(LogicalSize::new(480., 330.));
                         window.set_always_on_top(true);
                     }

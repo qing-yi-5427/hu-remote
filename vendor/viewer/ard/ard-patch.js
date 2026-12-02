@@ -1680,7 +1680,7 @@ RFB.prototype._ardHpRequestVirtualDisplay = function () {
 // "Dynamic resolution" setting is on (confirmed against macOS 27); the
 // setting only makes Apple's own viewer follow its window.
 RFB.prototype._ardHpResize = function (display) {
-    if (!this._ardHp || this._ardHp.state !== 'streaming') return false;
+    if (this._ardHpFixedWindow || !this._ardHp || this._ardHp.state !== 'streaming') return false;
     if (!this.ardOnVirtualDisplay() || !display) return false;
     // One size change at a time: sending 0x1d for a new size while the last
     // is still being negotiated would move the server's display out from

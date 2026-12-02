@@ -49,7 +49,8 @@
         import { VideoSink } from './ard/hp/video-sink.js';
         import { chooseVideoCodecs } from './ard/hp/offer-template.js';
         import { MEDIA_SUBPROTOCOL } from './ard/hp/session.js';
-        import { parseDisplayRequest, windowModeChanged } from './ard/hp/virtual-display.js';
+        import { fixedWindowDisplay, parseDisplayRequest, windowModeChanged } from './ard/hp/virtual-display.js';
+        import { parseFixedWindow } from './ard/studio-fixed-window.js';
         import { reconnectDelay } from './ard/reconnect-delay.js';
         import { configureConsent } from './ard/mirra-consent.js';
         import { installWindowsUi } from './ard/mirra-win-ui.js';
@@ -228,6 +229,10 @@
         // Default: nothing asked in Standard; in High Performance the
         // display Apple's viewer asks for, 1920x1080 at 2.
         const ardHpResolution = getParamCI('ardResolution') || getParamCI('ardHpResolution');
+        const ardFixedWindow = mirraHost && parseFixedWindow(`${launch.get('deskFixedWidth')}x${launch.get('deskFixedHeight')}`);
+        const ardFixedDpr = Number(launch.get('deskFixedScale'));
+        const ardFixedDisplay = ardFixedWindow && fixedWindowDisplay(ardFixedWindow,
+            ardFixedDpr >= 0.75 && ardFixedDpr <= 8 ? ardFixedDpr : window.devicePixelRatio, window.screen);
         function ardHpDisplay() {
             if (!ardHpResolution) return null;
             const display = parseDisplayRequest(ardHpResolution);
@@ -254,7 +259,7 @@
             /@logical$/i.test(ardHpResolution || '') ? 'logical' :
             /@2$/i.test(ardHpResolution || '') ? '2' :
             /@1$/i.test(ardHpResolution || '') || ardWindowFormUrl ? '1' : '2';
-        let ardResizeToWindow = ardWindowFormUrl || !ardHpResolution;
+        let ardResizeToWindow = !ardFixedDisplay && (ardWindowFormUrl || !ardHpResolution);
         const ardPhysicalWindow = getParamCI('deskPhysical') === '1';
 
         let ardMiniDisplay = null;
@@ -263,6 +268,7 @@
         let ardExpectedRestore = null;
         let ardRestoredDisplay = null;
         function ardWindowDisplay(normalWidth, normalHeight) {
+            if (ardFixedDisplay) return ardFixedDisplay;
             if (ardMiniDisplay) return ardMiniDisplay;
             const box = document.getElementById('noVNC_container');
             const bounds = box?.getBoundingClientRect();
@@ -292,7 +298,7 @@
 
         function ardFollowResize() {
             const rfb = UI.rfb;
-            if (ardMiniDisplay || !ardResizeToWindow || document.hidden || !rfb?.ardHighPerformanceActive ||
+            if (ardFixedDisplay || ardMiniDisplay || !ardResizeToWindow || document.hidden || !rfb?.ardHighPerformanceActive ||
                 !rfb.ardOnVirtualDisplay()) return;
             const display = ardWindowDisplay();
             if (ardRestoredDisplay && !windowModeChanged(ardRestoredDisplay, display, ARD_FOLLOW_MIN_CHANGE)) return;
@@ -494,9 +500,10 @@
             rfb._ardAutoHevcFallback = hp && ardCodecChoice === 'auto' && ardPreferNativeHevc &&
                 rfb._ardVideoCodecs[0] === 'hevc' && ardAvailableCodecs.includes('h264');
             rfb._ardHpVirtualDisplay = ardHpVirtualDisplay;
+            rfb._ardHpFixedWindow = !!ardFixedDisplay;
             // In High Performance with resize-to-window, the display is the
             // browser window (and follows it); otherwise the URL size, if any.
-            rfb._ardHpDisplay = (ardWindowFormUrl || (hp && ardResizeToWindow)) ? ardWindowDisplay() : ardHpDisplay();
+            rfb._ardHpDisplay = ardFixedDisplay || ((ardWindowFormUrl || (hp && ardResizeToWindow)) ? ardWindowDisplay() : ardHpDisplay());
             rfb._ardHpAudio = ardHpAudio;
             rfb._ardHpShowLocalCursor = ardHpShowLocalCursor();
             rfb.ardAudioMuted = ardAudioMuted;
@@ -679,11 +686,11 @@
             const hpChosen = virtual && hpInput.checked && reason === null;
             const resizeRow = document.getElementById('noVNC_ard_type_resize_row');
             const resizeInput = document.getElementById('noVNC_ard_type_resize');
-            resizeRow.classList.toggle('noVNC_ard_type_off', !hpChosen);
-            resizeInput.disabled = !hpChosen;
+            resizeRow.classList.toggle('noVNC_ard_type_off', !hpChosen || !!ardFixedDisplay);
+            resizeInput.disabled = !hpChosen || !!ardFixedDisplay;
             resizeInput.checked = ardResizeToWindow;
             const scale = document.getElementById('noVNC_ard_type_scale');
-            scale.parentElement.hidden = !virtual;
+            scale.parentElement.hidden = !virtual || !!ardFixedDisplay;
             scale.value = String(ardWindowScale);
             const codec = document.getElementById('noVNC_ard_type_codec');
             codec.parentElement.hidden = !virtual;
@@ -780,7 +787,7 @@
         document.getElementById('noVNC_ard_type_dlg').addEventListener('change', (e) => {
             const dlg = document.getElementById('noVNC_ard_type_dlg');
             if (e.target.name === 'ard_quality') dlg.dataset.wantHp = String(e.target.value === 'highperf');
-            if (e.target.id === 'noVNC_ard_type_resize') ardResizeToWindow = e.target.checked;
+            if (e.target.id === 'noVNC_ard_type_resize') ardResizeToWindow = !ardFixedDisplay && e.target.checked;
             if (e.target.id === 'noVNC_ard_type_scale') ardWindowScale = e.target.value;
             if (e.target.id === 'noVNC_ard_type_codec') ardCodecChoice = e.target.value;
             ardSyncTypeDialog();
@@ -817,7 +824,7 @@
                 display: dlg.querySelector('input[name="ard_display"]:checked').value,
                 quality: dlg.querySelector('input[name="ard_quality"]:checked').value,
             };
-            ardResizeToWindow = document.getElementById('noVNC_ard_type_resize').checked;
+            ardResizeToWindow = !ardFixedDisplay && document.getElementById('noVNC_ard_type_resize').checked;
             try {
                 localStorage.setItem('ard_session_choice', JSON.stringify({
                     display: ardSessionChoice.display,

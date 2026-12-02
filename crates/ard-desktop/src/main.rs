@@ -28,7 +28,7 @@ use ard_links::window_size::MachineKey;
 use connection::{Plan, Task, Update};
 use eframe::egui::{self, Color32, Sense, Vec2, ViewportCommand, WindowLevel, vec2};
 use i18n::{Language, t, tf};
-use profiles::{Auth, Profile, ScreenMode};
+use profiles::{Auth, FixedWindowSize, Profile, ScreenMode, VirtualResolution};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use theme::{APP, LINE, TitleIcon};
 use viewer::{Action, Mode, Viewer};
@@ -149,13 +149,14 @@ struct App {
     discovery_started: bool,
     discovery_message: String,
     profile: Profile,
+    fixed_window_input: String,
     password: Zeroizing<String>,
     password_visible: bool,
     credential_source: Option<Profile>,
     advanced: bool,
     delete_confirmation: bool,
     wake: Option<Receiver<Result<(), String>>>,
-    studio: Option<Receiver<Result<(), String>>>,
+    studio: Option<Receiver<Result<Option<String>, String>>>,
     native_gpu: Option<bool>,
     status: Option<Notice>,
     wake_status: Option<Notice>,
@@ -226,6 +227,7 @@ impl App {
             discovery_started: false,
             discovery_message: String::new(),
             profile: Profile::default(),
+            fixed_window_input: FixedWindowSize::default().to_string(),
             password: Zeroizing::new(String::new()),
             password_visible: false,
             credential_source: None,
@@ -296,6 +298,7 @@ impl App {
     }
 
     fn select_profile(&mut self, profile: Profile) {
+        self.fixed_window_input = profile.fixed_window.to_string();
         self.profile = profile;
         self.password.zeroize();
         self.password_visible = false;
@@ -415,6 +418,12 @@ impl App {
 
     fn save_profile_inner(&mut self) -> Result<(), String> {
         connection::endpoint(&self.profile)?;
+        let mut profile = self.profile.clone();
+        if profile.screen == ScreenMode::Dynamic
+            && profile.virtual_resolution == VirtualResolution::FixedWindow
+        {
+            profile.fixed_window = self.fixed_window_size()?;
+        }
         let path = self
             .path
             .as_ref()
@@ -423,7 +432,6 @@ impl App {
             profiles::lock_store(path).map_err(|error| tf("无法锁定配置文件。{}", &[&error]))?;
         let mut latest =
             profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
-        let mut profile = self.profile.clone();
         if profile.id.is_empty() {
             profile.id = profiles::new_id();
         }
@@ -464,6 +472,71 @@ impl App {
         if !self.profile.remember {
             profiles::delete_password(&self.profile.id)
                 .map_err(|error| tf("配置已保存，但无法删除旧密码。{}", &[&error]))?;
+        }
+        Ok(())
+    }
+
+    fn fixed_window_size(&self) -> Result<FixedWindowSize, String> {
+        FixedWindowSize::parse(&self.fixed_window_input).ok_or_else(|| {
+            t("请输入宽 × 高，例如 2560 × 1440。宽度 640–16384，高度 480–16384 像素。").to_owned()
+        })
+    }
+
+    fn remember_fixed_window(&mut self) -> Result<(), String> {
+        let Some(path) = self.path.as_ref() else {
+            return Ok(());
+        };
+        let Some(saved) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == self.profile.id && !profile.id.is_empty())
+        else {
+            return Ok(());
+        };
+        let mode = self.profile.virtual_resolution;
+        let fixed = if mode == VirtualResolution::FixedWindow {
+            Some(self.fixed_window_size()?)
+        } else if saved.virtual_resolution == VirtualResolution::FixedWindow {
+            None
+        } else {
+            return Ok(());
+        };
+        let destination = connection::endpoint(&self.profile)?;
+        let same_mac = |profile: &Profile| {
+            connection::endpoint(profile).is_ok_and(|endpoint| {
+                endpoint.port == destination.port
+                    && endpoint
+                        .host
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(destination.host.trim_end_matches('.'))
+            })
+        };
+        if !same_mac(saved)
+            || (saved.virtual_resolution == mode
+                && fixed.is_none_or(|size| {
+                    saved.fixed_window == size && saved.screen == ScreenMode::Dynamic
+                }))
+        {
+            return Ok(());
+        }
+        let _lock =
+            profiles::lock_store(path).map_err(|error| tf("无法锁定配置文件。{}", &[&error]))?;
+        let mut latest =
+            profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
+        if let Some(stored) = latest
+            .iter_mut()
+            .find(|profile| profile.id == self.profile.id && same_mac(profile))
+        {
+            stored.virtual_resolution = mode;
+            if let Some(size) = fixed {
+                stored.screen = ScreenMode::Dynamic;
+                stored.fixed_window = size;
+            }
+            profiles::store(path, &latest).map_err(|error| error.to_string())?;
+            if let Some(size) = fixed {
+                self.profile.fixed_window = size;
+            }
+            self.profiles = latest;
         }
         Ok(())
     }
@@ -531,6 +604,13 @@ impl App {
                     self.fail(error);
                     return;
                 }
+                let preference_warning = if high_performance {
+                    self.remember_fixed_window()
+                        .err()
+                        .map(|error| tf("无法记住画面区尺寸。{}", &[&error]))
+                } else {
+                    None
+                };
                 let wake = self.profile.wake_mac.trim().to_owned();
                 self.status = None;
                 self.password_visible = false;
@@ -538,7 +618,7 @@ impl App {
                     if !wake.is_empty() && ard_links::wake(&wake).is_ok() {
                         std::thread::sleep(Duration::from_secs(2));
                     }
-                    launch.open()
+                    launch.open().map(|()| preference_warning)
                 }));
             }
             Err(error) => self.fail(error),
@@ -581,6 +661,14 @@ impl App {
             })
             .arg("--autostart")
             .arg("1");
+        if high_performance && self.profile.virtual_resolution == VirtualResolution::FixedWindow {
+            let size = self.fixed_window_size()?;
+            command
+                .arg("--content-width")
+                .arg(size.width.to_string())
+                .arg("--content-height")
+                .arg(size.height.to_string());
+        }
         if high_performance
             && direct
             && let Some(codec) = self.profile.video_codec.studio_argument()
@@ -884,7 +972,8 @@ impl App {
                 }
             } else {
                 match result {
-                    Ok(()) => self.inform(t("屏幕共享窗口已打开。")),
+                    Ok(Some(warning)) => self.inform(warning),
+                    Ok(None) => self.inform(t("屏幕共享窗口已打开。")),
                     Err(error) => self.fail(tf("无法打开屏幕共享窗口。{}", &[&error])),
                 }
             }
@@ -1277,7 +1366,10 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod launcher_tests {
-    use super::{App, Discovered, Profile, Startup, egui, fs, profiles};
+    use super::{
+        App, Discovered, FixedWindowSize, Profile, ScreenMode, Startup, VirtualResolution, egui,
+        fs, profiles,
+    };
     use eframe::App as _;
     use eframe::egui::{ViewportCommand, vec2};
     use egui::accesskit::{Role, Toggled, TreeUpdate};
@@ -1321,6 +1413,140 @@ mod launcher_tests {
         .platform_output
         .accesskit_update
         .unwrap()
+    }
+
+    fn command_setting(launch: &super::StudioLaunch, setting: &str) -> Option<String> {
+        let mut args = launch.command.get_args();
+        args.find(|arg| *arg == setting)?;
+        args.next().map(|arg| arg.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn fixed_window_input_is_visible_and_uses_exact_physical_values() {
+        let saved = profile("fixed", "Fixed fixture", "fixed.example");
+        let (mut app, ctx) = launcher(&[saved], Startup::default(), false);
+        let first = first_screen(&mut app, &ctx);
+        assert_eq!(app.profile.virtual_resolution, VirtualResolution::Auto);
+        assert!(
+            !first
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::TextInput
+                    && node.value() == Some("2560 × 1440"))
+        );
+
+        app.profile.virtual_resolution = VirtualResolution::FixedWindow;
+        let fixed = first_screen(&mut app, &ctx);
+        assert!(
+            fixed
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::TextInput
+                    && node.value() == Some("2560 × 1440"))
+        );
+        app.fixed_window_input = " 3441*1441 ".into();
+        for zoom in [1.0, 1.5, 2.0] {
+            ctx.set_zoom_factor(zoom);
+            let launch = app.studio_command(true).unwrap();
+            assert_eq!(
+                command_setting(&launch, "--density").as_deref(),
+                Some("fixed-window")
+            );
+            assert_eq!(
+                command_setting(&launch, "--content-width").as_deref(),
+                Some("3441")
+            );
+            assert_eq!(
+                command_setting(&launch, "--content-height").as_deref(),
+                Some("1441")
+            );
+        }
+
+        app.fixed_window_input = "639 * 480".into();
+        ctx.set_zoom_factor(1.0);
+        let invalid = first_screen(&mut app, &ctx);
+        assert!(
+            invalid
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("连接") && node.is_disabled())
+        );
+        assert!(app.studio_command(true).is_err());
+        let original = app.studio_command(false).unwrap();
+        assert_eq!(
+            command_setting(&original, "--density").as_deref(),
+            Some("physical")
+        );
+        assert!(command_setting(&original, "--content-width").is_none());
+    }
+
+    #[test]
+    fn fixed_window_profiles_restore_dimensions_and_only_write_the_selected_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        let mut first = profile("fixed-first", "First fixture", "fixture-one.example");
+        first.screen = ScreenMode::Original;
+        let second = profile("fixed-second", "Second fixture", "fixture-two.example");
+        profiles::store(&path, &[first.clone(), second.clone()]).unwrap();
+        let launch = Startup {
+            profile: Some(first.id.clone()),
+            ..Default::default()
+        };
+        let (mut app, ctx) = launcher(&[first.clone(), second.clone()], launch, false);
+        app.path = Some(path.clone());
+        first_screen(&mut app, &ctx);
+        assert_eq!(app.profile.id, first.id);
+        app.profile.screen = ScreenMode::Dynamic;
+        app.profile.virtual_resolution = VirtualResolution::FixedWindow;
+        app.fixed_window_input = "3441 x 1441".into();
+        app.profile.name = "Unsaved launcher edit".into();
+        first.name = "Renamed in another launcher".into();
+        first.read_only = true;
+        profiles::store(&path, &[first.clone(), second.clone()]).unwrap();
+
+        app.remember_fixed_window().unwrap();
+        let saved = profiles::load(&path).unwrap();
+        let expected = FixedWindowSize {
+            width: 3441,
+            height: 1441,
+        };
+        assert_eq!(saved[0].fixed_window, expected);
+        assert_eq!(saved[0].virtual_resolution, VirtualResolution::FixedWindow);
+        assert!(saved[0].screen == ScreenMode::Dynamic);
+        assert_eq!(saved[0].name, first.name);
+        assert!(saved[0].read_only);
+        assert_eq!(
+            serde_json::to_value(&saved[1]).unwrap(),
+            serde_json::to_value(&second).unwrap()
+        );
+
+        let shortcut = Startup {
+            profile: Some(first.id.clone()),
+            ..Default::default()
+        };
+        let (mut reopened, ctx) = launcher(&saved, shortcut, false);
+        first_screen(&mut reopened, &ctx);
+        assert_eq!(reopened.profile.id, first.id);
+        assert_eq!(reopened.fixed_window_input, expected.to_string());
+        let launch = reopened.studio_command(true).unwrap();
+        assert_eq!(
+            command_setting(&launch, "--content-width").as_deref(),
+            Some("3441")
+        );
+        reopened.path = Some(path.clone());
+        reopened.profile.virtual_resolution = VirtualResolution::Auto;
+        reopened.remember_fixed_window().unwrap();
+        let after = profiles::load(&path).unwrap();
+        assert_eq!(after[0].virtual_resolution, VirtualResolution::Auto);
+        assert_eq!(after[0].fixed_window, expected);
+
+        reopened.select_profile(Profile {
+            host: "temporary.example".into(),
+            virtual_resolution: VirtualResolution::FixedWindow,
+            ..Default::default()
+        });
+        reopened.remember_fixed_window().unwrap();
+        assert_eq!(profiles::load(&path).unwrap().len(), 2);
     }
 
     fn render_window(

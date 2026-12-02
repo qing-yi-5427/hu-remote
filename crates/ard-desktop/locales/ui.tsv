@@ -45,9 +45,11 @@ Mac 账户名称	Mac account name
 连接已取消。	Connection canceled.
 显示方式	Display mode
 随窗口创建虚拟屏	Virtual display
+创建虚拟屏	Virtual display
 使用 Mac 原屏	Use the Mac display
 保持 Mac 分辨率	Keep the Mac resolution
 高性能，随窗口调整	High performance, resizes with the window
+高性能，固定窗口尺寸	High performance, fixed window size
 清晰优先（自动）	Sharpness first (Auto)
 按窗口大小和屏幕缩放自动调整，在高 DPI 下优先保持文字清晰。	Adapts to the window and display scaling to keep text sharp on high-DPI screens.
 桌面空间优先	Prioritize workspace
@@ -58,6 +60,11 @@ Mac 账户名称	Mac account name
 始终请求 2× Retina，达到分辨率上限时工作区可能缩小。	Requests 2× Retina even when the resolution limit requires a smaller workspace.
 固定 4K 桌面	Fixed 4K desktop
 请求固定 3840 × 2160 桌面，改变窗口大小时只缩放画面。	Requests a fixed 3840 × 2160 desktop and scales the picture as the window resizes.
+固定窗口尺寸	Fixed window size
+按物理像素固定 Windows 远程画面区，标题栏不计入。	Fixes the Windows video area in physical pixels, excluding the title bar.
+远程画面区（物理像素）	Video area (physical pixels)
+宽 × 高	Width × height
+请输入宽 × 高，例如 2560 × 1440。宽度 640–16384，高度 480–16384 像素。	Enter width × height, for example 2560 × 1440. Width must be 640–16384 and height 480–16384 pixels.
 虚拟屏分辨率	Virtual display resolution
 视频格式	Video codec
 HEVC 4:4:4（实验）	HEVC 4:4:4 (experimental)
@@ -160,6 +167,7 @@ Windows 剪贴板暂不可用。	The Windows clipboard is temporarily unavailabl
 请输入要保存的密码，或取消选中「记住密码」。	Enter a password to save, or turn off Remember password.
 无法将密码保存到 Windows 凭据管理器。{}	Could not save the password in Windows Credential Manager. {}
 无法保存连接配置。{}	Could not save the connection. {}
+无法记住画面区尺寸。{}	Could not remember the video area size. {}
 配置已保存，但无法删除旧密码。{}	The connection was saved. The old password could not be removed. {}
 连接配置已删除。	Connection deleted.
 配置已删除，但无法删除 Windows 中保存的密码。{}	The connection was deleted. The password stored in Windows could not be removed. {}

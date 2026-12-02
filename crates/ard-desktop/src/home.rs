@@ -19,7 +19,7 @@ enum FormAction {
     Studio,
 }
 
-const VIRTUAL_DISPLAY_OPTIONS: [(VirtualResolution, &str, &str); 5] = [
+const VIRTUAL_DISPLAY_OPTIONS: [(VirtualResolution, &str, &str); 6] = [
     (
         VirtualResolution::Auto,
         "清晰优先（自动）",
@@ -39,6 +39,11 @@ const VIRTUAL_DISPLAY_OPTIONS: [(VirtualResolution, &str, &str); 5] = [
         VirtualResolution::Retina,
         "始终使用 Retina（2×）",
         "始终请求 2× Retina，达到分辨率上限时工作区可能缩小。",
+    ),
+    (
+        VirtualResolution::FixedWindow,
+        "固定窗口尺寸",
+        "按物理像素固定 Windows 远程画面区，标题栏不计入。",
     ),
     (
         VirtualResolution::Fixed4k,
@@ -448,7 +453,11 @@ impl App {
                             self.advanced = !self.advanced;
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let connect = theme::button(ui, t("连接"), true);
+                            let connect = ui
+                                .add_enabled_ui(self.can_connect(), |ui| {
+                                    theme::button(ui, t("连接"), true)
+                                })
+                                .inner;
                             #[cfg(feature = "qa")]
                             if let Some(qa) = &mut self.qa {
                                 qa.home_connect_control(&connect, ui.clip_rect());
@@ -489,6 +498,7 @@ impl App {
         }
         if matches!(action, FormAction::None)
             && !busy
+            && self.can_connect()
             && ctx.input(|input| input.key_pressed(egui::Key::Enter))
             && !egui::Popup::is_any_open(ctx)
             && !self.password.is_empty()
@@ -513,6 +523,7 @@ impl App {
     }
 
     fn mode_picker(&mut self, ui: &mut Ui) {
+        let fixed = self.profile.virtual_resolution == VirtualResolution::FixedWindow;
         field_label(ui, t("显示方式"));
         egui::Frame::new()
             .fill(APP)
@@ -525,8 +536,16 @@ impl App {
                     for (value, label, description) in [
                         (
                             ScreenMode::Dynamic,
-                            t("随窗口创建虚拟屏"),
-                            t("高性能，随窗口调整"),
+                            if fixed {
+                                t("创建虚拟屏")
+                            } else {
+                                t("随窗口创建虚拟屏")
+                            },
+                            if fixed {
+                                t("高性能，固定窗口尺寸")
+                            } else {
+                                t("高性能，随窗口调整")
+                            },
                         ),
                         (
                             ScreenMode::Original,
@@ -547,7 +566,37 @@ impl App {
             });
         if self.profile.screen == ScreenMode::Dynamic {
             virtual_display_choice(ui, &mut self.profile.virtual_resolution);
+            if self.profile.virtual_resolution == VirtualResolution::FixedWindow {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label(
+                        egui::RichText::new(t("远程画面区（物理像素）"))
+                            .color(TEXT)
+                            .size(13.0)
+                            .strong(),
+                    );
+                    let response = ui
+                        .add_sized(
+                            [138.0, 34.0],
+                            egui::TextEdit::singleline(&mut self.fixed_window_input)
+                                .hint_text(t("宽 × 高"))
+                                .char_limit(32)
+                                .margin(egui::Margin::symmetric(10, 6)),
+                        )
+                        .labelled_by(label.id);
+                    underline(ui, &response);
+                });
+                if let Err(error) = self.fixed_window_size() {
+                    ui.label(egui::RichText::new(error).size(13.0).color(DANGER));
+                }
+            }
         }
+    }
+
+    fn can_connect(&self) -> bool {
+        self.profile.screen != ScreenMode::Dynamic
+            || self.profile.virtual_resolution != VirtualResolution::FixedWindow
+            || self.fixed_window_size().is_ok()
     }
 
     fn advanced_fields(&mut self, ui: &mut Ui, action: &mut FormAction) {

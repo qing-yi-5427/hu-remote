@@ -1,7 +1,7 @@
-use ard_links::window_size::{MachineKey, WindowSize};
+use ard_links::window_size::{FixedWindowSize, MachineKey, WindowSize};
 use std::time::{Duration, Instant};
 use tao::{
-    dpi::{LogicalSize, PhysicalSize},
+    dpi::{LogicalSize, PhysicalSize, Size},
     event_loop::ControlFlow,
     monitor::MonitorHandle,
     platform::windows::MonitorHandleExtWindows,
@@ -10,6 +10,51 @@ use tao::{
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 
 pub(super) const MINIMUM: LogicalSize<u32> = LogicalSize::new(440, 320);
+
+#[derive(Clone, Copy)]
+pub(super) struct FixedWindow {
+    content: FixedWindowSize,
+    title_height: f64,
+}
+
+impl FixedWindow {
+    pub(super) fn before_page_load(content: FixedWindowSize) -> Self {
+        // Same layout as the bundled title bar. The WebView measures the
+        // actual value before committing a fixed session.
+        Self {
+            content,
+            title_height: 38.0,
+        }
+    }
+
+    pub(super) fn parse(request: &str) -> Option<Self> {
+        let (content, title_height) = request.split_once(':')?;
+        let (width, height) = content.split_once('x')?;
+        let content = FixedWindowSize::from_dimensions(width, height)?;
+        let title_height = title_height.parse().ok()?;
+        if !(1.0..=128.0).contains(&title_height) {
+            return None;
+        }
+        Some(Self {
+            content,
+            title_height,
+        })
+    }
+
+    pub(super) fn client_size(self, dpi: f64) -> PhysicalSize<u32> {
+        let title_pixels = (self.title_height * dpi).round() as u32;
+        PhysicalSize::new(self.content.width, self.content.height + title_pixels)
+    }
+
+    pub(super) fn apply(self, window: &Window) -> bool {
+        window.set_resizable(false);
+        window.set_maximizable(false);
+        window.set_min_inner_size(None::<Size>);
+        let size = self.client_size(window.scale_factor());
+        window.set_inner_size(size);
+        window.inner_size() == size
+    }
+}
 
 pub(super) fn initial_size(
     key: Option<&MachineKey>,
@@ -110,6 +155,31 @@ impl RememberedSize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_display_pixels_are_preserved_and_only_caption_height_changes_at_dpi_boundaries() {
+        let fixed = FixedWindow::parse("2560x1440:38").unwrap();
+        assert_eq!(fixed.client_size(1.0), PhysicalSize::new(2560, 1478));
+        assert_eq!(fixed.client_size(1.25), PhysicalSize::new(2560, 1488));
+        assert_eq!(fixed.client_size(1.5), PhysicalSize::new(2560, 1497));
+        assert_eq!(fixed.client_size(2.0), PhysicalSize::new(2560, 1516));
+    }
+
+    #[test]
+    fn fixed_size_validation_has_no_monitor_or_encoder_cap() {
+        assert!(FixedWindow::parse("5120x1440:38").is_some());
+        assert!(FixedWindow::parse("1441x2561:37.5").is_some());
+        assert!(FixedWindow::parse("16384x16384:38").is_some());
+        for value in [
+            "639x720:38",
+            "640x479:38",
+            "16385x720:38",
+            "640x480:NaN",
+            "640x480:0",
+        ] {
+            assert!(FixedWindow::parse(value).is_none(), "{value}");
+        }
+    }
 
     #[test]
     fn restored_size_is_bounded_by_monitor_work_area_and_viewer_minimum() {
