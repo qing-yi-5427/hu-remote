@@ -1036,7 +1036,7 @@ impl App {
             } else {
                 match result {
                     Ok(Some(warning)) => self.inform(warning),
-                    Ok(None) => self.inform(t("屏幕共享窗口已打开。")),
+                    Ok(None) => {}
                     Err(error) => self.fail(tf("无法打开屏幕共享窗口。{}", &[&error])),
                 }
             }
@@ -2278,6 +2278,37 @@ mod launcher_tests {
                 .iter()
                 .any(|(_, node)| node.label() == Some("检查更新"))
         );
+    }
+
+    #[test]
+    fn compatibility_button_is_only_in_advanced_virtual_display_options() {
+        for (mode, advanced, expected) in [
+            (ScreenMode::Dynamic, false, false),
+            (ScreenMode::Dynamic, true, true),
+            (ScreenMode::Original, true, false),
+        ] {
+            let (mut app, ctx) = launcher(&[], Startup::default(), false);
+            app.profile.screen = mode;
+            app.advanced = advanced;
+            let screen = first_screen(&mut app, &ctx);
+            assert_eq!(
+                screen.nodes.iter().any(|(_, node)| {
+                    node.role() == Role::Button && node.label() == Some("兼容连接")
+                }),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn successful_studio_launch_leaves_no_persistent_open_notice() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let (finished, result) = super::mpsc::channel();
+        app.studio = Some(result);
+        finished.send(Ok(None)).unwrap();
+        first_screen(&mut app, &ctx);
+        assert!(app.studio.is_none());
+        assert!(app.status.is_none());
     }
 
     #[test]

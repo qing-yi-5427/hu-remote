@@ -52,7 +52,7 @@
         import { MEDIA_SUBPROTOCOL } from './ard/hp/session.js';
         import { fixedWindowDisplay, parseDisplayRequest, windowModeChanged } from './ard/hp/virtual-display.js';
         import { parseFixedWindow } from './ard/studio-fixed-window.js';
-        import { reconnectDelay } from './ard/reconnect-delay.js';
+        import { nextReconnectAttempt, reconnectDelay } from './ard/reconnect-delay.js';
         import { configureConsent } from './ard/mirra-consent.js';
         import { installWindowsUi } from './ard/mirra-win-ui.js';
         import { installStudioText } from './ard/studio-text.js';
@@ -521,10 +521,12 @@
         }
 
         function ardOnHpState(e) {
+            if (this !== UI.rfb) return;
             const d = e.detail;
             if (d.state === 'streaming') {
                 const v = d.video;
                 const rfb = UI.rfb;
+                if (rfb && !rfb._ardVirtualMediaPending) rfb._ardReconnectReadyAt ??= performance.now();
                 if (mirraHost && rfb?._ardRequireVirtual && !rfb._ardVirtualLoginGranted &&
                     !rfb._ardVirtualMediaPending && rfb._ardEncryptionEnabled) {
                     if (!rfb.viewOnly) rfb.enableClipboardSync(ardClipboardSyncEnabled);
@@ -549,8 +551,11 @@
                 ardHpUiReset();
                 // The Mac never started the negotiation: the session is an
                 // ordinary one and carries on. Otherwise start again without.
-                if (d.reason !== 'no-message1' && UI.rfb) {
-                    UI.rfb.disconnect();
+                if (UI.rfb) {
+                    if (d.reason !== 'no-message1') UI.rfb.disconnect();
+                    else if (!mirraHost || UI.rfb._ardEncryptionEnabled) {
+                        UI.rfb._ardReconnectReadyAt ??= performance.now();
+                    }
                 }
             } else if (d.state === 'closed') {
                 ardHpUiReset();
@@ -1106,7 +1111,7 @@
             document.getElementById('noVNC_setting_exclusive_control').checked = (mode === 2);
             if (UI.rfb && UI.rfb._rfbAppleARD) {
                 UI.rfb.ardControlMode = mode;
-                UI.rfb.viewOnly = (mode === 0);
+                if (!UI.rfb._ardVirtualMediaPending) UI.rfb.viewOnly = (mode === 0);
             }
             // Hide keyboard + extra keys buttons in Observe mode
             document.getElementById('noVNC_keyboard_button')
@@ -1428,6 +1433,7 @@
             const firstConnect = !ardConnectedBefore;
             ardConnectedBefore = true;
             if (evt instanceof Event || firstConnect) {
+                ardReconnectAttempt = 0;
                 ardAskOnThisConnect = !ardForcedChoice;
                 // Connecting by hand gives High Performance another chance.
                 // With the session decided by the URL no dialog would.
@@ -1518,7 +1524,7 @@
         }
 
         // =============================================================
-        //  Wrap UI.connectFinished — reset reconnect counter + fix status
+        //  Wrap UI.connectFinished — enforce encryption and update status
         // =============================================================
 
         // =============================================================
@@ -1570,8 +1576,6 @@
 
         const _origConnectFinished = UI.connectFinished;
         UI.connectFinished = function (e) {
-            ardReconnectAttempt = 0;
-            ardInhibitReconnect = false;
             _origConnectFinished.call(UI, e);
             if (mirraHost) {
                 const rfb = UI.rfb;
@@ -1589,6 +1593,7 @@
                         if (UI.rfb === rfb) {
                             container.classList.remove('mirraAwaitingEncryption');
                             if (!rfb._ardVirtualMediaPending) {
+                                if (!ardHpAttempt) rfb._ardReconnectReadyAt ??= performance.now();
                                 if (!rfb.viewOnly) rfb.enableClipboardSync(ardClipboardSyncEnabled);
                                 mirraHost.postMessage('mirraWin:ready');
                             }
@@ -1598,9 +1603,12 @@
                 } else {
                     container.classList.remove('mirraAwaitingEncryption');
                     if (!rfb?._ardVirtualMediaPending) {
+                        if (rfb && !ardHpAttempt) rfb._ardReconnectReadyAt ??= performance.now();
                         mirraHost.postMessage(rfb?._rfbAppleARD ? 'mirraWin:ready' : 'mirraWin:connected');
                     }
                 }
+            } else if (UI.rfb && !ardHpAttempt) {
+                UI.rfb._ardReconnectReadyAt ??= performance.now();
             }
             // Override upstream's wrong "unencrypted" status with ARD-aware message
             UI.showStatus(ardConnectionStatusMessage());
@@ -1642,6 +1650,7 @@
 
         const _origDisconnectFinished = UI.disconnectFinished;
         UI.disconnectFinished = function (e) {
+            if (mirraHost && this !== UI.rfb) return;
             mirraHost?.postMessage('mirraWin:ended');
             ardHideAvatar();
             ardUpdateClipboardButtons(false);
@@ -1705,9 +1714,9 @@
             }
             const failedSingleStripeStartup = rfb?._ardHpSingleStripeStartup &&
                 (rfb._ardVirtualRejected || !e.detail.clean);
-            const failedVirtualRoute = failedSingleStripeStartup || (rfb?._ardRequireVirtual && !rfb._ardVirtualLoginGranted &&
-                (rfb._ardVirtualRejected || (!e.detail.clean && rfb._ardVirtualMediaPending) ||
-                 (!e.detail.clean && attempt && attempt.streamingSince !== null &&
+            const failedVirtualRoute = rfb?._ardVirtualRejected || failedSingleStripeStartup || (rfb?._ardRequireVirtual && !rfb._ardVirtualLoginGranted &&
+                ((!e.detail.clean && rfb._ardVirtualMediaPending) ||
+                 (!e.detail.clean && !rfb._ardPresentedVirtualDisplay && attempt && attempt.streamingSince !== null &&
                   performance.now() - attempt.streamingSince < ardHpEarlyMs)));
             if (failedVirtualRoute) {
                 ardInhibitReconnect = true;
@@ -1716,10 +1725,11 @@
                 ardReconnectCredentials = null;
                 _origDisconnectFinished.call(UI, e);
                 UI.hideStatus();
-                UI.showStatus(t('Mac 未提供可用的虚拟屏幕，已断开连接。'), 'error');
+                UI.showStatus(t('Mac 未提供可用的虚拟屏幕。请点“连接”重试。'), 'error');
                 return;
             }
             if (attempt && wasConnected && !ardInhibitReconnect &&
+                (!rfb?._ardRequireVirtual || rfb._ardVirtualLoginGranted) &&
                 (attempt.streamingSince === null ||
                  performance.now() - attempt.streamingSince < ardHpEarlyMs)) {
                 ardHpDisabled = true;
@@ -1730,20 +1740,26 @@
 
             if (isARD && !ardInhibitReconnect) {
                 // Circuit breaker: rapid disconnect loop detection
-                const now = Date.now();
+                const now = performance.now();
                 if ((now - ardLastDisconnectTime) < 2000 && ardReconnectAttempt > 0) {
                     ardReconnectAttempt = 0;
                     ardReconnectCredentials = null;
+                    ardInhibitReconnect = true;
+                    UI.inhibitReconnect = true;
                     _origDisconnectFinished.call(UI, e);
+                    UI.showStatus(t('未能恢复与 Mac 的连接。请点“连接”重试。'), 'error');
                     return;
                 }
                 ardLastDisconnectTime = now;
-                ardReconnectAttempt++;
+                ardReconnectAttempt = nextReconnectAttempt(ardReconnectAttempt, rfb?._ardReconnectReadyAt, now, ardHpEarlyMs);
 
                 if (ardReconnectAttempt > ardReconnectMaxAttempts) {
                     ardReconnectAttempt = 0;
                     ardReconnectCredentials = null;
+                    ardInhibitReconnect = true;
+                    UI.inhibitReconnect = true;
                     _origDisconnectFinished.call(UI, e);
+                    UI.showStatus(t('未能恢复与 Mac 的连接。请点“连接”重试。'), 'error');
                     return;
                 }
 

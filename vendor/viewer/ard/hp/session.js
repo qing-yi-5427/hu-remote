@@ -107,7 +107,7 @@ export class HpSession {
      */
     constructor({ mediaUrl, sendOffer, holdOffer, createSink, createAudio, audioMuted, onState,
                   onResize, geometryAwaitingPicture, feedback, endpoint, videoCodecs = ['hevc'], requestedStripes = 4,
-                  allowStripeFallback = false, autoHevcFallback = false, prepareHevc, captureWithoutCursor,
+                  allowStripeFallback = false, autoHevcFallback = false, prepareHevc, captureWithoutCursor, captureOnVirtualDisplay,
                   visibility = globalThis.document, WebSocketImpl, now, log, warn }) {
         this._mediaUrl = mediaUrl;
         this._sendOffer = sendOffer;
@@ -134,6 +134,7 @@ export class HpSession {
         this._feedback = Object.assign({ reports: true, acks: true, rateControl: true, fullIntra: true }, feedback);
         this._endpoint = endpoint;
         this._captureWithoutCursor = captureWithoutCursor || (() => false);
+        this._captureOnVirtualDisplay = captureOnVirtualDisplay;
         this._requestedStripes = requestedStripes;
         this._allowStripeFallback = allowStripeFallback;
         this._videoCodecs = [...new Set(videoCodecs)].filter(c => c === 'h264' || (c === 'hevc' && requestedStripes !== 1));
@@ -417,6 +418,7 @@ export class HpSession {
 
     async _prepareOffer(secrets) {
         this._takePreparedHevc()?.close();
+        secrets.captureOnVirtualDisplay = this._captureOnVirtualDisplay?.();
         secrets.captureWithoutCursor = this._captureWithoutCursor();
         const [offer] = await Promise.all([
             buildOffer(secrets, {
@@ -485,6 +487,32 @@ export class HpSession {
     reoffer() {
         if (this.state !== 'streaming' || this.reoffering()) return;
         this._beginReoffer();
+    }
+
+    revealVirtualPicture() {
+        this._sink?.revealPendingPicture?.();
+    }
+
+    ownsSink(sink) { return this._sink === sink; }
+
+    holdVirtualPicture() {
+        this._virtualPictureHeld = true;
+        this._sink?.holdPicture?.();
+        this._resizeOldSink?.holdPicture?.();
+    }
+
+    restartVirtualPicture() {
+        if (this._reoffering || (this.state !== 'streaming' && this.state !== 'waiting')) return false;
+        if (this._resizeOldSink && this._sink !== this._resizeOldSink) {
+            this._sink?.close();
+            this._sink = this._resizeOldSink;
+            this._resizeOldSink = null;
+        }
+        this._virtualPictureHeld = false;
+        this._presentationDeadline = null;
+        this._recovering = true;
+        this._beginReoffer();
+        return true;
     }
 
     _beginReoffer() {
@@ -614,6 +642,7 @@ export class HpSession {
         this._presentationDeadline = null;
         this._endReoffer();
         this._resizeDone();
+        if (this._virtualPictureHeld) return;
         if (recovery && shared && this._autoHevcFallback && this.state === 'waiting' && this._retryFirstPicture()) return;
         if (recovery && shared && this._autoHevcFallback && this.state === 'streaming') this._streamingFail('decoder', detail);
         else if (recovery) this._fail(reason, detail);
@@ -643,7 +672,7 @@ export class HpSession {
         // will replace the stream; a glitch from the old one meanwhile — the
         // old assembler stalling, say — is its to resolve, not a reason to end,
         // and not worth warning about.
-        if (this._visibility?.hidden || this.reoffering()) return;
+        if (this._visibility?.hidden || this.reoffering() || this._virtualPictureHeld) return;
         if (reason === 'stalled' && this._retryFirstPicture()) return;
         // Log the pipeline state at the moment of trouble, to show the stage.
         this._warn('glitch ' + reason + (detail ? ' (' + detail + ')' : '') + ' — ' + this._diagLine());
@@ -757,6 +786,7 @@ export class HpSession {
         };
         const recover = (reason, kind = 'stalled', assemblyGap = false) => {
             if (this._sink !== sink) return;
+            if (this._virtualPictureHeld) return;
             if (this._visibility?.hidden) {
                 this._watchPresentation(0, () => recover(reason, kind, assemblyGap));
                 return;
@@ -785,6 +815,7 @@ export class HpSession {
             height: answer.video.height,
             stripes: answer.video.stripes,
             captureWithoutCursor: secrets.captureWithoutCursor,
+            captureOnVirtualDisplay: secrets.captureOnVirtualDisplay,
             waitForFullPicture: true,
             blocksSparse: (frame, includeFuture) => assembler.blocksSparse(frame, includeFuture),
             allowNativeAvc: true,
@@ -813,6 +844,7 @@ export class HpSession {
         // reorder take the new numbers, or every packet reads as late.
         if (this._audio && this._audio.resetStream) this._audio.resetStream();
         this._watchPresentation(startup ? FIRST_FRAME_MS : RESIZE_PICTURE_MS, () => {
+            if (sink.waitingForReveal || this._virtualPictureHeld) return;
             if (!sink.nativePresentationTimeout?.()) recover('replacement picture not ready');
         });
         this._nativeMedia?.activate(this._deliverNative);
@@ -837,6 +869,7 @@ export class HpSession {
             height: answer.video.height,
             stripes: answer.video.stripes,
             captureWithoutCursor: secrets.captureWithoutCursor,
+            captureOnVirtualDisplay: secrets.captureOnVirtualDisplay,
             waitForFullPicture: true,
             blocksSparse: (frame, includeFuture) => assembler.blocksSparse(frame, includeFuture),
             allowNativeAvc: false,
@@ -857,6 +890,7 @@ export class HpSession {
         this._log('answer: ' + answer.video.width + 'x' + answer.video.height +
                   ', ' + answer.video.stripes + ' stripes');
         this._watchPresentation(FIRST_FRAME_MS, () => {
+            if (sink.waitingForReveal || this._virtualPictureHeld) return;
             if (this.state === 'waiting' && !sink.nativePresentationTimeout?.() && !this._retryFirstPicture()) this._fail('no-picture');
         });
         this._setState('waiting');
@@ -1074,6 +1108,7 @@ export class HpSession {
             this._avcIdrDeadline = null;
             if (this._sink?.awaitingAvcIdr && this._retryFirstPicture()) return;
         }
+        if (this._virtualPictureHeld || this._sink?.waitingForReveal) return;
         if (this._assembler) this._assembler.tick(now);
         this._checkLoad(now);
         // A re-offer allows the server to stop media while changing modes.

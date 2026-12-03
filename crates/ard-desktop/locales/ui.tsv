@@ -38,7 +38,7 @@ Mac 账户名称	Mac account name
 高级设置	Advanced settings
 连接	Connect
 兼容连接	Compatibility mode
-使用标准屏幕共享协议	Use the standard screen sharing protocol
+高性能连接遇到问题时，使用标准 VNC 协议连接 Mac。	Connect to your Mac using standard VNC if the high-performance connection has trouble.
 文件工具	File tools
 打开原屏会话的文件发送与接收工具	Open file transfer tools for the Mac display session
 连接地址或验证方式已更改，请重新输入密码。	The address or sign-in method changed. Enter the password again.
@@ -188,7 +188,6 @@ Windows 剪贴板暂不可用。	The Windows clipboard is temporarily unavailabl
 无法启用启动保护。{}	Could not enable the startup lock. {}
 无法关闭启动保护。{}	Could not disable the startup lock. {}
 无法打开文件工具。{}	Could not open file tools. {}
-屏幕共享窗口已打开。	Screen sharing window opened.
 无法打开屏幕共享窗口。{}	Could not open the screen sharing window. {}
 局域网查找失败。{}	Local network discovery failed. {}
 唤醒请求已发送，可稍后尝试连接。	Wake request sent. Try connecting in a moment.

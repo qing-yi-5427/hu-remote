@@ -508,19 +508,10 @@ impl App {
                             if connect.clicked() {
                                 action = FormAction::Connect;
                             }
-                            if self.profile.screen == ScreenMode::Dynamic {
-                                if ui
-                                    .add(
-                                        egui::Button::new(t("兼容连接")).frame_when_inactive(false),
-                                    )
-                                    .on_hover_text(t("使用标准屏幕共享协议"))
+                            if self.profile.screen == ScreenMode::Original
+                                && theme::command(ui, Glyph::Folder, t("文件工具"))
+                                    .on_hover_text(t("打开原屏会话的文件发送与接收工具"))
                                     .clicked()
-                                {
-                                    action = FormAction::Compatibility;
-                                }
-                            } else if theme::command(ui, Glyph::Folder, t("文件工具"))
-                                .on_hover_text(t("打开原屏会话的文件发送与接收工具"))
-                                .clicked()
                             {
                                 action = FormAction::Studio;
                             }
@@ -682,14 +673,24 @@ impl App {
             ui.checkbox(&mut self.profile.mac_shortcuts, t("Ctrl 发送 ⌘"));
             ui.checkbox(&mut self.profile.read_only, t("仅查看"));
             ui.add_enabled_ui(self.profile.auth == Auth::Mac, |ui| {
-                if self.profile.screen == ScreenMode::Dynamic {
-                    ui.checkbox(&mut self.profile.virtual_display, t("兼容连接使用独立会话"))
-                        .on_hover_text(t("以标准协议请求 Mac 提供独立的登录会话。"));
-                }
                 ui.checkbox(&mut self.profile.reduced_color, t("降低色彩带宽"))
                     .on_hover_text(t("在 Mac 支持时请求较低色深，以减少画面传输流量。"));
             });
         });
+        if self.profile.screen == ScreenMode::Dynamic {
+            ui.horizontal_wrapped(|ui| {
+                if theme::button(ui, t("兼容连接"), false)
+                    .on_hover_text(t("高性能连接遇到问题时，使用标准 VNC 协议连接 Mac。"))
+                    .clicked()
+                {
+                    *action = FormAction::Compatibility;
+                }
+                ui.add_enabled_ui(self.profile.auth == Auth::Mac, |ui| {
+                    ui.checkbox(&mut self.profile.virtual_display, t("兼容连接使用独立会话"))
+                        .on_hover_text(t("以标准协议请求 Mac 提供独立的登录会话。"));
+                });
+            });
+        }
         field_label(ui, t("备用地址"));
         field(
             ui,

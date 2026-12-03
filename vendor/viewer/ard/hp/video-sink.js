@@ -223,7 +223,7 @@ export class VideoSink {
      * view():  optional; the part of the framebuffer the canvas shows, as
      *          overlayGeometry takes it
      * width, height:  picture size from the server's answer
-     * beforeReveal(): apply the new input geometry immediately before display
+     * beforeReveal(): approve the route and apply input geometry before display
      * waitForFullPicture: reveal the canvas only after all stripes paint
      * onFirstFrame(): this canvas became visible
      * onFirstPicture(): a whole first picture has been painted and made visible
@@ -471,8 +471,17 @@ export class VideoSink {
                 const commit = this._gpuAcks.shift();
                 const catchingUp = this._catchUpSource !== null;
                 this._picturePresented(commit.source, commit.fullPicture, commit.stripes);
-                // A sparse tail may have spent its entire wait behind this ACK.
-                if (catchingUp && this._catchUpSource === null) this._flushCaptures();
+                if (catchingUp && this._catchUpSource === null) {
+                    this._flushCaptures();
+                } else if (this._gpuAcks.length === 0 && this._captures.size === 1) {
+                    // Retry an expired short wait when the preceding native
+                    // commit no longer blocks it. Assembly still decides
+                    // whether the stripe is safe to present on its own.
+                    const capture = this._captures.get(this._latestSource);
+                    if (capture?.shortWaited && !capture.waited && capture.frames.size === 1) {
+                        this._flushCaptures();
+                    }
+                }
             },
             placed: (count, visible) => {
                 const layout = this.stats.nativeLayout;
@@ -933,17 +942,28 @@ export class VideoSink {
         if (fullPicture && this._nativeRevealing) this._nativeRevealing.fullPicture = true;
         if (this._catchUpSource !== null && source >= this._catchUpSource) this._catchUpSource = null;
         if (!this._painted && (!this._waitForFullPicture || fullPicture)) {
-            this._painted = true;
-            this._beforeReveal?.();
-            // Present above the held canvas before it is disposed next frame.
-            this._canvas.parentElement?.append(this._canvas);
-            if (nativeStripes) this._nativeRevealing = {fullPicture};
-            this._align();
-            if (nativeStripes) return;
-            this._canvas.style.visibility = 'visible';
-            this._onFirstFrame();
+            this._pendingReveal = {fullPicture, native: !!nativeStripes};
+            this.revealPendingPicture();
+            return;
         }
-        if (!this._nativeRevealing) this._confirmFullPicture(fullPicture);
+        if (this._painted && !this._nativeRevealing) this._confirmFullPicture(fullPicture);
+    }
+
+    get waitingForReveal() { return !!this._pendingReveal; }
+
+    revealPendingPicture() {
+        const picture = this._pendingReveal;
+        if (!picture || this._closed || this._holding || this._beforeReveal?.() === false) return;
+        this._pendingReveal = null;
+        this._painted = true;
+        // Present above the held canvas before it is disposed next frame.
+        this._canvas.parentElement?.append(this._canvas);
+        if (picture.native) this._nativeRevealing = {fullPicture:picture.fullPicture};
+        this._align();
+        if (picture.native) return;
+        this._canvas.style.visibility = 'visible';
+        this._onFirstFrame();
+        this._confirmFullPicture(picture.fullPicture);
     }
 
     _confirmFullPicture(fullPicture) {
@@ -1126,6 +1146,7 @@ export class VideoSink {
         this._decoder = null;
         if (this._gpuAcks) this._gpuAcks.length = 0;
         this._nativeRevealing = null;
+        this._pendingReveal = null;
         if (decoder && decoder.state !== 'closed') {
             if (keepNativePicture && this._fullShown && decoder.nativePresentation) {
                 decoder.holdGpu();

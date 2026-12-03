@@ -19,3 +19,7 @@ export function reconnectDelay(attempt, onVirtualDisplay) {
     const delay = DELAYS_MS[Math.min(n - 1, DELAYS_MS.length - 1)];
     return onVirtualDisplay ? Math.max(delay, VIRTUAL_DISPLAY_MIN_MS) : delay;
 }
+
+export function nextReconnectAttempt(attempt, readySince, now, stableMs) {
+    return Number.isFinite(readySince) && now - readySince >= stableMs ? 1 : attempt + 1;
+}

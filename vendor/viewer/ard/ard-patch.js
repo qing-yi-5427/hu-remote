@@ -16,6 +16,7 @@
 import { t } from '../locale/studio.js';
 import RFB from '../noVNC/core/rfb.js';
 import Websock from '../noVNC/core/websock.js';
+import XtScancode from '../noVNC/core/input/xtscancodes.js';
 import * as Log from '../noVNC/core/util/logging.js';
 import { decodeUTF8 } from '../noVNC/core/util/strings.js';
 import { encodings } from '../noVNC/core/encodings.js';
@@ -417,6 +418,97 @@ RFB.prototype._ardRejectVirtual = function () {
     return this._fail('ARD: the server did not provide the requested virtual screen');
 };
 
+const VIRTUAL_ROUTE_TIMEOUT_MS = 7000;
+
+RFB.prototype._ardWaitForVirtualPicture = function (restart) {
+    if (!this._ardVirtualRoute) {
+        const session = this._ardHp;
+        const route = {session, restart:false, restarted:false, retry:null, size:null, confirmedSize:null};
+        route.deadline = setTimeout(() => {
+            if (this._ardVirtualRoute === route && this._ardHp === session &&
+                this._rfbConnectionState === 'connected') this._ardRejectVirtual();
+        }, VIRTUAL_ROUTE_TIMEOUT_MS);
+        this._ardVirtualRoute = route;
+    }
+    const route = this._ardVirtualRoute;
+    if (!restart || route.restart) return;
+    if (!this._ardVirtualMediaPending) {
+        this._ardVirtualReadOnly = this._viewOnly || this._ardControlMode === 0;
+        this._ardReleaseVirtualInput();
+        this._ardVirtualMediaPending = true;
+        this.viewOnly = true;
+        this._canvas.style.opacity = '0';
+        clearTimeout(this._mouseMoveTimer);
+        this._mouseMoveTimer = null;
+        if (this._mouseButtonMask) this._ardHpSkipHeldClick = true;
+        RFB.messages.ardSetMode(this._sock, 0);
+    }
+    route.restart = true;
+    queueMicrotask(() => {
+        if (this._ardVirtualRoute === route && this._ardHp === route.session) {
+            route.session.holdVirtualPicture();
+            this._ardResumeVirtualPicture();
+        }
+    });
+};
+
+RFB.prototype._ardResumeVirtualPicture = function () {
+    const route = this._ardVirtualRoute;
+    if (!route || this._ardHp !== route.session || !this._ardEncryptionEnabled ||
+        ((route.restart || !this._ardVirtualLoginGranted) && this._ardReportedVirtual !== true) ||
+        this._rfbConnectionState !== 'connected') return;
+    if (!route.restart) {
+        route.session.revealVirtualPicture();
+    } else if (!route.restarted) {
+        clearTimeout(route.retry);
+        route.retry = null;
+        if (route.session.restartVirtualPicture()) {
+            route.restart = false;
+            route.restarted = true;
+        } else {
+            route.retry = setTimeout(() => this._ardResumeVirtualPicture(), 50);
+        }
+    }
+};
+
+RFB.prototype._ardClearVirtualPictureWait = function () {
+    if (!this._ardVirtualRoute) return;
+    clearTimeout(this._ardVirtualRoute.deadline);
+    clearTimeout(this._ardVirtualRoute.retry);
+    this._ardVirtualRoute = null;
+};
+
+RFB.prototype._ardBeforeHpReveal = function (width, height) {
+    if (this._ardRequireVirtual) {
+        const route = this._ardVirtualRoute;
+        const confirmed = route?.confirmedSize;
+        // Metadata may arrive after a full image. A contradictory raster
+        // must be discarded and renegotiated under the now-confirmed route.
+        const incompatibleFirstPicture = confirmed && !route.restarted && !this._ardVirtualLoginGranted &&
+            (confirmed.width !== width || confirmed.height !== height);
+        const contradictory = this._ardReportedVirtual === false &&
+            (!this._ardVirtualLoginGranted || this._ardPresentedHpVirtual);
+        if (!this._ardEncryptionEnabled || contradictory || incompatibleFirstPicture ||
+            (this._ardVirtualMediaPending && this._ardReportedVirtual !== true) ||
+            route?.restart) {
+            this._ardWaitForVirtualPicture(contradictory || incompatibleFirstPicture);
+            return false;
+        }
+    }
+    this._ardHpReveal(width, height);
+    return true;
+};
+
+RFB.prototype._ardFinishedHpReveal = function () {
+    if (!this._ardEncryptionEnabled || this._ardVirtualRoute?.restart ||
+        ((this._ardVirtualMediaPending || !this._ardVirtualLoginGranted) && this._ardReportedVirtual !== true)) return;
+    this._ardClearVirtualPictureWait();
+    if (!this._ardVirtualMediaPending) return;
+    this._ardVirtualMediaPending = false;
+    this.viewOnly = this._ardVirtualReadOnly;
+    if (!this._viewOnly) RFB.messages.ardSetMode(this._sock, this._ardControlMode ?? 1);
+};
+
 RFB.prototype._ardSendSessionSetup = function () {
     if (this._ardRequireVirtual && !this._ardVirtualLoginGranted) {
         if (!this._ardHpWanted() || this._ardHpVirtualDisplay === false) return this._ardRejectVirtual();
@@ -656,9 +748,10 @@ function cancelDisplaySleep(rfb) {
 
 function confirmHpVirtualPicture(rfb) {
     if (rfb._ardEncryptionEnabled && (rfb._ardVirtualLoginGranted ||
-        (rfb._ardVirtualDisplayAsked && rfb._ardCursorVirtualDisplay === true))) {
+        (rfb._ardVirtualDisplayAsked && rfb._ardReportedVirtual === true))) {
         // Preserve ownership across a media re-offer and its display metadata.
         rfb._ardPresentedVirtualDisplay = true;
+        rfb._ardPresentedHpVirtual = true;
     }
 }
 // Size field is variable — may contain more than 4 bytes of payload
@@ -1200,6 +1293,16 @@ RFB.prototype._ardHandleDisplayInfo2Rect = function () {
 // rectW/rectH are the dimensions of the rectangle that carried it, which
 // win over the ones in the payload when they are set.
 RFB.prototype._ardApplyDisplayInfo2 = function (info, rectW, rectH) {
+    if (info?.version === 5 && (info.flags & 5) && info.width > 0 && info.height > 0) {
+        this._ardReportedVirtual = Boolean(info.flags & 1);
+        if (this._ardVirtualRoute && this._ardReportedVirtual) {
+            this._ardVirtualRoute.confirmedSize = {width:info.width, height:info.height};
+        }
+        if (this._ardRequireVirtual && !this._ardVirtualLoginGranted && this._ardPresentedVirtualDisplay &&
+            this._ardEncryptionEnabled && this._ardHp && this._ardReportedVirtual === false) {
+            this._ardWaitForVirtualPicture(true);
+        }
+    }
     let newW = rectW;
     let newH = rectH;
     if ((newW === 0 || newH === 0) && info !== null) {
@@ -1208,7 +1311,11 @@ RFB.prototype._ardApplyDisplayInfo2 = function (info, rectW, rectH) {
     }
     const resized = newW > 0 && newH > 0 &&
                     (newW !== this._fbWidth || newH !== this._fbHeight);
-    if (newW > 0 && newH > 0 && this._ardHpPendingResize) {
+    if (this._ardVirtualRoute && this._ardPresentedVirtualDisplay) {
+        if (this._ardReportedVirtual === true && newW > 0 && newH > 0) {
+            this._ardVirtualRoute.size = {width:newW, height:newH};
+        }
+    } else if (newW > 0 && newH > 0 && this._ardHpPendingResize) {
         // The Mac can announce new input geometry before its replacement
         // video arrives. Keep the old position and size until that picture.
         this._ardHpPendingResize.reportedSize = { width: newW, height: newH };
@@ -1243,7 +1350,7 @@ RFB.prototype._ardApplyDisplayInfo2 = function (info, rectW, rectH) {
     }
 
     // A list without displays says nothing; keep the one we have
-    if (info.displays.length > 0) {
+    if (info.displays.length > 0 && !(this._ardVirtualMediaPending && this._ardReportedVirtual === false)) {
         this._ardDisplays = info.displays;
         this._ardDisplayInfo2Seen = true;
 
@@ -1260,6 +1367,7 @@ RFB.prototype._ardApplyDisplayInfo2 = function (info, rectW, rectH) {
         detail: { width: this._fbWidth, height: this._fbHeight,
                   displays: this._ardDisplays }
     }));
+    if (info.version === 5 && (info.flags & 1)) queueMicrotask(() => this._ardResumeVirtualPicture());
     ardUpdateInfoPanel(this);
 };
 
@@ -1492,7 +1600,12 @@ RFB.prototype.enableClipboardSync = function (enabled) {
 Object.defineProperty(RFB.prototype, 'ardControlMode', {
     get() { return this._ardControlMode; },
     set(mode) {
-        if (this._ardVirtualMediaPending || (mode !== 0 && mode !== 1 && mode !== 2)) return;
+        if (mode !== 0 && mode !== 1 && mode !== 2) return;
+        if (this._ardVirtualMediaPending) {
+            this._ardControlMode = mode;
+            this._ardVirtualReadOnly = mode === 0;
+            return;
+        }
         const hadLocalCursor = this._ardHpWantsLocalCursor();
         this._ardControlMode = mode;
         this._viewOnly = (mode === 0);
@@ -1629,9 +1742,10 @@ RFB.prototype._handleRect = function () {
         switch (this._FBU.encoding) {
             case pseudoEncodingArdCursorPos:  // 1100
                 Log.Debug("ARD: CursorPos — x=" + this._FBU.x + ", y=" + this._FBU.y);
-                // In cursorless virtual video the local pointer follows
-                // browser input. Server positions are delayed remote pixels.
-                if (!this._ardHpCursorVirtual || this._ardHpCursorCaptureWithout !== true) {
+                // Virtual HP either paints its remote pointer in video or
+                // follows browser input. A delayed position must not move
+                // the local software cursor when a new offer reveals it.
+                if (!this._ardHpCursorVirtual) {
                     this._cursor.move(this._FBU.x, this._FBU.y);
                 }
                 return true;
@@ -1735,7 +1849,7 @@ RFB.prototype._ardHpRequestVirtualDisplay = function () {
 // "Dynamic resolution" setting is on (confirmed against macOS 27); the
 // setting only makes Apple's own viewer follow its window.
 RFB.prototype._ardHpResize = function (display) {
-    if (this._ardHpFixedWindow || !this._ardHp || this._ardHp.state !== 'streaming') return false;
+    if (this._ardHpFixedWindow || this._ardVirtualRoute || !this._ardHp || this._ardHp.state !== 'streaming') return false;
     if (!this.ardOnVirtualDisplay() || !display) return false;
     // One size change at a time: sending 0x1d for a new size while the last
     // is still being negotiated would move the server's display out from
@@ -1763,7 +1877,7 @@ RFB.prototype._ardHpResize = function (display) {
 
 RFB.prototype._ardHpReveal = function (pixelWidth, pixelHeight) {
     const pending = this._ardHpPendingResize;
-    let size = pending?.reportedSize;
+    let size = this._ardVirtualRoute?.size ?? pending?.reportedSize;
     let matchedRequest = false;
     // Macs can accept the new mode without sending another DisplayInfo2.
     // Use the confirmed mode in points, including for a 2x Retina display.
@@ -1851,13 +1965,19 @@ RFB.prototype.ardOnVirtualDisplay = function () {
            this._ardVirtualLoginGranted === true;
 };
 
+RFB.prototype._ardHpCursorOfferIsVirtual = function () {
+    const requested = !!this.ardOnVirtualDisplay();
+    if (requested && this._ardHpCursorCaptureWithout === undefined) return true;
+    return this._ardCursorVirtualDisplay ?? requested;
+};
+
 RFB.prototype._ardHpWantsLocalCursor = function () {
     // The virtual-login gate temporarily forces viewOnly during startup.
     // Use its intended final mode rather than negotiating as an observer.
     const observing = this._ardVirtualMediaPending ? this._ardVirtualReadOnly : this._viewOnly;
-    return !!this.ardOnVirtualDisplay() && this._ardHpShowLocalCursor !== false && !observing &&
-        this._ardControlMode !== 0 &&
-        (this._ardHpCursorCaptureWithout === undefined || this._ardCursorVirtualDisplay !== false);
+    return this.ardOnVirtualDisplay() && this._ardHpCursorOfferIsVirtual() &&
+        this._ardHpShowLocalCursor !== false && !observing &&
+        this._ardControlMode !== 0;
 };
 
 RFB.prototype._ardSyncHpCursorOffer = function () {
@@ -1878,8 +1998,10 @@ RFB.prototype._ardSetHpLocalCursor = function (enabled) {
     this._ardSyncHpCursorOffer();
 };
 
-RFB.prototype._ardHpPresentCursor = function (captureWithoutCursor) {
-    this._ardHpCursorVirtual = this._ardCursorVirtualDisplay ?? !!this.ardOnVirtualDisplay();
+RFB.prototype._ardHpPresentCursor = function (captureWithoutCursor, captureOnVirtualDisplay) {
+    // Metadata can describe the login screen or a replacement display before
+    // its video. Keep the cursor policy paired with the offer for this picture.
+    this._ardHpCursorVirtual = captureOnVirtualDisplay;
     this._ardHpCursorCaptureWithout = captureWithoutCursor;
     this._refreshCursor();
 };
@@ -1912,6 +2034,7 @@ RFB.prototype._ardHpStart = function () {
         allowStripeFallback: !!singleStripe,
         autoHevcFallback: !!this._ardAutoHevcFallback,
         captureWithoutCursor: () => this._ardHpWantsLocalCursor(),
+        captureOnVirtualDisplay: () => this._ardHpCursorOfferIsVirtual(),
         prepareHevc: this._mirraWindowsViewer ? stripes => {
             if (!VideoSink.nativePresentationAllowed(this._canvas)) return VideoSink.prepareHevc();
             if (!this._ardVirtualDisplayAsked) return null;
@@ -1925,18 +2048,23 @@ RFB.prototype._ardHpStart = function () {
                 (singleStripe || this._ardAutoHevcFallback)) this._ardHpSingleStripeStartup = true;
             RFB.messages.ardMediaStreamNegotiation(this._sock, bytes);
         },
-        createSink: opts => new VideoSink({
-            ...opts,
-            target: this._canvas,
-            allowNativePresentation,
-            view: () => this._ardHpView(),
-            beforeReveal: () => this._ardHpReveal(opts.width, opts.height),
-            onFirstFrame: () => {
-                this._ardHpPresentCursor(opts.captureWithoutCursor);
-                opts.onFirstFrame?.();
-            },
-            onDpiChange: dpr => this._ardHpDpiChanged(dpr),
-        }),
+        createSink: opts => {
+            const sink = new VideoSink({
+                ...opts,
+                target: this._canvas,
+                allowNativePresentation,
+                view: () => this._ardHpView(),
+                beforeReveal: () => !!this._ardHp?.ownsSink(sink) && this._ardBeforeHpReveal(opts.width, opts.height),
+                onFirstFrame: () => {
+                    if (!this._ardHp?.ownsSink(sink)) return;
+                    this._ardFinishedHpReveal();
+                    this._ardHpPresentCursor(opts.captureWithoutCursor, opts.captureOnVirtualDisplay);
+                    opts.onFirstFrame?.();
+                },
+                onDpiChange: dpr => this._ardHpDpiChanged(dpr),
+            });
+            return sink;
+        },
         audioMuted: !!this._ardAudioMuted,
         // Loaded only when wanted: it brings a WebAssembly decoder with it.
         createAudio: this._ardHpAudio === false ? null
@@ -1974,11 +2102,6 @@ RFB.prototype._ardHpOnState = function (state, reason) {
     if (state === 'streaming') this._ardHpSingleStripeStartup = false;
 
     if (state === 'streaming') confirmHpVirtualPicture(this);
-    if (state === 'streaming' && this._ardVirtualMediaPending && this._ardEncryptionEnabled) {
-        this._ardVirtualMediaPending = false;
-        this.viewOnly = this._ardVirtualReadOnly;
-        if (!this._viewOnly) RFB.messages.ardSetMode(this._sock, this._ardControlMode ?? 1);
-    }
     if (state === 'streaming') queueMicrotask(() => this._ardSyncHpCursorOffer());
 
     if (state === 'failed' || state === 'closed') {
@@ -1998,7 +2121,7 @@ RFB.prototype._ardHpOnState = function (state, reason) {
         // Not again on this connection.
         this._ardHpFailed = true;
         this._ardHp = null;
-        if (this._ardHpSingleStripeStartup || (this._ardRequireVirtual && !this._ardVirtualLoginGranted)) {
+        if (this._ardVirtualRoute || this._ardHpSingleStripeStartup || (this._ardRequireVirtual && !this._ardVirtualLoginGranted)) {
             return this._ardRejectVirtual();
         }
         // The server never opened the negotiation, so this is an ordinary
@@ -2058,6 +2181,7 @@ RFB.messages.fbUpdateRequest = function (sock, incremental, ...args) {
 
 RFB.prototype._updateConnectionState = function (state) {
     if (state === 'disconnecting' || state === 'disconnected') {
+        this._ardClearVirtualPictureWait();
         if (this._ardDisplaySleepTimer != null) cancelDisplaySleep(this);
         if (this._ardHp) {
             const session = this._ardHp;
@@ -2171,6 +2295,7 @@ RFB.prototype._buildEncryptedKeyPayload = function (keysym, down) {
 
 // Patch sendKey — intercept for EncryptedEvent when applicable
 RFB.prototype.sendKey = function (keysym, code, down) {
+    if (this._ardVirtualMediaPending) return;
     if (this._mirraWindowsViewer && this._rfbAppleARD && !this._ardEncryptionEnabled) return;
     // Characters above Latin-1 go as Unicode keysyms (see keysyms.js)
     if (this._rfbAppleARD) {
@@ -2189,7 +2314,30 @@ RFB.prototype.sendKey = function (keysym, code, down) {
         RFB.messages.encryptedEvent(this._sock, 0, encrypted);
         return;
     }
-    return _origSendKey.call(this, keysym, code, down);
+    _origSendKey.call(this, keysym, code, down);
+    const identity = this._qemuExtKeyEventSupported && XtScancode[code] ? code : keysym;
+    if (this._ardRequireVirtual && down !== undefined && identity && canReleaseVirtualInput(this)) {
+        const held = this._ardVirtualHeldKeys ??= new Map();
+        if (down) held.set(identity, {keysym, code});
+        else held.delete(identity);
+    }
+};
+
+function canReleaseVirtualInput(rfb) {
+    return rfb._ardEncryptionEnabled && rfb._rfbConnectionState === 'connected' &&
+        !rfb._viewOnly && rfb._sock.readyState === 'open';
+}
+
+RFB.prototype._ardReleaseVirtualInput = function () {
+    const held = this._ardVirtualHeldKeys;
+    const pointer = this._ardVirtualHeldPointer;
+    this._ardVirtualHeldKeys = null;
+    this._ardVirtualHeldPointer = null;
+    if (!canReleaseVirtualInput(this)) return;
+    if (held) {
+        for (const {keysym, code} of held.values()) _origSendKey.call(this, keysym, code, false);
+    }
+    if (pointer) RFB.messages.pointerEvent(this._sock, pointer.x, pointer.y, 0);
 };
 
 // Patch _sendMouse — remap button mask for ARD (macOS button ordering)
@@ -2199,7 +2347,7 @@ RFB.prototype._sendMouse = function (x, y, mask) {
     if (this._mirraWindowsViewer && this._rfbAppleARD && !this._ardEncryptionEnabled) return;
     // A click during an unconfirmed size change must not start a drag at
     // the new coordinates after the replacement image appears.
-    if (this._ardHpPendingResize || this._ardHpSkipHeldClick) {
+    if (this._ardVirtualMediaPending || this._ardHpPendingResize || this._ardHpSkipHeldClick) {
         this._ardHpSkipHeldClick = mask !== 0;
         return;
     }
@@ -2208,7 +2356,11 @@ RFB.prototype._sendMouse = function (x, y, mask) {
         const ardMask = (mask & ~0x06)
                       | (((mask >> 2) & 1) << 1)   // VNC right  → macOS bit 1
                       | (((mask >> 1) & 1) << 2);   // VNC middle → macOS bit 2
-        return _origSendMouse.call(this, x, y, ardMask);
+        const sent = _origSendMouse.call(this, x, y, ardMask);
+        if (this._ardRequireVirtual && canReleaseVirtualInput(this)) {
+            this._ardVirtualHeldPointer = ardMask ? this._pointerPosition(x, y) : null;
+        }
+        return sent;
     }
     return _origSendMouse.call(this, x, y, mask);
 };
@@ -2246,7 +2398,7 @@ RFB.prototype._handleWheel = function (ev) {
 
     ev.stopPropagation();
     ev.preventDefault();
-    if (this._ardHpPendingResize) return;
+    if (this._ardVirtualMediaPending || this._ardHpPendingResize) return;
 
     // Convert DOM coordinates → element-relative → server framebuffer
     const pos = this._pointerOffset(ev.clientX, ev.clientY);
@@ -2595,6 +2747,7 @@ RFB.prototype._enableStreamEncryption = function (sessionKey, sessionIV) {
     this._ardSessionIV = sessionIV;
     Log.Info("ARD: Stream encryption enabled (AES-128-CBC)");
     if (this._ardHp) this._ardHp.releaseOffer();
+    if (this._ardVirtualRoute) queueMicrotask(() => this._ardResumeVirtualPicture());
 
     ardUpdateInfoPanel(this);
 

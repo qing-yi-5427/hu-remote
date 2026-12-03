@@ -34,6 +34,22 @@ struct SignIn {
     password: String,
 }
 
+fn focus_on_launch() -> bool {
+    use windows_sys::Win32::{
+        System::Threading::{GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW},
+        UI::WindowsAndMessaging::{SW_SHOWNA, SW_SHOWNOACTIVATE},
+    };
+
+    let mut startup = STARTUPINFOW::default();
+    // SAFETY: the buffer receives this process's Windows startup settings.
+    unsafe { GetStartupInfoW(&mut startup) };
+    startup.dwFlags & STARTF_USESHOWWINDOW == 0
+        || !matches!(
+            i32::from(startup.wShowWindow),
+            SW_SHOWNOACTIVATE | SW_SHOWNA
+        )
+}
+
 /// Run the Studio window on its process's main thread.
 ///
 /// The caller has already removed the executable name and the mode switch.
@@ -193,7 +209,9 @@ fn run(
                     .is_some_and(|v| v == "control" || v == "observe")
         })
         .map(FixedWindow::before_page_load);
+    let focus_on_launch = focus_on_launch();
     let builder = WindowBuilder::new()
+        .with_focused(focus_on_launch)
         .with_title(locale.text("互 · 高级共享"))
         .with_window_icon(Some(icon.clone()))
         .with_taskbar_icon(Some(icon))
@@ -291,6 +309,7 @@ fn run(
     let navigation_prefix = prefix.clone();
     let navigation_presentation = presentation.clone();
     let view = WebViewBuilder::new_with_web_context(&mut context)
+        .with_focused(focus_on_launch)
         .with_url(url.as_str())
         .with_initialization_script(initial_script)
         .with_devtools(false)
