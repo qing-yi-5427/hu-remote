@@ -1,5 +1,8 @@
 /*
 !/.gitignore
+!/.cargo/
+/.cargo/*
+!/.cargo/config.toml
 !/Cargo.toml
 !/Cargo.lock
 !/README.md

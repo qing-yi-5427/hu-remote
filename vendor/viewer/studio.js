@@ -156,6 +156,9 @@ import { FIXED_WINDOW_DEFAULT, fixedWindowCss, parseFixedWindow } from './ard/st
         params.set('deskCtrlCommand',q.get('ctrlCommand')==='0'?'0':'1');
         params.set('deskReconnect',q.get('reconnect')==='0'?'0':'1');
         const codec = q.get('codec');
+        if (q.get('keepAwake') === '1' && ['virtual', 'highperf'].includes(params.get('ardSessionType'))) {
+            params.set('keepAwake', '1');
+        }
         if (params.get('ardSessionType') === 'highperf' && ['h264', 'hevc'].includes(codec)) {
             params.set('ardVideoCodec', codec);
         }

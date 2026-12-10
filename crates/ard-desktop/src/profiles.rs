@@ -108,6 +108,7 @@ pub struct Profile {
     #[serde(skip_serializing_if = "FixedWindowSize::is_default")]
     pub fixed_window: FixedWindowSize,
     pub video_codec: VideoCodec,
+    pub keep_awake: bool,
     pub remember: bool,
     pub credential_revision: u64,
     pub clipboard: bool,
@@ -138,6 +139,7 @@ impl Default for Profile {
             virtual_resolution: VirtualResolution::Auto,
             fixed_window: FixedWindowSize::default(),
             video_codec: VideoCodec::Auto,
+            keep_awake: false,
             remember: false,
             credential_revision: 0,
             clipboard: true,
@@ -178,6 +180,95 @@ impl Profile {
                     && self.ssh_user.trim() == original.ssh_user.trim()
                     && self.ssh_identity.trim() == original.ssh_identity.trim()))
     }
+}
+
+macro_rules! launcher_preferences {
+    ($($field:ident),+ $(,)?) => {
+        pub fn preferences_changed(before: &Profile, draft: &Profile) -> bool {
+            $(before.$field != draft.$field)||+
+        }
+
+        fn merge_preferences(stored: &mut Profile, before: &Profile, draft: &Profile) -> Option<()> {
+            $(
+                if before.$field != draft.$field {
+                    if stored.$field != before.$field && stored.$field != draft.$field {
+                        return None;
+                    }
+                    stored.$field = draft.$field.clone();
+                }
+            )+
+            Some(())
+        }
+
+        pub fn refresh_preferences(form: &mut Profile, stored: &Profile) {
+            $(form.$field = stored.$field.clone();)+
+        }
+    };
+}
+
+launcher_preferences!(
+    name,
+    port,
+    fallback,
+    screen,
+    virtual_resolution,
+    fixed_window,
+    video_codec,
+    keep_awake,
+    clipboard,
+    reconnect,
+    mac_shortcuts,
+    read_only,
+    virtual_display,
+    reduced_color,
+    ssh,
+    ssh_host,
+    ssh_port,
+    ssh_user,
+    ssh_identity,
+    wake_mac,
+);
+
+// Work on the latest row under the store lock. Preferences never write credentials.
+pub fn apply_preferences(
+    rows: &mut Vec<Profile>,
+    expected: Option<&Profile>,
+    before: &Profile,
+    draft: &Profile,
+) -> Option<(Profile, bool)> {
+    if draft.id.is_empty() {
+        let mut new = draft.clone();
+        new.id = new_id();
+        new.remember = false;
+        new.credential_revision = 0;
+        if rows.iter().any(|saved| {
+            saved.host.trim().eq_ignore_ascii_case(new.host.trim())
+                && saved.port.trim() == new.port.trim()
+        }) {
+            return None;
+        }
+        rows.push(new.clone());
+        return Some((new, false));
+    }
+    let expected = expected?;
+    let stored = rows.iter_mut().find(|saved| saved.id == draft.id)?;
+    if stored.remember != expected.remember
+        || stored.credential_revision != expected.credential_revision
+        || !stored.matches_credential(expected)
+    {
+        return None;
+    }
+    let mut merged = stored.clone();
+    merge_preferences(&mut merged, before, draft)?;
+    if stored.screen != merged.screen && merged.screen == ScreenMode::Dynamic {
+        merged.auth = Auth::Mac;
+    }
+    let retire = merged.remember && !merged.matches_credential(stored);
+    if retire {
+        merged.remember = false;
+    }
+    *stored = merged.clone();
+    Some((merged, retire))
 }
 
 pub fn new_id() -> String {
@@ -360,6 +451,21 @@ pub fn delete_password(id: &str) -> io::Result<()> {
 #[cfg(test)]
 mod resolution_tests {
     use super::*;
+
+    #[test]
+    fn keep_awake_defaults_off_and_round_trips_per_profile() {
+        let legacy: Profile = serde_json::from_str(r#"{"name":"legacy"}"#).unwrap();
+        assert!(!legacy.keep_awake);
+        let enabled = Profile {
+            name: "enabled".into(),
+            keep_awake: true,
+            ..Profile::default()
+        };
+        let serialized = serde_json::to_string(&[legacy, enabled]).unwrap();
+        let restored: Vec<Profile> = serde_json::from_str(&serialized).unwrap();
+        assert!(!restored[0].keep_awake);
+        assert!(restored[1].keep_awake);
+    }
 
     #[test]
     fn upgrades_saved_profiles_and_round_trips_the_selected_mode() {

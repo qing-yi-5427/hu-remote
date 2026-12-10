@@ -4,6 +4,7 @@ mod clipboard;
 mod hevc;
 mod hevc_shared;
 mod image_clipboard;
+mod keep_awake;
 mod locale;
 mod picture_buffer;
 mod settings;
@@ -26,12 +27,23 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 pub(crate) enum StudioEvent {
     Action(String),
     HevcShared(hevc_shared::Request),
+    KeepAwakeStatus(u64, keep_awake::Status),
 }
 
 #[derive(serde::Deserialize, serde::Serialize, ZeroizeOnDrop)]
 struct SignIn {
     username: String,
     password: String,
+}
+
+fn show_awake_failure(view: &wry::WebView, reason: keep_awake::Failure) {
+    let code = match reason {
+        keep_awake::Failure::Connection => "connection",
+        keep_awake::Failure::HostKey => "host-key",
+        keep_awake::Failure::Authentication => "authentication",
+        keep_awake::Failure::Assertion => "assertion",
+    };
+    let _ = view.evaluate_script(&format!("window.huKeepAwakeFailed?.('{code}')"));
 }
 
 fn focus_on_launch() -> bool {
@@ -186,6 +198,18 @@ fn run(
             .is_some_and(|value| value == "observe");
     let events = EventLoopBuilder::<StudioEvent>::with_user_event().build();
     let proxy = events.create_proxy();
+    let awake_events = proxy.clone();
+    let awake_config = (tunnel.is_none()
+        && options.get("--session").is_some_and(|v| v == "highperf")
+        && options.get("--keep-awake").is_some_and(|v| v == "1"))
+    .then(|| {
+        let username = options.get("--awake-user").cloned().unwrap_or_default();
+        let password = signin
+            .as_ref()
+            .filter(|s| s.username == username)
+            .map(|s| Zeroizing::new(s.password.clone()));
+        (host.to_owned(), username, password)
+    });
     let shared = hevc_shared::Broker::new(proxy.clone());
     let image = image::load_from_memory_with_format(
         include_bytes!("../../../vendor/viewer/perchdesk.png"),
@@ -254,6 +278,9 @@ fn run(
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("mac", host);
+        if awake_config.is_some() {
+            q.append_pair("keepAwake", "1");
+        }
         if tunnel.is_some() {
             q.append_pair("ssh", "1");
         }
@@ -308,6 +335,7 @@ fn run(
     let mut context = wry::WebContext::new(Some(profile));
     let navigation_prefix = prefix.clone();
     let navigation_presentation = presentation.clone();
+    let navigation_events = proxy.clone();
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_focused(focus_on_launch)
         .with_url(url.as_str())
@@ -322,6 +350,7 @@ fn run(
                 return false;
             }
             shared.navigating();
+            let _ = navigation_events.send_event(StudioEvent::Action("virtual-awake-off".into()));
             if let Some(presentation) = &navigation_presentation {
                 presentation.navigating();
             }
@@ -362,8 +391,10 @@ fn run(
             {
                 return;
             }
-            if msg.body() == "virtual-display-ended"
-                && !msg.uri().to_string().starts_with(&session_page)
+            if matches!(
+                msg.body().as_str(),
+                "virtual-display-ended" | "virtual-awake-on" | "virtual-awake-off"
+            ) && !msg.uri().to_string().starts_with(&session_page)
             {
                 return;
             }
@@ -371,6 +402,8 @@ fn run(
         })
         .build(&*window)?;
     let mut mini: Option<MiniRestore> = None;
+    let mut awake_lease = None;
+    let mut awake_generation = 0u64;
     events.run(move |event, _, flow| {
         let _keep = (&view, &runtime, &tunnel);
         *flow = ControlFlow::Wait;
@@ -379,6 +412,7 @@ fn run(
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                drop(awake_lease.take());
                 remembered_size.save();
                 if let Some(presentation) = &presentation {
                     presentation.navigating();
@@ -398,8 +432,32 @@ fn run(
                 }
             }
             Event::UserEvent(StudioEvent::HevcShared(request)) => request.complete(&view, &prefix),
+            Event::UserEvent(StudioEvent::KeepAwakeStatus(id, status)) => {
+                if awake_lease.is_some() && id == awake_generation {
+                    match status {
+                        keep_awake::Status::Active => { let _ = view.evaluate_script("window.huKeepAwakeReady?.()"); }
+                        keep_awake::Status::Failed(reason) => show_awake_failure(&view, reason),
+                    }
+                }
+            }
             Event::UserEvent(StudioEvent::Action(action)) => match action.as_str() {
+                "virtual-awake-on" => {
+                    if awake_lease.is_none() && let Some((host, user, password)) = &awake_config {
+                        awake_generation += 1;
+                        let id = awake_generation;
+                        let events = awake_events.clone();
+                        match keep_awake::KeepAwake::start(host, 22, user,
+                            password.as_ref().map(|s| s.as_str()), move |status| {
+                                let _ = events.send_event(StudioEvent::KeepAwakeStatus(id, status));
+                            }) {
+                            Ok(lease) => awake_lease = Some(lease),
+                            Err(_) => show_awake_failure(&view, keep_awake::Failure::Connection),
+                        }
+                    }
+                }
+                "virtual-awake-off" => drop(awake_lease.take()),
                 "close" | "virtual-display-ended" => {
+                    drop(awake_lease.take());
                     remembered_size.save();
                     if let Some(presentation) = &presentation {
                         presentation.navigating();

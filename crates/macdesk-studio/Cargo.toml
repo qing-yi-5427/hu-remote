@@ -1,6 +1,6 @@
 [package]
 name = "macdesk-studio"
-version = "0.2.17"
+version = "0.2.19"
 edition = "2024"
 
 [features]
@@ -21,6 +21,7 @@ mime_guess = "2"
 rfd = "0.15"
 socket2 = "0.6"
 sha1 = "0.10"
+ssh2 = "0.9.7"
 subtle = "2"
 tao = "0.37"
 tokio = { version = "1", features = ["rt-multi-thread","macros","net","io-util","time","sync","process"] }

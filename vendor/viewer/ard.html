@@ -59,6 +59,7 @@
 
         const mirraHost = window.ipc ? { postMessage() {} } : null;
         const launch = new URLSearchParams(location.search);
+        const keepAwake = !!window.ipc && launch.get('keepAwake') === '1';
         const requestMode = mirraHost && ['observe', 'control'].includes(launch.get('consent')) ? launch.get('consent') : '';
         const readOnly = requestMode === 'observe' || launch.get('deskReadOnly') === '1';
         const requestName = requestMode ? launch.get('requester') : '';
@@ -457,6 +458,22 @@
 
         function ardNotice(text, type = 'normal', time = 6000) {
             UI.showStatus(text, type, time);
+        }
+
+        if (keepAwake) {
+            window.huKeepAwakeReady = () => {
+                if (UI.rfb?._ardAwakeActive) ardNotice(t('虚拟屏已启用防休眠。'), 'normal', 2500);
+            };
+            window.huKeepAwakeFailed = reason => {
+                if (!UI.rfb?._ardAwakeActive) return;
+                const message = {
+                    connection: '未能防止 Mac 休眠。请确认 Mac 已开启“远程登录”，并检查 SSH 地址和网络。',
+                    'host-key': '未能防止 Mac 休眠。请核实 Mac 的身份，再到高级设置中重置防休眠 SSH 主机密钥。',
+                    authentication: '未能防止 Mac 休眠。请检查 Mac 账户、密码或 SSH 密钥，并确认该账户获准远程登录。',
+                    assertion: '未能防止 Mac 休眠。请检查 SSH 用户是否可以在 Mac 上运行 caffeinate。',
+                };
+                ardNotice(t(Object.hasOwn(message, reason) ? message[reason] : message.connection), 'warn', 10000);
+            };
         }
 
         const ardHpFailureText = {
@@ -1449,6 +1466,12 @@
                 UI.rfb._ardControlMode = ardInitialControlMode;
                 if(readOnly) UI.rfb.viewOnly=true;
                 UI.rfb._mirraWindowsViewer = !!mirraHost;
+                if (keepAwake) {
+                    const rfb = UI.rfb;
+                    rfb._ardSendAwake = active => {
+                        if (UI.rfb === rfb) window.ipc.postMessage(active ? 'virtual-awake-on' : 'virtual-awake-off');
+                    };
+                }
                 // Coalesce high-polling mice while letting a drag reach the Mac
                 // ahead of the next 60 Hz capture on the desktop LAN client.
                 if (mirraHost) UI.rfb._mouseMoveInterval = 8;

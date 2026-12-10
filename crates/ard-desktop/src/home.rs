@@ -411,6 +411,7 @@ impl App {
     }
 
     fn connection_form(&mut self, ui: &mut Ui, ctx: &egui::Context, busy: bool, connecting: bool) {
+        let before = self.profile.clone();
         ui.set_max_width(ui.available_width().min(655.0));
         let heading = if self.profile.id.is_empty() {
             t("连接到 Mac")
@@ -520,16 +521,23 @@ impl App {
                 }
             });
         });
-        if self
-            .credential_source
-            .as_ref()
-            .is_some_and(|source| !self.profile.matches_credential(source))
+        if (!self.password.is_empty() && !self.profile.matches_credential(&before))
+            || self
+                .credential_source
+                .as_ref()
+                .is_some_and(|source| !self.profile.matches_credential(source))
         {
             self.password.zeroize();
             self.password_visible = false;
             self.credential_source = None;
             self.inform(t("连接地址或验证方式已更改，请重新输入密码。"));
         }
+        if self.profile.virtual_resolution == VirtualResolution::FixedWindow
+            && let Ok(size) = self.fixed_window_size()
+        {
+            self.profile.fixed_window = size;
+        }
+        self.record_preferences(before);
         if matches!(action, FormAction::None)
             && !busy
             && self.profile_save.is_none()
@@ -539,6 +547,18 @@ impl App {
             && !self.password.is_empty()
         {
             action = FormAction::Connect;
+        }
+        if (!matches!(action, FormAction::None | FormAction::Cancel)
+            || (self.preferences_have_saved_host() && !ctx.wants_keyboard_input()))
+            && let Err(error) = self.flush_preferences()
+        {
+            self.fail(error);
+            if self.preference_base.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(300));
+            }
+            if !matches!(action, FormAction::Wake) {
+                action = FormAction::None;
+            }
         }
         match action {
             FormAction::None => {}
@@ -664,6 +684,8 @@ impl App {
                         ui.selectable_value(&mut self.profile.video_codec, codec, label(codec));
                     }
                 });
+            ui.checkbox(&mut self.profile.keep_awake, t("会话期间保持 Mac 唤醒"))
+                .on_hover_text(t("需要在 Mac 上启用远程登录（SSH），并允许此 Mac 账户登录。会话期间防止 Mac 因空闲熄屏或休眠，实体显示器也可能保持亮起。"));
         }
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.profile.clipboard, t("同步剪贴板"));
@@ -719,6 +741,27 @@ impl App {
                             self.inform(t("下次连接将重新记住这台 Mac 的登录密钥。").to_owned())
                         }
                         Err(_) => self.fail(t(ard_core::identity::UNAVAILABLE).to_owned()),
+                    }
+                    ui.close();
+                }
+                let ssh_endpoint = crate::connection::Endpoint {
+                    host: endpoint.host.clone(),
+                    port: 22,
+                };
+                ui.label(tf(
+                    "核实 {} 是你的 Mac 后，再忘记防休眠所用的 SSH 主机密钥。",
+                    &[&ssh_endpoint.label()],
+                ));
+                if ui.button(t("忘记防休眠 SSH 主机密钥")).clicked() {
+                    match ard_core::identity::HostIdentity::for_ssh_endpoint(
+                        &ssh_endpoint.host,
+                        ssh_endpoint.port,
+                    )
+                    .and_then(|identity| identity.forget())
+                    {
+                        Ok(()) => self
+                            .inform(t("下次保持 Mac 唤醒时将重新记住这台 Mac 的 SSH 主机密钥。")),
+                        Err(_) => self.fail(t("无法重置防休眠 SSH 主机密钥。")),
                     }
                     ui.close();
                 }

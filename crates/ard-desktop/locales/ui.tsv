@@ -67,6 +67,9 @@ Mac 账户名称	Mac account name
 请输入宽 × 高，例如 2560 × 1440。宽度 640–16384，高度 480–16384 像素。	Enter width × height, for example 2560 × 1440. Width must be 640–16384 and height 480–16384 pixels.
 虚拟屏分辨率	Virtual display resolution
 视频格式	Video codec
+会话期间保持 Mac 唤醒	Keep Mac awake during the session
+请填写用于保持 Mac 唤醒的 Mac 账户。	Enter the Mac account used to keep the Mac awake.
+需要在 Mac 上启用远程登录（SSH），并允许此 Mac 账户登录。会话期间防止 Mac 因空闲熄屏或休眠，实体显示器也可能保持亮起。	Enable Remote Login (SSH) on the Mac and allow this Mac account to log in. Prevents display and system idle sleep during the session and may also keep the physical display on.
 HEVC 4:4:4（实验）	HEVC 4:4:4 (experimental)
 自动	Auto
 连接名称	Connection name
@@ -273,6 +276,10 @@ Mac RSA 登录应答无效。	The Mac sent an invalid RSA login response.
 重置 Mac 身份信任	Reset Mac identity trust
 核实 {} 是你的 Mac 后，再忘记此地址的登录密钥。	Verify that {} is your Mac before forgetting its login key.
 忘记登录密钥	Forget login key
+核实 {} 是你的 Mac 后，再忘记防休眠所用的 SSH 主机密钥。	Verify that {} is your Mac before forgetting the SSH host key used to keep it awake.
+忘记防休眠 SSH 主机密钥	Forget SSH host key for Keep Mac Awake
+下次保持 Mac 唤醒时将重新记住这台 Mac 的 SSH 主机密钥。	The next Keep Mac Awake session will remember this Mac’s SSH host key again.
+无法重置防休眠 SSH 主机密钥。	Could not reset the SSH host key for Keep Mac Awake.
 下次连接将重新记住这台 Mac 的登录密钥。	The Mac's login key will be recorded on the next connection.
 程序所在文件夹必须可写。	Choose a writable folder for the app before updating.
 无法启动更新助手。	Could not start the updater.

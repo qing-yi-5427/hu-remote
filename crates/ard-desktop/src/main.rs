@@ -153,6 +153,7 @@ struct App {
     password: Zeroizing<String>,
     password_visible: bool,
     credential_source: Option<Profile>,
+    preference_base: Option<Profile>,
     advanced: bool,
     delete_confirmation: bool,
     wake: Option<Receiver<Result<(), String>>>,
@@ -233,6 +234,7 @@ impl App {
             password: Zeroizing::new(String::new()),
             password_visible: false,
             credential_source: None,
+            preference_base: None,
             advanced: false,
             delete_confirmation: false,
             wake: None,
@@ -302,6 +304,24 @@ impl App {
     }
 
     fn select_profile(&mut self, profile: Profile) {
+        let refresh = self.preference_base.is_some() && profile.id == self.profile.id;
+        let result = self.flush_preferences();
+        if let Err(error) = &result
+            && self.preference_base.is_some()
+        {
+            self.fail(error.clone());
+            return;
+        }
+        self.preference_base = None;
+        let profile = if refresh && result.is_ok() {
+            self.profiles
+                .iter()
+                .find(|saved| !profile.id.is_empty() && saved.id == profile.id)
+                .cloned()
+                .unwrap_or(profile)
+        } else {
+            profile
+        };
         self.fixed_window_input = profile.fixed_window.to_string();
         self.profile = profile;
         self.password.zeroize();
@@ -314,6 +334,9 @@ impl App {
             || !self.profile.wake_mac.is_empty();
         self.status = None;
         self.wake_status = None;
+        if let Err(error) = result {
+            self.fail(error);
+        }
         if self.profile.remember {
             let Some(path) = self.path.as_ref() else {
                 return;
@@ -433,6 +456,78 @@ impl App {
         }
     }
 
+    fn record_preferences(&mut self, before: Profile) {
+        if self.preference_base.is_none() && profiles::preferences_changed(&before, &self.profile) {
+            self.preference_base = Some(before);
+        }
+    }
+
+    fn preferences_have_saved_host(&self) -> bool {
+        self.profiles.iter().any(|saved| {
+            saved.id == self.profile.id
+                && saved
+                    .host
+                    .trim()
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(self.profile.host.trim().trim_end_matches('.'))
+        })
+    }
+
+    fn flush_preferences(&mut self) -> Result<(), String> {
+        let Some(before) = self.preference_base.take() else {
+            return Ok(());
+        };
+        if !profiles::preferences_changed(&before, &self.profile) {
+            return Ok(());
+        }
+        let Some(path) = self.path.as_ref() else {
+            return Err(t("找不到 Windows 本地数据目录。").into());
+        };
+        let mut draft = self.profile.clone();
+        if !self.preferences_have_saved_host() {
+            if connection::endpoint(&draft).is_err() {
+                self.preference_base = Some(before);
+                return Ok(());
+            }
+            if !draft.id.is_empty() && draft.name == before.name {
+                draft.name.clear();
+            }
+            draft.id.clear();
+            draft.remember = false;
+        }
+        let _lock = match profiles::try_lock_store(path) {
+            Ok(lock) => lock,
+            Err(error) => {
+                self.preference_base = Some(before);
+                return Err(profile_lock_error(error));
+            }
+        };
+        let mut rows =
+            profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
+        let expected = self.profiles.iter().find(|saved| saved.id == draft.id);
+        let (profile, retired) = profiles::apply_preferences(&mut rows, expected, &before, &draft)
+            .ok_or(t("此连接配置已在其他窗口更改。请重新选择。"))?;
+        profiles::store(path, &rows).map_err(|error| tf("无法保存连接配置。{}", &[&error]))?;
+        if retired {
+            if self.credential_source.take().is_some() {
+                self.password.zeroize();
+                self.password_visible = false;
+            }
+            self.profile.remember &= !self.password.is_empty() && self.credential_source.is_none();
+        }
+        if self.profile.fixed_window != profile.fixed_window {
+            self.fixed_window_input = profile.fixed_window.to_string();
+        }
+        profiles::refresh_preferences(&mut self.profile, &profile);
+        self.profile.id.clone_from(&profile.id);
+        self.profile.credential_revision = profile.credential_revision;
+        self.profiles = rows;
+        if retired && let Err(error) = profiles::delete_password(&profile.id) {
+            return Err(tf("配置已保存，但无法删除旧密码。{}", &[&error]));
+        }
+        Ok(())
+    }
+
     fn save_profile_inner(&mut self) -> Result<(), String> {
         if self.profile_save.is_some() {
             return Err(t("正在保存连接配置…").into());
@@ -488,6 +583,7 @@ impl App {
         self.profiles = saved.profiles;
         if current {
             self.profile = saved.profile;
+            self.preference_base = None;
             self.credential_source = self.profile.remember.then(|| self.profile.clone());
         }
         saved.warning
@@ -604,6 +700,7 @@ impl App {
         match result {
             Ok((rows, password)) => {
                 self.profiles = rows;
+                self.preference_base = None;
                 self.select_profile(Profile::default());
                 match password {
                     Ok(()) => self.inform(t("连接配置已删除。")),
@@ -733,6 +830,13 @@ impl App {
             && let Some(codec) = self.profile.video_codec.studio_argument()
         {
             command.arg("--codec").arg(codec);
+        }
+        if high_performance && direct && self.profile.keep_awake {
+            let username = self.profile.username.trim();
+            if username.is_empty() {
+                return Err(t("请填写用于保持 Mac 唤醒的 Mac 账户。").into());
+            }
+            command.args(["--keep-awake", "1", "--awake-user", username]);
         }
         if self.profile.read_only {
             command.arg("--view-only").arg("1");
@@ -1277,6 +1381,13 @@ impl App {
                                 ViewportCommand::Close if self.settings.defer_close() => {
                                     ctx.request_repaint()
                                 }
+                                ViewportCommand::Close => {
+                                    if let Err(error) = self.flush_preferences() {
+                                        self.fail(error);
+                                    } else {
+                                        ctx.send_viewport_cmd(command);
+                                    }
+                                }
                                 command => ctx.send_viewport_cmd(command),
                             }
                         }
@@ -1469,7 +1580,12 @@ impl eframe::App for App {
         );
         if ctx.input(|input| input.viewport().close_requested()) {
             self.close_after_save |= self.profile_save.is_some();
-            if self.settings.defer_close() || self.close_after_save {
+            let result = self.flush_preferences();
+            let failed = result.is_err();
+            if let Err(error) = result {
+                self.fail(error);
+            }
+            if self.settings.defer_close() || self.close_after_save || failed {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
         }
@@ -1481,8 +1597,13 @@ impl eframe::App for App {
         self.poll_profile_save(ctx);
         if self.close_after_save && self.profile_save.is_none() && !self.settings.defer_close() {
             self.close_after_save = false;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            return;
+            match self.flush_preferences() {
+                Ok(()) => {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+                Err(error) => self.fail(error),
+            }
         }
         self.poll(ctx);
         if !self.locked {
@@ -1534,6 +1655,7 @@ impl Drop for App {
             // Also keep the credential and configuration writes together if the windowing host exits early.
             let _ = save.result.recv();
         }
+        let _ = self.flush_preferences();
     }
 }
 
@@ -1649,6 +1771,131 @@ mod launcher_tests {
         let mut args = launch.command.get_args();
         args.find(|arg| *arg == setting)?;
         args.next().map(|arg| arg.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn advanced_preferences_follow_the_device_when_switching_or_closing() {
+        let a = profile("a", "First", "a.example");
+        let b = profile("b", "Second", "b.example");
+        let (mut app, ctx) = launcher(&[a.clone(), b.clone()], Startup::default(), false);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        profiles::store(&path, &[a.clone(), b.clone()]).unwrap();
+        app.path = Some(path.clone());
+        app.select_profile(a.clone());
+        app.profile.name = "First renamed".into();
+        app.profile.keep_awake = true;
+        app.profile.fallback = "fallback.example:5901".into();
+        app.record_preferences(a.clone());
+        app.select_profile(b.clone());
+        assert!(app.profile == b);
+        assert!(profiles::load(&path).unwrap()[1] == b);
+
+        app.profile.clipboard = false;
+        app.profile.wake_mac = "00:11:22:33:44:55".into();
+        app.record_preferences(b);
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let output = ctx.run(input, |ctx| {
+            app.update(ctx, &mut eframe::Frame::_new_kittest())
+        });
+        assert!(
+            !output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::CancelClose)
+        );
+        drop(app);
+        let rows = profiles::load(&path).unwrap();
+        assert_eq!(rows[0].name, "First renamed");
+        assert_eq!(rows[0].fallback, "fallback.example:5901");
+        assert!(rows[0].keep_awake && rows[0].clipboard && rows[0].wake_mac.is_empty());
+        assert!(!rows[1].keep_awake && !rows[1].clipboard);
+        assert_eq!(rows[1].wake_mac, "00:11:22:33:44:55");
+        let (mut reopened, _) = launcher(&rows, Startup::default(), false);
+        reopened.select_profile(rows[0].clone());
+        assert!(reopened.profile.keep_awake);
+        reopened.select_profile(rows[1].clone());
+        assert!(!reopened.profile.clipboard);
+    }
+
+    #[test]
+    fn preference_merge_preserves_disjoint_edits_and_reports_conflicts() {
+        let before = profile("a", "First", "a.example");
+        let mut latest = before.clone();
+        latest.reconnect = false;
+        latest.name = "External name".into();
+        let mut rows = vec![latest];
+        let mut draft = before.clone();
+        draft.keep_awake = true;
+        let (merged, retired) =
+            profiles::apply_preferences(&mut rows, Some(&before), &before, &draft).unwrap();
+        assert!(merged.keep_awake && !merged.reconnect && !retired);
+        assert_eq!(merged.name, "External name");
+
+        draft.name = "Local name".into();
+        assert!(profiles::apply_preferences(&mut rows, Some(&before), &before, &draft).is_none());
+        assert!(rows[0] == merged);
+    }
+
+    #[test]
+    fn preference_route_changes_retire_credentials_but_toggles_preserve_them() {
+        let before = Profile {
+            remember: true,
+            credential_revision: 3,
+            ..profile("a", "First", "a.example")
+        };
+        let mut draft = before.clone();
+        draft.ssh_host = "unused.example".into();
+        draft.keep_awake = true;
+        let mut rows = vec![before.clone()];
+        let (saved, retired) =
+            profiles::apply_preferences(&mut rows, Some(&before), &before, &draft).unwrap();
+        assert!(saved.remember && !retired);
+        draft.ssh = true;
+        let (saved, retired) =
+            profiles::apply_preferences(&mut rows, Some(&before), &before, &draft).unwrap();
+        assert!(retired && !saved.remember && saved.ssh);
+        assert_eq!(saved.credential_revision, before.credential_revision);
+        assert!(profiles::apply_preferences(&mut rows, Some(&before), &before, &draft).is_none());
+    }
+
+    #[test]
+    fn manual_preferences_wait_for_an_address_and_do_not_change_the_previous_mac() {
+        let known = profile("a", "First", "a.example");
+        let (mut app, _) = launcher(std::slice::from_ref(&known), Startup::default(), false);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        profiles::store(&path, std::slice::from_ref(&known)).unwrap();
+        app.path = Some(path.clone());
+        app.select_profile(Profile::default());
+        app.profile.keep_awake = true;
+        app.record_preferences(Profile::default());
+        app.flush_preferences().unwrap();
+        assert_eq!(profiles::load(&path).unwrap().len(), 1);
+
+        app.profile.host = "manual.example".into();
+        app.profile.remember = true;
+        app.select_profile(known.clone());
+        assert!(app.profile == known);
+        let rows = profiles::load(&path).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0] == known);
+        assert_eq!(rows[1].host, "manual.example");
+        assert!(rows[1].keep_awake && !rows[1].remember);
+
+        app.profile.host = "other.example".into();
+        let before = app.profile.clone();
+        app.profile.clipboard = false;
+        app.record_preferences(before);
+        app.flush_preferences().unwrap();
+        let rows = profiles::load(&path).unwrap();
+        assert!(rows[0] == known && !rows[2].clipboard);
+        assert_eq!(rows[2].title(), "other.example");
     }
 
     #[test]
@@ -1924,6 +2171,60 @@ mod launcher_tests {
         assert!(app.password.is_empty() && app.credential_source.is_none());
         assert!(app.profiles[0] == current);
         assert!(app.status.as_ref().is_some_and(|status| status.error));
+    }
+
+    #[test]
+    fn keep_awake_is_an_opt_in_for_direct_virtual_sessions() {
+        let mut saved = profile("awake", "Awake fixture", "awake.example");
+        saved.username = "  mac-user  ".into();
+        let (mut app, ctx) = launcher(&[saved], Startup::default(), false);
+        let has_option = |tree: TreeUpdate| {
+            tree.nodes.iter().any(|(_, node)| {
+                node.role() == Role::CheckBox && node.label() == Some("会话期间保持 Mac 唤醒")
+            })
+        };
+        assert!(!has_option(first_screen(&mut app, &ctx)));
+        app.advanced = true;
+        assert!(has_option(first_screen(&mut app, &ctx)));
+        let default = app.studio_command(true).unwrap();
+        assert!(command_setting(&default, "--keep-awake").is_none());
+        assert!(command_setting(&default, "--awake-user").is_none());
+
+        app.profile.keep_awake = true;
+        let launch = app.studio_command(true).unwrap();
+        assert_eq!(
+            command_setting(&launch, "--keep-awake").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            command_setting(&launch, "--awake-user").as_deref(),
+            Some("mac-user")
+        );
+        assert!(launch.credentials.is_none());
+
+        app.password.push_str("test-only-secret");
+        let launch = app.studio_command(true).unwrap();
+        assert!(launch.credentials.is_some());
+        assert!(
+            !launch
+                .command
+                .get_args()
+                .any(|arg| arg == "test-only-secret")
+        );
+
+        let shared = app.studio_command(false).unwrap();
+        assert!(command_setting(&shared, "--keep-awake").is_none());
+        assert!(command_setting(&shared, "--awake-user").is_none());
+        app.profile.screen = ScreenMode::Original;
+        assert!(!has_option(first_screen(&mut app, &ctx)));
+
+        app.profile.screen = ScreenMode::Dynamic;
+        app.profile.ssh = true;
+        app.profile.ssh_user = "tunnel-user".into();
+        assert!(!has_option(first_screen(&mut app, &ctx)));
+        let tunneled = app.studio_command(true).unwrap();
+        assert!(command_setting(&tunneled, "--keep-awake").is_none());
+        assert!(command_setting(&tunneled, "--awake-user").is_none());
     }
 
     #[test]

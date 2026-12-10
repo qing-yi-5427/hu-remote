@@ -432,6 +432,7 @@ RFB.prototype._ardWaitForVirtualPicture = function (restart) {
     }
     const route = this._ardVirtualRoute;
     if (!restart || route.restart) return;
+    stopVirtualAwake(this);
     if (!this._ardVirtualMediaPending) {
         this._ardVirtualReadOnly = this._viewOnly || this._ardControlMode === 0;
         this._ardReleaseVirtualInput();
@@ -685,10 +686,18 @@ RFB.prototype._normalMsg = function () {
     }
 
     const result = _origNormalMsg.call(this);
-    if (result && this._ardVirtualPixelsReady && this._FBU.rects === 0) {
+    if (result && (this._ardVirtualPixelsReady || this._ardAwakePixelsReady) && this._FBU.rects === 0) {
+        const virtualPixels = this._ardVirtualPixelsReady;
+        const awakePixels = this._ardAwakePixelsReady;
+        const awakeEpoch = this._ardAwakeEpoch;
         this._ardVirtualPixelsReady = false;
+        this._ardAwakePixelsReady = false;
         const presented = () => {
-            if (this._rfbConnectionState === 'connected') this._ardPresentedVirtualDisplay = true;
+            if (this._rfbConnectionState !== 'connected') return;
+            if (virtualPixels) this._ardPresentedVirtualDisplay = true;
+            if (awakePixels && awakeEpoch === this._ardAwakeEpoch && !this._sock._ardHpQuiet) {
+                confirmVirtualAwake(this);
+            }
         };
         if (this._display.pending()) this._display.flush().then(presented);
         else presented();
@@ -739,6 +748,29 @@ const DISPLAY_SLEEP_DEBOUNCE_MS = 500;
 function isEncryptedStudioSession(rfb) {
     return rfb._mirraWindowsViewer && rfb._ardEncryptionEnabled &&
         rfb._rfbConnectionState === 'connected';
+}
+
+function canKeepVirtualAwake(rfb) {
+    return rfb._ardSendAwake && rfb._ardRequireVirtual && isEncryptedStudioSession(rfb) &&
+        !rfb._ardVirtualMediaPending && rfb._ardReportedVirtual !== false &&
+        (rfb._ardVirtualLoginGranted || rfb._ardReportedVirtual === true);
+}
+
+function confirmVirtualAwake(rfb) {
+    if (!rfb._ardAwakeActive && canKeepVirtualAwake(rfb)) {
+        rfb._ardAwakeActive = true;
+        rfb._ardSendAwake(true);
+    }
+}
+
+function stopVirtualAwake(rfb) {
+    if (!rfb._ardSendAwake) return;
+    rfb._ardAwakeEpoch = (rfb._ardAwakeEpoch ?? 0) + 1;
+    rfb._ardAwakePixelsReady = false;
+    if (rfb._ardAwakeActive) {
+        rfb._ardAwakeActive = false;
+        rfb._ardSendAwake(false);
+    }
 }
 
 function cancelDisplaySleep(rfb) {
@@ -1295,6 +1327,7 @@ RFB.prototype._ardHandleDisplayInfo2Rect = function () {
 RFB.prototype._ardApplyDisplayInfo2 = function (info, rectW, rectH) {
     if (info?.version === 5 && (info.flags & 5) && info.width > 0 && info.height > 0) {
         this._ardReportedVirtual = Boolean(info.flags & 1);
+        if (!this._ardReportedVirtual) stopVirtualAwake(this);
         if (this._ardVirtualRoute && this._ardReportedVirtual) {
             this._ardVirtualRoute.confirmedSize = {width:info.width, height:info.height};
         }
@@ -1779,10 +1812,15 @@ RFB.prototype._handleRect = function () {
         }
     }
     const handled = _origHandleRect.call(this);
-    if (handled && this._ardVirtualLoginGranted && !this._ardPresentedVirtualDisplay &&
-        isEncryptedStudioSession(this) && this._FBU.encoding >= 0 &&
-        this._FBU.encoding !== encodings.encodingCopyRect && this._FBU.width && this._FBU.height) {
-        this._ardVirtualPixelsReady = true;
+    if (handled && this._FBU.encoding >= 0 && this._FBU.encoding !== encodings.encodingCopyRect &&
+        this._FBU.width && this._FBU.height) {
+        if (this._ardVirtualLoginGranted && !this._ardPresentedVirtualDisplay && isEncryptedStudioSession(this)) {
+            this._ardVirtualPixelsReady = true;
+        }
+        if (!this._ardAwakeActive && !this._sock._ardHpQuiet && this._ardVirtualLoginGranted &&
+            canKeepVirtualAwake(this)) {
+            this._ardAwakePixelsReady = true;
+        }
     }
     return handled;
 };
@@ -2058,6 +2096,7 @@ RFB.prototype._ardHpStart = function () {
                 onFirstFrame: () => {
                     if (!this._ardHp?.ownsSink(sink)) return;
                     this._ardFinishedHpReveal();
+                    confirmVirtualAwake(this);
                     this._ardHpPresentCursor(opts.captureWithoutCursor, opts.captureOnVirtualDisplay);
                     opts.onFirstFrame?.();
                 },
@@ -2105,6 +2144,7 @@ RFB.prototype._ardHpOnState = function (state, reason) {
     if (state === 'streaming') queueMicrotask(() => this._ardSyncHpCursorOffer());
 
     if (state === 'failed' || state === 'closed') {
+        stopVirtualAwake(this);
         this._ardHpCursorChoicePending = false;
         if (this._ardHpCursorCaptureWithout !== undefined) {
             this._ardHpCursorVirtual = false;
@@ -2181,6 +2221,7 @@ RFB.messages.fbUpdateRequest = function (sock, incremental, ...args) {
 
 RFB.prototype._updateConnectionState = function (state) {
     if (state === 'disconnecting' || state === 'disconnected') {
+        stopVirtualAwake(this);
         this._ardClearVirtualPictureWait();
         if (this._ardDisplaySleepTimer != null) cancelDisplaySleep(this);
         if (this._ardHp) {

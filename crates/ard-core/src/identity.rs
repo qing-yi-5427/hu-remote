@@ -26,6 +26,21 @@ impl HostIdentity {
         ))
     }
 
+    pub fn for_ssh_endpoint(host: &str, port: u16) -> io::Result<Self> {
+        let data = std::env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other(UNAVAILABLE))?;
+        Ok(Self::at(
+            &PathBuf::from(data)
+                .join("PerchDesk")
+                .join("trusted-ssh-hosts"),
+            host,
+            port,
+        ))
+    }
+
+    pub fn verify_ssh_key(&self, fingerprint: &[u8; 32]) -> io::Result<()> {
+        self.check_or_record(fingerprint)
+    }
+
     fn at(dir: &Path, host: &str, port: u16) -> Self {
         let name = host
             .trim()

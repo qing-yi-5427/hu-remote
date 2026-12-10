@@ -1,0 +1,3 @@
+[env]
+# Enable libssh2's native Windows ECDH support for current OpenSSH servers.
+CFLAGS_x86_64_pc_windows_msvc = "/DLIBSSH2_ECDSA_WINCNG"

@@ -1,6 +1,6 @@
 [package]
 name = "ard-desktop"
-version = "0.2.17"
+version = "0.2.19"
 edition = "2024"
 
 [build-dependencies]
