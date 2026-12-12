@@ -9,11 +9,12 @@ import { PcmRing } from './pcm-ring.js';
 class ArdPcmProcessor extends AudioWorkletProcessor {
     constructor() {
         super();
-        this._ring = new PcmRing();
+        this._ring = new PcmRing({maxTarget:4800});
         this._blocks = 0;
         this.port.onmessage = (e) => {
             const m = e.data;
-            if (m && m.left && m.right) this._ring.write(m.left, m.right);
+            if (m?.reset) this._ring.reset();
+            else if (m && m.left && m.right) this._ring.write(m.left, m.right);
         };
     }
 
@@ -26,7 +27,7 @@ class ArdPcmProcessor extends AudioWorkletProcessor {
 
         // About once a second: tell the page how the buffer is doing.
         if (++this._blocks % 375 === 0) {
-            this.port.postMessage(Object.assign({ queued: this._ring.length }, this._ring.stats));
+            this.port.postMessage(Object.assign({ queued: this._ring.length, target: this._ring.target }, this._ring.stats));
         }
         return true;
     }

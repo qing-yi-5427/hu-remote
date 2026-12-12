@@ -16,8 +16,8 @@ import { parseMessage1, generateSecrets, buildOffer, parseAnswer, splitKeyBlock,
 import { createContext } from './srtp.js';
 import { NativeMedia, NATIVE_MEDIA, readPlainRtp } from './native-media.js';
 import { VideoAssembler } from './rtp-video.js';
-import { receiverReport, pictureAck, rateControl, fullIntraRequest } from './feedback.js';
-import { extendSeq } from './seq.js';
+import { receptionReport, pictureAck, rateControl, fullIntraRequest } from './feedback.js';
+import { Reception } from './seq.js';
 import { PAYLOAD_TYPE_HEVC, PAYLOAD_TYPE_H264 } from './offer-template.js';
 
 // WebSocket subprotocol a relay's media endpoint answers to.
@@ -74,20 +74,10 @@ function isRtcp(packet) {
     return packet.length > 1 && packet[1] >= 192 && packet[1] <= 223;
 }
 
-// Highest sequence number seen on one RTP stream, extended past 16 bits.
-class SeqTracker {
-    constructor() {
-        this.highest = null;
-    }
-
-    update(seq) {
-        if (this.highest === null) {
-            this.highest = seq;
-            return;
-        }
-        this.highest = Math.max(this.highest, extendSeq(this.highest, seq));
-    }
-}
+// The Mac's video timestamps advance by 400 ticks at 60 Hz. Audio is
+// 480 samples per 10 ms. Both clocks restart on a new media offer.
+const VIDEO_TICKS_PER_MS = 24;
+const AUDIO_TICKS_PER_MS = 48;
 
 export class HpSession {
     /*
@@ -103,7 +93,7 @@ export class HpSession {
      * feedback:        { reports, acks, rateControl, fullIntra } — which RTCP to send
      * endpoint:        how the viewer describes itself in the offer
      * requestedStripes: 4 (default), or 1 for a single H.264 stream
-     * allowStripeFallback: use one four-stripe offer if the Windows virtual screen cannot start with one
+     * allowStripeFallback: try the other AVC layout once on a Windows virtual screen
      */
     constructor({ mediaUrl, sendOffer, holdOffer, createSink, createAudio, audioMuted, onState,
                   onResize, geometryAwaitingPicture, feedback, endpoint, videoCodecs = ['hevc'], requestedStripes = 4,
@@ -174,12 +164,10 @@ export class HpSession {
         this._timers = new Set();
         this._intervals = new Set();
         this._sendChain = [Promise.resolve(), Promise.resolve()];
-        this._audioSeq = new SeqTracker();
-        this._videoSeq = new SeqTracker();
+        this._resetReception();
         this._lastVideoPacketAt = null;
         this._lastPictureAt = null;              // when a picture last completed
         this._lastMediaAt = null;                // last packet of either stream that verified
-        this._lastSenderReport = [null, null];   // per channel: { middle, at }
         this._decrypting = 0;                    // packets handed to SRTP and not back yet
         this._overloadedSince = null;
         this._pendingOutputSince = null;
@@ -404,11 +392,11 @@ export class HpSession {
             return;
         }
         if (!this._switchAutoHevc(reason)) {
-            if (!this._canFallbackToFourStripes()) {
+            if (!this._canRetryStripes()) {
                 this._fail(reason, detail);
                 return;
             }
-            this._useFourStripes();
+            this._retryStripeCount();
         }
         this._answering = false;
         this._early = null;
@@ -549,8 +537,8 @@ export class HpSession {
         });
     }
 
-    _canFallbackToFourStripes() {
-        return this._allowStripeFallback && this._requestedStripes === 1 && !this._startupRetryUsed;
+    _canRetryStripes() {
+        return this._allowStripeFallback && this._videoCodecs[0] === 'h264' && !this._startupRetryUsed;
     }
 
     _switchAutoHevc(reason, detail) {
@@ -564,10 +552,10 @@ export class HpSession {
         return true;
     }
 
-    _useFourStripes() {
-        this._requestedStripes = 4;
+    _retryStripeCount() {
+        this._requestedStripes = this._requestedStripes === 1 ? 4 : 1;
         this._startupRetryUsed = true;
-        this._log('startup: trying four H.264 stripes on the same session');
+        this._log('startup: retrying H.264 with ' + this._requestedStripes + ' stripe(s)');
     }
 
     _retrySharedHevc(reason, detail) {
@@ -584,7 +572,7 @@ export class HpSession {
         if (!shared) {
             if (this._startupRetryUsed) return false;
             if (this._autoHevcFallback) this._switchAutoHevc('no-picture');
-            else if (this._canFallbackToFourStripes()) this._useFourStripes();
+            else if (this._canRetryStripes()) this._retryStripeCount();
             else {
                 const { packets, ignored, malformed, duplicates } = this._assembler.stats;
                 if (packets <= ignored + malformed + duplicates) return false;
@@ -604,7 +592,7 @@ export class HpSession {
             this._streamingFail(reason === 'presentation' ? reason : 'decoder', detail);
             return;
         }
-        if ((reason === 'presentation' || this._autoHevcFallback || this._canFallbackToFourStripes()) && this.state === 'waiting') {
+        if ((reason === 'presentation' || this._autoHevcFallback || this._canRetryStripes()) && this.state === 'waiting') {
             if (this.reoffering()) return;
             if (this._visibility?.hidden) {
                 this._watchPresentation(0, () => this._startupVideoFailed(reason, detail));
@@ -749,6 +737,7 @@ export class HpSession {
             },
             onStall: ({expectedDon, buffered}) => {
                 if (this._sink === getSink()) {
+                    this.stats.assemblyStalls = (this.stats.assemblyStalls || 0) + 1;
                     onStall('waiting for picture ' + expectedDon, expectedDon !== null && buffered > 0);
                 }
             },
@@ -832,9 +821,7 @@ export class HpSession {
         // The old sink is kept until the new picture shows; hold it where
         // teardown can find it, so a close() in that window frees it too.
         this._resizeOldSink = (oldSink && oldSink !== sink) ? oldSink : null;
-        this._audioSeq = new SeqTracker();
-        this._videoSeq = new SeqTracker();
-        this._lastSenderReport = [null, null];
+        this._resetReception();
         // The new stream starts now: give the silence watchdogs a fresh
         // window so the gap of the mode switch does not trip them.
         this._lastMediaAt = this._now();
@@ -974,12 +961,30 @@ export class HpSession {
         }
     }
 
+    _resetReception() {
+        this._audioSeq = new Reception(AUDIO_TICKS_PER_MS);
+        this._videoSeq = [];
+        this._sampleAt = this._now();
+        this._lastSample = {};
+        this.stats.network = this.stats.pipeline = undefined;
+    }
+
+    _stripeReception(index) {
+        return this._videoSeq[index] ??= new Reception(VIDEO_TICKS_PER_MS);
+    }
+
     _onPlainRtcp(channel, plain, now) {
         this.stats.rtcpPackets++;
         // Sender report: remember its NTP time for our next report.
         if (plain[1] === 200 && plain.length >= 16) {
             const middle = ((plain[10] << 24) | (plain[11] << 16) | (plain[12] << 8) | plain[13]) >>> 0;
-            this._lastSenderReport[channel] = { middle, at: now };
+            const ssrc = new DataView(plain.buffer, plain.byteOffset).getUint32(4);
+            if (channel === CHANNEL_AUDIO) {
+                if (ssrc === this._answer.audio.ssrc) this._audioSeq.senderReport = {middle, at:now};
+            } else {
+                const index = (ssrc - this.video.ssrc) >>> 0;
+                if (index < this.video.stripes) this._stripeReception(index).senderReport = {middle, at:now};
+            }
         }
     }
 
@@ -990,7 +995,7 @@ export class HpSession {
         if (channel === CHANNEL_AUDIO) {
             this.stats.audioPackets++;
             this.stats.audioBytes += rtp.payload.length;
-            this._audioSeq.update(rtp.seq);
+            if (rtp.ssrc === this._answer.audio.ssrc) this._audioSeq.update(rtp, now);
             if (this._audio) this._audio.push(rtp);
             return;
         }
@@ -1007,7 +1012,8 @@ export class HpSession {
         this.video.codec = codec;
         this._assembler.codec = codec;
         this._lastVideoPacketAt = now;
-        if (rtp.ssrc === this._answer.video.ssrc) this._videoSeq.update(rtp.seq);
+        const stream = this._stripeReception((rtp.ssrc - this.video.ssrc) >>> 0);
+        if (stream.update(rtp, now)) this._sink?.guardSparse?.();
         this._assembler.push(rtp, now);
     }
 
@@ -1093,6 +1099,8 @@ export class HpSession {
             a: this.stats.pictures & 0xffff,
             b: sinceLast,
             c: this.stats.videoPackets,
+            // RCTL.d has no verified bitrate semantics. Report measured
+            // loss and jitter in the standard RTCP blocks, not this field.
             d: IDLE_BANDWIDTH_KBIT,
         }));
     }
@@ -1121,20 +1129,37 @@ export class HpSession {
     }
 
     _sendReports() {
-        if (!this._feedback.reports) return;
         const now = this._now();
-        const report = (channel, ssrc, sourceSsrc, tracker) => {
-            if (tracker.highest === null) return;
-            const sr = this._lastSenderReport[channel];
-            this._sendRtcp(channel, receiverReport({
-                ssrc,
-                sourceSsrc,
-                highestSeq: tracker.highest,
-                lsr: sr ? sr.middle : 0,
-                dlsr: sr ? Math.round((now - sr.at) * 65.536) : 0,
-            }));
+        const sample = (channel, ssrc, base, streams) => {
+            const blocks = [], stats = [];
+            streams.forEach((stream, index) => {
+                const report = stream.report(now);
+                if (!report) return;
+                stats.push({index, ...report.stats});
+                blocks.push({...report, sourceSsrc: (base + index) >>> 0});
+            });
+            if (this._feedback.reports && blocks.length) this._sendRtcp(channel, receptionReport(ssrc, blocks));
+            return stats;
         };
-        report(CHANNEL_AUDIO, this._secrets.audioSsrc, this._answer.audio.ssrc, this._audioSeq);
-        report(CHANNEL_VIDEO, this._secrets.videoSsrc, this._answer.video.ssrc, this._videoSeq);
+        this.stats.network = {
+            audio: sample(CHANNEL_AUDIO, this._secrets.audioSsrc, this._answer.audio.ssrc, [this._audioSeq])[0],
+            video: sample(CHANNEL_VIDEO, this._secrets.videoSsrc, this._answer.video.ssrc, this._videoSeq),
+        };
+        // One bounded interval snapshot per stream generation. A picture is
+        // one coded stripe, whereas a commit updates the whole presentation.
+        const a = this._assembler?.stats, s = this._sink?.stats;
+        const counters = {
+            packets:a?.packets, malformed:a?.malformed, assembled:a?.pictures, beforeKey:a?.discarded,
+            resyncDrops:a?.skipped, waitingForIdr:s?.waitingForIdr, submitted:s?.submitted,
+            decoded:s?.decoded, dropped:s?.dropped, commits:s?.commits,
+        };
+        const interval = {ms:Math.round(now - this._sampleAt), buffered:this._assembler?.diag.buffered,
+            backlog:this._sink?.backlog || 0, awaitingIdr:!!this._sink?.awaitingAvcIdr};
+        for (const [key, total] of Object.entries(counters)) {
+            interval[key] = (total ?? 0) - (this._lastSample[key] ?? 0);
+        }
+        this.stats.pipeline = interval;
+        this._sampleAt = now;
+        this._lastSample = counters;
     }
 }

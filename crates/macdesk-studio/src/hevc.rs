@@ -48,6 +48,9 @@ const MAX_PENDING: usize = 64;
 // Matches the browser's four sent-but-unparsed HEVC access units. Shared
 // and raw-picture transports retain their one-command, immediate path.
 const NATIVE_DECODE_BATCH: usize = 4;
+// The worker is dedicated to this decoder. Let it sleep instead of
+// busy-waiting on CUDA when the driver needs to synchronize a surface.
+const CU_CTX_SCHED_BLOCKING_SYNC: c_uint = 0x04;
 const MAX_TIMESTAMP: f64 = (1_u64 << 53) as f64 - 1.0;
 const OUTPUT_HEADER: usize = 16;
 const SURFACES: usize = MAX_NUM_REGISTERED_DECODE_SURFACES as usize;
@@ -147,7 +150,9 @@ impl Context {
                     continue;
                 }
                 let mut handle = ptr::null_mut();
-                if (driver.create_context)(&mut handle, 0, device) != CUresult::CUDA_SUCCESS {
+                if (driver.create_context)(&mut handle, CU_CTX_SCHED_BLOCKING_SYNC, device)
+                    != CUresult::CUDA_SUCCESS
+                {
                     continue;
                 }
                 let context = Self {

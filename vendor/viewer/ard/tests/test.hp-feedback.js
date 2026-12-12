@@ -7,7 +7,7 @@
 import { describe, it } from 'node:test';
 import { deepStrictEqual, strictEqual, ok } from 'node:assert';
 
-import { receiverReport, pictureAck, rateControl, fullIntraRequest } from '../hp/feedback.js';
+import { receiverReport, receptionReport, pictureAck, rateControl, fullIntraRequest } from '../hp/feedback.js';
 
 // Helper: hex string → Uint8Array
 function hex(s) {
@@ -226,4 +226,19 @@ describe('rateControl', () => {
         const out = rateControl({ ssrc: 1.5, a: 17.9, b: 49.99, c: 130.2, d: 59999.5 });
         deepStrictEqual(out, rateControl({ ssrc: 1, a: 17, b: 49, c: 130, d: 59999 }));
     });
+});
+
+it('sends separate substream statistics under a single receiver SSRC and SDES', () => {
+    const blocks = [0, 1, 2, 3].map(i => ({sourceSsrc:SOURCE+i, highestSeq:70000+i, jitter:i+2,
+        fractionLost:2*i, cumulativeLost:i, lsr:i+100, dlsr:123+i}));
+    const report = receptionReport(SSRC, blocks);
+    deepStrictEqual(packetTypes(report), [201, 202]);
+    strictEqual(report.length, 116);
+    strictEqual(report[0], 0x84);
+    strictEqual(u32(report,4), SSRC);
+    for (const [i, block] of blocks.entries()) {
+        const single = receiverReport({ssrc:SSRC, ...block});
+        deepStrictEqual(report.subarray(8+24*i,32+24*i), single.subarray(8,32));
+    }
+    deepStrictEqual(receptionReport(SSRC, blocks.slice(0,1)), receiverReport({ssrc:SSRC,...blocks[0]}));
 });

@@ -7,7 +7,7 @@
 import { describe, it } from 'node:test';
 import { strictEqual } from 'node:assert';
 
-import { seqDelta, extendSeq } from '../hp/seq.js';
+import { seqDelta, extendSeq, Reception } from '../hp/seq.js';
 
 describe('Wrapping counters', () => {
     it('measures the shorter way round', () => {
@@ -46,5 +46,42 @@ describe('Wrapping counters', () => {
 
     it('goes below zero for a value before the first one seen', () => {
         strictEqual(extendSeq(2, 65535), -1);
+    });
+});
+
+describe('RTP receiver statistics', () => {
+    it('unwraps both clocks and credits a late packet only once', () => {
+        const stream = new Reception(24);
+        strictEqual(stream.report(0), null);
+        strictEqual(stream.update({seq:65534, timestamp:0xffffff00}, 0), false);
+        strictEqual(stream.update({seq:0, timestamp:224}, 20), true);
+        const first = stream.report(20);
+        strictEqual(first.highestSeq, 65536);
+        strictEqual(first.fractionLost, 85);
+        strictEqual(first.cumulativeLost, 1);
+        strictEqual(first.jitter, 0);
+        strictEqual(stream.update({seq:65535, timestamp:0xffffff00}, 30), true);
+        stream.update({seq:65535, timestamp:0xffffff00}, 31);
+        const next = stream.report(50);
+        strictEqual(next.stats.reordered, 1);
+        strictEqual(next.stats.duplicates, 1);
+        strictEqual(next.stats.received, 1);
+        strictEqual(next.jitter, 45);
+        strictEqual(next.cumulativeLost, 0);
+        strictEqual(next.fractionLost, 0);
+    });
+
+    it('bounds history and excludes packets preceding the first observation', () => {
+        const stream = new Reception(48);
+        for (let n = 5; n < 70005; ++n) stream.update({seq:n & 65535, timestamp:n*480}, n*10);
+        stream.update({seq:500}, 700050);
+        stream.update({seq:70004 & 65535}, 700051);
+        const report = stream.report(700060);
+        strictEqual(report.cumulativeLost, 0);
+        strictEqual(report.highestSeq, 70004);
+        strictEqual(report.stats.received, 70000);
+        strictEqual(report.stats.duplicates, 1);
+        strictEqual(report.stats.expired, 1);
+        strictEqual(report.stats.jitterMs, 0);
     });
 });

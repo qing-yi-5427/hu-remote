@@ -15,11 +15,12 @@ export class PcmRing {
      * target:   reserve to build before playing, and to fall back to
      * limit:    more than this queued means the delay has grown; drop to target
      */
-    constructor({ capacity = 24000, target = 3840, limit = 12000 } = {}) {
+    constructor({ capacity = 24000, target = 2880, limit = 12000, maxTarget = target } = {}) {
         this._left = new Float32Array(capacity);
         this._right = new Float32Array(capacity);
         this._capacity = capacity;
-        this._target = target;
+        this._initialTarget = this._target = target;
+        this._maxTarget = Math.max(target, Math.min(maxTarget, capacity, limit));
         this._limit = limit;
         this._read = 0;
         this._length = 0;
@@ -29,6 +30,14 @@ export class PcmRing {
 
     get length() {
         return this._length;
+    }
+
+    get target() { return this._target; }
+
+    reset() {
+        this._length = this._read = 0;
+        this._playing = false;
+        this._target = this._initialTarget;
     }
 
     // Append one block of stereo samples.
@@ -70,6 +79,9 @@ export class PcmRing {
         if (!this._playing && this._length >= this._target) this._playing = true;
         if (this._playing && this._length < n) {
             this._playing = false;
+            // Two more AAC-ELD packets on the next refill. Never discard
+            // samples to shorten live audio or grow the delay unboundedly.
+            this._target = Math.min(this._maxTarget, this._target + 960);
             this.stats.underruns++;
         }
         if (!this._playing) {

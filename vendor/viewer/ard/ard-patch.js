@@ -2060,16 +2060,21 @@ RFB.prototype._ardHpStart = function () {
     if (!holdOffer && !this._ardEncryptionEnabled) {
         Log.Warn("ARD HP: this connection is not encrypted, so the media keys are not either");
     }
-    const singleStripe = this._mirraWindowsViewer && this.ardOnVirtualDisplay() &&
+    const windowsAvc = this._mirraWindowsViewer && this.ardOnVirtualDisplay() &&
         this._ardHpVirtualDisplay !== false && this._ardVideoCodecs?.includes('h264');
+    // At 4K one AVC stream can be source-limited even with an empty
+    // decoder queue. Smaller desktops keep the cheaper single-picture path.
+    const mode = windowsAvc && this._ardHpRequestedDisplay &&
+        virtualDisplayFor(this._ardHpRequestedDisplay).modes[0];
+    const largeAvc = mode && mode.pixelWidth * mode.pixelHeight >= 3840 * 2000;
     const allowNativePresentation = this._mirraWindowsViewer;
     this._ardHp = new HpSession({
         mediaUrl: this._ardHpMediaUrl,
         holdOffer,
         feedback: this._ardHpFeedback,
         videoCodecs: this._ardVideoCodecs,
-        requestedStripes: singleStripe ? 1 : 4,
-        allowStripeFallback: !!singleStripe,
+        requestedStripes: windowsAvc && !largeAvc ? 1 : 4,
+        allowStripeFallback: !!windowsAvc,
         autoHevcFallback: !!this._ardAutoHevcFallback,
         captureWithoutCursor: () => this._ardHpWantsLocalCursor(),
         captureOnVirtualDisplay: () => this._ardHpCursorOfferIsVirtual(),
@@ -2083,7 +2088,7 @@ RFB.prototype._ardHpStart = function () {
         endpoint: this._ardHpEndpoint,
         sendOffer: bytes => {
             if (this._ardHp?.state === 'offering' && this._ardHp._requestedStripes === 1 &&
-                (singleStripe || this._ardAutoHevcFallback)) this._ardHpSingleStripeStartup = true;
+                (windowsAvc || this._ardAutoHevcFallback)) this._ardHpSingleStripeStartup = true;
             RFB.messages.ardMediaStreamNegotiation(this._sock, bytes);
         },
         createSink: opts => {

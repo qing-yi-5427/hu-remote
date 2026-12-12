@@ -54,6 +54,25 @@ export function receiverReport({
     return out;
 }
 
+// One compound RR/SDES per channel, including the active video stripes
+// in a single report. Keep the existing single-block wire format.
+export function receptionReport(ssrc, blocks) {
+    if (!blocks.length || blocks.length > 4) throw new RangeError('invalid RTP stream count');
+    if (blocks.length === 1) return receiverReport({ssrc, ...blocks[0]});
+    const report = new Uint8Array(20 + blocks.length * 24);
+    const view = new DataView(report.buffer);
+    report[0] = 0x80 | blocks.length;
+    report[1] = 201;
+    view.setUint16(2, 1 + blocks.length * 6);
+    view.setUint32(4, ssrc);
+    blocks.forEach((block, index) => {
+        const single = receiverReport({ssrc, ...block});
+        report.set(single.subarray(8, 32), 8 + index * 24);
+        if (index === 0) report.set(single.subarray(32), report.length - 12);
+    });
+    return report;
+}
+
 /**
  * Picture acknowledgement: an APP packet naming the decoding order number
  * of a picture that was received. 16 bytes.

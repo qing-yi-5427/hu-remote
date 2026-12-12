@@ -1668,3 +1668,114 @@ it('qualifies Windows hardware HEVC for Auto with one native probe and a tiny pl
         strictEqual(hardware.mock.callCount(),6);
     } finally { await VideoSink.supportedCodecs({allowNativeHevc:false}); }
 });
+
+function trainFullCaptures(q) {
+    for (let source = 1; source <= 6; ++source) {
+        for (let stripe = 0; stripe < 4; ++stripe) q.paint(source,stripe);
+        q.accept();
+        q.wait(16);
+    }
+}
+
+it('shortens a stable native multi-region tail after checking all submitted stripes', t => {
+    const q = nativeSparseFixture(t);
+    try {
+        trainFullCaptures(q);
+        q.paint(7,2);
+        q.wait(5);
+        q.paint(7,3);
+        q.wait(10);
+        strictEqual(q.batches.at(-1).source, 6);
+        q.wait(1);
+        deepStrictEqual(q.batches.at(-1).stripes,[2,3]);
+        strictEqual(q.sink.stats.adaptiveWaits,1);
+        q.accept();
+        q.wait(50);
+        q.paint(8,0);
+        q.wait(8);
+        strictEqual(q.batches.at(-1).source, 8);
+    } finally { q.sink.close(); }
+});
+
+it('reserves the next check before the previous ACK but never overtakes it', t => {
+    const q = nativeSparseFixture(t);
+    try {
+        trainFullCaptures(q);
+        q.paint(7,0);
+        q.wait(9);
+        q.paint(8,1);
+        strictEqual(q.batches.at(-1).source,7);
+        q.wait(16);
+        strictEqual(q.batches.at(-1).source,7);
+        q.accept();
+        q.wait(20);
+        strictEqual(q.batches.at(-1).source,8);
+        q.accept();
+        q.paint(9,2);
+        q.wait(5);
+        q.paint(10,1);
+        q.accept();
+        q.wait(16);
+        strictEqual(q.batches.at(-1).source,10);
+    } finally { q.sink.close(); }
+});
+
+it('reverts to the original deadline on assembler debt, packet gaps or a late stripe', t => {
+    let future = true;
+    const q = nativeSparseFixture(t, (_, strict) => future && strict);
+    try {
+        trainFullCaptures(q);
+        q.paint(7,0);
+        q.wait(16);
+        strictEqual(q.batches.at(-1).source,6);
+        future = false;
+        q.wait(20);
+        q.accept();
+        q.wait(10);
+        q.paint(8,0);
+        q.sink.guardSparse();
+        q.wait(8);
+        strictEqual(q.batches.at(-1).source,7);
+        q.wait(4);
+        q.accept();
+        q.paint(9,2);
+        q.wait(15);
+        q.paint(9,3);
+        q.wait(1);
+        strictEqual(q.batches.at(-1).source,8);
+        q.wait(20);
+        deepStrictEqual(q.batches.at(-1).stripes,[2,3]);
+    } finally { q.sink.close(); }
+});
+
+it('stops polling a fitted native picture each refresh and wakes immediately on a commit', t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    let callbacks = 0;
+    const {sink} = raster(t,4,8,1,{requestAnimationFrame:() => ++callbacks},
+        {view:() => ({x:0,y:0,w:4,h:8,fbWidth:4,fbHeight:8,scale:1})});
+    sink._decoder = {nativePresentation:true, holdGpu(){}, close(){}};
+    sink._fullShown = sink._painted = true;
+    sink._watch();
+    t.mock.timers.tick(100);
+    strictEqual(callbacks,1);
+    sink._picturePresented(0,true,[0]);
+    strictEqual(callbacks,2);
+    sink._watch();
+    strictEqual(sink.stats.paintedRefreshes,1);
+    sink.close();
+    t.mock.timers.tick(200);
+    strictEqual(callbacks,2);
+});
+
+it('allocates canvas output only when used and releases it after a held picture closes', t => {
+    const {sink,enqueue} = raster(t,4,8,1);
+    strictEqual(sink._ctx,null);
+    enqueue(0,0,0);
+    sink._paint(decoded(0,4,0,8,8));
+    strictEqual(!!sink._ctx,true);
+    sink.holdPicture();
+    deepStrictEqual([sink._canvas.width,sink._canvas.height],[4,8]);
+    sink.close();
+    deepStrictEqual([sink._canvas.width,sink._canvas.height],[0,0]);
+    strictEqual(sink._ctx,null);
+});

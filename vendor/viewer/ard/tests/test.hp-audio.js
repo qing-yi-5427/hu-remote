@@ -244,3 +244,39 @@ describe('AAC-ELD decoder (WebAssembly)', () => {
         deepStrictEqual(await decoder.decode([SILENT_FRAME.slice()]), []);
     });
 });
+
+it('starts at 60 ms, adds reserve only on real underruns and resets on a new stream', () => {
+    const ring = new PcmRing({maxTarget:4800});
+    const pcm = new Float32Array(480).fill(.2), out = new Float32Array(480);
+    for (const reserve of [2880,3840,4800,4800]) {
+        strictEqual(ring.target,reserve);
+        for (let n=0; n<reserve; n+=480) {
+            strictEqual(ring.read(out,out),false);
+            ring.write(pcm,pcm);
+        }
+        while (ring.length) strictEqual(ring.read(out,out),true);
+        strictEqual(ring.read(out,out),false);
+    }
+    strictEqual(ring.stats.underruns,4);
+    ring.write(pcm,pcm);
+    ring.reset();
+    strictEqual(ring.target,2880);
+    strictEqual(ring.length,0);
+    strictEqual(ring.read(out,out),false);
+    strictEqual(out[0],0);
+});
+
+it('clears queued worklet audio when a resize replaces the stream', async () => {
+    const played = [];
+    const decoder = {async decode(units){return units.map(data=>({left:data,right:data}));},close(){}};
+    const pipeline = new AudioPipeline(decoder, {push(data){played.push(data[0]);},
+        resetStream(){played.length=0;}, close(){}});
+    pipeline.push(packet(2));
+    await new Promise(resolve => setImmediate(resolve));
+    pipeline.push(packet(3));
+    pipeline.resetStream();
+    pipeline.push(packet(80));
+    await new Promise(resolve => setImmediate(resolve));
+    deepStrictEqual(played,[80]);
+    pipeline.close();
+});

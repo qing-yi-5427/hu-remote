@@ -770,3 +770,16 @@ for (const action of ['wake', 'disconnect', 'stay asleep']) {
         strictEqual(h.rfb._rfbConnectionState, action === 'wake' ? 'connected' : 'disconnecting');
     });
 }
+
+for (const [width,height,scale,stripes] of [[3840,2160,1,4],[1920,1080,2,4],[2560,1440,1,1]]) {
+    it('selects the initial Windows AVC layout from backing pixels at '+width+'x'+height+'@'+scale, t => {
+        t.mock.method(HpSession.prototype, 'start', () => {});
+        const h = wireClient(t, {highPerformance:true});
+        delete h.rfb._ardHpStart;
+        Object.assign(h.rfb, {_mirraWindowsViewer:true, _ardHpVirtualDisplay:true,
+            _ardHpDisplay:{width,height,scale}, _ardVideoCodecs:['h264'], _ardHpAudio:false});
+        h.receive(serverInit(0,true));
+        strictEqual(h.rfb._ardHp._requestedStripes,stripes);
+        strictEqual(h.rfb._ardHp._allowStripeFallback,true);
+    });
+}

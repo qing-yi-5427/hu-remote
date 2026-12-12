@@ -69,6 +69,24 @@ export class AudioSink {
         return !!this._context && this._context.state === 'running';
     }
 
+    resetStream() {
+        this.buffer = null;
+        this._node?.port.postMessage({reset:true});
+    }
+
+    get playbackStats() {
+        const report = this.buffer;
+        if (!report || !this._context) return undefined;
+        const ms = samples => Math.round(samples * 1000 / AUDIO_SAMPLE_RATE);
+        return {
+            queuedMs: ms(report.queued), targetMs: ms(report.target),
+            underruns: report.underruns, droppedSamples: report.dropped,
+            baseLatencyMs: Math.round(this._context.baseLatency * 1000),
+            outputLatencyMs: Number.isFinite(this._context.outputLatency) ?
+                Math.round(this._context.outputLatency * 1000) : undefined,
+        };
+    }
+
     // One block of stereo samples. The arrays are handed over, not copied.
     push(left, right) {
         if (!this._node) return;

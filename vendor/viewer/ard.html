@@ -394,7 +394,11 @@
         // { streamingSince }, null once it has failed or was not asked for
         let ardHpAttempt = null;
         const ardHpEarlyMs = 60000;
-        const ardCodecProbe = VideoSink.codecCapabilities().then(({codecs, preferNativeHevc}) => {
+        // The Windows launcher pins an explicit H.264 choice for this
+        // session. Avoid launching a CUDA probe process for an unused codec.
+        const forcedWindowsAvc = !!mirraHost && ardCodecChoice === 'h264' &&
+            getParamCI('ardSessionType')?.toLowerCase() === 'highperf';
+        const ardCodecProbe = VideoSink.codecCapabilities({allowNativeHevc:!forcedWindowsAvc}).then(({codecs, preferNativeHevc}) => {
             ardAvailableCodecs = codecs;
             ardPreferNativeHevc = preferNativeHevc;
             if (!codecs.length) Log.Info('ARD: this browser cannot decode High Performance video');

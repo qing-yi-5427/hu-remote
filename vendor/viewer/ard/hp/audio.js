@@ -67,6 +67,7 @@ export class AudioPipeline {
     resetStream() {
         if (this._closed) return;
         this._reorder.reset();
+        this._sink.resetStream?.();
         this._queue = [];
         this._epoch++;   // discard a batch already in the decoder
     }

@@ -502,6 +502,45 @@ describe('High Performance session', () => {
         deepStrictEqual(states, ['offering', 'failed:no-answer']);
     });
 
+    it('falls back from four AVC stripes to one exactly once on an unanswered offer', async () => {
+        create({...compatibleSingle, requestedStripes:4});
+        ws.open();
+        session.handleMessage1(message1());
+        await until(() => offers.length === 1, 'four AVC stripes');
+        deepStrictEqual(await offeredVideo(offers[0]), {stripes:4,codecs:[123]});
+        mock.timers.tick(5000);
+        await until(() => offers.length === 2, 'single AVC retry');
+        deepStrictEqual(await offeredVideo(offers[1]), {stripes:1,codecs:[123]});
+        mock.timers.tick(5000);
+        deepStrictEqual(states, ['offering','failed:no-answer']);
+        strictEqual(offers.length, 2);
+    });
+
+    it('keeps diagnostics independent by stripe even when network feedback is off', async () => {
+        await negotiate({feedback:{reports:false,acks:false,rateControl:false}});
+        const push = (stripe,seq) => session._onPlainRtp(CHANNEL_VIDEO,{
+            ssrc:SERVER_VIDEO_SSRC + stripe, seq, payloadType:100, timestamp:seq*400,
+            payload:Uint8Array.of(0), extension:new Uint8Array(8),
+        });
+        let guards = 0;
+        sinks[0].guardSparse = () => { guards++; };
+        push(0,65535); push(1,10); push(0,0); push(1,12); push(2,9); push(5,12);
+        mock.timers.tick(1000);
+        deepStrictEqual(session.stats.network.video.map(s=>[s.index,s.received,s.missing]),[[0,2,0],[1,2,1],[2,1,0]]);
+        strictEqual(guards,1);
+        strictEqual(session.stats.pipeline.packets,5);
+        strictEqual(session.stats.pipeline.ms,1000);
+        push(1,11);
+        mock.timers.tick(1000);
+        strictEqual(session.stats.pipeline.packets,1);
+        strictEqual(session.stats.network.video[1].reordered,1);
+        strictEqual(session.stats.network.video[1].missing,0);
+        strictEqual(ws.sent.length,0);
+        session._resetReception();
+        strictEqual(session.stats.pipeline,undefined);
+        strictEqual(session.stats.network,undefined);
+    });
+
     it('retries a rejected one-stripe offer once on the existing media channel', async () => {
         create({ ...compatibleSingle, holdOffer: true });
         ws.open();

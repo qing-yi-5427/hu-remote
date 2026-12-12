@@ -407,10 +407,17 @@ export function installWindowsUi(UI, observe, studioText) {
                     stripeSets:hp?._sink?.stats?.stripeSets||0,paintedRefreshes:hp?._sink?.stats?.paintedRefreshes||0};
                 const stats = hp?._sink?.stats, transport = hp?._sink?._decoder?.transportStats;
                 summary.renderer = stats?.renderer;
+                summary.stripes = hp?.video?.stripes;
+                summary.pipeline = hp?.stats?.pipeline;
+                summary.network = hp?.stats?.network;
+                summary.assemblyStalls = hp?.stats?.assemblyStalls || 0;
+                summary.adaptiveWaits = stats?.adaptiveWaits || 0;
+                summary.guardedWaits = stats?.guardedWaits || 0;
                 const audio = hp?._audio;
                 if (audio?.stats) summary.audio = {
                     decodedFrames: audio.stats.frames, concealedFrames: audio.stats.concealed,
                     playbackRunning: !!audio._sink?.running,
+                    playback: audio._sink?.playbackStats,
                 };
                 summary.catchUps = stats?.catchUps || 0;
                 summary.queueMs = transport?.oldestQueuedAgeMs;
