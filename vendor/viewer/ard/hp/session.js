@@ -708,13 +708,14 @@ export class HpSession {
     }
 
     async _streamContexts(secrets) {
+        if (this._nativeMedia) return { native: this._nativeMedia };
         const audio = splitKeyBlock(secrets.audioKeys);
         const video = splitKeyBlock(secrets.videoKeys);
         const open = ({ key, salt }) => createContext(key, salt);
         const [audioIn, audioOut, videoIn, videoOut] = await Promise.all([
-            this._nativeMedia ? null : open(audio.fromServer),
+            open(audio.fromServer),
             open(audio.toServer),
-            this._nativeMedia ? null : open(video.fromServer),
+            open(video.fromServer),
             open(video.toServer),
         ]);
         return { audioIn, audioOut, videoIn, videoOut };
@@ -1017,11 +1018,15 @@ export class HpSession {
         this._assembler.push(rtp, now);
     }
 
+    noteInput() {
+        if (this.state === 'streaming' && !this.reoffering()) this._sink?.noteInput?.();
+    }
+
     _onPicture(picture) {
         this.stats.pictures++;
         this._lastPictureAt = this._now();
         if (picture.key) this.stats.keyPictures++;
-        if (this._sink) this._sink.push(picture);
+        if (this._sink) this._sink.push(picture, true);
         if (this.state === 'waiting' && !this._startupRetryUsed && !this.reoffering()) {
             // Give the same stream a chance to deliver an independent AVC
             // picture before spending the only startup re-offer.
@@ -1044,6 +1049,15 @@ export class HpSession {
     // the SRTCP index on the wire never goes backwards.
     _sendRtcp(channel, plain) {
         const media = this._ctx;
+        if (media?.native) {
+            if (media.native !== this._nativeMedia || !this._wsOpen) return;
+            try {
+                if (media.native.feedback(channel, plain)) this.stats.sent++;
+            } catch {
+                // The existing socket close handler owns teardown or retry.
+            }
+            return;
+        }
         const ctx = channel === CHANNEL_VIDEO ? media.videoOut : media.audioOut;
         this._sendChain[channel] = this._sendChain[channel].then(async () => {
             if (this._ctx !== media || !this._ws || !this._wsOpen) return;

@@ -621,6 +621,8 @@ async fn relay_media(
     let relay = async {
         let mut ports = [5900u16, 5901];
         let mut srtp = MediaReceiver::default();
+        let mut feedback = [0; srtp::FEEDBACK_CAPACITY];
+        let mut batch = BytesMut::new();
         loop {
             tokio::select! {
                 biased;
@@ -633,7 +635,12 @@ async fn relay_media(
                                 for i in 0..2 { udp[i].send_to(&[], (mac, ports[i])).await?; }
                             }
                         }
-                        Some(Ok(Message::Binary(b))) if b.len() > 1 && b[0] < 2 => {
+                        Some(Ok(Message::Binary(b))) if native && b.first() == Some(&srtp::FEEDBACK) => {
+                            let (channel, length) = srtp.feedback(&b, &mut feedback)
+                                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid media feedback"))?;
+                            udp[channel].send_to(&feedback[..length], (mac, ports[channel])).await?;
+                        }
+                        Some(Ok(Message::Binary(b))) if !native && b.len() > 1 && b[0] < 2 => {
                             let channel = b[0] as usize;
                             udp[channel].send_to(&b[1..], (mac, ports[channel])).await?;
                         }
@@ -652,7 +659,8 @@ async fn relay_media(
                 }
                 first = packets.recv() => {
                     let Some(first) = first else { break; };
-                    let mut batch = BytesMut::new();
+                    // Reuse the previous split's allocation once the WebSocket
+                    // has flushed it. Never hold a packet to grow a batch.
                     let start=Instant::now();
                     timing.wait_us.fetch_max(start.duration_since(first.0).as_micros() as u64,Ordering::Relaxed);
                     for (_,mut packet) in std::iter::once(first).chain(std::iter::from_fn(|| packets.try_recv().ok())).take(64) {
@@ -667,7 +675,12 @@ async fn relay_media(
                                 batch[1..5].copy_from_slice(&srtp.rejected().to_be_bytes());
                                 sink.feed(Message::Binary(batch.split().freeze())).await.map_err(io::Error::other)?;
                             }
-                            if batch.is_empty() { batch.extend_from_slice(&[srtp::BATCH, 0, 0, 0, 0]); }
+                            if batch.is_empty() {
+                                if !batch.try_reclaim(12 + length) {
+                                    batch = BytesMut::with_capacity((12 + length).max(8192));
+                                }
+                                batch.extend_from_slice(&[srtp::BATCH, 0, 0, 0, 0]);
+                            }
                             batch.extend_from_slice(&epoch.to_be_bytes());
                             batch.extend_from_slice(&[channel]);
                             batch.extend_from_slice(&(length as u16).to_be_bytes());
@@ -676,7 +689,7 @@ async fn relay_media(
                     }
                     if !batch.is_empty() {
                         batch[1..5].copy_from_slice(&srtp.rejected().to_be_bytes());
-                        sink.feed(Message::Binary(batch.freeze())).await.map_err(io::Error::other)?;
+                        sink.feed(Message::Binary(batch.split().freeze())).await.map_err(io::Error::other)?;
                     }
                     sink.flush().await.map_err(io::Error::other)?;
                     timing.batch_us.fetch_max(start.elapsed().as_micros() as u64,Ordering::Relaxed);

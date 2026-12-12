@@ -355,7 +355,7 @@ export class VideoAssembler {
             stats.malformed++;
             return;
         }
-        if (avc) {
+        if (avc && this._params.size) {
             const previous = seq - 1;
             const key = stripe + ':' + previous;
             const params = this._params.get(key);

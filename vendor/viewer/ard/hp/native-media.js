@@ -1,10 +1,11 @@
 // Desktop local relay media framing. All datagrams passed to the viewer by
 // this path have already passed SRTP authentication and replay checks.
-export const NATIVE_MEDIA = 'ard-media-native';
+export const NATIVE_MEDIA = 'ard-media-native-v2';
 const CONFIGURE = 3;
 const READY = 4;
 const BATCH = 5;
 const COMMIT = 6;
+const FEEDBACK = 7;
 const INITIAL_BUFFER = 8 * 1024 * 1024;
 
 export class NativeMedia {
@@ -19,12 +20,14 @@ export class NativeMedia {
     prepare(secrets) {
         if (this._staged) throw new Error('Media key exchange already pending');
         const epoch = ++this._next;
-        const call = new Uint8Array(97);
+        const call = new Uint8Array(189);
         const view = new DataView(call.buffer);
         call[0] = CONFIGURE;
         view.setUint32(1, epoch);
         call.set(secrets.audioKeys.subarray(46, 92), 5);
         call.set(secrets.videoKeys.subarray(46, 92), 51);
+        call.set(secrets.audioKeys.subarray(0, 46), 97);
+        call.set(secrets.videoKeys.subarray(0, 46), 143);
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 this._staged = null;
@@ -35,6 +38,19 @@ export class NativeMedia {
             catch (error) { this.abandon(error); }
             finally { call.fill(0); }
         });
+    }
+
+    // Same ordered loopback socket as the epoch switch. The native relay
+    // authenticates and encrypts the report before sending it to the Mac.
+    feedback(channel, plain) {
+        if (!this._active) return false;
+        const call = new Uint8Array(6 + plain.length);
+        call[0] = FEEDBACK;
+        new DataView(call.buffer).setUint32(1, this._active);
+        call[5] = channel;
+        call.set(plain, 6);
+        this._socket.send(call);
+        return true;
     }
 
     activate(deliver) {

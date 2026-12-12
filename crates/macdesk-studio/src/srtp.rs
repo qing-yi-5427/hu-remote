@@ -1,4 +1,4 @@
-//! Receive-side AES-256-CM/HMAC-SHA1-80 for the encrypted Mac media channels.
+//! AES-256-CM/HMAC-SHA1-80 for incoming Mac media and outgoing RTCP feedback.
 
 use std::collections::HashMap;
 
@@ -9,11 +9,16 @@ use sha1::Sha1;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-pub(crate) const SUBPROTOCOL: &str = "ard-media-native";
+pub(crate) const SUBPROTOCOL: &str = "ard-media-native-v2";
 pub(crate) const CONFIGURE: u8 = 3;
 pub(crate) const READY: u8 = 4;
 pub(crate) const BATCH: u8 = 5;
 pub(crate) const COMMIT: u8 = 6;
+pub(crate) const FEEDBACK: u8 = 7;
+const CONFIG_BYTES: usize = 5 + 4 * MASTER_BYTES;
+// The largest compound report is 116 bytes (four video sources and SDES).
+const MAX_REPORT: usize = 116;
+pub(crate) const FEEDBACK_CAPACITY: usize = MAX_REPORT + 4 + TAG;
 
 const TAG: usize = 10;
 const MASTER_BYTES: usize = 46;
@@ -31,11 +36,12 @@ pub(crate) struct MediaReceiver {
 struct Epoch {
     id: u32,
     channels: [Receiver; 2],
+    feedback: [Feedback; 2],
 }
 
 impl MediaReceiver {
     pub(crate) fn configure(&mut self, message: &[u8]) -> Option<u32> {
-        let bytes: &[u8; 97] = message.try_into().ok()?;
+        let bytes: &[u8; CONFIG_BYTES] = message.try_into().ok()?;
         let epoch = u32::from_be_bytes(bytes[1..5].try_into().ok()?);
         if bytes[0] != CONFIGURE || epoch <= self.greatest_epoch {
             return None;
@@ -44,9 +50,14 @@ impl MediaReceiver {
             let start = 5 + MASTER_BYTES * index;
             Receiver::new(bytes[start..start + MASTER_BYTES].try_into().unwrap())
         });
+        let feedback = std::array::from_fn(|index| {
+            let start = 5 + MASTER_BYTES * (2 + index);
+            Feedback::new(bytes[start..start + MASTER_BYTES].try_into().unwrap())
+        });
         self.staged = Some(Epoch {
             id: epoch,
             channels,
+            feedback,
         });
         self.greatest_epoch = epoch;
         Some(epoch)
@@ -78,8 +89,65 @@ impl MediaReceiver {
         None
     }
 
+    // Native control packets share the same ordered socket as COMMIT.
+    // Do not allow queued feedback to cross a re-offer boundary.
+    pub(crate) fn feedback(
+        &mut self,
+        message: &[u8],
+        out: &mut [u8; FEEDBACK_CAPACITY],
+    ) -> Option<(usize, usize)> {
+        let (&[FEEDBACK, a, b, c, d, channel], plain) = message.split_first_chunk::<6>()? else {
+            return None;
+        };
+        let epoch = self.active.as_mut()?;
+        if u32::from_be_bytes([a, b, c, d]) != epoch.id {
+            return None;
+        }
+        let index = usize::from(channel);
+        let length = epoch.feedback.get_mut(index)?.seal(plain, out)?;
+        Some((index, length))
+    }
+
     pub(crate) fn rejected(&self) -> u32 {
         self.rejected
+    }
+}
+
+struct Feedback {
+    keys: Direction,
+    index: u32,
+}
+
+impl Feedback {
+    fn new(master: &[u8; MASTER_BYTES]) -> Self {
+        let cipher = Aes256::new_from_slice(&master[..32]).unwrap();
+        Self {
+            keys: Direction::new(&cipher, master[32..].try_into().unwrap(), 3),
+            index: 0,
+        }
+    }
+
+    // Each channel uses the same on-wire format and initial index as the
+    // WebCrypto path. Allocate neither a task nor a heap buffer per picture.
+    fn seal(&mut self, plain: &[u8], out: &mut [u8; FEEDBACK_CAPACITY]) -> Option<usize> {
+        let n = plain.len();
+        if !(8..=MAX_REPORT).contains(&n)
+            || !n.is_multiple_of(4)
+            || plain[0] >> 6 != 2
+            || !(192..=223).contains(&plain[1])
+            || self.index >= 0x7fff_ffff
+        {
+            return None;
+        }
+        let ssrc = u32::from_be_bytes(plain[4..8].try_into().ok()?);
+        self.index += 1;
+        out[..n].copy_from_slice(plain);
+        self.keys.apply(ssrc, u64::from(self.index), &mut out[8..n]);
+        out[n..n + 4].copy_from_slice(&(self.index | 0x8000_0000).to_be_bytes());
+        let mut mac = self.keys.auth.clone();
+        mac.update(&out[..n + 4]);
+        out[n + 4..n + 4 + TAG].copy_from_slice(&mac.finalize().into_bytes()[..TAG]);
+        Some(n + 4 + TAG)
     }
 }
 
@@ -381,13 +449,61 @@ mod tests {
     }
 
     #[test]
+    fn feedback_matches_webcrypto_and_respects_channel_epoch_and_exhaustion() {
+        let mut state = MediaReceiver::default();
+        let mut config = [0; CONFIG_BYTES];
+        config[..5].copy_from_slice(&[CONFIGURE, 0, 0, 0, 1]);
+        for chunk in config[97..].as_chunks_mut::<MASTER_BYTES>().0 {
+            chunk.copy_from_slice(&master());
+        }
+        assert_eq!(state.configure(&config[..97]), None);
+        assert_eq!(state.configure(&config), Some(1));
+        let mut msg = vec![FEEDBACK, 0, 0, 0, 1, 1];
+        msg.extend(hex("80c80003deadbeef020406080a0c0e10"));
+        let mut output = [0; FEEDBACK_CAPACITY];
+        assert!(state.feedback(&msg, &mut output).is_none());
+        assert!(state.commit(&[COMMIT, 0, 0, 0, 1]));
+        assert!(state.feedback(&msg[..7], &mut output).is_none());
+        let expected = hex("80c80003deadbeef83e1a77221568c0080000001cace40b95ad36527d55b");
+        for channel in [1, 0] {
+            msg[5] = channel;
+            assert_eq!(
+                state.feedback(&msg, &mut output),
+                Some((usize::from(channel), expected.len()))
+            );
+            assert_eq!(&output[..expected.len()], expected);
+        }
+        msg[5] = 2;
+        assert!(state.feedback(&msg, &mut output).is_none());
+        msg[5] = 1;
+        msg.resize(6 + MAX_REPORT + 4, 0);
+        assert!(state.feedback(&msg, &mut output).is_none());
+        msg.truncate(6 + MAX_REPORT);
+        assert_eq!(
+            state.feedback(&msg, &mut output),
+            Some((1, FEEDBACK_CAPACITY))
+        );
+        assert_eq!(&output[MAX_REPORT..MAX_REPORT + 4], &[128, 0, 0, 2]);
+        state.active.as_mut().unwrap().feedback[1].index = 0x7fff_ffff;
+        assert!(state.feedback(&msg, &mut output).is_none());
+        config[4] = 2;
+        config[97..].fill(9);
+        assert_eq!(state.configure(&config), Some(2));
+        assert!(state.commit(&[COMMIT, 0, 0, 0, 2]));
+        assert!(state.feedback(&msg, &mut output).is_none());
+        msg[4] = 2;
+        assert!(state.feedback(&msg, &mut output).is_some());
+        assert_eq!(&output[MAX_REPORT..MAX_REPORT + 4], &[128, 0, 0, 1]);
+    }
+
+    #[test]
     fn staging_never_replaces_the_current_keys_until_commit() {
         let mut state = MediaReceiver::default();
-        let mut first = [0; 97];
+        let mut first = [0; CONFIG_BYTES];
         first[0] = CONFIGURE;
         first[4] = 1;
         first[5..51].copy_from_slice(&master());
-        let mut second = [4; 97];
+        let mut second = [4; CONFIG_BYTES];
         second[..5].copy_from_slice(&[CONFIGURE, 0, 0, 0, 2]);
         assert_eq!(state.configure(&first), Some(1));
         assert!(state.commit(&[COMMIT, 0, 0, 0, 1]));

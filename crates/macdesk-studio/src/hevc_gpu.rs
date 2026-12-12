@@ -42,6 +42,7 @@ const CORNER_ROWS: i32 = 16;
 const SUBPIXEL: f64 = 256.0;
 const MAX_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_LAYERS: usize = 24;
+const _: () = assert!(MAX_LAYERS <= u32::BITS as usize);
 
 type Resource = *mut c_void;
 type MapResources = unsafe extern "C" fn(u32, *mut Resource, CUstream) -> CUresult;
@@ -697,7 +698,7 @@ impl Visuals {
 }
 
 struct Atlas {
-    _texture: ID3D11Texture2D,
+    texture: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
     resource: Resource,
     unregister: unsafe extern "C" fn(Resource) -> CUresult,
@@ -705,10 +706,28 @@ struct Atlas {
     layers: usize,
 }
 
+fn atlas_limit(width: usize, rows: usize) -> usize {
+    (MAX_TEXTURE_BYTES / (3 * width * rows)).min(MAX_LAYERS)
+}
+
+fn initial_layers(limit: usize, stripes: usize) -> Report<usize> {
+    // Visible, assembling and one further capture. Keep the original
+    // headroom available for a burst without reserving it on every resize.
+    if limit < 2 * stripes {
+        return Err("native video surface pool too small");
+    }
+    Ok(limit.min(3 * stripes))
+}
+
 impl Atlas {
-    fn new(device: &ID3D11Device, api: &Interop, width: usize, rows: usize) -> Report<Self> {
-        let layers = (MAX_TEXTURE_BYTES / (3 * width * rows)).min(MAX_LAYERS);
-        if layers < 2 {
+    fn new(
+        device: &ID3D11Device,
+        api: &Interop,
+        width: usize,
+        rows: usize,
+        layers: usize,
+    ) -> Report<Self> {
+        if layers < 2 || layers > atlas_limit(width, rows) {
             return Err("native video surface pool too small");
         }
         let desc = D3D11_TEXTURE2D_DESC {
@@ -744,7 +763,7 @@ impl Atlas {
                 "CUDA register native video texture",
             )?;
             Ok(Self {
-                _texture: texture,
+                texture,
                 view,
                 resource,
                 unregister: api.unregister,
@@ -940,10 +959,8 @@ impl Presenter {
         // Allocate encoder-aligned rows from the negotiated extent before
         // advertising ready. A short edge stripe can still arrive first.
         let capacity = usize::from(height).div_ceil(stripes).next_multiple_of(64);
-        let atlas = Atlas::new(&device, &api, usize::from(width), capacity)?;
-        if atlas.layers < 2 * stripes {
-            return Err("native video surface pool too small");
-        }
+        let layers = initial_layers(atlas_limit(usize::from(width), capacity), stripes)?;
+        let atlas = Atlas::new(&device, &api, usize::from(width), capacity, layers)?;
         trace.point("atlas-register");
         atlas.warm(driver, &api)?;
         trace.point("interop-warm");
@@ -1058,15 +1075,15 @@ impl Presenter {
         if rows > atlas.rows {
             return Err("invalid native video surface layout");
         }
-        let layer = (0..atlas.layers)
-            .find(|layer| {
-                !self
-                    .staged
-                    .values()
-                    .chain(self.active.iter().flatten())
-                    .any(|frame| frame.layer == *layer)
-            })
-            .ok_or("native video surface pool exhausted")?;
+        let used = self
+            .staged
+            .values()
+            .chain(self.active.iter().flatten())
+            .fold(0_u32, |mask, frame| mask | (1 << frame.layer));
+        let layer = used.trailing_ones() as usize;
+        if layer >= atlas.layers {
+            self.grow_atlas()?;
+        }
         self.copy_stripe(driver, decoder, info.picture_index, geometry, layer, perf)?;
         self.color = Some(color);
         self.staged.insert(
@@ -1101,6 +1118,12 @@ impl Presenter {
         )?;
         self.render(stride, &next, perf)?;
         self.active = next;
+        // Active layers are pinned by self.active. A successful commit
+        // consumes the staging tokens in the same FIFO command, so there
+        // is no round trip or separate release message for visible stripes.
+        for &(_, token) in stripes {
+            self.staged.remove(&token);
+        }
         let first = self.stride.replace(stripe_rows).is_none();
         if first && self.regions_visible {
             self.window.update(|state| {
@@ -1113,6 +1136,40 @@ impl Presenter {
                     || self.replay_after_attachment(perf),
                 )
             })?;
+        }
+        Ok(())
+    }
+
+    fn grow_atlas(&mut self) -> Report<()> {
+        let width = usize::from(self.width);
+        let old = &self.atlas;
+        let limit = atlas_limit(width, old.rows);
+        if old.layers >= limit {
+            return Err("native video surface pool exhausted");
+        }
+        // SAFETY: Both arrays belong to this worker and device and have
+        // identical single-mip slices. All previous interop maps ended and
+        // the shader view is unbound after each draw. The next CUDA map
+        // orders these D3D copies before staging the incoming stripe.
+        unsafe {
+            let device = self
+                .context
+                .GetDevice()
+                .map_err(|_| "native video device")?;
+            let next = Atlas::new(&device, &self.api, width, old.rows, limit)?;
+            for index in 0..old.layers as u32 {
+                self.context.CopySubresourceRegion(
+                    &next.texture,
+                    index,
+                    0,
+                    0,
+                    0,
+                    &old.texture,
+                    index,
+                    None,
+                );
+            }
+            self.atlas = next;
         }
         Ok(())
     }
@@ -1296,7 +1353,9 @@ fn init_graphics(
                         Quality: 0,
                     },
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 3,
+                    // Active YUV layers retain the complete image for replay.
+                    // Keep one presenting and one writable RGB back buffer.
+                    BufferCount: 2,
                     Scaling: DXGI_SCALING_STRETCH,
                     SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                     AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -1633,6 +1692,17 @@ mod tests {
             root_change(roots.active, roots.attached.is_some(), 3, false, false),
             RootChange::Detach
         );
+    }
+
+    #[test]
+    fn atlas_reserves_three_captures_and_retains_the_burst_limit() {
+        let limit = atlas_limit(3840, 576);
+        assert_eq!(limit, 20);
+        assert_eq!(initial_layers(limit, 4), Ok(12));
+        assert_eq!(initial_layers(24, 1), Ok(3));
+        assert_eq!(initial_layers(9, 4), Ok(9));
+        assert!(initial_layers(7, 4).is_err());
+        assert_eq!(atlas_limit(1280, 192), MAX_LAYERS);
     }
 
     #[test]

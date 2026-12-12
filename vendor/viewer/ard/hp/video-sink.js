@@ -27,10 +27,19 @@ const IDLE_UPDATE_WAIT_MS = 12;
 const REPEATED_STRIPE_WAIT_MS = 8;
 const REPEATED_STRIPE_MINIMUM = 3;
 const REPEATED_STRIPE_MAX_GAP_MS = 120;
-// Train only on acknowledged native captures. Keep the ordinary deadline
+// Train only on acknowledged native or drawn AVC captures. Keep the ordinary deadline
 // as a fallback if packet order, coverage or decoder pressure changes.
 const STABLE_CAPTURES = 6;
 const LATE_SPREAD_MS = 14;
+// A key or button edge can affect a few captures. Pointer motion alone
+// must not keep the short deadline active throughout a long drag.
+const INPUT_WINDOW_MS = 140;
+
+function stripeMask(frames) {
+    let mask = 0;
+    for (const index of frames.keys()) mask |= 1 << index;
+    return mask;
+}
 const MAX_BUFFERED_STRIPES = 64;
 const CATCH_UP_AFTER_PICTURES = 24;
 // Six slow draws indicate sustained loss of the ~18 ms deadline at 55 Hz.
@@ -278,8 +287,10 @@ export class VideoSink {
         this._stableCaptures = 0;
         this._spreadMs = 0;
         this._guardUntil = 0;
+        this._inputUntil = 0;
+        this._lastMask = this._maskRun = 0;
         this._sparseRun = null;
-        this._lastNativeCapture = null;
+        this._lastPresentedCapture = null;
         this._catchUpSource = null;
         this._minimumSource = null;
 
@@ -740,6 +751,18 @@ export class VideoSink {
         const normalWait = afterIdle ? IDLE_UPDATE_WAIT_MS : STRIPE_WAIT_MS;
         const repeating = this._sparseRun?.count >= REPEATED_STRIPE_MINIMUM &&
             this._continuesSparseRun(source, stripe, start, 2);
+        const native = this._decoder?.nativePresentation;
+        const trained = this._fullShown && this._blocksSparse &&
+            this._stableCaptures >= STABLE_CAPTURES && start >= this._guardUntil;
+        const adaptive = native && trained;
+        const ordinary = adaptive ? (repeating ? 4 : afterIdle ? 8 : Math.max(16, Math.ceil(this._spreadMs + 7))) :
+            (repeating ? REPEATED_STRIPE_WAIT_MS : normalWait);
+        // During input, probe a repeating partial update earlier. A missing
+        // expected region, a new region or a late ACK retains the normal
+        // path, including its original deadline, for the current capture.
+        const interactive = trained && start < this._inputUntil && (native || this._canvasAvc()) &&
+            this._maskRun >= 2 && this._lastMask !== (1 << this._stripes) - 1;
+        const delay = interactive ? Math.min(ordinary, Math.max(6, Math.ceil(this._spreadMs + 5))) : ordinary;
         const check = deadline => {
             capture.timer = null;
             const now = performance.now();
@@ -748,11 +771,14 @@ export class VideoSink {
                 capture.waited = true;
             } else if (repeating && elapsed >= REPEATED_STRIPE_WAIT_MS) {
                 capture.shortWaited = true;
-            } else if (this._canExpedite(source, now) && !this._sourceOf.size &&
+            } else if ((elapsed >= ordinary || (now < this._inputUntil && this._maskRun >= 2 &&
+                stripeMask(capture.frames) === this._lastMask)) &&
+                this._canExpedite(source, now) && !this._sourceOf.size &&
                 !this._blocksSparse(source & 0xffff, true) &&
                 (!repeating || (capture.frames.size === 1 && this._continuesSparseRun(source, stripe, now)))) {
                 this._flushCaptures(capture);
                 if (this._captures.get(source) !== capture) {
+                    if (elapsed < ordinary) this.stats.inputWaits = (this.stats.inputWaits || 0) + 1;
                     this.stats.adaptiveWaits = (this.stats.adaptiveWaits || 0) + 1;
                     return;
                 }
@@ -760,30 +786,38 @@ export class VideoSink {
             if (capture.waited || capture.shortWaited) this._flushCaptures();
             if (!capture.waited && this._captures.get(source) === capture) {
                 this.stats.guardedWaits = (this.stats.guardedWaits || 0) + 1;
-                const next = repeating && !capture.shortWaited ? REPEATED_STRIPE_WAIT_MS : normalWait;
+                const fallback = repeating && !capture.shortWaited ? REPEATED_STRIPE_WAIT_MS : normalWait;
+                const next = elapsed < ordinary ? Math.min(ordinary, fallback) : fallback;
                 capture.timer = setTimeout(() => check(next), Math.max(1, Math.ceil(next - elapsed)));
             }
         };
-        // A predecessor often leaves the queue in the flush immediately
-        // following this call. Reserve the check now, but require its ACK
-        // and strict assembler clearance at the moment of presentation.
-        const adaptive = this._decoder?.nativePresentation && this._fullShown && this._blocksSparse &&
-            this._stableCaptures >= STABLE_CAPTURES && start >= this._guardUntil;
-        const delay = adaptive ? (repeating ? 4 : afterIdle ? 8 : Math.max(16, Math.ceil(this._spreadMs + 7))) :
-            (repeating ? REPEATED_STRIPE_WAIT_MS : normalWait);
         capture.timer = setTimeout(() => check(delay), delay);
     }
 
+    noteInput() {
+        if (!this._closed && !this._holding && this._stripes > 1) {
+            this._inputUntil = performance.now() + INPUT_WINDOW_MS;
+        }
+    }
+
+    _canvasAvc() {
+        return this._avcWebCodecs && this._stripes > 1 && !this._decoderReplacement && !this._videoPresenter;
+    }
+
     guardSparse() {
+        this._inputUntil = 0;
+        this._lastMask = this._maskRun = 0;
         this._stableCaptures = 0;
         this._guardUntil = performance.now() + 500;
     }
 
     _canExpedite(source, now) {
-        return this._decoder?.nativePresentation && this._fullShown && this._blocksSparse &&
+        const native = this._decoder?.nativePresentation;
+        return (native || (now < this._inputUntil && this._canvasAvc() && this.backlog === 0)) &&
+            this._fullShown && this._blocksSparse &&
             this._stableCaptures >= STABLE_CAPTURES && now >= this._guardUntil &&
-            source === this._lastNativeCapture + 1 && source === this._latestSource &&
-            this._captures.size === 1 && !this._gpuAcks.length && this._catchUpSource === null &&
+            source === this._lastPresentedCapture + 1 && source === this._latestSource &&
+            this._captures.size === 1 && !this._gpuAcks?.length && this._catchUpSource === null &&
             this.backlog <= this._stripes && !this._holding && !this._nativeRevealing;
     }
 
@@ -815,9 +849,13 @@ export class VideoSink {
         if (this._closed || this._holding || !this._stripeHeight || !this._captures.size) return;
         // The common complete frame has neither older coverage nor pending
         // decoder work. Avoid constructing and sorting dependency maps.
-        if (this._captures.size === 1 && !this._sourceOf.size) {
+        if (this._captures.size === 1) {
             const capture = this._captures.get(this._latestSource);
-            if (capture && capture.frames.size === this._stripes) {
+            // A lone partial capture is ineligible before its first deadline,
+            // even when earlier decoder outputs are still outstanding.
+            if (capture && capture.frames.size < this._stripes && !capture.waited &&
+                !capture.shortWaited && capture !== expedited) return;
+            if (capture && !this._sourceOf.size && capture.frames.size === this._stripes) {
                 this._presentCapture(this._latestSource, capture);
                 return;
             }
@@ -884,7 +922,10 @@ export class VideoSink {
     }
 
     _presentCapture(source, capture) {
-        if (this._decoder?.nativePresentation) {
+        if (this._decoder?.nativePresentation || this._canvasAvc()) {
+            const mask = stripeMask(capture.frames);
+            this._maskRun = mask === this._lastMask ? Math.min(2, this._maskRun + 1) : 1;
+            this._lastMask = mask;
             this._spreadMs = Math.max(this._spreadMs * 0.93, Math.min(LATE_SPREAD_MS, capture.spread));
         }
         this._pending = this._takeCapture(source, capture);
@@ -1023,14 +1064,14 @@ export class VideoSink {
     _picturePresented(source, fullPicture, nativeStripes) {
         this.stats.commits++;
         this._requestWatch();
-        const newNativeCapture = nativeStripes && (this._lastNativeCapture === null || source > this._lastNativeCapture);
-        if (nativeStripes) {
-            if (!newNativeCapture) this.guardSparse();
+        const newNativeCapture = nativeStripes && (this._lastPresentedCapture === null || source > this._lastPresentedCapture);
+        if (nativeStripes || this._canvasAvc()) {
+            if (this._lastPresentedCapture !== null && source <= this._lastPresentedCapture) this.guardSparse();
             else {
                 // A gap or a desktop rebuild invalidates the timing history.
-                this._stableCaptures = this._fullShown && source === this._lastNativeCapture + 1 &&
+                this._stableCaptures = this._fullShown && source === this._lastPresentedCapture + 1 &&
                     this._catchUpSource === null ? Math.min(STABLE_CAPTURES, this._stableCaptures + 1) : 0;
-                this._lastNativeCapture = source;
+                this._lastPresentedCapture = source;
             }
         }
         if (newNativeCapture && nativeStripes.length === 1 && this._stripes > 1 && this._fullShown && this._catchUpSource === null) {
@@ -1128,7 +1169,7 @@ export class VideoSink {
     }
 
     // One picture from the assembler: { don, stripe, key, data }.
-    push(picture) {
+    push(picture, owned = false) {
         if (this._closed || this._holding) return;
         try {
             const avc = picture.codec === 'h264';
@@ -1185,11 +1226,19 @@ export class VideoSink {
                 if (decoder instanceof NativeHevc) this._catchUpHevc(decoder, source);
                 return;
             }
-            decoder.decode(new EncodedVideoChunk({
+            const chunk = {
                 type: (avc ? idr : picture.key) ? 'key' : 'delta',
                 timestamp: picture.don,
                 data: picture.data,
-            }));
+            };
+            // Only the assembler's private Annex B allocation can be
+            // transferred. Shared packets and caller-owned views stay intact.
+            const bytes = picture.data;
+            if (avc && owned && bytes?.buffer instanceof ArrayBuffer &&
+                bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+                chunk.transfer = [bytes.buffer];
+            }
+            decoder.decode(new EncodedVideoChunk(chunk));
             this.stats.submitted++;
         } catch (e) {
             if (this._decoder?.nativePresentation && !this._fullShown) this._nativePresentationFailed('decode: ' + e.message);
@@ -1242,7 +1291,9 @@ export class VideoSink {
 
     _discardDecoderOutput(keepNativePicture = false) {
         this._sparseRun = null;
-        this._lastNativeCapture = null;
+        this._lastPresentedCapture = null;
+        this._inputUntil = 0;
+        this._lastMask = this._maskRun = 0;
         this._stableCaptures = 0;
         this._spreadMs = 0;
         for (const [source, capture] of this._captures) {

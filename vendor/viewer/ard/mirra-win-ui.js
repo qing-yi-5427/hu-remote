@@ -412,6 +412,7 @@ export function installWindowsUi(UI, observe, studioText) {
                 summary.network = hp?.stats?.network;
                 summary.assemblyStalls = hp?.stats?.assemblyStalls || 0;
                 summary.adaptiveWaits = stats?.adaptiveWaits || 0;
+                summary.inputWaits = stats?.inputWaits || 0;
                 summary.guardedWaits = stats?.guardedWaits || 0;
                 const audio = hp?._audio;
                 if (audio?.stats) summary.audio = {

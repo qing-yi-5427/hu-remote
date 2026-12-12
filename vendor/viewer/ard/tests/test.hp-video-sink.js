@@ -1748,6 +1748,122 @@ it('reverts to the original deadline on assembler debt, packet gaps or a late st
     } finally { q.sink.close(); }
 });
 
+it('input accelerates a repeated partial capture without showing an incomplete region', t => {
+    const q = nativeSparseFixture(t);
+    try {
+        trainFullCaptures(q);
+        for (const source of [7,8]) {
+            q.paint(source,0);
+            q.paint(source,3);
+            q.wait(16);
+            q.accept();
+        }
+        q.sink.noteInput();
+        q.paint(9,0);
+        q.wait(7);
+        strictEqual(q.batches.at(-1).source,8);
+        q.paint(9,3);
+        q.wait(9);
+        q.accept();
+        deepStrictEqual(q.batches.at(-1).stripes,[0,3]);
+        q.paint(10,0);
+        q.paint(10,3);
+        q.wait(12);
+        strictEqual(q.batches.at(-1).source,10);
+        strictEqual(q.sink.stats.inputWaits,1);
+        q.accept();
+        q.wait(150);
+        q.paint(11,0);
+        q.paint(11,3);
+        q.wait(6);
+        strictEqual(q.batches.at(-1).source,10);
+        q.wait(2);
+        strictEqual(q.batches.at(-1).source,11);
+    } finally { q.sink.close(); }
+});
+
+it('a gap or a new input cannot override sparse assembly and presentation barriers', t => {
+    let debt = false;
+    const q = nativeSparseFixture(t, () => debt);
+    try {
+        trainFullCaptures(q);
+        for (const source of [7,8]) {
+            q.paint(source,1);
+            q.paint(source,3);
+            q.wait(16);
+            q.accept();
+        }
+        debt = true;
+        q.sink.noteInput();
+        q.paint(9,1);
+        q.paint(9,3);
+        q.wait(6);
+        strictEqual(q.batches.at(-1).source,8);
+        debt = false;
+        q.sink.guardSparse();
+        q.sink.noteInput();
+        q.wait(10);
+        strictEqual(q.batches.at(-1).source,8);
+        q.wait(20);
+        strictEqual(q.batches.at(-1).source,9);
+        strictEqual(q.sink.stats.inputWaits,undefined);
+    } finally { q.sink.close(); }
+});
+
+it('expedites repeated AVC canvas updates only with an empty decoder queue', t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    let clock = 0, don = 0;
+    const {sink, enqueue, drawnRows} = raster(t,4,8,4,{performance:{now:() => clock}},
+        {waitForFullPicture:true, blocksSparse:() => false});
+    sink._avcWebCodecs = true;
+    const wait = ms => { clock += ms; t.mock.timers.tick(ms); };
+    const paint = (source, stripe) => {
+        enqueue(++don,stripe,source);
+        sink._paint(decoded(don,4,source*20 + stripe*2,2,2));
+    };
+    try {
+        for (let source = 0; source <= 6; ++source) {
+            for (let stripe = 0; stripe < 4; ++stripe) paint(source,stripe);
+            wait(16);
+        }
+        for (const source of [7,8]) {
+            paint(source,0);
+            paint(source,3);
+            wait(36);
+        }
+        sink.noteInput();
+        paint(9,0);
+        paint(9,3);
+        wait(6);
+        deepStrictEqual(drawnRows,[180,181,122,123,124,125,186,187]);
+        strictEqual(sink.stats.inputWaits,1);
+        sink._decoder.decodeQueueSize = 1;
+        paint(10,0);
+        paint(10,3);
+        wait(6);
+        strictEqual(drawnRows[0],180);
+        sink._decoder.decodeQueueSize = 0;
+        wait(30);
+        strictEqual(drawnRows[0],200);
+        strictEqual(sink.stats.inputWaits,1);
+    } finally { sink.close(); }
+});
+
+it('WebCodecs may take only an explicitly owned full AVC buffer', t => {
+    const {sink} = raster(t,4,8,4);
+    const sent = [];
+    sink._decoder.decode = chunk => sent.push(chunk);
+    try {
+        const data = Uint8Array.of(0,0,0,1,1,7);
+        sink.push({don:1, stripe:0, frame:1, codec:'h264', data});
+        sink.push({don:2, stripe:1, frame:1, codec:'h264', data:data.subarray(1)}, true);
+        sink.push({don:3, stripe:2, frame:1, codec:'h264', data}, true);
+        strictEqual(sent[0].transfer,undefined);
+        strictEqual(sent[1].transfer,undefined);
+        deepStrictEqual(sent[2].transfer,[data.buffer]);
+    } finally { sink.close(); }
+});
+
 it('stops polling a fitted native picture each refresh and wakes immediately on a commit', t => {
     t.mock.timers.enable({apis:['setTimeout']});
     let callbacks = 0;

@@ -632,7 +632,7 @@ describe('High Performance session', () => {
         Object.defineProperty(globalThis, 'window', { configurable: true, value: { ipc: {} } });
         t.after(() => original ? Object.defineProperty(globalThis, 'window', original) : delete globalThis.window);
         create(compatibleSingle);
-        strictEqual(ws.protocol, 'ard-media-native');
+        strictEqual(ws.protocol, 'ard-media-native-v2');
         ws.open();
         session.handleMessage1(message1());
         const prepare = async index => {

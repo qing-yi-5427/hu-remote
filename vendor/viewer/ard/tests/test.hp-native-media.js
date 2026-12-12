@@ -17,7 +17,8 @@ test('native relay waits for acknowledgement and activates queued packets by epo
     const data = [];
     const deliver = (channel, packet) => data.push([channel, ...packet]);
     const ready = receiver.prepare(secrets);
-    deepStrictEqual(sent[0], [3, 0, 0, 0, 1, ...secrets.audioKeys.slice(46), ...secrets.videoKeys.slice(46)]);
+    deepStrictEqual(sent[0], [3, 0, 0, 0, 1, ...secrets.audioKeys.slice(46), ...secrets.videoKeys.slice(46),
+        ...secrets.audioKeys.slice(0,46), ...secrets.videoKeys.slice(0,46)]);
     receiver.read(Uint8Array.of(4, 0, 0, 0, 1), deliver);
     await ready;
     receiver.read(batch([[1, 1, [1, 2]], [1, 0, [3]]]), deliver);
@@ -36,6 +37,26 @@ test('native relay waits for acknowledgement and activates queued packets by epo
     deepStrictEqual(data.at(-1), [1, 5]);
     receiver.read(batch([[1, 1, [6]]]), deliver);
     deepStrictEqual(data.at(-1), [1, 5]);
+});
+
+test('feedback follows the active epoch across a pending resize and is sent in order', async () => {
+    const sent = [];
+    const media = new NativeMedia({send: bytes => sent.push([...bytes])});
+    const report = Uint8Array.of(128,192,0,1,0,0,0,9);
+    strictEqual(media.feedback(0, report), false);
+    for (const epoch of [1, 2]) {
+        const ready = media.prepare(secrets);
+        media.read(Uint8Array.of(4, 0, 0, 0, epoch), () => {});
+        await ready;
+        if (epoch === 2) {
+            media.feedback(1, report);
+            deepStrictEqual(sent.at(-1), [7,0,0,0,1,1,...report]);
+        }
+        media.activate(() => {});
+        strictEqual(media.feedback(0, report), true);
+        deepStrictEqual(sent.at(-2), [6,0,0,0,epoch]);
+        deepStrictEqual(sent.at(-1), [7,0,0,0,epoch,0,...report]);
+    }
 });
 
 test('plain RTP retains extension metadata and excludes padding', () => {

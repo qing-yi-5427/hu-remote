@@ -2364,6 +2364,7 @@ RFB.prototype.sendKey = function (keysym, code, down) {
     const identity = this._qemuExtKeyEventSupported && XtScancode[code] ? code : keysym;
     if (this._ardRequireVirtual && down !== undefined && identity && canReleaseVirtualInput(this)) {
         const held = this._ardVirtualHeldKeys ??= new Map();
+        if (down && this._mirraWindowsViewer) this._ardHp?.noteInput?.();
         if (down) held.set(identity, {keysym, code});
         else held.delete(identity);
     }
@@ -2404,6 +2405,7 @@ RFB.prototype._sendMouse = function (x, y, mask) {
                       | (((mask >> 1) & 1) << 2);   // VNC middle → macOS bit 2
         const sent = _origSendMouse.call(this, x, y, ardMask);
         if (this._ardRequireVirtual && canReleaseVirtualInput(this)) {
+            if (this._mirraWindowsViewer && ardMask && !this._ardVirtualHeldPointer) this._ardHp?.noteInput?.();
             this._ardVirtualHeldPointer = ardMask ? this._pointerPosition(x, y) : null;
         }
         return sent;

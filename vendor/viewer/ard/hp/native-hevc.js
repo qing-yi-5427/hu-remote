@@ -432,6 +432,9 @@ export class NativeHevc {
             offset += 9;
         }
         this.socket.send(bytes);
+        // Commit transfers ownership to the presenter's active layer set.
+        // Only abandoned (never committed) frames need a release command.
+        for (const {frame} of stripes) this.#gpuFrames.delete(frame);
         this.#gpuCommits++;
         return true;
     }
