@@ -388,7 +388,7 @@
         const ardCodecParam = getParamCI('ardVideoCodec');
         let ardCodecChoice = ['h264', 'hevc'].includes(ardCodecParam) ? ardCodecParam : 'auto';
         const activeVideoCodecs = () => chooseVideoCodecs(ardAvailableCodecs, ardCodecChoice, ardPreferNativeHevc);
-        let ardHpDisabled = false;
+        let ardHpBlockReason = null;
         let ardHevcFailure = null;
         // The connection in progress asked for High Performance:
         // { streamingSince }, null once it has failed or was not asked for
@@ -452,7 +452,7 @@
             if (UI.rfb && UI.rfb._ardServerInitSeen && !UI.rfb._ardHpOffered()) {
                 return t('这台 Mac 不支持高性能模式');
             }
-            if (ardHpDisabled) return t('上次连接失败（请重新连接以重试）');
+            if (ardHpBlockReason) return t('上次连接失败（请重新连接以重试）');
             return null;
         }
 
@@ -461,14 +461,14 @@
         }
 
         if (keepAwake) {
-            window.huAwakeStatus = 'pending';
             window.huKeepAwakeReady = () => {
+                if (!UI.rfb?._ardAwakeActive) return;
                 window.huAwakeStatus = 'active';
-                if (UI.rfb?._ardAwakeActive) ardNotice(t('虚拟屏已启用防休眠。'), 'normal', 2500);
+                ardNotice(t('虚拟屏已启用防休眠。'), 'normal', 2500);
             };
             window.huKeepAwakeFailed = reason => {
-                window.huAwakeStatus = reason;
                 if (!UI.rfb?._ardAwakeActive) return;
+                window.huAwakeStatus = reason;
                 const message = {
                     connection: '未能防止 Mac 休眠。请确认 Mac 已开启“远程登录”，并检查 SSH 地址和网络。',
                     'host-key': '未能防止 Mac 休眠。请核实 Mac 的身份，再到高级设置中重置防休眠 SSH 主机密钥。',
@@ -567,7 +567,7 @@
                     return;
                 }
                 ardNotice(t('高性能模式已停止（{reason}）。已切换到标准模式。', {reason: why}), 'warn', 8000);
-                ardHpDisabled = true;
+                ardHpBlockReason = why;
                 ardHpAttempt = null;
                 ardHpUiReset();
                 // The Mac never started the negotiation: the session is an
@@ -797,7 +797,7 @@
             dlg.querySelector('input[name="ard_display"][value="' + c.display + '"]').checked = true;
             dlg.querySelector('input[name="ard_quality"][value="' + c.quality + '"]').checked = true;
             dlg.dataset.wantHp = String(c.quality === 'highperf');
-            ardHpDisabled = false;      // asking again gives it another chance
+            ardHpBlockReason = null;      // asking again gives it another chance
             ardProbeMedia().then(() => {
                 if (ardPendingQuestion === ctx) ardSyncTypeDialog();
             });
@@ -1465,7 +1465,7 @@
                 ardAskOnThisConnect = !ardForcedChoice;
                 // Connecting by hand gives High Performance another chance.
                 // With the session decided by the URL no dialog would.
-                ardHpDisabled = false;
+                ardHpBlockReason = null;
             }
             ardHpAttempt = null;
             ardHevcFailure = null;
@@ -1474,13 +1474,17 @@
             ardInhibitReconnect = false;
             if (UI.rfb) {
                 // Apply the session choice, initial quality and control mode
+                // Preserve the reason when the automatic fallback creates a fresh RFB.
+                if (ardHpBlockReason) UI.rfb._huFallback = ardHpBlockReason;
                 UI.rfb._ardControlMode = ardInitialControlMode;
                 if(readOnly) UI.rfb.viewOnly=true;
                 UI.rfb._mirraWindowsViewer = !!mirraHost;
                 if (keepAwake) {
                     const rfb = UI.rfb;
                     rfb._ardSendAwake = active => {
-                        if (UI.rfb === rfb) window.ipc.postMessage(active ? 'virtual-awake-on' : 'virtual-awake-off');
+                        if (UI.rfb !== rfb) return;
+                        window.huAwakeStatus = active ? 'pending' : undefined;
+                        window.ipc.postMessage(active ? 'virtual-awake-on' : 'virtual-awake-off');
                     };
                 }
                 // Coalesce high-polling mice while letting a drag reach the Mac
@@ -1681,7 +1685,7 @@
             ardReconnectAttempt = 0;
             // Leaving the session clears any High Performance block it left:
             // the next connection is a fresh start and tries it again.
-            ardHpDisabled = false;
+            ardHpBlockReason = null;
             if (ardReconnectCallback) {
                 clearTimeout(ardReconnectCallback);
                 ardReconnectCallback = null;
@@ -1696,6 +1700,7 @@
         const _origDisconnectFinished = UI.disconnectFinished;
         UI.disconnectFinished = function (e) {
             if (mirraHost && this !== UI.rfb) return;
+            window.huAwakeStatus = undefined;
             mirraHost?.postMessage('mirraWin:ended');
             ardHideAvatar();
             ardUpdateClipboardButtons(false);
@@ -1781,7 +1786,7 @@
                 (!rfb?._ardRequireVirtual || rfb._ardVirtualLoginGranted) &&
                 (attempt.streamingSince === null ||
                  performance.now() - attempt.streamingSince < ardHpEarlyMs)) {
-                ardHpDisabled = true;
+                ardHpBlockReason = t('高性能连接已中断');
                 Log.Warn('ARD: connection lost ' + (attempt.streamingSince === null
                     ? 'before High Performance started' : 'soon after High Performance started'));
                 ardNotice(t('高性能连接已中断。已切换到标准模式。'), 'warn', 8000);

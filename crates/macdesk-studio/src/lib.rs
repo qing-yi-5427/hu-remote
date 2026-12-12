@@ -26,6 +26,7 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 pub(crate) enum StudioEvent {
     Action(String),
+    DownloadResult(String, &'static str),
     HevcShared(hevc_shared::Request),
     KeepAwakeStatus(u64, keep_awake::Status),
 }
@@ -352,6 +353,8 @@ fn run(
     let navigation_prefix = prefix.clone();
     let navigation_presentation = presentation.clone();
     let navigation_events = proxy.clone();
+    let cancelled = proxy.clone();
+    let completed = proxy.clone();
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_focused(focus_on_launch)
         .with_url(url.as_str())
@@ -389,8 +392,13 @@ fn run(
                 *path = chosen;
                 true
             } else {
+                let _ = cancelled.send_event(StudioEvent::DownloadResult(u, "cancelled"));
                 false
             }
+        })
+        .with_download_completed_handler(move |url, _path, success| {
+            let status = if success { "saved" } else { "failed" };
+            let _ = completed.send_event(StudioEvent::DownloadResult(url, status));
         })
         .with_ipc_handler(move |msg| {
             if msg.body().starts_with("fixed-window:")
@@ -452,6 +460,12 @@ fn run(
             } if mini.is_none() && window.fullscreen().is_none() && !window.is_minimized() => {
                 if let Some(fixed) = fixed_window {
                     *new_inner_size = fixed.client_size(scale_factor);
+                }
+            }
+            Event::UserEvent(StudioEvent::DownloadResult(url, status)) => {
+                // Return only the originating blob identifier and outcome, never the local path.
+                if let Ok(url) = serde_json::to_string(&url) {
+                    let _ = view.evaluate_script(&format!("window.huDownloadResult?.({url},'{status}')"));
                 }
             }
             Event::UserEvent(StudioEvent::HevcShared(request)) => request.complete(&view, &prefix),

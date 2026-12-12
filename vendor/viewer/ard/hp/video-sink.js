@@ -265,7 +265,7 @@ export class VideoSink {
         this._closed = false;
         this._holding = false;
         this.stats = { submitted: 0, decoded: 0, dropped: 0, lateStripes: 0, stripeSets: 0, paintedRefreshes: 0, commits: 0,
-            stripeDraws: this._stripeDraws };
+            renderer: 'Canvas 2D', stripeDraws: this._stripeDraws };
         this._captures = new Map();     // source → decoded stripes awaiting presentation
         this._bufferedStripes = 0;
         this._pending = new Map();

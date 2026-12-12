@@ -1,4 +1,12 @@
 {
+  "已启用": "On",
+  "正在启用…": "Enabling…",
+  "未启用": "Off",
+  "正在保存到 Windows…": "Saving to Windows…",
+  "已保存到 Windows。": "Saved to Windows.",
+  "已取消保存，仍可重新选择位置。": "Save cancelled. You can choose another location.",
+  "未收到保存结果，请检查文件后再试。": "Could not confirm the save. Check the file before retrying.",
+  "保存失败，请重新选择位置。": "Could not save the file. Choose another location.",
   "防休眠": "Keep awake",
   "等待 Mac 确认…": "Waiting for the Mac…",
   "可多选并依次发送，每个文件最多 128 MiB。": "Select one or more files. Each file can be up to 128 MiB.",

@@ -1,5 +1,6 @@
 import { language, t } from '../locale/studio.js';
 import { sendClipboardImage, receiveClipboardImage, uploadFile, downloadFile } from './mirra-transfer.js';
+import { save, downloadResult } from './windows-save.js';
 import { controls, parseShortcut } from './desk-controls.js';
 
 const zh = navigator.language.startsWith('zh');
@@ -10,26 +11,6 @@ function make(tag, content, attrs = {}) {
     if (content) element.textContent = content;
     for (const [key, value] of Object.entries(attrs)) element.setAttribute(key, value);
     return element;
-}
-
-let saving = false;
-async function save(blob, name, lifetime) {
-    if (saving) return;
-    saving = true;
-    const url = URL.createObjectURL(blob);
-    const link = make('a', '', { href: url, download: name });
-    document.body.append(link);
-    link.click();
-    link.remove();
-    saving = false;
-    function revoke() {
-        clearTimeout(timer);
-        lifetime?.removeEventListener('abort', revoke);
-        URL.revokeObjectURL(url);
-    }
-    const timer = setTimeout(revoke, 120_000);
-    if (lifetime?.aborted) revoke();
-    else lifetime?.addEventListener('abort', revoke, { once: true });
 }
 
 async function clipboardPng(blob) {
@@ -47,6 +28,7 @@ async function clipboardPng(blob) {
 
 export function installWindowsUi(UI, observe, studioText) {
     if (!window.chrome?.webview) return;
+    window.huDownloadResult = downloadResult;
     const inputs = controls(UI);
     window.addEventListener('keydown', e => {
         if (e.key === 'F11') {
@@ -222,7 +204,23 @@ export function installWindowsUi(UI, observe, studioText) {
         }, ({blob,name}) => {
             lifetime = new AbortController();
             start.dataset.pending = 'true';
-            const action = button(t('另存到 Windows…'), () => save(blob,name,lifetime.signal));
+            const { signal } = lifetime;
+            const action = button(t('另存到 Windows…'), async () => {
+                action.disabled = true;
+                status.textContent = t('正在保存到 Windows…');
+                const outcome = await save(blob, name, signal);
+                if (signal.aborted) return;
+                if (outcome === 'saved') {
+                    discard();
+                    status.textContent = t('已保存到 Windows。');
+                    path.focus();
+                    return;
+                }
+                action.disabled = false;
+                status.textContent = outcome === 'cancelled' ? t('已取消保存，仍可重新选择位置。') :
+                    outcome === 'unknown' ? t('未收到保存结果，请检查文件后再试。') : t('保存失败，请重新选择位置。');
+                action.focus();
+            });
             pending.replaceChildren(make('strong',name+' · '+Math.ceil(blob.size/1024)+' KiB'),make('br'),
                 action, button(t('清除接收结果'),discard));
             path.disabled = finder.disabled = true;
@@ -409,18 +407,25 @@ export function installWindowsUi(UI, observe, studioText) {
                     stripeSets:hp?._sink?.stats?.stripeSets||0,paintedRefreshes:hp?._sink?.stats?.paintedRefreshes||0};
                 const stats = hp?._sink?.stats, transport = hp?._sink?._decoder?.transportStats;
                 summary.renderer = stats?.renderer;
+                const audio = hp?._audio;
+                if (audio?.stats) summary.audio = {
+                    decodedFrames: audio.stats.frames, concealedFrames: audio.stats.concealed,
+                    playbackRunning: !!audio._sink?.running,
+                };
                 summary.catchUps = stats?.catchUps || 0;
                 summary.queueMs = transport?.oldestQueuedAgeMs;
                 summary.commitIntervalP95Ms = hp?._sink?.recentInterval?.();
                 summary.fallback = rfb?._huFallback || undefined;
                 summary.awake = window.huAwakeStatus;
-                const line = [summary.connected ? t('已连接') : t('已断开'),summary.codec || t('标准模式'),
+                const line = [summary.connected ? t('已连接') : t('已断开'),summary.codec?.toUpperCase() || t('标准模式'), summary.decoder,
                     summary.renderer,summary.media[0]?summary.media.join(' × '):summary.desktop.join(' × ')].filter(Boolean).join(' · ');
                 const timing = summary.commitIntervalP95Ms ?
                     t('近 10 秒提交间隔 p95 · {ms} ms',{ms:summary.commitIntervalP95Ms}) : t('暂无连续画面更新');
                 const preview = make('pre', JSON.stringify(summary, null, 2));
                 const exportStats = () => save(new Blob([preview.textContent], {type:'application/json'}), '互-session.json');
-                const reason = [summary.fallback, summary.awake && t('防休眠')+' · '+summary.awake].filter(Boolean).join(' · ');
+                const awakeLabel = summary.awake === 'active' ? t('已启用') :
+                    summary.awake === 'pending' ? t('正在启用…') : t('未启用');
+                const reason = [summary.fallback, summary.awake && t('防休眠')+' · '+awakeLabel].filter(Boolean).join(' · ');
                 open(t('会话诊断'), [make('strong',line),make('p',timing),make('p',reason),preview,button(t('导出 JSON'),exportStats)]);
                 if (hp) fetch('media-stats', {method:'POST'}).then(r => r.ok ? r.json() : null).then(relay => {
                     if (relay && preview.isConnected) preview.textContent = JSON.stringify({...summary,relay}, null, 2);

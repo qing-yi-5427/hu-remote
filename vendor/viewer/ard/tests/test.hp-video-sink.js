@@ -349,6 +349,7 @@ it('keeps the Canvas until slow one-stripe AVC can play, then presents the newes
     // Several outputs can share one performance clock tick.
     advanceBy(0);
     display(14);
+    strictEqual(sink.stats.renderer, 'Canvas 2D');
     const presenter = sink._videoPresenter;
     strictEqual(presenter.video, video);
     strictEqual(drawnRows[0], 14*20);
