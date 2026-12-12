@@ -26,3 +26,32 @@
 首次启用保持唤醒时，请在可信局域网核实 Mac 的地址。互会单独记住此地址的 SSH 主机密钥。如果密钥改变，请核实设备，再从「高级设置 → 重置 Mac 身份信任 → 忘记防休眠 SSH 主机密钥」重置。
 
 使用 Mac 账户直连时，首次请在可信局域网确认地址。互会记住该地址和端口的 RSA 登录密钥，后续连接会在发送账户凭据前核对。重装系统或更换 Mac 后，如果提示密钥改变，请先核实设备，再到「高级设置 → 重置 Mac 身份信任」重置。仅支持旧式 DH 账户认证的 Mac 请使用 SSH 隧道，主机身份由 Windows OpenSSH 验证。
+
+## 常用操作
+
+- 设备较多时，在左侧按名称或地址搜索。双击已有密码的设备即可连接。高级设置的展开状态也会随设备保存。
+- 勾选「记住密码」后，通过首页提交的密码会在登录成功后自动保存。主动点「保存配置」会立即写入。修改已记密的认证方式或连接路径时，请确认目标设备并重新输入密码。
+- 备用地址应指向同一台 Mac。直连原屏或虚拟屏时，只有主地址无法建立网络连接才会尝试备用地址。SSH 隧道不会切换为直连。
+- 会话中暂停自动同步后，自动重连会保留暂停状态。全屏时按 F10 显示工具栏，按 F11 退出全屏。原屏在「窗口」菜单查看统计，虚拟屏在「工具 → 会话诊断」查看编码、渲染和更新间隔。
+- 可一次选择多个文件依次发送。接收文件后，请先点「另存到 Windows」完成保存，再清除结果或关闭面板。
+
+<details>
+<summary>开发、回归与本地打包</summary>
+
+使用 Windows x64、Rust MSVC 工具链、Visual Studio C++ 构建工具、Windows SDK 和 WebView2。测试需要 Node.js 22 或更新版本，以及带 Python 3.11 或更新版本的 uv 环境。以下 PowerShell 命令从仓库根目录运行。测试使用本机合成数据，无需 Mac 账户。
+
+```powershell
+cargo fetch --locked
+cargo test --workspace --all-features --locked -- --test-threads=1
+node --test --test-concurrency=4 (Get-ChildItem vendor/viewer/ard/tests/*.js).FullName
+cargo build --locked -p ard-desktop --features qa
+uv run --with pillow python -B qa/native_loopback.py
+uv run --with paramiko python -B qa/keep_awake_ssh_loopback.py
+python -B qa/update_loopback.py
+python -B tools/generate_license_catalog.py --check
+python -B tools/package.py
+```
+
+回环渲染测试会启动临时窗口，覆盖 4K 缩放、原始尺寸、局部更新和分辨率变化。打包命令会替换 `dist/hu-remote.exe`，同时生成版本清单与 SHA-256。发布前请单独验收真实 Mac 上的音视频、文件保存、休眠与重连。
+
+</details>

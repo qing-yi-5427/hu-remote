@@ -152,3 +152,9 @@ body:not(.deskShowControls) #noVNC_control_bar_anchor {visibility:hidden}
 .deskFullscreen #deskBar:is(.deskBarRevealed,:hover,:has(:focus-visible)),
 .deskFullscreen:has(#deskTools:not([hidden])) #deskBar {transform:none;pointer-events:auto}
 .deskFullscreen #noVNC_transition {top:0}
+
+#mirraWinPanel :is(p,strong,button) { overflow-wrap:anywhere; max-width:100% }
+#mirraWinPanel [role=status] { font-variant-numeric:tabular-nums }
+#deskTools button:focus-visible,#deskBar button:focus-visible,#mirraWinPanel button:focus-visible {outline:2px solid var(--accent);outline-offset:-2px}
+
+@media(max-width:720px) { #deskBar button.deskQuick {display:none} }

@@ -230,6 +230,7 @@ pub struct Clipboard {
     next_work: Instant,
     next_remote: Instant,
     last_activity: Instant,
+    paste_error: bool,
 }
 
 impl Clipboard {
@@ -241,6 +242,7 @@ impl Clipboard {
             next_work: now,
             next_remote: now,
             last_activity: now,
+            paste_error: false,
         }
     }
 
@@ -350,16 +352,25 @@ impl Clipboard {
         Ok(())
     }
 
-    pub fn paste(&mut self, control: &SessionControl) {
-        if self.state.active {
-            let sequence = raw::seq_num();
-            if sequence.is_some() && sequence != self.state.prefer_mac {
-                let _ = self.send(control, false);
-            }
-        }
+    pub fn paste(&mut self, control: &SessionControl) -> bool {
+        let sequence = raw::seq_num();
+        let ok = self.state.active
+            && sequence.is_some()
+            && (sequence == self.state.prefer_mac || self.send(control, false).is_ok());
+        self.paste_error = !ok;
+        ok
     }
 
     pub fn send(&mut self, control: &SessionControl, explicit: bool) -> Result<(), String> {
+        self.send_text(control, explicit, false)
+    }
+
+    fn send_text(
+        &mut self,
+        control: &SessionControl,
+        explicit: bool,
+        automatic: bool,
+    ) -> Result<(), String> {
         let (sequence, text) = windows_text().map_err(str::to_owned)?;
         let Some(text) = text else {
             self.state.local_handled(sequence, None);
@@ -378,7 +389,11 @@ impl Clipboard {
             self.state.prefer_mac = sequence;
             return Ok(());
         }
-        match control.clipboard(&text) {
+        match if automatic {
+            control.sync_clipboard_text(&text)
+        } else {
+            control.clipboard(&text)
+        } {
             Ok(()) => {
                 self.state.local_handled(sequence, Some(fingerprint));
                 self.note_activity(Instant::now());
@@ -398,7 +413,8 @@ impl Clipboard {
             return None;
         }
         let now = Instant::now();
-        let mut notice = None;
+        let mut notice = std::mem::take(&mut self.paste_error)
+            .then_some("未能同步本地文本，已取消粘贴。请重试或暂停同步后粘贴 Mac 内容。");
         if now >= self.next_work {
             self.next_work = now + LOCAL_POLL;
             let sequence = raw::seq_num();
@@ -412,7 +428,7 @@ impl Clipboard {
                     notice = Some("Windows 剪贴板已更新，保留了新内容。");
                 }
                 self.state.invalidate_receive();
-                let _ = self.send(control, false);
+                let _ = self.send_text(control, false, true);
             } else if self.state.seen_windows.is_none() {
                 self.state.seen_windows = sequence;
             }

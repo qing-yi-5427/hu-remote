@@ -49,13 +49,19 @@ import { FIXED_WINDOW_DEFAULT, fixedWindowCss, parseFixedWindow } from './ard/st
         function closeMenu(){menu.hidden=true;tools.setAttribute('aria-expanded','false');}
         function divider(){menu.append(document.createElement('hr'));}
         const panel = action => window.mirraWinPanel?.(action);
-        item('\ue898',t('发送文件'),()=>panel('upload'));
-        item('\ue896',t('接收文件'),()=>panel('download'));
-        item('\ue77f',t('剪贴板'),()=>panel('image'));
-        divider();
-        item('\ue765',t('快捷键与输入法'),()=>panel('shortcuts'));
-        item('\ue962',t('锁定鼠标'),()=>panel('capture'));
-        item('\ue713',t('输入与后台'),()=>panel('settings'));
+        if (q.get('deskReadOnly') !== '1' && q.get('consent') !== 'observe') {
+            const clip = button(actions,'\ue77f',t('剪贴板'),t('剪贴板'),()=>panel('image'));
+            clip.className='deskQuick';
+            const files = button(actions,'\ue898',t('发送文件'),t('发送文件'),()=>panel('upload'));
+            files.className='deskQuick';
+            item('\ue898',t('发送文件'),()=>panel('upload'));
+            item('\ue896',t('接收文件'),()=>panel('download'));
+            item('\ue77f',t('剪贴板'),()=>panel('image'));
+            divider();
+            item('\ue765',t('快捷键与输入法'),()=>panel('shortcuts'));
+            item('\ue962',t('锁定鼠标'),()=>panel('capture'));
+            item('\ue713',t('输入与后台'),()=>panel('settings'));
+        }
         item('\ue946',t('会话诊断'),()=>panel('diagnostics'));
         item('\ue9e9',t('显示与音频设置'),async()=>{
             const {default:UI}=await import('./noVNC/app/ui.js');

@@ -21,6 +21,7 @@ enum Operation {
 
 #[derive(Serialize)]
 struct Reply {
+    remote: bool,
     id: u32,
     text: Option<String>,
     image: Option<u32>,
@@ -65,6 +66,7 @@ impl Clipboard {
                 send_reply(
                     view,
                     Reply {
+                        remote: before == current && current != 0 && self.remote == Some(current),
                         id,
                         text,
                         image,
@@ -186,6 +188,7 @@ pub fn observe(view: &wry::WebView, json: &str) {
         Ok(Operation::Read { id, .. }) => send_reply(
             view,
             Reply {
+                remote: false,
                 id,
                 text: None,
                 image: None,

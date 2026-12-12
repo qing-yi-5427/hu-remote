@@ -6,7 +6,13 @@ mod home;
 mod i18n;
 mod input;
 mod licenses;
+mod profile_save;
 mod profiles;
+mod studio_launch;
+use profile_save::PendingProfileSave;
+#[cfg(test)]
+use profile_save::{SavedProfile, store_profile, store_profile_using};
+use studio_launch::{StudioLaunch, StudioProgress};
 #[cfg(feature = "qa")]
 mod qa;
 mod settings;
@@ -17,8 +23,7 @@ mod viewer;
 mod window;
 
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -80,64 +85,6 @@ struct Notice {
     error: bool,
 }
 
-struct StudioLaunch {
-    command: Command,
-    host: String,
-    credentials: Option<Zeroizing<Vec<u8>>>,
-    local_video: bool,
-}
-
-impl StudioLaunch {
-    fn spawn(&mut self) -> Result<std::process::Child, String> {
-        let mut child = self.command.spawn().map_err(|error| error.to_string())?;
-        if let Some(credentials) = &self.credentials {
-            let mut stdin = child.stdin.take().ok_or(t("无法打开专用登录通道。"))?;
-            stdin
-                .write_all(credentials)
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(child)
-    }
-
-    fn open(mut self) -> Result<(), String> {
-        self.command.arg("--host").arg(&self.host);
-        let mut child = self.spawn()?;
-        // A driver may pass the isolated probe and fault on the first real
-        // decode surface. Retry a startup access violation once in H.264.
-        // A normal close (including a cancelled login) must never reconnect.
-        let window = if self.local_video {
-            Duration::from_secs(5)
-        } else {
-            Duration::from_millis(220)
-        };
-        let started = std::time::Instant::now();
-        loop {
-            std::thread::sleep(Duration::from_millis(110));
-            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-                if status.success() {
-                    return Ok(());
-                }
-                if self.local_video && status.code().map(|n| n as u32) == Some(0xc0000005) {
-                    self.local_video = false;
-                    self.command.env("HU_REMOTE_DISABLE_NVDEC", "1").args([
-                        "--codec",
-                        "h264",
-                        "--native-gpu",
-                        "0",
-                    ]);
-                    child = self.spawn()?;
-                    continue;
-                }
-                return Err(tf("屏幕共享进程已退出（{}）。", &[&status]));
-            }
-            if started.elapsed() >= window {
-                break;
-            }
-        }
-        Ok(())
-    }
-}
-
 struct App {
     brand_icon: egui::TextureHandle,
     licenses: Option<licenses::Page>,
@@ -155,6 +102,18 @@ struct App {
     credential_source: Option<Profile>,
     preference_base: Option<Profile>,
     advanced: bool,
+    scroll_advanced: bool,
+    filter: String,
+    preference_error: Option<String>,
+    confirm_rebind: bool,
+    focus_address: bool,
+    stable_since: Option<Instant>,
+    studio_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    studio_login: Option<Receiver<bool>>,
+    studio_phase: Option<Receiver<&'static str>>,
+    studio_progress: String,
+    remember_after_login: bool,
+    session_clipboard: Option<bool>,
     delete_confirmation: bool,
     wake: Option<Receiver<Result<(), String>>>,
     profile_save: Option<PendingProfileSave>,
@@ -236,6 +195,18 @@ impl App {
             credential_source: None,
             preference_base: None,
             advanced: false,
+            scroll_advanced: false,
+            filter: String::new(),
+            preference_error: None,
+            confirm_rebind: false,
+            focus_address: false,
+            stable_since: None,
+            studio_cancel: None,
+            studio_login: None,
+            studio_phase: None,
+            studio_progress: String::new(),
+            remember_after_login: false,
+            session_clipboard: None,
             delete_confirmation: false,
             wake: None,
             profile_save: None,
@@ -327,11 +298,9 @@ impl App {
         self.password.zeroize();
         self.password_visible = false;
         self.credential_source = None;
-        self.advanced = self.profile.ssh
-            || self.profile.virtual_display
-            || self.profile.reduced_color
-            || !self.profile.fallback.is_empty()
-            || !self.profile.wake_mac.is_empty();
+        self.preference_error = None;
+        self.advanced = self.profile.advanced_open;
+        self.scroll_advanced = false;
         self.status = None;
         self.wake_status = None;
         if let Err(error) = result {
@@ -448,272 +417,6 @@ impl App {
         });
     }
 
-    fn save_profile(&mut self) {
-        if let Err(error) = self.save_profile_inner() {
-            self.fail(error);
-        } else {
-            self.inform(t("连接配置已保存。"));
-        }
-    }
-
-    fn record_preferences(&mut self, before: Profile) {
-        if self.preference_base.is_none() && profiles::preferences_changed(&before, &self.profile) {
-            self.preference_base = Some(before);
-        }
-    }
-
-    fn preferences_have_saved_host(&self) -> bool {
-        self.profiles.iter().any(|saved| {
-            saved.id == self.profile.id
-                && saved
-                    .host
-                    .trim()
-                    .trim_end_matches('.')
-                    .eq_ignore_ascii_case(self.profile.host.trim().trim_end_matches('.'))
-        })
-    }
-
-    fn flush_preferences(&mut self) -> Result<(), String> {
-        let Some(before) = self.preference_base.take() else {
-            return Ok(());
-        };
-        if !profiles::preferences_changed(&before, &self.profile) {
-            return Ok(());
-        }
-        let Some(path) = self.path.as_ref() else {
-            return Err(t("找不到 Windows 本地数据目录。").into());
-        };
-        let mut draft = self.profile.clone();
-        if !self.preferences_have_saved_host() {
-            if connection::endpoint(&draft).is_err() {
-                self.preference_base = Some(before);
-                return Ok(());
-            }
-            if !draft.id.is_empty() && draft.name == before.name {
-                draft.name.clear();
-            }
-            draft.id.clear();
-            draft.remember = false;
-        }
-        let _lock = match profiles::try_lock_store(path) {
-            Ok(lock) => lock,
-            Err(error) => {
-                self.preference_base = Some(before);
-                return Err(profile_lock_error(error));
-            }
-        };
-        let mut rows =
-            profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
-        let expected = self.profiles.iter().find(|saved| saved.id == draft.id);
-        let (profile, retired) = profiles::apply_preferences(&mut rows, expected, &before, &draft)
-            .ok_or(t("此连接配置已在其他窗口更改。请重新选择。"))?;
-        profiles::store(path, &rows).map_err(|error| tf("无法保存连接配置。{}", &[&error]))?;
-        if retired {
-            if self.credential_source.take().is_some() {
-                self.password.zeroize();
-                self.password_visible = false;
-            }
-            self.profile.remember &= !self.password.is_empty() && self.credential_source.is_none();
-        }
-        if self.profile.fixed_window != profile.fixed_window {
-            self.fixed_window_input = profile.fixed_window.to_string();
-        }
-        profiles::refresh_preferences(&mut self.profile, &profile);
-        self.profile.id.clone_from(&profile.id);
-        self.profile.credential_revision = profile.credential_revision;
-        self.profiles = rows;
-        if retired && let Err(error) = profiles::delete_password(&profile.id) {
-            return Err(tf("配置已保存，但无法删除旧密码。{}", &[&error]));
-        }
-        Ok(())
-    }
-
-    fn save_profile_inner(&mut self) -> Result<(), String> {
-        if self.profile_save.is_some() {
-            return Err(t("正在保存连接配置…").into());
-        }
-        let (path, profile, previous) = self.prepare_profile_save()?;
-        let saved = store_profile(&path, profile, previous.as_ref(), &self.password, false)?;
-        self.apply_profile_save(saved, true).map_or(Ok(()), Err)
-    }
-
-    fn prepare_profile_save(&self) -> Result<(PathBuf, Profile, Option<Profile>), String> {
-        connection::endpoint(&self.profile)?;
-        let mut profile = self.profile.clone();
-        if profile.screen == ScreenMode::Dynamic
-            && profile.virtual_resolution == VirtualResolution::FixedWindow
-        {
-            profile.fixed_window = self.fixed_window_size()?;
-        }
-        if profile.remember && self.password.is_empty() {
-            return Err(t("请输入要保存的密码，或取消选中「记住密码」。").into());
-        }
-        let path = self
-            .path
-            .clone()
-            .ok_or(t("找不到 Windows 本地数据目录。"))?;
-        let previous = self
-            .profiles
-            .iter()
-            .find(|saved| saved.id == profile.id)
-            .cloned();
-        Ok((path, profile, previous))
-    }
-
-    fn start_profile_save(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        if self.profile_save.is_some() {
-            // An automatic reconnect may finish before the same form's save.
-            return Ok(());
-        }
-        let (path, profile, previous) = self.prepare_profile_save()?;
-        let password = self.password.clone();
-        let result = background(ctx, move || {
-            store_profile(&path, profile, previous.as_ref(), &password, true)
-        });
-        self.profile_save = Some(PendingProfileSave {
-            draft: self.profile.clone(),
-            fixed_window_input: self.fixed_window_input.clone(),
-            password: self.password.clone(),
-            result,
-        });
-        Ok(())
-    }
-
-    fn apply_profile_save(&mut self, saved: SavedProfile, current: bool) -> Option<String> {
-        self.profiles = saved.profiles;
-        if current {
-            self.profile = saved.profile;
-            self.preference_base = None;
-            self.credential_source = self.profile.remember.then(|| self.profile.clone());
-        }
-        saved.warning
-    }
-
-    fn poll_profile_save(&mut self, ctx: &egui::Context) {
-        let Some(result) = self
-            .profile_save
-            .as_ref()
-            .and_then(|save| poll_background(&save.result))
-        else {
-            return;
-        };
-        let save = self.profile_save.take().expect("polled a pending save");
-        let current = save.draft == self.profile
-            && save.fixed_window_input == self.fixed_window_input
-            && save.password == self.password;
-        let warning = match result {
-            Ok(saved) => self.apply_profile_save(saved, current),
-            Err(error) => Some(error),
-        };
-        if let Some(message) = warning {
-            if let Some(viewer) = &mut self.viewer {
-                viewer.show_notice(ctx, message);
-            } else {
-                self.fail(message);
-            }
-        }
-    }
-
-    fn fixed_window_size(&self) -> Result<FixedWindowSize, String> {
-        FixedWindowSize::parse(&self.fixed_window_input).ok_or_else(|| {
-            t("请输入宽 × 高，例如 2560 × 1440。宽度 640–16384，高度 480–16384 像素。").to_owned()
-        })
-    }
-
-    fn remember_fixed_window(&mut self) -> Result<(), String> {
-        let Some(path) = self.path.as_ref() else {
-            return Ok(());
-        };
-        let Some(saved) = self
-            .profiles
-            .iter()
-            .find(|profile| profile.id == self.profile.id && !profile.id.is_empty())
-        else {
-            return Ok(());
-        };
-        let mode = self.profile.virtual_resolution;
-        let fixed = if mode == VirtualResolution::FixedWindow {
-            Some(self.fixed_window_size()?)
-        } else if saved.virtual_resolution == VirtualResolution::FixedWindow {
-            None
-        } else {
-            return Ok(());
-        };
-        let destination = connection::endpoint(&self.profile)?;
-        let same_mac = |profile: &Profile| {
-            connection::endpoint(profile).is_ok_and(|endpoint| {
-                endpoint.port == destination.port
-                    && endpoint
-                        .host
-                        .trim_end_matches('.')
-                        .eq_ignore_ascii_case(destination.host.trim_end_matches('.'))
-            })
-        };
-        if !same_mac(saved)
-            || (saved.virtual_resolution == mode
-                && fixed.is_none_or(|size| {
-                    saved.fixed_window == size && saved.screen == ScreenMode::Dynamic
-                }))
-        {
-            return Ok(());
-        }
-        let _lock = profiles::try_lock_store(path).map_err(profile_lock_error)?;
-        let mut latest =
-            profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
-        if let Some(stored) = latest
-            .iter_mut()
-            .find(|profile| profile.id == self.profile.id && same_mac(profile))
-        {
-            stored.virtual_resolution = mode;
-            if let Some(size) = fixed {
-                stored.screen = ScreenMode::Dynamic;
-                stored.fixed_window = size;
-            }
-            profiles::store(path, &latest).map_err(|error| error.to_string())?;
-            if let Some(size) = fixed {
-                self.profile.fixed_window = size;
-            }
-            self.profiles = latest;
-        }
-        Ok(())
-    }
-
-    fn delete_profile(&mut self) {
-        if self.profile_save.is_some() {
-            self.inform(t("正在保存连接配置…"));
-            return;
-        }
-        let Some(path) = &self.path else { return };
-        let id = self.profile.id.clone();
-        let result = (|| -> Result<_, String> {
-            let _lock = profiles::try_lock_store(path).map_err(profile_lock_error)?;
-            let mut rows =
-                profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
-            let expected = self.profiles.iter().find(|row| row.id == id);
-            if expected.is_none() || rows.iter().find(|row| row.id == id) != expected {
-                return Err(t("此连接配置已在其他窗口更改。请重新打开互后重试。").into());
-            }
-            rows.retain(|profile| profile.id != id);
-            profiles::store(path, &rows).map_err(|error| tf("无法删除连接配置。{}", &[&error]))?;
-            Ok((rows, profiles::delete_password(&id)))
-        })();
-        match result {
-            Ok((rows, password)) => {
-                self.profiles = rows;
-                self.preference_base = None;
-                self.select_profile(Profile::default());
-                match password {
-                    Ok(()) => self.inform(t("连接配置已删除。")),
-                    Err(error) => self.fail(tf(
-                        "配置已删除，但无法删除 Windows 中保存的密码。{}",
-                        &[&error],
-                    )),
-                }
-            }
-            Err(error) => self.fail(error),
-        }
-    }
-
     fn scan(&mut self, ctx: &egui::Context) {
         if self.scanning.is_some() {
             return;
@@ -752,14 +455,23 @@ impl App {
         let result = self.studio_command(high_performance);
         match result {
             Ok(launch) => {
-                if self.profile.remember
+                self.remember_after_login = self.viewer.is_none()
+                    && self.profile.remember
                     && self.credential_source.is_none()
-                    && launch.credentials.is_some()
-                    && let Err(error) = self.save_profile_inner()
-                {
-                    self.fail(error);
-                    return;
-                }
+                    && launch.credentials.is_some();
+                let (login, login_rx) = mpsc::channel();
+                let (phases, phase_rx) = mpsc::channel();
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.studio_cancel = Some(cancel.clone());
+                self.studio_login = Some(login_rx);
+                self.studio_phase = Some(phase_rx);
+                self.studio_progress = t("正在打开会话…").into();
+                let progress = StudioProgress {
+                    cancel,
+                    login,
+                    phases,
+                    ctx: ctx.clone(),
+                };
                 let preference_warning = if high_performance {
                     self.remember_fixed_window()
                         .err()
@@ -767,14 +479,10 @@ impl App {
                 } else {
                     None
                 };
-                let wake = self.profile.wake_mac.trim().to_owned();
                 self.status = None;
                 self.password_visible = false;
                 self.studio = Some(background(ctx, move || {
-                    if !wake.is_empty() && ard_links::wake(&wake).is_ok() {
-                        std::thread::sleep(Duration::from_secs(2));
-                    }
-                    launch.open().map(|()| preference_warning)
+                    launch.monitor(Some(progress)).map(|()| preference_warning)
                 }));
             }
             Err(error) => self.fail(error),
@@ -782,13 +490,26 @@ impl App {
     }
 
     fn studio_command(&self, high_performance: bool) -> Result<StudioLaunch, String> {
-        let destination = connection::endpoint(&self.profile)?;
-        let ssh = connection::ssh_config(&self.profile, &destination)?;
+        let connection::Route {
+            main: destination,
+            fallback,
+            ssh,
+        } = connection::validate(&self.profile)?;
         let program = std::env::current_exe().map_err(|error| error.to_string())?;
         let mut command = Command::new(program);
         command.arg("--studio");
         command.env("PERCHDESK_LANGUAGE", i18n::current().tag());
         let direct = ssh.is_none();
+        if let Some(backup) = fallback {
+            command
+                .arg("--fallback-host")
+                .arg(backup.host)
+                .arg("--fallback-port")
+                .arg(backup.port.to_string());
+        }
+        if !self.profile.wake_mac.trim().is_empty() {
+            command.arg("--wake-mac").arg(self.profile.wake_mac.trim());
+        }
         if high_performance && direct {
             let mode = match self.native_gpu {
                 Some(true) => "1",
@@ -841,7 +562,12 @@ impl App {
         if self.profile.read_only {
             command.arg("--view-only").arg("1");
         }
-        if !self.profile.clipboard || self.profile.read_only {
+        if !self
+            .viewer
+            .as_ref()
+            .map_or(self.profile.clipboard, Viewer::clipboard_enabled)
+            || self.profile.read_only
+        {
             command.arg("--clipboard").arg("0");
         }
         if !self.profile.mac_shortcuts {
@@ -926,6 +652,7 @@ impl App {
                 }
                 plan.discovery_hint = connection::discovery_hint(&self.discovered, &plan.main);
                 self.plan = Some(plan);
+                self.session_clipboard = None;
                 self.retries = 0;
                 self.start_task(ctx);
             }
@@ -953,6 +680,8 @@ impl App {
         self.task = None;
         self.plan = None;
         self.retry_at = None;
+        self.stable_since = None;
+        self.session_clipboard = None;
         self.confirm_type = false;
         if matches!(&self.verify, Some((Verification::TypePassword, _))) {
             self.verify = None;
@@ -1131,7 +860,34 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(result) = self.studio.as_ref().and_then(poll_background) {
+        if let Some(phase) = self
+            .studio_phase
+            .as_ref()
+            .and_then(|rx| rx.try_iter().last())
+        {
+            self.studio_progress = t(phase).into();
+        }
+        let finished = self.studio.as_ref().and_then(poll_background);
+        if self
+            .studio_login
+            .as_ref()
+            .is_some_and(|rx| rx.try_recv() == Ok(true))
+        {
+            self.studio_cancel = None;
+            if self.remember_after_login {
+                if let Err(err) = self.start_profile_save(ctx) {
+                    self.fail(err)
+                }
+            } else {
+                self.note_recent();
+            }
+            self.remember_after_login = false;
+        }
+        if let Some(result) = finished {
+            self.studio_cancel = None;
+            self.studio_login = None;
+            self.studio_phase = None;
+            self.remember_after_login = false;
             self.studio = None;
             if let Some(viewer) = &mut self.viewer {
                 if let Err(error) = result {
@@ -1243,8 +999,12 @@ impl App {
                         if self.mode.fullscreen {
                             viewer.fullscreen_changed(ctx, true);
                         }
+                        if let Some(sync) = self.session_clipboard {
+                            viewer.set_clipboard(sync);
+                        }
                         self.viewer = Some(viewer);
-                        self.retries = 0;
+                        self.stable_since = None;
+                        self.note_recent();
                     }
                     self.password_visible = false;
                 }
@@ -1264,6 +1024,16 @@ impl App {
                     retryable,
                 } => {
                     self.task = None;
+                    if let Some(viewer) = &self.viewer {
+                        self.session_clipboard = Some(viewer.clipboard_enabled());
+                    }
+                    if self
+                        .stable_since
+                        .take()
+                        .is_some_and(|start| start.elapsed() >= Duration::from_secs(10))
+                    {
+                        self.retries = 0;
+                    }
                     self.viewer = None;
                     self.confirm_type = false;
                     if matches!(&self.verify, Some((Verification::TypePassword, _))) {
@@ -1283,8 +1053,8 @@ impl App {
                         self.retries += 1;
                         self.retry_at = Some(Instant::now() + wait);
                         self.inform(tf(
-                            "连接中断，正在准备重新连接（{}/{}）。",
-                            &[&self.retries, &MAX_RETRIES],
+                            "连接中断（{}/{}）· {}",
+                            &[&self.retries, &MAX_RETRIES, &reason],
                         ));
                         ctx.request_repaint_after(wait);
                     } else {
@@ -1293,6 +1063,9 @@ impl App {
                     }
                 }
             }
+        }
+        if self.viewer.as_ref().is_some_and(Viewer::has_frame) {
+            self.stable_since.get_or_insert_with(Instant::now);
         }
         if let Some(when) = self.retry_at {
             let now = Instant::now();
@@ -1408,157 +1181,6 @@ impl App {
     }
 }
 
-struct PendingProfileSave {
-    draft: Profile,
-    fixed_window_input: String,
-    password: Zeroizing<String>,
-    result: Receiver<Result<SavedProfile, String>>,
-}
-
-struct SavedProfile {
-    profile: Profile,
-    profiles: Vec<Profile>,
-    warning: Option<String>,
-}
-
-fn store_profile(
-    path: &Path,
-    profile: Profile,
-    previous: Option<&Profile>,
-    password: &Zeroizing<String>,
-    background: bool,
-) -> Result<SavedProfile, String> {
-    let _lock = if background {
-        profiles::lock_store(path)
-    } else {
-        profiles::try_lock_store(path)
-    }
-    .map_err(profile_lock_error)?;
-    store_profile_using(
-        path,
-        profile,
-        previous,
-        password,
-        profiles::read_password,
-        profiles::save_password,
-        profiles::delete_password,
-    )
-}
-
-fn profile_lock_error(error: std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::WouldBlock {
-        return t("正在保存连接配置。请稍后再试。").into();
-    }
-    tf("无法锁定配置文件。{}", &[&error])
-}
-
-// The caller holds the profile-store lock across each credential and JSON phase.
-fn store_profile_using(
-    path: &Path,
-    mut profile: Profile,
-    previous: Option<&Profile>,
-    password: &Zeroizing<String>,
-    read_password: impl FnOnce(&str) -> std::io::Result<Zeroizing<String>>,
-    write_password: impl Fn(&str, &str) -> std::io::Result<()>,
-    delete_password: impl Fn(&str) -> std::io::Result<()>,
-) -> Result<SavedProfile, String> {
-    let mut latest =
-        profiles::load(path).map_err(|error| tf("无法读取已保存的连接。{}", &[&error]))?;
-    let existing = if profile.id.is_empty() {
-        None
-    } else {
-        latest.iter().position(|saved| saved.id == profile.id)
-    };
-    if !profile.id.is_empty() && (existing.is_none() || existing.map(|i| &latest[i]) != previous) {
-        return Err(t("此连接配置已在其他窗口更改。请重新打开互后重试。").into());
-    }
-    if profile.id.is_empty() {
-        profile.id = profiles::new_id();
-    }
-    profile.name = profile.title().to_owned();
-    profile.username = profile.username.trim().to_owned();
-    let previous_password = if profile.remember {
-        match read_password(&profile.id) {
-            Ok(password) => Some(password),
-            Err(error)
-                if error.raw_os_error()
-                    == Some(windows_sys::Win32::Foundation::ERROR_NOT_FOUND as i32) =>
-            {
-                None
-            }
-            Err(error) => return Err(tf("无法加载保存的密码，请重新输入。{}", &[&error])),
-        }
-    } else {
-        None
-    };
-
-    let writes_password = profile.remember
-        && (previous_password.as_ref() != Some(password)
-            || previous.is_none_or(|old| !old.remember || !profile.matches_credential(old)));
-    profile.credential_revision = previous.map_or(0, |old| old.credential_revision);
-    if writes_password {
-        profile.credential_revision = profile
-            .credential_revision
-            .checked_add(1)
-            .ok_or_else(|| t("无法更新已保存的密码，请新建连接配置。").to_owned())?;
-    }
-    let staged = existing.filter(|&index| writes_password && latest[index].remember);
-    let store = |rows: &[Profile]| {
-        profiles::store(path, rows).map_err(|error| tf("无法保存连接配置。{}", &[&error]))
-    };
-    if let Some(index) = staged {
-        // Retire the old binding before overwriting its credential. An interrupted
-        // update then requires re-entry instead of loading a newly written password.
-        latest[index].remember = false;
-        store(&latest)?;
-    }
-
-    let result = (|| {
-        if writes_password {
-            write_password(&profile.id, password)
-                .map_err(|error| tf("无法将密码保存到 Windows 凭据管理器。{}", &[&error]))?;
-        }
-        if let Some(index) = existing {
-            latest[index] = profile.clone();
-        } else {
-            latest.push(profile.clone());
-        }
-        store(&latest)
-    })();
-    if let Err(error) = result {
-        if writes_password {
-            let restored = previous_password
-                .as_deref()
-                .is_some_and(|old| write_password(&profile.id, old).is_ok());
-            if !restored {
-                let _ = delete_password(&profile.id);
-            }
-            if let Some(index) = staged {
-                if restored {
-                    latest[index] = previous.expect("staged an existing record").clone();
-                    if store(&latest).is_ok() {
-                        return Err(error);
-                    }
-                }
-                return Err(tf("{} 已停用旧密码，请重新打开互并重新输入。", &[&error]));
-            }
-        }
-        return Err(error);
-    }
-    let warning = if profile.remember {
-        None
-    } else {
-        delete_password(&profile.id)
-            .err()
-            .map(|error| tf("配置已保存，但无法删除旧密码。{}", &[&error]))
-    };
-    Ok(SavedProfile {
-        profile,
-        profiles: latest,
-        warning,
-    })
-}
-
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         LINE.to_normalized_gamma_f32()
@@ -1655,7 +1277,9 @@ impl Drop for App {
             // Also keep the credential and configuration writes together if the windowing host exits early.
             let _ = save.result.recv();
         }
-        let _ = self.flush_preferences();
+        if self.preference_error.is_none() {
+            let _ = self.flush_preferences();
+        }
     }
 }
 
@@ -1783,6 +1407,7 @@ mod launcher_tests {
         profiles::store(&path, &[a.clone(), b.clone()]).unwrap();
         app.path = Some(path.clone());
         app.select_profile(a.clone());
+        app.profile.advanced_open = true;
         app.profile.name = "First renamed".into();
         app.profile.keep_awake = true;
         app.profile.fallback = "fallback.example:5901".into();
@@ -1818,9 +1443,80 @@ mod launcher_tests {
         assert_eq!(rows[1].wake_mac, "00:11:22:33:44:55");
         let (mut reopened, _) = launcher(&rows, Startup::default(), false);
         reopened.select_profile(rows[0].clone());
-        assert!(reopened.profile.keep_awake);
+        assert!(reopened.profile.keep_awake && reopened.advanced);
         reopened.select_profile(rows[1].clone());
         assert!(!reopened.profile.clipboard);
+    }
+
+    #[test]
+    fn invalid_port_and_read_failures_keep_the_previous_profile_and_retryable_draft() {
+        let saved = profile("a", "First", "a.invalid");
+        let (mut app, _) = launcher(std::slice::from_ref(&saved), Startup::default(), false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        app.path = Some(path.clone());
+        profiles::store(&path, std::slice::from_ref(&saved)).unwrap();
+        app.profile.port.clear();
+        app.record_preferences(saved.clone());
+        assert!(app.flush_preferences().is_err());
+        assert!(profiles::load(&path).unwrap()[0] == saved);
+        app.profile.port = saved.port.clone();
+        app.profile.keep_awake = true;
+        fs::write(&path, "{").unwrap();
+        assert!(app.flush_preferences().is_err() && app.preference_base.is_some());
+        profiles::store(&path, std::slice::from_ref(&saved)).unwrap();
+        app.flush_preferences().unwrap();
+        assert!(profiles::load(&path).unwrap()[0].keep_awake);
+        assert!(app.preference_base.is_none() && app.preference_error.is_none());
+    }
+
+    #[test]
+    fn studio_and_native_share_direct_backup_but_never_bypass_an_ssh_tunnel() {
+        let saved = profile("a", "First", "a.invalid");
+        let (mut app, _) = launcher(&[saved], Startup::default(), false);
+        app.profile.fallback = "backup.invalid:5912".into();
+        let launch = app.studio_command(true).unwrap();
+        assert_eq!(
+            command_setting(&launch, "--fallback-host").as_deref(),
+            Some("backup.invalid")
+        );
+        assert_eq!(
+            command_setting(&launch, "--fallback-port").as_deref(),
+            Some("5912")
+        );
+        app.profile.ssh = true;
+        app.profile.ssh_user = "test".into();
+        assert!(command_setting(&app.studio_command(true).unwrap(), "--fallback-host").is_none());
+        assert!(
+            super::connection::validate(&app.profile)
+                .unwrap()
+                .fallback
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn delete_modal_blocks_enter_login() {
+        let saved = profile("a", "First", "a.invalid");
+        let (mut app, ctx) = launcher(&[saved], Startup::default(), false);
+        app.launch = None;
+        app.profile.screen = ScreenMode::Original;
+        app.profile.username.clear();
+        app.password.push_str("synthetic");
+        app.delete_confirmation = true;
+        first_screen(&mut app, &ctx);
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        });
+        let _ = ctx.run(input, |ctx| {
+            app.update(ctx, &mut eframe::Frame::_new_kittest())
+        });
+        assert!(app.status.is_none() && app.task.is_none() && app.studio.is_none());
     }
 
     #[test]
@@ -1984,15 +1680,15 @@ mod launcher_tests {
         assert!(!before.contains(&ViewportCommand::Close));
 
         finish_save.send(Err("fixture error".into())).unwrap();
-        let closed = ctx.run(egui::RawInput::default(), |ctx| {
+        let failed = ctx.run(egui::RawInput::default(), |ctx| {
             app.update(ctx, &mut eframe::Frame::_new_kittest())
         });
         assert!(
-            closed.viewport_output[&egui::ViewportId::ROOT]
+            !failed.viewport_output[&egui::ViewportId::ROOT]
                 .commands
                 .contains(&ViewportCommand::Close)
         );
-        assert!(app.profile_save.is_none());
+        assert!(app.profile_save.is_none() && app.status.is_some());
     }
 
     #[test]
@@ -2764,6 +2460,12 @@ mod studio_launch_tests {
             .open(path)
             .unwrap();
         writeln!(report, "{}", serde_json::to_string(&attempt).unwrap()).unwrap();
+        if let Ok(signal) = env::var("HU_QA_STUDIO_SIGNAL") {
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "\nHU:WINDOW\nHU:LOGIN\nHU:{signal}").unwrap();
+            out.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(220));
+        }
         let status: u32 = match (env::var("HU_QA_STUDIO_EXIT").unwrap().as_str(), index) {
             ("recover" | "second-failure", 0) | ("second-failure", 1) => 0xc000_0005,
             ("other-error", 0) => 17,
@@ -2811,6 +2513,43 @@ mod studio_launch_tests {
             assert!(runs[1].nvdec_disabled);
         }
         assert!(runs.iter().all(|run| run.credentials_received));
+    }
+
+    #[test]
+    fn credentials_require_a_positive_child_acknowledgement() {
+        for (signal, expected) in [
+            ("MANUAL", false),
+            ("FAILED", false),
+            ("AUTHENTICATED", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut command = Command::new(env::current_exe().unwrap());
+            command
+                .args([CHILD, "--exact", "--ignored", "--"])
+                .args(LAUNCH_ARGS)
+                .env("HU_QA_STUDIO_ATTEMPTS", dir.path().join("attempts.jsonl"))
+                .env("HU_QA_STUDIO_EXIT", "normal")
+                .env("HU_QA_STUDIO_SIGNAL", signal)
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null());
+            let (login, rx) = super::mpsc::channel();
+            let (phases, _) = super::mpsc::channel();
+            let launch = StudioLaunch {
+                command,
+                host: "fixture.invalid".into(),
+                credentials: Some(Zeroizing::new(FAKE_CREDENTIALS.to_vec())),
+                local_video: false,
+            };
+            launch
+                .monitor(Some(super::StudioProgress {
+                    cancel: Default::default(),
+                    login,
+                    phases,
+                    ctx: Default::default(),
+                }))
+                .unwrap();
+            assert_eq!(rx.try_recv() == Ok(true), expected);
+        }
     }
 
     #[test]

@@ -6,6 +6,8 @@ const encoded = new TextEncoder();
 
 export function installStudioText({ current, sync, ctrlCommand, notify }) {
     let nextId = 0;
+    let generation = 0;
+    let polling = false;
     const replies = new Map();
     window.perchDeskClipboardResult = reply => replies.get(reply.id)?.(reply);
 
@@ -27,13 +29,18 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
     const usable = rfb => rfb && rfb === current() && rfb._rfbAppleARD &&
         rfb._rfbConnectionState === 'connected' && rfb._ardEncryptionEnabled && !rfb.viewOnly;
 
-    async function sendLocal(force, rfb = current(), allowImage = true) {
-        if (!usable(rfb)) return false;
+    async function sendLocal(force, rfb = current(), allowImage = true, paste = false) {
+        const epoch = generation;
+        const guarded = !force || paste;
+        const valid = () => !guarded || (epoch === generation && sync() && document.hasFocus());
+        if (!valid() || !usable(rfb)) return false;
         const reply = await readWindows(force);
-        if (!usable(rfb) || !reply || requested?.resolve) return false;
+        if (!valid() || !usable(rfb) || !reply || requested?.resolve) return false;
+        if (paste && reply.remote) return true;
         images.observe(rfb, reply.sequence, reply.image);
         if (typeof reply.text !== 'string') {
-            const sent = allowImage && await images.send(rfb, reply.image);
+            if (paste && reply.image && images.delivered(rfb, reply.image)) return true;
+            const sent = allowImage && await images.send(rfb, reply.image, paste);
             if (sent) nextRemoteRead = Math.max(nextRemoteRead, performance.now() + 750);
             return sent;
         }
@@ -51,7 +58,7 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
         return true;
     }
 
-    const images = systemImages(rfb => sync() && usable(rfb));
+    const images = systemImages(rfb => sync() && document.hasFocus() && usable(rfb));
     let requested;
     let nextRemoteRead = 0;
     let lastWriteWarning = -Infinity;
@@ -115,26 +122,38 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
         });
     }
 
+    function invalidate() {
+        generation++;
+        images.textChanged();
+        for (const resolve of replies.values()) resolve(null);
+    }
     const poll = async () => {
         const rfb = current();
         if (!sync() || !document.hasFocus() || !usable(rfb) || requested?.resolve) return;
-        await sendLocal(false, rfb);
+        if (polling) return;
+        const epoch = generation;
+        polling = true;
+        try { await sendLocal(false, rfb); }
+        finally { polling = false; }
+        if (epoch !== generation) return;
         if (!sync() || !document.hasFocus() || !usable(rfb) || performance.now() < nextRemoteRead) return;
         nextRemoteRead = performance.now() + 1500;
         requestRemote(rfb, false);
     };
     window.addEventListener('focus', poll);
+    window.addEventListener('blur', invalidate);
     const pollHandle = setInterval(poll, 350);
-    window.addEventListener('pagehide', () => { clearInterval(pollHandle); cancel(); }, { once: true });
+    window.addEventListener('pagehide', () => { clearInterval(pollHandle); invalidate(); cancel(); }, { once: true });
 
     function attach(rfb) {
+        invalidate();
         cancel();
         window.dispatchEvent(new Event('perchdesk-text-session'));
         rfb.addEventListener('disconnect', () => {
             if (requested?.rfb === rfb) cancel();
         }, { once: true });
         nextRemoteRead = performance.now() + 1500;
-        rfb._perchAcceptImage = () => sync() && usable(rfb);
+        rfb._perchAcceptImage = () => sync() && document.hasFocus() && usable(rfb);
         rfb._perchRemoteImage = blob => {
             // Back off repeated copies only after storing or recognizing the image.
             void images.receive(rfb, blob).then(handled => {
@@ -145,7 +164,7 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
         rfb._writeClipboard = text => {
             const token = requested?.rfb === rfb ? requested : null;
             const manual = !!token;
-            if (!usable(rfb) || (!sync() && !manual) || typeof text !== 'string' || text.length > maxCharacters) return;
+            if (!usable(rfb) || ((!sync() || !document.hasFocus()) && !manual) || typeof text !== 'string' || text.length > maxCharacters) return;
             if (!manual && images.pending(rfb)) return;
             if (token?.text !== undefined) return;
             if (token?.resolve) {
@@ -165,7 +184,7 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
         };
         const original = rfb._keyboard.onkeyevent;
         const held = new Set();
-        let pendingKeys;
+        let pendingKeys, suppressV = false;
         rfb._keyboard.onkeyevent = (keysym, code, down, ...locks) => {
             if (down) held.add(code); else held.delete(code);
             const mapsCtrl = ctrlCommand && rfb._rfbAppleARD;
@@ -180,14 +199,25 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
                 keysym = left ? 0xffeb : 0xffec; // X11 Super, macOS Command
                 code = left ? 'MetaLeft' : 'MetaRight';
             }
+            const epoch = generation;
             const forward = () => {
+                if (code === 'KeyV' && !down && suppressV) { suppressV = false; return; }
                 original(keysym, code, down, ...locks);
-                if (copy) setTimeout(() => { if (sync()) requestRemote(rfb, false); }, 220);
+                if (copy) setTimeout(() => { if (epoch === generation && sync() && document.hasFocus()) requestRemote(rfb, false); }, 220);
             };
             if (paste || pendingKeys) {
                 const before = pendingKeys || Promise.resolve();
-                const action = paste ? before.then(() => sendLocal(true, rfb)) : before;
-                const task = action.then(forward, forward);
+                const task = before.then(async () => {
+                    if (paste) {
+                        const sent = epoch === generation && await sendLocal(true, rfb, true, true).catch(() => false);
+                        suppressV = !sent || epoch !== generation || !usable(rfb);
+                        if (suppressV) {
+                            if (usable(rfb)) notify(t('剪贴板同步未完成，已取消粘贴。请重试或暂停同步后粘贴 Mac 内容。'));
+                            return;
+                        }
+                    }
+                    forward();
+                }).catch(() => {});
                 pendingKeys = task;
                 task.then(() => { if (pendingKeys === task) pendingKeys = null; });
             } else {
@@ -196,5 +226,5 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
         };
     }
 
-    return { attach, sendLocal, requestRemote, receiveText, sendText };
+    return { attach, invalidate, sendLocal, requestRemote, receiveText, sendText };
 }

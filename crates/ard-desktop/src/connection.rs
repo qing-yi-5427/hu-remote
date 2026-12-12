@@ -135,6 +135,40 @@ pub fn ssh_config(profile: &Profile, endpoint: &Endpoint) -> Result<Option<SshCo
     }))
 }
 
+pub fn fallback(profile: &Profile, main: &Endpoint) -> Result<Option<Endpoint>, String> {
+    if profile.fallback.trim().is_empty() {
+        Ok(None)
+    } else {
+        parse_fallback(&profile.fallback, main.port).map(Some)
+    }
+}
+
+pub struct Route {
+    pub main: Endpoint,
+    pub fallback: Option<Endpoint>,
+    pub ssh: Option<SshConfig>,
+}
+
+// Both clients use the same validated destination. An SSH tunnel must
+// never downgrade to a direct connection if the tunnel fails.
+pub fn validate(profile: &Profile) -> Result<Route, String> {
+    let main = endpoint(profile)?;
+    let ssh = ssh_config(profile, &main)?;
+    let fallback = if ssh.is_some() {
+        None
+    } else {
+        fallback(profile, &main)?
+    };
+    if !profile.wake_mac.trim().is_empty() && !ard_links::valid_wake_address(&profile.wake_mac) {
+        return Err(t("请输入有效的网卡 MAC 地址。").into());
+    }
+    Ok(Route {
+        main,
+        ssh,
+        fallback,
+    })
+}
+
 pub struct Plan {
     pub profile: Profile,
     pub main: Endpoint,
@@ -145,13 +179,7 @@ pub struct Plan {
 
 impl Plan {
     pub fn new(profile: &Profile, password: &str) -> Result<Self, String> {
-        let main = endpoint(profile)?;
-        let fallback = if profile.fallback.trim().is_empty() {
-            None
-        } else {
-            Some(parse_fallback(&profile.fallback, main.port)?)
-        };
-        ssh_config(profile, &main)?;
+        let Route { main, fallback, .. } = validate(profile)?;
         if profile.auth == Auth::Mac && profile.username.trim().is_empty() {
             return Err(t("请输入 Mac 账户名称。").into());
         }
@@ -247,13 +275,15 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
         }
         false
     };
-    if !plan.profile.wake_mac.trim().is_empty() {
-        publish(Update::Attempting(tf(
-            "{}（唤醒 Mac）",
-            &[&plan.main.label()],
-        )));
-        if ard_links::wake(plan.profile.wake_mac.trim()).is_ok() {
-            for _ in 0..20 {
+    let try_endpoint = |endpoint: &Endpoint| {
+        publish(Update::Attempting(endpoint.label()));
+        open(&plan, endpoint, &cancel)
+    };
+    if plan.profile.ssh && !plan.profile.wake_mac.trim().is_empty() {
+        if let Err(error) = ard_links::wake(plan.profile.wake_mac.trim()) {
+            publish(Update::Attempting(tf("无法发送唤醒请求。{}", &[&error])));
+        } else {
+            for _ in 0..8 {
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -261,12 +291,36 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
             }
         }
     }
-    let try_endpoint = |endpoint: &Endpoint| {
-        publish(Update::Attempting(endpoint.label()));
-        open(&plan, endpoint, &cancel)
+    let primary = try_endpoint(&plan.main);
+    let primary = if primary.as_ref().is_err_and(|err| err.fallback)
+        && !plan.profile.ssh
+        && !plan.profile.wake_mac.trim().is_empty()
+        && !cancel.is_cancelled()
+    {
+        publish(Update::Attempting(tf(
+            "{}（唤醒 Mac）",
+            &[&plan.main.label()],
+        )));
+        match ard_links::wake(plan.profile.wake_mac.trim()) {
+            Ok(()) => {
+                for _ in 0..8 {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                try_endpoint(&plan.main)
+            }
+            Err(e) => Err(ConnectError {
+                message: tf("无法发送唤醒请求。{}", &[&e]),
+                fallback: true,
+            }),
+        }
+    } else {
+        primary
     };
-    let result = match try_endpoint(&plan.main) {
-        Err(error) if error.fallback => match &plan.fallback {
+    let result = match primary {
+        Err(error) if error.fallback && !plan.profile.ssh => match &plan.fallback {
             Some(fallback) => try_endpoint(fallback).map_err(|fallback_error| ConnectError {
                 message: format!(
                     "{}\n{}",

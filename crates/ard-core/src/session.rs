@@ -161,6 +161,16 @@ impl SessionControl {
     }
 
     pub fn clipboard(&self, text: &str) -> Result<(), Error> {
+        self.enqueue_clipboard(text, false)
+    }
+
+    /// Consecutive automatic updates may replace one another until a key,
+    /// explicit paste, or other input establishes an ordering boundary.
+    pub fn sync_clipboard_text(&self, text: &str) -> Result<(), Error> {
+        self.enqueue_clipboard(text, true)
+    }
+
+    fn enqueue_clipboard(&self, text: &str, automatic: bool) -> Result<(), Error> {
         if text.len() > MAX_TEXT {
             return Err(Error::Input("剪贴板文本超过 1 MiB。"));
         }
@@ -170,7 +180,7 @@ impl SessionControl {
             ));
         }
         self.shared
-            .queue(Input::Clipboard(Zeroizing::new(text.to_owned())))
+            .enqueue(Input::Clipboard(Zeroizing::new(text.to_owned())), automatic)
     }
 
     pub fn request_clipboard(&self) -> Result<(), Error> {
@@ -242,6 +252,7 @@ struct PendingInputs {
 }
 
 struct QueuedInput {
+    automatic: bool,
     input: Input,
     motion: bool,
 }
@@ -449,6 +460,9 @@ impl Shared {
     }
 
     fn queue(&self, input: Input) -> Result<(), Error> {
+        self.enqueue(input, false)
+    }
+    fn enqueue(&self, input: Input, automatic: bool) -> Result<(), Error> {
         let mut pending = self.pending.lock().unwrap();
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::Closed);
@@ -468,6 +482,10 @@ impl Shared {
             false
         };
         if let Some(last) = pending.queue.back_mut() {
+            if automatic && last.automatic {
+                last.input = input;
+                return Ok(());
+            }
             if motion
                 && last.motion
                 && matches!((&input, &last.input), (
@@ -498,11 +516,10 @@ impl Shared {
         {
             pending.queue.remove(index);
         }
-        if clipboard_full
-            || (pending.queue.len() == INPUT_LIMIT
-                && !motion
-                && !matches!(input, Input::Scroll { .. }))
-        {
+        if new_clipboard && (clipboard_full || pending.queue.len() == INPUT_LIMIT) {
+            return Err(Error::QueueFull);
+        }
+        if pending.queue.len() == INPUT_LIMIT && !motion && !matches!(input, Input::Scroll { .. }) {
             drop(pending);
             self.stop(Some(Error::QueueFull));
             return Err(Error::QueueFull);
@@ -511,7 +528,11 @@ impl Shared {
             // A motion or wheel report must not evict a button edge or end a drag.
             return Ok(());
         }
-        pending.queue.push_back(QueuedInput { input, motion });
+        pending.queue.push_back(QueuedInput {
+            input,
+            motion,
+            automatic,
+        });
         self.ready.notify_one();
         Ok(())
     }
@@ -1134,6 +1155,38 @@ mod tests {
         assert!(matches!(
             rfb.events.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn automatic_text_merges_without_displacing_manual_text_or_key_release() {
+        let rfb = MemoryRfb::new();
+        let text = |s: &str| Input::Clipboard(Zeroizing::new(s.to_owned()));
+        for i in 0..20 {
+            rfb.shared.enqueue(text(&i.to_string()), true).unwrap();
+        }
+        for s in ["manual", "two", "three"] {
+            rfb.shared.queue(text(s)).unwrap();
+        }
+        assert!(rfb.shared.queue(text("full")).is_err());
+        rfb.shared
+            .queue(Input::Key {
+                keysym: 42,
+                pressed: false,
+            })
+            .unwrap();
+        let mut geometry = rfb.shared.geometry().2;
+        for expected in ["19", "manual", "two", "three"] {
+            assert!(
+                matches!(rfb.shared.receive_input(&mut geometry),Some(Input::Clipboard(s)) if s.as_str()==expected)
+            );
+        }
+        assert!(matches!(
+            rfb.shared.receive_input(&mut geometry),
+            Some(Input::Key {
+                keysym: 42,
+                pressed: false
+            })
         ));
     }
 

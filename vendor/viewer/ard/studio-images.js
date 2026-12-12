@@ -35,10 +35,10 @@ export function systemImages(allowed) {
             current.observedImage !== current.handled;
     }
 
-    async function send(rfb, sequence) {
+    async function send(rfb, sequence, explicit = false) {
         if (!allowed(rfb) || !Number.isInteger(sequence) || sequence <= 0 || sequence > 0xffffffff) return false;
         const current = connection(rfb);
-        if (!pendingLocal(current) || current.observedImage !== sequence) return false;
+        if ((!explicit && !pendingLocal(current)) || current.observedImage !== sequence) return false;
         if (current.reading) return current.reading.sequence === sequence ? current.reading.promise : false;
         if (current.retry?.sequence === sequence && performance.now() < current.retry.after) return false;
 
@@ -62,6 +62,7 @@ export function systemImages(allowed) {
             if (!valid()) return false;
             if (!await sendClipboardImage(rfb, blob, valid)) return false;
             current.handled = sequence;
+            current.delivered = sequence;
             current.local = hash;
             current.remote = null;
             return true;
@@ -110,10 +111,11 @@ export function systemImages(allowed) {
         send,
         receive,
         observe,
+        delivered(rfb, sequence) { return state?.rfb === rfb && state.delivered === sequence; },
         pending(rfb) { return state?.rfb === rfb && pendingLocal(state); },
         textChanged() {
             if (state) {
-                state.local = state.remote = null;
+                state.local = state.remote = state.delivered = null;
                 state.localVersion++;
                 state.remoteVersion++;
             }

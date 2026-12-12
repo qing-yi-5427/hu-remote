@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "ard-desktop"
-version = "0.2.19"
+version = "0.2.20"
 dependencies = [
  "ard-core",
  "ard-links",
@@ -2621,7 +2621,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "macdesk-studio"
-version = "0.2.19"
+version = "0.2.20"
 dependencies = [
  "aes",
  "arboard",

@@ -114,6 +114,15 @@ fn run(
     } else {
         None
     };
+    let report = options.get("--login-report").is_some_and(|v| v == "1");
+    let signal = move |msg: &str| {
+        if report {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "HU:{msg}");
+            let _ = out.flush();
+        }
+    };
     let mut signin: Option<SignIn> = None;
     if options.get("--credentials-stdin").is_some_and(|s| s == "1") {
         let mut input = Zeroizing::new(Vec::new());
@@ -138,6 +147,11 @@ fn run(
         .parse()
         .map_err(|_| locale.text("请输入有效的 Mac 端口。"))?;
     let tunnel = if let Some(ssh) = options.get("--ssh-host") {
+        if let Some(mac) = options.get("--wake-mac")
+            && ard_links::wake(mac).is_ok()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
         let config = ard_links::SshConfig {
             host: ssh.clone(),
             port: options
@@ -163,28 +177,30 @@ fn run(
     } else {
         None
     };
+    let fallback = options
+        .get("--fallback-host")
+        .zip(options.get("--fallback-port"))
+        .map(|(h, p)| p.parse::<u16>().map(|port| (h.clone(), port)))
+        .transpose()?;
+    let wake = options.get("--wake-mac").cloned();
     let mac = match &tunnel {
         Some(t) => bridge::Target::Fixed(SocketAddr::from(([127, 0, 0, 1], t.port()))),
-        None if ard_links::is_local_name(host) => bridge::Target::LocalName {
+        None if fallback.is_none()
+            && wake.is_none()
+            && host.parse::<std::net::IpAddr>().is_ok() =>
+        {
+            bridge::Target::Fixed(SocketAddr::new(host.parse()?, port))
+        }
+        None => bridge::Target::Direct {
             host: host.to_owned(),
             port,
             discovered: options.get("--discovery-ip").and_then(|ip| ip.parse().ok()),
+            fallback,
+            wake,
         },
-        None => bridge::Target::Fixed(
-            ard_links::resolve_host(
-                host,
-                port,
-                std::time::Instant::now() + std::time::Duration::from_secs(5),
-                || false,
-            )
-            .map_err(|error| locale.error("无法解析 Mac 地址：{error}", error))?
-            .into_iter()
-            .min_by_key(|a| a.is_ipv6())
-            .ok_or(locale.text("无法解析 Mac 地址"))?,
-        ),
     };
     let reduced_color = tunnel.is_some()
-        || matches!(&mac, bridge::Target::Fixed(address) if ard_links::prefers_reduced_color(address.ip()))
+        || host.parse().is_ok_and(ard_links::prefers_reduced_color)
         || options
             .get("--reduced-color")
             .is_some_and(|value| value == "1");
@@ -393,7 +409,12 @@ fn run(
             }
             if matches!(
                 msg.body().as_str(),
-                "virtual-display-ended" | "virtual-awake-on" | "virtual-awake-off"
+                "virtual-display-ended"
+                    | "virtual-awake-on"
+                    | "virtual-awake-off"
+                    | "signin"
+                    | "login-confirmed"
+                    | "login-manual"
             ) && !msg.uri().to_string().starts_with(&session_page)
             {
                 return;
@@ -401,6 +422,8 @@ fn run(
             let _ = proxy.send_event(StudioEvent::Action(msg.into_body()));
         })
         .build(&*window)?;
+    signal(&format!("WINDOW:{clipboard_owner}"));
+    let mut submitted = false;
     let mut mini: Option<MiniRestore> = None;
     let mut awake_lease = None;
     let mut awake_generation = 0u64;
@@ -464,12 +487,15 @@ fn run(
                     }
                     *flow = ControlFlow::Exit;
                 }
+                "login-confirmed" if submitted=>{submitted=false;signal("AUTHENTICATED");}
+                "login-manual"=>{submitted=false;signal("MANUAL");}
                 "signin" => {
                     if let Some(value)=signin.take()
                         && let Ok(data)=serde_json::to_string(&value) {
                             let data=Zeroizing::new(data);
-                            let script=Zeroizing::new(format!("(()=>{{if(!document.querySelector('#noVNC_credentials_dlg.noVNC_open'))return;const v={};document.querySelector('#noVNC_username_input').value=v.username;document.querySelector('#noVNC_password_input').value=v.password;document.querySelector('#noVNC_credentials_button').click();}})()",data.as_str()));
-                            let _=view.evaluate_script(&script);
+                            let script=Zeroizing::new(format!("(()=>{{if(!document.querySelector('#noVNC_credentials_dlg.noVNC_open'))return;const v={};document.querySelector('#noVNC_username_input').value=v.username;document.querySelector('#noVNC_password_input').value=v.password;window.huSubmitting=true;try{{document.querySelector('#noVNC_credentials_button').click();}}finally{{window.huSubmitting=false;}}}})()",data.as_str()));
+                            submitted=view.evaluate_script(&script).is_ok();
+                            signal("LOGIN");
                     }
                 }
                 "keyboard" => {

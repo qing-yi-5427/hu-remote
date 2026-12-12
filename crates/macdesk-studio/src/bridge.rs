@@ -20,7 +20,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -43,7 +43,9 @@ pub(crate) struct Assets;
 #[derive(Clone)]
 pub(crate) enum Target {
     Fixed(SocketAddr),
-    LocalName {
+    Direct {
+        fallback: Option<(String, u16)>,
+        wake: Option<String>,
         host: String,
         port: u16,
         discovered: Option<IpAddr>,
@@ -60,33 +62,66 @@ impl Drop for CancelAddressLookup {
 
 impl Target {
     async fn connect(&self) -> io::Result<TcpStream> {
-        let deadline = Duration::from_secs(10);
-        let end = Instant::now() + deadline;
-        tokio::time::timeout(deadline, async {
-            match self {
-                Self::Fixed(address) => TcpStream::connect(address).await,
-                Self::LocalName {
-                    host,
-                    port,
-                    discovered,
-                } => {
-                    let (host, port, discovered) = (host.clone(), *port, *discovered);
-                    let cancel = CancelAddressLookup(Arc::new(AtomicBool::new(false)));
-                    let cancelled = Arc::clone(&cancel.0);
-                    let stream = tokio::task::spawn_blocking(move || {
-                        ard_links::connect_local(&host, port, discovered, end, || {
-                            cancelled.load(Ordering::Acquire)
-                        })
-                    })
-                    .await
-                    .map_err(io::Error::other)??;
-                    stream.set_nonblocking(true)?;
-                    TcpStream::from_std(stream)
-                }
-            }
-        })
-        .await?
+        let Self::Direct {
+            host,
+            port,
+            discovered,
+            fallback,
+            wake,
+        } = self
+        else {
+            let Self::Fixed(addr) = self else {
+                unreachable!()
+            };
+            return tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr)).await?;
+        };
+        let try_main = || dial(host, *port, *discovered);
+        let mut primary = try_main().await;
+        if primary.is_err()
+            && let Some(mac) = wake
+            && ard_links::wake(mac).is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            primary = try_main().await;
+        }
+        match (primary, fallback) {
+            (Err(_), Some((name, port))) => dial(name, *port, None).await,
+            (result, _) => result,
+        }
     }
+}
+
+// Only try another endpoint before any protocol or authentication data is sent.
+async fn dial(host: &str, port: u16, discovered: Option<IpAddr>) -> io::Result<TcpStream> {
+    let end = Instant::now() + Duration::from_secs(9);
+    let host = host.to_owned();
+    let cancel = CancelAddressLookup(Arc::new(AtomicBool::new(false)));
+    let stop = cancel.0.clone();
+    let worker = tokio::task::spawn_blocking(move || {
+        let cancelled = || stop.load(Ordering::Acquire);
+        if ard_links::is_local_name(&host) {
+            return ard_links::connect_local(&host, port, discovered, end, cancelled);
+        }
+        let mut addresses = ard_links::resolve_host(&host, port, end, cancelled)?;
+        addresses.sort_by_key(SocketAddr::is_ipv6);
+        let mut last = io::Error::from(io::ErrorKind::NotFound);
+        for addr in addresses.into_iter().take(8) {
+            let left = end.saturating_duration_since(Instant::now());
+            if cancelled() || left.is_zero() {
+                break;
+            }
+            match std::net::TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(3))) {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last = err,
+            }
+        }
+        Err(last)
+    });
+    let stream = tokio::time::timeout(Duration::from_secs(10), worker)
+        .await?
+        .map_err(io::Error::other)??;
+    stream.set_nonblocking(true)?;
+    TcpStream::from_std(stream)
 }
 
 struct WirePeer(Arc<Mutex<Option<SocketAddr>>>);
@@ -106,6 +141,7 @@ struct Session {
     origin: String,
     wire: Arc<Semaphore>,
     media: Arc<Semaphore>,
+    timing: Arc<RelayTiming>,
     decoders: Arc<Semaphore>,
     hevc_available: Arc<OnceCell<bool>>,
     allow_media: bool,
@@ -153,6 +189,7 @@ pub async fn start(
         origin: origin.clone(),
         wire: Arc::new(Semaphore::new(1)),
         media: Arc::new(Semaphore::new(1)),
+        timing: Default::default(),
         decoders: Arc::new(Semaphore::new(16)),
         hevc_available: Arc::new(OnceCell::new()),
         allow_media,
@@ -174,6 +211,7 @@ pub async fn start(
             post(host_identity).layer(axum::extract::DefaultBodyLimit::max(8192)),
         )
         .route("/media", get(media))
+        .route("/media-stats", post(media_stats))
         .route("/avc", get(decode_avc))
         .route("/hevc", get(decode_hevc))
         .route(
@@ -477,6 +515,26 @@ fn bind_media(ip: IpAddr) -> io::Result<[UdpSocket; 2]> {
     };
     Ok([bind(5900)?, bind(5901)?])
 }
+#[derive(Default)]
+struct RelayTiming {
+    queued: [AtomicU64; 2],
+    wait_us: AtomicU64,
+    batch_us: AtomicU64,
+}
+async fn media_stats(State(s): State<Session>, headers: HeaderMap) -> Response {
+    if !same_origin(&s, &headers) || !s.allow_media {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let m = &s.timing;
+    axum::Json(serde_json::json!({
+        "audioPending":m.queued[0].load(Ordering::Relaxed),
+        "videoPending":m.queued[1].load(Ordering::Relaxed),
+        "peakWaitUs":m.wait_us.load(Ordering::Relaxed),
+        "peakBatchUs":m.batch_us.load(Ordering::Relaxed),
+    }))
+    .into_response()
+}
+
 async fn media(
     State(s): State<Session>,
     uri: axum::http::Uri,
@@ -511,7 +569,7 @@ async fn media(
     };
     let peer = match &s.target {
         Target::Fixed(address) => Some(*address),
-        Target::LocalName { .. } => *s.peer.lock().unwrap(),
+        Target::Direct { .. } => *s.peer.lock().unwrap(),
     };
     let Some(mac) = peer.map(|address| address.ip()) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -538,7 +596,13 @@ async fn media(
     ws.on_upgrade(move |ws| async move {
         let _slot = slot;
         let _lifetime = lifetime;
-        let _ = relay_media(ws, &udp, mac, native).await;
+        let m = &s.timing;
+        m.batch_us.store(0, Ordering::Relaxed);
+        m.wait_us.store(0, Ordering::Relaxed);
+        let _ = relay_media(ws, &udp, mac, native, m).await;
+        for queue in &m.queued {
+            queue.store(0, Ordering::Relaxed);
+        }
     })
     .into_response()
 }
@@ -548,11 +612,12 @@ async fn relay_media(
     udp: &[UdpSocket; 2],
     mac: IpAddr,
     native: bool,
+    timing: &RelayTiming,
 ) -> io::Result<()> {
     let (mut sink, mut stream) = ws.split();
-    let (sender, mut packets) = tokio::sync::mpsc::channel::<BytesMut>(2048);
-    let audio = capture_packets(0, &udp[0], mac, sender.clone());
-    let video = capture_packets(1, &udp[1], mac, sender);
+    let (sender, mut packets) = tokio::sync::mpsc::channel::<(Instant, BytesMut)>(2048);
+    let audio = capture_packets(0, &udp[0], mac, sender.clone(), timing);
+    let video = capture_packets(1, &udp[1], mac, sender, timing);
     let relay = async {
         let mut ports = [5900u16, 5901];
         let mut srtp = MediaReceiver::default();
@@ -588,7 +653,10 @@ async fn relay_media(
                 first = packets.recv() => {
                     let Some(first) = first else { break; };
                     let mut batch = BytesMut::new();
-                    for mut packet in std::iter::once(first).chain(std::iter::from_fn(|| packets.try_recv().ok())).take(64) {
+                    let start=Instant::now();
+                    timing.wait_us.fetch_max(start.duration_since(first.0).as_micros() as u64,Ordering::Relaxed);
+                    for (_,mut packet) in std::iter::once(first).chain(std::iter::from_fn(|| packets.try_recv().ok())).take(64) {
+                        timing.queued[packet[0] as usize].fetch_sub(1,Ordering::Relaxed);
                         if !native {
                             sink.feed(Message::Binary(packet.freeze())).await.map_err(io::Error::other)?;
                             continue;
@@ -611,6 +679,7 @@ async fn relay_media(
                         sink.feed(Message::Binary(batch.freeze())).await.map_err(io::Error::other)?;
                     }
                     sink.flush().await.map_err(io::Error::other)?;
+                    timing.batch_us.fetch_max(start.elapsed().as_micros() as u64,Ordering::Relaxed);
                 }
             }
         }
@@ -623,7 +692,8 @@ async fn capture_packets(
     index: u8,
     socket: &UdpSocket,
     mac: IpAddr,
-    sender: tokio::sync::mpsc::Sender<BytesMut>,
+    sender: tokio::sync::mpsc::Sender<(Instant, BytesMut)>,
+    timing: &RelayTiming,
 ) -> io::Result<()> {
     const DATAGRAM: usize = u16::MAX as usize;
     const ARENA_BYTES: usize = 4 * (DATAGRAM + 1);
@@ -644,7 +714,9 @@ async fn capture_packets(
             arena.clear();
             continue;
         }
-        if sender.send(arena.split()).await.is_err() {
+        let captured = Instant::now();
+        timing.queued[index as usize].fetch_add(1, Ordering::Relaxed);
+        if sender.send((captured, arena.split())).await.is_err() {
             return Ok(());
         }
     }
@@ -655,12 +727,33 @@ mod capture_tests {
     use super::*;
 
     #[tokio::test]
+    async fn direct_route_uses_backup_only_when_tcp_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let unused = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let route = Target::Direct {
+            host: "127.0.0.1".into(),
+            port: unused.port(),
+            discovered: None,
+            wake: None,
+            fallback: Some(("127.0.0.1".into(), addr.port())),
+        };
+        assert_eq!(route.connect().await.unwrap().peer_addr().unwrap(), addr);
+    }
+
+    #[tokio::test]
     async fn udp_capture_splits_exact_lengths_and_ignores_empty_packets() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap();
         let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let task = tokio::spawn(async move { capture_packets(1, &socket, address.ip(), tx).await });
+        let task = tokio::spawn(async move {
+            capture_packets(1, &socket, address.ip(), tx, &RelayTiming::default()).await
+        });
         for packet in [&[4, 5, 6][..], &[], &[8][..]] {
             source.send_to(packet, address).await.unwrap();
         }
@@ -670,8 +763,8 @@ mod capture_tests {
         .await
         .unwrap();
         // The first allocation is still held while later packets land.
-        assert_eq!(&first[..], &[1, 4, 5, 6]);
-        assert_eq!(&second[..], &[1, 8]);
+        assert_eq!(&first.1[..], &[1, 4, 5, 6]);
+        assert_eq!(&second.1[..], &[1, 8]);
         task.abort();
     }
 }

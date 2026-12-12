@@ -47,6 +47,10 @@ fn magic_packet(mac: &str) -> io::Result<[u8; 102]> {
     Ok(packet)
 }
 
+pub fn valid_wake_address(mac: &str) -> bool {
+    magic_packet(mac.trim()).is_ok()
+}
+
 pub fn wake(mac: &str) -> io::Result<()> {
     let packet = magic_packet(mac)?;
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;

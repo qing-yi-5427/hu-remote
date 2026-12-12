@@ -85,17 +85,27 @@ impl Cursor {
 }
 
 pub(crate) fn add_damage(damage: &mut Vec<Rect>, mut rect: Rect) {
-    if damage.len() >= 32 {
-        rect = damage.drain(..).fold(rect, Rect::bbox);
-    } else {
-        damage.retain(|other| {
-            if rect.intersect_or_touch(*other) {
-                rect = rect.bbox(*other);
-                false
-            } else {
-                true
+    // Limit overdraw for L-shaped changes and keep scattered text updates sparse.
+    let area = |r: Rect| u64::from(r.width) * u64::from(r.height);
+    damage.retain(|other| {
+        if rect.intersect_or_touch(*other) {
+            let combined = rect.bbox(*other);
+            if area(combined) <= (area(rect) + area(*other)) * 5 / 4 + 128 {
+                rect = combined;
+                return false;
             }
-        });
+        }
+        true
+    });
+    // Bound work for fragmented updates. Merge into the least expensive region.
+    if damage.len() >= 96 {
+        let best = damage
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, r)| area(rect.bbox(**r)) - area(**r))
+            .unwrap()
+            .0;
+        rect = rect.bbox(damage.swap_remove(best));
     }
     damage.push(rect);
 }
@@ -832,5 +842,32 @@ mod tests {
             expand_bgr_scalar(&input, &mut expected);
             assert_eq!(actual, expected, "width {width}");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scattered_cells_stay_sparse_and_bounded() {
+    let mut regions = Vec::new();
+    for i in 0..200 {
+        add_damage(
+            &mut regions,
+            Rect {
+                x: i % 20 * 160,
+                y: i / 20 * 160,
+                width: 32,
+                height: 32,
+            },
+        );
+        if i == 32 {
+            assert_eq!(regions.len(), 33);
+        }
+        assert!(regions.len() <= 96);
+    }
+    for i in 0..200 {
+        assert!(regions.iter().any(|r| r.x <= i % 20 * 160
+            && r.y <= i / 20 * 160
+            && r.right() >= (i % 20 * 160 + 32) as usize
+            && r.bottom() >= (i / 20 * 160 + 32) as usize));
     }
 }

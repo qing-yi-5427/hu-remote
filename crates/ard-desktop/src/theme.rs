@@ -165,6 +165,38 @@ pub enum Glyph {
 }
 
 impl Glyph {
+    fn accessible(self) -> &'static str {
+        crate::i18n::t(match self {
+            Self::Eye => "显示密码",
+            Self::EyeOff => "隐藏密码",
+            Self::More => "更多操作",
+            Self::Back => "断开",
+            Self::Clipboard => "剪贴板",
+            Self::Fit => "适应窗口",
+            Self::Keyboard => "按键",
+            Self::Window => "窗口",
+            Self::Folder => "文件工具",
+            Self::Info => "关于",
+            Self::Lock => "锁定",
+            Self::Save => "保存配置",
+            Self::Add => "新建连接",
+            Self::Search => "查找设备",
+            Self::Monitor => "连接",
+            Self::Fullscreen => "全屏",
+            Self::ChevronUp | Self::ChevronDown => "高级设置",
+        })
+    }
+    fn name_button(self, response: &Response, label: &str) {
+        let name = if label.is_empty() {
+            self.accessible()
+        } else {
+            label
+        };
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), name)
+        });
+    }
+
     fn code(self) -> char {
         match self {
             Self::Add => '\u{e710}',
@@ -225,11 +257,13 @@ pub fn draw_glyph(ui: &Ui, glyph: Glyph, at: Pos2, color: Color32) {
 }
 
 pub fn command(ui: &mut Ui, glyph: Glyph, label: &str) -> Response {
-    ui.add(
+    let response = ui.add(
         egui::Button::new(glyph_text(glyph, label))
             .min_size(vec2(34.0, 32.0))
             .frame_when_inactive(false),
-    )
+    );
+    glyph.name_button(&response, label);
+    response
 }
 
 pub fn command_menu<R>(
@@ -238,13 +272,16 @@ pub fn command_menu<R>(
     label: &str,
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<Option<R>> {
-    ui.scope(|ui| {
-        let inactive = &mut ui.visuals_mut().widgets.inactive;
-        inactive.weak_bg_fill = Color32::TRANSPARENT;
-        inactive.bg_stroke = Stroke::NONE;
-        ui.menu_button(glyph_text(glyph, label), contents)
-    })
-    .inner
+    let result = ui
+        .scope(|ui| {
+            let inactive = &mut ui.visuals_mut().widgets.inactive;
+            inactive.weak_bg_fill = Color32::TRANSPARENT;
+            inactive.bg_stroke = Stroke::NONE;
+            ui.menu_button(glyph_text(glyph, label), contents)
+        })
+        .inner;
+    glyph.name_button(&result.response, label);
+    result
 }
 
 #[derive(Clone, Copy)]

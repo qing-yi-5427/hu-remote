@@ -237,7 +237,7 @@ export class VideoSink {
                   onError, blocksSparse, allowNativeAvc = true, preparedHevc = null, allowNativePresentation = true }) {
         this._target = target;
         this._view = view || (() => null);
-        this._viewKey = '';
+        this._lastView = null;
         this._dpr = window.devicePixelRatio;
         this._onDpiChange = onDpiChange;
         this._waitForFullPicture = waitForFullPicture;
@@ -301,13 +301,18 @@ export class VideoSink {
 
         // Panning a clipped view changes what the canvas shows without
         // changing its size, and nothing announces it: look once a frame.
+        this._recentCommits = [];
         this._watch = () => {
             if (this._closed) return;
             if (this._lastRefresh !== this.stats.commits) {
-                if (this.stats.commits) this.stats.paintedRefreshes++;
+                if (this.stats.commits) {
+                    this.stats.paintedRefreshes++;
+                    this._recentCommits.push(performance.now());
+                    if (this._recentCommits.length > 2400) this._recentCommits.splice(0, 600);
+                }
                 this._lastRefresh = this.stats.commits;
             }
-            if (this._viewKey !== this._currentViewKey()) this._align();
+            if (this._viewChanged()) this._align();
             else if (this._gpuLayoutDirty || this._gpuTransitions?.size) {
                 for (const element of this._gpuTransitions) if (!element.isConnected) this._gpuTransitions.delete(element);
                 this._placeGpu();
@@ -317,10 +322,21 @@ export class VideoSink {
         this._watchId = requestAnimationFrame(this._watch);
     }
 
-    _currentViewKey() {
-        const dpr = window.devicePixelRatio;
-        const v = this._view();
-        return v ? [dpr, v.x, v.y, v.w, v.h, v.fbWidth, v.fbHeight, v.scale, v.left, v.top].join() : String(dpr);
+    recentInterval() {
+        const since = performance.now() - 10000;
+        const frames = this._recentCommits.filter(t => t >= since);
+        if (frames.length < 3) return null;
+        const gaps = frames.slice(1).map((t,i) => t-frames[i]).sort((a,b) => a-b);
+        return +gaps[Math.ceil(gaps.length*0.95)-1].toFixed(1);
+    }
+
+    _viewChanged() {
+        if (window.devicePixelRatio !== this._dpr) return true;
+        const before = this._lastView, now = this._view();
+        if (!before || !now) return !!before !== !!now;
+        return before.x !== now.x || before.y !== now.y || before.w !== now.w || before.h !== now.h ||
+            before.fbWidth !== now.fbWidth || before.fbHeight !== now.fbHeight || before.scale !== now.scale ||
+            before.left !== now.left || before.top !== now.top;
     }
 
     // Keep the picture exactly where noVNC would draw the same pixels.
@@ -331,8 +347,9 @@ export class VideoSink {
             this._dpr = dpr;
             this._onDpiChange?.(dpr);
         }
-        this._viewKey = this._currentViewKey();
-        const g = overlayGeometry(targetBox(t, this._canvas.offsetParent), this._view());
+        const view = this._view();
+        this._lastView = view ? {...view} : null;
+        const g = overlayGeometry(targetBox(t, this._canvas.offsetParent), view);
         const c = g.clip;
         const position = {
             left: g.left + 'px',

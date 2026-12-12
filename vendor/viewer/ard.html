@@ -461,10 +461,13 @@
         }
 
         if (keepAwake) {
+            window.huAwakeStatus = 'pending';
             window.huKeepAwakeReady = () => {
+                window.huAwakeStatus = 'active';
                 if (UI.rfb?._ardAwakeActive) ardNotice(t('虚拟屏已启用防休眠。'), 'normal', 2500);
             };
             window.huKeepAwakeFailed = reason => {
+                window.huAwakeStatus = reason;
                 if (!UI.rfb?._ardAwakeActive) return;
                 const message = {
                     connection: '未能防止 Mac 休眠。请确认 Mac 已开启“远程登录”，并检查 SSH 地址和网络。',
@@ -557,6 +560,7 @@
                 ardStartHpInfo();
             } else if (d.state === 'failed') {
                 const why = ardHpFailureText[d.reason] || t('未知');
+                this._huFallback = why;
                 Log.Warn('ARD: High Performance failed (' + d.failure + ')');
                 if (UI.rfb?._ardRequireHighPerf) {
                     ardStopExplicitHevc(why);
@@ -924,7 +928,7 @@
             sendBtn.disabled = !sendGetEnabled;
             getBtn.disabled = !sendGetEnabled;
             if (!connected) {
-                ardClipboardSyncEnabled = !readOnly && launch.get('deskClipboard') !== '0';
+                studioText?.invalidate();
                 syncBtn.classList.remove('noVNC_selected');
             }
         }
@@ -932,6 +936,7 @@
         function ardToggleClipboardSync() {
             if (readOnly) return;
             ardClipboardSyncEnabled = !ardClipboardSyncEnabled;
+            studioText?.invalidate();
             const syncActive = ardClipboardSyncEnabled;
             const btn = document.getElementById('noVNC_clipboard_sync_button');
             btn.classList.toggle('noVNC_selected', syncActive);
@@ -1092,9 +1097,15 @@
             const username = document.getElementById('noVNC_username_input').value;
             const password = document.getElementById('noVNC_password_input').value;
             const scheme = UI.rfb?._rfbAuthScheme;
+            if (mirraHost && UI.rfb) {
+                UI.rfb._huSubmitted = window.huSubmitting === true &&
+                    (scheme === securityTypeARD || scheme === securityTypeRSATunnel);
+                if (!UI.rfb._huSubmitted) window.ipc.postMessage('login-manual');
+            }
             if ((scheme === securityTypeARD || scheme === securityTypeRSATunnel) &&
                 !accountFields({ username, password })) {
                 e.preventDefault();
+                if (mirraHost) window.ipc.postMessage('login-manual');
                 UI.showStatus(t(ACCOUNT_FIELDS_ERROR), 'error');
                 return;
             }
@@ -1600,6 +1611,17 @@
         const _origConnectFinished = UI.connectFinished;
         UI.connectFinished = function (e) {
             _origConnectFinished.call(UI, e);
+            const signed = UI.rfb;
+            if (mirraHost && signed?._huSubmitted && signed._rfbAppleARD) {
+                const confirm = () => {
+                    if (UI.rfb === signed && signed._huSubmitted && signed._ardEncryptionEnabled) {
+                        signed._huSubmitted = false;
+                        window.ipc.postMessage('login-confirmed');
+                    }
+                };
+                if (signed._ardEncryptionEnabled) confirm();
+                else signed.addEventListener('ardencryptionstate', confirm, {once:true});
+            }
             if (mirraHost) {
                 const rfb = UI.rfb;
                 const container = document.getElementById('noVNC_container');
@@ -1691,6 +1713,11 @@
             document.getElementById('noVNC_display_button').classList.add('noVNC_hidden');
             document.getElementById('noVNC_display_list').replaceChildren();
             ardCloseDisplayPanel();
+            const rfb = UI.rfb;
+            if (mirraHost && (!UI.connected || rfb?._huSubmitted) && rfb) {
+                rfb._huSubmitted = false;
+                window.ipc?.postMessage('login-manual');
+            }
             const wasConnected = UI.connected;
             const isARD = !requestMode && wasConnected && ardReconnectCredentials !== null;
             if (launch.get('deskReconnect') === '0') ardInhibitReconnect = true;
@@ -1702,7 +1729,6 @@
             // either way the next connection must not go the same way.
             const attempt = ardHpAttempt;
             ardHpAttempt = null;
-            const rfb = UI.rfb;
             if (mirraHost && this === rfb && rfb?._ardRemoteVirtualEnd) {
                 ardInhibitReconnect = true;
                 UI.inhibitReconnect = true;
@@ -1796,6 +1822,15 @@
                 document.getElementById('noVNC_transition_text').textContent =
                     novncText('Reconnecting...');
                 UI.updateVisualState('reconnecting');
+                const until = performance.now() + delay;
+                const countdown = () => {
+                    if (!ardReconnectCallback || ardInhibitReconnect || UI.rfb) return;
+                    const seconds = Math.max(0, Math.ceil((until-performance.now())/1000));
+                    document.getElementById('noVNC_transition_text').textContent =
+                        t('连接中断 · {seconds} 秒后重试（{attempt}/{max}）', {seconds, attempt:ardReconnectAttempt, max:ardReconnectMaxAttempts});
+                    if (seconds) setTimeout(countdown, 500);
+                };
+                queueMicrotask(countdown);
 
                 ardReconnectCallback = setTimeout(() => {
                     ardReconnectCallback = null;

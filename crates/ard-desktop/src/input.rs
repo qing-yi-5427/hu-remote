@@ -254,8 +254,11 @@ impl RemoteInput {
                     };
                     if symbol == b'v' {
                         self.paste_pending_release = true;
-                        if options.sync_clipboard && options.mac_shortcuts {
-                            clipboard.paste(control);
+                        if options.sync_clipboard
+                            && options.mac_shortcuts
+                            && !clipboard.paste(control)
+                        {
+                            continue;
                         }
                     }
                     let modifier = if options.mac_shortcuts {

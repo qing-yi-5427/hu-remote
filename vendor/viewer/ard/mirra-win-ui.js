@@ -69,6 +69,7 @@ export function installWindowsUi(UI, observe, studioText) {
         controller = undefined;
         cleanup?.();
         cleanup = undefined;
+        body.replaceChildren();
     }
     function finish() { clearPanel(); dialog.close(); }
     close.addEventListener('click', finish);
@@ -102,8 +103,18 @@ export function installWindowsUi(UI, observe, studioText) {
         if (controller) return;
         const signal = new AbortController();
         controller = signal;
-        const progress = (done, total) => {
-            if (controller === signal) status.textContent = `${Math.floor(done / 1024).toLocaleString(language)} / ${Math.ceil(total / 1024).toLocaleString(language)} KiB`;
+        let started = performance.now(), last = 0;
+        const progress = (done, total, name = '') => {
+            if (controller !== signal) return;
+            const now = performance.now();
+            if (done === 0) started = now;
+            else if (done !== total && now - last < 100) return;
+            last = now;
+            const rate = 1000 * done / Math.max(1, now - started);
+            const eta = rate ? Math.ceil((total - done) / rate) : 0;
+            status.textContent = name + ' · ' + Math.floor(100 * done / Math.max(total,1)) + '% · ' +
+                (done/1048576).toFixed(1) + ' / ' + (total/1048576).toFixed(1) + ' MiB · ' +
+                (done === total ? t('等待 Mac 确认…') : (rate/1048576).toFixed(1) + ' MiB/s · ' + eta + ' s');
         };
         if (source) source.disabled = true;
         close.textContent = t('取消');
@@ -116,7 +127,7 @@ export function installWindowsUi(UI, observe, studioText) {
         } finally {
             if (controller === signal) {
                 controller = undefined;
-                if (source) source.disabled = false;
+                if (source) source.disabled = source.dataset.pending === "true";
                 close.textContent = t('关闭');
             }
         }
@@ -154,7 +165,7 @@ export function installWindowsUi(UI, observe, studioText) {
         });
     }
     function upload(dropped = null) {
-        const file = make('input', '', { type: 'file' });
+        const file = make('input', '', { type: 'file', multiple: '' });
         const path = make('input', '', { type: 'text', placeholder: '/Users/name/Downloads', maxlength: '2048' });
         const user = UI.rfb?._rfbCredentials?.username;
         if (user && /^[\p{L}\p{N}._-]+$/u.test(user) && !['.','..'].includes(user)) path.value = '/Users/'+user+'/Downloads';
@@ -162,27 +173,60 @@ export function installWindowsUi(UI, observe, studioText) {
         if(path.value) for(const [caption,folder] of [[t('下载'),'Downloads'],[t('桌面'),'Desktop'],[t('文稿'),'Documents']]){
             destinations.append(button(caption,()=>{path.value='/Users/'+user+'/'+folder;}));
         }
-        const start = button(t('发送'), () => run(settings => {
-            const selected = dropped || file.files?.[0];
-            if (!selected) throw new Error(t('请先选择一个文件。'));
-            return uploadFile(current(), selected, path.value.trim(), settings);
+        const start = button(t('发送'), () => run(async settings => {
+            const files = dropped || Array.from(file.files || []);
+            if (!files.length) throw new Error(t('请先选择一个文件。'));
+            const folder = path.value.trim(), session = current(), complete = [];
+            for (const [index,selected] of files.entries()) {
+                if (settings.signal.aborted || session !== current()) throw new Error(t('连接已关闭。'));
+                const prefix = (index+1)+'/'+files.length+' · '+selected.name;
+                const onProgress = (done,total) => settings.onProgress(done,total,prefix);
+                onProgress(0,selected.size);
+                try {
+                    complete.push(await uploadFile(session,selected,folder,{...settings,onProgress}));
+                } catch (err) {
+                    throw new Error((complete.length ? t('已保存到 Mac：') + complete.join('、')+' · ' : '')+
+                        prefix+' · '+err.message);
+                }
+            }
+            return complete.join('、');
         }, result => { status.textContent = t('已保存到 Mac：') + result; }, start));
-        open(t('发送文件到 Mac'), [dropped ? make('p',dropped.name) : label(t('Windows 文件'), file), destinations,label(t('Mac 目标文件夹（完整路径）'), path), start]);
+        open(t('发送文件到 Mac'), [make('p',t('可多选并依次发送，每个文件最多 128 MiB。')),
+            dropped ? make('p',dropped.map(f=>f.name).join('、')) : label(t('Windows 文件'), file),
+            destinations,label(t('Mac 目标文件夹（完整路径）'), path), start]);
     }
     const surface = document.getElementById('noVNC_container');
     for(const name of ['dragover','drop']) surface.addEventListener(name,e=>{
         if(!e.dataTransfer.types.includes('Files'))return;
         e.preventDefault();
         if(name==='drop' && !observe && UI.connected && !UI.rfb.viewOnly && e.dataTransfer.files.length){
-            if(e.dataTransfer.files.length===1)upload(e.dataTransfer.files[0]);
-            else open(t('发送文件'),[make('p',t('请每次拖入一个文件。'))]);
+            upload(Array.from(e.dataTransfer.files));
         }
     });
     function download() {
         const path = make('input', '', { type: 'text', placeholder: '/Users/name/Documents/example.pdf', maxlength: '2048' });
-        const start = button(t('接收'), () => run(settings => downloadFile(current(), path.value.trim(), settings), ({ blob, name }) => {
-            const action = button(t('另存到 Windows…'), () => save(blob, name));
-            body.append(action);
+        const pending = make('div');
+        let lifetime;
+        function discard() {
+            lifetime?.abort();
+            lifetime = undefined;
+            pending.replaceChildren();
+            delete start.dataset.pending;
+            path.disabled = finder.disabled = start.disabled = false;
+            status.textContent = '';
+        }
+        const start = button(t('接收'), () => run(settings => {
+            if (lifetime) return;
+            const selected = path.value.trim();
+            return downloadFile(current(),selected,{...settings,onProgress:(n,total)=>settings.onProgress(n,total,selected.split('/').at(-1))});
+        }, ({blob,name}) => {
+            lifetime = new AbortController();
+            start.dataset.pending = 'true';
+            const action = button(t('另存到 Windows…'), () => save(blob,name,lifetime.signal));
+            pending.replaceChildren(make('strong',name+' · '+Math.ceil(blob.size/1024)+' KiB'),make('br'),
+                action, button(t('清除接收结果'),discard));
+            path.disabled = finder.disabled = true;
+            results.replaceChildren();
             action.focus();
             status.textContent = t('已接收。请选择保存位置。');
         }, start));
@@ -191,6 +235,12 @@ export function installWindowsUi(UI, observe, studioText) {
             settings => finderSelection(current(), settings.signal),
             paths => {
                 results.replaceChildren();
+                if (paths.length === 1) {
+                    path.value = paths[0];
+                    start.focus();
+                    status.textContent = t('已填入所选路径，请点击接收。');
+                    return;
+                }
                 for (const selected of paths) {
                     const choose = button(selected, () => { path.value = selected; path.focus(); });
                     choose.title = selected;
@@ -198,7 +248,7 @@ export function installWindowsUi(UI, observe, studioText) {
                 }
                 status.textContent = t('选择要接收的路径，再点击接收。');
             }, finder));
-        open(t('从 Mac 接收文件'), [finder, results, label(t('Mac 文件（完整路径）'), path), start]);
+        open(t('从 Mac 接收文件'), [make('p',t('单个文件最多 128 MiB。关闭面板将清除未保存的结果。')),finder, results, label(t('Mac 文件（完整路径）'), path), start,pending],discard);
     }
     function image() {
         const file = make('input', '', { type: 'file', accept: 'image/png,image/jpeg' });
@@ -357,8 +407,24 @@ export function installWindowsUi(UI, observe, studioText) {
                     video:hp?.state||'inactive',codec:hp?.video?.codec,media:[hp?.video?.width||0,hp?.video?.height||0],
                     decoder:hp?._sink?.stats?.decoder,decodedStripes:hp?._sink?.stats?.decoded||0,droppedStripes:hp?._sink?.stats?.dropped||0,
                     stripeSets:hp?._sink?.stats?.stripeSets||0,paintedRefreshes:hp?._sink?.stats?.paintedRefreshes||0};
-                const json=JSON.stringify(summary,null,2);
-                open(t('会话诊断'),[make('pre',json),button(t('导出 JSON'),()=>save(new Blob([json],{type:'application/json'}),'互-session.json'))]);
+                const stats = hp?._sink?.stats, transport = hp?._sink?._decoder?.transportStats;
+                summary.renderer = stats?.renderer;
+                summary.catchUps = stats?.catchUps || 0;
+                summary.queueMs = transport?.oldestQueuedAgeMs;
+                summary.commitIntervalP95Ms = hp?._sink?.recentInterval?.();
+                summary.fallback = rfb?._huFallback || undefined;
+                summary.awake = window.huAwakeStatus;
+                const line = [summary.connected ? t('已连接') : t('已断开'),summary.codec || t('标准模式'),
+                    summary.renderer,summary.media[0]?summary.media.join(' × '):summary.desktop.join(' × ')].filter(Boolean).join(' · ');
+                const timing = summary.commitIntervalP95Ms ?
+                    t('近 10 秒提交间隔 p95 · {ms} ms',{ms:summary.commitIntervalP95Ms}) : t('暂无连续画面更新');
+                const preview = make('pre', JSON.stringify(summary, null, 2));
+                const exportStats = () => save(new Blob([preview.textContent], {type:'application/json'}), '互-session.json');
+                const reason = [summary.fallback, summary.awake && t('防休眠')+' · '+summary.awake].filter(Boolean).join(' · ');
+                open(t('会话诊断'), [make('strong',line),make('p',timing),make('p',reason),preview,button(t('导出 JSON'),exportStats)]);
+                if (hp) fetch('media-stats', {method:'POST'}).then(r => r.ok ? r.json() : null).then(relay => {
+                    if (relay && preview.isConnected) preview.textContent = JSON.stringify({...summary,relay}, null, 2);
+                }).catch(() => {});
                 break;
             }
             case 'settings': {

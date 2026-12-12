@@ -284,3 +284,40 @@ Mac RSA 登录应答无效。	The Mac sent an invalid RSA login response.
 程序所在文件夹必须可写。	Choose a writable folder for the app before updating.
 无法启动更新助手。	Could not start the updater.
 无法移交更新文件。	Could not pass the downloaded file to the updater.
+请输入有效的网卡 MAC 地址。	Enter a valid MAC address.
+验证方式或连接路径已改变。请保存配置以确认，或放弃更改。	Sign-in or routing changed. Save to confirm, or discard your changes.
+连接中断（{}/{}）· {}	Disconnected ({}/{}) · {}
+正在连接 Mac…	Connecting to Mac…
+正在验证账户…	Verifying account…
+已验证，正在打开画面…	Signed in. Opening desktop…
+未收到登录确认，未自动保存密码。请查看会话窗口。	Sign-in was not confirmed. Password not saved. Check the session window.
+更新连接身份？	Update connection identity?
+保存将替换原连接信息和密码绑定。请确认设备地址与登录方式。	Saving replaces the previous connection and password binding. Check the address and sign-in method.
+搜索名称或地址	Search name or address
+没有匹配的设备	No matching devices
+可在左上角查找设备，或输入 Mac 的地址。	Use Find devices or enter the Mac address.
+自动记密需登录成功。手动保存配置会立即更新。	Remembered after sign-in. Saving manually updates immediately.
+仅查看 · 同步已暂停	View only · Sync paused
+SSH · 标准画质	SSH · Standard quality
+保持唤醒	Keep awake
+可在下一步登录	Sign in on the next screen
+高性能模式需要 Apple 芯片和 macOS 14 或更高版本。	High performance requires Apple silicon and macOS 14 or later.
+放弃更改	Discard
+{} 秒后重连（{}/{}）	Retry in {} s ({}/{})
+单独打开文件会话，可能需要 Mac 账户。	Open a separate file session. A Mac account may be required.
+请输入 Mac 地址或查找设备。	Enter a Mac address or use Find devices.
+SSH 标准虚拟会话	Standard session over SSH
+高级选项自动保存。更改已记密设备的连接路径需确认。	Options save automatically. Confirm route changes for stored passwords.
+显示与性能	Display and performance
+键鼠与剪贴板	Input and clipboard
+网络与唤醒	Network and wake
+备用地址应指向同一台 Mac，仅在直连失败时尝试。	Use another address for this Mac. Direct connections only.
+未能同步本地文本，已取消粘贴。请重试或暂停同步后粘贴 Mac 内容。	Paste canceled. Retry or pause sync to paste from the Mac.
+更多操作	More actions
+锁定	Lock
+原屏	Original display
+最近 10 秒画面更新不足	Too few updates in the last 10 s
+10 秒更新间隔	Update interval (10 s)
+次更新	updates
+次合并	coalesced
+平均解码 / 快照	Avg. decode / snapshot

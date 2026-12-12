@@ -92,6 +92,15 @@ export function bindFullscreenReveal(bar) {
     document.addEventListener('visibilitychange', leave);
     document.addEventListener('pointerlockchange', leave);
     window.addEventListener('blur', leave);
+    window.addEventListener('keydown', event => {
+        if (event.key !== 'F10' || !available() || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (!event.repeat) {
+            if (revealed()) { hide(); document.querySelector('#noVNC_container canvas')?.focus(); }
+            else { show(); bar.querySelector('button')?.focus(); }
+        }
+    }, true);
 
     let wasFullscreen = fullscreen();
     new MutationObserver(() => {

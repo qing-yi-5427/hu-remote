@@ -146,11 +146,23 @@ export async function uploadFile(rfb,file,remoteFolder,{onProgress,signal}={}) {
         const item=new Uint8Array(105+name.length);item[0]=1;put64(item,42,file.size);put16(item,94,0o100644);put16(item,100,name.length);item.set(name,104);
         const epoch=Math.floor((file.lastModified||Date.now())/1000)+2082844800;for(const offset of [50,58,66,74]){put16(item,offset,Math.floor(epoch/0x100000000));put32(item,offset+2,epoch>>>0);}
         tx(rfb,frame(101,j.id,item));
+        let lastYield = performance.now();
         for(let pos=0;pos<file.size;) {
             const bytes=new Uint8Array(await file.slice(pos,pos+32768).arrayBuffer()); if(jobs.get(rfb)!==j)return;
             if(!bytes.length)throw error(t('本机文件未读取完整。'));const msg=new Uint8Array(bytes.length+4);put32(msg,0,bytes.length);msg.set(bytes,4);tx(rfb,frame(102,j.id,msg));
             pos+=bytes.length;onProgress?.(pos,file.size);j.touch();
-            if(pos % (128*1024)===0){ await new Promise(r=>setTimeout(r,5));while((rfb._sock._websocket?.bufferedAmount || 0)>MiB){if(jobs.get(rfb)!==j)return;await new Promise(r=>setTimeout(r,20));}}
+            const buffered = () => rfb._sock._websocket?.bufferedAmount || 0;
+            if (buffered() > MiB) {
+                while (buffered() > MiB/2) {
+                    if (jobs.get(rfb)!==j) return;
+                    await new Promise(r=>setTimeout(r,8));
+                }
+                lastYield = performance.now();
+            } else if (performance.now() - lastYield >= 6) {
+                await new Promise(r=>setTimeout(r,0));
+                lastYield = performance.now();
+            }
+            if (jobs.get(rfb)!==j) return;
         }
         if(jobs.get(rfb)!==j)return;j.finished=true;tx(rfb,frame(104,j.id));j.touch();
     };

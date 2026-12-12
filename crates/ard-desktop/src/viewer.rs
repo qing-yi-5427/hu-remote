@@ -39,6 +39,7 @@ pub struct Viewer {
     text_entry: bool,
     text: String,
     notice: Option<(String, Instant)>,
+    updates: std::collections::VecDeque<Instant>,
     #[cfg(feature = "qa")]
     qa: crate::qa::Frames,
 }
@@ -119,6 +120,7 @@ impl Viewer {
             text_entry: false,
             text: String::new(),
             notice: None,
+            updates: Default::default(),
             #[cfg(feature = "qa")]
             qa: crate::qa::Frames::default(),
         }
@@ -195,6 +197,16 @@ impl Viewer {
             }
             return;
         };
+        let now = Instant::now();
+        while self.updates.len() >= 4096
+            || self
+                .updates
+                .front()
+                .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(10))
+        {
+            self.updates.pop_front();
+        }
+        self.updates.push_back(now);
         let first_pixel = opaque(frame.bgra.first_chunk::<4>().expect("validated frame"));
         match &mut self.texture {
             Some(texture) => texture.update(&frame, options, first_pixel),
@@ -218,6 +230,16 @@ impl Viewer {
     pub(crate) fn toggle_actual(&mut self) {
         self.actual_size = !self.actual_size;
         self.pan = Pan::default();
+    }
+
+    pub fn has_frame(&self) -> bool {
+        self.texture.is_some()
+    }
+    pub fn set_clipboard(&mut self, active: bool) {
+        self.profile.clipboard = active;
+    }
+    pub fn clipboard_enabled(&self) -> bool {
+        self.profile.clipboard
     }
 
     pub fn can_type(&self) -> bool {
@@ -299,13 +321,66 @@ impl Viewer {
         action
     }
 
+    fn diagnostics(&self, ui: &mut egui::Ui) {
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        let stats = self.control.stats();
+        let now = Instant::now();
+        let mut points = self
+            .updates
+            .iter()
+            .filter(|x| now.duration_since(**x) <= Duration::from_secs(10));
+        let mut previous = points.next();
+        let mut gaps = Vec::new();
+        for point in points {
+            if let Some(prev) = previous {
+                gaps.push(point.duration_since(*prev).as_micros());
+            }
+            previous = Some(point);
+        }
+        gaps.sort_unstable();
+        ui.separator();
+        ui.strong(format!(
+            "{} · {} × {}",
+            t("原屏"),
+            self.info.width,
+            self.info.height
+        ));
+        if gaps.is_empty() {
+            ui.label(t("最近 10 秒画面更新不足"));
+        } else {
+            let p95 = gaps[(gaps.len() * 95).div_ceil(100) - 1];
+            ui.label(format!(
+                "{} · p95 {:.1} ms",
+                t("10 秒更新间隔"),
+                p95 as f64 / 1000.
+            ));
+        }
+        ui.label(format!(
+            "{:.1} MiB · {} {} · {} {}",
+            stats.received_bytes as f64 / 1048576.,
+            stats.decoded_updates,
+            t("次更新"),
+            stats.coalesced_frames,
+            t("次合并")
+        ));
+        let n = stats.decoded_updates.max(1);
+        ui.label(format!(
+            "{} · {} / {} µs",
+            t("平均解码 / 快照"),
+            stats.framebuffer.decode_micros / n,
+            stats.snapshot_micros / n
+        ));
+    }
+
     fn toolbar(&mut self, ctx: &egui::Context, mode: Mode, action: &mut Option<Action>) -> Rect {
         toolbar_panel()
             .show(ctx, |ui| {
                 let icon_only = mode.mini || ui.available_width() < 795.0;
+                let compact = ui.available_width() < 605.0 || mode.mini;
+                let primary = |label: &'static str| if compact { "" } else { label };
                 let label_for = |label: &'static str| if icon_only { "" } else { label };
                 ui.horizontal(|ui| {
-                    if theme::command(ui, Glyph::Back, label_for(t("断开")))
+                    if theme::command(ui, Glyph::Back, primary(t("断开")))
                         .on_hover_text(t("断开并返回连接列表"))
                         .clicked()
                     {
@@ -315,7 +390,9 @@ impl Viewer {
                         ui.separator();
                         let (rect, _) = ui.allocate_exact_size(vec2(8.0, 24.0), Sense::hover());
                         theme::status_dot(ui, rect.center(), theme::GOOD);
-                        let device_width = (ui.available_width() - 480.0).clamp(70.0, 174.0);
+                        let device_width = (ui.available_width()
+                            - if icon_only { 360. } else { 480. })
+                        .clamp(70.0, 174.0);
                         ui.allocate_ui_with_layout(
                             vec2(device_width, 25.0),
                             egui::Layout::left_to_right(egui::Align::Center),
@@ -363,13 +440,14 @@ impl Viewer {
                                 let _ = self.control.refresh();
                                 ui.close();
                             }
+                            self.diagnostics(ui);
                         })
                         .response
                         .on_hover_text(t("窗口选项"));
                         if theme::command(
                             ui,
                             Glyph::Fit,
-                            label_for(if self.actual_size {
+                            primary(if self.actual_size {
                                 "1∶1"
                             } else {
                                 t("适应窗口")
@@ -560,7 +638,11 @@ impl Viewer {
                 self.text_entry = true;
                 ui.close();
             }
-            if ui.button(t("输入 Mac 密码…")).clicked() {
+            if self.profile.auth == crate::profiles::Auth::Mac
+                && ui
+                    .add_enabled(self.can_type(), egui::Button::new(t("输入 Mac 密码…")))
+                    .clicked()
+            {
                 *action = Some(Action::Unlock);
                 ui.close();
             }
@@ -624,6 +706,7 @@ impl Viewer {
             self.prepare_dialog();
             if let Err(error) = self.control.type_text(&self.text) {
                 self.notice(ctx, error.to_string());
+                return;
             }
             self.text.clear();
         }
@@ -746,8 +829,7 @@ impl DesktopTexture {
             .sum();
         if resized
             || damage.is_empty()
-            || damage.len() > 24
-            || area > size[0] * size[1] / 2
+            || full_upload(area, damage.len(), size)
             || !damage
                 .iter()
                 .all(|rect| valid_damage(rect, size[0], size[1]))
@@ -774,6 +856,20 @@ impl DesktopTexture {
         self.options = options;
         self.first_pixel = first_pixel;
     }
+}
+
+fn full_upload(area: usize, patches: usize, size: [usize; 2]) -> bool {
+    // Charge a fixed call cost per patch as well as the pixels actually touched.
+    area.saturating_add(patches.saturating_mul(2048)) > size[0] * size[1] / 2
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_desktop_upload_cost() {
+    for n in [24, 25, 32, 33, 96] {
+        assert!(!full_upload(32 * 32 * n, n, [3840, 2160]));
+    }
+    assert!(full_upload(3840 * 1500, 1, [3840, 2160]));
 }
 
 fn opaque(pixel: &[u8; 4]) -> Color32 {

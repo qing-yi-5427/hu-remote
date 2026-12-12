@@ -96,6 +96,9 @@ fn read_resolution<'de, D: serde::Deserializer<'de>>(
 #[serde(default)]
 pub struct Profile {
     pub id: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub last_used: u64,
+    pub advanced_open: bool,
     pub name: String,
     pub host: String,
     pub port: String,
@@ -125,10 +128,16 @@ pub struct Profile {
     pub wake_mac: String,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 impl Default for Profile {
     fn default() -> Self {
         Self {
             id: String::new(),
+            last_used: 0,
+            advanced_open: false,
             name: String::new(),
             host: String::new(),
             port: "5900".into(),
@@ -207,9 +216,11 @@ macro_rules! launcher_preferences {
 }
 
 launcher_preferences!(
+    advanced_open,
     name,
     port,
     fallback,
+    auth,
     screen,
     virtual_resolution,
     fixed_window,
@@ -350,8 +361,9 @@ pub fn store(path: &Path, value: &(impl Serialize + ?Sized)) -> io::Result<()> {
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        serde_json::to_writer_pretty(&mut file, value)?;
-        file.write_all(b"\n")?;
+        let mut bytes = serde_json::to_vec_pretty(value)?;
+        bytes.push(b'\n');
+        file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
         let source = wide_path(&temporary);
