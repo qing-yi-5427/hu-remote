@@ -24,6 +24,7 @@ const MAX_BYTES = 64 * 1024 * 1024;
 
 const MAX_BUFFERED = 512;       // pictures collecting or waiting; more means the stream is lost
 const INCOMPLETE_IDLE_MS = 1000;
+const AVC_START_REORDER_MS = 40;
 
 const TYPE_AGGREGATION = 48;
 const TYPE_FRAGMENT = 49;
@@ -129,7 +130,7 @@ function inSequenceOrder(parts) {
 
 // Join the ordered parts of a picture into Annex B. Returns null when the
 // fragments do not form whole NAL units.
-function assemble(parts, avc) {
+function assemble(parts, avc, nativeHevc) {
     const units = [];
     let open = null;            // fragmented unit being rebuilt: { type, chunks }
 
@@ -194,7 +195,9 @@ function assemble(parts, avc) {
         randomAccess = vcl >= 17 && vcl <= 20;
     }
 
-    const data = new Uint8Array(size);
+    // Only the desktop HEVC bridge prefixes the private Annex B buffer
+    // with a float64 DON. Keep AVC whole for WebCodecs ownership transfer.
+    const data = nativeHevc && !avc ? new Uint8Array(new ArrayBuffer(size + 8), 8) : new Uint8Array(size);
     let o = 0;
     for (const chunks of units) {
         data[o + 3] = 1;                                // 00 00 00 01
@@ -213,8 +216,12 @@ export class VideoAssembler {
     //   data:  the picture's NAL units as Annex B (00 00 00 01 start codes)
     // onStall({ expectedDon, buffered })
     //   expectedDon: the picture that never completed, null if no key picture came
-    constructor({ baseSsrc, stripes, onPicture, onStall, onAssemblyProgress, allowResync = true, stallMs = 200, codec = "hevc" }) {
+    constructor({ baseSsrc, stripes, onPicture, onStall, onAssemblyProgress, allowResync = true,
+                  stallMs = 200, codec = "hevc", nativeHevc = false, preferAvcIdr = false }) {
         this.codec = codec;
+        this._preferAvcIdr = preferAvcIdr && stripes > 1;
+        this._provisionalDon = null;
+        this._nativeHevc = nativeHevc;
         this._bytes = 0;
         this._params = new Map();       // stripe and extended RTP sequence → orphan avcC
         this._avcSeq = new Map();       // stripe → highest observed extended RTP sequence
@@ -388,7 +395,7 @@ export class VideoAssembler {
         pic.parts.set(seq, part);
         if (pic.parts.size < pic.count) return;
 
-        const built = assemble(inSequenceOrder(pic.parts), this.codec==='h264');
+        const built = assemble(inSequenceOrder(pic.parts), this.codec === 'h264', this._nativeHevc);
         if (!built) {
             // Stays incomplete; emission stops at it like at a missing picture
             stats.malformed++;
@@ -400,7 +407,23 @@ export class VideoAssembler {
         pic.randomAccess = built.randomAccess;
         pic.doneAt = nowMs;
 
-        if (this._next === null && pic.key) this._start(pic);
+        if (this._next === null && pic.key) {
+            // Other stripes can complete before the first stripe's IDR.
+            // Starting on their non-IDR intra slice would discard that
+            // partially assembled IDR and ignore its remaining packets.
+            // Wait at most one short reorder interval, never renewed by
+            // later stripes. A complete IDR always starts immediately.
+            if (this._preferAvcIdr && this.codec === 'h264' && !pic.randomAccess && pic.stripe !== 0) {
+                if (this._provisionalDon === null) {
+                    this._provisionalDon = pic.don;
+                    this._provisionalUntil = nowMs + AVC_START_REORDER_MS;
+                } else {
+                    this._provisionalDon = Math.min(this._provisionalDon, pic.don);
+                }
+                return;
+            }
+            this._start(pic);
+        }
         this._emit();
     }
 
@@ -413,6 +436,7 @@ export class VideoAssembler {
 
     // Emission begins at the first complete key picture
     _start(key) {
+        this._provisionalDon = null;
         const start = key.don;
         // Only when the key picture precedes the first packet seen across a
         // wrap: move up whole cycles so emitted numbers are never negative
@@ -452,6 +476,10 @@ export class VideoAssembler {
         if (this._stalled) return;
 
         let stall = this._pictures.size > MAX_BUFFERED;
+        if (!stall && this._provisionalDon !== null && nowMs >= this._provisionalUntil) {
+            this._start(this._pictures.get(this._provisionalDon));
+            this._emit();
+        }
         if (!stall && this._next !== null) {
             // Complete pictures here are waiting for an earlier DON.
             // An incomplete picture can also be the last update on a static

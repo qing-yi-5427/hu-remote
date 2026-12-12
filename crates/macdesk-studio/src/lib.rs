@@ -68,13 +68,16 @@ fn focus_on_launch() -> bool {
 /// The caller has already removed the executable name and the mode switch.
 pub fn run_cli(args: impl IntoIterator<Item = String>) {
     let mut args = args.into_iter().peekable();
-    if args.peek().is_some_and(|arg| arg == "--probe-hevc") {
+    if let Some(kind) = args
+        .peek()
+        .and_then(|arg| hevc::NativeFormat::for_probe(arg))
+    {
         use windows_sys::Win32::System::Diagnostics::Debug::{
             GetErrorMode, SEM_NOGPFAULTERRORBOX, SetErrorMode,
         };
         // SAFETY: Only the disposable driver probe's own error-reporting mode changes.
         unsafe { SetErrorMode(GetErrorMode() | SEM_NOGPFAULTERRORBOX) };
-        let ready = std::thread::spawn(hevc::probe_available)
+        let ready = std::thread::spawn(move || hevc::probe_available(kind))
             .join()
             .unwrap_or(false);
         std::process::exit(i32::from(!ready));

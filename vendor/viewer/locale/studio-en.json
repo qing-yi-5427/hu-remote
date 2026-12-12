@@ -213,6 +213,7 @@
   "中继没有媒体通道": "the relay has no media channel",
   "媒体通道已关闭": "the media channel closed",
   "Mac 未提供高性能模式": "the Mac did not offer it",
+  "等待 Mac 启动高性能会话超时。请点“连接”重试。": "Timed out waiting for the Mac to start High Performance. Select Connect to try again.",
   "Mac 未提供可用的虚拟屏幕，已断开连接。": "The Mac did not provide a usable virtual screen. Disconnected.",
   "Mac 未提供可用的虚拟屏幕。请点“连接”重试。": "The Mac did not provide a usable virtual screen. Select Connect to try again.",
   "未能恢复与 Mac 的连接。请点“连接”重试。": "Could not restore the connection to the Mac. Select Connect to try again.",

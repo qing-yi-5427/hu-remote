@@ -1,4 +1,5 @@
-/* The packaged viewer's local NVDEC bridge returns planar 8-bit Y, Cb and Cr. */
+/* The packaged viewer's NVDEC bridge returns 8-bit I444 for HEVC, or
+ * opaque D3D11 stripe tokens for HEVC and supported 4K AVC sessions. */
 
 const MAX_SENT_PENDING = 64;
 const MAX_UNPARSED = 4;
@@ -25,10 +26,10 @@ const PRIMARIES = { 1: 'bt709', 5: 'bt470bg', 6: 'smpte170m', 9: 'bt2020', 12: '
 const TRANSFER = { 1: 'bt709', 6: 'smpte170m', 8: 'linear', 13: 'iec61966-2-1', 16: 'pq', 18: 'hlg' };
 const MATRIX = { 0: 'rgb', 1: 'bt709', 5: 'bt470bg', 6: 'smpte170m', 9: 'bt2020-ncl' };
 
-function localUrl(probe = false) {
+function localUrl(probe = false, avc = false) {
     if (!globalThis.window?.ipc || globalThis.location?.protocol !== 'http:' ||
         location.hostname !== '127.0.0.1' || typeof WebSocket === 'undefined') return null;
-    const url = new URL('hevc', location.href);
+    const url = new URL(avc ? 'avc-gpu' : 'hevc', location.href);
     url.protocol = 'ws:';
     if (probe) url.search = '?probe';
     return url;
@@ -46,7 +47,9 @@ function nativePresentationUrl(options) {
     if (!nativeDisplayAllowed() ||
         ![width, height, stripes].every(Number.isInteger) || width < 1 || height < 1 ||
         width > 65535 || height > 65535 || width * height > MAX_PIXELS || stripes < 1 || stripes > 4) return null;
-    const url = localUrl();
+    const avc = options.avc === true;
+    if (avc && (stripes !== 4 || (width | height) & 1)) return null;
+    const url = localUrl(false, avc);
     if (url) {
         url.search = new URLSearchParams({gpu:1, width, height, stripes});
         if (wide) url.searchParams.set('wide', '1');
@@ -142,6 +145,10 @@ function colorSpace(view) {
     };
 }
 
+// A bounded FIFO expiring behind a previously healthy GPU is a stream
+// stall. It says nothing about the availability of the renderer or codec.
+export class HevcQueuePressure extends Error {}
+
 export class NativeHevc {
     #queued = [];
     #queuedBytes = 0;
@@ -170,6 +177,9 @@ export class NativeHevc {
     #referenceOnlyFrames = 0;
     #gpu;
     #gpuStages = 0;
+    #gpuHeld = 0;
+    #stageBudget = Infinity;
+    #resumePending = false;
     #gpuCommits = 0;
     #gpuPresented = 0;
     #gpuPlacements = 0;
@@ -181,9 +191,14 @@ export class NativeHevc {
     static supportsSharedBuffers() { return !!localUrl() && !!sharedWebview(); }
     static nativePresentationEnabled() { return nativeDisplayAllowed() && !!localUrl(); }
 
+    static matchesAvc(socket, geometry) {
+        return !!socket && socket.readyState === WebSocket.OPEN &&
+            socket.url === nativePresentationUrl({...geometry, avc:true})?.href;
+    }
+
     // Opening CUDA and its parser takes time even before the first video
     // packet. Do that while the virtual screen is negotiating its mode.
-    static async prepare(gpuOptions = null) {
+    static async prepare(gpuOptions = null, initial = false) {
         const url = gpuOptions ? nativePresentationUrl(gpuOptions) : localUrl();
         if (!url) return null;
         if (!gpuOptions && sharedWebview()) url.search = '?shared=1';
@@ -196,7 +211,14 @@ export class NativeHevc {
                 if (!ok) socket.close();
                 resolve(ok ? socket : null);
             };
-            const timer = setTimeout(() => finish(false), gpuOptions ? 3000 : 1200);
+            // Cold CUDA initialization can outlast the shorter replacement
+            // window. Wait only before the initial offer, when no picture
+            // can queue. The live FIFO and resize deadlines stay unchanged.
+            // AVC always has the browser path. Give its optional presenter a
+            // short head start in parallel with virtual display negotiation.
+            const limit = gpuOptions?.avc ? (initial ? 750 : 500) :
+                initial ? 8000 : gpuOptions ? 4200 : 1200;
+            const timer = setTimeout(() => finish(false), limit);
             socket.onmessage = ({data}) => finish(data === 'ready');
             socket.onerror = socket.onclose = () => finish(false);
         });
@@ -212,7 +234,9 @@ export class NativeHevc {
             if (!i444) return false;
             const socket = new WebSocket(url);
             return await new Promise(resolve => {
-                const timer = setTimeout(() => finish(false), 1600);
+                // The isolated driver probe is bounded at seven seconds.
+                // Allow the WebView one more second to deliver its reply.
+                const timer = setTimeout(() => finish(false), 8000);
                 function finish(supported) {
                     clearTimeout(timer);
                     socket.onmessage = socket.onerror = socket.onclose = null;
@@ -230,10 +254,12 @@ export class NativeHevc {
     get decodeQueueSize() { return this.#outstanding.size; }
     get processingQueueSize() { return this.#queued.length + this.#unparsed; }
     get nativePresentation() { return !!this.#gpu; }
+    get presentationBlocked() { return this.#gpuCommits - this.#gpuPresented >= MAX_UNACKNOWLEDGED_PRESENTS; }
     get #sentPending() { return this.#outstanding.size - this.#queued.length; }
     get transportStats() {
         return { sharedFrames: this.#sharedFrames, socketFrames: this.#socketFrames,
             referenceOnlyFrames: this.#referenceOnlyFrames,
+            gpuHeld: this.#gpuHeld, stageBudget: this.#gpu ? this.#stageBudget : 0,
             gpuStages: this.#gpuStages, gpuCommits: this.#gpuCommits, gpuPresented: this.#gpuPresented, gpuPlaced: this.#gpuPlaced,
             gpuVisiblePlacements: this.#gpuVisiblePlacements, gpuVisible: this.#gpuVisible,
             sharedSlots: this.#ringShape?.slots ?? 0, sharedSlotBytes: this.#ringShape?.slotBytes ?? 0,
@@ -246,10 +272,18 @@ export class NativeHevc {
 
     constructor(output, skipped, fail, consumePlanes, preparedSocket, referenceOnly, gpuOptions) {
         const gpuUrl = gpuOptions ? nativePresentationUrl(gpuOptions) : null;
+        if (gpuOptions?.avc && !NativeHevc.matchesAvc(preparedSocket, gpuOptions)) {
+            throw new Error('AVC requires an initialized native presenter');
+        }
         const url = gpuUrl || localUrl();
         if (!url) throw new Error('The HEVC bridge is unavailable');
         if (gpuUrl) {
             this.#gpu = gpuOptions;
+            // D3D reserves room for four captures at every negotiated size.
+            // One belongs to the active picture. Charge the other three to
+            // *both* decoder inputs and uncommitted output, even when the
+            // parser has acknowledged its input but delayed the picture.
+            this.#stageBudget = 3 * gpuOptions.stripes;
         } else {
             this.#broker = sharedBroker();
             if (this.#broker) url.search = '?shared=1';
@@ -262,8 +296,14 @@ export class NativeHevc {
         socket.binaryType = 'arraybuffer';
         this.#fail = (reason, source = this.#gpu ? 'presentation' : 'decoder') => {
             if (this.state === 'closed' || this.state === 'drained') return;
+            if (reason instanceof HevcQueuePressure && this.state === 'configured') {
+                // Give the owner a chance to hold the last visible surface
+                // until its replacement has produced a complete picture.
+                if (!fail(reason.message, 'pressure')) this.close();
+                return;
+            }
             this.close();
-            fail(reason, source);
+            fail(reason?.message ?? reason, source);
         };
         socket.onclose = ({ code, reason }) => {
             // A normal WebSocket error is followed by a close event. Keep the
@@ -284,8 +324,10 @@ export class NativeHevc {
                 if (this.#gpu && data instanceof ArrayBuffer && (data.byteLength === 2 || data.byteLength === 3)) {
                     const ack = new Uint8Array(data);
                     if (ack.length === 2 && ack[0] === GPU_CONTROL && ack[1] === GPU_COMMIT && this.#gpuPresented < this.#gpuCommits) {
+                        const resume = this.presentationBlocked;
                         this.#gpuPresented++;
-                        this.#gpu.presented?.(this.#gpuPresented);
+                        this.#gpu.presented?.(this.#gpuPresented, resume);
+                        if (resume && this.#queued.length) this.#pump();
                         return;
                     }
                     if (ack.length === 3 && ack[0] === GPU_CONTROL && ack[1] === GPU_PLACE && ack[2] <= 1 &&
@@ -398,7 +440,7 @@ export class NativeHevc {
                     output(frame);
                 }
                 catch (error) { frame.close(); throw error; }
-            } catch (error) { this.#fail(error.message); }
+            } catch (error) { this.#fail(error); }
         };
     }
 
@@ -409,17 +451,34 @@ export class NativeHevc {
                 const bytes = new Uint8Array(10);
                 bytes.set([GPU_CONTROL, GPU_RELEASE]);
                 new DataView(bytes.buffer).setFloat64(2, timestamp);
-                try { this.socket.send(bytes); }
-                catch (error) { this.#fail(error.message, 'presentation'); }
+                try {
+                    this.socket.send(bytes);
+                    this.#gpuHeld--;
+                    this.#resumeAfterRelease();
+                } catch (error) { this.#fail(error.message, 'presentation'); }
             } });
         this.#gpuFrames.add(frame);
+        this.#gpuHeld++;
         return frame;
+    }
+
+    // A release can also come from a display timer, without a decoder
+    // callback. The release/commit command must precede any further input
+    // on the FIFO. Do not reenter the sink while it retires the frames.
+    #resumeAfterRelease() {
+        if (!this.#queued.length || this.#resumePending || !this.#hasCredit) return;
+        this.#resumePending = true;
+        queueMicrotask(() => {
+            this.#resumePending = false;
+            if (this.state === 'closed' || !this.#queued.length) return;
+            try { this.#pump(); } catch (error) { this.#fail(error); }
+        });
     }
 
     presentGpu(stripes, stride) {
         if (!this.#gpu || !this.#ready || this.state === 'closed' || !stripes.length ||
             stripes.length > this.#gpu.stripes || !Number.isInteger(stride) || stride < 1 || stride > 65535 ||
-            this.#gpuCommits - this.#gpuPresented >= MAX_UNACKNOWLEDGED_PRESENTS) return false;
+            this.presentationBlocked) return false;
         const bytes = new Uint8Array(5 + stripes.length * 9);
         bytes.set([GPU_CONTROL, GPU_COMMIT, stripes.length]);
         const view = new DataView(bytes.buffer);
@@ -434,8 +493,11 @@ export class NativeHevc {
         this.socket.send(bytes);
         // Commit transfers ownership to the presenter's active layer set.
         // Only abandoned (never committed) frames need a release command.
-        for (const {frame} of stripes) this.#gpuFrames.delete(frame);
+        for (const {frame} of stripes) {
+            if (this.#gpuFrames.delete(frame)) this.#gpuHeld--;
+        }
         this.#gpuCommits++;
+        this.#resumeAfterRelease();
         return true;
     }
 
@@ -470,7 +532,7 @@ export class NativeHevc {
             this.#ring = { ...ring, leases: new Array(ring.slots) };
             this.#ringShape = { slots: ring.slots, slotBytes: ring.slotBytes };
             try { this.socket.send('shared-ready:' + generation); }
-            catch (error) { this.#fail(error.message); }
+            catch (error) { this.#fail(error); }
         });
     }
 
@@ -495,7 +557,9 @@ export class NativeHevc {
             sentPendingPictures: this.#sentPending, sentUnparsed: this.#unparsed };
         const detail = `${this.#queued.length} queued, ${this.#queuedBytes} queued bytes, ` +
             `oldest ${oldestQueuedAgeMs} ms, ${this.#sentPending} sent, ${this.#unparsed} unparsed`;
-        return new Error(`Too many HEVC pictures waiting to decode (${limit}: ${detail})`);
+        const Failure = this.#gpuPresented ? HevcQueuePressure : Error;
+        const codec = this.#gpu?.avc ? 'H.264' : 'HEVC';
+        return new Failure(`Too many ${codec} pictures waiting to decode (${limit}: ${detail})`);
     }
 
     #checkQueue(now) {
@@ -503,7 +567,10 @@ export class NativeHevc {
         if (!head) return Infinity;
         this.#maxQueueAge = Math.max(this.#maxQueueAge, this.#queueAge(now));
         const ageDeadline = head.enqueuedAt + MAX_QUEUE_AGE_MS;
-        const progressDeadline = this.#ready ?
+        // A busy WebView can deliver all bridge messages in a burst. After
+        // a confirmed GPU commit, allow that burst up to the original head
+        // deadline. Startup and non-GPU bridges retain the shorter watchdog.
+        const progressDeadline = this.#ready && !this.#gpuPresented ?
             Math.max(head.enqueuedAt, this.#lastQueueProgress) + MAX_QUEUE_NO_PROGRESS_MS : Infinity;
         if (now >= ageDeadline) throw this.#overload('compressed queue age', now);
         if (now >= progressDeadline) throw this.#overload('no input progress', now);
@@ -518,8 +585,22 @@ export class NativeHevc {
         this.#queueTimer = setTimeout(() => {
             this.#queueTimerAt = Infinity;
             try { this.#pump(); }
-            catch (error) { this.#fail(error.message); }
+            catch (error) { this.#fail(error); }
         }, Math.max(1, Math.ceil(deadline - now)));
+    }
+
+    get #hasCredit() {
+        const pending = this.#sentPending;
+        return this.#unparsed < MAX_UNPARSED && pending < MAX_SENT_PENDING &&
+            pending + this.#gpuHeld < this.#stageBudget && !this.presentationBlocked;
+    }
+
+    #send(don, message, now) {
+        this.#outstanding.set(don, 'sent');
+        this.#unparsed++;
+        this.#maxUnparsed = Math.max(this.#unparsed, this.#maxUnparsed);
+        this.#lastQueueProgress = now;
+        this.socket.send(message);
     }
 
     #pump(now = performance.now()) {
@@ -530,14 +611,12 @@ export class NativeHevc {
         this.#checkQueue(now);
         if (this.#ready) {
             // Keep FIFO order and give slot ACKs room on the same socket.
-            while (this.#unparsed < MAX_UNPARSED && this.#sentPending < MAX_SENT_PENDING && this.#queued.length) {
+            // A full commit window is backpressure, not a failed surface.
+            // Keep the compressed FIFO bounded and resume on its next ACK.
+            while (this.#queued.length && this.#hasCredit) {
                 const { don, message } = this.#queued.shift();
                 this.#queuedBytes -= message.byteLength;
-                this.#outstanding.set(don, 'sent');
-                this.#unparsed++;
-                this.#maxUnparsed = Math.max(this.#unparsed, this.#maxUnparsed);
-                this.#lastQueueProgress = now;
-                socket.send(message);
+                this.#send(don, message, now);
             }
             if (this.state === 'draining' && !this.#queued.length && !this.#sentDrain) {
                 socket.send('drain');
@@ -549,7 +628,7 @@ export class NativeHevc {
         this.#watchQueue(now, this.#checkQueue(now));
     }
 
-    submit({ don, data }) {
+    submit({ don, data }, owned = false) {
         if (this.state !== 'configured') throw new Error('The HEVC decoder is closed');
         if (!Number.isSafeInteger(don) || don < 0 || this.#outstanding.has(don)) throw new Error('Invalid HEVC decode timestamp');
         if (!(data instanceof Uint8Array) || !data.length || data.byteLength > MAX_ACCESS_UNIT) throw new Error('Invalid HEVC access unit');
@@ -560,9 +639,19 @@ export class NativeHevc {
         if (this.#queuedBytes + this.socket.bufferedAmount + length > MAX_QUEUED_BYTES) {
             throw this.#overload('compressed queue bytes', now);
         }
-        const message = new Uint8Array(length);
+        // Reuse only the assembler's private buffer with exact headroom.
+        // Other views may alias a packet, a pool or the caller's data.
+        const reuse = owned && data.byteOffset === 8 && data.buffer instanceof ArrayBuffer &&
+            data.buffer.byteLength === length;
+        const message = reuse ? new Uint8Array(data.buffer) : new Uint8Array(length);
         new DataView(message.buffer).setFloat64(0, don);
-        message.set(data, 8);
+        if (!reuse) message.set(data, 8);
+        // Avoid allocating and immediately dequeuing a FIFO node for every
+        // stripe at steady state. Never overtake a queued access unit.
+        if (this.#ready && !this.#queued.length && this.#hasCredit && this.socket.readyState === WebSocket.OPEN) {
+            this.#send(don, message, now);
+            return;
+        }
         this.#outstanding.set(don, 'queued');
         this.#queued.push({ don, message, enqueuedAt: now });
         this.#queuedBytes += message.byteLength;
@@ -588,7 +677,7 @@ export class NativeHevc {
         return new Promise((resolve, reject) => {
             this.#onDrained = { resolve, reject };
             try { this.#pump(); }
-            catch (error) { this.#fail(error.message); }
+            catch (error) { this.#fail(error); }
         });
     }
 
@@ -603,6 +692,7 @@ export class NativeHevc {
         this.#outstanding.clear();
         this.#displayOmitted.clear();
         this.#unparsed = 0;
+        this.#gpuHeld = 0;
         this.#cancelShared?.();
         if (this.#ring) this.#broker.release(this.#ring.buffer);
         this.#ring = undefined;

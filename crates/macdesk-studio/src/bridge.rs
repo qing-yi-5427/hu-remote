@@ -32,6 +32,8 @@ use tokio::{
 
 use crate::srtp::{self, MediaReceiver};
 
+mod media_ring;
+
 #[derive(RustEmbed)]
 #[folder = "../../vendor/viewer/"]
 #[exclude = "**/sources/**"]
@@ -144,6 +146,7 @@ struct Session {
     timing: Arc<RelayTiming>,
     decoders: Arc<Semaphore>,
     hevc_available: Arc<OnceCell<bool>>,
+    avc_available: Arc<OnceCell<bool>>,
     allow_media: bool,
     allow_clipboard: bool,
     images: Arc<std::sync::Mutex<crate::image_clipboard::Images>>,
@@ -159,7 +162,7 @@ struct GpuRelay {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HevcGpuQuery {
+struct GpuQuery {
     gpu: u8,
     width: u16,
     height: u16,
@@ -192,6 +195,7 @@ pub async fn start(
         timing: Default::default(),
         decoders: Arc::new(Semaphore::new(16)),
         hevc_available: Arc::new(OnceCell::new()),
+        avc_available: Arc::new(OnceCell::new()),
         allow_media,
         allow_clipboard,
         hevc_shared,
@@ -213,7 +217,8 @@ pub async fn start(
         .route("/media", get(media))
         .route("/media-stats", post(media_stats))
         .route("/avc", get(decode_avc))
-        .route("/hevc", get(decode_hevc))
+        .route("/avc-gpu", get(decode_native))
+        .route("/hevc", get(decode_native))
         .route(
             "/clipboard-image",
             post(clipboard_image).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
@@ -234,6 +239,20 @@ pub async fn start(
     });
     Ok(format!("{origin}{prefix}/"))
 }
+// Start the isolated driver check while WebView loads the viewer modules.
+// Both this preflight and the authenticated endpoint share one result.
+fn needs_hevc_probe(query: &str) -> bool {
+    let mut high_performance = false;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "ardSessionType" => high_performance = value == "highperf",
+            "ardVideoCodec" if value.eq_ignore_ascii_case("h264") => return false,
+            _ => {}
+        }
+    }
+    high_performance
+}
+
 async fn gate(State(s): State<Session>, req: Request, next: Next) -> Response {
     if req
         .headers()
@@ -243,7 +262,19 @@ async fn gate(State(s): State<Session>, req: Request, next: Next) -> Response {
     {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let preflight = s.allow_media
+        && req.method() == Method::GET
+        && req.uri().path().ends_with("/ard.html")
+        && !s.hevc_available.initialized()
+        && req.uri().query().is_some_and(needs_hevc_probe);
     let mut response = next.run(req).await;
+    if preflight && response.status().is_success() {
+        tokio::spawn(async move {
+            s.hevc_available
+                .get_or_init(|| probe_nvdec(crate::hevc::NativeFormat::Hevc444))
+                .await;
+        });
+    }
     let h = response.headers_mut();
     h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
     h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -270,7 +301,7 @@ async fn decode_avc(
         .into_response()
 }
 
-async fn probe_hevc() -> bool {
+async fn probe_nvdec(kind: crate::hevc::NativeFormat) -> bool {
     use std::process::Stdio;
     if std::env::var_os("HU_REMOTE_DISABLE_NVDEC").is_some() {
         return false;
@@ -279,19 +310,27 @@ async fn probe_hevc() -> bool {
         return false;
     };
     // Driver initialization can terminate the calling process on a faulty
-    // adapter. Probe once per viewer, without a Mac address or login channel.
+    // adapter. Probe each requested format once per viewer, without a Mac
+    // address or login channel. AVC never requires HEVC support.
     let mut command = tokio::process::Command::new(executable);
     command
-        .args(["--studio", "--probe-hevc"])
+        .args(["--studio", kind.probe_arg()])
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    matches!(tokio::time::timeout(Duration::from_millis(1500), command.status()).await,
-        Ok(Ok(status)) if status.success())
+    // AVC is opportunistic. Keep the longer cold-start window for HEVC.
+    let timeout = match kind {
+        crate::hevc::NativeFormat::Hevc444 => Duration::from_secs(7),
+        crate::hevc::NativeFormat::Avc420 => Duration::from_millis(650),
+    };
+    matches!(
+        tokio::time::timeout(timeout, command.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
 }
 
-async fn decode_hevc(
+async fn decode_native(
     State(s): State<Session>,
     uri: axum::http::Uri,
     headers: HeaderMap,
@@ -300,10 +339,17 @@ async fn decode_hevc(
     if !s.allow_media || !same_origin(&s, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if !*s.hevc_available.get_or_init(probe_hevc).await {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    if uri.query() == Some("probe") {
+    use crate::hevc::NativeFormat;
+    let avc = uri.path().ends_with("/avc-gpu");
+    let (kind, available) = if avc {
+        (NativeFormat::Avc420, &s.avc_available)
+    } else {
+        (NativeFormat::Hevc444, &s.hevc_available)
+    };
+    if !avc && uri.query() == Some("probe") {
+        if !*available.get_or_init(|| probe_nvdec(kind)).await {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         return ws
             .on_upgrade(|mut ws| async move {
                 let _ = ws.send(Message::Text("ready".into())).await;
@@ -311,14 +357,15 @@ async fn decode_hevc(
             })
             .into_response();
     }
-    let (gpu, gpu_permit) = if uri
-        .query()
-        .is_some_and(|query| query.split('&').any(|field| field.starts_with("gpu=")))
+    let (gpu, gpu_permit) = if avc
+        || uri
+            .query()
+            .is_some_and(|query| query.split('&').any(|field| field.starts_with("gpu=")))
     {
         let Some(relay) = s.hevc_gpu else {
             return StatusCode::FORBIDDEN.into_response();
         };
-        let Ok(Query(query)) = Query::<HevcGpuQuery>::try_from_uri(&uri) else {
+        let Ok(Query(query)) = Query::<GpuQuery>::try_from_uri(&uri) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
         if query.gpu != 1 || query.wide > 1 {
@@ -330,6 +377,7 @@ async fn decode_hevc(
             query.height,
             query.stripes,
             query.wide == 1,
+            kind,
         ) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
@@ -343,6 +391,9 @@ async fn decode_hevc(
     let Ok(permit) = s.decoders.try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    if !*available.get_or_init(|| probe_nvdec(kind)).await {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let shared = (uri.query() == Some("shared=1")).then(|| s.hevc_shared.open());
     ws.max_message_size(8 << 20)
         .on_upgrade(move |ws| async move {
@@ -515,22 +566,72 @@ fn bind_media(ip: IpAddr) -> io::Result<[UdpSocket; 2]> {
     };
     Ok([bind(5900)?, bind(5901)?])
 }
+// A burst of receiver reports shares a socket with the stream. Limit
+// consecutive commands only when media is already waiting, so the biased
+// select cannot starve a queued picture while draining a busy WebView.
+const CONTROL_BURST: u8 = 16;
+const MEDIA_BATCH: usize = 64;
+// Both UDP readers and the WebSocket writer run in the same task. Leave
+// enough of a turn for audio and video even after a long scheduling gap.
+const RECEIVE_BURST: usize = MEDIA_BATCH / 2;
+
+fn service_control(consecutive: u8, waiting: bool) -> bool {
+    consecutive < CONTROL_BURST || !waiting
+}
+
+// An isolated error can relate to an earlier UDP probe. Retry the receive
+// without replaying a datagram. Persistent and unrelated errors still end it.
+fn retry_receive(error: &io::Error, consecutive: u8) -> bool {
+    consecutive < 3
+        && matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::Interrupted
+        )
+}
+
 #[derive(Default)]
 struct RelayTiming {
     queued: [AtomicU64; 2],
     wait_us: AtomicU64,
     batch_us: AtomicU64,
+    flush_us: AtomicU64,
+    queued_peak: AtomicU64,
+    resume_us: AtomicU64,
+    control_yields: AtomicU64,
+    feedback_messages: AtomicU64,
+    feedback_reports: AtomicU64,
+    shared_batches: AtomicU64,
+    shared_bytes: AtomicU64,
+    inline_bytes: AtomicU64,
+    busy_bytes: AtomicU64,
+    receive_retries: AtomicU64,
+    last_failure: Mutex<Option<(io::ErrorKind, Option<i32>)>>,
 }
 async fn media_stats(State(s): State<Session>, headers: HeaderMap) -> Response {
     if !same_origin(&s, &headers) || !s.allow_media {
         return StatusCode::FORBIDDEN.into_response();
     }
     let m = &s.timing;
+    let failure = m.last_failure.lock().ok().and_then(|v| *v);
     axum::Json(serde_json::json!({
         "audioPending":m.queued[0].load(Ordering::Relaxed),
         "videoPending":m.queued[1].load(Ordering::Relaxed),
         "peakWaitUs":m.wait_us.load(Ordering::Relaxed),
         "peakBatchUs":m.batch_us.load(Ordering::Relaxed),
+        "peakFlushUs":m.flush_us.load(Ordering::Relaxed),
+        "peakQueuedPackets":m.queued_peak.load(Ordering::Relaxed),
+        "peakResumeUs":m.resume_us.load(Ordering::Relaxed),
+        "controlYields":m.control_yields.load(Ordering::Relaxed),
+        "feedbackMessages":m.feedback_messages.load(Ordering::Relaxed),
+        "feedbackReports":m.feedback_reports.load(Ordering::Relaxed),
+        "sharedBatches":m.shared_batches.load(Ordering::Relaxed),
+        "sharedBytes":m.shared_bytes.load(Ordering::Relaxed),
+        "inlineBytes":m.inline_bytes.load(Ordering::Relaxed),
+        "busyBytes":m.busy_bytes.load(Ordering::Relaxed),
+        "receiveRetries":m.receive_retries.load(Ordering::Relaxed),
+        "lastFailure":failure.map(|(kind,os)| serde_json::json!({"kind": format!("{kind:?}"), "os": os})),
     }))
     .into_response()
 }
@@ -586,6 +687,7 @@ async fn media(
     let native = ws
         .selected_protocol()
         .is_some_and(|protocol| protocol == srtp::SUBPROTOCOL);
+    let ring = native.then(|| media_ring::MediaRing::new(s.hevc_shared.open_media()));
     let lifetime = if native {
         s.hevc_gpu
             .as_ref()
@@ -598,8 +700,24 @@ async fn media(
         let _lifetime = lifetime;
         let m = &s.timing;
         m.batch_us.store(0, Ordering::Relaxed);
+        m.flush_us.store(0, Ordering::Relaxed);
+        m.queued_peak.store(0, Ordering::Relaxed);
+        m.resume_us.store(0, Ordering::Relaxed);
         m.wait_us.store(0, Ordering::Relaxed);
-        let _ = relay_media(ws, &udp, mac, native, m).await;
+        m.control_yields.store(0, Ordering::Relaxed);
+        m.feedback_messages.store(0, Ordering::Relaxed);
+        m.feedback_reports.store(0, Ordering::Relaxed);
+        m.shared_batches.store(0, Ordering::Relaxed);
+        m.shared_bytes.store(0, Ordering::Relaxed);
+        m.inline_bytes.store(0, Ordering::Relaxed);
+        m.busy_bytes.store(0, Ordering::Relaxed);
+        m.receive_retries.store(0, Ordering::Relaxed);
+        if let Err(error) = relay_media(ws, &udp, mac, ring, m).await
+            && let Ok(mut failure) = m.last_failure.lock()
+        {
+            // Keep the last fault across a successful local bridge restart.
+            *failure = Some((error.kind(), error.raw_os_error()));
+        }
         for queue in &m.queued {
             queue.store(0, Ordering::Relaxed);
         }
@@ -607,14 +725,42 @@ async fn media(
     .into_response()
 }
 
+fn media_batch(
+    batch: &mut BytesMut,
+    rejected: u32,
+    ring: &mut Option<media_ring::MediaRing>,
+    timing: &RelayTiming,
+) -> Message {
+    batch[1..5].copy_from_slice(&rejected.to_be_bytes());
+    let length = batch.len() as u64;
+    if let Some(description) = ring.as_mut().and_then(|r| r.describe(batch)) {
+        timing.shared_batches.fetch_add(1, Ordering::Relaxed);
+        timing.shared_bytes.fetch_add(length, Ordering::Relaxed);
+        batch.clear();
+        Message::Binary(description)
+    } else {
+        if ring.as_ref().is_some_and(|r| r.busy(batch.len())) {
+            timing.busy_bytes.fetch_add(length, Ordering::Relaxed);
+        }
+        timing.inline_bytes.fetch_add(length, Ordering::Relaxed);
+        Message::Binary(batch.split().freeze())
+    }
+}
+
 async fn relay_media(
     ws: WebSocket,
     udp: &[UdpSocket; 2],
     mac: IpAddr,
-    native: bool,
+    mut ring: Option<media_ring::MediaRing>,
     timing: &RelayTiming,
 ) -> io::Result<()> {
+    let native = ring.is_some();
     let (mut sink, mut stream) = ws.split();
+    if let Some(ring) = &ring {
+        sink.send(Message::Text(ring.offer().into()))
+            .await
+            .map_err(io::Error::other)?;
+    }
     let (sender, mut packets) = tokio::sync::mpsc::channel::<(Instant, BytesMut)>(2048);
     let audio = capture_packets(0, &udp[0], mac, sender.clone(), timing);
     let video = capture_packets(1, &udp[1], mac, sender, timing);
@@ -623,11 +769,22 @@ async fn relay_media(
         let mut srtp = MediaReceiver::default();
         let mut feedback = [0; srtp::FEEDBACK_CAPACITY];
         let mut batch = BytesMut::new();
+        let mut ready = Vec::with_capacity(MEDIA_BATCH);
+        let mut consecutive = 0u8;
+        let mut pending_since = None;
         loop {
+            let control = service_control(consecutive, !packets.is_empty());
             tokio::select! {
                 biased;
-                message = stream.next() => {
+                message = stream.next(), if control => {
+                    consecutive = consecutive.saturating_add(1);
                     match message {
+                        Some(Ok(Message::Text(text))) if native => {
+                            if let Some(ring) = &mut ring { ring.control(text.as_str()); }
+                        }
+                        Some(Ok(Message::Binary(b))) if native && b.first() == Some(&media_ring::RELEASE) => {
+                            if let Some(ring) = &mut ring { ring.release(&b); }
+                        }
                         Some(Ok(Message::Binary(b))) if b.len() == 5 && b[0] == 2 => {
                             let announced = [u16::from_be_bytes([b[1], b[2]]), u16::from_be_bytes([b[3], b[4]])];
                             if announced.iter().all(|p| *p >= 1024) {
@@ -635,10 +792,16 @@ async fn relay_media(
                                 for i in 0..2 { udp[i].send_to(&[], (mac, ports[i])).await?; }
                             }
                         }
-                        Some(Ok(Message::Binary(b))) if native && b.first() == Some(&srtp::FEEDBACK) => {
-                            let (channel, length) = srtp.feedback(&b, &mut feedback)
-                                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid media feedback"))?;
-                            udp[channel].send_to(&feedback[..length], (mac, ports[channel])).await?;
+                        Some(Ok(Message::Binary(b))) if native && matches!(b.first().copied(), Some(srtp::FEEDBACK | srtp::PICTURE_ACKS)) => {
+                            let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid media feedback");
+                            let reports = srtp::feedback_records(&b).ok_or_else(invalid)?;
+                            consecutive = consecutive.saturating_add((reports.len() - 1) as u8);
+                            timing.feedback_messages.fetch_add(1, Ordering::Relaxed);
+                            timing.feedback_reports.fetch_add(reports.len() as u64, Ordering::Relaxed);
+                            for report in reports {
+                                let (channel, length) = srtp.feedback(report, &mut feedback).ok_or_else(invalid)?;
+                                udp[channel].send_to(&feedback[..length], (mac, ports[channel])).await?;
+                            }
                         }
                         Some(Ok(Message::Binary(b))) if !native && b.len() > 1 && b[0] < 2 => {
                             let channel = b[0] as usize;
@@ -653,17 +816,32 @@ async fn relay_media(
                         Some(Ok(Message::Binary(b))) if native && b.first() == Some(&srtp::COMMIT) => {
                             if !srtp.commit(&b) { return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid media stream switch")); }
                         }
-                        None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                        Some(Err(error)) => return Err(io::Error::other(error)),
+                        None | Some(Ok(Message::Close(_))) => break,
                         _ => ()
                     }
+                    // A ready control stream without any queued packets must
+                    // still give both capture loops a chance to run.
+                    if consecutive >= CONTROL_BURST && packets.is_empty() {
+                        tokio::task::yield_now().await;
+                        if packets.is_empty() { consecutive = 0; }
+                    }
                 }
-                first = packets.recv() => {
-                    let Some(first) = first else { break; };
+                // Release queue capacity once per ready burst, never wait for
+                // another datagram and give control another turn after it.
+                count = packets.recv_many(&mut ready, MEDIA_BATCH) => {
+                    if count == 0 { break; }
+                    if !control { timing.control_yields.fetch_add(1, Ordering::Relaxed); }
+                    consecutive = 0;
                     // Reuse the previous split's allocation once the WebSocket
                     // has flushed it. Never hold a packet to grow a batch.
                     let start=Instant::now();
-                    timing.wait_us.fetch_max(start.duration_since(first.0).as_micros() as u64,Ordering::Relaxed);
-                    for (_,mut packet) in std::iter::once(first).chain(std::iter::from_fn(|| packets.try_recv().ok())).take(64) {
+                    if let Some(previous) = pending_since.take() {
+                        timing.resume_us.fetch_max(start.duration_since(previous).as_micros() as u64, Ordering::Relaxed);
+                    }
+                    timing.queued_peak.fetch_max((count + packets.len()) as u64, Ordering::Relaxed);
+                    timing.wait_us.fetch_max(start.duration_since(ready[0].0).as_micros() as u64,Ordering::Relaxed);
+                    for (_,mut packet) in ready.drain(..) {
                         timing.queued[packet[0] as usize].fetch_sub(1,Ordering::Relaxed);
                         if !native {
                             sink.feed(Message::Binary(packet.freeze())).await.map_err(io::Error::other)?;
@@ -672,8 +850,7 @@ async fn relay_media(
                         let channel = packet[0];
                         if let Some((epoch, length)) = srtp.open(channel, &mut packet[1..]) {
                             if batch.len() + 7 + length > 65_536 {
-                                batch[1..5].copy_from_slice(&srtp.rejected().to_be_bytes());
-                                sink.feed(Message::Binary(batch.split().freeze())).await.map_err(io::Error::other)?;
+                                sink.feed(media_batch(&mut batch, srtp.rejected(), &mut ring, timing)).await.map_err(io::Error::other)?;
                             }
                             if batch.is_empty() {
                                 if !batch.try_reclaim(12 + length) {
@@ -688,17 +865,43 @@ async fn relay_media(
                         }
                     }
                     if !batch.is_empty() {
-                        batch[1..5].copy_from_slice(&srtp.rejected().to_be_bytes());
-                        sink.feed(Message::Binary(batch.split().freeze())).await.map_err(io::Error::other)?;
+                        sink.feed(media_batch(&mut batch, srtp.rejected(), &mut ring, timing)).await.map_err(io::Error::other)?;
                     }
+                    let flush = Instant::now();
                     sink.flush().await.map_err(io::Error::other)?;
-                    timing.batch_us.fetch_max(start.elapsed().as_micros() as u64,Ordering::Relaxed);
+                    let done = Instant::now();
+                    timing.flush_us.fetch_max(done.duration_since(flush).as_micros() as u64, Ordering::Relaxed);
+                    timing.batch_us.fetch_max(done.duration_since(start).as_micros() as u64,Ordering::Relaxed);
+                    if !packets.is_empty() { pending_since = Some(done); }
                 }
             }
         }
         Ok::<_, io::Error>(())
     };
-    tokio::select! { r=relay=>r, r=audio=>r, r=video=>r }
+    // The writer must see any pending datagrams before a continuously
+    // readable socket consumes the next cooperative scheduling budget.
+    let result = tokio::select! {
+        biased;
+        r = relay => r,
+        r = audio => r,
+        r = video => r,
+    };
+    if let Err(error) = &result {
+        // Distinguish a rejected message from an interrupted transport.
+        let code = match error.kind() {
+            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => 1008,
+            _ => 1011,
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_millis(100),
+            sink.send(Message::Close(Some(CloseFrame {
+                code,
+                reason: "media relay stopped".into(),
+            }))),
+        )
+        .await;
+    }
+    result
 }
 
 async fn capture_packets(
@@ -713,6 +916,8 @@ async fn capture_packets(
     // Split the initialized packet off in place. A burst shares one allocation
     // until the writer has sent or authenticated its packets.
     let mut arena = BytesMut::with_capacity(ARENA_BYTES);
+    let mut interruptions = 0;
+    let mut burst = 0;
     loop {
         if !arena.try_reclaim(DATAGRAM + 1) {
             // reserve() on a shared tail allocates only the minimum, which
@@ -720,17 +925,41 @@ async fn capture_packets(
             arena = BytesMut::with_capacity(ARENA_BYTES);
         }
         arena.extend_from_slice(&[index]);
-        let (len, addr) = socket
+        let (len, addr) = match socket
             .recv_buf_from(&mut (&mut arena).limit(DATAGRAM))
-            .await?;
+            .await
+        {
+            Ok(value) => value,
+            Err(error) if retry_receive(&error, interruptions) => {
+                interruptions += 1;
+                timing.receive_retries.fetch_add(1, Ordering::Relaxed);
+                arena.clear();
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        interruptions = 0;
         if len == 0 || addr.ip() != mac {
             arena.clear();
             continue;
         }
-        let captured = Instant::now();
-        timing.queued[index as usize].fetch_add(1, Ordering::Relaxed);
-        if sender.send((captured, arena.split())).await.is_err() {
-            return Ok(());
+        let packet = (Instant::now(), arena.split());
+        let queued = timing.queued[index as usize].fetch_add(1, Ordering::Relaxed) + 1;
+        match sender.try_send(packet) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(packet)) => {
+                // Preserve ordering and backpressure. Never throw away a
+                // reference packet when the local WebSocket is busy.
+                if sender.send(packet).await.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        burst = if queued == 1 { 1 } else { burst + 1 };
+        if burst == RECEIVE_BURST {
+            burst = 0;
+            tokio::task::yield_now().await;
         }
     }
 }
@@ -756,6 +985,81 @@ mod capture_tests {
             fallback: Some(("127.0.0.1".into(), addr.port())),
         };
         assert_eq!(route.connect().await.unwrap().peer_addr().unwrap(), addr);
+    }
+
+    #[test]
+    fn preflight_is_limited_to_high_performance_sessions_that_can_use_hevc() {
+        assert!(needs_hevc_probe("ardSessionType=highperf"));
+        assert!(needs_hevc_probe(
+            "ardVideoCodec=hevc&ardSessionType=highperf"
+        ));
+        for query in [
+            "",
+            "ardSessionType=share",
+            "ardSessionType=virtual&ardVideoCodec=hevc",
+            "ardSessionType=highperf&ardVideoCodec=h264",
+            "ardVideoCodec=H264&ardSessionType=highperf",
+            "requester=ardSessionType%3Dhighperf",
+        ] {
+            assert!(!needs_hevc_probe(query));
+        }
+    }
+
+    #[test]
+    fn media_always_gets_a_turn_after_a_control_burst() {
+        assert!(service_control(CONTROL_BURST - 1, true));
+        assert!(!service_control(CONTROL_BURST, true));
+        assert!(!service_control(u8::MAX, true));
+        assert!(service_control(u8::MAX, false));
+        assert!(service_control(0, true));
+    }
+
+    #[test]
+    fn retries_only_bounded_temporary_udp_receive_errors() {
+        use io::ErrorKind::*;
+        for kind in [ConnectionReset, ConnectionRefused, Interrupted] {
+            assert!(retry_receive(&kind.into(), 0));
+            assert!(retry_receive(&kind.into(), 2));
+            assert!(!retry_receive(&kind.into(), 3));
+        }
+        for kind in [InvalidData, InvalidInput, PermissionDenied, OutOfMemory] {
+            assert!(!retry_receive(&kind.into(), 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_capture_yields_to_the_writer_and_preserves_datagrams() {
+        for capacity in [1, MEDIA_BATCH * 2] {
+            let input = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = input.local_addr().unwrap();
+            let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(capacity);
+            let timing = RelayTiming::default();
+            for id in 0..MEDIA_BATCH {
+                source.send_to(&[id as u8], address).await.unwrap();
+            }
+            let capture = capture_packets(1, &input, address.ip(), tx, &timing);
+            let writer = async {
+                let mut expected = 0;
+                let mut ready = Vec::new();
+                while expected < MEDIA_BATCH {
+                    let count = rx.recv_many(&mut ready, MEDIA_BATCH).await;
+                    assert!((1..=RECEIVE_BURST).contains(&count));
+                    for (_, packet) in ready.drain(..) {
+                        assert_eq!(&packet[..], &[1, expected as u8]);
+                        timing.queued[1].fetch_sub(1, Ordering::Relaxed);
+                        expected += 1;
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                () = writer => {}
+                result = capture => panic!("unexpected capture completion: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("stalled media queue"),
+            }
+            assert_eq!(timing.queued[1].load(Ordering::Relaxed), 0);
+        }
     }
 
     #[tokio::test]

@@ -398,7 +398,7 @@
         // session. Avoid launching a CUDA probe process for an unused codec.
         const forcedWindowsAvc = !!mirraHost && ardCodecChoice === 'h264' &&
             getParamCI('ardSessionType')?.toLowerCase() === 'highperf';
-        const ardCodecProbe = VideoSink.codecCapabilities({allowNativeHevc:!forcedWindowsAvc}).then(({codecs, preferNativeHevc}) => {
+        const ardCodecProbe = VideoSink.codecCapabilities({avcOnly:forcedWindowsAvc}).then(({codecs, preferNativeHevc}) => {
             ardAvailableCodecs = codecs;
             ardPreferNativeHevc = preferNativeHevc;
             if (!codecs.length) Log.Info('ARD: this browser cannot decode High Performance video');
@@ -1760,7 +1760,22 @@
                 UI.showStatus(accountError, 'error');
                 return;
             }
-            if (ardHevcFailure !== null || (rfb?._ardRequireHighPerf && attempt && !e.detail.clean)) {
+            // A confirmed, encrypted virtual startup can time out before
+            // Message 1. Reconnect once with the same settings, using the
+            // normal virtual-display backoff, only when enabled by the user.
+            const retryStartup = isARD && !ardInhibitReconnect && launch.get('deskReconnect') === '1' &&
+                rfb?._ardHpStartupTimeout === true && ardReconnectAttempt === 0 &&
+                attempt?.streamingSince === null && !ardHpBlockReason;
+            if (rfb?._ardHpStartupTimeout && !retryStartup) {
+                ardInhibitReconnect = true;
+                UI.inhibitReconnect = true;
+                ardReconnectCredentials = null;
+                _origDisconnectFinished.call(UI, e);
+                UI.hideStatus();
+                UI.showStatus(t('等待 Mac 启动高性能会话超时。请点“连接”重试。'), 'error');
+                return;
+            }
+            if (ardHevcFailure !== null || (!retryStartup && rfb?._ardRequireHighPerf && attempt && !e.detail.clean)) {
                 ardInhibitReconnect = true;
                 UI.inhibitReconnect = true;
                 ardReconnectCredentials = null;
@@ -1776,7 +1791,7 @@
                 ((!e.detail.clean && rfb._ardVirtualMediaPending) ||
                  (!e.detail.clean && !rfb._ardPresentedVirtualDisplay && attempt && attempt.streamingSince !== null &&
                   performance.now() - attempt.streamingSince < ardHpEarlyMs)));
-            if (failedVirtualRoute) {
+            if (failedVirtualRoute && !retryStartup) {
                 ardInhibitReconnect = true;
                 UI.inhibitReconnect = true;
                 ardReconnectAttempt = 0;
@@ -1786,7 +1801,7 @@
                 UI.showStatus(t('Mac 未提供可用的虚拟屏幕。请点“连接”重试。'), 'error');
                 return;
             }
-            if (attempt && wasConnected && !ardInhibitReconnect &&
+            if (!retryStartup && attempt && wasConnected && !ardInhibitReconnect &&
                 (!rfb?._ardRequireVirtual || rfb._ardVirtualLoginGranted) &&
                 (attempt.streamingSince === null ||
                  performance.now() - attempt.streamingSince < ardHpEarlyMs)) {

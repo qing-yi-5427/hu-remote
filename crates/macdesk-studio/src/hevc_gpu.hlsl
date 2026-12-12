@@ -8,7 +8,7 @@ cbuffer Frame : register(b0) {
     uint transferId;
     uint linearOutput;
     float whiteScale;
-    uint padding;
+    uint nv12Width;
     uint4 layers;
     uint4 planeHeights;
 };
@@ -27,6 +27,29 @@ float3 toLinear(float3 v) {
     return lerp(v / 4.5, pow((v + 0.099) / 1.099, 1.0 / 0.45), step(0.081, v));
 }
 
+float2 readChroma(int2 pos, int height, int layer) {
+    // Clamp at each stripe's own edge, before looking up either channel.
+    pos = clamp(pos, int2(0, 0), int2(int(nv12Width) / 2 - 1, height / 2 - 1));
+    int4 p = int4(pos.x * 2, height + pos.y, layer, 0);
+    return float2(atlas.Load(p), atlas.Load(p + int4(1, 0, 0, 0)));
+}
+
+// Catmull-Rom at the two quarter-pixel phases of 2x upsampling. Limit
+// each axis to its two bracketing samples to prevent colored overshoot.
+float2 interpolate(float2 p0, float2 p1, float2 p2, float2 p3, float t) {
+    float4 w = float4(-9.0, 111.0, 29.0, -3.0) / 128.0;
+    if (t > 0.5) w = w.wzyx;
+    float2 value = w.x * p0 + w.y * p1 + w.z * p2 + w.w * p3;
+    return clamp(value, min(p1, p2), max(p1, p2));
+}
+
+float2 chromaRow(int2 a, int height, int layer, float t) {
+    return interpolate(readChroma(a - int2(1, 0), height, layer),
+                       readChroma(a, height, layer),
+                       readChroma(a + int2(1, 0), height, layer),
+                       readChroma(a + int2(2, 0), height, layer), t);
+}
+
 float4 color(float4 position : SV_Position) : SV_Target {
     int x = int(position.x), yPosition = int(position.y);
     int stripe = yPosition / stripeRows;
@@ -34,8 +57,23 @@ float4 color(float4 position : SV_Position) : SV_Target {
     int layer = layers[stripe];
     int planeRows = planeHeights[stripe];
     float y = atlas.Load(int4(x, row, layer, 0));
-    float u = atlas.Load(int4(x, row + planeRows, layer, 0)) * 255.0 - 128.0;
-    float v = atlas.Load(int4(x, row + 2 * planeRows, layer, 0)) * 255.0 - 128.0;
+    float u, v;
+    [branch] if (nv12Width > 0) {
+        // Preserve the full-resolution luma, reconstruct only the chroma.
+        float2 pos = (float2(x, row) - 0.5) * 0.5;
+        int2 a = int2(floor(pos));
+        float2 f = frac(pos);
+        float2 uv = interpolate(chromaRow(a - int2(0, 1), planeRows, layer, f.x),
+                                chromaRow(a, planeRows, layer, f.x),
+                                chromaRow(a + int2(0, 1), planeRows, layer, f.x),
+                                chromaRow(a + int2(0, 2), planeRows, layer, f.x), f.y);
+        uv = uv * 255.0 - 128.0;
+        u = uv.x;
+        v = uv.y;
+    } else {
+        u = atlas.Load(int4(x, row + planeRows, layer, 0)) * 255.0 - 128.0;
+        v = atlas.Load(int4(x, row + 2 * planeRows, layer, 0)) * 255.0 - 128.0;
+    }
     if (fullRange != 0) {
         u /= 255.0;
         v /= 255.0;

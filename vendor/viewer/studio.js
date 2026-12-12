@@ -198,5 +198,8 @@ import { FIXED_WINDOW_DEFAULT, fixedWindowCss, parseFixedWindow } from './ard/st
     };
     requester.oninput=()=>requester.setCustomValidity('');
     fixedInput.oninput=()=>fixedInput.setCustomValidity('');
+    // The browser can display the form before module evaluation. An early
+    // default submission would reload the launcher without its session options.
+    form.querySelector('.primary').disabled = false;
     if(q.get('start')==='1')form.requestSubmit();
 })();

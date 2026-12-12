@@ -45,6 +45,27 @@ function reply(don, size = 16 + 3 * 5 * 2, ack = 0) {
     return bytes;
 }
 
+test('only an owned Annex B buffer with exact headroom can carry an in-place DON', t => {
+    setup(t);
+    const decoder = new NativeHevc(() => {}, () => {}, () => {});
+    t.after(() => decoder.close());
+    const ws = decoder.socket;
+    ws.open();
+    ws.receive('ready');
+    let don = 1;
+    for (const [owned, offset, excess, reuse] of [[true,8,0,true], [false,8,0,false], [true,4,0,false], [true,8,3,false]]) {
+        const input = new Uint8Array(offset + 3 + excess).fill(25);
+        const data = input.subarray(offset, offset + 3);
+        decoder.submit({don, data}, owned);
+        const message = ws.sent.at(-1);
+        strictEqual(message.buffer === data.buffer, reuse);
+        strictEqual(new DataView(message.buffer).getFloat64(0), don++);
+        deepStrictEqual([...message.subarray(8)], [25,25,25]);
+        if (!reuse) strictEqual(input.every(x => x === 25), true);
+        ws.receive(reply(don - 1, 8));
+    }
+});
+
 test('negotiation can prepare the real decoder before the first AU arrives', async t => {
     const sockets = setup(t);
     const pending = NativeHevc.prepare();
@@ -63,6 +84,134 @@ test('negotiation can prepare the real decoder before the first AU arrives', asy
     } finally {
         decoder.close();
     }
+});
+
+test('only cold start can wait for a late GPU and it still has a hard deadline', async t => {
+    const sockets = setup(t);
+    window.perchDeskNativePresentation = true;
+    t.mock.timers.enable({apis:['setTimeout']});
+    const options = {width:3840, height:2160, stripes:4};
+    const cold = NativeHevc.prepare(options, true);
+    const replacement = NativeHevc.prepare(options, false);
+    const stalled = NativeHevc.prepare(options, true);
+    for (const socket of sockets) socket.open();
+    t.mock.timers.tick(4200);
+    strictEqual(await replacement, null);
+    strictEqual(sockets[1].readyState, 3);
+    t.mock.timers.tick(1200);
+    sockets[0].receive('ready');
+    strictEqual(await cold, sockets[0]);
+    sockets[0].close();
+    t.mock.timers.tick(2600);
+    strictEqual(await stalled, null);
+    strictEqual(sockets[2].readyState, 3);
+});
+
+test('the GPU surface budget counts in-flight pictures and staging, even after parser ACKs', async t => {
+    setup(t);
+    window.perchDeskNativePresentation = true;
+    const frames = [], errors = [];
+    const decoder = new NativeHevc(f => frames.push(f), () => {}, err => errors.push(err),
+        undefined, undefined, undefined, {width:3840, height:2160, stripes:4});
+    t.after(() => decoder.close());
+    const ws = decoder.socket;
+    ws.open();
+    ws.receive('ready');
+    for (let don = 0; don < 18; don++) decoder.submit({don, data:Uint8Array.of(1)});
+    for (let don = 0; don < 12; don++) ws.receive(reply(don, 9));
+    strictEqual(ws.sent.length, 12);
+    for (let don = 0; don < 12; don++) ws.receive(reply(don, 16));
+    strictEqual(ws.sent.length, 12);
+    strictEqual(decoder.transportStats.gpuHeld, 12);
+    strictEqual(decoder.transportStats.queuedPictures, 6);
+    strictEqual(decoder.presentGpu(frames.slice(0,4).map((frame,stripe)=>({frame,stripe})),544), true);
+    frames[0].close();
+    strictEqual(decoder.transportStats.gpuHeld, 8);
+    await Promise.resolve();
+    strictEqual(ws.sent[12][0],255);
+    strictEqual(ws.sent[12][1],0);
+    strictEqual(ws.sent.length,17);
+    for (let don = 12; don < 16; don++) ws.receive(reply(don, 16));
+    strictEqual(decoder.transportStats.queuedPictures, 2);
+    frames[4].close();
+    frames[4].close();
+    await Promise.resolve();
+    strictEqual(ws.sent[17][1],1);
+    strictEqual(decoder.transportStats.queuedPictures,1);
+    strictEqual(new DataView(ws.sent.at(-1).buffer).getFloat64(0),16);
+    ws.receive(reply(16,8));
+    strictEqual(new DataView(ws.sent.at(-1).buffer).getFloat64(0),17);
+    ws.receive(reply(17,16));
+    for (const frame of frames) frame.close();
+    strictEqual(decoder.transportStats.gpuHeld,0);
+    deepStrictEqual(errors,[]);
+});
+
+test('closing a GPU sink cancels a deferred resume without sending another stripe', async t => {
+    setup(t);
+    window.perchDeskNativePresentation = true;
+    const frames = [], errors = [];
+    const decoder = new NativeHevc(f => frames.push(f), () => {}, err => errors.push(err),
+        undefined, undefined, undefined, {width:3840, height:2160, stripes:1});
+    const ws = decoder.socket;
+    ws.open();
+    ws.receive('ready');
+    for (let don = 0; don < 6; don++) decoder.submit({don, data:Uint8Array.of(1)});
+    for (let don = 0; don < 3; don++) ws.receive(reply(don,16));
+    strictEqual(decoder.transportStats.queuedPictures,3);
+    frames[0].close();
+    decoder.close();
+    await Promise.resolve();
+    strictEqual(ws.sent.length,4);
+    strictEqual(decoder.transportStats.gpuHeld,0);
+    deepStrictEqual(errors,[]);
+});
+
+test('AVC prepares an independent GPU endpoint, never shared HEVC, with a short timeout', async t => {
+    const sockets = setup(t);
+    window.perchDeskNativePresentation = true;
+    t.mock.timers.enable({apis:['setTimeout']});
+    const options = {width:3840, height:2160, stripes:4, avc:true, wide:true};
+    for (const change of [{stripes:1}, {width:3839}, {height:2159}]) {
+        strictEqual(await NativeHevc.prepare({...options, ...change}, true), null);
+    }
+    strictEqual(sockets.length,0);
+    const cold = NativeHevc.prepare(options,true);
+    const running = NativeHevc.prepare(options);
+    for (const socket of sockets) socket.open();
+    strictEqual(sockets[0].url,'ws://127.0.0.1:14001/viewer/avc-gpu?gpu=1&width=3840&height=2160&stripes=4&wide=1');
+    t.mock.timers.tick(500);
+    strictEqual(await running,null);
+    strictEqual(sockets[1].readyState,3);
+    strictEqual(sockets[0].readyState,1);
+    t.mock.timers.tick(250);
+    strictEqual(await cold,null);
+    strictEqual(sockets[0].readyState,3);
+    throws(() => new NativeHevc(()=>{},()=>{},()=>{},undefined,null,undefined,options), /initialized native/);
+    strictEqual(sockets.length,2);
+});
+
+test('AVC requires an exact warmed socket for the monitor, codec and negotiated geometry', async t => {
+    const sockets = setup(t);
+    window.perchDeskNativePresentation = true;
+    const options = {width:3840,height:2160,stripes:4,avc:true,wide:true};
+    const pending = NativeHevc.prepare(options,true);
+    const socket = sockets[0];
+    socket.open();
+    socket.receive('ready');
+    strictEqual(await pending,socket);
+    strictEqual(NativeHevc.matchesAvc(socket, options),true);
+    for (const change of [{wide:false},{height:2158},{stripes:1}]) {
+        strictEqual(NativeHevc.matchesAvc(socket,{...options,...change}),false);
+    }
+    const hevc = {readyState:1,url:socket.url.replace('avc-gpu','hevc')};
+    strictEqual(NativeHevc.matchesAvc(hevc,options),false);
+    const d = new NativeHevc(()=>{},()=>{},()=>{},undefined,socket,undefined,options);
+    t.after(()=>d.close());
+    d.submit({don:7,data:Uint8Array.of(2)});
+    strictEqual(socket.sent.length,1);
+    d.close();
+    strictEqual(NativeHevc.matchesAvc(socket,options),false);
 });
 
 test('automatic native presentation checks the monitor gamut when preparing the stream', t => {
@@ -121,6 +270,20 @@ function descriptor(don, slot, lease) {
     view.setUint32(20, lease);
     return result;
 }
+
+test('a busy driver may finish its probe late but a stuck probe still expires', async t => {
+    const sockets = setup(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const slow = NativeHevc.isSupported();
+    t.mock.timers.tick(7200);
+    sockets[0].receive('ready');
+    strictEqual(await slow, true);
+    const hung = NativeHevc.isSupported();
+    t.mock.timers.tick(8000);
+    strictEqual(await hung, false);
+    strictEqual(sockets[1].readyState, 3);
+    strictEqual(sockets[1].onmessage, null);
+});
 
 test('native HEVC probing requires packaged IPv4 loopback and explicit ready', async t => {
     const sockets = setup(t);

@@ -163,6 +163,7 @@ RFB.prototype._negotiateProtocolVersion = function () {
             this._ardSessionSelectConsoleUser = '';
             this._ardSessionType = null;  // 1=ShareDisplay, 2=VirtualDisplay
             this._ardVirtualLoginGranted = false;
+            this._ardHpStartupTimeout = false;
             this._ardVirtualDisplayAsked = false;   // message 0x1d was sent
             this._ardHpSingleStripeStartup = false;
             this._ardVirtualLogin = this._ardVirtualLogin ?? 1; // 0=always share, 1=show picker, 2=always virtual
@@ -500,14 +501,49 @@ RFB.prototype._ardBeforeHpReveal = function (width, height) {
     return true;
 };
 
+// The transparent RFB target still receives pointer events. noVNC scales
+// it with CSS and maps input via the logical framebuffer and viewport.
+// Release just its two pixel stores once the encrypted virtual picture
+// has actually been revealed. Leave the media canvas and cursor alone.
+function compactHpFramebuffer(rfb) {
+    const display = rfb._display;
+    if (!isEncryptedStudioSession(rfb) || !rfb._ardRequireVirtual || !rfb.ardOnVirtualDisplay() ||
+        !rfb._sock._ardHpQuiet || rfb._ardReportedVirtual === false || rfb._ardVirtualMediaPending ||
+        rfb._canvas.style.opacity !== '0' || !display?._backbuffer || display.pending()) return;
+    for (const canvas of [rfb._canvas, display._backbuffer]) {
+        // Keep a drawable pixel for any in-flight legacy flip.
+        if (canvas.width !== 1) canvas.width = 1;
+        if (canvas.height !== 1) canvas.height = 1;
+    }
+    display._prevDrawStyle = '';
+    rfb._ardHpCompact = true;
+}
+
+function restoreHpFramebuffer(rfb) {
+    if (!rfb._ardHpCompact) return;
+    rfb._ardHpCompact = false;
+    // Teardown discards the entire display. Avoid allocating a new pair
+    // of full-size canvases just to disconnect.
+    if (!rfb._ardHp || rfb._rfbConnectionState !== 'connected') return;
+    const display = rfb._display;
+    display._backbuffer.width = display.width;
+    display._backbuffer.height = display.height;
+    rfb._canvas.width = display._viewportLoc.w;
+    rfb._canvas.height = display._viewportLoc.h;
+    display._prevDrawStyle = '';
+}
+
 RFB.prototype._ardFinishedHpReveal = function () {
     if (!this._ardEncryptionEnabled || this._ardVirtualRoute?.restart ||
         ((this._ardVirtualMediaPending || !this._ardVirtualLoginGranted) && this._ardReportedVirtual !== true)) return;
     this._ardClearVirtualPictureWait();
-    if (!this._ardVirtualMediaPending) return;
-    this._ardVirtualMediaPending = false;
-    this.viewOnly = this._ardVirtualReadOnly;
-    if (!this._viewOnly) RFB.messages.ardSetMode(this._sock, this._ardControlMode ?? 1);
+    if (this._ardVirtualMediaPending) {
+        this._ardVirtualMediaPending = false;
+        this.viewOnly = this._ardVirtualReadOnly;
+        if (!this._viewOnly) RFB.messages.ardSetMode(this._sock, this._ardControlMode ?? 1);
+    }
+    // Reapply after a resize, which may have rebuilt both pixel stores.
+    compactHpFramebuffer(this);
 };
 
 RFB.prototype._ardSendSessionSetup = function () {
@@ -2050,6 +2086,15 @@ RFB.prototype._ardEncryptionAwaited = function () {
     return !!this._ardAuthKey && this._ardEncryptionMode === 2 && !this._ardEncryptionEnabled;
 };
 
+// Only an encrypted, specifically requested virtual display can still be
+// provisioning. Keep unconfirmed pixels and input behind the existing gate.
+function awaitingVirtualOffer(rfb, session) {
+    return rfb._ardHp === session && isEncryptedStudioSession(rfb) &&
+        rfb._ardRequireVirtual && rfb._ardVirtualDisplayAsked && rfb._ardHpWanted() &&
+        !rfb._ardVirtualRejected && rfb._ardReportedVirtual !== false &&
+        (rfb._ardVirtualLoginGranted || (rfb._ardVirtualMediaPending && rfb.viewOnly));
+}
+
 RFB.prototype._ardHpStart = function () {
     if (this._ardHp) return;
     // The offer carries the keys that protect the picture and the sound.
@@ -2068,9 +2113,22 @@ RFB.prototype._ardHpStart = function () {
         virtualDisplayFor(this._ardHpRequestedDisplay).modes[0];
     const largeAvc = mode && mode.pixelWidth * mode.pixelHeight >= 3840 * 2000;
     const allowNativePresentation = this._mirraWindowsViewer;
+    const prepareNative = (stripes, initial, avc) => {
+        if (!VideoSink.nativePresentationAllowed(this._canvas)) return avc ? null : VideoSink.prepareHevc(null, initial);
+        if (!this._ardVirtualDisplayAsked) return null;
+        const display = this._ardHpRequestedDisplay ? virtualDisplayFor(this._ardHpRequestedDisplay) : DEFAULT_VIRTUAL_DISPLAY;
+        const { pixelWidth: width, pixelHeight: height } = display.modes[0];
+        const target = {width, height, stripes, wide: !!window.matchMedia?.('(color-gamut: p3)').matches};
+        if (avc) {
+            if (stripes !== 4 || width * height < 3840 * 2000 || !isEncryptedStudioSession(this)) return null;
+            return VideoSink.prepareAvc(target, initial);
+        }
+        return VideoSink.prepareHevc(target, initial);
+    };
     this._ardHp = new HpSession({
         mediaUrl: this._ardHpMediaUrl,
         holdOffer,
+        canWaitForVirtualDisplay: session => awaitingVirtualOffer(this, session),
         feedback: this._ardHpFeedback,
         videoCodecs: this._ardVideoCodecs,
         requestedStripes: windowsAvc && !largeAvc ? 1 : 4,
@@ -2078,13 +2136,8 @@ RFB.prototype._ardHpStart = function () {
         autoHevcFallback: !!this._ardAutoHevcFallback,
         captureWithoutCursor: () => this._ardHpWantsLocalCursor(),
         captureOnVirtualDisplay: () => this._ardHpCursorOfferIsVirtual(),
-        prepareHevc: this._mirraWindowsViewer ? stripes => {
-            if (!VideoSink.nativePresentationAllowed(this._canvas)) return VideoSink.prepareHevc();
-            if (!this._ardVirtualDisplayAsked) return null;
-            const display = this._ardHpRequestedDisplay ? virtualDisplayFor(this._ardHpRequestedDisplay) : DEFAULT_VIRTUAL_DISPLAY;
-            const { pixelWidth: width, pixelHeight: height } = display.modes[0];
-            return VideoSink.prepareHevc({ width, height, stripes, wide: !!window.matchMedia?.('(color-gamut: p3)').matches });
-        } : undefined,
+        prepareHevc: this._mirraWindowsViewer ? (stripes, initial) => prepareNative(stripes, initial, false) : undefined,
+        prepareAvc: largeAvc ? (stripes, initial) => prepareNative(stripes, initial, true) : undefined,
         endpoint: this._ardHpEndpoint,
         sendOffer: bytes => {
             if (this._ardHp?.state === 'offering' && this._ardHp._requestedStripes === 1 &&
@@ -2149,6 +2202,7 @@ RFB.prototype._ardHpOnState = function (state, reason) {
     if (state === 'streaming') queueMicrotask(() => this._ardSyncHpCursorOffer());
 
     if (state === 'failed' || state === 'closed') {
+        restoreHpFramebuffer(this);
         stopVirtualAwake(this);
         this._ardHpCursorChoicePending = false;
         if (this._ardHpCursorCaptureWithout !== undefined) {
@@ -2163,10 +2217,13 @@ RFB.prototype._ardHpOnState = function (state, reason) {
         if (this._ardHpPixelFit) this._updateScale();
     }
     if (state === 'failed') {
+        this._ardHpStartupTimeout = reason === 'no-message1' && !!session?.stats?.message1Grace &&
+            awaitingVirtualOffer(this, session);
         // Not again on this connection.
         this._ardHpFailed = true;
         this._ardHp = null;
-        if (this._ardVirtualRoute || this._ardHpSingleStripeStartup || (this._ardRequireVirtual && !this._ardVirtualLoginGranted)) {
+        if (this._ardHpStartupTimeout || this._ardVirtualRoute || this._ardHpSingleStripeStartup ||
+            (this._ardRequireVirtual && !this._ardVirtualLoginGranted)) {
             return this._ardRejectVirtual();
         }
         // The server never opened the negotiation, so this is an ordinary

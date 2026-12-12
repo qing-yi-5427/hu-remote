@@ -1,4 +1,5 @@
-//! Local NVDEC relay for one Annex B HEVC 8-bit 4:4:4 stream per socket.
+//! Local NVDEC relay for one Annex B stream per socket. The normal path
+//! is 8-bit HEVC 4:4:4. AVC 4:2:0 is restricted to native presentation.
 //!
 //! After `ready`, input is [f64 BE DON][access unit]. A signed DON of
 //! -(DON + 1) requests decoding without transferring that picture's pixels.
@@ -128,6 +129,48 @@ fn check(status: CUresult, detail: &'static str) -> Report<()> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NativeFormat {
+    Hevc444,
+    Avc420,
+}
+
+impl NativeFormat {
+    pub(super) fn probe_arg(self) -> &'static str {
+        match self {
+            Self::Hevc444 => "--probe-hevc",
+            Self::Avc420 => "--probe-avc",
+        }
+    }
+
+    pub(super) fn for_probe(arg: &str) -> Option<Self> {
+        [Self::Hevc444, Self::Avc420]
+            .into_iter()
+            .find(|kind| kind.probe_arg() == arg)
+    }
+
+    fn codec(self) -> cudaVideoCodec {
+        match self {
+            Self::Hevc444 => cudaVideoCodec::HEVC,
+            Self::Avc420 => cudaVideoCodec::H264,
+        }
+    }
+
+    fn chroma(self) -> cudaVideoChromaFormat {
+        match self {
+            Self::Hevc444 => cudaVideoChromaFormat::YUV444,
+            Self::Avc420 => cudaVideoChromaFormat::YUV420,
+        }
+    }
+
+    fn surface(self) -> cudaVideoSurfaceFormat {
+        match self {
+            Self::Hevc444 => cudaVideoSurfaceFormat::YUV444,
+            Self::Avc420 => cudaVideoSurfaceFormat::NV12,
+        }
+    }
+}
+
 struct Context {
     driver: &'static Driver,
     handle: CUcontext,
@@ -135,7 +178,7 @@ struct Context {
 }
 
 impl Context {
-    fn open() -> Option<(Self, CUVIDDECODECAPS)> {
+    fn open(kind: NativeFormat) -> Option<(Self, CUVIDDECODECAPS)> {
         static DRIVER: OnceLock<Option<Driver>> = OnceLock::new();
         let driver = DRIVER.get_or_init(Driver::load).as_ref()?;
         let mut count = 0;
@@ -162,9 +205,9 @@ impl Context {
                 };
                 // The POD capability structure permits initialization to zero.
                 let mut caps: CUVIDDECODECAPS = std::mem::zeroed();
-                caps.eCodecType = cudaVideoCodec::HEVC;
-                caps.eChromaFormat = cudaVideoChromaFormat::YUV444;
-                if (driver.caps)(&mut caps) == CUresult::CUDA_SUCCESS && supports_4k(&caps) {
+                caps.eCodecType = kind.codec();
+                caps.eChromaFormat = kind.chroma();
+                if (driver.caps)(&mut caps) == CUresult::CUDA_SUCCESS && supports_4k(&caps, kind) {
                     return Some((context, caps));
                 }
             }
@@ -189,9 +232,9 @@ fn fits_caps(caps: &CUVIDDECODECAPS, width: u32, height: u32) -> bool {
         && width.div_ceil(16) * height.div_ceil(16) <= caps.nMaxMBCount
 }
 
-fn supports_4k(caps: &CUVIDDECODECAPS) -> bool {
+fn supports_4k(caps: &CUVIDDECODECAPS, kind: NativeFormat) -> bool {
     caps.bIsSupported != 0
-        && caps.nOutputFormatMask & (1 << cudaVideoSurfaceFormat::YUV444.0) != 0
+        && caps.nOutputFormatMask & (1 << kind.surface().0) != 0
         && fits_caps(caps, 3840, 2160)
 }
 
@@ -281,6 +324,7 @@ fn outputs_before_reuse(outputs: &VecDeque<Delivery>, index: c_int) -> usize {
 }
 
 struct Flow {
+    kind: NativeFormat,
     driver: &'static Driver,
     caps: CUVIDDECODECAPS,
     decoder: CUvideodecoder,
@@ -303,15 +347,26 @@ struct Flow {
 impl Flow {
     fn sequence(&mut self, format: &CUVIDEOFORMAT) -> Report<c_int> {
         self.cold_gpu.point("first-sequence");
-        if format.codec != cudaVideoCodec::HEVC
-            || format.chroma_format != cudaVideoChromaFormat::YUV444
+        if format.codec != self.kind.codec()
+            || format.chroma_format != self.kind.chroma()
             || format.bit_depth_luma_minus8 != 0
             || format.bit_depth_chroma_minus8 != 0
             || format.progressive_sequence == 0
         {
-            return Err("NVDEC requires progressive HEVC 8-bit 4:4:4");
+            return Err("unsupported NVDEC codec, chroma format or scan mode");
         }
         let geometry = Geometry::from_format(format, &self.caps).ok_or("invalid NVDEC geometry")?;
+        if self.kind == NativeFormat::Avc420
+            && (self.gpu.is_none()
+                || (geometry.left
+                    | geometry.top
+                    | usize::from(geometry.width)
+                    | usize::from(geometry.height))
+                    & 1
+                    != 0)
+        {
+            return Err("AVC presentation requires an aligned 4:2:0 crop");
+        }
         let surfaces = c_int::from(format.min_num_decode_surfaces).max(2);
         if surfaces as usize > SURFACES {
             return Err("too many NVDEC decode surfaces");
@@ -338,9 +393,9 @@ impl Flow {
         }
         // SAFETY: All reserved fields of this POD SDK struct must be zero.
         let mut request: CUVIDDECODECREATEINFO = unsafe { std::mem::zeroed() };
-        request.CodecType = cudaVideoCodec::HEVC;
-        request.ChromaFormat = cudaVideoChromaFormat::YUV444;
-        request.OutputFormat = cudaVideoSurfaceFormat::YUV444;
+        request.CodecType = self.kind.codec();
+        request.ChromaFormat = self.kind.chroma();
+        request.OutputFormat = self.kind.surface();
         request.DeinterlaceMode = cudaVideoDeinterlaceMode::WEAVE;
         request.ulCreationFlags = cudaVideoCreate_PreferCUVID;
         request.ulWidth = geometry.coded_width;
@@ -399,6 +454,24 @@ impl Flow {
         )?;
         self.cold_gpu.point("first-decode");
         self.pictures[index] = Some((self.geometry.ok_or("missing NVDEC geometry")?, self.color));
+        if self.kind == NativeFormat::Avc420 {
+            // The four AVC regions share one low-delay reference chain.
+            // Each input is one progressive I/P picture, keyed by its own
+            // authenticated DON. The sink groups these by Mac capture ID.
+            // A display reorder queue would retain otherwise ready stripes
+            // (notably the last one after motion stops).
+            let (&token, _) = self
+                .pending
+                .first_key_value()
+                .ok_or("unexpected extra AVC picture")?;
+            return self.display(&CUVIDPARSERDISPINFO {
+                picture_index: picture.CurrPicIdx,
+                timestamp: token,
+                progressive_frame: 1,
+                top_field_first: 0,
+                repeat_first_field: 0,
+            });
+        }
         Ok(1)
     }
 
@@ -482,6 +555,9 @@ impl Flow {
             self.send(Message::Binary(header.to_vec().into()))?;
             self.cold_gpu.point("first-reply");
             return Ok(());
+        }
+        if self.kind != NativeFormat::Hevc444 {
+            return Err("no host transfer for NV12");
         }
         let width = usize::from(geometry.width);
         let height = usize::from(geometry.height);
@@ -686,13 +762,14 @@ struct Decoder {
     last_gpu_token: i64,
 }
 
-pub(super) fn probe_available() -> bool {
+pub(super) fn probe_available(kind: NativeFormat) -> bool {
     let (output, _receiver) = mpsc::channel(1);
-    Decoder::new(output, None, None).is_some()
+    Decoder::new(kind, output, None, None).is_some()
 }
 
 impl Decoder {
     fn new(
+        kind: NativeFormat,
         output: mpsc::Sender<Message>,
         shared: Option<Arc<Peer>>,
         gpu: Option<GpuTarget>,
@@ -700,7 +777,7 @@ impl Decoder {
         let native = gpu.is_some();
         let mut cold_gpu = gpu::ColdTrace::new(native);
         cold_gpu.point("socket-worker");
-        let (context, caps) = Context::open()?;
+        let (context, caps) = Context::open(kind)?;
         cold_gpu.point("cuda-context");
         let gpu = gpu
             .map(|target| {
@@ -712,6 +789,7 @@ impl Decoder {
             parser: ptr::null_mut(),
             last_gpu_token: 0,
             flow: Box::new(Flow {
+                kind,
                 driver: context.driver,
                 caps,
                 decoder: ptr::null_mut(),
@@ -734,13 +812,15 @@ impl Decoder {
         };
         // SAFETY: Zeroed reserved fields and nullable callback pointers in the SDK POD.
         let mut params: CUVIDPARSERPARAMS = unsafe { std::mem::zeroed() };
-        params.CodecType = cudaVideoCodec::HEVC;
+        params.CodecType = kind.codec();
         params.ulMaxNumDecodeSurfaces = 1;
         params.ulMaxDisplayDelay = 0;
         params.pUserData = (&raw mut *this.flow).cast();
         params.pfnSequenceCallback = Some(sequence);
         params.pfnDecodePicture = Some(decode);
-        params.pfnDisplayPicture = Some(display);
+        if kind == NativeFormat::Hevc444 {
+            params.pfnDisplayPicture = Some(display);
+        }
         // SAFETY: One parser on this thread uses the stable boxed callbacks;
         // the parser is destroyed before its callbacks or context.
         check(
@@ -754,6 +834,11 @@ impl Decoder {
 
     fn submit(&mut self, input: &[u8]) -> Report<()> {
         let (token, output, data) = request(input)?;
+        if self.flow.kind == NativeFormat::Avc420
+            && (!self.flow.pending.is_empty() || !avc_in_decode_order(data))
+        {
+            return Err("AVC requires browser reordering");
+        }
         if self.flow.pending.len() >= MAX_PENDING {
             return Err("NVDEC input queue or timestamp");
         }
@@ -777,6 +862,9 @@ impl Decoder {
         self.flow.gpu_perf.end(sample);
         parsed?;
         if self.flow.pending.contains_key(&token) {
+            if self.flow.kind == NativeFormat::Avc420 {
+                return Err("AVC did not produce one picture per access unit");
+            }
             if self.flow.deferred_outputs.is_empty() {
                 self.flow.send(receipt(token, Receipt::Buffered))?;
             } else {
@@ -906,6 +994,63 @@ fn request(input: &[u8]) -> Report<(i64, PictureOutput, &[u8])> {
     Ok((don as i64 + 1, output, data))
 }
 
+// Read first_mb_in_slice and slice_type only. These two bounded
+// Exp-Golomb fields fit within the first five unescaped bytes.
+fn avc_slice_prefix(payload: &[u8]) -> Option<(u32, u32)> {
+    let mut bits = payload
+        .iter()
+        .copied()
+        .scan(0, |zeros, b| {
+            let escape = *zeros == 2 && b == 3;
+            *zeros = if b == 0 { *zeros + 1 } else { 0 };
+            Some((!escape).then_some(b))
+        })
+        .flatten()
+        .take(5)
+        .flat_map(|byte| (0..8).rev().map(move |bit| (byte >> bit) & 1));
+    let mut ue = || {
+        let mut zeros = 0;
+        while bits.next()? == 0 {
+            zeros += 1;
+            if zeros > 15 {
+                return None;
+            }
+        }
+        let mut value = 1_u32;
+        for _ in 0..zeros {
+            value = (value << 1) | u32::from(bits.next()?);
+        }
+        Some(value - 1)
+    };
+    Some((ue()?, ue()?))
+}
+
+fn avc_in_decode_order(data: &[u8]) -> bool {
+    let mut started = false;
+    for unit in openh264::nal_units(data) {
+        let [0, 0, 1, header, payload @ ..] = unit else {
+            return false;
+        };
+        if header & 0x80 != 0 {
+            return false;
+        }
+        match header & 31 {
+            1 | 5 => {
+                let Some((first, kind)) = avc_slice_prefix(payload) else {
+                    return false;
+                };
+                if (first == 0) == started || !matches!(kind, 0 | 2 | 5 | 7) {
+                    return false;
+                }
+                started = true;
+            }
+            6..=12 => (), // SEI, parameter sets, delimiters and padding.
+            _ => return false,
+        }
+    }
+    started
+}
+
 fn timestamp(token: i64) -> [u8; 8] {
     ((token - 1) as f64).to_be_bytes()
 }
@@ -930,6 +1075,7 @@ fn picture_header(token: i64, geometry: Geometry, color: [u8; 4]) -> [u8; OUTPUT
 }
 
 pub(crate) struct GpuTarget {
+    kind: NativeFormat,
     window: Arc<gpu::WindowSurface>,
     peer: gpu::PresentationPeer,
     width: u16,
@@ -945,7 +1091,11 @@ impl GpuTarget {
         height: u16,
         stripes: u8,
         wide: bool,
+        kind: NativeFormat,
     ) -> Option<Self> {
+        if kind == NativeFormat::Avc420 && (stripes != 4 || (width | height) & 1 != 0) {
+            return None;
+        }
         if width == 0
             || u32::from(width) > MAX_WIDTH
             || height == 0
@@ -955,6 +1105,7 @@ impl GpuTarget {
             return None;
         }
         Some(Self {
+            kind,
             peer: window.peer(),
             window,
             width,
@@ -1102,7 +1253,10 @@ fn run(
     shared: Option<Arc<Peer>>,
     gpu: Option<GpuTarget>,
 ) {
-    let Some(mut decoder) = Decoder::new(output.clone(), shared, gpu) else {
+    let kind = gpu
+        .as_ref()
+        .map_or(NativeFormat::Hevc444, |target| target.kind);
+    let Some(mut decoder) = Decoder::new(kind, output.clone(), shared, gpu) else {
         let _ = output.blocking_send(Message::Text("unavailable".into()));
         return;
     };
@@ -1147,17 +1301,39 @@ fn run(
     }
 }
 
+// Flush the first reply immediately, together with any descriptors that
+// the same decode pass has already produced. Never wait to fill a batch.
+async fn flush_ready_replies<W: futures_util::Sink<Message> + Unpin>(
+    writer: &mut W,
+    first: Message,
+    replies: &mut mpsc::Receiver<Message>,
+    limit: usize,
+) -> Result<(), W::Error> {
+    writer.feed(first).await?;
+    for _ in 1..limit {
+        let Ok(message) = replies.try_recv() else {
+            break;
+        };
+        writer.feed(message).await?;
+    }
+    writer.flush().await
+}
+
 pub async fn serve(socket: WebSocket, shared: Option<Arc<Peer>>, gpu: Option<GpuTarget>) {
     let socket_lifetime = gpu.as_ref().map(|target| target.peer.socket_lifetime());
     // Only the native renderer batches compressed commands. The decoder's
     // DPB retains the surfaces; the worker queue stores only display metadata.
     // One blocking worker keeps the CUDA context and all device work together.
-    let (commands, reader) = mpsc::channel(if gpu.is_some() {
+    // A GPU reply is a tiny descriptor, not the raster. Give the worker
+    // room to return one batch without blocking after each stripe. Raw
+    // and shared-buffer transports keep the single-reply bound.
+    let batch = if gpu.is_some() {
         NATIVE_DECODE_BATCH
     } else {
         1
-    });
-    let (output, mut replies) = mpsc::channel(1);
+    };
+    let (commands, reader) = mpsc::channel(batch);
+    let (output, mut replies) = mpsc::channel(batch);
     let shared_worker = shared.clone();
     let wait_for_presenter_drop = gpu.is_some();
     let worker = tokio::task::spawn_blocking(move || run(reader, output, shared_worker, gpu));
@@ -1196,7 +1372,10 @@ pub async fn serve(socket: WebSocket, shared: Option<Arc<Peer>>, gpu: Option<Gpu
     };
     let send = async move {
         while let Some(message) = replies.recv().await {
-            if writer.send(message).await.is_err() {
+            if flush_ready_replies(&mut writer, message, &mut replies, batch)
+                .await
+                .is_err()
+            {
                 return;
             }
         }
@@ -1220,6 +1399,69 @@ mod tests {
     use super::*;
 
     const AU: [u8; 5] = [0, 0, 0, 1, 0x02];
+
+    #[tokio::test]
+    async fn replies_flush_only_ready_messages_in_order_within_the_transport_limit() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut writer = futures_util::sink::unfold((), |(), reply| {
+            sent.borrow_mut().push(reply);
+            std::future::ready(Ok::<_, std::convert::Infallible>(()))
+        });
+        let msg = |i| Message::Binary(Bytes::from(vec![i]));
+        for id in 1..6 {
+            tx.try_send(msg(id)).unwrap();
+        }
+        flush_ready_replies(&mut writer, msg(0), &mut rx, 1)
+            .await
+            .unwrap();
+        assert_eq!(*sent.borrow(), [msg(0)]);
+        for count in [5, 6] {
+            let first = rx.try_recv().unwrap();
+            flush_ready_replies(&mut writer, first, &mut rx, NATIVE_DECODE_BATCH)
+                .await
+                .unwrap();
+            assert_eq!(*sent.borrow(), (0..count).map(msg).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn direct_avc_accepts_complete_i_and_p_pictures_only() {
+        let i = [0, 0, 0, 1, 0x65, 0xb8]; // first_mb = 0, I
+        let p = [0, 0, 1, 0x41, 0xc0]; // first_mb = 0, P
+        let later = [0, 0, 1, 0x41, 0x50]; // first_mb = 1, P
+        assert!(avc_in_decode_order(&i));
+        assert!(avc_in_decode_order(&p));
+        assert!(avc_in_decode_order(&[p, later].concat()));
+        assert!(avc_in_decode_order(
+            &[&[0, 0, 1, 0x67, 0x44][..], &i].concat()
+        ));
+        assert!(avc_in_decode_order(&[0, 0, 1, 0x65, 0x88, 0x80])); // all I
+        assert!(avc_in_decode_order(&[0, 0, 1, 0x41, 0x98])); // all P
+        assert!(!avc_in_decode_order(&later));
+        assert!(!avc_in_decode_order(&[p, p].concat()));
+        assert!(!avc_in_decode_order(&[0, 0, 1, 0x41, 0xa0])); // B
+        assert!(!avc_in_decode_order(&[0, 0, 1, 0x41, 0x9c])); // all B
+        assert!(!avc_in_decode_order(&[0, 0, 1, 0x81, 0xc0]));
+        assert!(!avc_in_decode_order(&[0, 0, 1, 0x67, 0x44]));
+        assert!(!avc_in_decode_order(&[0, 0, 1, 0x41, 0x80]));
+        assert!(!avc_in_decode_order(&[0, 0, 1, 0x41, 0, 0, 3, 1]));
+    }
+
+    #[test]
+    fn native_codec_probes_select_the_exact_parser_and_surface_format() {
+        use NativeFormat::*;
+        assert_eq!(NativeFormat::for_probe("--probe-hevc"), Some(Hevc444));
+        assert_eq!(NativeFormat::for_probe("--probe-avc"), Some(Avc420));
+        assert_eq!(NativeFormat::for_probe("--codec"), None);
+        assert_eq!(NativeFormat::for_probe("--probe-avc=1"), None);
+        assert!(Avc420.codec() == cudaVideoCodec::H264);
+        assert!(Avc420.chroma() == cudaVideoChromaFormat::YUV420);
+        assert!(Avc420.surface() == cudaVideoSurfaceFormat::NV12);
+        assert!(Hevc444.codec() == cudaVideoCodec::HEVC);
+        assert!(Hevc444.chroma() == cudaVideoChromaFormat::YUV444);
+        assert!(Hevc444.surface() == cudaVideoSurfaceFormat::YUV444);
+    }
 
     #[test]
     fn native_lookahead_consumes_only_present_ascending_access_units() {

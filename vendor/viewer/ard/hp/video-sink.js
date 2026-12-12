@@ -11,7 +11,7 @@
 import { DEFAULT_CODEC, codecFromAnnexB } from './hevc.js';
 import { AVC_PROBE_CODEC, avcCodecFromAnnexB } from './h264.js';
 import { NativeAvc, hasAvcIdr } from './native-avc.js';
-import { NativeHevc } from './native-hevc.js';
+import { HevcQueuePressure, NativeHevc } from './native-hevc.js';
 import { HevcPlanarRenderer } from './hevc-planar.js';
 import { AvcVideoPresenter } from './avc-video.js';
 import { avcVideoMode } from './avc-color-pool.js';
@@ -23,10 +23,12 @@ const hevcFallback = new WeakMap();
 const useCanvas2dNext = new WeakSet();
 const useSharedHevcNext = new WeakSet();
 const STRIPE_WAIT_MS = 36;
+const STRIPE_TAIL_LIMIT_MS = 120;
 const IDLE_UPDATE_WAIT_MS = 12;
 const REPEATED_STRIPE_WAIT_MS = 8;
 const REPEATED_STRIPE_MINIMUM = 3;
 const REPEATED_STRIPE_MAX_GAP_MS = 120;
+const FITTED_VIEW_POLL_MS = 120;
 // Train only on acknowledged native or drawn AVC captures. Keep the ordinary deadline
 // as a fallback if packet order, coverage or decoder pressure changes.
 const STABLE_CAPTURES = 6;
@@ -40,6 +42,16 @@ function stripeMask(frames) {
     for (const index of frames.keys()) mask |= 1 << index;
     return mask;
 }
+
+// A 0,2 update can pause after 0 just as a 0,1,2,3 update can pause
+// after 0,1. A different region or a hole in the pattern is not a prefix.
+function isStripePrefix(frames, expected) {
+    const mask = stripeMask(frames);
+    const different = mask ^ expected;
+    // The lowest differing bit must come after every stripe received so far.
+    return (different & -different) > mask;
+}
+
 const MAX_BUFFERED_STRIPES = 64;
 const CATCH_UP_AFTER_PICTURES = 24;
 // Six slow draws indicate sustained loss of the ~18 ms deadline at 55 Hz.
@@ -192,24 +204,37 @@ export function nativeOverlayPlacement(target, view, viewport, overlays = []) {
 }
 
 export class VideoSink {
-    static prepareHevc(gpuOptions = null) { return nativeHevcAvailable ? NativeHevc.prepare(gpuOptions) : null; }
+    static prepareHevc(gpuOptions = null, initial = false) {
+        return nativeHevcAvailable ? NativeHevc.prepare(gpuOptions, initial) : null;
+    }
+    static prepareAvc(geometry, initial = false) {
+        return NativeHevc.prepare({...geometry, avc:true}, initial);
+    }
     static nativePresentationAllowed(target) {
         return NativeHevc.nativePresentationEnabled() && !useSharedHevcNext.has(target);
     }
 
-    // Whether this browser can decode the streams the server sends.
-    static async codecCapabilities({ allowNativeHevc = true, checkAutoHevc = true } = {}) {
-        if (typeof VideoDecoder !== 'undefined') {
-            try {
-                const caps = await VideoDecoder.isConfigSupported({
-                    ...decoderConfig(AVC_PROBE_CODEC), hardwareAcceleration: 'prefer-hardware',
-                });
-                avcHardware = caps.supported ? 'prefer-hardware' : 'no-preference';
-            } catch { avcHardware = 'no-preference'; }
-        }
+    static async _probeAvc() {
+        if (typeof VideoDecoder === 'undefined') return false;
+        try {
+            const caps = await VideoDecoder.isConfigSupported({
+                ...decoderConfig(AVC_PROBE_CODEC), hardwareAcceleration: 'prefer-hardware',
+            });
+            if (caps.supported) {
+                avcHardware = 'prefer-hardware';
+                return true;
+            }
+        } catch { /* Older runtimes may reject the hardware preference. */ }
+        avcHardware = 'no-preference';
+        return VideoSink.isSupported(AVC_PROBE_CODEC);
+    }
+
+    // Explicit desktop AVC sessions never wait for an unused HEVC decoder.
+    static async codecCapabilities({ allowNativeHevc = true, checkAutoHevc = true, avcOnly = false } = {}) {
         const [avc, webHevc, localHevc] = await Promise.all([
-            VideoSink.isSupported(AVC_PROBE_CODEC), VideoSink.isSupported(DEFAULT_CODEC),
-            allowNativeHevc && NativeHevc.isSupported(),
+            VideoSink._probeAvc(),
+            !avcOnly && VideoSink.isSupported(DEFAULT_CODEC),
+            !avcOnly && allowNativeHevc && NativeHevc.isSupported(),
         ]);
         nativeHevcAvailable = localHevc;
         return { codecs: [avc && 'h264', (webHevc || localHevc) && 'hevc'].filter(Boolean),
@@ -247,7 +272,7 @@ export class VideoSink {
      * onError(reason):  the decoder failed; the sink is unusable afterwards
      */
     constructor({ target, view, width, height, stripes, waitForFullPicture, beforeReveal, onDpiChange, onFirstFrame, onFirstPicture,
-                  onError, blocksSparse, allowNativeAvc = true, preparedHevc = null, allowNativePresentation = true }) {
+                  onError, blocksSparse, requestAvcRefresh, allowNativeAvc = true, preparedNative = null, allowNativePresentation = true }) {
         this._target = target;
         this._view = view || (() => null);
         this._lastView = null;
@@ -269,9 +294,10 @@ export class VideoSink {
         this._latestStripeDon = Array(this._stripes).fill(null);
         this._decoder = null;
         this._allowNativeAvc = allowNativeAvc;
+        this._requestAvcRefresh = requestAvcRefresh;
         this._allowAvcVideo = this._stripes === 1 && !!window.ipc && AvcVideoPresenter.isSupported();
         this._avcSlowDraws = 0;
-        this._preparedHevc = preparedHevc;
+        this._preparedNative = preparedNative;
         this._awaitingAvcIdr = false;
         this._stripeDraws = Array(this._stripes).fill(0);
         this._painted = false;
@@ -344,13 +370,17 @@ export class VideoSink {
                 this._placeGpu();
             }
             const view = this._lastView;
-            // A fitted native surface cannot be panned. Wake on the next
-            // commit or UI mutation, with a low-rate check for silent DPI
-            // changes. Clipped views and moving exclusions still track rAF.
-            if (this._decoder?.nativePresentation && this._fullShown && !this._gpuTransitions?.size &&
+            // Keep WebView's frame clock running between AVC outputs. Under
+            // CPU contention, repeatedly restarting it after each canvas
+            // commit can starve media delivery. A fitted, idle view needs
+            // only the slow DPI check and wakes on its very next commit.
+            const idleAvc = this._avcWebCodecs && !this.backlog &&
+                (this._lastOutputAt === null || performance.now() - this._lastOutputAt >= FITTED_VIEW_POLL_MS);
+            if ((this._decoder?.nativePresentation || idleAvc) &&
+                this._fullShown && !this._gpuTransitions?.size &&
                 !this._gpuLayoutDirty && view && view.w >= view.fbWidth && view.h >= view.fbHeight) {
                 clearTimeout(this._layoutCheck);
-                this._layoutCheck = setTimeout(this._requestWatch, 120);
+                this._layoutCheck = setTimeout(this._requestWatch, FITTED_VIEW_POLL_MS);
             } else this._requestWatch();
         };
         this._requestWatch();
@@ -514,17 +544,18 @@ export class VideoSink {
     }
 
     _configureNative(Decoder) {
-        if (Decoder === NativeHevc) this._useCanvas2d = useCanvas2dNext.delete(this._target);
+        if (Decoder === NativeHevc && !this._gpuAvc) this._useCanvas2d = useCanvas2dNext.delete(this._target);
         const gpu = Decoder === NativeHevc && this._allowGpu ? {
+            avc: !!this._gpuAvc,
             width: this._canvas.width, height: this._canvas.height, stripes: this._stripes,
             wide: this._canvasOptions.colorSpace === 'display-p3',
-            presented: count => {
+            presented: (count, resume) => {
                 if (this._decoder !== decoder) return;
                 this.stats.nativePresented = count;
                 const commit = this._gpuAcks.shift();
                 const catchingUp = this._catchUpSource !== null;
                 this._picturePresented(commit.source, commit.fullPicture, commit.stripes);
-                if (catchingUp && this._catchUpSource === null) {
+                if (resume || (catchingUp && this._catchUpSource === null)) {
                     this._flushCaptures();
                 } else if (this._gpuAcks.length === 0 && this._captures.size === 1) {
                     // Retry an expired short wait when the preceding native
@@ -577,7 +608,11 @@ export class VideoSink {
             // Try the browser on the next HEVC sink for this canvas. This
             // fallback belongs to one replacement, not the driver's probe.
             if (Decoder === NativeHevc) {
-                if (stage === 'presentation') {
+                if (stage === 'pressure' && this._fullShown) {
+                    this._decoderFailed(reason, 'gpu-pressure');
+                    return this._heldGpu === decoder;
+                }
+                if (this._gpuAvc || stage === 'presentation' || stage === 'pressure') {
                     this._nativePresentationFailed(reason);
                     return;
                 }
@@ -585,7 +620,7 @@ export class VideoSink {
                 else hevcFallback.set(this._target, reason);
             }
             this._decoderFailed(reason);
-        }, Decoder === NativeHevc ? sample => this._stageHevc(sample) : undefined, this._preparedHevc,
+        }, Decoder === NativeHevc ? sample => this._stageHevc(sample) : undefined, this._preparedNative,
         timestamp => {
             if (this._decoder !== decoder) return;
             this._sourceOf.delete(timestamp);
@@ -594,19 +629,23 @@ export class VideoSink {
             this.stats.referenceOnly = (this.stats.referenceOnly || 0) + 1;
             this._flushCaptures();
         }, gpu);
-        if (Decoder === NativeHevc) this._preparedHevc = null;
+        if (Decoder === NativeHevc) this._preparedNative = null;
         if (decoder.nativePresentation) {
             this._gpuAcks = [];
             this.stats.nativeLayout = {};
-            this.stats.renderer = 'D3D11 I444';
+            this.stats.renderer = this._gpuAvc ? 'D3D11 NV12' : 'D3D11 I444';
             this._watchGpuLayout();
         }
         return decoder;
     }
 
     _nativePresentationFailed(reason) {
-        useSharedHevcNext.add(this._target);
-        this._decoderFailed('native HEVC presentation: ' + reason, 'presentation');
+        if (this._gpuAvc) {
+            this._decoderFailed('native AVC presentation: ' + String(reason).replaceAll('HEVC', 'AVC'), 'presentation');
+        } else {
+            useSharedHevcNext.add(this._target);
+            this._decoderFailed('native HEVC presentation: ' + reason, 'presentation');
+        }
     }
 
     nativePresentationTimeout() {
@@ -721,8 +760,8 @@ export class VideoSink {
             return;
         }
         const now = performance.now();
-        const afterIdle = this._hasCompleteSurface() && !this._captures.size && this._lastOutputAt !== null &&
-            now - this._lastOutputAt >= STRIPE_WAIT_MS;
+        const outputGap = this._lastOutputAt === null ? Infinity : now - this._lastOutputAt;
+        const afterIdle = this._hasCompleteSurface() && !this._captures.size && outputGap >= STRIPE_WAIT_MS;
         this._lastOutputAt = now;
 
         // Decode order can interleave captures. Retain stripes by the Apple
@@ -732,7 +771,7 @@ export class VideoSink {
             capture = { frames: new Map(), timer: null, waited: false, shortWaited: false,
                 started: now, spread: 0 };
             this._captures.set(source, capture);
-            if (this._stripes > 1) this._waitForStripes(capture, source, stripe, afterIdle);
+            if (this._stripes > 1) this._waitForStripes(capture, source, stripe, afterIdle, outputGap);
         } else {
             capture.spread = now - capture.started;
             if (capture.spread >= LATE_SPREAD_MS) this.guardSparse();
@@ -740,33 +779,63 @@ export class VideoSink {
         if (previousFrame) previousFrame.close();
         else this._bufferedStripes++;
         capture.frames.set(stripe, frame);
+        if (capture.recheck && capture.frames.size < this._stripes) capture.recheck();
         this._flushCaptures();
         if (this._bufferedStripes > Math.max(MAX_BUFFERED_STRIPES, this._stripes)) {
             this._decoderFailed('too many decoded stripes waiting for a complete capture');
         }
     }
 
-    _waitForStripes(capture, source, stripe, afterIdle) {
+    _waitForStripes(capture, source, stripe, afterIdle, outputGap) {
         const start = capture.started;
-        const normalWait = afterIdle ? IDLE_UPDATE_WAIT_MS : STRIPE_WAIT_MS;
+        // Native AVC can decode each stripe before the Mac even starts
+        // sending the next one. Following a full desktop, an empty queue
+        // is not evidence of a partial update. Do not shorten the initial
+        // probe, even for a desktop that has just resumed after an idle gap.
+        const fullMask = (1 << this._stripes) - 1;
+        const expectFullAvc = this._gpuAvc && this._lastMask === fullMask;
+        const normalWait = afterIdle && !expectFullAvc ? IDLE_UPDATE_WAIT_MS : STRIPE_WAIT_MS;
         const repeating = this._sparseRun?.count >= REPEATED_STRIPE_MINIMUM &&
             this._continuesSparseRun(source, stripe, start, 2);
         const native = this._decoder?.nativePresentation;
+        // An interruption can leave the top of a scrolling desktop or
+        // just the first of two recurring regions. Snapshot the expected
+        // set before a late output invalidates the timing history.
+        const expectedMask = native && this._fullShown && this._stripes === 4 &&
+            outputGap <= REPEATED_STRIPE_MAX_GAP_MS &&
+            ((!afterIdle && this._lastMask === fullMask) || this._maskRun >= 2) ? this._lastMask : 0;
         const trained = this._fullShown && this._blocksSparse &&
             this._stableCaptures >= STABLE_CAPTURES && start >= this._guardUntil;
-        const adaptive = native && trained;
+        const adaptive = native && trained && !expectFullAvc;
         const ordinary = adaptive ? (repeating ? 4 : afterIdle ? 8 : Math.max(16, Math.ceil(this._spreadMs + 7))) :
             (repeating ? REPEATED_STRIPE_WAIT_MS : normalWait);
         // During input, probe a repeating partial update earlier. A missing
         // expected region, a new region or a late ACK retains the normal
         // path, including its original deadline, for the current capture.
         const interactive = trained && start < this._inputUntil && (native || this._canvasAvc()) &&
-            this._maskRun >= 2 && this._lastMask !== (1 << this._stripes) - 1;
-        const delay = interactive ? Math.min(ordinary, Math.max(6, Math.ceil(this._spreadMs + 5))) : ordinary;
+            this._maskRun >= 2 && this._lastMask !== fullMask;
+        // Only tighten a confirmed multi-stripe pattern. A lone stripe
+        // changing into a larger region must still get its full guard time.
+        const repeatedGroup = this._maskRun >= 3 && (this._lastMask & (this._lastMask - 1)) !== 0;
+        const inputWait = repeatedGroup ? Math.max(4, Math.ceil(this._spreadMs + 3)) :
+            Math.max(6, Math.ceil(this._spreadMs + 5));
+        const delay = interactive ? Math.min(ordinary, inputWait) : ordinary;
         const check = deadline => {
             capture.timer = null;
+            capture.recheck = null;
             const now = performance.now();
             const elapsed = Math.max(deadline, now - start);
+            if (expectedMask && elapsed >= ordinary && elapsed < STRIPE_TAIL_LIMIT_MS &&
+                isStripePrefix(capture.frames, expectedMask)) {
+                // A later capture or all four stripes still flush immediately.
+                // Retry a partial set on new output, with the original clock.
+                capture.recheck = () => {
+                    clearTimeout(capture.timer);
+                    check(ordinary);
+                };
+                capture.timer = setTimeout(() => check(STRIPE_TAIL_LIMIT_MS), Math.ceil(STRIPE_TAIL_LIMIT_MS - elapsed));
+                return;
+            }
             if (elapsed >= normalWait) {
                 capture.waited = true;
             } else if (repeating && elapsed >= REPEATED_STRIPE_WAIT_MS) {
@@ -845,18 +914,31 @@ export class VideoSink {
             now - run.at <= REPEATED_STRIPE_MAX_GAP_MS;
     }
 
+    _awaitingThrough(source) {
+        if (!this._sourceOf.size) return false;
+        for (const pending of this._sourceOf.values()) {
+            if (pending <= source) return true;
+        }
+        return false;
+    }
+
     _flushCaptures(expedited = null) {
-        if (this._closed || this._holding || !this._stripeHeight || !this._captures.size) return;
-        // The common complete frame has neither older coverage nor pending
-        // decoder work. Avoid constructing and sorting dependency maps.
+        if (this._closed || this._holding || !this._stripeHeight || !this._captures.size ||
+            this._decoder?.presentationBlocked) return;
+        // A busy decoder often has later captures in flight. They cannot
+        // change eligibility for the lone decoded capture. Keep the full
+        // dependency scan for duplicate or out-of-order decoder outputs.
         if (this._captures.size === 1) {
-            const capture = this._captures.get(this._latestSource);
-            // A lone partial capture is ineligible before its first deadline,
-            // even when earlier decoder outputs are still outstanding.
-            if (capture && capture.frames.size < this._stripes && !capture.waited &&
+            let source = this._latestSource;
+            let capture = this._captures.get(source);
+            if (!capture) {
+                source = this._captures.keys().next().value;
+                capture = this._captures.get(source);
+            }
+            if (capture.frames.size < this._stripes && !capture.waited &&
                 !capture.shortWaited && capture !== expedited) return;
-            if (capture && !this._sourceOf.size && capture.frames.size === this._stripes) {
-                this._presentCapture(this._latestSource, capture);
+            if (capture.frames.size === this._stripes && !this._awaitingThrough(source)) {
+                this._presentCapture(source, capture);
                 return;
             }
         }
@@ -918,13 +1000,14 @@ export class VideoSink {
                 source = supersededThrough = sources[i];
             }
             this._presentCapture(source, this._captures.get(source));
+            if (this._decoder?.presentationBlocked) return;
         }
     }
 
     _presentCapture(source, capture) {
         if (this._decoder?.nativePresentation || this._canvasAvc()) {
             const mask = stripeMask(capture.frames);
-            this._maskRun = mask === this._lastMask ? Math.min(2, this._maskRun + 1) : 1;
+            this._maskRun = mask === this._lastMask ? Math.min(3, this._maskRun + 1) : 1;
             this._lastMask = mask;
             this._spreadMs = Math.max(this._spreadMs * 0.93, Math.min(LATE_SPREAD_MS, capture.spread));
         }
@@ -1206,12 +1289,19 @@ export class VideoSink {
                     decoder = nativeHevcAvailable && !this._hevcFallbackReason ?
                         this._configureNative(NativeHevc) : this._configure(codec);
                 } else {
-                    decoder = this._configure(codec);
+                    // Never open a cold native AVC socket from the first IDR.
+                    // A late driver, resize or changed display goes directly
+                    // to WebCodecs with the very same compressed picture.
+                    this._gpuAvc = this._allowGpu && NativeHevc.matchesAvc(this._preparedNative, {
+                        width:this._canvas.width, height:this._canvas.height, stripes:this._stripes,
+                        wide:this._canvasOptions.colorSpace === 'display-p3',
+                    });
+                    decoder = this._gpuAvc ? this._configureNative(NativeHevc) : this._configure(codec);
                 }
                 this.stats.decoder = decoder instanceof NativeAvc ? 'OpenH264' :
                     decoder instanceof NativeHevc ? 'NVDEC' : 'WebCodecs';
-                this._preparedHevc?.close();
-                this._preparedHevc = null;
+                this._preparedNative?.close();
+                this._preparedNative = null;
                 this._decoder = decoder;
                 this._awaitingAvcIdr = false;
             }
@@ -1221,7 +1311,7 @@ export class VideoSink {
             this._latestSource = Math.max(reference, source);
             this._sourceOf.set(picture.don, source);
             if (decoder instanceof NativeAvc || decoder instanceof NativeHevc) {
-                decoder.submit(picture);
+                decoder.submit(picture, owned);
                 this.stats.submitted++;
                 if (decoder instanceof NativeHevc) this._catchUpHevc(decoder, source);
                 return;
@@ -1242,7 +1332,7 @@ export class VideoSink {
             this.stats.submitted++;
         } catch (e) {
             if (this._decoder?.nativePresentation && !this._fullShown) this._nativePresentationFailed('decode: ' + e.message);
-            else this._decoderFailed('decode: ' + e.message);
+            else this._decoderFailed('decode: ' + e.message, e instanceof HevcQueuePressure ? 'gpu-pressure' : undefined);
         }
     }
 
@@ -1262,9 +1352,21 @@ export class VideoSink {
     get awaitingAvcIdr() { return this._awaitingAvcIdr && !this._holding; }
     get decoderSwitchPending() { return Boolean(this._decoderReplacement); }
 
-    _decoderFailed(reason, kind) {
+    _decoderFailed(reason, kind = 'decoder') {
         if (this._closed || this._holding) return;
+        // A bad opening group may fail before WebCodecs outputs anything.
+        // Retire its decoder and accept only a fresh IDR. Keep the same
+        // negotiated stream, audio, framebuffer and first-picture deadline.
+        if (kind === 'decoder' && this._avcWebCodecs && !this._allowNativeAvc && this._stripes === 4 &&
+            this.stats.submitted > 0 && this.stats.decoded === 0 && this._requestAvcRefresh?.()) {
+            this._requestAvcRefresh = null;
+            this._discardDecoderOutput();
+            this._latestSource = null;
+            this._awaitingAvcIdr = true;
+            return;
+        }
         this.holdPicture();
+        if (this._gpuAvc && kind === 'decoder') kind = 'presentation';
         const first = this._hevcFallbackReason;
         this._onError(first ? first + ' (WebCodecs fallback: ' + reason + ')' : reason, kind);
     }
@@ -1282,8 +1384,8 @@ export class VideoSink {
             presenter.close();
             this._videoPresenter = null;
         }
-        this._preparedHevc?.close();
-        this._preparedHevc = null;
+        this._preparedNative?.close();
+        this._preparedNative = null;
         if (this._decoderReplacement) this._decoderReplacement.canvas.width = 0;
         this._decoderReplacement = null;
         this._discardDecoderOutput(true);

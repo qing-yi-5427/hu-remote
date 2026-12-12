@@ -432,6 +432,39 @@ for (const [windows, virtual, codec, count] of [
     });
 }
 
+it('extends a virtual HP startup only while the same encrypted route is gated', t => {
+    t.mock.method(HpSession.prototype, 'start', () => {});
+    const h = wireClient(t, { highPerformance: true });
+    const r = h.rfb;
+    delete r._ardHpStart;
+    r._mirraWindowsViewer = true;
+    r._ardVideoCodecs = ['h264'];
+    h.receive(serverInit(0, true));
+    const hp = r._ardHp;
+    const eligible = () => hp._canWaitForVirtualDisplay(hp);
+    strictEqual(!!eligible(), false);
+    r._ardEncryptionEnabled = true;
+    strictEqual(eligible(), true);
+    strictEqual(hp._canWaitForVirtualDisplay({}), false);
+    for (const [key, value] of [
+        ['_ardReportedVirtual', false], ['_ardRequireVirtual', false], ['_mirraWindowsViewer', false],
+        ['_rfbConnectionState', 'disconnecting'], ['_ardVirtualDisplayAsked', false],
+        ['_ardVirtualRejected', true], ['_viewOnly', false], ['_ardHpAllowed', false],
+    ]) {
+        const original = r[key];
+        r[key] = value;
+        strictEqual(!!eligible(), false, key);
+        r[key] = original;
+    }
+    const writes = h.sent.length;
+    hp.stats.message1Grace = true;
+    r._ardHpOnState('failed', 'no-message1');
+    strictEqual(r._ardHpStartupTimeout, true);
+    strictEqual(r._ardVirtualRejected, true);
+    strictEqual(h.sent.length, writes);
+    deepStrictEqual(h.states, ['connect', 'disconnect']);
+});
+
 it('disconnects after failed startup compatibility without requesting Standard pixels', t => {
     const h = wireClient(t, { highPerformance: true });
     h.receive(serverInit(0x04, true));
@@ -659,6 +692,40 @@ it('waits through a physical layout and makes one fresh virtual offer before res
     h.rfb._ardFinishedHpReveal();
     strictEqual(h.rfb.viewOnly, false);
     deepStrictEqual(h.modes(), [0, 1, 0, 1]);
+});
+
+it('compacts only the idle hidden RFB canvases and restores the correct viewport on media close', t => {
+    const h = wireClient(t, {highPerformance:true});
+    const {rfb} = h;
+    rfb._mirraWindowsViewer = true;
+    h.receive(serverInit(0, true));
+    rfb._ardEncryptionEnabled = true;
+    rfb._ardApplyDisplayInfo2({version:5, flags:21, width:3840, height:2160, displays:[]}, 0, 0);
+    const canvas = rfb._canvas, back = {width:3840, height:2160};
+    let pending = true;
+    const display = rfb._display = {_backbuffer:back, width:3840, height:2160, scale:0.5,
+        _viewportLoc:{x:0, y:0, w:2560, h:1440}, pending:() => pending};
+    const dims = () => [canvas.width, canvas.height, back.width, back.height];
+    Object.assign(canvas, {width:2560,height:1440});
+    Object.assign(canvas.style, {width:'1280px',height:'720px'});
+    rfb._ardHpOnState('waiting');
+    rfb._ardFinishedHpReveal();
+    deepStrictEqual(dims(), [2560,1440,3840,2160]);
+    pending = false;
+    canvas.style.opacity = '1';
+    rfb._ardFinishedHpReveal();
+    deepStrictEqual(dims(), [2560,1440,3840,2160]);
+    canvas.style.opacity = '0';
+    rfb._ardFinishedHpReveal();
+    deepStrictEqual(dims(), [1,1,1,1]);
+    deepStrictEqual([canvas.style.width,canvas.style.height], ['1280px','720px']);
+    deepStrictEqual([display.width,display.height,display.scale], [3840,2160,0.5]);
+    display.width = back.width = 3200;
+    display.height = back.height = 1800;
+    rfb._ardFinishedHpReveal();
+    deepStrictEqual(dims(), [1,1,1,1]);
+    rfb._ardHpOnState('closed');
+    deepStrictEqual(dims(), [2560,1440,3200,1800]);
 });
 
 it('releases delivered keys and the drag at its last wire position before pausing control', async t => {

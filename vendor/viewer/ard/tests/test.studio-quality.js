@@ -24,7 +24,12 @@ async function launch(query, actions = []) {
             hostEvents.get('deskfixedready')({detail: {applied:true, scale:1.5}});
         }
     };
-    elements.start.requestSubmit = () => elements.start.onsubmit({ preventDefault() {} });
+    const submit = { disabled: true };
+    elements.start.querySelector = selector => selector === '.primary' ? submit : null;
+    elements.start.requestSubmit = () => {
+        strictEqual(submit.disabled, false);
+        elements.start.onsubmit({ preventDefault() {} });
+    };
     Object.assign(globalThis, {
         MutationObserver: class { observe() {} },
         window: {ipc: {postMessage: send}, addEventListener: (name, callback) => hostEvents.set(name, callback)},
@@ -50,6 +55,11 @@ async function launch(query, actions = []) {
     }
     return destination.searchParams;
 }
+
+test('the start button cannot submit a plain HTML form before the launcher is ready', () => {
+    const page = readFileSync(new URL('../../start.html', import.meta.url), 'utf8');
+    strictEqual(/<button[^>]+class="primary"[^>]*\bdisabled\b/.test(page), true);
+});
 
 test('startup passes exact fixed-window pixels after the native host has locked the client area', async () => {
     const actions = [];

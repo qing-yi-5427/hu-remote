@@ -668,7 +668,7 @@ it('catches up only to a complete newer desktop and preserves the old picture un
     } finally { sink.close(); }
 });
 
-it('flushes the last dirty HEVC stripe when the native catch-up picture is acknowledged', t => {
+function nativeQueue(t) {
     t.mock.timers.enable({apis:['setTimeout']});
     let now = 0, socket;
     class Socket {
@@ -686,7 +686,7 @@ it('flushes the last dirty HEVC stripe when the native catch-up picture is ackno
     const {sink} = raster(t, 32, 24, 2, {
         performance:{now:() => now}, location:new URL('http://127.0.0.1/viewer/ard.html'), WebSocket:Socket,
         window:{ipc:{}, perchDeskNativePresentation:true, addEventListener(){}, removeEventListener(){}},
-    }, {waitForFullPicture:true, onError:error => errors.push(error)});
+    }, {waitForFullPicture:true, onError:(error, stage) => errors.push([error, stage])});
     sink._watchGpuLayout = () => {};
     sink._placeGpu = () => {};
     sink._decoder = sink._configureNative(NativeHevc);
@@ -706,6 +706,74 @@ it('flushes the last dirty HEVC stripe when the native catch-up picture is ackno
         reply.setUint8(8, kind);
         socket.receive(reply.buffer);
     };
+    return {sink, socket, ack, submit, output, receipt, errors,
+        advance(ms) { now += ms; t.mock.timers.tick(ms); }};
+}
+
+it('pauses native input at the commit limit and resumes buffered complete pictures in order', t => {
+    const {sink, socket, ack, submit, output, errors, advance} = nativeQueue(t);
+    try {
+        socket.receive('ready');
+        // Two descriptors for the next capture are already in flight
+        // when commit 16 uses the final credit.
+        for (let source = 0; source < 16; source++) {
+            const don = source * 2;
+            submit(don, source, 0); submit(don + 1, source, 1);
+            if (source === 15) { submit(32, 16, 0); submit(33, 16, 1); }
+            output(don); output(don + 1);
+        }
+        strictEqual(sink._decoder.presentationBlocked, true);
+        output(32); output(33);
+        submit(34, 17, 0); submit(35, 17, 1);
+        strictEqual(sink._decoder.transportStats.queuedPictures, 2);
+        strictEqual(sink._bufferedStripes, 2);
+        advance(50);
+        ack();
+        strictEqual(sink._gpuAcks.at(-1).source, 16);
+        strictEqual(sink._bufferedStripes, 0);
+        strictEqual(sink._decoder.transportStats.queuedPictures, 2);
+        ack();
+        strictEqual(sink._decoder.transportStats.queuedPictures, 0);
+        output(34); output(35);
+        while (sink._gpuAcks.length) ack();
+        strictEqual(sink.stats.commits, 18);
+        deepStrictEqual(errors, []);
+    } finally { sink.close(); }
+});
+
+for (const hitCap of [false, true]) {
+    it('holds a proven GPU surface and identifies queue pressure on ' + (hitCap ? 'FIFO overflow' : 'expiry'), t => {
+        const {sink, socket, ack, submit, output, errors, advance} = nativeQueue(t);
+        try {
+            socket.receive('ready');
+            submit(0, 0, 0); submit(1, 0, 1);
+            output(0); output(1); ack();
+            sink._fullShown = true;
+            const decoder = sink._decoder;
+            for (let i = 2; i < 10; i++) submit(i, i >> 1, i % 2);
+            advance(305);
+            strictEqual(sink.holding, false);
+            if (hitCap) {
+                for (let i = 10; i <= 86; i++) submit(i, i >> 1, i % 2);
+            } else {
+                advance(44);
+                strictEqual(sink.holding, false);
+                advance(1);
+            }
+            strictEqual(sink.holding, true);
+            strictEqual(sink._heldGpu, decoder);
+            strictEqual(decoder.transportStats.queuedPictures, 0);
+            strictEqual(decoder.state, 'configured');
+            strictEqual(errors.length, 1);
+            strictEqual(errors[0][1], 'gpu-pressure');
+            strictEqual(decoder.transportStats.lastOverload.limit, hitCap ? 'compressed queue count' : 'compressed queue age');
+        } finally { sink.close(); }
+        strictEqual(socket.readyState, 3);
+    });
+}
+
+it('flushes the last dirty HEVC stripe when the native catch-up picture is acknowledged', t => {
+    const {sink, socket, ack, submit, output, receipt, errors, advance} = nativeQueue(t);
     try {
         socket.receive('ready');
         submit(0, 0, 0); submit(1, 0, 1);
@@ -719,7 +787,7 @@ it('flushes the last dirty HEVC stripe when the native catch-up picture is ackno
             submit(2 * source, source, 0);
             submit(2 * source + 1, source, 1);
         }
-        now = 125;
+        advance(125);
         submit(26, 13, 0); submit(27, 13, 1);
         strictEqual(sink.stats.catchUps, 1);
         submit(28, 14, 1);
@@ -734,8 +802,7 @@ it('flushes the last dirty HEVC stripe when the native catch-up picture is ackno
         // A reordered native output arrives before the whole catch-up
         // capture, and all paint timers run before the delayed commit ACK.
         output(28); output(26); output(27);
-        now += 40;
-        t.mock.timers.tick(40);
+        advance(40);
         deepStrictEqual(sink._gpuAcks.map(({source,stripes}) => [source,stripes]), [[13,[0,1]]]);
         strictEqual(sink._bufferedStripes, 1);
         ack();
@@ -750,6 +817,106 @@ it('flushes the last dirty HEVC stripe when the native catch-up picture is ackno
 function avcPush(sink, don, stripe, frame, data, key = true) {
     sink.push({ don, stripe, frame, key, data: Buffer.from(data, 'hex'), codec: 'h264' });
 }
+
+it('uses a warmed AVC GPU socket only at the negotiated size and leaves HEVC fallback independent', t => {
+    const {browser, web, native} = decoderBrowser();
+    browser.location = new URL(browser.location.href);
+    browser.window.perchDeskNativePresentation = true;
+    const errors = [];
+    for (const match of [true,false]) {
+        const socket = new browser.WebSocket();
+        socket.url = 'ws://127.0.0.1/viewer/avc-gpu?gpu=1&width=' + (match ? 16 : 32) + '&height=64&stripes=4';
+        socket.bufferedAmount = 0;
+        const {sink} = raster(t,16,64,4,browser,{preparedNative:socket,allowNativeAvc:false,
+            onError:(reason,kind) => errors.push([reason,kind])});
+        try {
+            sink._decoder = null;
+            sink._watchGpuLayout = () => {};
+            avcPush(sink, 1, 0, 100, AVC_PARAMS + IDR);
+            if (match) {
+                strictEqual(sink.stats.renderer,'D3D11 NV12');
+                strictEqual(sink.stats.decoder,'NVDEC');
+                strictEqual(web.length,0);
+                strictEqual(native.length,1);
+                socket.onclose({code:1011,reason:'unsupported native video CICP'});
+                strictEqual(sink.holding,true);
+                strictEqual(errors.length,1);
+                strictEqual(errors[0][1],'presentation');
+                strictEqual(VideoSink.nativePresentationAllowed(sink._target),true);
+            } else {
+                strictEqual(socket.closed,true);
+                strictEqual(sink.stats.decoder,'WebCodecs');
+                strictEqual(web[0].chunks.length,1);
+                strictEqual(native.length,1);
+            }
+        } finally { sink.close(); }
+    }
+});
+
+it('recovers from a rejected opening group only at a complete independent AVC picture', t => {
+    const { browser, web, native } = decoderBrowser();
+    const errors = [];
+    let refreshes = 0;
+    const { sink, drawnRows } = raster(t, 16, 64, 4, browser, {
+        waitForFullPicture: true,
+        allowNativeAvc: false,
+        requestAvcRefresh: () => { refreshes++; return true; },
+        onError: reason => errors.push(reason),
+    });
+    try {
+        sink._decoder = null;
+        avcPush(sink, 1, 0, 100, AVC_PARAMS + IDR);
+        avcPush(sink, 2, 1, 100, AVC_PARAMS + NON_IDR);
+        web[0].callbacks.error(new Error('rejected opening group'));
+        strictEqual(refreshes, 1);
+        strictEqual(sink.awaitingAvcIdr, true);
+        strictEqual(sink.holding, false);
+        strictEqual(web[0].state, 'closed');
+        strictEqual(sink.backlog, 0);
+        const stale = decoded(1, 16, 0, 16, 16);
+        web[0].callbacks.output(stale);
+        strictEqual(stale.closed, 1);
+        avcPush(sink, 3, 2, 100, PREDICTED, false);
+        avcPush(sink, 4, 3, 100, AVC_PARAMS + NON_IDR);
+        avcPush(sink, 5, 0, 101, IDR);
+        strictEqual(web.length, 1);
+        strictEqual(native.length, 0);
+        strictEqual(sink.awaitingAvcIdr, true);
+        for (let stripe = 0; stripe < 4; stripe++) {
+            strictEqual(sink.stats.commits, 0);
+            avcPush(sink, 6 + stripe, stripe, 102, AVC_PARAMS + (stripe ? NON_IDR : IDR));
+            web[1].callbacks.output(decoded(6 + stripe, 16, stripe * 16, 16, 16));
+        }
+        deepStrictEqual(drawnRows, Array.from({length:64}, (_, i) => i));
+        strictEqual(sink.awaitingAvcIdr, false);
+        strictEqual(sink.stats.commits, 1);
+        deepStrictEqual(errors, []);
+        web[1].callbacks.error(new Error('later decoder failure'));
+        strictEqual(refreshes, 1);
+        strictEqual(errors.length, 1);
+        strictEqual(sink.holding, true);
+    } finally { sink.close(); }
+});
+
+it('does not loop if a refreshed AVC decoder also rejects its opening picture', t => {
+    const { browser, web } = decoderBrowser();
+    let refreshes = 0, failures = 0;
+    const { sink } = raster(t, 16, 64, 4, browser, {
+        allowNativeAvc: false,
+        requestAvcRefresh: () => { refreshes++; return true; },
+        onError: () => failures++,
+    });
+    try {
+        sink._decoder = null;
+        for (let i = 0; i < 2; ++i) {
+            avcPush(sink, i, 0, i, AVC_PARAMS + IDR);
+            web[i].callbacks.error(new Error('decode error'));
+        }
+        strictEqual(refreshes, 1);
+        strictEqual(failures, 1);
+        strictEqual(sink.holding, true);
+    } finally { sink.close(); }
+});
 
 it('preserves individually coded 4K seam rows and clips the final 16 padding rows', (t) => {
     const { sink, drawnRows, copies, enqueue } = raster(t, 3840, 2160, 4);
@@ -1669,6 +1836,28 @@ it('qualifies Windows hardware HEVC for Auto with one native probe and a tiny pl
     } finally { await VideoSink.supportedCodecs({allowNativeHevc:false}); }
 });
 
+it('an explicit AVC session never waits for HEVC or repeats a successful hardware probe', async t => {
+    const probes = [];
+    let support = 'yes';
+    const decoder = {
+        async isConfigSupported({codec, hardwareAcceleration}) {
+            probes.push([codec.startsWith('avc1.'), hardwareAcceleration]);
+            if (support === 'reject' && hardwareAcceleration === 'prefer-hardware') throw new Error();
+            return {supported: support === 'yes' || hardwareAcceleration === 'no-preference'};
+        },
+    };
+    const old = Object.getOwnPropertyDescriptor(globalThis, 'VideoDecoder');
+    Object.defineProperty(globalThis, 'VideoDecoder', {configurable:true, value:decoder});
+    t.after(() => old ? Object.defineProperty(globalThis, 'VideoDecoder', old) : delete globalThis.VideoDecoder);
+    const result = {codecs:['h264'], preferNativeHevc:false};
+    deepStrictEqual(await VideoSink.codecCapabilities({avcOnly:true}), result);
+    deepStrictEqual(probes.splice(0), [[true,'prefer-hardware']]);
+    for (support of ['no','reject']) {
+        deepStrictEqual(await VideoSink.codecCapabilities({avcOnly:true}), result);
+        deepStrictEqual(probes.splice(0), [[true,'prefer-hardware'],[true,'no-preference']]);
+    }
+});
+
 function trainFullCaptures(q) {
     for (let source = 1; source <= 6; ++source) {
         for (let stripe = 0; stripe < 4; ++stripe) q.paint(source,stripe);
@@ -1676,6 +1865,196 @@ function trainFullCaptures(q) {
         q.wait(16);
     }
 }
+
+it('keeps a native AVC desktop intact when the final stripe starts after the adaptive deadline', t => {
+    const q = nativeSparseFixture(t);
+    try {
+        q.sink._gpuAvc = true;
+        for (let source = 1; source <= 6; ++source) {
+            for (let stripe = 0; stripe < 4; ++stripe) {
+                q.paint(source, stripe);
+                q.wait(4);
+            }
+            q.accept();
+        }
+        // Measured on a 4K Mac. The first three stripes finished in 8 ms.
+        // The fourth did not reach the assembler until after the 19 ms probe.
+        q.sink.noteInput();
+        q.paint(7, 0);
+        q.wait(4);
+        q.paint(7, 1);
+        q.wait(4);
+        q.paint(7, 2);
+        q.wait(11);
+        strictEqual(q.batches.at(-1).source, 6);
+        q.wait(2);
+        q.paint(7, 3);
+        const last = q.batches.filter(entry => entry.source === 7);
+        strictEqual(last.length, 1);
+        deepStrictEqual(last[0].stripes, [0, 1, 2, 3]);
+        q.accept();
+        // An idle gap alone is not sufficient evidence for a partial update.
+        q.wait(80);
+        q.paint(8, 0);
+        q.wait(13);
+        strictEqual(q.batches.at(-1).source, 7);
+        for (const stripe of [1, 2, 3]) q.paint(8, stripe);
+        deepStrictEqual(q.batches.at(-1).stripes, [0, 1, 2, 3]);
+    } finally { q.sink.close(); }
+});
+
+it('still presents a genuine native AVC tail and expedites its repeated regions', t => {
+    const q = nativeSparseFixture(t);
+    try {
+        q.sink._gpuAvc = true;
+        trainFullCaptures(q);
+        q.paint(7, 0);
+        q.paint(7, 3);
+        q.wait(35);
+        strictEqual(q.batches.at(-1).source, 6);
+        q.wait(1);
+        deepStrictEqual(q.batches.at(-1).stripes, [0, 3]);
+        q.accept();
+        for (const source of [8, 9]) {
+            q.paint(source, 0);
+            q.paint(source, 3);
+            q.wait(16);
+            strictEqual(q.batches.at(-1).source, source);
+            q.accept();
+        }
+        q.sink.noteInput();
+        q.paint(10, 0);
+        q.paint(10, 3);
+        q.wait(4);
+        strictEqual(q.batches.at(-1).source, 10);
+        strictEqual(q.sink.stats.inputWaits, 1);
+    } finally { q.sink.close(); }
+});
+
+for (const avc of [false, true]) {
+    it(`does not mix two scrolling desktops when a native ${avc ? 'AVC' : 'HEVC'} tail pauses on the wire`, t => {
+        const q = nativeSparseFixture(t);
+        try {
+            q.sink._gpuAvc = avc;
+            trainFullCaptures(q);
+            for (const prefix of [1, 2, 3]) {
+                const source = 6 + prefix;
+                q.sink.noteInput();
+                for (let i = 0; i < prefix; ++i) q.paint(source, i);
+                q.wait(24);
+                q.wait(62);
+                strictEqual(q.batches.at(-1).source, source - 1);
+                for (let i = prefix; i < 4; ++i) q.paint(source, i);
+                deepStrictEqual(q.batches.at(-1).stripes, [0, 1, 2, 3]);
+                strictEqual(q.batches.at(-1).source, source);
+                q.accept();
+                q.wait(4);
+            }
+        } finally { q.sink.close(); }
+    });
+}
+
+it('bounds a lone top region and wakes it immediately on a later capture', t => {
+    const q = nativeSparseFixture(t);
+    try {
+        trainFullCaptures(q);
+        q.paint(7, 0);
+        q.wait(42);
+        strictEqual(q.batches.at(-1).source, 6);
+        q.paint(8, 0);
+        strictEqual(q.batches.at(-1).source, 7);
+        q.accept();
+        for (let i = 1; i < 4; ++i) q.paint(8, i);
+        q.accept();
+        q.paint(9, 0);
+        q.paint(9, 1);
+        q.wait(119);
+        strictEqual(q.batches.at(-1).source, 8);
+        q.wait(1);
+        strictEqual(q.batches.at(-1).source, 9);
+        deepStrictEqual(q.batches.at(-1).stripes, [0, 1]);
+    } finally { q.sink.close(); }
+});
+
+for (const gap of [21, 86]) {
+    it(`keeps both disjoint regions together across a ${gap} ms delay`, t => {
+        const q = nativeSparseFixture(t);
+        try {
+            trainFullCaptures(q);
+            for (const source of [7, 8, 9]) {
+                q.paint(source, 0);
+                q.paint(source, 2);
+                q.wait(16);
+                q.accept();
+            }
+            q.sink.noteInput();
+            q.paint(10, 0);
+            q.wait(6);
+            q.wait(11);
+            strictEqual(q.batches.at(-1).source, 9);
+            q.wait(gap - 17);
+            strictEqual(q.batches.at(-1).source, 9);
+            q.paint(10, 2);
+            q.wait(Math.max(0, 36 - gap));
+            strictEqual(q.batches.at(-1).source, 10);
+            deepStrictEqual(q.batches.at(-1).stripes, [0, 2]);
+        } finally { q.sink.close(); }
+    });
+}
+
+it('does not extend a new region or reset the tail deadline as each stripe arrives', t => {
+    const q = nativeSparseFixture(t);
+    try {
+        trainFullCaptures(q);
+        q.paint(7, 0);
+        q.wait(41);
+        q.paint(7, 1);
+        q.wait(43);
+        q.paint(7, 2);
+        q.wait(35);
+        strictEqual(q.batches.at(-1).source, 6);
+        q.wait(1);
+        deepStrictEqual(q.batches.at(-1).stripes, [0, 1, 2]);
+        q.accept();
+        for (const source of [8, 9]) {
+            q.paint(source, 0);
+            q.paint(source, 2);
+            q.wait(36);
+            q.accept();
+        }
+        q.paint(10, 1);
+        q.wait(36);
+        strictEqual(q.batches.at(-1).source, 10);
+        deepStrictEqual(q.batches.at(-1).stripes, [1]);
+    } finally { q.sink.close(); }
+});
+
+it('recognizes a recurring 10 Hz pattern but does not delay the first input after a pause', t => {
+    const q = nativeSparseFixture(t);
+    try {
+        trainFullCaptures(q);
+        for (const source of [7, 8, 9]) {
+            q.paint(source, 0);
+            q.paint(source, 2);
+            q.wait(16);
+            q.accept();
+            q.wait(84);
+        }
+        q.sink.noteInput();
+        q.paint(10, 0);
+        q.wait(24);
+        strictEqual(q.batches.at(-1).source, 9);
+        q.paint(10, 2);
+        deepStrictEqual(q.batches.at(-1).stripes, [0, 2]);
+        strictEqual(q.batches.at(-1).source, 10);
+        q.accept();
+        q.wait(250);
+        q.sink.noteInput();
+        q.paint(11, 0);
+        q.wait(12);
+        strictEqual(q.batches.at(-1).source, 11);
+    } finally { q.sink.close(); }
+});
 
 it('shortens a stable native multi-region tail after checking all submitted stripes', t => {
     const q = nativeSparseFixture(t);
@@ -1782,6 +2161,35 @@ it('input accelerates a repeated partial capture without showing an incomplete r
     } finally { q.sink.close(); }
 });
 
+it('can present a trained multi-stripe input sooner only after all expected regions arrive', t => {
+    const q = nativeSparseFixture(t, () => false);
+    try {
+        trainFullCaptures(q);
+        for (const source of [7,8,9]) {
+            q.paint(source,0);
+            q.paint(source,3);
+            q.wait(16);
+            q.accept();
+        }
+        q.sink.noteInput();
+        q.paint(10,0);
+        q.paint(10,3);
+        q.wait(3);
+        strictEqual(q.batches.at(-1).source,9);
+        q.wait(1);
+        strictEqual(q.batches.at(-1).source,10);
+        q.accept();
+        q.paint(11,0);
+        q.wait(5);
+        strictEqual(q.batches.at(-1).source,10);
+        q.paint(11,2);
+        q.paint(11,3);
+        q.wait(11);
+        deepStrictEqual(q.batches.at(-1).stripes,[0,2,3]);
+        strictEqual(q.sink.stats.inputWaits,1);
+    } finally { q.sink.close(); }
+});
+
 it('a gap or a new input cannot override sparse assembly and presentation barriers', t => {
     let debt = false;
     const q = nativeSparseFixture(t, () => debt);
@@ -1864,23 +2272,49 @@ it('WebCodecs may take only an explicitly owned full AVC buffer', t => {
     } finally { sink.close(); }
 });
 
-it('stops polling a fitted native picture each refresh and wakes immediately on a commit', t => {
+for (const native of [true, false]) {
+    it('wakes a fitted ' + (native ? 'native' : 'AVC') + ' picture immediately on the next commit', t => {
+        t.mock.timers.enable({apis:['setTimeout']});
+        let callbacks = 0;
+        const {sink} = raster(t,4,8,1,{requestAnimationFrame:() => ++callbacks},
+            {view:() => ({x:0,y:0,w:4,h:8,fbWidth:4,fbHeight:8,scale:1})});
+        sink._avcWebCodecs = !native;
+        sink._decoder = {nativePresentation:native, holdGpu(){}, close(){}};
+        sink._fullShown = sink._painted = true;
+        sink._watch();
+        t.mock.timers.tick(100);
+        strictEqual(callbacks,1);
+        sink._picturePresented(0,true,native ? [0] : undefined);
+        strictEqual(callbacks,2);
+        sink._watch();
+        strictEqual(sink.stats.paintedRefreshes,1);
+        sink.close();
+        t.mock.timers.tick(200);
+        strictEqual(callbacks,2);
+    });
+}
+
+it('keeps the AVC frame clock active between outputs and releases it only at idle', t => {
     t.mock.timers.enable({apis:['setTimeout']});
     let callbacks = 0;
-    const {sink} = raster(t,4,8,1,{requestAnimationFrame:() => ++callbacks},
+    const {sink} = raster(t,4,8,4,{requestAnimationFrame:() => ++callbacks},
         {view:() => ({x:0,y:0,w:4,h:8,fbWidth:4,fbHeight:8,scale:1})});
-    sink._decoder = {nativePresentation:true, holdGpu(){}, close(){}};
-    sink._fullShown = sink._painted = true;
+    sink._avcWebCodecs = sink._fullShown = sink._painted = true;
+    sink._decoder = {decodeQueueSize:0, close(){}};
+    sink._lastOutputAt = performance.now();
     sink._watch();
-    t.mock.timers.tick(100);
-    strictEqual(callbacks,1);
-    sink._picturePresented(0,true,[0]);
     strictEqual(callbacks,2);
+    sink._lastOutputAt -= 121;
+    sink._decoder.decodeQueueSize = 2;
     sink._watch();
-    strictEqual(sink.stats.paintedRefreshes,1);
+    strictEqual(callbacks,3);
+    sink._decoder.decodeQueueSize = 0;
+    sink._watch();
+    t.mock.timers.tick(119);
+    strictEqual(callbacks,3);
+    t.mock.timers.tick(1);
+    strictEqual(callbacks,4);
     sink.close();
-    t.mock.timers.tick(200);
-    strictEqual(callbacks,2);
 });
 
 it('allocates canvas output only when used and releases it after a held picture closes', t => {

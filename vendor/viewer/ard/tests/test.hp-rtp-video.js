@@ -116,6 +116,20 @@ function trailPicture(don, where = {}) {
     return picture(where, [single(nal(TRAIL, 9, don), don)]);
 }
 
+it('reserves private HEVC headroom only for the native transport and keeps AVC transferable', () => {
+    for (const nativeHevc of [false, true]) {
+        const {push, pictures} = harness({nativeHevc});
+        push(keyPicture(0));
+        const bytes = pictures[0].data;
+        deepStrictEqual(bytes, concat([0, 0, 0, 1], nal(IDR, 12)));
+        strictEqual(bytes.byteOffset, nativeHevc ? 8 : 0);
+        strictEqual(bytes.byteOffset + bytes.byteLength, bytes.buffer.byteLength);
+        const avc = harness({nativeHevc, codec:'h264'});
+        avc.push(avcPicture(0, AVC_SPS, AVC_PPS, AVC_IDR));
+        strictEqual(avc.pictures[0].data.byteOffset, 0);
+    }
+});
+
 const PARAMS = [nal(VPS, 5), nal(SPS, 11), nal(PPS, 4)];
 
 const AVC_SPS = hex('67 64 00 33');
@@ -163,6 +177,47 @@ describe('VideoAssembler payload formats', () => {
         h.push([truncated, picturePacket]);
         strictEqual(h.asm.stats.malformed, 1);
         deepStrictEqual(h.pictures, []);
+    });
+
+    it('unpacks avcC inside short AVC aggregates without decoding its private metadata', () => {
+        // A start-code-shaped field in the envelope must not become a
+        // spurious IDR before the actual non-IDR intra slice.
+        // Match the 0x92 envelope, avcC position and interior start code
+        // observed on the third stripe of a mostly black 4K display.
+        const parameters = new Uint8Array(156);
+        parameters[0] = 0x92;
+        parameters.set(hex('00 00 00 01 65 4b 00 03'), 50);
+        parameters.set(avcParameters({seq: 1, frame: 1}).payload.subarray(9), 94);
+        const stap = (type, don, data) => concat([type], type === 25 ? u16(don) : [],
+            u16(parameters.length), parameters, u16(data.length), data);
+        for (const type of [24, 25]) {
+            const h = harness({codec: 'h264'});
+            h.push(picture({seq: 9, frame: 49}, [stap(type, 49, AVC_IDR)]));
+            h.push(picture({stripe: 2, seq: 41, frame: type === 25 ? 49 : 50}, [stap(type, 50, AVC_INTRA)]));
+            strictEqual(h.asm.stats.malformed, 0);
+            deepStrictEqual(h.pictures.map(p => [p.don, p.stripe, p.key, p.data]), [
+                [49, 0, true, annexB(AVC_SPS, AVC_PPS, AVC_IDR)],
+                [50, 2, true, annexB(AVC_SPS, AVC_PPS, AVC_INTRA)],
+            ]);
+        }
+    });
+
+    it('rejects a truncated nested avcC without borrowing the following slice', () => {
+        const parameters = avcParameters({seq: 2, frame: 8}).payload.subarray(0, -1);
+        const h = harness({codec: 'h264'});
+        h.push(avcPicture(8, parameters, AVC_IDR));
+        strictEqual(h.asm.stats.malformed, 1);
+        deepStrictEqual(h.pictures, []);
+        h.push(avcPicture(9, AVC_SPS, AVC_PPS, AVC_IDR));
+        deepStrictEqual(h.pictures.map(p => p.data), [annexB(AVC_SPS, AVC_PPS, AVC_IDR)]);
+    });
+
+    it('keeps an aggregated predicted slice dependent even when it also carries avcC', () => {
+        const h = harness({codec: 'h264'});
+        h.push(avcPicture(99, AVC_IDR));
+        h.push(avcPicture(100, avcParameters({seq: 1, frame: 1}).payload, AVC_PREDICTED));
+        strictEqual(h.pictures[1].key, false);
+        deepStrictEqual(h.pictures[1].data, annexB(AVC_SPS, AVC_PPS, AVC_PREDICTED));
     });
 
     it('never emits orphan avcC in place of a complete single AVC packet', () => {
@@ -678,6 +733,56 @@ describe('VideoAssembler stall', () => {
 });
 
 describe('AVC reference recovery', () => {
+    function initialStripe(stripe, don, unit) {
+        const payload = concat([25], u16(don), ...[AVC_SPS, AVC_PPS, unit].flatMap(n => [u16(n.length), n]));
+        return picture({stripe, seq: 20, frame: 741}, [payload]);
+    }
+
+    it('waits for an out-of-order AVC IDR before starting a striped desktop', () => {
+        const h = harness({codec: 'h264', preferAvcIdr: true});
+        h.push(initialStripe(2, 1, AVC_INTRA), 10);
+        h.push(initialStripe(1, 0, AVC_INTRA), 12);
+        strictEqual(h.pictures.length, 0);
+        h.push(initialStripe(0, 0xffff, AVC_IDR), 24);
+        deepStrictEqual(h.pictures.map(p => p.don), [65535, 65536, 65537]);
+        deepStrictEqual(h.pictures.map(p => p.stripe), [0, 1, 2]);
+        deepStrictEqual(h.pictures[0].data, annexB(AVC_SPS, AVC_PPS, AVC_IDR));
+        deepStrictEqual(h.stalls, []);
+        strictEqual(h.asm.stats.discarded, 0);
+    });
+
+    it('does not discard an earlier incomplete AVC stripe when the next one finishes first', () => {
+        const h = harness({codec: 'h264', preferAvcIdr: true});
+        const [first, last] = picture({stripe:0, seq:7, frame:741}, [
+            concat([25], u16(18), u16(AVC_SPS.length), AVC_SPS, u16(AVC_PPS.length), AVC_PPS),
+            concat([25], u16(18), u16(AVC_IDR.length), AVC_IDR),
+        ]);
+        h.push([first], 0);
+        h.push(initialStripe(1, 19, AVC_INTRA), 1);
+        h.push([last], 18);
+        deepStrictEqual(h.pictures.map(p => p.stripe), [0, 1]);
+        strictEqual(h.asm.stats.ignored, 0);
+    });
+
+    it('does not renew the initial AVC reorder allowance and keeps single-stripe startup immediate', () => {
+        const h = harness({codec: 'h264', preferAvcIdr: true});
+        h.push(initialStripe(3, 43, AVC_INTRA), 100);
+        h.push(initialStripe(2, 42, AVC_INTRA), 129);
+        strictEqual(h.pictures.length, 0);
+        h.asm.tick(150);
+        deepStrictEqual(h.pictures.map(p => p.stripe), [2, 3]);
+        h.push(initialStripe(0, 40, AVC_IDR), 151);
+        strictEqual(h.asm.stats.ignored, 1);
+        for (const options of [{stripes:1, preferAvcIdr:true}, {stripes:4, preferAvcIdr:false}]) {
+            const s = harness({codec:'h264', ...options});
+            s.push(initialStripe(0, 63, AVC_INTRA));
+            strictEqual(s.pictures.length, 1);
+        }
+        const normal = harness({codec: 'h264', preferAvcIdr:true});
+        normal.push(initialStripe(0, 10, AVC_IDR));
+        strictEqual(normal.pictures.length, 1);
+    });
+
     it('preserves SPS and non-IDR startup and emits continuous predicted pictures', () => {
         const h = harness({ codec: 'h264', stripes: 1 });
         h.push(avcPicture(10, AVC_SPS, AVC_PPS, AVC_INTRA));

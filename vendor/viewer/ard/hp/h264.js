@@ -38,7 +38,19 @@ export function parseAvcPayload(p) {
             if(o+2>p.length) return null;
             const len=u16(p,o); o+=2;
             if (!len || o+len>p.length) return null;
-            units.push([p.subarray(o,o+len)]); o+=len;
+            const unit = p.subarray(o, o + len);
+            o += len;
+            // For a small stripe the Mac can include its avcC envelope
+            // alongside a complete slice inside the aggregation packet.
+            // Only its SPS/PPS are NAL units. Copying the whole envelope
+            // would let metadata bytes masquerade as Annex B start codes.
+            if (avcParameterPacket(unit)) {
+                const params = avcParameterUnits(unit);
+                if (!params) return null;
+                units.push(...params.units);
+            } else {
+                units.push([unit]);
+            }
         }
         return units.length?{don,units}:null;
     }

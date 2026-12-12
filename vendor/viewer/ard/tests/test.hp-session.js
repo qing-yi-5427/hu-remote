@@ -8,7 +8,7 @@
  */
 
 import { describe, it, beforeEach, afterEach, mock } from 'node:test';
-import { deepStrictEqual, strictEqual, ok } from 'node:assert';
+import { deepStrictEqual, notDeepStrictEqual, strictEqual, ok } from 'node:assert';
 
 import * as protobuf from '../hp/protobuf.js';
 import * as plist from '../hp/plist.js';
@@ -17,7 +17,7 @@ import { createContext } from '../hp/srtp.js';
 import { splitKeyBlock } from '../hp/negotiation.js';
 import { pictureAck } from '../hp/feedback.js';
 import { PAYLOAD_TYPE_H264 } from '../hp/offer-template.js';
-import { HpSession, CHANNEL_AUDIO, CHANNEL_VIDEO } from '../hp/session.js';
+import { HpSession, CHANNEL_AUDIO, CHANNEL_VIDEO, MEDIA_SUBPROTOCOL } from '../hp/session.js';
 import { codecFromAnnexB, splitAnnexB, DEFAULT_CODEC } from '../hp/hevc.js';
 import { overlayGeometry, VideoSink } from '../hp/video-sink.js';
 import { hasAvcIdr } from '../hp/native-avc.js';
@@ -486,6 +486,71 @@ describe('High Performance session', () => {
         deepStrictEqual(states, ['failed:no-message1']);
     });
 
+    it('accepts a late virtual display notification only once after the encrypted login', async () => {
+        let checks = 0;
+        create({ ...compatibleSingle, holdOffer: true, canWaitForVirtualDisplay: s => {
+            strictEqual(s, session);
+            checks++;
+            return true;
+        } });
+        ws.open();
+        session.releaseOffer();
+        mock.timers.tick(8200);
+        strictEqual(session.stats.message1Grace, true);
+        strictEqual(session.state, 'idle');
+        strictEqual(offers.length, 0);
+        session.handleMessage1(message1());
+        session.handleMessage1(message1());
+        await until(() => offers.length === 1);
+        session.handleAnswer(await singleAnswer());
+        await until(() => sinks.length === 1);
+        sinks[0].opts.onFirstFrame();
+        mock.timers.tick(2000);
+        strictEqual(checks, 1);
+        strictEqual(offers.length, 1);
+        strictEqual(session.state, 'streaming');
+    });
+
+    it('bounds silence during virtual display setup without inventing an offer', () => {
+        create({ canWaitForVirtualDisplay: () => true });
+        ws.open();
+        mock.timers.tick(9999);
+        strictEqual(session.state, 'idle');
+        mock.timers.tick(1);
+        deepStrictEqual(states, ['failed:no-message1']);
+        strictEqual(offers.length, 0);
+        ok(ws.closed);
+    });
+
+    it('does not restart the grace period after a blocked event loop', () => {
+        create({ canWaitForVirtualDisplay: () => true });
+        ws.open();
+        mock.timers.tick(10400);
+        deepStrictEqual(states, ['failed:no-message1']);
+        ok(ws.closed);
+    });
+
+    it('does not extend notification time without an encrypted and eligible virtual session', () => {
+        for (const held of [true, false]) {
+            create({ holdOffer: held, canWaitForVirtualDisplay: () => held });
+            ws.open();
+            mock.timers.tick(5000);
+            deepStrictEqual(states, ['failed:no-message1']);
+            strictEqual(session.stats.message1Grace, undefined);
+        }
+    });
+
+    it('cancels an extended notification wait when the user closes the window', () => {
+        create({ canWaitForVirtualDisplay: () => true });
+        ws.open();
+        mock.timers.tick(5500);
+        session.close();
+        mock.timers.tick(5000);
+        session.handleMessage1(message1());
+        deepStrictEqual(states, ['closed']);
+        strictEqual(offers.length, 0);
+    });
+
     it('fails on a malformed Message 1', () => {
         create();
         ws.open();
@@ -514,6 +579,135 @@ describe('High Performance session', () => {
         mock.timers.tick(5000);
         deepStrictEqual(states, ['offering','failed:no-answer']);
         strictEqual(offers.length, 2);
+    });
+
+    it('requests a single independent AVC refresh on the initial four-stripe transport', async () => {
+        const keys = await negotiate({ ...compatibleSingle, requestedStripes: 4 });
+        const refresh = sinks[0].opts.requestAvcRefresh;
+        strictEqual(refresh(), true);
+        strictEqual(refresh(), false);
+        await until(() => ws.sent.length === 1, 'the full intra-frame request');
+        const reader = await createContext(keys.video.toServer.key, keys.video.toServer.salt);
+        const plain = await reader.unprotectRtcp(ws.sent[0].subarray(1));
+        deepStrictEqual(plain, Uint8Array.of(0x80, 0xc0, 0, 1, ...u32(session._secrets.videoSsrc)));
+        strictEqual(session.stats.avcStartupRefreshes, 1);
+        mock.timers.tick(100);
+        sinks[0].opts.onFirstFrame();
+        mock.timers.tick(500);
+        strictEqual(session.state, 'streaming');
+        strictEqual(refresh(), false);
+        strictEqual(offers.length, 1);
+        strictEqual(sinks[0].held, false);
+    });
+
+    it('uses the four-stripe restart if the decoder refresh never arrives', async () => {
+        await negotiate({ ...compatibleSingle, requestedStripes: 4 });
+        const first = sinks[0];
+        first.stats = { decoder: 'WebCodecs', submitted: 3 };
+        first.awaitingAvcIdr = true;
+        strictEqual(first.opts.requestAvcRefresh(), true);
+        mock.timers.tick(250);
+        strictEqual(offers.length, 1);
+        mock.timers.tick(50);
+        await until(() => offers.length === 2, 'the four-stripe refresh timeout');
+        deepStrictEqual(await offeredVideo(offers[1]), { stripes: 4, codecs: [123] });
+        strictEqual(first.held, true);
+        strictEqual(first.opts.requestAvcRefresh(), false);
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2);
+        strictEqual(sinks[1].opts.requestAvcRefresh, undefined);
+        sinks[1].opts.onFirstPicture();
+        strictEqual(session.state, 'streaming');
+    });
+
+    it('will not request a decoder refresh with full-intra feedback disabled', async () => {
+        await negotiate({ ...compatibleSingle, requestedStripes: 4, feedback: { fullIntra: false } });
+        strictEqual(sinks[0].opts.requestAvcRefresh(), false);
+        strictEqual(session._avcIdrDeadline, null);
+        strictEqual(ws.sent.length, 0);
+    });
+
+    it('restarts a primed AVC decoder at four stripes, without switching the layout', async () => {
+        await negotiate({ ...compatibleSingle, requestedStripes: 4 });
+        sinks[0].stats = { decoder: 'WebCodecs', submitted: 4 };
+        sinks[0].opts.onError('decoder: Decoding error.');
+        sinks[0].opts.onError('late error');
+        await until(() => offers.length === 2, 'the fresh four-stripe offer');
+        deepStrictEqual(await offeredVideo(offers[1]), { stripes: 4, codecs: [123] });
+        notDeepStrictEqual(keysFromOffer(offers[1]), keysFromOffer(offers[0]));
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2, 'the new four-stripe sink');
+        sinks[0].opts.onFirstFrame();
+        strictEqual(session.state, 'waiting');
+        sinks[1].opts.onFirstPicture();
+        mock.timers.tick(500);
+        strictEqual(session.state, 'streaming');
+        ok(sinks[0].closed && !sinks[1].closed);
+        strictEqual(offers.length, 2);
+        strictEqual(session._ws, ws);
+    });
+
+    for (const failure of ['no answer', 'decoder error']) {
+        it('retains a single compatibility attempt after a four-stripe restart with ' + failure, async () => {
+            await negotiate({ ...compatibleSingle, requestedStripes: 4 });
+            sinks[0].stats = { decoder: 'WebCodecs', submitted: 1 };
+            sinks[0].opts.onError('decoder failed');
+            await until(() => offers.length === 2, 'the four-stripe decoder restart');
+            if (failure === 'decoder error') {
+                session.handleAnswer(await answer());
+                await until(() => sinks.length === 2, 'the replacement sink');
+                sinks[1].stats = { decoder: 'WebCodecs', submitted: 1 };
+                sinks[1].opts.onError('decoder failed');
+            } else mock.timers.tick(5000);
+            await until(() => offers.length === 3, 'the compatibility attempt');
+            deepStrictEqual(await offeredVideo(offers[2]), { stripes: 1, codecs: [123] });
+            session.handleAnswer(await singleAnswer());
+            const count = failure === 'decoder error' ? 3 : 2;
+            await until(() => sinks.length === count, 'the single-stripe sink');
+            sinks.at(-1).opts.onError('permanent failure');
+            mock.timers.tick(5000);
+            strictEqual(offers.length, 3);
+            strictEqual(session.state, 'failed');
+            ok(ws.closed && sinks.every(s => s.closed));
+        });
+    }
+
+    it('commits the replacement before retrying a synchronous decoder failure in native activation', async () => {
+        await negotiate({ ...compatibleSingle, requestedStripes: 4 });
+        sinks[0].stats = { decoder: 'WebCodecs', submitted: 4 };
+        let pending = false, released = 0;
+        session._nativeMedia = {
+            releaseShared() { released++; },
+            async prepare() { pending = true; },
+            abandon() { pending = false; },
+            activate() {
+                ok(pending);
+                pending = false;
+                if (sinks.length === 2) sinks[1].opts.onError('early picture error');
+            },
+        };
+        sinks[0].opts.onError('decoder failed');
+        await until(() => offers.length === 2, 'the decoder restart');
+        session.handleAnswer(await answer());
+        await until(() => offers.length === 3, 'the single-stripe offer');
+        deepStrictEqual(await offeredVideo(offers[2]), { stripes: 1, codecs: [123] });
+        ok(pending);
+        session.handleAnswer(await singleAnswer());
+        await until(() => sinks.length === 3 && !pending, 'the committed fallback');
+        sinks[2].opts.onFirstPicture();
+        strictEqual(session.state, 'streaming');
+        ok(sinks[0].closed && sinks[1].closed && !sinks[2].closed);
+        strictEqual(released, 0);
+        session.close();
+        strictEqual(released, 1);
+    });
+
+    it('does not restart an unprimed four-stripe decoder', async () => {
+        await negotiate({ ...compatibleSingle, requestedStripes: 4 });
+        sinks[0].stats = { decoder: 'WebCodecs', submitted: 0 };
+        sinks[0].opts.onError('unsupported configuration');
+        await until(() => offers.length === 2, 'the compatibility attempt');
+        deepStrictEqual(await offeredVideo(offers[1]), { stripes: 1, codecs: [123] });
     });
 
     it('keeps diagnostics independent by stripe even when network feedback is off', async () => {
@@ -583,6 +777,133 @@ describe('High Performance session', () => {
         strictEqual(session.stats.codecFallback.reason, 'no-answer');
     });
 
+    it('primes once after encryption while the Mac provisions the display and never offers early', async () => {
+        const calls = [];
+        let ready;
+        create({ holdOffer: true, prepareHevc: (stripes, initial) => {
+            calls.push([stripes, initial]);
+            return new Promise(resolve => { ready = resolve; });
+        } });
+        ws.open();
+        deepStrictEqual(calls, []);
+        session.releaseOffer();
+        deepStrictEqual(calls, [[4, true]]);
+        strictEqual(session._secrets == null, true);
+        strictEqual(ws.sent.length, 0);
+        strictEqual(offers.length, 0);
+        session.handleMessage1(message1());
+        await settle();
+        strictEqual(offers.length, 0);
+        ready({ close() {} });
+        await until(() => offers.length === 1);
+        deepStrictEqual(calls, [[4, true]]);
+    });
+
+    it('closes a late warmup after cancellation and skips it entirely for H.264', async () => {
+        let finish, closed = 0, calls = 0;
+        const prepareHevc = () => {
+            calls++;
+            return new Promise(resolve => { finish = resolve; });
+        };
+        create({ prepareHevc });
+        ws.open();
+        session.close();
+        finish({close: () => closed++});
+        await until(() => closed === 1);
+        create({prepareHevc, videoCodecs: ['h264']});
+        ws.open();
+        session.handleMessage1(message1());
+        await until(() => offers.length === 1);
+        strictEqual(calls, 1);
+        strictEqual(closed, 1);
+    });
+
+    it('marks a cold start when Message1 came first and tolerates failed speculative warmup', async () => {
+        const calls = [];
+        const prepareHevc = async (stripes, initial) => {
+            calls.push([stripes, initial]);
+            if (calls.length === 2) throw new Error('cold device');
+            return null;
+        };
+        create({prepareHevc});
+        session.handleMessage1(message1());
+        ws.open();
+        await until(() => offers.length === 1);
+        session.close();
+        create({prepareHevc});
+        ws.open();
+        await settle();
+        strictEqual(offers.length, 0);
+        session.handleMessage1(message1());
+        await until(() => offers.length === 1);
+        deepStrictEqual(calls, [[4, true], [4, true]]);
+    });
+
+    it('prepares optional AVC after encryption and retries the same four stripes on a presenter fault', async () => {
+        let prepared = 0;
+        const socket = {close(){}};
+        create({holdOffer:true, videoCodecs:['h264'], allowStripeFallback:true, prepareAvc: async (stripes,initial) => {
+            prepared++;
+            deepStrictEqual([stripes,initial],[4,true]);
+            return socket;
+        }});
+        ws.open();
+        strictEqual(prepared,0);
+        session.releaseOffer();
+        strictEqual(prepared,1);
+        session.handleMessage1(message1());
+        await until(() => offers.length === 1);
+        session.handleAnswer(await answer());
+        await until(() => session.state === 'waiting');
+        strictEqual(sinks[0].opts.preparedNative,socket);
+        sinks[0].opts.onError('unsupported color','presentation');
+        await until(() => offers.length === 2);
+        deepStrictEqual(await offeredVideo(offers[1]),{stripes:4,codecs:[123]});
+        strictEqual(session.stats.presentationFallback.to,'WebCodecs');
+        strictEqual(session.stats.codecFallback,undefined);
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2);
+        strictEqual(sinks[1].opts.preparedNative == null,true);
+        sinks[1].opts.onFirstPicture();
+        strictEqual(prepared,1);
+        strictEqual(session.state,'streaming');
+    });
+
+    it('keeps the explicit AVC format and lifetime on a live GPU failure', async () => {
+        let calls = 0;
+        await negotiate({videoCodecs:['h264'], allowStripeFallback:true,prepareAvc:async () => {
+            calls++;
+            return {close(){}};
+        }});
+        sinks[0].opts.onFirstFrame();
+        sinks[0].opts.onError('native output lost','presentation');
+        await until(() => offers.length === 2);
+        deepStrictEqual(await offeredVideo(offers[1]),{stripes:4,codecs:[123]});
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2);
+        sinks[1].opts.onFirstPicture();
+        strictEqual(calls,1);
+        strictEqual(session.stats.presentationFallback.to,'WebCodecs');
+        strictEqual(session.state,'streaming');
+        strictEqual(session.reoffering(),false);
+    });
+
+    it('does not probe AVC for one stripe, HEVC, or on an unrequested second chance', async () => {
+        let calls = 0;
+        const prepareAvc = async () => { calls++; throw Error('driver unavailable'); };
+        await negotiate({...compatibleSingle,prepareAvc}, singleAnswer);
+        strictEqual(calls,0);
+        session.close();
+        await negotiate({prepareAvc});
+        strictEqual(calls,0);
+        session.close();
+        await negotiate({videoCodecs:['h264'],allowStripeFallback:true,prepareAvc});
+        strictEqual(calls,1);
+        strictEqual(sinks[0].opts.preparedNative == null,true);
+        sinks[0].opts.onFirstFrame();
+        strictEqual(session.state,'streaming');
+    });
+
     it('releases a prepared HEVC socket when negotiation ends before the answer', async () => {
         let closed = 0;
         const prepared = [];
@@ -625,6 +946,160 @@ describe('High Performance session', () => {
         deepStrictEqual(await offeredVideo(offers[2]), {stripes:1, codecs:[123]});
         strictEqual(session.stats.codecFallback.reason, 'decoder');
         strictEqual(ws.closed, false);
+    });
+
+    it('keeps the GPU codec under proven queue pressure without extending the recovery cap', async () => {
+        await negotiate({ autoHevcFallback: true });
+        sinks[0].opts.onFirstFrame();
+        for (const i of [0, 1, 2]) {
+            sinks[i].opts.onError('compressed queue expired', 'gpu-pressure');
+            await until(() => offers.length === i + 2);
+            deepStrictEqual(await offeredVideo(offers[i + 1]), { stripes: 4, codecs: [100] });
+            strictEqual(session.stats.codecFallback, undefined);
+            strictEqual(session.stats.presentationFallback, undefined);
+            session.handleAnswer(await answer());
+            await until(() => sinks.length === i + 2);
+            sinks[i + 1].opts.onFirstPicture();
+        }
+        sinks[3].opts.onError('compressed queue expired', 'gpu-pressure');
+        strictEqual(session.stats.codecFallback, undefined);
+        strictEqual(session.state, 'failed');
+        strictEqual(offers.length, 4);
+    });
+
+    it('still falls back on a silent stall after a successful GPU pressure retry', async () => {
+        await negotiate({ autoHevcFallback: true });
+        sinks[0].opts.onFirstFrame();
+        sinks[0].opts.onError('compressed queue expired', 'gpu-pressure');
+        await until(() => offers.length === 2);
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2);
+        sinks[1].opts.onFirstPicture();
+        sinks[1].opts.onError('no more decoded pictures', 'stalled');
+        await until(() => offers.length === 3);
+        deepStrictEqual(await offeredVideo(offers[2]), { stripes: 1, codecs: [123] });
+        strictEqual(session.stats.codecFallback.reason, 'stalled');
+        session.handleAnswer(await singleAnswer());
+        await until(() => sinks.length === 3);
+        sinks[2].opts.onFirstPicture();
+        strictEqual(session.state, 'streaming');
+    });
+
+    async function nativeDesktop(t, options = {}) {
+        const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+        const location = new URL('http://127.0.0.1:4321/studio/ard.html');
+        Object.defineProperty(globalThis, 'window', { configurable: true, value: { ipc: {}, location } });
+        t.after(() => original ? Object.defineProperty(globalThis, 'window', original) : delete globalThis.window);
+        create({ mediaUrl: 'ws://127.0.0.1:4321/studio/media', ...options });
+        ws.open();
+        session.handleMessage1(message1());
+        await acknowledgeBridge(ws, 1);
+        sinks[0].opts.onFirstFrame();
+        strictEqual(session.state, 'streaming');
+    }
+
+    async function acknowledgeBridge(socket, count) {
+        await until(() => socket.sent.some(m => m[0] === 3), 'fresh relay configuration');
+        socket.onmessage({ data: Uint8Array.of(4, ...u32(1)).buffer });
+        await until(() => offers.length === count, 'fresh media offer');
+        session.handleAnswer(await answer());
+        await until(() => socket.sent.some(m => m[0] === 6), 'replacement relay commit');
+    }
+
+    it('reopens a broken native relay with fresh keys and waits for the whole picture', async t => {
+        await nativeDesktop(t);
+        const stale = ws.onclose;
+        mock.timers.tick(2500);
+        ws.onclose({ code: 1006 });
+        const fresh = FakeWebSocket.last;
+        strictEqual(fresh === ws, false);
+        strictEqual(fresh.protocol, 'ard-media-native-v2');
+        strictEqual(fresh.url, ws.url);
+        strictEqual(sinks[0].held, true);
+        strictEqual(session.reoffering(), true);
+        strictEqual(session.stats.relayRestarts, 1);
+        session.reoffer();
+        mock.timers.tick(600); // The original socket's timer must not end the repair.
+        stale({ code: 1006 });
+        strictEqual(session.state, 'streaming');
+        fresh.open();
+        await acknowledgeBridge(fresh, 2);
+        const keySetup = socket => socket.sent.find(m => m[0] === 3).slice(5);
+        ok(keySetup(ws).some((value, i) => value !== keySetup(fresh)[i]));
+        deepStrictEqual(await offeredVideo(offers[1]), await offeredVideo(offers[0]));
+        strictEqual(sinks[0].closed, false);
+        strictEqual(sinks[1].opts.waitForFullPicture, true);
+        deepStrictEqual(resizes, [true]);
+        sinks[1].opts.onFirstPicture();
+        strictEqual(sinks[0].closed, true);
+        deepStrictEqual(resizes, [true, false]);
+        deepStrictEqual(states, ['offering', 'waiting', 'streaming']);
+        fresh.onclose({code: 1006});
+        strictEqual(session.failure, 'media-closed');
+        strictEqual(FakeWebSocket.last, fresh);
+    });
+
+    for (const code of [1000, 1002, 1008]) {
+        it(`does not reopen a native relay on a deliberate or rejected close (${code})`, async t => {
+            await nativeDesktop(t);
+            ws.onclose({ code });
+            strictEqual(session.failure, 'media-closed');
+            strictEqual(FakeWebSocket.last, ws);
+        });
+    }
+
+    it('confines native relay recovery to the same Studio session path', async t => {
+        await nativeDesktop(t, {mediaUrl:'ws://127.0.0.1:4321/other/media'});
+        ws.onclose({code:1006});
+        strictEqual(FakeWebSocket.last, ws);
+        strictEqual(session.failure, 'media-closed');
+    });
+
+    it('refuses a different media protocol when replacing the native relay', async t => {
+        await nativeDesktop(t);
+        ws.onclose({ code: 1011 });
+        const fresh = FakeWebSocket.last;
+        fresh.protocol = MEDIA_SUBPROTOCOL;
+        fresh.open();
+        strictEqual(session.failure, 'media-connect: not a media channel');
+        strictEqual(fresh.sent.length, 0);
+        strictEqual(offers.length, 1);
+    });
+
+    it('keeps unexpected closes terminal for a non-native WebSocket', async () => {
+        await negotiate();
+        sinks[0].opts.onFirstFrame();
+        ws.onclose({code: 1006});
+        strictEqual(session.failure, 'media-closed');
+        strictEqual(FakeWebSocket.last, ws);
+    });
+
+    it('ends a relay recovery that cannot open and cancels a late open', async t => {
+        await nativeDesktop(t);
+        ws.onclose({code: 1006});
+        const fresh = FakeWebSocket.last;
+        const lateOpen = fresh.onopen;
+        mock.timers.tick(3000);
+        strictEqual(session.failure, 'media-connect: timeout');
+        strictEqual(fresh.closed, true);
+        lateOpen();
+        strictEqual(fresh.sent.length, 0);
+        strictEqual(offers.length, 1);
+        deepStrictEqual(resizes, [true, false]);
+    });
+
+    it('never revives an interrupted resize or a closed client', async t => {
+        await nativeDesktop(t);
+        session.reoffer();
+        ws.onclose({code: 1006});
+        strictEqual(session.failure, 'media-closed');
+        strictEqual(FakeWebSocket.last, ws);
+        create();
+        const late = ws.onclose;
+        session.close();
+        late({code: 1006});
+        strictEqual(session.state, 'closed');
+        strictEqual(FakeWebSocket.last, ws);
     });
 
     it('abandons the rejected native media keys and commits the four-stripe replacement epoch', async t => {

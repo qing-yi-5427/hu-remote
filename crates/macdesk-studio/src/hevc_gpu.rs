@@ -1,4 +1,4 @@
-//! GPU-resident HEVC presentation for the opt-in Windows viewer.
+//! GPU-resident video presentation for the opt-in Windows viewer.
 //! The decoder worker owns its CUDA context, D3D device and swap chain.
 
 use std::{
@@ -711,9 +711,10 @@ fn atlas_limit(width: usize, rows: usize) -> usize {
 }
 
 fn initial_layers(limit: usize, stripes: usize) -> Report<usize> {
-    // Visible, assembling and one further capture. Keep the original
-    // headroom available for a burst without reserving it on every resize.
-    if limit < 2 * stripes {
+    // The viewer allows three captures of uncommitted input in addition
+    // to one active capture. Validate the full budget, allocate three at
+    // first and grow only if the last capture is actually needed.
+    if limit < 4 * stripes {
         return Err("native video surface pool too small");
     }
     Ok(limit.min(3 * stripes))
@@ -726,13 +727,14 @@ impl Atlas {
         width: usize,
         rows: usize,
         layers: usize,
+        kind: NativeFormat,
     ) -> Report<Self> {
         if layers < 2 || layers > atlas_limit(width, rows) {
             return Err("native video surface pool too small");
         }
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width as u32,
-            Height: (3 * rows) as u32,
+            Height: plane_rows(kind, rows) as u32,
             MipLevels: 1,
             ArraySize: layers as u32,
             Format: DXGI_FORMAT_R8_UNORM,
@@ -893,7 +895,42 @@ fn select_stripes(
     Ok(next)
 }
 
+fn plane_rows(kind: NativeFormat, rows: usize) -> usize {
+    match kind {
+        NativeFormat::Hevc444 => 3 * rows,
+        NativeFormat::Avc420 => 3 * rows / 2,
+    }
+}
+
+fn surface_regions(
+    kind: NativeFormat,
+    geometry: Geometry,
+) -> impl Iterator<Item = (usize, usize, usize)> {
+    let rows = usize::from(geometry.height);
+    let coded = geometry.coded_height as usize;
+    let top = geometry.top;
+    let nv12 = kind == NativeFormat::Avc420;
+    let full = top == 0 && rows == coded;
+    let planes = if full {
+        1
+    } else if nv12 {
+        2
+    } else {
+        3
+    };
+    (0..planes).map(move |plane| {
+        if full {
+            (0, 0, plane_rows(kind, rows))
+        } else if nv12 && plane == 1 {
+            (coded + top / 2, rows, rows / 2)
+        } else {
+            (plane * coded + top, plane * rows, rows)
+        }
+    })
+}
+
 pub(super) struct Presenter {
+    kind: NativeFormat,
     window: Arc<WindowSurface>,
     generation: u64,
     peer: PresentationPeer,
@@ -925,6 +962,7 @@ impl Presenter {
         trace: &mut ColdTrace,
     ) -> Report<Self> {
         let GpuTarget {
+            kind,
             window,
             peer,
             width,
@@ -960,11 +998,12 @@ impl Presenter {
         // advertising ready. A short edge stripe can still arrive first.
         let capacity = usize::from(height).div_ceil(stripes).next_multiple_of(64);
         let layers = initial_layers(atlas_limit(usize::from(width), capacity), stripes)?;
-        let atlas = Atlas::new(&device, &api, usize::from(width), capacity, layers)?;
+        let atlas = Atlas::new(&device, &api, usize::from(width), capacity, layers, kind)?;
         trace.point("atlas-register");
         atlas.warm(driver, &api)?;
         trace.point("interop-warm");
         Ok(Self {
+            kind,
             window,
             generation,
             peer,
@@ -1156,7 +1195,7 @@ impl Presenter {
                 .context
                 .GetDevice()
                 .map_err(|_| "native video device")?;
-            let next = Atlas::new(&device, &self.api, width, old.rows, limit)?;
+            let next = Atlas::new(&device, &self.api, width, old.rows, limit, self.kind)?;
             for index in 0..old.layers as u32 {
                 self.context.CopySubresourceRegion(
                     &next.texture,
@@ -1185,7 +1224,6 @@ impl Presenter {
     ) -> Report<()> {
         let atlas = &self.atlas;
         let width = usize::from(self.width);
-        let rows = usize::from(geometry.height);
         // SAFETY: The valid decoder surface is mapped through the same
         // CUDA context. A registered texture is CUDA-owned until unmap.
         unsafe {
@@ -1213,26 +1251,26 @@ impl Presenter {
                     return Err("NVDEC rejected or concealed a native video picture");
                 }
                 atlas.with_array(&self.api, layer, perf, |array, perf| {
-                    let full_height = geometry.top == 0 && rows == geometry.coded_height as usize;
-                    let planes = if full_height { 1 } else { 3 };
-                    for plane in 0..planes {
+                    // A cropped NV12 picture has a half-height interleaved UV
+                    // plane. A full coded raster needs just one device copy.
+                    for (src_y, dst_y, count) in surface_regions(self.kind, geometry) {
                         let copy = CUDA_MEMCPY2D_st {
                             srcXInBytes: geometry.left,
-                            srcY: plane * geometry.coded_height as usize + geometry.top,
+                            srcY: src_y,
                             srcMemoryType: CUmemorytype::CU_MEMORYTYPE_DEVICE,
                             srcHost: ptr::null(),
                             srcDevice: device,
                             srcArray: ptr::null_mut(),
                             srcPitch: pitch as usize,
                             dstXInBytes: 0,
-                            dstY: plane * rows,
+                            dstY: dst_y,
                             dstMemoryType: CUmemorytype::CU_MEMORYTYPE_ARRAY,
                             dstHost: ptr::null_mut(),
                             dstDevice: 0,
                             dstArray: array,
                             dstPitch: 0,
                             WidthInBytes: width,
-                            Height: if full_height { 3 * rows } else { rows },
+                            Height: count,
                         };
                         check(
                             perf.time(Phase::CudaCopy2d, || (driver.copy_2d)(&copy)),
@@ -1266,6 +1304,9 @@ impl Presenter {
             self.wide_white.is_some() as u32,
             self.wide_white.unwrap_or(1.0).to_bits(),
         ]);
+        if self.kind == NativeFormat::Avc420 {
+            constants[7] = self.width.into();
+        }
         for (index, frame) in active.iter().enumerate() {
             if let Some(frame) = frame {
                 constants[8 + index] = frame.layer as u32;
@@ -1700,9 +1741,69 @@ mod tests {
         assert_eq!(limit, 20);
         assert_eq!(initial_layers(limit, 4), Ok(12));
         assert_eq!(initial_layers(24, 1), Ok(3));
-        assert_eq!(initial_layers(9, 4), Ok(9));
-        assert!(initial_layers(7, 4).is_err());
+        assert_eq!(initial_layers(16, 4), Ok(12));
+        assert!(initial_layers(15, 4).is_err());
+        for stripes in 1..=MAX_STRIPES {
+            let rows = (MAX_HEIGHT as usize).div_ceil(stripes).next_multiple_of(64);
+            let limit = atlas_limit(MAX_WIDTH as usize, rows);
+            assert!(initial_layers(limit, stripes).is_ok(), "stripes={stripes}");
+        }
         assert_eq!(atlas_limit(1280, 192), MAX_LAYERS);
+    }
+
+    #[test]
+    fn presentation_transfers_only_the_selected_decoder_planes() {
+        let raster = Geometry {
+            coded_width: 3840,
+            coded_height: 544,
+            left: 0,
+            top: 0,
+            width: 3840,
+            height: 544,
+        };
+        let crop = Geometry {
+            top: 2,
+            height: 528,
+            ..raster
+        };
+        let copies = |kind, geometry| surface_regions(kind, geometry).collect::<Vec<_>>();
+        assert_eq!(copies(NativeFormat::Hevc444, raster), [(0, 0, 1632)]);
+        assert_eq!(copies(NativeFormat::Avc420, raster), [(0, 0, 816)]);
+        assert_eq!(
+            copies(NativeFormat::Hevc444, crop),
+            [(2, 0, 528), (546, 528, 528), (1090, 1056, 528)]
+        );
+        assert_eq!(
+            copies(NativeFormat::Avc420, crop),
+            [(2, 0, 528), (545, 528, 264)]
+        );
+    }
+
+    #[test]
+    fn nv12_copy_stays_inside_both_surfaces_for_even_conformance_crops() {
+        for (coded, top, height) in [
+            (16, 0, 2),
+            (544, 16, 528),
+            (544, 0, 528),
+            (544, 0, 544),
+            (2304, 2, 2302),
+        ] {
+            let geometry = Geometry {
+                coded_width: 3840,
+                coded_height: coded as u32,
+                left: 0,
+                top,
+                width: 3840,
+                height: height as u16,
+            };
+            let mut written = 0;
+            for (src, dst, rows) in surface_regions(NativeFormat::Avc420, geometry) {
+                assert!(src + rows <= coded * 3 / 2);
+                assert_eq!(dst, written);
+                written += rows;
+            }
+            assert_eq!(written, height * 3 / 2);
+        }
     }
 
     #[test]
@@ -1851,8 +1952,8 @@ mod tests {
                 &context,
                 &buffer,
                 &constants,
-                &view.unwrap(),
-                &target_view.unwrap(),
+                view.as_ref().unwrap(),
+                target_view.as_ref().unwrap(),
             );
             context.OMSetRenderTargets(None, None);
             let staging = staging.unwrap();
@@ -1879,6 +1980,70 @@ mod tests {
                     (actual - expected).abs() < 0.003,
                     "{actual} versus {expected}"
                 );
+            }
+
+            // The same four-by-three texture can hold two rows of NV12
+            // luma and one interleaved chroma row. A constant Y and Cb
+            // isolate the horizontal Cr interpolation and both borders.
+            let nv12 = [128_u8, 128, 128, 128, 128, 128, 128, 128, 128, 192, 128, 64];
+            context.UpdateSubresource(
+                source.as_ref().unwrap(),
+                0,
+                None,
+                nv12.as_ptr().cast(),
+                4,
+                12,
+            );
+            let constants = [
+                2,
+                1,
+                1,
+                1,
+                13,
+                0,
+                1_f32.to_bits(),
+                4,
+                0,
+                0,
+                0,
+                0,
+                2,
+                0,
+                0,
+                0,
+            ];
+            draw_picture(
+                &context,
+                &buffer,
+                &constants,
+                view.as_ref().unwrap(),
+                target_view.as_ref().unwrap(),
+            );
+            context.OMSetRenderTargets(None, None);
+            context.CopyResource(&staging, target.as_ref().unwrap());
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .unwrap();
+            assert!(mapped.RowPitch >= 32 && !mapped.pData.is_null());
+            let pixels: Vec<_> = slice::from_raw_parts(mapped.pData.cast::<u16>(), 16)
+                .iter()
+                .map(|&value| half(value))
+                .collect();
+            context.Unmap(&staging, 0);
+            for (pixel, cr) in pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip([64_f32, 38., -38., -64.])
+            {
+                let red = (128. + 1.5748 * cr) / 255.;
+                let green = (128. - 0.468124 * cr) / 255.;
+                for (actual, expected) in pixel.iter().zip([red, green, 128. / 255., 1.]) {
+                    assert!(
+                        (actual - expected).abs() < 0.002,
+                        "{actual} versus {expected}"
+                    );
+                }
             }
         }
     }

@@ -139,6 +139,8 @@ body:not(.deskShowControls) #noVNC_control_bar_anchor {visibility:hidden}
 @media(max-width:565px){#deskTools{right:6px}.deskCaption{margin-left:0}#deskBar .deskCaption button{width:34px}}
 .deskViewer body {background:var(--base);font-family:var(--ui)}
 .deskViewer #noVNC_transition {top:38px;color:var(--text);background:var(--base);transition:none}
+/* visibility:hidden still lays out the animated spinner and both pseudo-elements. */
+:root.deskViewer:not(.noVNC_loading, .noVNC_connecting, .noVNC_disconnecting, .noVNC_reconnecting) #noVNC_transition {display:none}
 .deskViewer #noVNC_transition_text {font:600 16px var(--ui);text-shadow:none}
 .deskViewer #noVNC_connect_dlg {transition:none;padding:24px 32px;background:var(--surface);border:1px solid var(--stroke);border-radius:8px;box-shadow:var(--shadow)}
 .deskViewer #noVNC_connect_dlg .noVNC_logo {font:600 25px var(--ui);color:var(--text);text-shadow:none;letter-spacing:0}

@@ -15,6 +15,7 @@ pub(crate) const READY: u8 = 4;
 pub(crate) const BATCH: u8 = 5;
 pub(crate) const COMMIT: u8 = 6;
 pub(crate) const FEEDBACK: u8 = 7;
+pub(crate) const PICTURE_ACKS: u8 = 8;
 const CONFIG_BYTES: usize = 5 + 4 * MASTER_BYTES;
 // The largest compound report is 116 bytes (four video sources and SDES).
 const MAX_REPORT: usize = 116;
@@ -24,6 +25,35 @@ const TAG: usize = 10;
 const MASTER_BYTES: usize = 46;
 const REPLAY: u64 = 128;
 const MAX_SOURCES: usize = 64;
+
+// Each entry is a complete, unchanged FEEDBACK command. Only picture
+// acknowledgements produced synchronously by one input batch may share a
+// WebSocket write. Validate the envelope before advancing any SRTCP index.
+pub(crate) fn feedback_records(message: &[u8]) -> Option<std::slice::ChunksExact<'_, u8>> {
+    const ENTRY: usize = 6 + 16;
+    let (bytes, size) = match message.split_first()? {
+        (&FEEDBACK, _) => (message, message.len()),
+        (&PICTURE_ACKS, bytes) => {
+            let (records, remainder) = bytes.as_chunks::<ENTRY>();
+            if !(2..=8).contains(&records.len()) || !remainder.is_empty() {
+                return None;
+            }
+            for r in records {
+                if r[0] != FEEDBACK
+                    || r[1..5] != bytes[1..5]
+                    || r[5] != 1
+                    || r[6..10] != [0x80, 204, 0, 3]
+                    || r[14..18] != [0, 0, 0, 5]
+                {
+                    return None;
+                }
+            }
+            (bytes, ENTRY)
+        }
+        _ => return None,
+    };
+    Some(bytes.chunks_exact(size))
+}
 
 #[derive(Default)]
 pub(crate) struct MediaReceiver {
@@ -446,6 +476,61 @@ mod tests {
         assert_eq!(receiver.open(&metadata, &mut body), Some(16));
         assert_eq!(&body[8..16], &[2, 4, 6, 8, 10, 12, 14, 16]);
         assert_eq!(receiver.open(&metadata, &mut hex(encoded)), None);
+    }
+
+    #[test]
+    fn picture_reports_preserve_datagrams_and_cipher_indices() {
+        fn active() -> MediaReceiver {
+            let mut state = MediaReceiver::default();
+            let mut config = [0; CONFIG_BYTES];
+            config[..5].copy_from_slice(&[CONFIGURE, 0, 0, 0, 1]);
+            config[143..].copy_from_slice(&master());
+            assert_eq!(state.configure(&config), Some(1));
+            assert!(state.commit(&[COMMIT, 0, 0, 0, 1]));
+            state
+        }
+        let mut single = active();
+        let mut grouped = active();
+        let mut packet = vec![PICTURE_ACKS];
+        let mut expected = Vec::new();
+        for don in [65534u32, 65535, 0, 1, 2, 3, 4, 5] {
+            let mut report = vec![FEEDBACK, 0, 0, 0, 1, 1];
+            report.extend(hex("80cc00030000005b00000005"));
+            report.extend(don.to_be_bytes());
+            let mut out = [0; FEEDBACK_CAPACITY];
+            let (channel, n) = single.feedback(&report, &mut out).unwrap();
+            assert_eq!(channel, 1);
+            expected.push(out[..n].to_vec());
+            packet.extend(report);
+        }
+        let records = feedback_records(&packet).unwrap();
+        assert_eq!(records.len(), expected.len());
+        for (report, datagram) in records.zip(expected) {
+            let mut out = [0; FEEDBACK_CAPACITY];
+            let (channel, n) = grouped.feedback(report, &mut out).unwrap();
+            assert_eq!(channel, 1);
+            assert_eq!(&out[..n], datagram);
+        }
+    }
+
+    #[test]
+    fn malformed_or_mixed_picture_reports_do_not_reach_the_cipher() {
+        let entry = hex("07000000010180cc00030000005b0000000500000001");
+        assert_eq!(feedback_records(&entry).unwrap().next(), Some(&entry[..]));
+        let mut batch = vec![PICTURE_ACKS];
+        for i in 1..=9 {
+            batch.extend(&entry);
+            assert_eq!(feedback_records(&batch).is_some(), (2..=8).contains(&i));
+        }
+        batch.truncate(45);
+        for offset in [0, 4, 5, 6, 7, 9, 17] {
+            let mut bad = batch.clone();
+            bad[23 + offset] ^= 1;
+            assert!(feedback_records(&bad).is_none());
+        }
+        assert!(feedback_records(&batch[..44]).is_none());
+        assert!(feedback_records(&[]).is_none());
+        assert!(feedback_records(&[PICTURE_ACKS]).is_none());
     }
 
     #[test]
