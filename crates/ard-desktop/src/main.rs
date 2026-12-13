@@ -693,7 +693,8 @@ impl App {
         let Some((launcher, fullscreen)) = self.launcher_restore.take() else {
             return;
         };
-        self.placement.leave_original();
+        self.placement
+            .leave_original(self.hwnd, self.mode.mini || self.mode.fullscreen);
         if self.mode.fullscreen {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         }
@@ -718,7 +719,7 @@ impl App {
     fn mark_original_window(&mut self, ctx: &egui::Context) {
         let normal = self
             .fullscreen_restore
-            .unwrap_or_else(|| self.placement.snapshot(ctx));
+            .unwrap_or_else(|| self.placement.snapshot(ctx, self.hwnd));
         self.launcher_restore = Some((normal, self.mode.fullscreen));
         let machine = if self.hwnd == 0 || self.qa_window_override() {
             None
@@ -727,7 +728,7 @@ impl App {
                 .as_ref()
                 .and_then(|plan| MachineKey::new(&plan.main.host, plan.main.port))
         };
-        self.placement.enter_original(machine);
+        self.placement.enter_original(machine, self.hwnd, HOME_MIN);
         ctx.request_repaint();
     }
 
@@ -747,7 +748,7 @@ impl App {
         if enable {
             let restore = self
                 .mini_restore
-                .unwrap_or_else(|| self.placement.snapshot(ctx));
+                .unwrap_or_else(|| self.placement.snapshot(ctx, self.hwnd));
             if self.mode.mini {
                 self.set_mini(ctx, false);
             }
@@ -773,7 +774,7 @@ impl App {
         if enable {
             let restore = self
                 .fullscreen_restore
-                .unwrap_or_else(|| self.placement.snapshot(ctx));
+                .unwrap_or_else(|| self.placement.snapshot(ctx, self.hwnd));
             self.set_fullscreen(ctx, false);
             self.mini_restore = Some(restore);
             ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
@@ -1194,12 +1195,8 @@ impl eframe::App for App {
                 self.choose_language(ctx, language);
             }
         }
-        self.placement.observe(
-            ctx,
-            self.hwnd,
-            self.mode.fullscreen || self.mode.mini,
-            HOME_MIN,
-        );
+        self.placement
+            .observe(ctx, self.hwnd, self.mode.fullscreen || self.mode.mini);
         if ctx.input(|input| input.viewport().close_requested()) {
             self.close_after_save |= self.profile_save.is_some();
             let result = self.flush_preferences();
@@ -1269,7 +1266,8 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        self.placement.leave_original();
+        self.placement
+            .leave_original(self.hwnd, self.mode.mini || self.mode.fullscreen);
         if let Some(viewer) = &mut self.viewer {
             viewer.stop();
         }

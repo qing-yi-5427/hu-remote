@@ -1,0 +1,572 @@
+use super::{MachineKey, WindowSize};
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, POINT, RECT},
+    Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+        MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
+    },
+    UI::{
+        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+        WindowsAndMessaging::{
+            GetClientRect, GetSystemMetrics, GetWindowRect, IsIconic, IsZoomed, SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN,
+        },
+    },
+};
+
+/// Client size and outer origin in physical pixels at the recorded DPI.
+/// The offset is relative to the display's work area, not the desktop origin.
+/// Rounding through whole DIPs would move an odd-sized window at 125/150%.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placement {
+    display: String,
+    work: [u32; 2],
+    desktop: [u32; 2],
+    dpi: u32,
+    offset: [i32; 2],
+    client: [u32; 2],
+    maximized: bool,
+}
+
+impl Placement {
+    pub(super) fn valid(&self) -> bool {
+        !self.display.is_empty()
+            && self.display.len() <= 96
+            && (48..=960).contains(&self.dpi)
+            && self.offset.iter().all(|x| x.unsigned_abs() <= 131072)
+            && self.client.iter().all(|n| (1..=65535).contains(n))
+    }
+
+    fn read(hwnd: HWND, previous: Option<&Self>) -> Option<Self> {
+        // SAFETY: these APIs query the viewer's HWND and write only to local
+        // rectangles. A destroyed or minimized window has no usable geometry.
+        if hwnd.is_null() || unsafe { IsIconic(hwnd) } != 0 {
+            return None;
+        }
+        let screen =
+            Display::from_monitor(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })?;
+        if unsafe { IsZoomed(hwnd) } != 0 {
+            // Never use the maximized rectangle as the restore rectangle.
+            let mut placed = previous?.clone();
+            placed.maximized = true;
+            placed.display = screen.name;
+            return Some(placed);
+        }
+        let (mut outer, mut client) = (RECT::default(), RECT::default());
+        if unsafe { GetWindowRect(hwnd, &mut outer) } == 0
+            || unsafe { GetClientRect(hwnd, &mut client) } == 0
+        {
+            return None;
+        }
+        let placed = screen.placement(
+            [outer.left, outer.top],
+            [
+                client.right.try_into().ok()?,
+                client.bottom.try_into().ok()?,
+            ],
+            false,
+        );
+        placed.valid().then_some(placed)
+    }
+}
+
+#[derive(Debug)]
+pub struct Display {
+    name: String,
+    origin: [i32; 2],
+    area: [u32; 2],
+    // The window and its title bar can be on different monitors.
+    other_work_areas: Vec<[i32; 4]>,
+    desktop: [u32; 2],
+    dpi: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Geometry {
+    pub position: Option<[i32; 2]>,
+    pub client: [u32; 2],
+    pub maximized: bool,
+}
+
+impl Display {
+    fn from_monitor(monitor: HMONITOR) -> Option<Self> {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: MONITORINFO is the first field of the extended structure.
+        if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } == 0 {
+            return None;
+        }
+        let work = info.monitorInfo.rcWork;
+        let (mut dpi, mut y) = (0, 0);
+        // SAFETY: monitor came from Windows. Both outputs are writable.
+        if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y) } < 0 || dpi == 0
+        {
+            dpi = 96;
+        }
+        let n = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        Some(Self {
+            name: String::from_utf16_lossy(&info.szDevice[..n]),
+            // SAFETY: these system metrics take no pointers.
+            desktop: unsafe {
+                [
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN) as u32,
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN) as u32,
+                ]
+            },
+            origin: [work.left, work.top],
+            other_work_areas: Vec::new(),
+            area: [
+                (work.right - work.left).try_into().ok()?,
+                (work.bottom - work.top).try_into().ok()?,
+            ],
+            dpi,
+        })
+    }
+
+    /// Falling back to the launcher's monitor (or the primary display for
+    /// Studio) keeps the title bar reachable after undocking.
+    pub fn target(saved: Option<&Placement>, hwnd: isize) -> Self {
+        unsafe extern "system" fn visit(
+            monitor: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            data: LPARAM,
+        ) -> i32 {
+            // SAFETY: EnumDisplayMonitors calls us synchronously on this thread.
+            let screens = unsafe { &mut *(data as *mut Vec<Display>) };
+            if let Some(screen) = Display::from_monitor(monitor) {
+                screens.push(screen);
+            }
+            1
+        }
+        if let Some(saved) = saved {
+            let mut screens = Vec::<Self>::new();
+            // SAFETY: the vector lives through the enumeration, with no other borrows.
+            unsafe {
+                EnumDisplayMonitors(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    Some(visit),
+                    std::ptr::from_mut(&mut screens) as LPARAM,
+                );
+            }
+            if let Some(index) = screens.iter().position(|s| s.name == saved.display) {
+                let mut target = screens.swap_remove(index);
+                target.other_work_areas = screens.iter().map(Self::bounds).collect();
+                return target;
+            }
+        }
+        // SAFETY: querying a monitor does not retain the HWND.
+        let monitor = unsafe {
+            if hwnd == 0 {
+                MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+            } else {
+                MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST)
+            }
+        };
+        Self::from_monitor(monitor).unwrap_or(Self {
+            name: String::new(),
+            origin: [0, 0],
+            area: [16384, 16384],
+            other_work_areas: Vec::new(),
+            desktop: [16384, 16384],
+            dpi: 96,
+        })
+    }
+
+    fn placement(self, [left, top]: [i32; 2], client: [u32; 2], maximized: bool) -> Placement {
+        Placement {
+            display: self.name,
+            work: self.area,
+            desktop: self.desktop,
+            dpi: self.dpi,
+            offset: [left - self.origin[0], top - self.origin[1]],
+            client,
+            maximized,
+        }
+    }
+
+    fn bounds(&self) -> [i32; 4] {
+        let [x, y] = self.origin;
+        [x, y, x + self.area[0] as i32, y + self.area[1] as i32]
+    }
+
+    fn title_visible(&self, saved: &Placement) -> bool {
+        let px = |dip: i32| (f64::from(dip) * self.scale()).round() as i32;
+        let x = self.origin[0] + saved.offset[0];
+        let y = self.origin[1] + saved.offset[1];
+        let end = x + saved.client[0] as i32;
+        std::iter::once(self.bounds())
+            .chain(self.other_work_areas.iter().copied())
+            .any(|[left, top, right, bottom]| {
+                end.min(right) - x.max(left) >= px(120) && y >= top - px(12) && y <= bottom - px(32)
+            })
+    }
+
+    pub fn scale(&self) -> f64 {
+        f64::from(self.dpi) / 96.0
+    }
+
+    /// Use the actual current display scale, including when opening on a
+    /// different monitor from the launcher. Fixed content pixels never shrink.
+    pub fn geometry(
+        &self,
+        saved: Option<&Placement>,
+        default: WindowSize,
+        minimum: WindowSize,
+        fixed: Option<[u32; 2]>,
+    ) -> Geometry {
+        let logical = |n| (f64::from(n) * self.scale()).round() as u32;
+        let scale = saved.map_or(1.0, |s| f64::from(self.dpi) / f64::from(s.dpi));
+        let min = [logical(minimum.width), logical(minimum.height)];
+        let border = logical(12) as i32;
+        // A user can deliberately straddle two monitors or leave part of
+        // a window outside the work area. Only fit it back to one display
+        // when the layout changes or no usable title bar would be left.
+        if let Some(s) = saved
+            && s.display == self.name
+            && s.dpi == self.dpi
+            && s.work == self.area
+            && s.desktop == self.desktop
+            && fixed.is_none_or(|size| size == s.client)
+            && (0..2).all(|i| {
+                s.client[i] <= self.desktop[i] && (fixed.is_some() || s.client[i] >= min[i])
+            })
+            && self.title_visible(s)
+        {
+            return Geometry {
+                position: Some([self.origin[0] + s.offset[0], self.origin[1] + s.offset[1]]),
+                client: s.client,
+                maximized: fixed.is_none() && s.maximized,
+            };
+        }
+        let client = fixed.unwrap_or_else(|| {
+            let size = saved.map_or([logical(default.width), logical(default.height)], |s| {
+                s.client.map(|n| (f64::from(n) * scale).round() as u32)
+            });
+            [
+                size[0].min(self.area[0]).max(min[0]),
+                size[1].min(self.area[1]).max(min[1]),
+            ]
+        });
+        let position = saved.map(|s| {
+            let mut offset = s.offset.map(|v| (f64::from(v) * scale).round() as i32);
+            for i in 0..2 {
+                let space = self.area[i].saturating_sub(client[i]) as i32;
+                // Keep the small negative offsets of Windows' invisible resize
+                // borders when snapped against the left or top of a work area.
+                offset[i] = self.origin[i]
+                    + if s.display != self.name {
+                        space / 2
+                    } else if offset[i] < -border || offset[i] > space + border {
+                        offset[i].clamp(0, space)
+                    } else {
+                        offset[i]
+                    };
+            }
+            offset
+        });
+        Geometry {
+            position,
+            client,
+            maximized: fixed.is_none() && saved.is_some_and(|s| s.maximized),
+        }
+    }
+}
+
+/// Track actual normal window geometry, separate from temporary mini/fullscreen
+/// modes. Persistence is debounced during a drag and flushed on every exit.
+#[derive(Default)]
+pub struct WindowMemory {
+    key: Option<MachineKey>,
+    current: Option<Placement>,
+    baseline: Option<Placement>,
+    save_at: Option<Instant>,
+}
+
+impl WindowMemory {
+    pub fn new(key: Option<MachineKey>) -> Self {
+        let current = key.as_ref().and_then(MachineKey::load);
+        Self {
+            key,
+            baseline: current.clone(),
+            current,
+            save_at: None,
+        }
+    }
+
+    pub fn current(&self) -> Option<&Placement> {
+        self.current.as_ref()
+    }
+
+    /// The embedded viewer issues its window commands at the end of the
+    /// current frame. Establish the fitted baseline now, without ignoring
+    /// real user moves while waiting for the next frame.
+    pub fn restore_geometry(&mut self, hwnd: isize, minimum: WindowSize) -> Option<Geometry> {
+        let fallback = if self.current.is_some() {
+            minimum
+        } else {
+            self.key.as_ref()?.legacy_size()?
+        };
+        let display = Display::target(self.current(), hwnd);
+        let target = display.geometry(self.current(), fallback, minimum, None);
+        if self.current == self.baseline
+            && let Some(position) = target.position
+        {
+            self.current = Some(display.placement(position, target.client, target.maximized));
+            self.baseline = self.current.clone();
+        }
+        Some(target)
+    }
+
+    pub fn observe(&mut self, hwnd: isize) {
+        if let Some(placement) = Placement::read(hwnd as _, self.current()) {
+            self.record(placement, Instant::now());
+        }
+    }
+
+    /// A restored window may have been fitted to a temporary, smaller display.
+    /// Simply opening and closing it must not erase the user's original layout.
+    pub fn restored(&mut self, hwnd: isize) {
+        if let Some(placement) = Placement::read(hwnd as _, self.current()) {
+            if self.baseline.is_some() {
+                self.baseline = Some(placement.clone());
+            }
+            self.record(placement, Instant::now());
+        }
+    }
+
+    fn record(&mut self, placement: Placement, now: Instant) {
+        if self.current.as_ref() != Some(&placement) {
+            self.current = Some(placement);
+            self.save_at = (self.key.is_some() && self.current != self.baseline)
+                .then_some(now + Duration::from_millis(350));
+        }
+    }
+
+    pub fn settle(&mut self) -> Option<Instant> {
+        if self.save_at.is_some_and(|time| Instant::now() >= time) {
+            self.flush();
+        }
+        self.save_at
+    }
+
+    pub fn flush(&mut self) {
+        self.save_at = None;
+        if self.current != self.baseline
+            && let (Some(key), Some(current)) = (&self.key, &self.current)
+            && key.save(current).is_ok()
+        {
+            self.baseline = self.current.clone();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEFAULT: WindowSize = WindowSize {
+        width: 1120,
+        height: 720,
+    };
+    const MIN: WindowSize = WindowSize {
+        width: 440,
+        height: 320,
+    };
+
+    fn sample() -> (Display, Placement) {
+        (
+            Display {
+                name: "second".into(),
+                origin: [3840, -651],
+                area: [2160, 3840],
+                other_work_areas: Vec::new(),
+                desktop: [6000, 3840],
+                dpi: 144,
+            },
+            Placement {
+                display: "second".into(),
+                work: [2160, 3840],
+                desktop: [6000, 3840],
+                dpi: 144,
+                offset: [172, 374],
+                client: [1321, 923],
+                maximized: false,
+            },
+        )
+    }
+
+    #[test]
+    fn same_monitor_round_trips_every_physical_pixel_and_negative_desktop_coordinates() {
+        let (mut display, mut saved) = sample();
+        let normal = display.geometry(Some(&saved), DEFAULT, MIN, None);
+        assert_eq!(
+            normal,
+            Geometry {
+                position: Some([4012, -277]),
+                client: [1321, 923],
+                maximized: false
+            }
+        );
+        saved.maximized = true;
+        display.origin = [-2160, 36];
+        let moved = display.geometry(Some(&saved), DEFAULT, MIN, None);
+        assert_eq!(
+            moved,
+            Geometry {
+                position: Some([-1988, 410]),
+                maximized: true,
+                ..normal
+            }
+        );
+        saved.offset = [-11, 0];
+        assert_eq!(
+            display.geometry(Some(&saved), DEFAULT, MIN, None).position,
+            Some([-2171, 36])
+        );
+    }
+
+    #[test]
+    fn preserve_a_window_spanning_a_landscape_and_a_portrait_display() {
+        let (mut display, mut saved) = sample();
+        saved.offset = [-729, 852];
+        saved.client = [2876, 1746];
+        let kept = display.geometry(Some(&saved), DEFAULT, MIN, None);
+        assert_eq!(kept.position, Some([3111, 201]));
+        assert_eq!(kept.client, saved.client);
+        display.desktop = display.area;
+        let single = display.geometry(Some(&saved), DEFAULT, MIN, None);
+        assert_eq!(single.position, Some([3840, 201]));
+        assert_eq!(single.client, [2160, 1746]);
+    }
+
+    #[test]
+    fn title_on_a_higher_adjacent_monitor_is_accessible_but_a_gap_is_not() {
+        let (mut display, mut saved) = sample();
+        display.origin = [0, 0];
+        display.area = [3840, 2160];
+        display.other_work_areas = vec![[3840, -651, 6000, 3189]];
+        saved.work = display.area;
+        saved.offset = [2201, -221];
+        saved.client = [2456, 1327];
+        assert_eq!(
+            display.geometry(Some(&saved), DEFAULT, MIN, None).position,
+            Some([2201, -221])
+        );
+        saved.offset = [200, -221];
+        assert_eq!(
+            display.geometry(Some(&saved), DEFAULT, MIN, None).position,
+            Some([200, 0])
+        );
+    }
+
+    #[test]
+    fn rescale_from_original_pixels_and_never_rescale_fixed_content() {
+        let (mut display, mut saved) = sample();
+        display.dpi = 120;
+        saved.maximized = true;
+        let target = display.geometry(Some(&saved), DEFAULT, MIN, None);
+        assert_eq!(target.position, Some([3983, -339]));
+        assert_eq!(target.client, [1101, 769]);
+        let fixed = display.geometry(Some(&saved), DEFAULT, MIN, Some([2560, 1488]));
+        assert!(!fixed.maximized);
+        assert_eq!(fixed.client, [2560, 1488]);
+        assert_eq!(fixed.position, Some([3840, -339]));
+    }
+
+    #[test]
+    fn display_removed_or_shrunk_fits_without_losing_the_preferred_layout() {
+        let (mut display, mut saved) = sample();
+        display.name = "primary".into();
+        display.origin = [0, 40];
+        display.area = [1920, 1040];
+        let fit = display.geometry(Some(&saved), DEFAULT, MIN, None);
+        assert_eq!(fit.position, Some([299, 98]));
+        assert_eq!(fit.client, saved.client);
+        display.name = saved.display.clone();
+        saved.offset = [5000, -800];
+        saved.client = [2560, 500];
+        let fit = display.geometry(Some(&saved), DEFAULT, MIN, None);
+        assert_eq!(fit.client, [1920, 500]);
+        assert_eq!(fit.position, Some([0, 40]));
+        let small = display.geometry(
+            None,
+            WindowSize {
+                width: 50,
+                height: 5000,
+            },
+            MIN,
+            None,
+        );
+        assert_eq!(small.client, [660, 1040]);
+        assert_eq!(small.position, None);
+    }
+
+    #[test]
+    fn separate_records_for_machines_and_fixed_windows_reject_corruption() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = MachineKey::new("fixture.local", 5900).unwrap();
+        let (_, mut saved) = sample();
+        for x in [181, 333] {
+            saved.offset[0] = x;
+            local.save_at(temp.path(), &saved).unwrap();
+            assert_eq!(local.load_at(temp.path()).as_ref(), Some(&saved));
+        }
+        for key in [
+            local.fixed(),
+            MachineKey::new("fixture.local", 5901).unwrap(),
+            MachineKey::new("other.local", 5900).unwrap(),
+        ] {
+            assert!(key.load_at(temp.path()).is_none());
+            let mut other = saved.clone();
+            other.maximized = true;
+            key.save_at(temp.path(), &other).unwrap();
+            assert_eq!(key.load_at(temp.path()), Some(other));
+            assert_eq!(local.load_at(temp.path()).as_ref(), Some(&saved));
+        }
+        let file = temp.path().join(format!("{}.json", local.0));
+        for data in ["{".into(), "[]".into(), " ".repeat(1025)] {
+            std::fs::write(&file, data).unwrap();
+            assert!(local.load_at(temp.path()).is_none());
+        }
+        saved.dpi = 0;
+        assert!(local.save_at(temp.path(), &saved).is_err());
+        std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(local.load_at(temp.path()).is_none());
+    }
+
+    #[test]
+    fn a_move_without_resize_is_dirty_and_repeated_notifications_do_not_delay_saving() {
+        let (_, saved) = sample();
+        let mut memory = WindowMemory {
+            key: MachineKey::new("fixture.local", 5900),
+            current: Some(saved.clone()),
+            baseline: Some(saved.clone()),
+            save_at: None,
+        };
+        let now = Instant::now();
+        let mut moved = saved.clone();
+        moved.offset[1] += 1;
+        memory.record(moved.clone(), now);
+        let deadline = memory.save_at.unwrap();
+        memory.record(moved, now + Duration::from_millis(200));
+        assert_eq!(memory.save_at, Some(deadline));
+        memory.record(saved.clone(), now + Duration::from_millis(250));
+        assert!(memory.save_at.is_none());
+        memory.record(
+            Placement {
+                maximized: true,
+                ..saved
+            },
+            now,
+        );
+        assert!(memory.save_at.is_some());
+    }
+}

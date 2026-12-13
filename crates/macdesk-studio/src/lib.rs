@@ -14,7 +14,7 @@ use ard_links::window_size::{FixedWindowSize, MachineKey};
 use std::io::Read;
 use std::{collections::HashMap, error::Error, net::SocketAddr, path::PathBuf, rc::Rc};
 use tao::{
-    dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size},
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
@@ -239,11 +239,7 @@ fn run(
     let (width, height) = image.dimensions();
     let icon = Icon::from_rgba(image.into_raw(), width, height)?;
     let machine = MachineKey::new(host, port);
-    let monitor = events.primary_monitor();
-    let initial_scale = monitor
-        .as_ref()
-        .map_or(1.0, |monitor| monitor.scale_factor());
-    let initial_size = window_size::initial_size(machine.as_ref(), monitor);
+    let mut windows = window_size::ViewerWindows::new(machine);
     let mut fixed_window = fixed_defaults
         .filter(|_| {
             options.get("--autostart").is_some_and(|v| v == "1")
@@ -260,18 +256,35 @@ fn run(
         .with_window_icon(Some(icon.clone()))
         .with_taskbar_icon(Some(icon))
         .with_decorations(false);
-    let builder = if let Some(fixed) = fixed_window {
-        builder
-            .with_inner_size(Size::Physical(fixed.client_size(initial_scale)))
-            .with_resizable(false)
-            .with_maximizable(false)
+    let geometry = windows.geometry(fixed_window, 0);
+    let mut builder = builder.with_inner_size(PhysicalSize::<u32>::from(geometry.client));
+    if let Some(position) = geometry.position {
+        builder = builder.with_position(PhysicalPosition::<i32>::from(position));
+    }
+    let builder = if fixed_window.is_some() {
+        builder.with_resizable(false).with_maximizable(false)
     } else {
-        builder
-            .with_inner_size(initial_size)
-            .with_min_inner_size(window_size::MINIMUM)
+        builder.with_min_inner_size(window_size::MINIMUM)
     };
-    let window = Rc::new(builder.build(&events)?);
-    let mut remembered_size = window_size::RememberedSize::new(machine, &window);
+    // Tao uses the system default if the upper left corner falls in a gap
+    // between monitors. Correct that before showing a restored window. Let
+    // Tao handle the first show itself for explicit no-activation launches.
+    let defer_show = focus_on_launch && geometry.position.is_some();
+    let window = Rc::new(builder.with_visible(!defer_show).build(&events)?);
+    if geometry.position.is_some() {
+        window_size::apply_bounds(&window, geometry);
+    }
+    if defer_show {
+        window.set_visible(true);
+    }
+    // Maximizing a hidden window makes Windows restore its creation position
+    // instead of the corrected bounds above.
+    if geometry.maximized {
+        window.set_maximized(true);
+    }
+    windows
+        .active(fixed_window.is_some())
+        .restored(window.hwnd());
     let clipboard_owner = window.hwnd();
     let gpu_mode = options.get("--native-gpu").map(String::as_str);
     let auto_gpu = gpu_mode == Some("auto")
@@ -447,16 +460,16 @@ fn run(
                 ..
             } => {
                 drop(awake_lease.take());
-                remembered_size.save();
+                windows.save(&window, fixed_window.is_some(), mini.is_some());
                 if let Some(presentation) = &presentation {
                     presentation.navigating();
                 }
                 *flow = ControlFlow::Exit;
             }
             Event::WindowEvent {
-                event: WindowEvent::Resized(size),
+                event: WindowEvent::Resized(_) | WindowEvent::Moved(_),
                 ..
-            } => remembered_size.observe(&window, size, fixed_window.is_some() || mini.is_some()),
+            } => windows.observe(&window, fixed_window.is_some(), mini.is_some()),
             Event::WindowEvent {
                 event: WindowEvent::ScaleFactorChanged { scale_factor, new_inner_size },
                 ..
@@ -498,7 +511,7 @@ fn run(
                 "virtual-awake-off" => drop(awake_lease.take()),
                 "close" | "virtual-display-ended" => {
                     drop(awake_lease.take());
-                    remembered_size.save();
+                    windows.save(&window, fixed_window.is_some(), mini.is_some());
                     if let Some(presentation) = &presentation {
                         presentation.navigating();
                     }
@@ -543,35 +556,36 @@ fn run(
                     let _ = window.drag_window();
                 }
                 "fixed-window:reset" => {
-                    if fixed_window.take().is_some() {
+                    if fixed_window.is_some() {
+                        windows.save(&window, true, mini.is_some());
+                        fixed_window = None;
                         window.set_resizable(true);
                         window.set_maximizable(true);
                         window.set_min_inner_size(Some(window_size::MINIMUM));
                         if window.fullscreen().is_none() {
-                            window.set_inner_size(initial_size);
+                            windows.restore(&window, None);
                         }
                     }
                 }
                 request if request.starts_with("fixed-window:") => {
                     let requested = FixedWindow::parse(&request[13..]);
                     let applied = requested.is_some_and(|target| {
-                        remembered_size.save();
+                        windows.save(&window, fixed_window.is_some(), mini.is_some());
                         window.set_fullscreen(None);
                         window.set_maximized(false);
-                        let previous = if fixed_window.is_some() {
-                            initial_size.into()
-                        } else {
-                            Size::Physical(window.inner_size())
-                        };
+                        if fixed_window.is_none() {
+                            windows.restore(&window, Some(target));
+                        }
                         if target.apply(&window) {
                             fixed_window = Some(target);
+                            windows.active(true).restored(window.hwnd());
                             return true;
                         }
                         fixed_window = None;
                         window.set_resizable(true);
                         window.set_maximizable(true);
                         window.set_min_inner_size(Some(window_size::MINIMUM));
-                        window.set_inner_size(previous);
+                        windows.restore(&window, None);
                         false
                     });
                     let scale = window.scale_factor();
@@ -586,6 +600,7 @@ fn run(
                 "fullscreen" | "window-state" => {
                     let mut fullscreen = window.fullscreen().is_some();
                     if action == "fullscreen" {
+                        windows.save(&window, fixed_window.is_some(), mini.is_some());
                         fullscreen = !fullscreen;
                         window.set_fullscreen(fullscreen.then(|| Fullscreen::Borderless(window.current_monitor())));
                         if !fullscreen && mini.is_none() && let Some(fixed) = fixed_window {
@@ -601,26 +616,19 @@ fn run(
                     }
                 }
                 "mini" if window.fullscreen().is_none() => {
-                    if let Some(saved) = mini.take() {
+                    if mini.take().is_some() {
                         window.set_always_on_top(false);
-                        window.set_inner_size(saved.size);
-                        if let Some(pos) = saved.position {
-                            window.set_outer_position(pos);
-                        }
-                        window.set_maximized(saved.maximized);
                         if let Some(fixed) = fixed_window {
                             fixed.apply(&window);
                         }
+                        windows.restore(&window, fixed_window);
                         notify_mini_state(&view, false, window.inner_size().to_logical(window.scale_factor()));
                     } else {
+                        windows.save(&window, fixed_window.is_some(), false);
                         let size = window.inner_size();
-                        mini = Some(MiniRestore {
-                            size,
-                            position: window.outer_position().ok(),
-                            maximized: window.is_maximized(),
-                        });
-                        notify_mini_state(&view, true, size.to_logical(window.scale_factor()));
                         window.set_maximized(false);
+                        mini = Some(MiniRestore { size });
+                        notify_mini_state(&view, true, size.to_logical(window.scale_factor()));
                         if fixed_window.is_some() {
                             window.set_resizable(true);
                             window.set_min_inner_size(Some(window_size::MINIMUM));
@@ -631,7 +639,11 @@ fn run(
                 }
                 _ => {}
             },
-            Event::RedrawEventsCleared => remembered_size.settle(flow),
+            Event::RedrawEventsCleared => {
+                if let Some(deadline) = windows.active(fixed_window.is_some()).settle() {
+                    *flow = ControlFlow::WaitUntil(deadline);
+                }
+            }
             _ => {}
         }
     })
@@ -639,8 +651,6 @@ fn run(
 
 struct MiniRestore {
     size: PhysicalSize<u32>,
-    position: Option<PhysicalPosition<i32>>,
-    maximized: bool,
 }
 
 fn notify_mini_state(view: &wry::WebView, active: bool, normal: LogicalSize<f64>) {

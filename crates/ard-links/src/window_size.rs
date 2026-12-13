@@ -6,6 +6,9 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 
+mod placement;
+pub use placement::{Display, Geometry, Placement, WindowMemory};
+
 /// Size of the remote picture inside a Windows window, in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FixedWindowSize {
@@ -56,6 +59,7 @@ impl fmt::Display for FixedWindowSize {
 }
 
 /// The configured host and RFB port identify the same Mac across viewer modes.
+#[derive(Clone)]
 pub struct MachineKey(String);
 
 impl MachineKey {
@@ -77,21 +81,22 @@ impl MachineKey {
             Err(_) => host.to_ascii_lowercase(),
         };
         let digest = Sha256::digest(format!("{host}\0{port}"));
-        Some(Self(format!("{digest:x}.txt")))
+        Some(Self(format!("{digest:x}")))
     }
 
-    pub fn load(&self) -> Option<WindowSize> {
-        self.load_at(&directory()?)
+    /// A fixed window has user-specified content pixels. Moving it must not
+    /// replace the normal position, size or maximization of a resizable viewer.
+    pub fn fixed(&self) -> Self {
+        Self(format!("{}.fixed", self.0))
     }
 
-    pub fn save(&self, size: WindowSize) -> io::Result<()> {
-        let dir = directory().ok_or(io::ErrorKind::NotFound)?;
-        self.save_at(&dir, size)
+    pub fn legacy_size(&self) -> Option<WindowSize> {
+        self.legacy_at(&directory()?)
     }
 
-    fn load_at(&self, dir: &Path) -> Option<WindowSize> {
+    fn legacy_at(&self, dir: &Path) -> Option<WindowSize> {
         let mut text = String::new();
-        File::open(dir.join(&self.0))
+        File::open(dir.join(format!("{}.txt", self.0)))
             .ok()?
             .take(33)
             .read_to_string(&mut text)
@@ -106,15 +111,39 @@ impl MachineKey {
         )
     }
 
-    fn save_at(&self, dir: &Path, size: WindowSize) -> io::Result<()> {
-        if WindowSize::new(f64::from(size.width), f64::from(size.height)).is_none() {
+    fn load_at(&self, dir: &Path) -> Option<Placement> {
+        let mut bytes = Vec::new();
+        File::open(dir.join(format!("{}.json", self.0)))
+            .ok()?
+            .take(1025)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > 1024 {
+            return None;
+        }
+        let placement: Placement = serde_json::from_slice(&bytes).ok()?;
+        placement.valid().then_some(placement)
+    }
+
+    fn save_at(&self, dir: &Path, placement: &Placement) -> io::Result<()> {
+        if !placement.valid() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         fs::create_dir_all(dir)?;
         let mut new = tempfile::NamedTempFile::new_in(dir)?;
-        writeln!(new, "{} {}", size.width, size.height)?;
-        new.persist(dir.join(&self.0))?;
+        serde_json::to_writer(&mut new, placement)?;
+        writeln!(new)?;
+        new.persist(dir.join(format!("{}.json", self.0)))?;
         Ok(())
+    }
+
+    pub fn load(&self) -> Option<Placement> {
+        self.load_at(&directory()?)
+    }
+
+    fn save(&self, placement: &Placement) -> io::Result<()> {
+        let dir = directory().ok_or(io::ErrorKind::NotFound)?;
+        self.save_at(&dir, placement)
     }
 }
 
@@ -164,19 +193,16 @@ mod tests {
     }
 
     #[test]
-    fn machines_have_separate_normal_dimensions_and_invalid_records_are_ignored() {
+    fn legacy_logical_sizes_are_still_read_without_modifying_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let local = MachineKey::new("mac.local", 5900).unwrap();
-        let different_port = MachineKey::new("mac.local", 5901).unwrap();
-        let different_host = MachineKey::new("second.local", 5900).unwrap();
-        for width in [960.0, 1080.5] {
-            let size = WindowSize::new(width, 720.0).unwrap();
-            local.save_at(dir.path(), size).unwrap();
-            assert_eq!(local.load_at(dir.path()), Some(size));
+        let path = dir.path().join(format!("{}.txt", local.0));
+        fs::write(&path, "1080 720\n").unwrap();
+        assert_eq!(local.legacy_at(dir.path()), WindowSize::new(1080.0, 720.0));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "1080 720\n");
+        for invalid in ["NaN 900\n", "1 0\n", "16385 1\n", "800 600\ntrailing"] {
+            fs::write(&path, invalid).unwrap();
+            assert_eq!(local.legacy_at(dir.path()), None);
         }
-        assert_eq!(different_port.load_at(dir.path()), None);
-        assert_eq!(different_host.load_at(dir.path()), None);
-        fs::write(dir.path().join(&local.0), "NaN 900\n").unwrap();
-        assert_eq!(local.load_at(dir.path()), None);
     }
 }

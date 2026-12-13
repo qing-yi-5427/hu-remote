@@ -1,13 +1,13 @@
 use std::time::{Duration, Instant};
 
-use ard_links::window_size::{MachineKey, WindowSize};
+use ard_links::window_size::{Geometry, MachineKey, WindowMemory, WindowSize};
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand, pos2, vec2};
+use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 
 const SETTLE: Duration = Duration::from_millis(225);
-const SAVE_DELAY: Duration = Duration::from_millis(360);
 
 pub fn set_double_click_time(ctx: &egui::Context, millis: u32) {
     ctx.options_mut(|options| {
@@ -15,7 +15,7 @@ pub fn set_double_click_time(ctx: &egui::Context, millis: u32) {
     });
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct NormalBounds {
     origin_px: Pos2,
     client_dip: Vec2,
@@ -58,14 +58,50 @@ pub struct Placement {
 }
 
 struct Remembered {
-    machine: MachineKey,
-    preferred: Option<WindowSize>,
-    baseline: Option<WindowSize>,
-    pending: Option<(WindowSize, Instant)>,
+    memory: WindowMemory,
+    preferred: Option<Geometry>,
+    minimum: WindowSize,
+    last: Option<(Option<NormalBounds>, bool)>,
+}
+
+impl Remembered {
+    fn new(machine: MachineKey, hwnd: isize, min: Vec2) -> Self {
+        let mut memory = WindowMemory::new(Some(machine));
+        let minimum = WindowSize {
+            width: min.x.ceil() as u32,
+            height: min.y.ceil() as u32,
+        };
+        let preferred = memory.restore_geometry(hwnd, minimum);
+        Self {
+            memory,
+            preferred,
+            minimum,
+            last: None,
+        }
+    }
+
+    // A drag can finish while the viewport is still settling. Read the HWND
+    // once before temporarily replacing this window or leaving the session.
+    fn capture_normal(&mut self, hwnd: isize) {
+        if self.preferred.is_none() {
+            self.memory.observe(hwnd);
+        }
+    }
+
+    fn observe(&mut self, hwnd: isize, bounds: Option<NormalBounds>, max: bool) {
+        // Drawing a remote frame does not normally change the window.
+        if self.last != Some((bounds, max)) && (bounds.is_some() || max) {
+            self.last = Some((bounds, max));
+            self.memory.observe(hwnd);
+        }
+    }
 }
 
 impl Placement {
-    pub fn snapshot(&self, ctx: &egui::Context) -> Snapshot {
+    pub fn snapshot(&mut self, ctx: &egui::Context, hwnd: isize) -> Snapshot {
+        if let Some(viewer) = &mut self.remembered {
+            viewer.capture_normal(hwnd);
+        }
         Snapshot {
             normal: self.normal,
             maximized: ctx.input(|i| i.viewport().maximized == Some(true)),
@@ -78,22 +114,20 @@ impl Placement {
         ctx.request_repaint_after(SETTLE);
     }
 
-    pub fn enter_original(&mut self, machine: Option<MachineKey>) {
-        self.remembered = machine.map(|machine| Remembered {
-            preferred: machine.load(),
-            machine,
-            baseline: None,
-            pending: None,
-        });
+    pub fn enter_original(&mut self, machine: Option<MachineKey>, hwnd: isize, min: Vec2) {
+        self.remembered = machine.map(|machine| Remembered::new(machine, hwnd, min));
     }
 
-    pub fn leave_original(&mut self) {
+    pub fn leave_original(&mut self, hwnd: isize, special: bool) {
         if let Some(mut remembered) = self.remembered.take() {
-            remembered.save();
+            if !special {
+                remembered.capture_normal(hwnd);
+            }
+            remembered.memory.flush();
         }
     }
 
-    pub fn observe(&mut self, ctx: &egui::Context, hwnd: isize, special: bool, min: Vec2) {
+    pub fn observe(&mut self, ctx: &egui::Context, hwnd: isize, special: bool) {
         let now = Instant::now();
         if let Some(delay) = self
             .settle_until
@@ -104,40 +138,63 @@ impl Placement {
         }
         self.settle_until = None;
         let zoom = ctx.zoom_factor();
-        let bounds = (!special)
-            .then(|| ctx.input(|i| NormalBounds::from_viewport(i.viewport(), zoom)))
-            .flatten();
-        let mut preferred = None;
-        if let Some(bounds) = bounds {
+        let (bounds, maximized) = ctx.input(|i| {
+            let view = i.viewport();
+            (
+                NormalBounds::from_viewport(view, zoom),
+                view.maximized == Some(true),
+            )
+        });
+        if !special && let Some(bounds) = bounds {
             self.normal = Some(bounds);
-            if let Some(remembered) = &mut self.remembered {
-                preferred = remembered.preferred.take();
-                if preferred.is_none()
-                    && let Some(size) = as_size(bounds.client_dip)
-                {
-                    remembered.observe(size, now);
-                }
-            }
         }
-        if let Some(preferred) = preferred
-            && let Some(mut bounds) = bounds
-        {
-            bounds.client_dip = vec2(preferred.width as f32, preferred.height as f32);
-            self.place(ctx, hwnd, bounds, min);
+        let Some(remembered) = &mut self.remembered else {
             return;
-        }
-        if let Some(remembered) = &mut self.remembered
-            && let Some((_, time)) = remembered.pending
-        {
-            if now >= time {
-                remembered.save();
-            } else {
-                ctx.request_repaint_after(time - now);
+        };
+        if !special {
+            if let Some(preferred) = remembered.preferred.take() {
+                self.apply_geometry(ctx, preferred);
+                return;
             }
+            remembered.observe(hwnd, bounds, maximized);
+        }
+        if let Some(save_at) = remembered.memory.settle() {
+            ctx.request_repaint_after(save_at.saturating_duration_since(now));
         }
     }
 
+    fn apply_geometry(&mut self, ctx: &egui::Context, geometry: Geometry) {
+        // The batch uses the source window's pixels per point. The actual
+        // client size and position are already in destination pixels.
+        let pixels = ctx.pixels_per_point();
+        let [w, h] = geometry.client;
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        if let Some([x, y]) = geometry.position {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(
+                x as f32 / pixels,
+                y as f32 / pixels,
+            )));
+        }
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(
+            vec2(w as f32, h as f32) / pixels,
+        ));
+        if geometry.maximized {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+        }
+        self.changed(ctx);
+    }
+
     pub fn restore(&mut self, ctx: &egui::Context, hwnd: isize, snapshot: Snapshot, min: Vec2) {
+        // Returning from the viewer's fullscreen or mini mode must also
+        // preserve a window deliberately placed across monitor boundaries.
+        if let Some(viewer) = &mut self.remembered
+            && let Some(geometry) = viewer.memory.restore_geometry(hwnd, viewer.minimum)
+        {
+            viewer.last = None;
+            viewer.preferred = None;
+            self.apply_geometry(ctx, geometry);
+            return;
+        }
         ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         if let Some(bounds) = snapshot.normal {
             self.place(ctx, hwnd, bounds, min);
@@ -167,7 +224,7 @@ impl Placement {
         let pixels_per_point = native_dpi * zoom;
         let frame_px = frame * pixels_per_point;
         let desired_dip = bounds.client_dip.max(min * zoom);
-        let (size_px, origin_px) = work_area(hwnd).map_or_else(
+        let (size_px, origin_px) = work_area(hwnd, bounds.origin_px).map_or_else(
             || {
                 let max_px = monitor_size.map_or(Vec2::INFINITY, |size| size * pixels_per_point);
                 (
@@ -189,35 +246,19 @@ impl Placement {
     }
 }
 
-impl Remembered {
-    fn observe(&mut self, size: WindowSize, now: Instant) {
-        let baseline = *self.baseline.get_or_insert(size);
-        // Moving across DPI scales can round the actual client size by one DIP.
-        if baseline.width.abs_diff(size.width) <= 1 && baseline.height.abs_diff(size.height) <= 1 {
-            self.pending = None;
-        } else if !self.pending.is_some_and(|(pending, _)| pending == size) {
-            self.pending = Some((size, now + SAVE_DELAY));
-        }
-    }
-
-    fn save(&mut self) {
-        if let Some((size, _)) = self.pending.take()
-            && self.machine.save(size).is_ok()
-        {
-            self.baseline = Some(size);
-        }
-    }
-}
-
-fn as_size(size: Vec2) -> Option<WindowSize> {
-    WindowSize::new(f64::from(size.x), f64::from(size.y))
-}
-
-fn work_area(hwnd: isize) -> Option<Rect> {
+fn work_area(hwnd: isize, origin: Pos2) -> Option<Rect> {
     if hwnd == 0 {
         return None;
     }
-    let monitor = unsafe { MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST) };
+    let monitor = unsafe {
+        MonitorFromPoint(
+            POINT {
+                x: origin.x.round() as i32,
+                y: origin.y.round() as i32,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        )
+    };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -292,26 +333,5 @@ mod tests {
             fit_in_work_area(work, pos2(-1530.0, -60.0), vec2(2400.0, 1600.0), frame);
         assert_eq!(size, vec2(1904.0, 1026.0));
         assert_eq!(position, work.min);
-    }
-
-    #[test]
-    fn a_clamped_restore_and_dpi_rounding_do_not_replace_saved_size() {
-        let now = Instant::now();
-        let mut saved = Remembered {
-            machine: MachineKey::new("fixture.example", 5900).unwrap(),
-            preferred: None,
-            baseline: None,
-            pending: None,
-        };
-        let from_current_display = WindowSize::new(1280.0, 690.0).unwrap();
-        saved.observe(from_current_display, now);
-        saved.observe(WindowSize::new(1279.0, 691.0).unwrap(), now);
-        assert_eq!(saved.baseline, Some(from_current_display));
-        assert!(saved.pending.is_none());
-        let resized = WindowSize::new(1100.0, 620.0).unwrap();
-        saved.observe(resized, now);
-        assert_eq!(saved.pending, Some((resized, now + SAVE_DELAY)));
-        saved.observe(from_current_display, now);
-        assert!(saved.pending.is_none());
     }
 }
