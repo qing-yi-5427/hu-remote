@@ -4,6 +4,8 @@
 
 **[下载 Windows 64 位便携版](https://github.com/qing-yi-5427/hu-remote/releases/latest/download/hu-remote.exe)** · [查看更新记录](https://github.com/qing-yi-5427/hu-remote/releases)
 
+[官网与交互演示](https://qing-yi-5427.github.io/hu-remote-site/) · [使用指南](https://qing-yi-5427.github.io/hu-remote-site/guides/) · [English website](https://qing-yi-5427.github.io/hu-remote-site/en/)
+
 ![互的 Windows 连接窗口，可选择创建虚拟屏或使用 Mac 原屏](crates/ard-desktop/assets/connection-window.png)
 
 ## 可以做什么
@@ -14,6 +16,8 @@
 - **随时切回 Windows。** 可以全屏操作 Mac，也可以缩成置顶小窗，一边处理 Windows 上的工作，一边看 Mac 上的任务进度。
 
 ## 第一次连接
+
+[Windows 连接 Mac 图文指南](https://qing-yi-5427.github.io/hu-remote-site/guides/windows-to-mac/) · [无显示器的 Mac mini](https://qing-yi-5427.github.io/hu-remote-site/guides/mac-mini/) · [4K 和 Retina 设置](https://qing-yi-5427.github.io/hu-remote-site/guides/4k-retina/)
 
 1. **在 Mac 上**打开「系统设置 → 通用 → 共享 → 屏幕共享」，允许你准备登录的 Mac 账户访问。已启用「远程管理」的 Mac，确认该账户有控制权限即可。
 2. **在 Windows 上**双击下载的 `hu-remote.exe`，点「查找设备」选择 Mac，也可以直接输入它的局域网 IP 地址或主机名。
