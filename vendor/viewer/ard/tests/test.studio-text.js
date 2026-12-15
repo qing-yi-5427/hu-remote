@@ -66,6 +66,38 @@ test('manual panel text bypasses Windows and only a matching failed write expose
     strictEqual(messages.at(-1).requestId, staleId);
 });
 
+test('oversized automatic replies are quiet and manual reads fail without replacing the clipboard', async context => {
+    const messages = [], notices = [];
+    const rfb = session([]);
+    globalThis.window = Object.assign(new EventTarget(), {
+        ipc: { postMessage(message) { messages.push(message); } },
+    });
+    globalThis.document = { hasFocus: () => true };
+    context.after(() => {
+        window.dispatchEvent(new Event('pagehide'));
+        delete globalThis.window;
+        delete globalThis.document;
+    });
+    const clip = installStudioText({current: () => rfb, sync: () => true, notify: text => notices.push(text)});
+    clip.attach(rfb);
+    const error = new Error('too large');
+    rfb._perchClipboardTooLarge(error, false);
+    deepStrictEqual(notices, []);
+    const panel = clip.receiveText(rfb, undefined, false);
+    rfb._perchClipboardTooLarge(error, false);
+    await rejects(panel, /too large/);
+    clip.requestRemote();
+    rfb._perchClipboardTooLarge(error, false);
+    deepStrictEqual(notices, ['too large']);
+    const largeText = clip.receiveText(rfb, undefined, true);
+    rfb._writeClipboard('x'.repeat(1024 * 1024 + 1));
+    await rejects(largeText, /超过|limit|size/i);
+    const next = clip.receiveText(rfb, undefined, false);
+    rfb._writeClipboard('after');
+    deepStrictEqual(await next, {outcome:'panel', text:'after'});
+    deepStrictEqual(messages, []);
+});
+
 for (const mode of ['pause', 'blur', 'resume', 'switch', 'manual', 'timeout']) {
     test('clipboard in flight: ' + mode, async context => {
         const messages = [], sent = [], keys = [];

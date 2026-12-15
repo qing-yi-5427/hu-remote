@@ -157,6 +157,7 @@ RFB.prototype._negotiateProtocolVersion = function () {
             this._decoders[encodingArdMVS]       = new ArdMVSDecoder();
             this._ardControlMode = this._ardControlMode ?? 1; // 0=observe, 1=control, 2=exclusive
             this._ardClipboardSessionId = 0;
+            this._ardClipboardSkip = 0;
 
             // Session Select state
             this._ardSessionSelectStage = null;
@@ -920,31 +921,40 @@ RFB.prototype._ardHandleStateChange = function () {
     return true;
 };
 
+// A pasteboard can span multiple WebSocket messages and exceed the receive
+// queue. Discard each fragment as it arrives, leaving any following RFB
+// messages in the queue. The dispatcher retains 0x1f until this returns true.
+function discardClipboard(rfb) {
+    const take = Math.min(rfb._ardClipboardSkip, rfb._sock.rQlen());
+    rfb._sock.rQskipBytes(take);
+    rfb._ardClipboardSkip -= take;
+    return rfb._ardClipboardSkip === 0;
+}
+
 // ServerClipboard: [type(1)][format(1)][reserved(2)][sessionID(4)][uncompSize(4)][compSize(4)][zlib...]
-// Payload after zlib decompression is Apple pasteboard format:
-// [u32be numTypes][per type: [u32be nameLen][name][u32be flags][u32be numProps][props...][u32be dataLen][data]]
-// NOTE: type byte already consumed by _normalMsg dispatcher
+// The dispatcher has already consumed the type byte.
 RFB.prototype._ardHandleServerClipboard = function () {
+    if (this._ardClipboardSkip) return discardClipboard(this);
     if (this._sock.rQwait("ServerClipboard header", 15)) { return false; }
 
-    const headerBytes = this._sock.rQpeekBytes(15);
-    const compressedSize = ((headerBytes[11] << 24) | (headerBytes[12] << 16) |
-                            (headerBytes[13] << 8)  |  headerBytes[14]) >>> 0;
-
-    const plainSize = new DataView(headerBytes.buffer, headerBytes.byteOffset, 15).getUint32(7);
-    if (!checkClipboardSizes(plainSize, compressedSize)) return this._fail('Mac clipboard exceeds bounded transfer size');
-    if (this._sock.rQwait("ServerClipboard payload", 15 + compressedSize)) { return false; }
-    if (this._ardVirtualMediaPending) {
-        this._sock.rQskipBytes(15 + compressedSize);
-        return true;
+    const bytes = this._sock.rQpeekBytes(15, false);
+    const header = new DataView(bytes.buffer, bytes.byteOffset, 15);
+    const sessionId = header.getUint32(3);
+    const uncompSize = header.getUint32(7);
+    const compressedSize = header.getUint32(11);
+    if (this._ardVirtualMediaPending || !checkClipboardSizes(uncompSize, compressedSize)) {
+        this._sock.rQskipBytes(15);
+        this._ardClipboardSkip = compressedSize;
+        if (!this._ardVirtualMediaPending) {
+            this._ardClipboardSessionId = sessionId;
+            const error = new Error(t('Mac 剪贴板内容过大，已跳过本次同步。'));
+            const image = completeImageRequest(this, null, error);
+            this._perchClipboardTooLarge?.(error, image);
+        }
+        return discardClipboard(this);
     }
-
-    this._sock.rQskipBytes(1); // format
-    this._sock.rQskipBytes(2); // reserved
-    const sessionId = this._sock.rQshift32();
-    const uncompSize = this._sock.rQshift32();
-    this._sock.rQskipBytes(4); // compressed size (already read)
-
+    if (this._sock.rQwait("ServerClipboard payload", 15 + compressedSize)) { return false; }
+    this._sock.rQskipBytes(15);
     this._ardClipboardSessionId = sessionId;
 
     if (compressedSize > 0) {

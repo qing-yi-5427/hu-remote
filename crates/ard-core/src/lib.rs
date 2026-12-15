@@ -86,6 +86,7 @@ pub enum Event {
     Clipboard(String),
     ClipboardChanged,
     ClipboardUnavailable,
+    ClipboardTooLarge,
     Cursor(Cursor),
     SystemCursor(u8),
     Bell,

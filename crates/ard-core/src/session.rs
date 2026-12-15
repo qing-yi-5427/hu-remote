@@ -919,6 +919,48 @@ mod tests {
     const OLD_PIXELS: [u8; 8] = [9, 0, 0, 0, 7, 0, 0, 0];
 
     #[test]
+    fn bad_clipboards_preserve_framing_but_a_truncated_record_is_fatal() {
+        let mut rfb = MemoryRfb::new();
+        rfb.shared
+            .clipboard_caller_requests
+            .store(true, Ordering::Release);
+        let mut stream = Vec::new();
+        let mut tx = Tunnel::new(&[17; 16], [4; 16]);
+        let mut clipboard = |id: u32, plain: u32, packed: u32, bytes: &[u8]| {
+            let mut data = vec![0x1f, 0, 0, 0];
+            data.extend_from_slice(&id.to_be_bytes());
+            data.extend_from_slice(&plain.to_be_bytes());
+            data.extend_from_slice(&packed.to_be_bytes());
+            data.extend_from_slice(bytes);
+            tx.write(&mut stream, &data).unwrap();
+        };
+        clipboard(1, u32::MAX, 0, &[]);
+        clipboard(2, 4, 3, &[1, 2, 3]); // Invalid zlib, valid message boundary
+        clipboard(3, 0, u32::MAX, &[0xff]); // A truncated payload, not a 4 GiB allocation
+        let mut reader = Inbound {
+            inner: stream.as_slice(),
+            tunnel: Some(Tunnel::new(&[17; 16], [4; 16])),
+        };
+        let mut read = || {
+            rfb.protocol
+                .read_message(&mut reader, &rfb.outbound, &rfb.shared)
+        };
+        read().unwrap();
+        assert!(matches!(
+            rfb.events.try_recv(),
+            Ok(Event::ClipboardTooLarge)
+        ));
+        read().unwrap();
+        assert!(matches!(
+            rfb.events.try_recv(),
+            Ok(Event::ClipboardUnavailable)
+        ));
+        assert!(matches!(read(), Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
+        assert_eq!(rfb.shared.clipboard_id.load(Ordering::Acquire), 2);
+        assert!(rfb.events.try_recv().is_err());
+    }
+
+    #[test]
     fn native_rfb_resize_metadata_alone_does_not_publish_black_pixels() {
         let mut rfb = MemoryRfb::new();
         rfb.receive(&[(0, [0, 0, 2, 1], &OLD_PIXELS)]).unwrap();

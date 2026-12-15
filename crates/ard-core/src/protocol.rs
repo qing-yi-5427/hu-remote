@@ -23,6 +23,7 @@ const APPLE_ENCODINGS: &[i32] = &[
 const ARD_ENCRYPTION_REQUEST: [u8; 12] = [0x12, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1];
 const ARD_ENCRYPTION_ACK: [u8; 8] = [0x12, 0, 0, 2, 0, 1, 0, 0];
 const PASTEBOARD_TEXT: &[u8] = b"public.utf8-plain-text";
+const MAX_PASTEBOARD: usize = 8 * MAX_TEXT;
 
 type TunnelMaterial = (Zeroizing<[u8; 16]>, Zeroizing<[u8; 16]>);
 
@@ -391,8 +392,17 @@ impl Protocol {
             2 => shared.send_event(Event::Bell),
             3 => {
                 reader.skip(3)?;
-                let data = reader.text()?;
-                if !shared.native || reader.tunnel.is_some() {
+                let length = reader.u32()? as i32;
+                let size = length.unsigned_abs() as usize;
+                // Negative lengths are extended clipboard messages, which
+                // this client does not negotiate as plain Latin-1 text.
+                if length < 0 || (shared.native && reader.tunnel.is_none()) {
+                    reader.skip(size)?;
+                } else if size > MAX_TEXT {
+                    reader.skip(size)?;
+                    shared.send_event(Event::ClipboardTooLarge);
+                } else {
+                    let data = reader.read_bytes(size, MAX_TEXT)?;
                     shared.send_event(Event::Clipboard(data.into_iter().map(char::from).collect()));
                 }
             }
@@ -607,28 +617,39 @@ impl Protocol {
         let id = reader.u32()?;
         let plain = reader.u32()? as usize;
         let size = reader.u32()? as usize;
-        if plain > 8 * MAX_TEXT || size > 8 * MAX_TEXT {
-            return Err(invalid("Mac 剪贴板超过允许的大小。"));
-        }
-        let payload = Zeroizing::new(reader.read_bytes(size, 8 * MAX_TEXT)?);
         if reader.tunnel.is_none() {
-            return Ok(());
+            return reader.skip(size);
         }
-        shared.clipboard_id.store(id, Ordering::Release);
-        if size != 0 {
+        // Screen updates follow the compressed bytes on the same stream.
+        // Drain only that payload, through the authenticated reader, without
+        // allocating or inflating an oversized pasteboard. Read errors are
+        // still fatal because we cannot find the next message after one.
+        let reply = if plain > MAX_PASTEBOARD || size > MAX_PASTEBOARD {
+            reader.skip(size)?;
+            Event::ClipboardTooLarge
+        } else if size == 0 {
+            Event::ClipboardUnavailable
+        } else {
+            let payload = Zeroizing::new(reader.read_bytes(size, MAX_PASTEBOARD)?);
             let mut inflater = Inflate::new();
-            inflater.expand(&payload, plain)?;
+            let decoded = inflater.expand(&payload, plain).is_ok();
             let output = Zeroizing::new(inflater.into_output());
-            if output.len() != plain {
-                return Err(invalid("Mac 剪贴板解压长度不匹配。"));
+            // The payload is fully consumed. A bad pasteboard cannot affect
+            // the independent framebuffer decoder or the next message.
+            if decoded
+                && output.len() == plain
+                && let Ok(Some(text)) = parse_pasteboard(&output)
+            {
+                Event::Clipboard(text)
+            } else {
+                Event::ClipboardUnavailable
             }
-            if let Ok(Some(text)) = parse_pasteboard(&output) {
-                shared.send_event(Event::Clipboard(text));
-                return Ok(());
-            }
-        }
-        if shared.clipboard_caller_requests.load(Ordering::Acquire) {
-            shared.send_event(Event::ClipboardUnavailable);
+        };
+        shared.clipboard_id.store(id, Ordering::Release);
+        if matches!(reply, Event::Clipboard(_))
+            || shared.clipboard_caller_requests.load(Ordering::Acquire)
+        {
+            shared.send_event(reply);
         }
         Ok(())
     }

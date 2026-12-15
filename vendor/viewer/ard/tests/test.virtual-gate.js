@@ -71,6 +71,69 @@ function wireClient(t, { requireVirtual = true, highPerformance = false, readOnl
     return { rfb, sent, states, receive, modes };
 }
 
+function clipboardHeader(id, plain, packed) {
+    const bytes = new Uint8Array(16);
+    const wire = new DataView(bytes.buffer);
+    bytes[0] = 0x1f;
+    wire.setUint32(4, id);
+    wire.setUint32(8, plain);
+    wire.setUint32(12, packed);
+    return bytes;
+}
+
+it('drains a split oversized pasteboard without losing the next clipboard or input', t => {
+    const h = wireClient(t, {requireVirtual:false});
+    h.receive(serverInit());
+    const text = [];
+    h.rfb._writeClipboard = value => text.push(value);
+    h.rfb.forceClipboardPaste('next copy');
+    const valid = h.sent.at(-1);
+    strictEqual(valid[0], 0x1f);
+    const packed = 16 * 1024 * 1024 + 1;
+    const header = clipboardHeader(42, 512, packed);
+    const capacity = h.rfb._sock._rQ.length;
+    h.receive(header.slice(0, 6));
+    h.receive(header.slice(6));
+    const chunk = new Uint8Array(65536).fill(0xff);
+    for (let n = 0; n < packed - 1; n += chunk.length) {
+        h.receive(chunk);
+        strictEqual(h.rfb._sock.rQlen(), 0);
+    }
+    strictEqual(h.rfb._sock._rQ.length, capacity);
+    h.receive(Uint8Array.of(0xff, 7, ...valid));
+    deepStrictEqual(text, ['next copy']);
+    strictEqual(h.rfb._ardPendingMsgType, null);
+    h.rfb.sendKey(0x61, 'KeyA', true);
+    strictEqual(h.sent.at(-1)[0], 4);
+    deepStrictEqual(h.states, ['connect']);
+});
+
+it('rejects just an oversized image request and uses the new pasteboard ID', async t => {
+    const h = wireClient(t, {requireVirtual:false});
+    h.receive(serverInit());
+    const image = receiveClipboardImage(h.rfb);
+    h.receive(Uint8Array.of(...clipboardHeader(73, 32 * 1024 * 1024 + 1, 2), 0xff, 0xff, 7));
+    await rejects(image, /过大|too large/i);
+    h.rfb.requestRemoteClipboard();
+    deepStrictEqual([...h.sent.at(-1)], [11,0,0,0,0,0,0,73]);
+    deepStrictEqual(h.states, ['connect']);
+});
+
+it('never delivers a discarded clipboard from the physical screen during a virtual transition', t => {
+    const h = wireClient(t, {highPerformance:true});
+    h.receive(serverInit(0, true));
+    strictEqual(h.rfb._ardVirtualMediaPending, true);
+    h.rfb._ardClipboardSessionId = 5;
+    h.rfb._perchClipboardTooLarge = () => { throw new Error('leaked pending clipboard'); };
+    h.receive(clipboardHeader(78, 0xffffffff, 4));
+    h.receive(Uint8Array.of(0xff, 0xff));
+    h.rfb._ardVirtualMediaPending = false;
+    h.receive(Uint8Array.of(0xff, 0xff, 7));
+    strictEqual(h.rfb._ardClipboardSessionId, 5);
+    deepStrictEqual(h.states, ['connect']);
+    strictEqual(h.rfb._sock.rQlen(), 0);
+});
+
 function resizingClient(t) {
     const h = wireClient(t, {requireVirtual:false, highPerformance:true});
     h.receive(serverInit(0, true));

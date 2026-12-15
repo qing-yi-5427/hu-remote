@@ -367,6 +367,7 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
                 let update = match event {
                     Event::Clipboard(text) => Update::Clipboard(ClipboardReply::from_text(text)),
                     Event::ClipboardUnavailable => Update::Clipboard(ClipboardReply::Missing),
+                    Event::ClipboardTooLarge => Update::Clipboard(ClipboardReply::TooLarge),
                     event => Update::Event(event),
                 };
                 if !publish(update) {

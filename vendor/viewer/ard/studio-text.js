@@ -160,11 +160,25 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
                 if (handled && usable(rfb)) nextRemoteRead = performance.now() + 10000;
             }).catch(() => {});
         };
+        rfb._perchClipboardTooLarge = (error, image) => {
+            if (!usable(rfb)) return;
+            // Back off polling the same payload. Copy commands and change
+            // notifications still request the next clipboard immediately.
+            nextRemoteRead = performance.now() + 10000;
+            const token = requested;
+            if (image || token?.rfb !== rfb || token.text !== undefined) return;
+            complete(token, undefined, error);
+            if (!token.reject) notify(error.message);
+        };
         rfb._asyncClipboard.grab = () => {};
         rfb._writeClipboard = text => {
             const token = requested?.rfb === rfb ? requested : null;
             const manual = !!token;
-            if (!usable(rfb) || ((!sync() || !document.hasFocus()) && !manual) || typeof text !== 'string' || text.length > maxCharacters) return;
+            if (!usable(rfb) || ((!sync() || !document.hasFocus()) && !manual) || typeof text !== 'string') return;
+            if (text.length > maxCharacters) {
+                rfb._perchClipboardTooLarge(new Error(t('Mac 剪贴板文本超过支持范围。')));
+                return;
+            }
             if (!manual && images.pending(rfb)) return;
             if (token?.text !== undefined) return;
             if (token?.resolve) {

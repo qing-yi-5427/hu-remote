@@ -197,7 +197,7 @@ impl State {
                 self.incoming = None;
                 return (kind == RequestKind::Manual).then_some(match reply {
                     ClipboardReply::Missing => "Mac 剪贴板中没有可接收的文本。",
-                    _ => "Mac 剪贴板文本超过支持范围。",
+                    _ => "Mac 剪贴板内容过大，已跳过本次同步。",
                 });
             }
         };
@@ -296,7 +296,7 @@ impl Clipboard {
         sequence: Sequence,
         now: Instant,
     ) -> Option<&'static str> {
-        let empty_reply = matches!(reply, ClipboardReply::Missing)
+        let non_text_reply = matches!(reply, ClipboardReply::Missing | ClipboardReply::TooLarge)
             && native
             && self.state.active
             && !self.state.local_changed(sequence)
@@ -311,7 +311,7 @@ impl Clipboard {
         if previous != self.state.seen_mac {
             self.note_activity(now);
         }
-        if empty_reply && self.next_remote > now {
+        if non_text_reply && self.next_remote > now {
             // Do not delay a prompt recheck already requested by a change notification.
             self.next_remote = now + self.remote_interval(now).max(NON_TEXT_POLL);
         }
@@ -604,7 +604,7 @@ mod tests {
         assert!(matches!(reply, ClipboardReply::TooLarge));
         assert_eq!(
             clipboard.incoming_at(reply, true, sequence, now),
-            Some("Mac 剪贴板文本超过支持范围。")
+            Some("Mac 剪贴板内容过大，已跳过本次同步。")
         );
         assert!(clipboard.state.requested.is_none() && clipboard.state.incoming.is_none());
 
@@ -614,6 +614,32 @@ mod tests {
             panic!("small payload must survive clipping its unused capacity");
         };
         assert!(&*candidate == "within limit" && candidate.capacity() <= MAX_TEXT_BYTES);
+    }
+
+    #[test]
+    fn oversized_initial_clipboard_is_silent_and_next_copy_is_immediate() {
+        let mut clipboard = Clipboard::new(0);
+        let now = clipboard.last_activity;
+        let sequence = NonZeroU32::new(7);
+        clipboard.state.update(true, true, sequence);
+        clipboard.next_remote = now + REMOTE_POLL;
+        clipboard
+            .state
+            .begin_request(RequestKind::Baseline, sequence, now);
+        assert_eq!(
+            clipboard.incoming_at(ClipboardReply::TooLarge, true, sequence, now),
+            None
+        );
+        assert!(clipboard.state.requested.is_none() && clipboard.state.incoming.is_none());
+        assert_eq!(clipboard.next_remote, now + NON_TEXT_POLL);
+        clipboard.changed();
+        let changed = clipboard.next_remote;
+        assert!(changed < now + NON_TEXT_POLL);
+        clipboard
+            .state
+            .begin_request(RequestKind::Automatic, sequence, changed);
+        clipboard.incoming_at(text("new copy"), true, sequence, changed);
+        assert_eq!(&**clipboard.state.incoming.unwrap().text, "new copy");
     }
 
     #[test]

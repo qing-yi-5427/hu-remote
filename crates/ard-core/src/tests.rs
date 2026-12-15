@@ -162,6 +162,8 @@ fn explicit_vnc_uses_challenge_and_requests_incremental_frames() {
             socket.array::<10>().unwrap(),
             [3, 1, 0, 0, 0, 0, 0, 1, 0, 1]
         );
+        socket.write_all(&[3, 0, 0, 0, 0, 16, 0, 1]).unwrap();
+        socket.write_all(&vec![0xff; 1024 * 1024 + 1]).unwrap();
         socket.write_all(&[3, 0, 0, 0, 0, 0, 0, 1, 0xe9]).unwrap();
     });
     let session = connect(ConnectionOptions {
@@ -179,6 +181,10 @@ fn explicit_vnc_uses_challenge_and_requests_incremental_frames() {
         session.control.take_frame().unwrap().bgra,
         [22, 33, 44, 255]
     );
+    assert!(matches!(
+        session.events.recv_timeout(Duration::from_secs(4)).unwrap(),
+        Event::ClipboardTooLarge
+    ));
     match session.events.recv_timeout(Duration::from_secs(4)).unwrap() {
         Event::Clipboard(text) => assert_eq!(text, "é"),
         _ => panic!("missing VNC clipboard event"),
@@ -317,6 +323,19 @@ fn native_rsa_session_requires_tunnel_then_transfers_pixels_input_and_clipboard(
             .write(&mut socket, &[0x14, 0, 0, 4, 0, 0, 0, 2])
             .unwrap();
         assert_eq!(reader.array::<8>().unwrap(), [11, 0, 0, 0, 0, 0, 0, 0]);
+        // A large pasteboard and the next screen update can share a tunnel
+        // packet. None of the pasteboard's bytes are RFB message types.
+        let mut mixed = vec![0x1f, 0, 0, 0, 0, 0, 0, 42];
+        mixed.extend_from_slice(&(8 * 1024 * 1024 + 1_u32).to_be_bytes());
+        mixed.extend_from_slice(&5_u32.to_be_bytes());
+        mixed.extend_from_slice(&[0xff; 5]);
+        mixed.extend_from_slice(&raw_update);
+        outbound.write(&mut socket, &mixed).unwrap();
+        assert_eq!(reader.array::<6>().unwrap(), [5, 0, 0, 1, 0, 1]);
+        assert_eq!(reader.array::<8>().unwrap(), [4, 0, 0, 0, 0, 0, 0, 120]);
+        assert_eq!(reader.array::<8>().unwrap(), [11, 0, 0, 0, 0, 0, 0, 42]);
+        outbound.write(&mut socket, &echoed).unwrap();
+        assert_eq!(reader.array::<8>().unwrap(), [11, 0, 0, 0, 0, 0, 0, 0]);
         outbound
             .write(
                 &mut socket,
@@ -348,6 +367,15 @@ fn native_rsa_session_requires_tunnel_then_transfers_pixels_input_and_clipboard(
         session.events.recv_timeout(Duration::from_secs(4)).unwrap(),
         Event::ClipboardChanged
     ));
+    session.control.request_clipboard().unwrap();
+    let next = || session.events.recv_timeout(Duration::from_secs(4)).unwrap();
+    assert!(matches!(next(), Event::ClipboardTooLarge));
+    assert!(matches!(next(), Event::FrameReady));
+    assert_eq!(session.control.take_frame().unwrap().bgra, frame.bgra);
+    session.control.pointer(1, 1, 0).unwrap();
+    session.control.key(120, false).unwrap();
+    session.control.request_clipboard().unwrap();
+    assert!(matches!(next(), Event::Clipboard(text) if text == "剪贴板\n🦀"));
     session.control.request_clipboard().unwrap();
     assert!(matches!(
         session.events.recv_timeout(Duration::from_secs(4)).unwrap(),

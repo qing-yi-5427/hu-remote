@@ -147,7 +147,7 @@ Mac 快捷键与文字输入	Mac shortcuts and text entry
 移到顶部或按 F10 显示工具栏 · F11 退出全屏	Move to the top or press F10 for tools · F11 exits full screen
 Windows 剪贴板已更新，保留了新内容。	The newer Windows clipboard content was kept.
 Mac 剪贴板中没有可接收的文本。	There is no text to receive from the Mac clipboard.
-Mac 剪贴板文本超过支持范围。	The Mac clipboard text exceeds the supported limit.
+Mac 剪贴板内容过大，已跳过本次同步。	The Mac clipboard is too large. Skipped this sync.
 无法读取 Windows 剪贴板状态。	Could not read the Windows clipboard state.
 请先激活查看窗口。	Activate the viewer window first.
 VNC 模式会接收远端主动发送的文本。	VNC mode receives text when the remote device sends it.
