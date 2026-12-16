@@ -195,8 +195,14 @@ export class HpSession {
 
     // ----- lifecycle -----
 
-    start() {
-        if (this.state !== 'idle' || this._ws) return;
+    start({ warmLocalHevc = false } = {}) {
+        if (this.state !== 'idle' || this._ws || this._torn) return;
+        // Studio already knows its requested geometry. Only prepare the
+        // local decoder while the Mac creates the virtual display. Media
+        // keys and the offer still wait for encryption and Message 1.
+        if (warmLocalHevc && this._videoCodecs[0] === 'hevc') {
+            this._primingNative = this._prepareNative(true);
+        }
         this._visibility?.addEventListener('visibilitychange', this._onVisibilityChange);
         const deadline = this._now() + 2 * MESSAGE1_MS;
         this._openMedia(false);
@@ -417,8 +423,7 @@ export class HpSession {
     _maybeOffer() {
         if (this.state !== 'idle' || !this._wsOpen || this._offerHeld) return;
         if (!this._message1) {
-            // The Mac is still provisioning its display. Prime only the local
-            // decoder after encryption, without creating or sending any keys.
+            // Prime any remaining local decoder once encryption is active.
             // The sink checks the final geometry and color space before reuse.
             this._primingNative ??= this._prepareNative(true);
             return;

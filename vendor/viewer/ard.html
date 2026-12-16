@@ -544,9 +544,29 @@
             UI.rfb?.disconnect();
         }
 
+        // A successful RFB login is earlier than the first complete virtual
+        // picture. Keep progress visible until the sink can place that picture.
+        function virtualStartup(state) {
+            if (!mirraHost) return;
+            const root = document.documentElement;
+            const label = document.getElementById('noVNC_transition_text');
+            if (state === 'requested') {
+                root.classList.add('deskPreparingVirtual');
+                label.textContent = t('Mac 正在准备虚拟屏…');
+                window.ipc.postMessage('virtual-display-requested');
+            } else if (root.classList.contains('deskPreparingVirtual')) {
+                if (state === 'offering') {
+                    label.textContent = t('正在打开虚拟屏画面…');
+                } else if (state === 'revealing' || state === 'streaming' || state === 'failed' || state === 'closed') {
+                    root.classList.remove('deskPreparingVirtual');
+                }
+            }
+        }
+
         function ardOnHpState(e) {
             if (this !== UI.rfb) return;
             const d = e.detail;
+            virtualStartup(d.state);
             if (d.state === 'streaming') {
                 const v = d.video;
                 const rfb = UI.rfb;
@@ -1513,6 +1533,9 @@
                     configureConsent(rfb, { mode: requestMode, name: requestName });
                 }
                 UI.rfb.addEventListener('ardhpstate', ardOnHpState);
+                UI.rfb.addEventListener('ardhpreveal', function () {
+                    if (this === UI.rfb) virtualStartup('revealing');
+                });
                 UI.rfb.addEventListener('ardhpresized', ardFollowSchedule);
                 // Without the selector there would be no way back to
                 // the other displays, so stay on all of them
@@ -1620,6 +1643,9 @@
         UI.connectFinished = function (e) {
             _origConnectFinished.call(UI, e);
             const signed = UI.rfb;
+            if (signed?._ardRequireVirtual && signed._ardVirtualDisplayAsked && signed._ardHp) {
+                virtualStartup('requested');
+            }
             if (mirraHost && signed?._huSubmitted && signed._rfbAppleARD) {
                 const confirm = () => {
                     if (UI.rfb === signed && signed._huSubmitted && signed._ardEncryptionEnabled) {
@@ -1704,6 +1730,7 @@
         const _origDisconnectFinished = UI.disconnectFinished;
         UI.disconnectFinished = function (e) {
             if (mirraHost && this !== UI.rfb) return;
+            virtualStartup('closed');
             window.huAwakeStatus = undefined;
             mirraHost?.postMessage('mirraWin:ended');
             ardHideAvatar();
@@ -2411,7 +2438,7 @@
 
     <!-- Transition screens -->
     <div id="noVNC_transition">
-        <div id="noVNC_transition_text"></div>
+        <div id="noVNC_transition_text" role="status"></div>
         <div>
         <input type="button" id="noVNC_cancel_reconnect_button" value="Cancel" data-studio-value="取消">
         </div>

@@ -499,6 +499,11 @@ RFB.prototype._ardBeforeHpReveal = function (width, height) {
         }
     }
     this._ardHpReveal(width, height);
+    // The native presenter must measure an unobstructed viewport before it
+    // can acknowledge visibility. Only clear progress for an approved picture.
+    if (this._mirraWindowsViewer && this._ardRequireVirtual) {
+        this.dispatchEvent(new CustomEvent("ardhpreveal"));
+    }
     return true;
 };
 
@@ -2182,7 +2187,9 @@ RFB.prototype._ardHpStart = function () {
         log: msg => Log.Info("ARD HP: " + msg),
         warn: msg => Log.Warn("ARD HP: " + msg),
     });
-    this._ardHp.start();
+    this._ardHp.start({
+        warmLocalHevc: !!(this._mirraWindowsViewer && this._ardVirtualDisplayAsked && this._ardRequireVirtual),
+    });
 };
 
 // The part of the framebuffer noVNC's canvas shows, which is not all of it

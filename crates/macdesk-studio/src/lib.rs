@@ -292,6 +292,21 @@ fn run(
         && options.get("--session").is_some_and(|v| v == "highperf");
     let native_gpu = gpu_mode == Some("1") || auto_gpu;
     let presentation = native_gpu.then(|| hevc::gpu::WindowSurface::new(clipboard_owner));
+    let media_mode = if tunnel.is_some() {
+        bridge::MediaMode::Disabled
+    } else if signin.is_some()
+        && options.get("--autostart").is_some_and(|v| v == "1")
+        && options.get("--session").is_some_and(|v| v == "highperf")
+        && !options.contains_key("--consent")
+    {
+        bridge::MediaMode::AutoStart {
+            probe_hevc: !options
+                .get("--codec")
+                .is_some_and(|v| v.eq_ignore_ascii_case("h264")),
+        }
+    } else {
+        bridge::MediaMode::Available
+    };
     let prefix = runtime
         .block_on(bridge::start(
             mac,
@@ -300,7 +315,7 @@ fn run(
             } else {
                 None
             },
-            tunnel.is_none(),
+            media_mode,
             !read_only,
             clipboard_owner,
             shared.clone(),
@@ -437,6 +452,7 @@ fn run(
                     | "virtual-awake-on"
                     | "virtual-awake-off"
                     | "signin"
+                    | "virtual-display-requested"
                     | "login-confirmed"
                     | "login-manual"
             ) && !msg.uri().to_string().starts_with(&session_page)
@@ -517,6 +533,7 @@ fn run(
                     }
                     *flow = ControlFlow::Exit;
                 }
+                "virtual-display-requested" if submitted=>signal("DISPLAY"),
                 "login-confirmed" if submitted=>{submitted=false;signal("AUTHENTICATED");}
                 "login-manual"=>{submitted=false;signal("MANUAL");}
                 "signin" => {

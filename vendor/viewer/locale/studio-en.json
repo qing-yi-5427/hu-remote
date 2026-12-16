@@ -247,6 +247,8 @@
   "查看或操作 Mac 现有显示器上的桌面": "See and control what is on the Mac's own screens",
   "专用虚拟显示器": "Virtual Display",
   "由 Mac 为这次会话生成新的桌面": "A display the Mac makes for this session",
+  "Mac 正在准备虚拟屏…": "Your Mac is preparing the virtual display…",
+  "正在打开虚拟屏画面…": "Waiting for the first picture…",
   "高性能模式": "High Performance",
   "标准模式": "Standard",
   "适合大多数网络环境": "Works with most network conditions",

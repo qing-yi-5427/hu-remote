@@ -312,7 +312,7 @@ describe('High Performance session', () => {
                                             width: 3840, height: 2160 });
     let states, offers, sinks, session, ws, resizes;
 
-    function create(extra = {}) {
+    function create(extra = {}, startup) {
         states = [];
         offers = [];
         sinks = [];
@@ -332,7 +332,7 @@ describe('High Performance session', () => {
                 return sink;
             },
         }, extra));
-        session.start();
+        session.start(startup);
         ws = FakeWebSocket.last;
         return session;
     }
@@ -775,6 +775,40 @@ describe('High Performance session', () => {
         strictEqual(session.state, 'streaming');
         strictEqual(ws.closed, false);
         strictEqual(session.stats.codecFallback.reason, 'no-answer');
+    });
+
+    it('can open the local HEVC decoder before the virtual display reply without releasing media keys', async () => {
+        const calls = [];
+        const socket = { close() {} };
+        create({holdOffer: true, prepareHevc: async (stripes, initial) => {
+            calls.push([stripes, initial]);
+            return socket;
+        }}, {warmLocalHevc:true});
+        deepStrictEqual(calls, [[4, true]]);
+        ws.open();
+        session.handleMessage1(message1());
+        await settle();
+        strictEqual(session._secrets, null);
+        strictEqual(ws.sent.length, 0);
+        strictEqual(offers.length, 0);
+        session.releaseOffer();
+        await until(() => offers.length === 1);
+        session.handleAnswer(await answer());
+        await until(() => session.state === 'waiting');
+        strictEqual(sinks[0].opts.preparedNative, socket);
+        deepStrictEqual(calls, [[4, true]]);
+    });
+
+    it('releases an unused early decoder and leaves AVC preparation gated', async () => {
+        let closed = 0, avc = 0;
+        create({holdOffer:true, prepareHevc:async () => ({close() { closed++; }})}, {warmLocalHevc:true});
+        session.close();
+        await until(() => closed === 1);
+        create({holdOffer:true, videoCodecs:['h264'], prepareAvc:async () => { avc++; }}, {warmLocalHevc:true});
+        ws.open();
+        strictEqual(avc, 0);
+        session.releaseOffer();
+        strictEqual(avc, 1);
     });
 
     it('primes once after encryption while the Mac provisions the display and never offers early', async () => {

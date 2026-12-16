@@ -64,6 +64,7 @@ impl StudioLaunch {
                             progress.phase("正在连接 Mac…");
                         }
                         "HU:LOGIN" => progress.phase("正在验证账户…"),
+                        "HU:DISPLAY" if !authenticated => progress.phase("Mac 正在准备虚拟屏…"),
                         "HU:AUTHENTICATED" if !authenticated && !cancelled => {
                             authenticated = true;
                             let _ = progress.login.send(true);

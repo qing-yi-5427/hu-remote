@@ -675,15 +675,20 @@ it('holds a decoded first picture until delayed authenticated virtual layout arr
     h.rfb._ardEncryptionEnabled = true;
     const seen = [];
     h.rfb._ardHpReveal = (...size) => seen.push(size);
+    h.rfb.addEventListener('ardhpreveal', () => seen.push('clear progress'));
     h.rfb._ardHp.revealVirtualPicture = () => {
-        if (h.rfb._ardBeforeHpReveal(1920, 1080)) h.rfb._ardFinishedHpReveal();
+        if (h.rfb._ardBeforeHpReveal(1920, 1080)) {
+            // Placement runs synchronously before the native visibility ack.
+            deepStrictEqual(seen, [[1920, 1080], 'clear progress']);
+            h.rfb._ardFinishedHpReveal();
+        }
     };
     strictEqual(h.rfb._ardBeforeHpReveal(1920, 1080), false);
     strictEqual(h.rfb.viewOnly, true);
     deepStrictEqual(seen, []);
     h.rfb._ardApplyDisplayInfo2({version:5,flags:21,width:1920,height:1080,displays:[]},0,0);
     await Promise.resolve();
-    deepStrictEqual(seen, [[1920, 1080]]);
+    deepStrictEqual(seen, [[1920, 1080], 'clear progress']);
     strictEqual(h.rfb.viewOnly, false);
     strictEqual(h.rfb._ardVirtualRoute, null);
 });

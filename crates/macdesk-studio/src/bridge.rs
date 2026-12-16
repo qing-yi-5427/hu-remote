@@ -27,7 +27,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{OnceCell, Semaphore},
+    sync::{OnceCell, Semaphore, oneshot},
 };
 
 use crate::srtp::{self, MediaReceiver};
@@ -126,6 +126,61 @@ async fn dial(host: &str, port: u16, discovered: Option<IpAddr>) -> io::Result<T
     TcpStream::from_std(stream)
 }
 
+pub(crate) enum MediaMode {
+    Disabled,
+    Available,
+    AutoStart { probe_hevc: bool },
+}
+
+// A user-initiated direct connection can resolve the Mac and open TCP while
+// WebView2 loads. Only the first authorized /wire upgrade may take the socket.
+// No RFB bytes, credentials, or media peer are supplied before that upgrade.
+struct WireTarget {
+    target: Target,
+    initial: Mutex<Option<oneshot::Receiver<io::Result<TcpStream>>>>,
+}
+
+impl WireTarget {
+    fn new(target: Target, preconnect: bool, lifetime: Duration) -> Arc<Self> {
+        let route = Arc::new(Self {
+            target,
+            initial: Mutex::new(None),
+        });
+        if preconnect && !matches!(route.target, Target::Direct { wake: Some(_), .. }) {
+            let (mut send, receive) = oneshot::channel();
+            *route.initial.lock().unwrap() = Some(receive);
+            let target = route.target.clone();
+            let owner = Arc::downgrade(&route);
+            tokio::spawn(async move {
+                let result = tokio::select! {
+                    _ = send.closed() => return,
+                    result = target.connect() => result,
+                };
+                if send.send(result).is_ok() {
+                    // A slow or abandoned navigation must not pin a remote
+                    // connection. Never time out a socket already claimed.
+                    tokio::time::sleep(lifetime).await;
+                    if let Some(route) = owner.upgrade() {
+                        route.initial.lock().unwrap().take();
+                    }
+                }
+            });
+        }
+        route
+    }
+
+    async fn connect(&self) -> io::Result<TcpStream> {
+        let initial = self.initial.lock().unwrap().take();
+        if let Some(receive) = initial
+            && let Ok(result) = receive.await
+        {
+            return result;
+        }
+        // Reconnects always use a fresh lookup, including after expiry.
+        self.target.connect().await
+    }
+}
+
 struct WirePeer(Arc<Mutex<Option<SocketAddr>>>);
 
 impl Drop for WirePeer {
@@ -136,7 +191,7 @@ impl Drop for WirePeer {
 
 #[derive(Clone)]
 struct Session {
-    target: Target,
+    connection: Arc<WireTarget>,
     identity: Option<ard_core::identity::HostIdentity>,
     peer: Arc<Mutex<Option<SocketAddr>>>,
     authority: String,
@@ -174,7 +229,7 @@ struct GpuQuery {
 pub async fn start(
     target: Target,
     identity: Option<ard_core::identity::HostIdentity>,
-    allow_media: bool,
+    media_mode: MediaMode,
     allow_clipboard: bool,
     clipboard_owner: isize,
     hevc_shared: crate::hevc_shared::Broker,
@@ -185,7 +240,11 @@ pub async fn start(
     let origin = format!("http://{authority}");
     let prefix = format!("/{}", uuid::Uuid::new_v4().simple());
     let state = Session {
-        target,
+        connection: WireTarget::new(
+            target,
+            matches!(media_mode, MediaMode::AutoStart { .. }),
+            Duration::from_secs(3),
+        ),
         identity,
         peer: Arc::new(Mutex::new(None)),
         authority,
@@ -196,7 +255,7 @@ pub async fn start(
         decoders: Arc::new(Semaphore::new(16)),
         hevc_available: Arc::new(OnceCell::new()),
         avc_available: Arc::new(OnceCell::new()),
-        allow_media,
+        allow_media: !matches!(media_mode, MediaMode::Disabled),
         allow_clipboard,
         hevc_shared,
         hevc_gpu: hevc_gpu.map(|window| GpuRelay {
@@ -208,6 +267,9 @@ pub async fn start(
             clipboard_owner,
         ))),
     };
+    if matches!(media_mode, MediaMode::AutoStart { probe_hevc: true }) {
+        preflight_hevc(state.hevc_available.clone());
+    }
     let routes = Router::new()
         .route("/wire", get(wire))
         .route(
@@ -239,8 +301,16 @@ pub async fn start(
     });
     Ok(format!("{origin}{prefix}/"))
 }
-// Start the isolated driver check while WebView loads the viewer modules.
-// Both this preflight and the authenticated endpoint share one result.
+// The direct launcher, manual page navigation and decoder endpoint all
+// share the result of one isolated driver check per viewer.
+fn preflight_hevc(available: Arc<OnceCell<bool>>) {
+    tokio::spawn(async move {
+        available
+            .get_or_init(|| probe_nvdec(crate::hevc::NativeFormat::Hevc444))
+            .await;
+    });
+}
+
 fn needs_hevc_probe(query: &str) -> bool {
     let mut high_performance = false;
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
@@ -269,11 +339,7 @@ async fn gate(State(s): State<Session>, req: Request, next: Next) -> Response {
         && req.uri().query().is_some_and(needs_hevc_probe);
     let mut response = next.run(req).await;
     if preflight && response.status().is_success() {
-        tokio::spawn(async move {
-            s.hevc_available
-                .get_or_init(|| probe_nvdec(crate::hevc::NativeFormat::Hevc444))
-                .await;
-        });
+        preflight_hevc(s.hevc_available);
     }
     let h = response.headers_mut();
     h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
@@ -489,7 +555,7 @@ async fn wire(State(s): State<Session>, h: HeaderMap, ws: WebSocketUpgrade) -> R
         .on_upgrade(move |ws| async move {
             let _slot = slot;
             let (mut rx, mut tx) = ws.split();
-            let dial = s.target.connect();
+            let dial = s.connection.connect();
             tokio::pin!(dial);
             let mut early_input = None;
             let connected = tokio::select! {
@@ -668,7 +734,7 @@ async fn media(
     let Ok(slot) = s.media.try_acquire_owned() else {
         return StatusCode::CONFLICT.into_response();
     };
-    let peer = match &s.target {
+    let peer = match &s.connection.target {
         Target::Fixed(address) => Some(*address),
         Target::Direct { .. } => *s.peer.lock().unwrap(),
     };
@@ -967,6 +1033,76 @@ async fn capture_packets(
 #[cfg(test)]
 mod capture_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn early_tcp_is_silent_preserves_the_banner_and_is_used_only_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::Fixed(listener.local_addr().unwrap());
+        let route = WireTarget::new(target, true, Duration::from_secs(3));
+        let (mut mac, first) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut banner = [0; 12];
+        assert_eq!(
+            mac.try_read(&mut banner).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        mac.write_all(b"RFB 003.889\n").await.unwrap();
+        let mut live = route.connect().await.unwrap();
+        assert_eq!(live.local_addr().unwrap(), first);
+        live.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"RFB 003.889\n");
+        let second = route.connect().await.unwrap();
+        assert_ne!(second.local_addr().unwrap(), first);
+        assert_eq!(
+            listener.accept().await.unwrap().1,
+            second.local_addr().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn unused_preconnect_expires_and_a_later_connection_can_start() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::Fixed(listener.local_addr().unwrap());
+        let route = WireTarget::new(target, true, Duration::from_millis(30));
+        let (mut mac, _) = listener.accept().await.unwrap();
+        let mut byte = [0];
+        let read = tokio::time::timeout(Duration::from_secs(2), mac.read(&mut byte))
+            .await
+            .unwrap();
+        assert_eq!(read.unwrap(), 0);
+        let connected = route.connect().await.unwrap();
+        assert_eq!(
+            listener.accept().await.unwrap().1,
+            connected.local_addr().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_and_wake_routes_only_connect_on_demand() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manual = WireTarget::new(Target::Fixed(addr), false, Duration::from_secs(3));
+        let wake = WireTarget::new(
+            Target::Direct {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                wake: Some(String::new()),
+                discovered: None,
+                fallback: None,
+            },
+            true,
+            Duration::from_secs(3),
+        );
+        assert!(manual.initial.lock().unwrap().is_none());
+        assert!(wake.initial.lock().unwrap().is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), listener.accept())
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn direct_route_uses_backup_only_when_tcp_fails() {
