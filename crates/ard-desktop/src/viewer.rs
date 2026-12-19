@@ -107,13 +107,14 @@ impl Viewer {
         Self {
             info,
             control,
+            clipboard: Clipboard::new(hwnd)
+                .directions(profile.clipboard_to_mac, profile.clipboard_to_windows),
             profile,
             label,
             texture: None,
             cursor: None,
             cursor_icon: egui::CursorIcon::Default,
             input: RemoteInput::default(),
-            clipboard: Clipboard::new(hwnd),
             actual_size: false,
             pan: Pan::default(),
             full_toolbar: FullscreenToolbar::default(),
@@ -604,7 +605,10 @@ impl Viewer {
             }
             let available = self.profile.clipboard;
             if ui
-                .add_enabled(available, egui::Button::new(t("发送 Windows 剪贴板")))
+                .add_enabled(
+                    available && self.profile.clipboard_to_mac,
+                    egui::Button::new(t("发送 Windows 剪贴板")),
+                )
                 .clicked()
             {
                 let message = self.clipboard.send(&self.control, true);
@@ -617,7 +621,10 @@ impl Viewer {
                 ui.close();
             }
             if ui
-                .add_enabled(available, egui::Button::new(t("接收 Mac 剪贴板")))
+                .add_enabled(
+                    available && self.profile.clipboard_to_windows,
+                    egui::Button::new(t("接收 Mac 剪贴板")),
+                )
                 .clicked()
             {
                 let result = self.clipboard.request(ctx, &self.control);

@@ -65,7 +65,7 @@ export async function sendClipboardImage(rfb, blob, current = () => true) {
     const n = te.encode(name), scrap = new Uint8Array(20+n.length+bytes.length);
     put32(scrap,0,1); put32(scrap,4,n.length); scrap.set(n,8); put32(scrap,16+n.length,bytes.length); scrap.set(bytes,20+n.length);
     const zipped = new Deflator().deflate(scrap);
-    if(zipped.length > 7*MiB) throw error(t('图片超出 Mac 剪贴板传输上限（压缩后 7 MiB）。'));
+    if(zipped.length > 7*MiB) throw new RangeError(t('图片超出 Mac 剪贴板传输上限（压缩后 7 MiB）。'));
     const b = new Uint8Array(16+zipped.length); b[0]=31; put32(b,4,rfb._ardClipboardSessionId || 0); put32(b,8,scrap.length); put32(b,12,zipped.length); b.set(zipped,16);
     if(!current())return false;
     requireSession(rfb,true); rfb._ardClipboardOutgoing=null; tx(rfb,b); return true;

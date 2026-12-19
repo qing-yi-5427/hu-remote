@@ -90,7 +90,20 @@ body:not(.deskShowControls) #noVNC_control_bar_anchor {visibility:hidden}
 #mirraWinPanel h2 {margin:0 0 20px;font:600 21px var(--ui)}
 #mirraWinPanel label {padding:2px 0 10px;color:var(--text)}
 #mirraWinPanel :is(input,textarea,select) {width:100%;margin-top:6px}
-#mirraWinPanel input[type=checkbox] {width:auto;min-height:unset;accent-color:var(--accent)}
+/* Keep checkbox labels clickable and separate from text-field and noVNC decoration. */
+#mirraWinPanel label.mirraCheck {
+    display:flex; align-items:center; gap:9px; min-height:32px; padding:2px 0;
+    cursor:pointer; line-height:1.45; overflow-wrap:anywhere;
+}
+#mirraWinPanel .mirraCheck input[type=checkbox] {
+    appearance:auto; flex:0 0 17px; width:17px; height:17px; min-height:0;
+    margin:0; padding:0; border:0; background:none; accent-color:var(--accent);
+    cursor:inherit; transition:none;
+}
+#mirraWinPanel .mirraCheck input[type=checkbox]::before,
+#mirraWinPanel .mirraCheck input[type=checkbox]::after {content:none}
+#mirraWinPanel .mirraCheck input[type=checkbox]:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+#mirraWinPanel label.mirraCheck:has(:disabled) {cursor:default; color:var(--muted)}
 #mirraWinPanel button {margin:3px 5px 3px 0;min-height:32px;padding:5px 12px;font:14px var(--ui);
     border:1px solid var(--stroke);border-bottom-color:light-dark(#c2c2c2,#545454);border-radius:4px;color:var(--text);background:var(--surface)}
 #mirraWinPanel button:hover {background:var(--hover)} #mirraWinPanel :disabled {opacity:.5;cursor:default}

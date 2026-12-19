@@ -9,7 +9,7 @@ async function signature(blob) {
     return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-export function systemImages(allowed) {
+export function systemImages(allowed, notify = () => {}) {
     let state;
 
     function connection(rfb) {
@@ -21,10 +21,13 @@ export function systemImages(allowed) {
         return state;
     }
 
-    function observe(rfb, sequence, image) {
+    function observe(rfb, sequence, image, baseline) {
         if (!Number.isInteger(sequence) || sequence <= 0 || sequence > 0xffffffff) return;
         const current = connection(rfb);
-        current.initial ??= sequence;
+        // A screenshot can arrive between enablement and the first 350 ms poll.
+        // Older bridges do not supply a baseline. Keep their first poll private.
+        current.initial ??= Number.isInteger(baseline) && baseline > 0 && baseline <= 0xffffffff ?
+            baseline : sequence;
         if (sequence !== current.observed) current.localVersion++;
         current.observed = sequence;
         current.observedImage = image === sequence ? image : null;
@@ -49,11 +52,16 @@ export function systemImages(allowed) {
         task.promise = (async () => {
             const reply = await fetch('clipboard-image', {
                 method: 'POST',
-                headers: { 'X-Perch-Clipboard-Sequence': String(sequence) },
+                headers: {
+                    'X-Perch-Clipboard-Sequence': String(sequence),
+                    ...(explicit ? { 'X-Perch-Clipboard-Paste': '1' } : {}),
+                },
             });
             if (!valid()) return false;
             if ([204, 413, 422].includes(reply.status)) {
                 current.handled = sequence;
+                if (reply.status === 413) notify(t('图片太大，不能复制；可另存原图。'));
+                if (reply.status === 422) notify(t('Windows 图片剪贴板不可用'));
                 return false;
             }
             if (!reply.ok) throw new Error(t('Windows 图片剪贴板不可用'));
@@ -66,7 +74,13 @@ export function systemImages(allowed) {
             current.local = hash;
             current.remote = null;
             return true;
-        })().catch(() => {
+        })().catch(error => {
+            if (!valid()) return false;
+            if (error instanceof RangeError) {
+                current.handled = sequence;
+                notify(t('图片超出 Mac 剪贴板传输上限（压缩后 7 MiB）。'));
+                return false;
+            }
             current.retry = { sequence, after: performance.now() + RETRY_DELAY };
             return false;
         }).finally(() => { current.reading = null; });
@@ -113,6 +127,7 @@ export function systemImages(allowed) {
         observe,
         delivered(rfb, sequence) { return state?.rfb === rfb && state.delivered === sequence; },
         pending(rfb) { return state?.rfb === rfb && pendingLocal(state); },
+        reset() { state = undefined; },
         textChanged() {
             if (state) {
                 state.local = state.remote = state.delivered = null;

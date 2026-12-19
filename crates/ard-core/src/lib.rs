@@ -90,6 +90,7 @@ pub enum Event {
     Cursor(Cursor),
     SystemCursor(u8),
     Bell,
+    RemoteEnded,
     Disconnected(String),
 }
 
@@ -99,6 +100,7 @@ pub enum Error {
     Address(io::Error),
     Authentication(&'static str),
     Protocol(&'static str),
+    RemoteEnded,
     Io(io::Error),
     Cancelled,
     Closed,
@@ -132,6 +134,7 @@ impl fmt::Display for Error {
                 formatter.write_str("Mac 已断开连接。")
             }
             Self::Io(error) => write!(formatter, "{error}"),
+            Self::RemoteEnded => formatter.write_str("Mac 上的用户结束了屏幕共享。"),
             Self::Cancelled => formatter.write_str("已取消连接。"),
             Self::Closed => formatter.write_str("屏幕共享已断开。"),
             Self::QueueFull => formatter.write_str("Mac 未及时接收操作，屏幕共享已断开。"),

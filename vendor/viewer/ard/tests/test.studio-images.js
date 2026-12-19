@@ -91,3 +91,39 @@ test('an incoming image can retry contention and uses the last observed Windows 
     strictEqual(await images.receive(session, png), true);
     strictEqual(attempted, 2);
 });
+
+test('the first Windows screenshot after enablement survives a late first poll', async context => {
+    const payloads = [], headers = [];
+    const session = mockSession(payloads);
+    context.mock.method(globalThis, 'fetch', (_, options) => {
+        headers.push(options.headers);
+        return new Response(png);
+    });
+    const images = systemImages(() => true);
+    images.observe(session, 22, 22, 21);
+    strictEqual(await images.send(session, 22), true);
+    strictEqual(await images.send(session, 22), false);
+    images.reset();
+    images.observe(session, 23, 23, 23);
+    strictEqual(await images.send(session, 23), false);
+    strictEqual(await images.send(session, 23, true), true);
+    strictEqual(headers[0]['X-Perch-Clipboard-Paste'], undefined);
+    strictEqual(headers[1]['X-Perch-Clipboard-Paste'], '1');
+    strictEqual(payloads.length, 2);
+});
+
+test('a rejected image reports once and the next screenshot still uploads', async context => {
+    const payloads = [], notices = [];
+    const session = mockSession(payloads);
+    let attempts = 0;
+    context.mock.method(globalThis, 'fetch', () => ++attempts === 1 ?
+        new Response(null, {status: 422}) : new Response(png));
+    const images = systemImages(() => true, message => notices.push(message));
+    images.observe(session, 3, 3, 2);
+    strictEqual(await images.send(session, 3), false);
+    strictEqual(await images.send(session, 3), false);
+    images.observe(session, 4, 4, 2);
+    strictEqual(await images.send(session, 4), true);
+    strictEqual(notices.length, 1);
+    strictEqual(attempts, 2);
+});

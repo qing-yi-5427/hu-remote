@@ -159,6 +159,8 @@ import { FIXED_WINDOW_DEFAULT, fixedWindowCss, parseFixedWindow } from './ard/st
             ardSessionType:mode.value?'share':session.value || (wantsFixed ? (ssh ? 'virtual' : 'highperf') : ''),consent:mode.value,requester:requester.value.trim()});
         params.set('deskReadOnly',q.get('readOnly')==='1'?'1':'0');
         params.set('deskClipboard',q.get('clipboard')==='0'?'0':'1');
+        params.set('deskClipboardToMac',q.get('clipboardToMac')==='0'?'0':'1');
+        params.set('deskClipboardToWindows',q.get('clipboardToWindows')==='0'?'0':'1');
         params.set('deskCtrlCommand',q.get('ctrlCommand')==='0'?'0':'1');
         params.set('deskReconnect',q.get('reconnect')==='0'?'0':'1');
         const codec = q.get('codec');

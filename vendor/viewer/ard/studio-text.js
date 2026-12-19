@@ -4,10 +4,14 @@ import { systemImages } from './studio-images.js';
 const maxCharacters = 1024 * 1024;
 const encoded = new TextEncoder();
 
-export function installStudioText({ current, sync, ctrlCommand, notify }) {
+export function installStudioText({ current, sync, ctrlCommand, notify, toMac = true, toWindows = true }) {
     let nextId = 0;
     let generation = 0;
     let polling = false;
+    let attached = false;
+    // Receive-only sessions must not periodically overwrite a newer
+    // Windows copy with an unchanged Mac pasteboard.
+    let awaitRemoteChange = !toMac;
     const replies = new Map();
     window.perchDeskClipboardResult = reply => replies.get(reply.id)?.(reply);
 
@@ -23,7 +27,7 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
             replies.delete(id);
             resolve(text);
         });
-        window.ipc.postMessage('text-clipboard:' + JSON.stringify({kind:'read', id, force}));
+        window.ipc.postMessage('text-clipboard:' + JSON.stringify({kind:'read', id, force, observe:!toMac}));
     });
 
     const usable = rfb => rfb && rfb === current() && rfb._rfbAppleARD &&
@@ -31,13 +35,15 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
 
     async function sendLocal(force, rfb = current(), allowImage = true, paste = false) {
         const epoch = generation;
+        if (!toMac && (force || !toWindows)) return false;
         const guarded = !force || paste;
-        const valid = () => !guarded || (epoch === generation && sync() && document.hasFocus());
+        const valid = () => epoch === generation && (!guarded || (sync() && document.hasFocus()));
         if (!valid() || !usable(rfb)) return false;
         const reply = await readWindows(force);
         if (!valid() || !usable(rfb) || !reply || requested?.resolve) return false;
         if (paste && reply.remote) return true;
-        images.observe(rfb, reply.sequence, reply.image);
+        images.observe(rfb, reply.sequence, toMac ? reply.image : null, reply.baseline);
+        if (!toMac) return false;
         if (typeof reply.text !== 'string') {
             if (paste && reply.image && images.delivered(rfb, reply.image)) return true;
             const sent = allowImage && await images.send(rfb, reply.image, paste);
@@ -48,7 +54,7 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
     }
 
     function sendText(text, rfb = current()) {
-        if (!usable(rfb) || typeof text !== 'string' || text.length > maxCharacters ||
+        if (!toMac || !usable(rfb) || typeof text !== 'string' || text.length > maxCharacters ||
             text.includes('\0') || encoded.encode(text).byteLength > maxCharacters) return false;
         images.textChanged();
         rfb.forceClipboardPaste(text);
@@ -58,7 +64,7 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
         return true;
     }
 
-    const images = systemImages(rfb => sync() && document.hasFocus() && usable(rfb));
+    const images = systemImages(rfb => sync() && document.hasFocus() && usable(rfb), notify);
     let requested;
     let nextRemoteRead = 0;
     let lastWriteWarning = -Infinity;
@@ -95,7 +101,7 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
     }
 
     function requestRemote(rfb = current(), explicit = true) {
-        if (!usable(rfb) || requested?.resolve) return;
+        if (!toWindows || !usable(rfb) || requested?.resolve) return;
         if (explicit) {
             cancel();
             const token = requested = { rfb };
@@ -110,7 +116,7 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
     function receiveText(rfb, signal, writeWindows) {
         return new Promise((resolve, reject) => {
             if (signal?.aborted) return reject(new DOMException('Canceled', 'AbortError'));
-            if (!usable(rfb)) return reject(new Error(t('此会话无法读取 Mac 剪贴板。')));
+            if (!toWindows || !usable(rfb)) return reject(new Error(t('此会话无法读取 Mac 剪贴板。')));
             cancel();
             const id = nextId = (nextId + 1) >>> 0;
             const token = requested = { rfb, id, resolve, reject, signal, writeWindows };
@@ -127,6 +133,14 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
         images.textChanged();
         for (const resolve of replies.values()) resolve(null);
     }
+    function resetSync() {
+        invalidate();
+        cancel();
+        images.reset();
+        awaitRemoteChange = true;
+        if (sync()) window.ipc.postMessage('text-clipboard:{"kind":"baseline"}');
+    }
+
     const poll = async () => {
         const rfb = current();
         if (!sync() || !document.hasFocus() || !usable(rfb) || requested?.resolve) return;
@@ -135,7 +149,7 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
         polling = true;
         try { await sendLocal(false, rfb); }
         finally { polling = false; }
-        if (epoch !== generation) return;
+        if (epoch !== generation || !toWindows || !toMac || awaitRemoteChange) return;
         if (!sync() || !document.hasFocus() || !usable(rfb) || performance.now() < nextRemoteRead) return;
         nextRemoteRead = performance.now() + 1500;
         requestRemote(rfb, false);
@@ -146,15 +160,27 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
     window.addEventListener('pagehide', () => { clearInterval(pollHandle); invalidate(); cancel(); }, { once: true });
 
     function attach(rfb) {
-        invalidate();
-        cancel();
+        if (attached) {
+            resetSync();
+            // Also exclude copies made during a slow reconnect handshake.
+            rfb.addEventListener('ardencryptionstate', () => {
+                if (rfb === current() && rfb._ardEncryptionEnabled) resetSync();
+            }, {once:true});
+        } else attached = true;
         window.dispatchEvent(new Event('perchdesk-text-session'));
         rfb.addEventListener('disconnect', () => {
             if (requested?.rfb === rfb) cancel();
         }, { once: true });
         nextRemoteRead = performance.now() + 1500;
-        rfb._perchAcceptImage = () => sync() && document.hasFocus() && usable(rfb);
+        rfb._perchCanSend = () => toMac && sync() && usable(rfb);
+        rfb._perchRemoteChanged = () => {
+            if (!toWindows || !sync() || !usable(rfb)) return false;
+            awaitRemoteChange = false;
+            return true;
+        };
+        rfb._perchAcceptImage = () => toWindows && !awaitRemoteChange && sync() && document.hasFocus() && usable(rfb);
         rfb._perchRemoteImage = blob => {
+            if (!rfb._perchAcceptImage()) return;
             // Back off repeated copies only after storing or recognizing the image.
             void images.receive(rfb, blob).then(handled => {
                 if (handled && usable(rfb)) nextRemoteRead = performance.now() + 10000;
@@ -174,7 +200,7 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
         rfb._writeClipboard = text => {
             const token = requested?.rfb === rfb ? requested : null;
             const manual = !!token;
-            if (!usable(rfb) || ((!sync() || !document.hasFocus()) && !manual) || typeof text !== 'string') return;
+            if (!toWindows || !usable(rfb) || ((awaitRemoteChange || !sync() || !document.hasFocus()) && !manual) || typeof text !== 'string') return;
             if (text.length > maxCharacters) {
                 rfb._perchClipboardTooLarge(new Error(t('Mac 剪贴板文本超过支持范围。')));
                 return;
@@ -206,8 +232,8 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
             const onlyCtrl = windowsCtrl && !held.has('AltLeft') && !held.has('AltRight') &&
                 !held.has('ShiftLeft') && !held.has('ShiftRight');
             const clipboardChord = mapsCtrl && onlyCtrl && sync() && usable(rfb);
-            const paste = clipboardChord && down && code === 'KeyV';
-            const copy = clipboardChord && !down && (code === 'KeyC' || code === 'KeyX');
+            const paste = toMac && clipboardChord && down && code === 'KeyV';
+            const copy = toWindows && clipboardChord && !down && (code === 'KeyC' || code === 'KeyX');
             if (mapsCtrl && (code === 'ControlLeft' || code === 'ControlRight')) {
                 const left = code === 'ControlLeft';
                 keysym = left ? 0xffeb : 0xffec; // X11 Super, macOS Command
@@ -216,8 +242,9 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
             const epoch = generation;
             const forward = () => {
                 if (code === 'KeyV' && !down && suppressV) { suppressV = false; return; }
+                if (rfb !== current() || rfb._rfbConnectionState !== 'connected') return;
                 original(keysym, code, down, ...locks);
-                if (copy) setTimeout(() => { if (epoch === generation && sync() && document.hasFocus()) requestRemote(rfb, false); }, 220);
+                if (copy) setTimeout(() => { if (epoch === generation && document.hasFocus() && rfb._perchRemoteChanged()) requestRemote(rfb, false); }, 220);
             };
             if (paste || pendingKeys) {
                 const before = pendingKeys || Promise.resolve();
@@ -240,5 +267,5 @@ export function installStudioText({ current, sync, ctrlCommand, notify }) {
         };
     }
 
-    return { attach, invalidate, sendLocal, requestRemote, receiveText, sendText };
+    return { attach, invalidate, resetSync, toMac, toWindows, sendLocal, requestRemote, receiveText, sendText };
 }

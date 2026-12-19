@@ -9,7 +9,14 @@ const MAX_BYTES: usize = 1024 * 1024;
 #[serde(tag = "kind")]
 enum Operation {
     #[serde(rename = "read")]
-    Read { id: u32, force: bool },
+    Read {
+        id: u32,
+        force: bool,
+        #[serde(default)]
+        observe: bool,
+    },
+    #[serde(rename = "baseline")]
+    Baseline,
     #[serde(rename = "write")]
     Write {
         text: String,
@@ -26,21 +33,25 @@ struct Reply {
     text: Option<String>,
     image: Option<u32>,
     sequence: Option<u32>,
+    baseline: Option<u32>,
 }
 
 pub struct Clipboard {
     owner: isize,
     device: Option<arboard::Clipboard>,
     seen: u32,
+    baseline: u32,
     remote: Option<u32>,
 }
 
 impl Clipboard {
     pub fn new(owner: isize) -> Self {
+        let baseline = sequence();
         Self {
             owner,
             device: None,
-            seen: sequence(),
+            seen: baseline,
+            baseline,
             remote: None,
         }
     }
@@ -53,13 +64,22 @@ impl Clipboard {
             return;
         };
         match message {
-            Operation::Read { id, force } => {
+            Operation::Baseline => {
+                self.baseline = sequence();
+                self.seen = self.baseline;
+                self.remote = None;
+            }
+            Operation::Read { id, force, observe } => {
                 let before = sequence();
-                let text = self.read(force);
+                let text = if observe {
+                    self.seen = before;
+                    None
+                } else {
+                    self.read(force)
+                };
                 let current = sequence();
                 let text = (before == current).then_some(text).flatten();
-                let image = text
-                    .is_none()
+                let image = (!observe && text.is_none())
                     .then(crate::image_clipboard::image_sequence)
                     .flatten()
                     .filter(|&image| image == current);
@@ -71,6 +91,7 @@ impl Clipboard {
                         text,
                         image,
                         sequence: (current != 0).then_some(current),
+                        baseline: (self.baseline != 0).then_some(self.baseline),
                     },
                 );
             }
@@ -156,16 +177,14 @@ fn should_replace(
     if current == 0 {
         return Err("busy");
     }
-    if local == Some(incoming) {
-        // Equal text doesn't require clearing another application's formats.
-        return Ok(false);
-    }
     if !force && current != seen {
         // A new local copy may have the same text as the previous copy and
         // different HTML, image or file formats. The sequence takes priority.
         return Err("local-changed");
     }
-    Ok(true)
+    // An unseen equal copy must not be tagged as an echo. Once seen,
+    // keep all additional formats by leaving equal text untouched.
+    Ok(local != Some(incoming))
 }
 
 fn send_reply(view: &wry::WebView, reply: Reply) {
@@ -185,6 +204,7 @@ pub fn observe(view: &wry::WebView, json: &str) {
         return;
     }
     match serde_json::from_str::<Operation>(json) {
+        Ok(Operation::Baseline) => (),
         Ok(Operation::Read { id, .. }) => send_reply(
             view,
             Reply {
@@ -193,6 +213,7 @@ pub fn observe(view: &wry::WebView, json: &str) {
                 text: None,
                 image: None,
                 sequence: None,
+                baseline: None,
             },
         ),
         Ok(Operation::Write { text, force, .. }) => {
@@ -233,7 +254,11 @@ mod tests {
 
     #[test]
     fn equal_text_never_clears_the_clipboard_formats() {
-        for (seen, force) in [(5, false), (6, false), (5, true), (6, true)] {
+        assert_eq!(
+            should_replace(5, 6, Some("same"), "same", false),
+            Err("local-changed")
+        );
+        for (seen, force) in [(6, false), (5, true), (6, true)] {
             assert_eq!(
                 should_replace(seen, 6, Some("same"), "same", force),
                 Ok(false)

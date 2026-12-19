@@ -348,6 +348,8 @@ fn run(
             ("--autostart", "start"),
             ("--view-only", "readOnly"),
             ("--clipboard", "clipboard"),
+            ("--clipboard-to-mac", "clipboardToMac"),
+            ("--clipboard-to-windows", "clipboardToWindows"),
             ("--ctrl-command", "ctrlCommand"),
             ("--reconnect", "reconnect"),
         ] {
@@ -378,8 +380,12 @@ fn run(
     let save_title = locale.text("另存到 Windows").to_owned();
     let settings_error = locale.text("无法保存输入设置：{error}").to_owned();
     #[cfg(feature = "qa")]
-    let initial_script =
-        format!("{initial_script} window.perchDeskQaObserveClipboard = {observe_clipboard};");
+    let initial_script = {
+        let trace = options.get("--qa-stripe-trace").is_some_and(|v| v == "1");
+        format!(
+            "{initial_script} window.perchDeskQaObserveClipboard = {observe_clipboard}; window.huStripeTrace = {trace};"
+        )
+    };
     let mut context = wry::WebContext::new(Some(profile));
     let navigation_prefix = prefix.clone();
     let navigation_presentation = presentation.clone();

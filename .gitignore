@@ -19,9 +19,13 @@
 /qa/*
 !/qa/keep_awake_ssh_loopback.py
 !/qa/native_loopback.py
+!/qa/office-replay.mjs
+!/vendor/viewer/ard/tests/video-fixture.mjs
 !/qa/update_loopback.py
 node_modules/
 __pycache__/
 target/
 *.pyc
 *.pdb
+!/qa/hp_input_breakdown.py
+!/qa/test_hp_input_breakdown.py

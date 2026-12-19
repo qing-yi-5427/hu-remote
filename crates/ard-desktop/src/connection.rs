@@ -354,6 +354,14 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
     }
     loop {
         match session.recv_event(Duration::from_millis(250)) {
+            Ok(Event::RemoteEnded) => {
+                publish(Update::Ended {
+                    reason: ard_core::Error::RemoteEnded.to_string(),
+                    established: true,
+                    retryable: false,
+                });
+                return;
+            }
             Ok(Event::Disconnected(reason)) => {
                 publish(Update::Ended {
                     reason,

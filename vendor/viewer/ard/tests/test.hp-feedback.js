@@ -7,7 +7,7 @@
 import { describe, it } from 'node:test';
 import { deepStrictEqual, strictEqual, ok } from 'node:assert';
 
-import { receiverReport, receptionReport, pictureAck, rateControl, fullIntraRequest } from '../hp/feedback.js';
+import { receiverReport, receptionReport, pictureAck, VideoRateFeedback, fullIntraRequest } from '../hp/feedback.js';
 
 // Helper: hex string → Uint8Array
 function hex(s) {
@@ -183,48 +183,81 @@ describe('pictureAck', () => {
 // ===================================================================
 //  Rate control report
 // ===================================================================
-describe('rateControl', () => {
-    it('reproduces a report', () => {
-        const out = rateControl({ ssrc: SSRC, a: 0x0011, b: 1, c: 0x00000082, d: 0xea60 });
-        strictEqual(toHex(out), toHex(hex(
-            '80cc0007 73fd5806 5243544c 85000004 0011 00000000 0001 ffff 00000082 ea60')));
-    });
-
-    it('is a single 32-byte APP packet named RCTL', () => {
-        const out = rateControl({ ssrc: 1, a: 2, b: 3, c: 4, d: 5 });
-        ok(out instanceof Uint8Array);
-        strictEqual(out.length, 32);
+describe('VideoRateFeedback', () => {
+    it('waits for a valid packet and echoes its middle timestamp bits', () => {
+        const leg = new VideoRateFeedback();
+        for (const invalid of [-1, NaN, Infinity, 2 ** 32, 1.5]) leg.receive(invalid, 0);
+        leg.receive(400, NaN);
+        strictEqual(leg.report(SSRC, 1), null);
+        leg.receive(0xab1234ef, 997.1);
+        const out = leg.report(SSRC, 1000);
         deepStrictEqual(packetTypes(out), [204]);
-        strictEqual(u16(out, 2), 7);
-        strictEqual(String.fromCharCode(...out.subarray(8, 12)), 'RCTL');
+        deepStrictEqual(out, hex(
+            '80cc0007 73fd5806 5243544c 85000004 1234 00000000 0002 0400 0000 0001 ea60'));
     });
 
-    it('accepts an SSRC with the top bit set', () => {
-        const out = rateControl({ ssrc: 0xdeadbeef, a: 0, b: 0, c: 0xc0000000, d: 0 });
+    it('counts fragments, sampling queue growth once per newer timestamp', () => {
+        const leg = new VideoRateFeedback();
+        leg.receive(0, 0);
+        leg.receive(2400, 200);
+        leg.receive(2400, 220);
+        leg.receive(2000, 235);
+        const out = leg.report(0xdeadbeef, 250);
         strictEqual(u32(out, 4), 0xdeadbeef);
-        strictEqual(u32(out, 26), 0xc0000000);
+        strictEqual(u16(out, 16), 2000 >>> 8);
+        strictEqual(u16(out, 22), 15);
+        strictEqual(u16(out, 26), 81);
+        strictEqual(u16(out, 28), 4);
+        leg.receive(4800, 250);
+        ok(u16(leg.report(SSRC, 250), 26) > 81);
     });
 
-    it('clamps values to their fields', () => {
-        const out = rateControl({ ssrc: 2 ** 32, a: 65536, b: 70000, c: 2 ** 32, d: 1e9 });
-        strictEqual(toHex(out), toHex(hex(
-            '80cc0007 ffffffff 5243544c 85000004 ffff 00000000 ffff ffff ffffffff ffff')));
+    it('wraps the 12-bit count without setting loss or delay bits', () => {
+        const leg = new VideoRateFeedback();
+        for (let i = 0; i < 65537; i++) {
+            leg.receive(i * 24, i);
+            if (i === 4094) strictEqual(u16(leg.report(SSRC, i), 28), 4095);
+        }
+        strictEqual(u32(leg.report(SSRC, 65536), 26), 1);
     });
 
-    it('turns negative and non-finite values into 0', () => {
-        const out = rateControl({ ssrc: SSRC, a: -1, b: NaN, c: -Infinity, d: Infinity });
-        strictEqual(toHex(out), toHex(hex(
-            '80cc0007 73fd5806 5243544c 85000004 0000 00000000 0000 ffff 00000000 0000')));
+    it('handles RTP and receiver clock wrap independently', () => {
+        const leg = new VideoRateFeedback();
+        leg.receive(0xfffffff0, 63990);
+        leg.receive(224, 64000);
+        const out = leg.report(SSRC, 64000);
+        strictEqual(u16(out, 24), 0);
+        strictEqual(u16(out, 26), 0);
+        leg.receive(464, 64110);
+        strictEqual(u16(leg.report(SSRC, 64110), 26), 81);
     });
 
-    it('treats missing values as 0', () => {
-        const out = rateControl({ ssrc: SSRC });
-        deepStrictEqual(out, rateControl({ ssrc: SSRC, a: 0, b: 0, c: 0, d: 0 }));
+    it('bounds hold time and restarts the estimate after a discontinuity', () => {
+        const leg = new VideoRateFeedback();
+        leg.receive(1, 0);
+        leg.receive(241, 110);
+        strictEqual(u16(leg.report(SSRC, 80000), 22), 65535);
+        leg.receive(481, 80000);
+        strictEqual(u16(leg.report(SSRC, 80000), 26), 0);
+        strictEqual(u16(leg.report(SSRC, 80000), 28), 3);
+        strictEqual(leg.report(SSRC, NaN), null);
     });
 
-    it('floors fractional values', () => {
-        const out = rateControl({ ssrc: 1.5, a: 17.9, b: 49.99, c: 130.2, d: 59999.5 });
-        deepStrictEqual(out, rateControl({ ssrc: 1, a: 17, b: 49, c: 130, d: 59999 }));
+    it('saturates the delay field without pushing bits into the loss field', () => {
+        const leg = new VideoRateFeedback();
+        leg.receive(0, 0);
+        for (let k = 1; k <= 20; k++) leg.receive(240 * k, 10000 + 10 * k);
+        const out = leg.report(SSRC, 10210);
+        strictEqual(u16(out, 26), 65535);
+        strictEqual(u16(out, 28), 21);
+        strictEqual(u16(out, 30), 60000);
+    });
+
+    it('tracks a declining baseline without negative delay', () => {
+        const leg = new VideoRateFeedback();
+        leg.receive(100, 0);
+        leg.receive(2500, 40);
+        strictEqual(u16(leg.report(SSRC, 70), 26), 0);
     });
 });
 

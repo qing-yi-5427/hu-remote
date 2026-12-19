@@ -152,6 +152,7 @@ Mac 剪贴板内容过大，已跳过本次同步。	The Mac clipboard is too la
 请先激活查看窗口。	Activate the viewer window first.
 VNC 模式会接收远端主动发送的文本。	VNC mode receives text when the remote device sends it.
 Windows 剪贴板中没有可发送的文本。	There is no text to send from the Windows clipboard.
+剪贴板发送已暂停。	Sending clipboard content is paused.
 剪贴板文本包含不支持的字符。	Clipboard text contains unsupported characters.
 Mac 未返回剪贴板文本。	The Mac did not return clipboard text.
 已接收 Mac 剪贴板文本。	Received Mac clipboard text.
@@ -216,6 +217,7 @@ SSH 隧道无法打开。{}	Could not open the SSH tunnel. {}
 无法连接到 Mac（{}）。	Could not connect to the Mac ({}).
 等待 Mac 屏幕共享超时。	The Mac screen sharing connection timed out.
 Mac 已断开连接。	The Mac disconnected.
+Mac 上的用户结束了屏幕共享。	The Mac user ended screen sharing.
 已取消连接。	Connection canceled.
 屏幕共享已断开。	Screen sharing disconnected.
 Mac 未及时接收操作，屏幕共享已断开。	The Mac did not respond to input in time. Screen sharing disconnected.

@@ -115,6 +115,8 @@ pub struct Profile {
     pub remember: bool,
     pub credential_revision: u64,
     pub clipboard: bool,
+    pub clipboard_to_mac: bool,
+    pub clipboard_to_windows: bool,
     pub reconnect: bool,
     pub mac_shortcuts: bool,
     pub read_only: bool,
@@ -152,6 +154,8 @@ impl Default for Profile {
             remember: false,
             credential_revision: 0,
             clipboard: true,
+            clipboard_to_mac: true,
+            clipboard_to_windows: true,
             reconnect: true,
             mac_shortcuts: true,
             read_only: false,
@@ -227,6 +231,8 @@ launcher_preferences!(
     video_codec,
     keep_awake,
     clipboard,
+    clipboard_to_mac,
+    clipboard_to_windows,
     reconnect,
     mac_shortcuts,
     read_only,
@@ -463,6 +469,34 @@ pub fn delete_password(id: &str) -> io::Result<()> {
 #[cfg(test)]
 mod resolution_tests {
     use super::*;
+
+    #[test]
+    fn clipboard_directions_inherit_the_old_master_and_merge_independently() {
+        for enabled in [false, true] {
+            let json = format!(r#"{{"clipboard":{enabled}}}"#);
+            let old: Profile = serde_json::from_str(&json).unwrap();
+            assert!(old.clipboard_to_mac && old.clipboard_to_windows);
+            for to_mac in [false, true] {
+                for to_windows in [false, true] {
+                    let mut saved = old.clone();
+                    let mut draft = old.clone();
+                    draft.clipboard_to_mac = to_mac;
+                    draft.clipboard_to_windows = to_windows;
+                    merge_preferences(&mut saved, &old, &draft).unwrap();
+                    let row: Profile =
+                        serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+                    assert_eq!(
+                        (
+                            row.clipboard,
+                            row.clipboard_to_mac,
+                            row.clipboard_to_windows
+                        ),
+                        (enabled, to_mac, to_windows)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn keep_awake_defaults_off_and_round_trips_per_profile() {

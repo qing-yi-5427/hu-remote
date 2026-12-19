@@ -41,6 +41,7 @@ impl ClipboardReply {
 enum RequestKind {
     Baseline,
     Automatic,
+    Notification,
     Copy,
     Manual,
 }
@@ -201,9 +202,11 @@ impl State {
                 });
             }
         };
-        if kind == RequestKind::Automatic
-            && (previous == Some(fingerprint)
-                || self
+        // A notification signals a new copy even if the previous poll
+        // had identical text. Still suppress our own Windows write.
+        if (kind == RequestKind::Automatic && previous == Some(fingerprint))
+            || (matches!(kind, RequestKind::Automatic | RequestKind::Notification)
+                && self
                     .sent_windows
                     .is_some_and(|(_, sent)| Some(sent) == fingerprint))
         {
@@ -231,6 +234,8 @@ pub struct Clipboard {
     next_remote: Instant,
     last_activity: Instant,
     paste_error: bool,
+    to_mac: bool,
+    to_windows: bool,
 }
 
 impl Clipboard {
@@ -243,10 +248,19 @@ impl Clipboard {
             next_remote: now,
             last_activity: now,
             paste_error: false,
+            to_mac: true,
+            to_windows: true,
         }
     }
 
+    pub fn directions(mut self, to_mac: bool, to_windows: bool) -> Self {
+        self.to_mac = to_mac;
+        self.to_windows = to_windows;
+        self
+    }
+
     pub fn update_focus(&mut self, ctx: &egui::Context, control: &SessionControl, enabled: bool) {
+        let enabled = enabled && (self.to_mac || self.to_windows);
         let focused = ctx.input(|input| input.focused);
         if self.state.enabled == enabled && self.state.active == (enabled && focused) {
             return;
@@ -257,7 +271,7 @@ impl Clipboard {
             None
         };
         if self.state.update(enabled, focused, sequence) {
-            let _ = control.set_clipboard_notifications(self.state.active);
+            let _ = control.set_clipboard_notifications(self.state.active && self.to_windows);
             self.next_work = Instant::now();
             self.next_remote = self.next_work;
             self.last_activity = self.next_work;
@@ -265,8 +279,11 @@ impl Clipboard {
     }
 
     pub fn changed(&mut self) {
-        if self.state.active {
+        if self.to_windows && self.state.active {
             self.next_remote = Instant::now();
+            if self.state.seen_mac.is_some() && self.state.deliberate.is_none() {
+                self.state.deliberate = Some((RequestKind::Notification, self.next_remote));
+            }
             self.note_activity(self.next_remote);
         }
     }
@@ -296,6 +313,9 @@ impl Clipboard {
         sequence: Sequence,
         now: Instant,
     ) -> Option<&'static str> {
+        if !self.to_windows {
+            return None;
+        }
         let non_text_reply = matches!(reply, ClipboardReply::Missing | ClipboardReply::TooLarge)
             && native
             && self.state.active
@@ -319,7 +339,7 @@ impl Clipboard {
     }
 
     pub fn copied_on_mac(&mut self, ctx: &egui::Context, control: &SessionControl) {
-        if !self.state.active {
+        if !self.to_windows || !self.state.active {
             return;
         }
         let delay = Duration::from_millis(220);
@@ -338,7 +358,7 @@ impl Clipboard {
         ctx: &egui::Context,
         control: &SessionControl,
     ) -> Result<(), &'static str> {
-        if !self.state.active {
+        if !self.to_windows || !self.state.active {
             return Err("请先激活查看窗口。");
         }
         if !control.supports_clipboard_requests() {
@@ -353,6 +373,9 @@ impl Clipboard {
     }
 
     pub fn paste(&mut self, control: &SessionControl) -> bool {
+        if !self.to_mac {
+            return true;
+        } // Forward Command-V using the Mac pasteboard.
         let sequence = raw::seq_num();
         let ok = self.state.active
             && sequence.is_some()
@@ -371,7 +394,26 @@ impl Clipboard {
         explicit: bool,
         automatic: bool,
     ) -> Result<(), String> {
+        if !self.to_mac || !self.state.active {
+            return Err("剪贴板发送已暂停。".into());
+        }
         let (sequence, text) = windows_text().map_err(str::to_owned)?;
+        self.send_observed(sequence, text, explicit, |text| {
+            if automatic {
+                control.sync_clipboard_text(text)
+            } else {
+                control.clipboard(text)
+            }
+        })
+    }
+
+    fn send_observed(
+        &mut self,
+        sequence: Sequence,
+        text: Option<Zeroizing<String>>,
+        explicit: bool,
+        send: impl FnOnce(&str) -> Result<(), Error>,
+    ) -> Result<(), String> {
         let Some(text) = text else {
             self.state.local_handled(sequence, None);
             return Err("Windows 剪贴板中没有可发送的文本。".into());
@@ -384,16 +426,9 @@ impl Clipboard {
         if !explicit && self.state.sent_windows == Some((sequence, fingerprint)) {
             return Ok(());
         }
-        if !explicit && self.state.seen_mac == Some(Some(fingerprint)) {
-            self.state.seen_windows = sequence;
-            self.state.prefer_mac = sequence;
-            return Ok(());
-        }
-        match if automatic {
-            control.sync_clipboard_text(&text)
-        } else {
-            control.clipboard(&text)
-        } {
+        // Only the same Windows copy can be an echo. A fresh sequence
+        // can legitimately repeat the last observed Mac text.
+        match send(&text) {
             Ok(()) => {
                 self.state.local_handled(sequence, Some(fingerprint));
                 self.note_activity(Instant::now());
@@ -428,7 +463,11 @@ impl Clipboard {
                     notice = Some("Windows 剪贴板已更新，保留了新内容。");
                 }
                 self.state.invalidate_receive();
-                let _ = self.send_text(control, false, true);
+                if self.to_mac {
+                    let _ = self.send_text(control, false, true);
+                } else {
+                    self.state.local_handled(sequence, None);
+                }
             } else if self.state.seen_windows.is_none() {
                 self.state.seen_windows = sequence;
             }
@@ -445,7 +484,10 @@ impl Clipboard {
                 notice = Some("Mac 未返回剪贴板文本。");
             }
         }
-        if control.supports_clipboard_requests() && self.state.requested.is_none() {
+        if self.to_windows
+            && control.supports_clipboard_requests()
+            && self.state.requested.is_none()
+        {
             let kind = if let Some((kind, due)) = self.state.deliberate {
                 (now >= due).then_some(kind)
             } else if now >= self.next_remote {
@@ -589,6 +631,71 @@ mod tests {
 
     fn text(value: &str) -> ClipboardReply {
         ClipboardReply::from_text(value.to_owned())
+    }
+
+    #[test]
+    fn remote_recopy_after_local_copy_is_not_a_repeated_poll() {
+        let mut clip = Clipboard::new(0);
+        let seq = NonZeroU32::new(1);
+        let now = Instant::now();
+        clip.state.update(true, true, seq);
+        clip.state.seen_mac = Some(Some(signature("A")));
+        clip.state.local_handled(seq, Some(signature("B")));
+        clip.changed();
+        let (kind, _) = clip.state.deliberate.take().unwrap();
+        clip.state.begin_request(kind, seq, now);
+        clip.incoming_at(text("A"), true, seq, now);
+        assert_eq!(&**clip.state.incoming.take().unwrap().text, "A");
+        clip.changed();
+        let (kind, _) = clip.state.deliberate.take().unwrap();
+        clip.state.begin_request(kind, seq, now);
+        clip.incoming_at(text("B"), true, seq, now);
+        assert!(clip.state.incoming.is_none());
+    }
+
+    #[test]
+    fn repeated_copy_sequence_and_bidirectional_text_matrix() {
+        let now = Instant::now();
+        let mut clip = Clipboard::new(0);
+        let mut seq = NonZeroU32::new(1);
+        clip.state.update(true, true, seq);
+        assert_eq!(signature("a\r\nb"), signature("a\nb"));
+        for i in 0..100 {
+            let sample = format!(
+                "中文 🪺\r\n\r\n\tlet a = {}; {}",
+                i / 2,
+                "x".repeat(if i == 99 { 500000 } else { 10 })
+            );
+            clip.state.seen_mac = Some(Some(signature(&sample)));
+            seq = NonZeroU32::new(2 * i + 2);
+            assert!(clip.state.local_changed(seq));
+            let mut calls = 0;
+            for _ in 0..2 {
+                clip.send_observed(seq, Some(Zeroizing::new(sample.clone())), false, |value| {
+                    calls += 1;
+                    assert!(value == sample);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            assert_eq!(calls, 1);
+            clip.state.begin_request(RequestKind::Automatic, seq, now);
+            clip.incoming_at(text(&sample), true, seq, now);
+            assert!(clip.state.incoming.is_none());
+            clip.state.mac_copy(seq, now);
+            clip.state.begin_request(RequestKind::Copy, seq, now);
+            let remote = format!("{sample} B");
+            clip.incoming_at(text(&remote), true, seq, now);
+            let next = NonZeroU32::new(2 * i + 3);
+            let mut wrote = false;
+            clip.apply_candidate(now, seq, |candidate| {
+                assert!(*candidate.text == remote);
+                wrote = true;
+                Ok(Some(next))
+            });
+            assert!(wrote && !clip.state.local_changed(next));
+            assert_eq!(clip.state.prefer_mac, next);
+        }
     }
 
     #[test]

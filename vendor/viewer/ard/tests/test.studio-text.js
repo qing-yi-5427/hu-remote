@@ -63,7 +63,8 @@ test('manual panel text bypasses Windows and only a matching failed write expose
     await rejects(switching, { name: 'AbortError' });
     host.perchDeskClipboardWriteStatus('busy', true, staleId);
     oldSession._writeClipboard('from the closed session');
-    strictEqual(messages.at(-1).requestId, staleId);
+    strictEqual(messages.at(-1).kind, 'baseline');
+    strictEqual(messages.at(-2).requestId, staleId);
 });
 
 test('oversized automatic replies are quiet and manual reads fail without replacing the clipboard', async context => {
@@ -133,3 +134,84 @@ for (const mode of ['pause', 'blur', 'resume', 'switch', 'manual', 'timeout']) {
         deepStrictEqual(sent, mode === 'manual' ? ['test'] : []);
     });
 }
+
+for (const toMac of [false,true]) for (const toWindows of [false,true]) {
+    test(`clipboard directions send=${toMac} receive=${toWindows}`, async t => {
+        const sent = [], messages = [], received = [];
+        let enabled = true, sequence = 1;
+        const rfb = session(sent);
+        globalThis.window = Object.assign(new EventTarget(), {
+            ipc:{postMessage(raw) {
+                const message = JSON.parse(raw.slice('text-clipboard:'.length));
+                messages.push(message);
+                if (message.kind === 'write') received.push(message.text);
+            }},
+        });
+        globalThis.document = {hasFocus:()=>true};
+        t.after(() => {
+            window.dispatchEvent(new Event('pagehide'));
+            delete globalThis.window;
+            delete globalThis.document;
+        });
+        const clip = installStudioText({current:()=>rfb,sync:()=>enabled,toMac,toWindows,notify() {}});
+        clip.attach(rfb);
+        const copy = async text => {
+            const n = messages.length;
+            const work = clip.sendLocal(false);
+            if (toMac || toWindows) {
+                const msg = messages[n];
+                strictEqual(msg.observe,!toMac);
+                window.perchDeskClipboardResult({id:msg.id,sequence:++sequence,text});
+            }
+            strictEqual(await work,toMac);
+        };
+        for (let i=0;i<100;i++) {
+            const text = i===99 ? '长'.repeat(300000) : '中文 🚀\r\n\r\n\tlet n = '+Math.floor(i/2);
+            await copy(text);
+            strictEqual(rfb._perchRemoteChanged(),toWindows);
+            rfb._writeClipboard(text+' B');
+            if (toMac) strictEqual(sent.at(-1)===text,true);
+            if (toWindows) strictEqual(received.at(-1)===text+' B',true);
+        }
+        strictEqual(sent.length,toMac?100:0);
+        strictEqual(received.length,toWindows?100:0);
+        strictEqual(rfb._perchAcceptImage(),toWindows);
+        strictEqual(rfb._perchCanSend(),toMac);
+        enabled = false;
+        clip.resetSync();
+        strictEqual(await clip.sendLocal(false),false);
+        strictEqual(rfb._perchRemoteChanged(),false);
+        rfb._writeClipboard('paused');
+        enabled = true;
+        clip.resetSync();
+        rfb._writeClipboard('stale');
+        strictEqual(received.length,toWindows?100:0);
+        rfb._perchRemoteChanged();
+        rfb._writeClipboard('after');
+        strictEqual(received.length,toWindows?101:0);
+    });
+}
+
+test('a pending paste and queued key never move to a replacement session', async t => {
+    const sent = [], events = [], messages = [];
+    let active = session(sent);
+    active._keyboard.onkeyevent = (_,code) => events.push(code);
+    globalThis.window = Object.assign(new EventTarget(), {ipc:{postMessage:m=>messages.push(m)}});
+    globalThis.document = {hasFocus:()=>true};
+    t.after(() => {
+        window.dispatchEvent(new Event('pagehide'));
+        delete globalThis.window;
+        delete globalThis.document;
+    });
+    const clip = installStudioText({current:()=>active,sync:()=>true,ctrlCommand:true,notify() {}});
+    clip.attach(active);
+    for (const key of ['ControlLeft','KeyV','KeyB']) active._keyboard.onkeyevent(0,key,true);
+    await Promise.resolve();
+    strictEqual(messages.length,1);
+    active = session(sent);
+    clip.attach(active);
+    window.perchDeskClipboardResult({id:1,sequence:2,text:'late'});
+    await new Promise(resolve=>setImmediate(resolve));
+    deepStrictEqual(sent,[]);
+    deepStrictEqual(events,['MetaLeft']);
+});

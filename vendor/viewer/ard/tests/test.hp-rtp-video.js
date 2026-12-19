@@ -112,6 +112,15 @@ function keyPicture(don, where = {}) {
     return picture(where, [single(nal(IDR, 12, don), don)]);
 }
 
+it('retains the first arrival across a decode-order gap only when tracing', () => {
+    const h = harness();
+    h.asm.traceStripes = true;
+    h.push(keyPicture(1,{seq:1,frame:1}),10);
+    h.push(keyPicture(3,{seq:3,frame:3}),12);
+    h.push(keyPicture(2,{seq:2,frame:2}),18);
+    deepStrictEqual(h.pictures.map(p => p.firstAt),[10,18,12]);
+});
+
 function trailPicture(don, where = {}) {
     return picture(where, [single(nal(TRAIL, 9, don), don)]);
 }

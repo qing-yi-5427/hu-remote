@@ -41,26 +41,28 @@ pub fn image_sequence() -> Option<u32> {
 
 pub struct Images {
     owner: isize,
-    ignored: u32,
+    initial: u32,
+    remote: Option<u32>,
 }
 
 impl Images {
     pub fn new(owner: isize) -> Self {
         Self {
             owner,
-            ignored: sequence(),
+            initial: sequence(),
+            remote: None,
         }
     }
 
-    pub fn read(&self, expected: u32) -> Result<Option<Vec<u8>>, StatusCode> {
-        if expected == self.ignored {
+    pub fn read(&self, expected: u32, explicit: bool) -> Result<Option<Vec<u8>>, StatusCode> {
+        if !explicit && (self.remote == Some(expected) || expected == self.initial) {
             return Ok(None);
         }
         if image_sequence() != Some(expected) {
             return Err(StatusCode::CONFLICT);
         }
         let mut board = Clipboard::new().map_err(clipboard_status)?;
-        let pixels = board.get_image().map_err(clipboard_status)?;
+        let pixels = windows_image(&mut board, expected)?;
         let encoded = encode_bitmap(&pixels)?;
         if sequence() != expected {
             return Err(StatusCode::CONFLICT);
@@ -73,19 +75,14 @@ impl Images {
         let pixels = decode_bitmap(bytes)?;
         let mut board = Clipboard::new().map_err(clipboard_status)?;
         let unchanged = if image_sequence() == Some(expected) {
-            match board.get_image() {
+            match windows_image(&mut board, expected) {
                 Ok(current) => {
                     current.width == pixels.width
                         && current.height == pixels.height
                         && current.bytes == pixels.bytes
                 }
-                Err(error)
-                    if matches!(
-                        error,
-                        arboard::Error::ClipboardOccupied | arboard::Error::Unknown { .. }
-                    ) =>
-                {
-                    return Err(clipboard_status(error));
+                Err(error @ (StatusCode::SERVICE_UNAVAILABLE | StatusCode::CONFLICT)) => {
+                    return Err(error);
                 }
                 Err(_) => false,
             }
@@ -105,7 +102,7 @@ impl Images {
         } else {
             Ok(())
         };
-        self.ignored = sequence();
+        self.remote = Some(sequence());
         result
     }
 }
@@ -200,6 +197,72 @@ fn clipboard_status(error: arboard::Error) -> StatusCode {
         arboard::Error::ConversionFailure => StatusCode::UNPROCESSABLE_ENTITY,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     }
+}
+
+// The BMP reader used by arboard can skip twelve extra mask bytes after
+// a packed V5 header. Windows stores the masks *inside* this header.
+fn packed_v5(data: &[u8]) -> Result<ImageData<'static>, StatusCode> {
+    let invalid = StatusCode::UNPROCESSABLE_ENTITY;
+    let header = data.get(..DIBV5_HEADER_BYTES).ok_or(invalid)?;
+    let field = |offset: usize| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
+    if field(0) != DIBV5_HEADER_BYTES as u32
+        || field(12) != (32 << 16 | 1)
+        || !matches!(field(16), 0 | 3)
+        || field(32) != 0
+        || field(116) != 0
+        || [field(40), field(44), field(48)] != [0xff0000, 0xff00, 0xff]
+        || !matches!(field(52), 0 | 0xff000000)
+    {
+        return Err(invalid);
+    }
+    let width = field(4) as i32;
+    let signed_height = field(8) as i32;
+    if width <= 0 || signed_height == 0 {
+        return Err(invalid);
+    }
+    let (width, height) = (width as usize, signed_height.unsigned_abs() as usize);
+    let area = width.saturating_mul(height);
+    if area > MAX_PIXELS {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let size = area * 4;
+    if field(20) != 0 && field(20) as usize != size {
+        return Err(invalid);
+    }
+    let src = data[DIBV5_HEADER_BYTES..].get(..size).ok_or(invalid)?;
+    let alpha = field(52) != 0;
+    let mut bytes = Vec::with_capacity(size);
+    for y in 0..height {
+        let row = if signed_height > 0 { height - 1 - y } else { y };
+        let start = row * width * 4;
+        for &[b, g, r, a] in src[start..start + width * 4].as_chunks::<4>().0 {
+            bytes.extend_from_slice(&[r, g, b, if alpha { a } else { 255 }]);
+        }
+    }
+    Ok(ImageData {
+        width,
+        height,
+        bytes: bytes.into(),
+    })
+}
+
+fn windows_image(board: &mut Clipboard, expected: u32) -> Result<ImageData<'static>, StatusCode> {
+    match board.get_image() {
+        Ok(image) => return Ok(image),
+        Err(arboard::Error::ConversionFailure) if raw::is_format_avail(CF_DIBV5) => (),
+        Err(error) => return Err(clipboard_status(error)),
+    }
+    let mut data = Vec::new();
+    {
+        let _guard = WindowsClipboard::new().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        require_sequence(expected)?;
+        let size = raw::size(CF_DIBV5).ok_or(StatusCode::CONFLICT)?.get();
+        if size > MAX_PIXELS * 4 + DIBV5_HEADER_BYTES + 16 {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        raw::get_vec(CF_DIBV5, &mut data).map_err(|_| StatusCode::CONFLICT)?;
+    }
+    packed_v5(&data)
 }
 
 fn encode_bitmap(pixels: &ImageData<'_>) -> Result<Vec<u8>, StatusCode> {
@@ -316,6 +379,34 @@ impl Write for LimitedPng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_screenshot_keeps_pixels_and_rejects_incomplete_rows() {
+        let rgba = [1, 2, 3, 255, 4, 5, 6, 0, 7, 8, 9, 128, 10, 11, 12, 254];
+        let mut dib = encode_dibv5(&ImageData {
+            width: 2,
+            height: 2,
+            bytes: rgba.as_slice().into(),
+        });
+        let image = packed_v5(&dib).unwrap();
+        assert_eq!(image.bytes.as_ref(), rgba);
+        assert!(packed_v5(&dib[..dib.len() - 1]).is_err());
+        dib[8..12].copy_from_slice(&(-2i32).to_le_bytes());
+        let image = packed_v5(&dib).unwrap();
+        assert_eq!(&image.bytes[..8], &rgba[8..]);
+        dib[52..56].fill(0);
+        assert!(
+            packed_v5(&dib)
+                .unwrap()
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] == 255)
+        );
+        dib[40..44].fill(0);
+        assert!(packed_v5(&dib).is_err());
+    }
 
     #[test]
     fn png_roundtrip_keeps_alpha_rows_and_channels() {

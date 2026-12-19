@@ -1,3 +1,4 @@
+import { raster, decoded, nativeSparseFixture, trainFullCaptures } from './video-fixture.mjs';
 import { it } from 'node:test';
 import { deepStrictEqual, strictEqual } from 'node:assert';
 import { VideoSink, nativeOverlayPlacement } from '../hp/video-sink.js';
@@ -230,64 +231,6 @@ it('falls back to shared HEVC only when a nonempty software cursor becomes visib
     strictEqual(sink.holding, true);
     sink.close();
 });
-
-function raster(t, width, height, stripes, browser = {}, options = {}) {
-    // A 2D context retaining one pixel per row. Its source coordinates use
-    // VideoFrame's display size, which may differ from the coded raster.
-    const drawnRows = Array(height).fill(null);
-    const copies = [];
-    let canvasCount = 0;
-    function canvas() {
-        const rows = canvasCount++ ? Array(height).fill(null) : drawnRows;
-        const context = {
-            drawImage(frame, ...args) {
-                if (!frame.visibleRect) {
-                    rows.splice(0, height, ...frame.rows);
-                    return;
-                }
-                const [sx, sy, sw, sh, dx, dy, dw, dh] = args.length === 2 ?
-                    [0, 0, frame.displayWidth, frame.displayHeight, ...args, frame.displayWidth, frame.displayHeight] : args;
-                copies.push([sy, sw, sh, dx, dy, dw, dh]);
-                for (let row = 0; row < dh && dy + row < height; ++row) {
-                    const sourceRow = frame.visibleRect.y + Math.floor((sy + (row + 0.5) * sh / dh) * frame.visibleRect.height / frame.displayHeight);
-                    rows[dy + row] = frame.rows[sourceRow];
-                }
-            },
-        };
-        return { rows, style: {}, getContext: () => context, remove() {}, insertAdjacentElement() {} };
-    }
-    const target = { offsetLeft: 0, offsetTop: 0, clientWidth: width, clientHeight: height, insertAdjacentElement() {} };
-    const fixtures = {
-        document: { createElement: canvas },
-        window: { addEventListener() {}, removeEventListener() {} },
-        ResizeObserver: class { observe() {} disconnect() {} },
-        EncodedVideoChunk: class { constructor(attrs) { Object.assign(this, attrs); } },
-        requestAnimationFrame: () => 1,
-        cancelAnimationFrame() {},
-        ...browser,
-    };
-    for (const [key, value] of Object.entries(fixtures)) {
-        const previous = Object.getOwnPropertyDescriptor(globalThis, key);
-        Object.defineProperty(globalThis, key, { configurable: true, value });
-        t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
-    }
-    const sink = new VideoSink({ target, width, height, stripes, ...options });
-    sink._decoder = { decode() {}, close() { this.state = 'closed'; } };
-    const enqueue = (timestamp, stripe, frame) => sink.push({ don: timestamp, stripe, frame });
-    return { sink, drawnRows, copies, enqueue };
-}
-
-function decoded(timestamp, width, start, contentHeight, visibleHeight, options = {}) {
-    const { cropTop = 0, codedWidth = width, codedHeight = cropTop + visibleHeight, displayHeight = visibleHeight } = options;
-    const rows = Array(codedHeight).fill(-1);
-    for (let y = 0; y < contentHeight; y++) rows[cropTop + y] = start + y;
-    return {
-        timestamp, rows, codedWidth, codedHeight, displayWidth: width, displayHeight,
-        visibleRect: { x: 0, y: cropTop, width, height: visibleHeight },
-        closed: 0,
-        close() { this.closed++; },
-    };
-}
 
 // Unmodified SPS/PPS and I pictures from a 16×16 libx264 open-GOP encode.
 const AVC_PARAMS = '00000001674d400ae9bd8088000003000800000301e0789129c00000000168ef84f2';
@@ -1181,47 +1124,6 @@ it('presents a single dirty region promptly after idle and keeps continuous burs
     } finally { sink.close(); }
 });
 
-function nativeSparseFixture(t, blocksSparse = () => false, configureTimers = true) {
-    if (configureTimers) t.mock.timers.enable({apis:['setTimeout']});
-    let clock = 0, don = 0;
-    const {sink, enqueue} = raster(t, 4, 8, 4, {performance:{now:() => clock}},
-        {waitForFullPicture:true, blocksSparse});
-    const batches = [];
-    Object.assign(sink._decoder, {
-        nativePresentation:true, holdGpu() {},
-        presentGpu(entries) {
-            batches.push({source:sink._pendingSource, stripes:entries.map(entry => entry.stripe), clock});
-            return true;
-        },
-    });
-    sink._placeGpu = () => {};
-    sink._gpuAcks = [];
-    const accept = () => {
-        const entry = sink._gpuAcks.shift();
-        if (entry) sink._picturePresented(entry.source, entry.fullPicture, entry.stripes);
-    };
-    const submit = (source, stripe) => {
-        const id = don++;
-        enqueue(id,stripe,source);
-        return () => sink._paint(decoded(id, 4, source*20 + stripe*2, 2, 2));
-    };
-    const paint = (source, stripe) => submit(source,stripe)();
-    const wait = ms => { clock += ms; t.mock.timers.tick(ms); };
-    for (let stripe=0; stripe<4; ++stripe) paint(0,stripe);
-    accept();
-    // The native placement acknowledgement has made the first complete desktop visible.
-    sink._nativeRevealing = null;
-    sink._confirmFullPicture(true);
-    const train = () => {
-        for (let source=1; source<=3; ++source) {
-            paint(source,3);
-            wait(36);
-            accept();
-        }
-    };
-    return {sink,batches,accept,paint,submit,wait,train};
-}
-
 it('only expedites recent consecutive native single-stripe captures, including the final isolated tail', t => {
     const q = nativeSparseFixture(t);
     try {
@@ -1858,14 +1760,6 @@ it('an explicit AVC session never waits for HEVC or repeats a successful hardwar
     }
 });
 
-function trainFullCaptures(q) {
-    for (let source = 1; source <= 6; ++source) {
-        for (let stripe = 0; stripe < 4; ++stripe) q.paint(source,stripe);
-        q.accept();
-        q.wait(16);
-    }
-}
-
 it('keeps a native AVC desktop intact when the final stripe starts after the adaptive deadline', t => {
     const q = nativeSparseFixture(t);
     try {
@@ -2328,4 +2222,39 @@ it('allocates canvas output only when used and releases it after a held picture 
     sink.close();
     deepStrictEqual([sink._canvas.width,sink._canvas.height],[0,0]);
     strictEqual(sink._ctx,null);
+});
+
+it('limits stripe history and separates decode, tail deadline, submit and native callback', t => {
+    const q = nativeSparseFixture(t);
+    try {
+        q.sink.enableStripeTrace();
+        trainFullCaptures(q);
+        q.paint(7,0);
+        q.wait(16);
+        const queued = q.sink.stripeSnapshot();
+        strictEqual(queued.oldestUnsubmittedMs,16);
+        q.wait(104);
+        q.wait(5);
+        q.accept();
+        const snapshot = q.sink.stripeSnapshot();
+        const row = snapshot.recent.at(-1);
+        strictEqual(row.expectedMask,15);
+        strictEqual(row.mask,1);
+        strictEqual(row.submitAt - row.firstDecodedAt,120);
+        strictEqual(row.nativeAckAt - row.submitAt,5);
+        strictEqual(snapshot.timedOut,1);
+        strictEqual(snapshot.p95,120);
+        strictEqual(queued.recent.at(-1).submitAt,undefined);
+        q.paint(7,1);
+        strictEqual(q.sink.stripeSnapshot().recent.at(-1).lateAfterSubmitMs,5);
+        for (let n=8;n<160;n++) {
+            for (let stripe=0;stripe<4;stripe++) q.paint(n,stripe);
+            q.accept();
+        }
+        strictEqual(q.sink.stripeSnapshot().samples,128);
+        strictEqual(q.sink.stripeSnapshot().recent.length,16);
+        q.sink._discardDecoderOutput();
+        strictEqual(q.sink.stripeSnapshot().generation > snapshot.generation,true);
+        strictEqual(q.sink.stripeSnapshot().samples,0);
+    } finally { q.sink.close(); }
 });

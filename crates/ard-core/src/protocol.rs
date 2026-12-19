@@ -580,7 +580,7 @@ impl Protocol {
         }
         let status = u16::from_be_bytes([data[2], data[3]]);
         match status {
-            1 => return Err(Error::Protocol("Mac 上的用户结束了屏幕共享。")),
+            1 => return Err(Error::RemoteEnded),
             2 if reader.tunnel.is_some() && shared.clipboard_sync.load(Ordering::Acquire) => {
                 if shared.clipboard_caller_requests.load(Ordering::Acquire) {
                     shared.send_event(Event::ClipboardChanged);

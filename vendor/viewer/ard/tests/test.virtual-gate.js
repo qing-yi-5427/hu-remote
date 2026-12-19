@@ -37,8 +37,8 @@ const sessionInfo = Uint8Array.of(0, 10, 0, 1, 0, 0, 0, 7, 0, 0, 0, 0);
 const sessionResult = status => Uint8Array.of(0, 6, 0, 1, 0, 0, 0, status);
 const stateChange = status => Uint8Array.of(0x14, 0, 0, 4, 0, 1, 0, status);
 
-function wireClient(t, { requireVirtual = true, highPerformance = false, readOnly = false } = {}) {
-    t.mock.timers.enable({ apis: ['setTimeout'] });
+function wireClient(t, { configureTimers = true, requireVirtual = true, highPerformance = false, readOnly = false } = {}) {
+    if (configureTimers) t.mock.timers.enable({ apis: ['setTimeout'] });
     const sent = [];
     const states = [];
     const channel = {
@@ -70,6 +70,55 @@ function wireClient(t, { requireVirtual = true, highPerformance = false, readOnl
     const modes = () => sent.filter(bytes => bytes[0] === 0x0a).map(bytes => bytes[3]);
     return { rfb, sent, states, receive, modes };
 }
+
+it('gates input on each fresh virtual layout after simulated interruptions', t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const start = () => {
+        const h = wireClient(t, {highPerformance:true,configureTimers:false});
+        h.rfb._mirraWindowsViewer = true;
+        h.receive(serverInit(0, true));
+        h.rfb._ardEncryptionEnabled = true;
+        return h;
+    };
+    const reveal = h => {
+        h.rfb._ardApplyDisplayInfo2({version:5, flags:21,width:1920,height:1080,displays:[]},0,0);
+        h.rfb._ardFinishedHpReveal();
+    };
+    let old = start();
+    reveal(old);
+    for (const outage of [1000,3000,10000]) {
+        for (let i=0;i<10;i++) {
+            old.rfb._socketClose({code:1006});
+            const count = old.sent.length;
+            t.mock.timers.tick(outage);
+            const h = start();
+            const before = h.sent.length;
+            h.rfb.sendKey(0x62,'KeyB',true);
+            old.rfb.sendKey(0x63,'KeyC',true);
+            strictEqual(old.sent.length,count);
+            strictEqual(h.sent.length,before);
+            reveal(h);
+            h.rfb.sendKey(0x61,'KeyA',true);
+            deepStrictEqual(h.sent.filter(b=>b[0]===4).map(b=>b.at(-1)),[97]);
+            old = h;
+        }
+    }
+});
+
+it('recognizes only the local bridge dial failure before any RFB negotiation', t => {
+    const {rfb} = wireClient(t);
+    rfb._mirraWindowsViewer = true;
+    rfb._rfbInitState = 'ProtocolVersion';
+    rfb._socketClose({code:4101,reason:'dial'});
+    strictEqual(rfb._huDialFailed, true);
+});
+
+it('never treats an authentication or session failure as a dial error', t => {
+    const {rfb} = wireClient(t);
+    rfb._mirraWindowsViewer = true;
+    rfb._socketClose({code:4101,reason:'dial'});
+    strictEqual(!!rfb._huDialFailed, false);
+});
 
 function clipboardHeader(id, plain, packed) {
     const bytes = new Uint8Array(16);

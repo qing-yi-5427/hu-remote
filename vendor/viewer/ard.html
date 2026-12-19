@@ -52,7 +52,7 @@
         import { MEDIA_SUBPROTOCOL } from './ard/hp/session.js';
         import { fixedWindowDisplay, parseDisplayRequest, windowModeChanged } from './ard/hp/virtual-display.js';
         import { parseFixedWindow } from './ard/studio-fixed-window.js';
-        import { nextReconnectAttempt, reconnectDelay } from './ard/reconnect-delay.js';
+        import { nextReconnectAttempt, reconnectDelay, retryDirectDial } from './ard/reconnect-delay.js';
         import { configureConsent } from './ard/mirra-consent.js';
         import { installWindowsUi } from './ard/mirra-win-ui.js';
         import { installStudioText } from './ard/studio-text.js';
@@ -573,7 +573,7 @@
                 if (rfb && !rfb._ardVirtualMediaPending) rfb._ardReconnectReadyAt ??= performance.now();
                 if (mirraHost && rfb?._ardRequireVirtual && !rfb._ardVirtualLoginGranted &&
                     !rfb._ardVirtualMediaPending && rfb._ardEncryptionEnabled) {
-                    if (!rfb.viewOnly) rfb.enableClipboardSync(ardClipboardSyncEnabled);
+                    if (!rfb.viewOnly) rfb.enableClipboardSync(ardClipboardSyncEnabled && toWindows);
                     mirraHost.postMessage('mirraWin:ready');
                 }
                 ardNotice(t('高性能模式') + (v ? ' · ' + v.width + '×' + v.height : ''), 'normal', 3000);
@@ -922,10 +922,12 @@
         //  ARD Clipboard Buttons
         // =============================================================
 
+        const toMac = launch.get('deskClipboardToMac') !== '0';
+        const toWindows = launch.get('deskClipboardToWindows') !== '0';
         let ardClipboardSyncEnabled = !readOnly && launch.get('deskClipboard') !== '0'; // matches init default (AutoPasteboard ON)
         const studioText = mirraHost ? installStudioText({
             current: () => UI.rfb,
-            sync: () => ardClipboardSyncEnabled,
+            sync: () => ardClipboardSyncEnabled, toMac, toWindows,
             ctrlCommand: launch.get('deskCtrlCommand') !== '0',
             notify: message => UI.showStatus(message, 'normal', 3500),
         }) : null;
@@ -949,8 +951,8 @@
                 syncBtn.classList.toggle('noVNC_selected', ardClipboardSyncEnabled);
             }
             const sendGetEnabled = isARD && !readOnly;
-            sendBtn.disabled = !sendGetEnabled;
-            getBtn.disabled = !sendGetEnabled;
+            sendBtn.disabled = !sendGetEnabled || !toMac;
+            getBtn.disabled = !sendGetEnabled || !toWindows;
             if (!connected) {
                 studioText?.invalidate();
                 syncBtn.classList.remove('noVNC_selected');
@@ -960,13 +962,13 @@
         function ardToggleClipboardSync() {
             if (readOnly) return;
             ardClipboardSyncEnabled = !ardClipboardSyncEnabled;
-            studioText?.invalidate();
+            studioText?.resetSync();
             const syncActive = ardClipboardSyncEnabled;
             const btn = document.getElementById('noVNC_clipboard_sync_button');
             btn.classList.toggle('noVNC_selected', syncActive);
             btn.title = syncActive ? t('暂停剪贴板自动同步') : t('开启剪贴板自动同步');
             if (UI.rfb) {
-                UI.rfb.enableClipboardSync(syncActive);
+                UI.rfb.enableClipboardSync(syncActive && toWindows);
                 if (!syncActive) UI.rfb._ardClipboardOutgoing = null;
             }
             if (studioText) UI.showStatus(syncActive ? t('剪贴板同步已开启。') : t('剪贴板同步已暂停。'), 'normal', 3000);
@@ -1110,6 +1112,7 @@
         let ardReconnectCallback = null;
         let ardReconnectCredentials = null; // { username, password }
         let ardLastDisconnectTime = 0;
+        let retryVirtual = false;
         let ardInhibitReconnect = true;
 
         // =============================================================
@@ -1503,6 +1506,14 @@
                 UI.rfb._ardControlMode = ardInitialControlMode;
                 if(readOnly) UI.rfb.viewOnly=true;
                 UI.rfb._mirraWindowsViewer = !!mirraHost;
+                const connecting = UI.rfb;
+                connecting.addEventListener('securityfailure', () => {
+                    connecting._huAuthFailed = true;
+                    if (UI.rfb === connecting) {
+                        ardInhibitReconnect = UI.inhibitReconnect = true;
+                        ardReconnectCredentials = null;
+                    }
+                }, {once:true});
                 if (keepAwake) {
                     const rfb = UI.rfb;
                     rfb._ardSendAwake = active => {
@@ -1673,7 +1684,7 @@
                             container.classList.remove('mirraAwaitingEncryption');
                             if (!rfb._ardVirtualMediaPending) {
                                 if (!ardHpAttempt) rfb._ardReconnectReadyAt ??= performance.now();
-                                if (!rfb.viewOnly) rfb.enableClipboardSync(ardClipboardSyncEnabled);
+                                if (!rfb.viewOnly) rfb.enableClipboardSync(ardClipboardSyncEnabled && toWindows);
                                 mirraHost.postMessage('mirraWin:ready');
                             }
                         }
@@ -1755,9 +1766,11 @@
                 window.ipc?.postMessage('login-manual');
             }
             const wasConnected = UI.connected;
-            const isARD = !requestMode && wasConnected && ardReconnectCredentials !== null;
             if (launch.get('deskReconnect') === '0') ardInhibitReconnect = true;
-            const onVirtualDisplay = !!(UI.rfb && UI.rfb.ardOnVirtualDisplay && UI.rfb.ardOnVirtualDisplay());
+            const redial = retryDirectDial(rfb, ardReconnectAttempt, ardInhibitReconnect);
+            const isARD = !requestMode && (wasConnected || redial) && ardReconnectCredentials !== null;
+            if (wasConnected) retryVirtual = !!rfb?.ardOnVirtualDisplay?.();
+            const onVirtualDisplay = retryVirtual;
 
             // The connection was lost before High Performance had a
             // picture, or soon after. The Mac may not know the mode and
@@ -1841,7 +1854,7 @@
             if (isARD && !ardInhibitReconnect) {
                 // Circuit breaker: rapid disconnect loop detection
                 const now = performance.now();
-                if ((now - ardLastDisconnectTime) < 2000 && ardReconnectAttempt > 0) {
+                if (!redial && (now - ardLastDisconnectTime) < 2000 && ardReconnectAttempt > 0) {
                     ardReconnectAttempt = 0;
                     ardReconnectCredentials = null;
                     ardInhibitReconnect = true;
@@ -1885,7 +1898,7 @@
 
                 ardReconnectCallback = setTimeout(() => {
                     ardReconnectCallback = null;
-                    if (ardInhibitReconnect) return;
+                    if (ardInhibitReconnect || UI.rfb || !ardReconnectCredentials) return;
                     UI.connect(null, ardReconnectCredentials && ardReconnectCredentials.password);
                 }, delay);
                 return;

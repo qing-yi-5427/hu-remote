@@ -98,26 +98,60 @@ export function fullIntraRequest({ ssrc }) {
     return out;
 }
 
-/**
- * Rate control report: an APP packet named "RCTL". 32 bytes.
- *
- * The meaning of a, b, c and d is not settled; see the protocol
- * specification, section 14.12.
- */
-export function rateControl({ ssrc, a, b, c, d }) {
-    const out = new Uint8Array(32);
-    const dv = new DataView(out.buffer);
+// High Performance RCTL telemetry. The Mac uses a 24 kHz video clock.
+// Wire fields and filter constants: zDesk, docs/apple-vnc-889.md#rate-control.
+// Keep one timeline for the negotiated video leg. Alternating stripe SSRCs
+// must not reset the clock or packet count. A new offer gets a new instance.
+export class VideoRateFeedback {
+    constructor() {
+        this.received = 0;
+        this.lastArrival = null;
+        this.delayMs = 0;
+        this.floorMs = 0;
+    }
 
-    dv.setUint32(0, 0x80cc0007, false);     // V=2, subtype 0, PT=204, length 7 words
-    dv.setUint32(4, clamp(ssrc, U32), false);
-    dv.setUint32(8, 0x5243544c, false);     // "RCTL"
-    dv.setUint32(12, 0x85000004, false);
-    dv.setUint16(16, clamp(a, U16), false);
-    dv.setUint32(18, 0, false);
-    dv.setUint16(22, clamp(b, U16), false);
-    dv.setUint16(24, 0xffff, false);
-    dv.setUint32(26, clamp(c, U32), false);
-    dv.setUint16(30, clamp(d, U16), false);
+    receive(timestamp, now) {
+        if (!Number.isInteger(timestamp) || timestamp < 0 || timestamp > U32 ||
+            !Number.isFinite(now)) return;
+        this.received = (this.received + 1) & 0xfff;
+        // Echo the packet actually received, including a later fragment.
+        // Only a new picture advances the estimate of relative queueing.
+        this.echo = (timestamp >>> 8) & U16;
+        this.lastArrival = now;
+        if (this.tick !== undefined) {
+            const step = (timestamp - this.tick) | 0;
+            if (step <= 0) return;
+            this.expected += step / 24;
+            const sample = now - this.expected;
+            if (Math.abs(sample - this.floorMs) <= 30000 &&
+                Math.abs(sample - this.delayMs) <= 30000) {
+                this.tick = timestamp;
+                this.delayMs += (sample - this.delayMs) * 0.1;
+                this.floorMs = Math.min(this.delayMs, this.floorMs + (sample - this.floorMs) * 0.0001);
+                return;
+            }
+        }
+        this.tick = timestamp;
+        this.expected = now;
+        this.delayMs = this.floorMs = 0;
+    }
 
-    return out;
+    report(ssrc, now) {
+        if (this.lastArrival === null || !Number.isFinite(now)) return null;
+        const packet = new Uint8Array(32);
+        const view = new DataView(packet.buffer);
+        view.setUint32(0, 0x80cc0007);
+        view.setUint32(4, clamp(ssrc, U32));
+        view.setUint32(8, 0x5243544c); // RCTL
+        view.setUint32(12, 0x85000004);
+        view.setUint16(16, this.echo);
+        view.setUint16(22, clamp(now - this.lastArrival, U16));
+        view.setUint16(24, Math.floor(now * 1024 / 1000) & U16);
+        view.setUint16(26, clamp((this.delayMs - this.floorMs) * 8192 / 1000, U16));
+        // Bits 15..12 indicate burst loss, not the high bits of a counter.
+        // Loss and jitter remain reported per stripe via receiver reports.
+        view.setUint16(28, this.received);
+        view.setUint16(30, 60000);
+        return packet;
+    }
 }

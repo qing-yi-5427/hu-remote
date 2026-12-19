@@ -118,6 +118,13 @@ const _origRequestRemoteResize = RFB.prototype._requestRemoteResize;
 const _origPointerOffset = RFB.prototype._pointerOffset;
 const _origPointerPosition = RFB.prototype._pointerPosition;
 const _origHandleWheel = RFB.prototype._handleWheel;
+const originalSocketClose = RFB.prototype._socketClose;
+RFB.prototype._socketClose = function (event) {
+    this._huDialFailed = !!this._mirraWindowsViewer && event.code === 4101 && event.reason === 'dial' &&
+        this._rfbConnectionState === 'connecting' && this._rfbInitState === 'ProtocolVersion';
+    return originalSocketClose.call(this, event);
+};
+
 const _origClipboardPasteFrom = RFB.prototype.clipboardPasteFrom;
 
 const _origWsFlush = Websock.prototype.flush;
@@ -869,6 +876,7 @@ RFB.prototype._ardHandleStateChange = function () {
             break;
 
         case statePasteboardChanged:
+            if (this._perchRemoteChanged?.() === false) break;
             // Server pasteboard changed — request clipboard content
             Log.Info("ARD: PasteboardChanged — requesting clipboard");
             this.requestRemoteClipboard();
@@ -876,7 +884,7 @@ RFB.prototype._ardHandleStateChange = function () {
 
         case statePasteboardDataNeeded:
             // Server needs our clipboard — send it
-            if (this._ardClipboardOutgoing) {
+            if (this._ardClipboardOutgoing && this._perchCanSend?.() !== false) {
                 this._ardSendClipboard(this._ardClipboardOutgoing);
             }
             break;
@@ -1649,6 +1657,7 @@ RFB.prototype._ardSendClipboard = function (text) {
 
 // Patch clipboardPasteFrom — intercept for ARD
 RFB.prototype.clipboardPasteFrom = function (text) {
+    if (this._perchCanSend?.() === false) return;
     if (this._rfbAppleARD) {
         if (this._rfbConnectionState !== 'connected' || this._viewOnly) { return; }
         this._ardClipboardOutgoing = text;

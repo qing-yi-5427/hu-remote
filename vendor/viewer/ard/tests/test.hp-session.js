@@ -1562,6 +1562,34 @@ describe('High Performance session', () => {
         ok(sinks[0].closed);
     });
 
+    it('shares rate feedback across video stripes and resets it on a new offer', async () => {
+        await negotiate({ feedback: { reports: false, acks: false } });
+        const reports = [];
+        session._sendRtcp = (ch, bytes) => {
+            strictEqual(ch, CHANNEL_VIDEO);
+            reports.push(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+        };
+        const push = (stripe, seq) => session._onPlainRtp(CHANNEL_VIDEO, {
+            ssrc: SERVER_VIDEO_SSRC + stripe, seq, payloadType: 100, timestamp: 0x123456,
+            payload: Uint8Array.of(0), extension: new Uint8Array(8),
+        });
+        push(6, 0); // unrelated SSRC
+        mock.timers.tick(50);
+        strictEqual(reports.length, 0);
+        push(0, 1);
+        push(3, 1);
+        mock.timers.tick(50);
+        strictEqual(reports.length, 1);
+        strictEqual(reports[0].getUint16(16), 0x1234);
+        strictEqual(reports[0].getUint16(28), 2);
+        session._resetReception();
+        mock.timers.tick(50);
+        strictEqual(reports.length, 1);
+        push(1, 2);
+        mock.timers.tick(50);
+        strictEqual(reports[1].getUint16(28), 1);
+    });
+
     it('sends rate control every 50 ms and reports every second', async () => {
         const keys = await negotiate();
         const videoIn = await createContext(keys.video.fromServer.key, keys.video.fromServer.salt);
@@ -1741,6 +1769,16 @@ describe('High Performance session', () => {
         pass(250);
         await until(() => session.state === 'failed', 'the rolling recovery limit');
         strictEqual(offers.length, 4);
+    });
+
+    it('keeps an idle desktop alive with unchanged, regularly completed pictures', async () => {
+        await stream({autoHevcFallback:true});
+        for (let i=0;i<40;i++) {
+            hevcPacket(SERVER_VIDEO_SSRC,10+i,true);
+            pass(800);
+        }
+        strictEqual(session.state,'streaming');
+        strictEqual(offers.length,1);
     });
 
     it('retains H.264 fallback for a watchdog stall after recovery despite continuing audio', async () => {

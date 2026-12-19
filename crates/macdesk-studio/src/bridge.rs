@@ -528,7 +528,10 @@ async fn clipboard_image(State(s): State<Session>, headers: HeaderMap, bytes: By
             return StatusCode::BAD_REQUEST.into_response();
         };
         if bytes.is_empty() {
-            match images.read(sequence) {
+            let explicit = headers
+                .get("x-perch-clipboard-paste")
+                .is_some_and(|v| v == "1");
+            match images.read(sequence, explicit) {
                 Ok(Some(data)) => ([(header::CONTENT_TYPE, "image/png")], data).into_response(),
                 Ok(None) => StatusCode::NO_CONTENT.into_response(),
                 Err(status) => status.into_response(),
@@ -575,6 +578,18 @@ async fn wire(State(s): State<Session>, h: HeaderMap, ws: WebSocketUpgrade) -> R
                 }
             };
             let Ok(tcp) = connected else {
+                // Only a direct TCP dial, before any RFB handshake. Never
+                // infer retryability from a generic WebSocket close.
+                // Both numeric IPs (Fixed) and resolved hosts have a
+                // direct host identity. SSH uses Fixed without one.
+                if s.identity.is_some() {
+                    let _ = rx
+                        .send(Message::Close(Some(CloseFrame {
+                            code: 4101,
+                            reason: "dial".into(),
+                        })))
+                        .await;
+                }
                 return;
             };
             let Ok(peer) = tcp.peer_addr() else {

@@ -205,6 +205,14 @@ impl SessionControl {
     }
 
     fn configure_clipboard(&self, enabled: bool, caller_requests: bool) -> Result<(), Error> {
+        if !enabled {
+            // Only retract trailing automatic copies. A following key or
+            // explicit paste may already depend on the preceding text.
+            let mut pending = self.shared.pending.lock().unwrap();
+            if pending.queue.back().is_some_and(|item| item.automatic) {
+                pending.queue.pop_back();
+            }
+        }
         if self.shared.native {
             self.shared.queue(Input::ClipboardSync {
                 enabled,
@@ -565,8 +573,10 @@ impl Shared {
             std::mem::take(&mut pending.queue)
         };
         let _ = self.socket.shutdown(Shutdown::Both);
-        self.events
-            .close(reason.unwrap_or(Error::Closed).to_string());
+        self.events.close(match reason {
+            Some(Error::RemoteEnded) => Event::RemoteEnded,
+            other => Event::Disconnected(other.unwrap_or(Error::Closed).to_string()),
+        });
         drop(discarded);
     }
 }
@@ -1201,6 +1211,80 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_isolates_old_input_and_requires_fresh_complete_pixels() {
+        for n in 1..=30 {
+            let mut old = MemoryRfb::new();
+            old.receive(&[(0, [0, 0, 2, 1], &OLD_PIXELS)]).unwrap();
+            old.frame();
+            old.shared
+                .queue(Input::Key {
+                    keysym: 42,
+                    pressed: true,
+                })
+                .unwrap();
+            old.shared
+                .enqueue(Input::Clipboard(Zeroizing::new("old".into())), true)
+                .unwrap();
+            old.shared
+                .stop(Some(Error::Io(io::ErrorKind::ConnectionReset.into())));
+            assert!(old.shared.pending.lock().unwrap().queue.is_empty());
+            assert!(
+                old.shared
+                    .queue(Input::Key {
+                        keysym: 42,
+                        pressed: false
+                    })
+                    .is_err()
+            );
+
+            let mut fresh = MemoryRfb::new();
+            fresh.receive(&[(0, [0, 0, 1, 1], &[n, 0, 0, 0])]).unwrap();
+            fresh.no_frame();
+            fresh.receive(&[(0, [1, 0, 1, 1], &[0, n, 0, 0])]).unwrap();
+            assert_eq!(fresh.frame().bgra, [n, 0, 0, 255, 0, n, 0, 255]);
+            let mut geometry = fresh.shared.geometry().2;
+            fresh
+                .shared
+                .queue(Input::Key {
+                    keysym: 97,
+                    pressed: true,
+                })
+                .unwrap();
+            fresh
+                .shared
+                .receive_input(&mut geometry)
+                .unwrap()
+                .send(&fresh.outbound, &fresh.shared, &mut PointerState::default())
+                .unwrap();
+            assert!(!fresh.outbound.lock().unwrap().inner.is_empty());
+            assert!(fresh.shared.pending.lock().unwrap().queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn mac_user_end_is_distinct_from_transport_loss() {
+        let mut rfb = MemoryRfb::new();
+        let mut inbound = Inbound {
+            inner: &[0x14, 0, 0, 4, 0, 0, 0, 1][..],
+            tunnel: None,
+        };
+        let err = rfb
+            .protocol
+            .read_message(&mut inbound, &rfb.outbound, &rfb.shared)
+            .unwrap_err();
+        rfb.shared.stop(Some(err));
+        assert!(matches!(rfb.events.try_recv(), Ok(Event::RemoteEnded)));
+        let another = MemoryRfb::new();
+        another
+            .shared
+            .stop(Some(Error::Io(io::ErrorKind::ConnectionReset.into())));
+        assert!(matches!(
+            another.events.try_recv(),
+            Ok(Event::Disconnected(_))
+        ));
+    }
+
+    #[test]
     fn automatic_text_merges_without_displacing_manual_text_or_key_release() {
         let rfb = MemoryRfb::new();
         let text = |s: &str| Input::Clipboard(Zeroizing::new(s.to_owned()));
@@ -1229,6 +1313,31 @@ mod tests {
                 keysym: 42,
                 pressed: false
             })
+        ));
+    }
+
+    #[test]
+    fn pausing_with_an_unsent_automatic_copy_keeps_ordered_input() {
+        let rfb = MemoryRfb::new();
+        let control = SessionControl {
+            shared: rfb.shared.clone(),
+            _lifetime: Arc::new(ControlLifetime(Arc::downgrade(&rfb.shared))),
+        };
+        control.sync_clipboard_text("before paste").unwrap();
+        control.key(42, false).unwrap();
+        control.sync_clipboard_text("uncommitted").unwrap();
+        control.set_clipboard_notifications(false).unwrap();
+        let mut geometry = rfb.shared.geometry().2;
+        assert!(
+            matches!(rfb.shared.receive_input(&mut geometry), Some(Input::Clipboard(s)) if s.as_str()=="before paste")
+        );
+        assert!(matches!(
+            rfb.shared.receive_input(&mut geometry),
+            Some(Input::Key { pressed: false, .. })
+        ));
+        assert!(matches!(
+            rfb.shared.receive_input(&mut geometry),
+            Some(Input::ClipboardSync { enabled: false, .. })
         ));
     }
 

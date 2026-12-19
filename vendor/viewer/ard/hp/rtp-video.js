@@ -357,6 +357,7 @@ export class VideoAssembler {
         let pic = this._pictures.get(don);
         if (!pic) {
             pic = { don, stripe, frame, count, parts: new Map(), bytes:0, data: null, key: false, doneAt: 0, lastPartAt:nowMs };
+            if (this.traceStripes) pic.firstAt = nowMs;
             this._pictures.set(don, pic);
         } else if (pic.stripe !== stripe || pic.count !== count) {
             stats.malformed++;
@@ -467,6 +468,7 @@ export class VideoAssembler {
             this.stats.pictures++;
             this._onPicture({
                 don: pic.don, stripe: pic.stripe, frame: pic.frame, key: pic.key, data: pic.data,
+                ...(this.traceStripes ? {firstAt:pic.firstAt} : {}),
                 ...(this.codec==='h264' ? {codec:'h264'} : {}),
             });
         }

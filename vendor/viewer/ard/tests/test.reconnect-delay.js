@@ -6,7 +6,7 @@
 
 import { describe, it } from 'node:test';
 import { strictEqual, deepStrictEqual } from 'node:assert';
-import { nextReconnectAttempt, reconnectDelay, VIRTUAL_DISPLAY_MIN_MS } from '../reconnect-delay.js';
+import { nextReconnectAttempt, reconnectDelay, retryDirectDial, VIRTUAL_DISPLAY_MIN_MS } from '../reconnect-delay.js';
 
 describe('Reconnect delay', () => {
     it('backs off from half a second to ten', () => {
@@ -41,4 +41,27 @@ describe('Reconnect attempt budget', () => {
         strictEqual(nextReconnectAttempt(9, 32539, 92538, 60000), 10);
         strictEqual(nextReconnectAttempt(9, 32539, 92539, 60000), 1);
     });
+});
+
+it('keeps only confirmed direct redials in the bounded reconnect loop', () => {
+    for (const virtual of [false, true]) {
+        for (const outage of [1000, 3000, 10000]) {
+            for (let run = 0; run < 10; run++) {
+                let now = 0, attempt = 0;
+                do {
+                    attempt = nextReconnectAttempt(attempt, undefined, now, 60000);
+                    strictEqual(attempt <= 10, true);
+                    now += reconnectDelay(attempt, virtual);
+                    if (now < outage) strictEqual(retryDirectDial({_huDialFailed:true}, attempt, false), true);
+                } while (now < outage);
+                strictEqual(now, (virtual ? [6000,6000,12000] : [1500,3500,18500])[[1000,3000,10000].indexOf(outage)]);
+            }
+        }
+    }
+    const failed = {_huDialFailed:true};
+    strictEqual(retryDirectDial(failed, 0, false), false);
+    strictEqual(retryDirectDial(failed, 2, true), false);
+    strictEqual(retryDirectDial({}, 2, false), false);
+    for (const key of ['_ardRemoteVirtualEnd','_ardHostError','_ardAccountError','_huAuthFailed'])
+        strictEqual(retryDirectDial({...failed,[key]:true}, 1, false), false);
 });

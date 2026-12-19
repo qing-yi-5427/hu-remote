@@ -120,7 +120,10 @@ export function installWindowsUi(UI, observe, studioText) {
     }
     function label(text, field) {
         const row = make('label', text);
-        row.append(field);
+        if (field.type === 'checkbox') {
+            row.classList.add('mirraCheck');
+            row.prepend(field);
+        } else row.append(field);
         return row;
     }
     function finderSelection(rfb, signal) {
@@ -279,14 +282,23 @@ export function installWindowsUi(UI, observe, studioText) {
         }, get));
         const textActions=make('div','',{class:'mirraWinButtons'});
         const nativeButton=id=>document.getElementById('noVNC_clipboard_'+id+'_button');
+        if (studioText && !studioText.toWindows) get.disabled = true;
+        if (studioText && !studioText.toMac) send.disabled = clipboard.disabled = true;
         if (observe) {
             open(t('剪贴板'), [get]);
             return;
         }
         const session = UI.rfb;
         const sync = make('input','',{type:'checkbox'});
-        sync.checked=!!nativeButton('sync')?.classList.contains('noVNC_selected');
-        sync.onchange=()=>nativeButton('sync')?.click();
+        const toggle = nativeButton('sync');
+        const reflectSync = () => {
+            sync.checked = !!toggle?.classList.contains('noVNC_selected');
+            sync.disabled = !toggle || toggle.disabled || (!studioText.toMac && !studioText.toWindows);
+        };
+        reflectSync();
+        const watchSync = new MutationObserver(reflectSync);
+        if (toggle) watchSync.observe(toggle, { attributes:true, attributeFilter:['class', 'disabled'] });
+        sync.onchange = () => { toggle?.click(); reflectSync(); };
         const preview = make('textarea', '', {
             id:'desk-clipboard-preview', rows:'5', readonly:'', spellcheck:'false',
             'aria-label':t('Mac 剪贴板文本'),
@@ -321,6 +333,7 @@ export function installWindowsUi(UI, observe, studioText) {
                 }, read);
             });
             read.id = writeWindows ? 'desk-clipboard-read-windows' : 'desk-clipboard-read-panel';
+            read.disabled = !studioText.toWindows;
             return read;
         }
         const sendWindows = button(t('发送 Windows 文本'), () => {
@@ -330,12 +343,14 @@ export function installWindowsUi(UI, observe, studioText) {
                     : t('Windows 剪贴板暂无可发送的文本。');
             }, sendWindows);
         });
+        sendWindows.disabled = !studioText.toMac;
         textActions.append(
             label(t('自动同步'), sync),
             sendWindows,
             readText(true), readText(false),
         );
         const compose = make('details', '', { id:'desk-clipboard-compose' });
+        compose.hidden = !studioText.toMac;
         const input = make('textarea', '', {
             id:'desk-clipboard-input', rows:'4', maxlength:'1048576', spellcheck:'false',
             'aria-label':t('输入要发送的文字'),
@@ -360,6 +375,7 @@ export function installWindowsUi(UI, observe, studioText) {
             label(t('图片文件 · PNG / JPEG，最多 8 MiB'), file),
             send, clipboard, get,
         ], () => {
+            watchSync.disconnect();
             session?.removeEventListener('disconnect', finish);
             clearPreview();
             input.value = '';

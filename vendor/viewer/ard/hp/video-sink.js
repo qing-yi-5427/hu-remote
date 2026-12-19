@@ -17,6 +17,7 @@ import { AvcVideoPresenter } from './avc-video.js';
 import { avcVideoMode } from './avc-color-pool.js';
 import { extendSeq } from './seq.js';
 
+let traceGeneration = 0;
 let avcHardware = 'no-preference';
 let nativeHevcAvailable = false;
 const hevcFallback = new WeakMap();
@@ -306,6 +307,7 @@ export class VideoSink {
         this.stats = { submitted: 0, decoded: 0, dropped: 0, lateStripes: 0, stripeSets: 0, paintedRefreshes: 0, commits: 0,
             renderer: 'Canvas 2D', stripeDraws: this._stripeDraws };
         this._captures = new Map();     // source → decoded stripes awaiting presentation
+        if (window.huStripeTrace === true) this.enableStripeTrace();
         this._bufferedStripes = 0;
         this._pending = new Map();
         this._pendingSource = null;
@@ -554,7 +556,7 @@ export class VideoSink {
                 this.stats.nativePresented = count;
                 const commit = this._gpuAcks.shift();
                 const catchingUp = this._catchUpSource !== null;
-                this._picturePresented(commit.source, commit.fullPicture, commit.stripes);
+                this._picturePresented(commit.source, commit.fullPicture, commit.stripes, commit.trace);
                 if (resume || (catchingUp && this._catchUpSource === null)) {
                     this._flushCaptures();
                 } else if (this._gpuAcks.length === 0 && this._captures.size === 1) {
@@ -720,6 +722,26 @@ export class VideoSink {
         return decoder;
     }
 
+    // QA only. All times are JS monotonic milliseconds. A native ACK is
+    // the arrival of the callback here, not display scanout or a GPU clock.
+    enableStripeTrace() {
+        this.stripeTrace = {generation:++traceGeneration, arrivals:new Map(), rows:[]};
+    }
+
+    stripeSnapshot() {
+        const {generation, rows, arrivals} = this.stripeTrace;
+        const waits = rows.filter(r => r.submitAt != null).map(r => r.submitAt - r.firstDecodedAt).sort((a,b)=>a-b);
+        const now = performance.now();
+        let oldest = now;
+        for (const source of this._sourceOf.values()) oldest = Math.min(oldest, arrivals.get(source) ?? now);
+        for (const c of this._captures.values()) oldest = Math.min(oldest, c.started);
+        const timedOut = rows.filter(r => r.tailTimeout).length;
+        return {generation, samples:waits.length, p50:waits[Math.ceil(waits.length/2)-1] ?? null,
+            p95:waits[Math.ceil(waits.length*0.95)-1] ?? null, oldestUnsubmittedMs:now-oldest,
+            timedOut, timeoutRatio:rows.length ? timedOut/rows.length : 0,
+            recent:rows.slice(-16).map(row => ({...row}))};
+    }
+
     _paint(frame) {
         const stripe = this._stripeOf.get(frame.timestamp);
         const source = this._sourceOf.get(frame.timestamp);
@@ -770,6 +792,15 @@ export class VideoSink {
         if (!capture) {
             capture = { frames: new Map(), timer: null, waited: false, shortWaited: false,
                 started: now, spread: 0 };
+            if (this.stripeTrace) {
+                const {arrivals, rows} = this.stripeTrace;
+                const previous = rows.findLast(r => r.source === source);
+                capture.trace = {source, firstAt:arrivals.get(source) ?? now, firstDecodedAt:now,
+                    lateAfterSubmitMs:previous?.submitAt == null ? null : now - previous.submitAt};
+                arrivals.delete(source);
+                rows.push(capture.trace);
+                if (rows.length > 128) rows.shift();
+            }
             this._captures.set(source, capture);
             if (this._stripes > 1) this._waitForStripes(capture, source, stripe, afterIdle, outputGap);
         } else {
@@ -779,6 +810,10 @@ export class VideoSink {
         if (previousFrame) previousFrame.close();
         else this._bufferedStripes++;
         capture.frames.set(stripe, frame);
+        if (capture.trace) {
+            capture.trace.mask = stripeMask(capture.frames);
+            capture.trace.lastDecodedAt = now;
+        }
         if (capture.recheck && capture.frames.size < this._stripes) capture.recheck();
         this._flushCaptures();
         if (this._bufferedStripes > Math.max(MAX_BUFFERED_STRIPES, this._stripes)) {
@@ -820,13 +855,22 @@ export class VideoSink {
         const inputWait = repeatedGroup ? Math.max(4, Math.ceil(this._spreadMs + 3)) :
             Math.max(6, Math.ceil(this._spreadMs + 5));
         const delay = interactive ? Math.min(ordinary, inputWait) : ordinary;
+        if (capture.trace) Object.assign(capture.trace, {expectedMask, ordinaryAt:start+ordinary});
         const check = deadline => {
             capture.timer = null;
             capture.recheck = null;
             const now = performance.now();
             const elapsed = Math.max(deadline, now - start);
+            if (capture.trace) {
+                capture.trace.checkAt = now;
+                if (deadline === STRIPE_TAIL_LIMIT_MS) capture.trace.tailTimeout = true;
+            }
             if (expectedMask && elapsed >= ordinary && elapsed < STRIPE_TAIL_LIMIT_MS &&
                 isStripePrefix(capture.frames, expectedMask)) {
+                if (capture.trace) {
+                    capture.trace.tailReason = 'incomplete-expected-mask';
+                    capture.trace.tailAt ??= now;
+                }
                 // A later capture or all four stripes still flush immediately.
                 // Retry a partial set on new output, with the original clock.
                 capture.recheck = () => {
@@ -1013,14 +1057,14 @@ export class VideoSink {
         }
         this._pending = this._takeCapture(source, capture);
         this._pendingSource = source;
-        this._present();
+        this._present(capture.trace);
     }
 
     assemblyProgress() {
         this._flushCaptures();
     }
 
-    _present() {
+    _present(trace) {
         if (this._closed || this._holding || !this._pending.size) return;
         const native = this._decoder?.nativePresentation;
         // Every stripe spans the desktop width. A short interior stripe
@@ -1064,9 +1108,12 @@ export class VideoSink {
             this._firstStripes.add(stripe);
         }
         const fullPicture = this._firstStripes.size >= this._stripes;
+        if (trace) trace.submitAt = performance.now();
         if (this._holding || video) return;
         if (native) {
-            this._gpuAcks.push({source, fullPicture, stripes:nativeStripes});
+            const ack = {source, fullPicture, stripes:nativeStripes};
+            if (trace) ack.trace = trace;
+            this._gpuAcks.push(ack);
             return;
         }
         if (this._decoderReplacement) {
@@ -1144,7 +1191,8 @@ export class VideoSink {
         }
     }
 
-    _picturePresented(source, fullPicture, nativeStripes) {
+    _picturePresented(source, fullPicture, nativeStripes, trace) {
+        if (trace) trace.nativeAckAt = performance.now();
         this.stats.commits++;
         this._requestWatch();
         const newNativeCapture = nativeStripes && (this._lastPresentedCapture === null || source > this._lastPresentedCapture);
@@ -1309,6 +1357,12 @@ export class VideoSink {
             const reference = this._latestSource ?? picture.frame;
             const source = extendSeq(reference, picture.frame);
             this._latestSource = Math.max(reference, source);
+            if (this.stripeTrace && !this._captures.has(source)) {
+                const {arrivals} = this.stripeTrace;
+                const at = picture.firstAt ?? performance.now();
+                arrivals.set(source, Math.min(arrivals.get(source) ?? at, at));
+                if (arrivals.size > 128) arrivals.delete(arrivals.keys().next().value);
+            }
             this._sourceOf.set(picture.don, source);
             if (decoder instanceof NativeAvc || decoder instanceof NativeHevc) {
                 decoder.submit(picture, owned);
@@ -1392,6 +1446,7 @@ export class VideoSink {
     }
 
     _discardDecoderOutput(keepNativePicture = false) {
+        if (this.stripeTrace) this.enableStripeTrace();
         this._sparseRun = null;
         this._lastPresentedCapture = null;
         this._inputUntil = 0;

@@ -69,7 +69,7 @@ struct State {
     events: VecDeque<Event>,
     clipboard_bytes: usize,
     ordinary_count: usize,
-    terminal: Option<String>,
+    terminal: Option<Event>,
     closed: bool,
     receiver_gone: bool,
 }
@@ -89,7 +89,7 @@ impl State {
             }
             Ok(event)
         } else if let Some(reason) = self.terminal.take() {
-            Ok(Event::Disconnected(reason))
+            Ok(reason)
         } else if self.closed {
             Err(mpsc::TryRecvError::Disconnected)
         } else {
@@ -153,7 +153,7 @@ impl EventQueue {
         Admission::Accepted
     }
 
-    pub(crate) fn close(&self, reason: String) {
+    pub(crate) fn close(&self, reason: Event) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
         if !state.receiver_gone {

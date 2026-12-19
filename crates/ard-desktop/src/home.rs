@@ -927,10 +927,9 @@ impl App {
                 {
                     *action = FormAction::Compatibility;
                 }
-                ui.add_enabled_ui(self.profile.auth == Auth::Mac, |ui| {
-                    ui.checkbox(&mut self.profile.virtual_display, t("兼容连接使用独立会话"))
-                        .on_hover_text(t("以标准协议请求 Mac 提供独立的登录会话。"));
-                });
+                ui.add_enabled(self.profile.auth == Auth::Mac,
+                    egui::Checkbox::new(&mut self.profile.virtual_display, t("兼容连接使用独立会话")))
+                    .on_hover_text(t("以标准协议请求 Mac 提供独立的登录会话。"));
             });
         }
         });
@@ -939,9 +938,20 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.profile.read_only, t("仅查看"));
-                    ui.add_enabled_ui(!self.profile.read_only, |ui| {
-                        ui.checkbox(&mut self.profile.clipboard, t("同步剪贴板"));
-                        ui.checkbox(&mut self.profile.mac_shortcuts, t("Ctrl 发送 ⌘"));
+                    let control = !self.profile.read_only;
+                    ui.add_enabled(
+                        control,
+                        egui::Checkbox::new(&mut self.profile.clipboard, t("同步剪贴板")),
+                    );
+                    ui.add_enabled(
+                        control,
+                        egui::Checkbox::new(&mut self.profile.mac_shortcuts, t("Ctrl 发送 ⌘")),
+                    );
+                });
+                ui.add_enabled_ui(!self.profile.read_only, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.profile.clipboard_to_mac, "Windows → Mac");
+                        ui.checkbox(&mut self.profile.clipboard_to_windows, "Mac → Windows");
                     });
                 });
             });

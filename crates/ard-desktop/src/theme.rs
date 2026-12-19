@@ -93,6 +93,8 @@ pub fn install(ctx: &egui::Context) {
         widget.fg_stroke = Stroke::new(1.0_f32, TEXT);
     }
     style.visuals.window_corner_radius = CornerRadius::same(12);
+    style.spacing.icon_width = 17.0;
+    style.spacing.icon_width_inner = 10.0;
     style.spacing.interact_size = vec2(30.0, 30.0);
     style.spacing.item_spacing = vec2(10.0, 6.0);
     style.spacing.button_padding = vec2(9.0, 5.0);

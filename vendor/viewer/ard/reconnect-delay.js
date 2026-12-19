@@ -20,6 +20,13 @@ export function reconnectDelay(attempt, onVirtualDisplay) {
     return onVirtualDisplay ? Math.max(delay, VIRTUAL_DISPLAY_MIN_MS) : delay;
 }
 
+// A failed redial belongs to an existing retry budget. A fresh launch,
+// failed handshake, explicit exit or remote session end never starts one.
+export function retryDirectDial(rfb, attempt, inhibited) {
+    return !inhibited && attempt > 0 && rfb?._huDialFailed === true &&
+        !rfb._ardRemoteVirtualEnd && !rfb._ardHostError && !rfb._ardAccountError && !rfb._huAuthFailed;
+}
+
 export function nextReconnectAttempt(attempt, readySince, now, stableMs) {
     return Number.isFinite(readySince) && now - readySince >= stableMs ? 1 : attempt + 1;
 }

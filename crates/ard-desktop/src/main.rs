@@ -44,6 +44,11 @@ const HOME_MIN: Vec2 = Vec2::new(740.0, 530.0);
 const MINI_MIN: Vec2 = Vec2::new(440.0, 270.0);
 const MAX_RETRIES: u8 = 4;
 
+fn retry_delay(enabled: bool, retryable: bool, established: bool, retries: u8) -> Option<Duration> {
+    (enabled && retryable && (established || retries > 0) && retries < MAX_RETRIES)
+        .then(|| Duration::from_secs(1 << retries))
+}
+
 #[derive(Default)]
 struct Startup {
     profile: Option<String>,
@@ -570,6 +575,12 @@ impl App {
         {
             command.arg("--clipboard").arg("0");
         }
+        if !self.profile.clipboard_to_mac {
+            command.args(["--clipboard-to-mac", "0"]);
+        }
+        if !self.profile.clipboard_to_windows {
+            command.args(["--clipboard-to-windows", "0"]);
+        }
         if !self.profile.mac_shortcuts {
             command.arg("--ctrl-command").arg("0");
         }
@@ -1045,12 +1056,8 @@ impl App {
                         .plan
                         .as_ref()
                         .is_some_and(|plan| plan.profile.reconnect);
-                    if reconnect
-                        && retryable
-                        && (established || self.retries > 0)
-                        && self.retries < MAX_RETRIES
+                    if let Some(wait) = retry_delay(reconnect, retryable, established, self.retries)
                     {
-                        let wait = Duration::from_secs(1 << self.retries);
                         self.retries += 1;
                         self.retry_at = Some(Instant::now() + wait);
                         self.inform(tf(
@@ -1340,6 +1347,28 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod launcher_tests {
+    #[test]
+    fn original_screen_redials_only_for_recoverable_outages() {
+        for (outage, expected) in [(1, 1), (3, 3), (10, 15)] {
+            let mut now = 0;
+            for retry in 0..super::MAX_RETRIES {
+                now += super::retry_delay(true, true, retry == 0, retry)
+                    .unwrap()
+                    .as_secs();
+                if now >= outage {
+                    break;
+                }
+            }
+            assert_eq!(now, expected);
+        }
+        assert!(super::retry_delay(true, true, false, 0).is_none());
+        assert!(super::retry_delay(true, true, true, super::MAX_RETRIES).is_none());
+        for n in 0..super::MAX_RETRIES {
+            assert!(super::retry_delay(true, false, true, n).is_none());
+            assert!(super::retry_delay(false, true, true, n).is_none());
+        }
+    }
+
     use super::{
         App, Discovered, FixedWindowSize, Profile, ScreenMode, Startup, VirtualResolution, egui,
         fs, profiles,
@@ -1865,6 +1894,71 @@ mod launcher_tests {
         assert!(app.password.is_empty() && app.credential_source.is_none());
         assert!(app.profiles[0] == current);
         assert!(app.status.as_ref().is_some_and(|status| status.error));
+    }
+
+    #[test]
+    fn clipboard_options_keep_their_state_and_do_not_overlap_when_read_only() {
+        let saved = profile("check", "Checkbox fixture", "check.example");
+        let (mut app, ctx) = launcher(&[saved], Startup::default(), false);
+        app.advanced = true;
+        app.profile.clipboard_to_mac = true;
+        app.profile.clipboard_to_windows = false;
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for locked in [false, true] {
+                app.profile.read_only = locked;
+                ctx.enable_accesskit();
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, super::HOME_MIN)),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let tree = ctx
+                    .run(input, |ctx| {
+                        app.update(ctx, &mut eframe::Frame::_new_kittest())
+                    })
+                    .platform_output
+                    .accesskit_update
+                    .unwrap();
+                let mut bounds = vec![];
+                for label in [
+                    "仅查看",
+                    "同步剪贴板",
+                    "Ctrl 发送 ⌘",
+                    "Windows → Mac",
+                    "Mac → Windows",
+                ] {
+                    let node = tree
+                        .nodes
+                        .iter()
+                        .map(|(_, n)| n)
+                        .find(|n| n.role() == Role::CheckBox && n.label() == Some(label))
+                        .unwrap_or_else(|| panic!("missing {label}"));
+                    assert_eq!(node.is_disabled(), locked && label != "仅查看", "{label}");
+                    if label.contains('→') {
+                        assert_eq!(
+                            node.toggled(),
+                            Some(if label.starts_with("Mac") {
+                                Toggled::False
+                            } else {
+                                Toggled::True
+                            })
+                        );
+                    }
+                    let rect = node.bounds().unwrap();
+                    for prev in &bounds {
+                        assert!(
+                            rect.intersect(*prev).area() <= 0.0,
+                            "{label} overlaps at {scale}"
+                        );
+                    }
+                    bounds.push(rect);
+                }
+            }
+        }
     }
 
     #[test]
