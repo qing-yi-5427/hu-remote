@@ -205,12 +205,17 @@ fn packed_v5(data: &[u8]) -> Result<ImageData<'static>, StatusCode> {
     let invalid = StatusCode::UNPROCESSABLE_ENTITY;
     let header = data.get(..DIBV5_HEADER_BYTES).ok_or(invalid)?;
     let field = |offset: usize| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
+    // BI_RGB has an implicit BGR layout. PixPin leaves all three color
+    // masks zero, but still supplies an explicit alpha mask. BI_BITFIELDS
+    // always needs the actual masks.
+    let rgb = [field(40), field(44), field(48)];
+    let implicit_bgr = field(16) == 0 && rgb == [0; 3];
     if field(0) != DIBV5_HEADER_BYTES as u32
         || field(12) != (32 << 16 | 1)
         || !matches!(field(16), 0 | 3)
         || field(32) != 0
         || field(116) != 0
-        || [field(40), field(44), field(48)] != [0xff0000, 0xff00, 0xff]
+        || (!implicit_bgr && rgb != [0xff0000, 0xff00, 0xff])
         || !matches!(field(52), 0 | 0xff000000)
     {
         return Err(invalid);
@@ -405,6 +410,26 @@ mod tests {
                 .all(|p| p[3] == 255)
         );
         dib[40..44].fill(0);
+        assert!(packed_v5(&dib).is_err());
+    }
+
+    #[test]
+    fn pixpin_rgb_screenshot_uses_implicit_color_masks_and_preserves_alpha() {
+        let rgba = [1, 2, 3, 255, 4, 5, 6, 0, 7, 8, 9, 128, 10, 11, 12, 254];
+        let mut dib = encode_dibv5(&ImageData {
+            width: 2,
+            height: 2,
+            bytes: rgba.as_slice().into(),
+        });
+        dib[16..24].fill(0); // BI_RGB, bV5SizeImage = 0
+        dib[40..52].fill(0);
+        dib[56..60].copy_from_slice(&0x5769_6e20u32.to_le_bytes());
+        assert_eq!(packed_v5(&dib).unwrap().bytes.as_ref(), rgba);
+        assert!(packed_v5(&dib[..dib.len() - 1]).is_err());
+        dib[40..44].copy_from_slice(&0xff0000u32.to_le_bytes());
+        assert!(packed_v5(&dib).is_err());
+        dib[40..44].fill(0);
+        dib[16..20].copy_from_slice(&3u32.to_le_bytes());
         assert!(packed_v5(&dib).is_err());
     }
 
