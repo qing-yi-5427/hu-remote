@@ -385,6 +385,14 @@ export function installWindowsUi(UI, observe, studioText) {
     }
     function shortcuts() {
         const group = make('div', '', { class: 'mirraWinButtons' });
+        const switchSource = button(t('切换 Mac 输入法'), () => {
+            try {
+                if (!observe && studioText?.switchInputSource(current())) finish();
+            } catch (e) { status.textContent = e.message; }
+        });
+        switchSource.id = 'desk-switch-input-source';
+        switchSource.title = 'Control + Space';
+        group.append(switchSource);
         for (const caption of inputs.config.shortcuts) group.append(button(caption, () => {
             try {
                 const rfb = current();
@@ -463,6 +471,10 @@ export function installWindowsUi(UI, observe, studioText) {
                 const bindings=cfg.bindings.map(value=>{const f=make('input','',{maxlength:'48'});f.value=value;return f;});
                 const pad=make('input','',{type:'checkbox'});pad.checked=cfg.trackpad;
                 const arrows=make('input','',{type:'checkbox'});arrows.checked=cfg.keyboardPointer;
+                const caps=make('select','',{id:'desk-caps-lock'});
+                caps.append(make('option',t('切换 Mac 输入法（Control + 空格）'),{value:'switch'}),
+                            make('option',t('将原始 Caps Lock 键发给 Mac'),{value:'raw'}));
+                caps.value=cfg.capsLockPassthrough?'raw':'switch';
                 const idle=make('select');
                 for(const n of [0,5,15,30,60])idle.append(make('option',n?t('{minutes} 分钟', {minutes: n}):t('保持连接'),{value:String(n)}));
                 idle.value=String(cfg.idleMinutes);
@@ -471,11 +483,12 @@ export function installWindowsUi(UI, observe, studioText) {
                     if(!shortcuts.length || shortcuts.length>32 || shortcuts.some(s=>!parseShortcut(s)) || actions.some(s=>s!=='Keyboard' && !parseShortcut(s))){
                         status.textContent=t('请输入有效的组合键，例如 Cmd+Shift+4。三指动作也可使用 Keyboard。');return;
                     }
-                    Object.assign(cfg,{shortcuts,bindings:actions,trackpad:pad.checked,keyboardPointer:arrows.checked,idleMinutes:Number(idle.value)});
+                    Object.assign(cfg,{shortcuts,bindings:actions,trackpad:pad.checked,keyboardPointer:arrows.checked,
+                                       capsLockPassthrough:caps.value==='raw',idleMinutes:Number(idle.value)});
                     inputs.save();finish();
                 });
                 open(t('输入与后台'),[label(t('触控板模式（关闭即直接触控）'),pad),label(t('遥控器方向键移动指针，长按确认键右击'),arrows),
-                    label(t('后台自动断开'),idle),label(t('快捷菜单 · 每行一个，按显示顺序'),list),
+                    label('Caps Lock',caps),label(t('后台自动断开'),idle),label(t('快捷菜单 · 每行一个，按显示顺序'),list),
                     ...bindings.map((b,i)=>label(titles[i],b)),apply]);break;
             }
             case 'upload': if (!observe) upload(); break;

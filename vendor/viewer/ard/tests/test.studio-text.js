@@ -14,6 +14,75 @@ function session(sent) {
     });
 }
 
+function inputFixture(t, ctrlCommand = true) {
+    const keys = [];
+    let focused = true;
+    const rfb = session([]);
+    rfb.sendKey = (...args) => keys.push(args);
+    rfb._keyboard.onkeyevent = (sym, code, down, num, caps) => keys.push([sym, code, down, caps]);
+    globalThis.window = Object.assign(new EventTarget(), {macdeskSettings:{}});
+    globalThis.document = {hasFocus:()=>focused};
+    t.after(() => {
+        window.dispatchEvent(new Event('pagehide'));
+        delete globalThis.window;
+        delete globalThis.document;
+    });
+    const clip = installStudioText({current:()=>rfb, sync:()=>false, ctrlCommand, notify() {}});
+    clip.attach(rfb);
+    return {rfb, keys, clip, key:rfb._keyboard.onkeyevent, blur:()=>{focused=false;}};
+}
+
+const switchKeys = [
+    [0xffe3, 'ControlLeft', true], [32, 'Space', true],
+    [32, 'Space', false], [0xffe3, 'ControlLeft', false],
+];
+
+for (const mapping of [true,false]) {
+    test('Caps Lock switches once with clipboard off and Ctrl → Command ' + mapping, t => {
+        const {key, keys, clip} = inputFixture(t, mapping);
+        for (const down of [true,true,true,false]) key(0xffe5, 'CapsLock', down);
+        deepStrictEqual(keys, switchKeys);
+        strictEqual(clip.switchInputSource(), true);
+        deepStrictEqual(keys, [...switchKeys, ...switchKeys]);
+        key(0xffe3, 'ControlLeft', true);
+        key(0xffe5, 'CapsLock', true);
+        key(0xffe5, 'CapsLock', false);
+        key(0xffe3, 'ControlLeft', false);
+        deepStrictEqual(keys.slice(8).map(row=>row[1]), Array(2).fill(mapping?'MetaLeft':'ControlLeft'));
+    });
+}
+
+test('Caps Lock never switches a read-only, inactive or unready Mac', t => {
+    const {rfb, keys, key, clip, blur} = inputFixture(t);
+    const attempt = () => {
+        key(0xffe5, 'CapsLock', true);
+        key(0xffe5, 'CapsLock', false);
+        strictEqual(clip.switchInputSource(), false);
+    };
+    rfb.viewOnly = true; attempt();
+    rfb.viewOnly = false; rfb._ardEncryptionEnabled = false; attempt();
+    rfb._ardEncryptionEnabled = true; rfb._ardVirtualMediaPending = true; attempt();
+    rfb._ardVirtualMediaPending = false; blur(); attempt();
+    deepStrictEqual(keys, []);
+});
+
+test('local Caps does not invert normal or shifted remote letters, raw mode is available', t => {
+    const {keys, key} = inputFixture(t);
+    key(65, 'KeyA', true, false, true);
+    key(65, 'KeyA', false);
+    key(0xffe1, 'ShiftLeft', true);
+    key(98, 'KeyB', true, false, true);
+    key(0xffe1, 'ShiftLeft', false);
+    key(98, 'KeyB', false);
+    deepStrictEqual(keys.map(row=>row[0]), [97,97,0xffe1,66,0xffe1,66]);
+    strictEqual(keys[0][3], null);
+    window.macdeskSettings.capsLockPassthrough = true;
+    key(0xffe5,'CapsLock',true,false,true);
+    key(0xffe5,'CapsLock',false,false,true);
+    key(65,'KeyA',true,false,true);
+    deepStrictEqual(keys.slice(6), [[0xffe5,'CapsLock',true,true],[0xffe5,'CapsLock',false,true],[65,'KeyA',true,true]]);
+});
+
 test('manual panel text bypasses Windows and only a matching failed write exposes fallback text', async context => {
     const messages = [], sent = [];
     const host = Object.assign(new EventTarget(), {

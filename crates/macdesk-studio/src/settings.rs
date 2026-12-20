@@ -12,6 +12,8 @@ struct Preferences {
     bindings: [String; 5],
     trackpad: bool,
     keyboard_pointer: bool,
+    #[serde(default)]
+    caps_lock_passthrough: bool,
     idle_minutes: u8,
 }
 fn parse(data: &str) -> io::Result<Preferences> {
@@ -47,4 +49,23 @@ pub fn save(path: &Path, data: &str) -> io::Result<()> {
     file.flush()?;
     file.persist(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_input_settings_default_to_switching_and_remember_passthrough() {
+        let old = r#"{"shortcuts":["Cmd+Space"],"bindings":["Ctrl+Up","Ctrl+Down","Ctrl+Left","Ctrl+Right","Keyboard"],"trackpad":true,"keyboardPointer":false,"idleMinutes":5}"#;
+        let mut prefs = parse(old).unwrap();
+        assert!(!prefs.caps_lock_passthrough);
+        prefs.caps_lock_passthrough = true;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.json");
+        save(&path, &serde_json::to_string(&prefs).unwrap()).unwrap();
+        let saved = parse(&load(&path)).unwrap();
+        assert!(saved.caps_lock_passthrough && saved.trackpad);
+        assert_eq!(saved.shortcuts, ["Cmd+Space"]);
+    }
 }

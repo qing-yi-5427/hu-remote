@@ -19,9 +19,13 @@ export function controls(UI) {
         shortcuts:Array.isArray(raw.shortcuts) && raw.shortcuts.length ? raw.shortcuts : [...defaults],
         bindings:Array.isArray(raw.bindings) && raw.bindings.length===5 ? raw.bindings : [...defaultBindings],
         trackpad:!!raw.trackpad, keyboardPointer:!!raw.keyboardPointer,
+        capsLockPassthrough:raw.capsLockPassthrough === true,
         idleMinutes:[0,5,15,30,60].includes(raw.idleMinutes)?raw.idleMinutes:0,
     };
-    const save = ()=>window.ipc?.postMessage('prefs:'+JSON.stringify(config));
+    const save = ()=>{
+        window.macdeskSettings = {...config};
+        window.ipc?.postMessage('prefs:'+JSON.stringify(config));
+    };
     const send = (label)=>{
         if (!UI.connected || UI.rfb?.viewOnly) return;
         if(label==='Keyboard') {window.ipc?.postMessage('keyboard');return;}

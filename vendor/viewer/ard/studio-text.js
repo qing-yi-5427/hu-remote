@@ -33,6 +33,19 @@ export function installStudioText({ current, sync, ctrlCommand, notify, toMac = 
     const usable = rfb => rfb && rfb === current() && rfb._rfbAppleARD &&
         rfb._rfbConnectionState === 'connected' && rfb._ardEncryptionEnabled && !rfb.viewOnly;
 
+    function switchInputSource(rfb = current()) {
+        if (!usable(rfb) || rfb._ardVirtualMediaPending || !document.hasFocus()) return false;
+        // Send Mac Control directly, outside the optional Windows Ctrl → Command mapping.
+        rfb.sendKey(0xffe3, 'ControlLeft', true);
+        try {
+            rfb.sendKey(0x20, 'Space', true);
+            rfb.sendKey(0x20, 'Space', false);
+        } finally {
+            rfb.sendKey(0xffe3, 'ControlLeft', false);
+        }
+        return true;
+    }
+
     async function sendLocal(force, rfb = current(), allowImage = true, paste = false) {
         const epoch = generation;
         if (!toMac && (force || !toWindows)) return false;
@@ -224,9 +237,34 @@ export function installStudioText({ current, sync, ctrlCommand, notify, toMac = 
         };
         const original = rfb._keyboard.onkeyevent;
         const held = new Set();
+        const letters = new Map();
+        let consumeCaps = false;
         let pendingKeys, suppressV = false;
         rfb._keyboard.onkeyevent = (keysym, code, down, ...locks) => {
+            const mapsCaps = rfb._rfbAppleARD && !window.macdeskSettings?.capsLockPassthrough;
+            const alreadyDown = held.has(code);
             if (down) held.add(code); else held.delete(code);
+            let switchSource = false;
+            if (code === 'CapsLock') {
+                if (!alreadyDown) consumeCaps = mapsCaps;
+                if (consumeCaps) {
+                    if (!down || alreadyDown || held.size !== 1 || !usable(rfb) || !document.hasFocus()) return;
+                    switchSource = true;
+                }
+            }
+            // Windows can still toggle its local LED. Don't mirror that state
+            // to the Mac or let it invert the case of subsequent Latin keys.
+            if (mapsCaps && locks[1] === true && down && /^Key[A-Z]$/.test(code) &&
+                ((keysym >= 65 && keysym <= 90) || (keysym >= 97 && keysym <= 122))) {
+                const shift = held.has('ShiftLeft') || held.has('ShiftRight');
+                keysym = shift ? keysym & ~32 : keysym | 32;
+                letters.set(code, keysym);
+            }
+            if (!down && letters.has(code)) {
+                keysym = letters.get(code);
+                letters.delete(code);
+            }
+            if (mapsCaps) locks[1] = null;
             const mapsCtrl = ctrlCommand && rfb._rfbAppleARD;
             const windowsCtrl = held.has('ControlLeft') || held.has('ControlRight');
             const onlyCtrl = windowsCtrl && !held.has('AltLeft') && !held.has('AltRight') &&
@@ -241,6 +279,10 @@ export function installStudioText({ current, sync, ctrlCommand, notify, toMac = 
             }
             const epoch = generation;
             const forward = () => {
+                if (switchSource) {
+                    if (epoch === generation) switchInputSource(rfb);
+                    return;
+                }
                 if (code === 'KeyV' && !down && suppressV) { suppressV = false; return; }
                 if (rfb !== current() || rfb._rfbConnectionState !== 'connected') return;
                 original(keysym, code, down, ...locks);
@@ -267,5 +309,5 @@ export function installStudioText({ current, sync, ctrlCommand, notify, toMac = 
         };
     }
 
-    return { attach, invalidate, resetSync, toMac, toWindows, sendLocal, requestRemote, receiveText, sendText };
+    return { attach, invalidate, resetSync, toMac, toWindows, sendLocal, requestRemote, receiveText, sendText, switchInputSource };
 }
