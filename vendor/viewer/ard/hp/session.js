@@ -556,6 +556,11 @@ export class HpSession {
 
     ownsSink(sink) { return this._sink === sink; }
 
+    cursorPatch(x, y) {
+        if (this.state !== 'streaming' || this.reoffering()) return null;
+        return this._sink?.cursorPatch?.(x, y);
+    }
+
     holdVirtualPicture() {
         this._virtualPictureHeld = true;
         this._sink?.holdPicture?.();

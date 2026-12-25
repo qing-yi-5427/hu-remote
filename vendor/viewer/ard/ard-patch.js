@@ -39,6 +39,7 @@ import { parseDisplayInfo2, setDisplayBytes, displayRole,
 import { sessionCommand, sessionSelectAction } from './session-select.js';
 import { ardKeysym } from './keysyms.js';
 import { HpSession } from './hp/session.js';
+import { CursorOverlay } from './hp/cursor-overlay.js';
 import { VideoSink } from './hp/video-sink.js';
 import { buildVirtualDisplayMessage, DEFAULT_VIRTUAL_DISPLAY, nativeVideoFit, virtualDisplayFor, virtualPointerPosition } from './hp/virtual-display.js';
 import { offersHighPerformance } from './hp/capability.js';
@@ -1467,7 +1468,8 @@ RFB.prototype._ardApplyDisplayInfo2 = function (info, rectW, rectH) {
 // On a virtual display the offer controls whether the video carries the
 // remote pointer. Use the policy of the picture that is actually visible.
 RFB.prototype._ardHideLocalCursorInHp = function () {
-    return this._ardHpCursorVirtual && this._ardHpCursorCaptureWithout === false;
+    return this._ardHpCursorVirtual && (this._ardHpCursorCaptureWithout === false ||
+        this._ardHpCursorOverlay?.hidden === true);
 };
 
 RFB.prototype._updateCursor = function (...args) {
@@ -2101,6 +2103,19 @@ RFB.prototype._ardHpPresentCursor = function (captureWithoutCursor, captureOnVir
     // its video. Keep the cursor policy paired with the offer for this picture.
     this._ardHpCursorVirtual = captureOnVirtualDisplay;
     this._ardHpCursorCaptureWithout = captureWithoutCursor;
+    this._ardHpCursorOverlay?.close();
+    this._ardHpCursorOverlay = null;
+    const session = this._ardHp;
+    if (this._mirraWindowsViewer && captureWithoutCursor && captureOnVirtualDisplay && session?.cursorPatch) {
+        // Keep the original cursorless offer. A Mac app can draw a pointer
+        // in the picture independently of the system cursor in the offer.
+        this._ardHpCursorOverlay = new CursorOverlay((x, y) => {
+            if (session !== this._ardHp || this._rfbConnectionState !== 'connected' ||
+                this._viewOnly || this._ardVirtualMediaPending || this._ardHpPendingResize ||
+                this._ardCursorVisible === false || document.hidden) return null;
+            return session.cursorPatch(x, y);
+        }, () => this._refreshCursor());
+    }
     this._refreshCursor();
 };
 
@@ -2228,6 +2243,8 @@ RFB.prototype._ardHpOnState = function (state, reason) {
     if (state === 'streaming') queueMicrotask(() => this._ardSyncHpCursorOffer());
 
     if (state === 'failed' || state === 'closed') {
+        this._ardHpCursorOverlay?.close();
+        this._ardHpCursorOverlay = null;
         restoreHpFramebuffer(this);
         stopVirtualAwake(this);
         this._ardHpCursorChoicePending = false;
@@ -2309,6 +2326,8 @@ RFB.messages.fbUpdateRequest = function (sock, incremental, ...args) {
 
 RFB.prototype._updateConnectionState = function (state) {
     if (state === 'disconnecting' || state === 'disconnected') {
+        this._ardHpCursorOverlay?.close();
+        this._ardHpCursorOverlay = null;
         stopVirtualAwake(this);
         this._ardClearVirtualPictureWait();
         if (this._ardDisplaySleepTimer != null) cancelDisplaySleep(this);
@@ -2487,6 +2506,10 @@ RFB.prototype._sendMouse = function (x, y, mask) {
                       | (((mask >> 2) & 1) << 1)   // VNC right  → macOS bit 1
                       | (((mask >> 1) & 1) << 2);   // VNC middle → macOS bit 2
         const sent = _origSendMouse.call(this, x, y, ardMask);
+        if (this._ardHpCursorOverlay && !this._viewOnly && this._rfbConnectionState === 'connected') {
+            const point = this._pointerPosition(x, y);
+            this._ardHpCursorOverlay.move(point.x, point.y, (ardMask & 7) !== 0);
+        }
         if (this._ardRequireVirtual && canReleaseVirtualInput(this)) {
             if (this._mirraWindowsViewer && ardMask && !this._ardVirtualHeldPointer) this._ardHp?.noteInput?.();
             this._ardVirtualHeldPointer = ardMask ? this._pointerPosition(x, y) : null;

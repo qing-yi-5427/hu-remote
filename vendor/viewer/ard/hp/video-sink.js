@@ -1403,6 +1403,24 @@ export class VideoSink {
     }
 
     get holding() { return this._holding; }
+
+    // Always inspect the decoded picture, never the overlaid local cursor
+    // or another window. Coordinates are in backing pixels on both paths.
+    cursorPatch(x, y) {
+        if (!this._fullShown || this._closed || this._holding || this._nativeRevealing ||
+            this._decoderReplacement || x < 0 || y < 0 ||
+            x + 64 > this._canvas.width || y + 64 > this._canvas.height) return null;
+        if (this._decoder?.nativePresentation) return this._decoder.cursorPatch(x, y);
+        const source = this._videoPresenter?.controlsPresentation ? this._videoPresenter.video : this._canvas;
+        const scratch = new OffscreenCanvas(64, 64).getContext('2d', {willReadFrequently:true});
+        scratch.drawImage(source, x, y, 64, 64, 0, 0, 64, 64);
+        const rgba = scratch.getImageData(0, 0, 64, 64).data;
+        const luma = new Uint8Array(4096);
+        for (let i = 0, j = 0; i < luma.length; i++, j += 4) {
+            luma[i] = (54 * rgba[j] + 183 * rgba[j + 1] + 19 * rgba[j + 2]) >> 8;
+        }
+        return luma;
+    }
     get awaitingAvcIdr() { return this._awaitingAvcIdr && !this._holding; }
     get decoderSwitchPending() { return Boolean(this._decoderReplacement); }
 

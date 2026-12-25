@@ -15,6 +15,9 @@
 //! commands start with 0xff and can commit, release, and place that socket's
 //! pictures. Completed commit and placement reply with [0xff, 0] and
 //! [0xff, 2, visible] respectively, with visible either 0 or 1.
+//! Cursor sampling uses a local copy request [0xff, 3, x:u16be, y:u16be]
+//! followed by a nonblocking read [0xff, 4]. The read replies [0xff, 3]
+//! with 64 × 64 luma bytes appended only when the GPU copy has completed.
 
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
@@ -944,6 +947,17 @@ impl Decoder {
                 };
                 self.flow.send(Message::Binary(Bytes::from_static(ack)))
             }
+            // Local viewer only. Never wait for the GPU or fail presentation
+            // when an optional cursor sample is unavailable.
+            GpuCommand::CursorCopy(x, y) => {
+                gpu.copy_cursor(x, y);
+                Ok(())
+            }
+            GpuCommand::CursorRead => {
+                let mut reply = vec![0xff, 3];
+                gpu.read_cursor(&mut reply);
+                self.flow.send(Message::Binary(reply.into()))
+            }
         }
     }
 
@@ -1124,6 +1138,8 @@ enum GpuCommand {
     },
     Release(i64),
     Place(Option<gpu::Placement>),
+    CursorCopy(u16, u16),
+    CursorRead,
 }
 
 fn gpu_don(bytes: &[u8]) -> Report<i64> {
@@ -1167,6 +1183,11 @@ fn gpu_command(input: &[u8]) -> Report<GpuCommand> {
             })
         }
         [0xff, 1, payload @ ..] => Ok(GpuCommand::Release(gpu_don(payload)?)),
+        [0xff, 3, xh, xl, yh, yl] => Ok(GpuCommand::CursorCopy(
+            u16::from_be_bytes([*xh, *xl]),
+            u16::from_be_bytes([*yh, *yl]),
+        )),
+        [0xff, 4] => Ok(GpuCommand::CursorRead),
         [0xff, 2] => Ok(GpuCommand::Place(None)),
         [0xff, 2, payload @ ..] => {
             // One menu may append four edges and its radius in 1/256 client
@@ -1686,6 +1707,21 @@ mod tests {
             command.extend_from_slice(&don.to_be_bytes());
         }
         command
+    }
+
+    #[test]
+    fn gpu_cursor_requests_have_fixed_size_and_network_order() {
+        assert!(matches!(
+            gpu_command(&[0xff, 3, 0x04, 0xd2, 2, 32]),
+            Ok(GpuCommand::CursorCopy(1234, 544))
+        ));
+        assert!(matches!(
+            gpu_command(&[0xff, 4]),
+            Ok(GpuCommand::CursorRead)
+        ));
+        for malformed in [&[0xff, 3][..], &[0xff, 3, 0, 1, 2], &[0xff, 4, 0]] {
+            assert!(gpu_command(malformed).is_err());
+        }
     }
 
     #[test]

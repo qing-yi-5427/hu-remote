@@ -301,6 +301,54 @@ test('native HEVC probing requires packaged IPv4 loopback and explicit ready', a
     strictEqual(sockets[1].readyState, 3);
 });
 
+test('local cursor readback is bounded, nonblocking and separate from presentation', async t => {
+    setup(t, sharedView());
+    t.mock.timers.enable({apis:['setTimeout']});
+    window.perchDeskNativePresentation = true;
+    const errors = [];
+    const decoder = new NativeHevc(() => {}, () => {}, err => errors.push(err), () => {}, null, undefined,
+        {width:3840,height:2160,stripes:4});
+    t.after(() => decoder.close());
+    const ws = decoder.socket;
+    ws.open();
+    ws.receive('ready');
+    strictEqual(decoder.cursorPatch(13, 24), null);
+    decoder.placeGpu([0,0,3840,2160,0,0,3840,2160]);
+    ws.receive(Uint8Array.of(255,2,1).buffer);
+    strictEqual(decoder.cursorPatch(-1,0), null);
+    const pending = decoder.cursorPatch(1234, 544);
+    strictEqual(decoder.cursorPatch(10,20), null);
+    deepStrictEqual([...ws.sent.at(-1)], [255,3,4,210,2,32]);
+    t.mock.timers.tick(16);
+    deepStrictEqual([...ws.sent.at(-1)], [255,4]);
+    ws.receive(Uint8Array.of(255,3).buffer);
+    const count = ws.sent.length;
+    t.mock.timers.tick(12);
+    strictEqual(ws.sent.length, count + 1);
+    deepStrictEqual([...ws.sent.at(-1)], [255,4]);
+    const data = new Uint8Array(4098).fill(99);
+    data.set([255,3]);
+    ws.receive(data.buffer);
+    const patch = await pending;
+    strictEqual(patch.length, 4096);
+    strictEqual(patch[0], 99);
+    const busy = decoder.cursorPatch(40,40);
+    t.mock.timers.tick(16);
+    ws.receive(Uint8Array.of(255,3).buffer);
+    t.mock.timers.tick(12);
+    ws.receive(Uint8Array.of(255,3).buffer);
+    strictEqual(await busy, null);
+    const slow = decoder.cursorPatch(20,20);
+    t.mock.timers.tick(310);
+    strictEqual(await slow,null);
+    strictEqual(decoder.cursorPatch(3,4),null);
+    ws.receive(data.buffer);
+    const stale = decoder.cursorPatch(20,20);
+    decoder.close();
+    strictEqual(await stale, null);
+    deepStrictEqual(errors, []);
+});
+
 test('native GPU endpoint uses opaque stripe tokens, ordered commit, placement and release', t => {
     const webview = sharedView();
     setup(t, webview);

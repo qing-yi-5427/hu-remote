@@ -17,6 +17,8 @@ const GPU_CONTROL = 0xff;
 const GPU_COMMIT = 0;
 const GPU_RELEASE = 1;
 const GPU_PLACE = 2;
+const GPU_CURSOR_COPY = 3;
+const GPU_CURSOR_READ = 4;
 const MAX_UNACKNOWLEDGED_PRESENTS = 16;
 const MAX_RING_BYTES = 64 * 1024 * 1024;
 const RING_GENERATION = /^[0-9a-f]{32}$/;
@@ -176,6 +178,7 @@ export class NativeHevc {
     #socketFrames = 0;
     #referenceOnlyFrames = 0;
     #gpu;
+    #cursorRead;
     #gpuStages = 0;
     #gpuHeld = 0;
     #stageBudget = Infinity;
@@ -321,6 +324,13 @@ export class NativeHevc {
                 }
                 if (data === 'unavailable') throw new Error('The HEVC device is unavailable');
                 if (!this.#ready) throw new Error('The HEVC bridge has not initialized');
+                if (this.#gpu && data instanceof ArrayBuffer && (data.byteLength === 2 || data.byteLength === 4098)) {
+                    const bytes = new Uint8Array(data);
+                    if (bytes[0] === GPU_CONTROL && bytes[1] === GPU_CURSOR_COPY) {
+                        this.#cursorRead?.(bytes.length === 2 ? null : bytes.subarray(2), true);
+                        return;
+                    }
+                }
                 if (this.#gpu && data instanceof ArrayBuffer && (data.byteLength === 2 || data.byteLength === 3)) {
                     const ack = new Uint8Array(data);
                     if (ack.length === 2 && ack[0] === GPU_CONTROL && ack[1] === GPU_COMMIT && this.#gpuPresented < this.#gpuCommits) {
@@ -499,6 +509,39 @@ export class NativeHevc {
         this.#gpuCommits++;
         this.#resumeAfterRelease();
         return true;
+    }
+
+    // Independent of the commit acknowledgements. Delay the nonblocking
+    // read rather than making the decoder wait for a GPU fence.
+    cursorPatch(x, y) {
+        if (!this.#gpu || !this.#ready || !this.#gpuVisible || this.#cursorRead ||
+            this.state !== 'configured' || this.presentationBlocked ||
+            ![x, y].every(v => Number.isInteger(v) && v >= 0 && v <= 65535)) return null;
+        return new Promise(resolve => {
+            const request = () => {
+                try { this.socket.send(Uint8Array.of(GPU_CONTROL, GPU_CURSOR_READ)); }
+                catch { this.#cursorRead?.(null); }
+            };
+            let read = setTimeout(request, 16);
+            let retry = true;
+            // Keep the slot reserved until a late reply arrives or we close.
+            const deadline = setTimeout(() => { retry = false; resolve(null); }, 300);
+            this.#cursorRead = (result, reply) => {
+                // Some drivers only initiate the download at the first Map.
+                // Retry once off the decoder thread, then keep the local cursor.
+                if (reply && !result && retry) {
+                    retry = false;
+                    read = setTimeout(request, 12);
+                    return;
+                }
+                clearTimeout(read);
+                clearTimeout(deadline);
+                this.#cursorRead = undefined;
+                resolve(result);
+            };
+            try { this.socket.send(Uint8Array.of(GPU_CONTROL, GPU_CURSOR_COPY, x >> 8, x, y >> 8, y)); }
+            catch { this.#cursorRead(null); }
+        });
     }
 
     placeGpu(rect) {
@@ -684,6 +727,8 @@ export class NativeHevc {
     close() {
         if (this.state === 'closed') return;
         this.state = 'closed';
+        this.#cursorRead?.(null);
+        this.#cursorRead = undefined;
         clearTimeout(this.#queueTimer);
         this.#onDrained?.reject(new Error('The HEVC bridge closed before drain completed'));
         this.#onDrained = undefined;

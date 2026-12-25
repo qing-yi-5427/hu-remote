@@ -855,6 +855,121 @@ struct Frame {
     rows: usize,
 }
 
+// Keep the readback independent of the swap chain, desktop and Windows
+// cursor. Only the luma planes of the last complete presentation are read.
+const CURSOR_SIDE: usize = 64;
+
+#[derive(Default)]
+struct CursorReadback {
+    staging: Option<ID3D11Texture2D>,
+    pending: bool,
+}
+
+impl CursorReadback {
+    fn copy(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        atlas: &ID3D11Texture2D,
+        active: &[Option<Frame>],
+        stride: usize,
+        (x, y): (usize, usize),
+    ) -> Option<()> {
+        self.pending = false;
+        if stride == 0 {
+            return None;
+        }
+        // SAFETY: All objects are on the decoder thread. The caller checks
+        // the picture bounds; each source box is clipped to its own Y plane.
+        unsafe {
+            if self.staging.is_none() {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: CURSOR_SIDE as u32,
+                    Height: CURSOR_SIDE as u32,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_R8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..Default::default()
+                };
+                context
+                    .GetDevice()
+                    .ok()?
+                    .CreateTexture2D(&desc, None, Some(&mut self.staging))
+                    .ok()?;
+            }
+            let dst = self.staging.as_ref()?;
+            let mut row = 0;
+            while row < CURSOR_SIDE {
+                let frame = active.get((y + row) / stride)?.as_ref()?;
+                let top = (y + row) % stride;
+                let count = (CURSOR_SIDE - row).min(stride - top);
+                if top + count > frame.rows {
+                    return None;
+                }
+                let region = D3D11_BOX {
+                    left: x as u32,
+                    top: top as u32,
+                    front: 0,
+                    right: (x + CURSOR_SIDE) as u32,
+                    bottom: (top + count) as u32,
+                    back: 1,
+                };
+                context.CopySubresourceRegion(
+                    dst,
+                    0,
+                    0,
+                    row as u32,
+                    0,
+                    atlas,
+                    frame.layer as u32,
+                    Some(&region),
+                );
+                row += count;
+            }
+            // An idle desktop might not have another Present to submit this copy.
+            context.Flush();
+        }
+        self.pending = true;
+        Some(())
+    }
+
+    fn read(&mut self, context: &ID3D11DeviceContext, out: &mut Vec<u8>) {
+        if !std::mem::take(&mut self.pending) {
+            return;
+        }
+        let Some(texture) = &self.staging else { return };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: The staging texture is exactly CURSOR_SIDE rows of R8.
+        // Only read initialized texels, never the driver's row padding.
+        unsafe {
+            if let Err(err) = context.Map(
+                texture,
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut mapped),
+            ) {
+                self.pending = err.code() == DXGI_ERROR_WAS_STILL_DRAWING;
+                return;
+            }
+            let pitch = mapped.RowPitch as usize;
+            if !mapped.pData.is_null() && pitch >= CURSOR_SIDE {
+                out.reserve(CURSOR_SIDE * CURSOR_SIDE);
+                for row in 0..CURSOR_SIDE {
+                    let start = mapped.pData.cast::<u8>().add(row * pitch);
+                    out.extend_from_slice(slice::from_raw_parts(start, CURSOR_SIDE));
+                }
+            }
+            context.Unmap(texture, 0);
+        }
+    }
+}
+
 fn select_stripes(
     mut next: [Option<Frame>; MAX_STRIPES],
     staged: &BTreeMap<i64, Frame>,
@@ -952,6 +1067,7 @@ pub(super) struct Presenter {
     stride: Option<u16>,
     active: [Option<Frame>; MAX_STRIPES],
     staged: BTreeMap<i64, Frame>,
+    cursor: CursorReadback,
 }
 
 impl Presenter {
@@ -1025,6 +1141,7 @@ impl Presenter {
             stride: None,
             active: [None; MAX_STRIPES],
             staged: BTreeMap::new(),
+            cursor: CursorReadback::default(),
         })
     }
 
@@ -1177,6 +1294,30 @@ impl Presenter {
             })?;
         }
         Ok(())
+    }
+
+    pub(super) fn copy_cursor(&mut self, x: u16, y: u16) {
+        self.cursor.pending = false;
+        let (x, y) = (usize::from(x), usize::from(y));
+        if !self.regions_visible
+            || x + CURSOR_SIDE > self.width.into()
+            || y + CURSOR_SIDE > self.height.into()
+        {
+            return;
+        }
+        if let Some(stride) = self.stride {
+            self.cursor.copy(
+                &self.context,
+                &self.atlas.texture,
+                &self.active,
+                usize::from(stride),
+                (x, y),
+            );
+        }
+    }
+
+    pub(super) fn read_cursor(&mut self, reply: &mut Vec<u8>) {
+        self.cursor.read(&self.context, reply);
     }
 
     fn grow_atlas(&mut self) -> Report<()> {
@@ -1500,6 +1641,79 @@ fn draw_picture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a local Direct3D hardware device"]
+    fn cursor_readback_crosses_active_stripes_without_chroma_or_padding() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        // SAFETY: The test owns the device, immediate context and all the
+        // source bytes. Each plane contains exactly 128 rows of 96 bytes.
+        unsafe {
+            let (mut device, mut context) = (None, None);
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .unwrap();
+            let (device, context) = (device.unwrap(), context.unwrap());
+            let mut texture = None;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 96,
+                Height: 128,
+                MipLevels: 1,
+                ArraySize: 2,
+                Format: DXGI_FORMAT_R8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let arrays = [vec![63_u8; 96 * 128], vec![177_u8; 96 * 128]];
+            let sources = arrays.each_ref().map(|data| D3D11_SUBRESOURCE_DATA {
+                pSysMem: data.as_ptr().cast(),
+                SysMemPitch: 96,
+                SysMemSlicePitch: 0,
+            });
+            device
+                .CreateTexture2D(&desc, Some(sources.as_ptr()), Some(&mut texture))
+                .unwrap();
+            let src = texture.unwrap();
+            let layers = [1, 0].map(|layer| {
+                Some(Frame {
+                    token: 1,
+                    layer,
+                    rows: 64,
+                })
+            });
+            let mut patch = CursorReadback::default();
+            let mut data = vec![];
+            patch.copy(&context, &src, &layers, 64, (10, 39)).unwrap();
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(16));
+                patch.read(&context, &mut data);
+                if !data.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(data.len(), 4096);
+            assert!(data[..25 * 64].iter().all(|v| *v == 177));
+            assert!(data[25 * 64..].iter().all(|v| *v == 63));
+            data.clear();
+            assert!(patch.copy(&context, &src, &layers, 64, (12, 76)).is_none());
+            patch.read(&context, &mut data);
+            assert!(data.is_empty());
+        }
+    }
 
     #[test]
     fn placement_exposes_every_pixel_except_panels_and_outside_viewport() {

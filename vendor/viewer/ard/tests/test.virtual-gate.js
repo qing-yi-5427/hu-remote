@@ -256,6 +256,47 @@ it('requests a cursorless virtual capture for controllers while respecting read-
     strictEqual(rfb._ardHpWantsLocalCursor(),false);
 });
 
+it('limits cursor detection to the visible Windows virtual offer and forgets it on replacement or close', async t => {
+    const {rfb} = resizingClient(t);
+    t.mock.timers.reset();
+    t.mock.timers.enable({apis:['setTimeout','Date'],now:1000});
+    rfb._mirraWindowsViewer = true;
+    rfb._ardVirtualDisplayAsked = true;
+    rfb._ardEncryptionEnabled = true;
+    rfb._ardCurrentCursorId = 0;
+    rfb._cursor = {clear() { rfb._canvas.style.cursor = 'none'; }};
+    const reads = [];
+    rfb._ardHp.cursorPatch = (x,y) => { reads.push([x,y]); return new Uint8Array(4096); };
+    rfb._ardHpPresentCursor(true,true);
+    const first = rfb._ardHpCursorOverlay;
+    ok(first);
+    rfb._sendMouse(422,402,0);
+    t.mock.timers.tick(120);
+    await Promise.resolve();
+    deepStrictEqual(reads, [[400,380]]);
+    first.hidden = true;
+    rfb._ardRestoreCursor();
+    strictEqual(rfb._canvas.style.cursor,'none');
+    strictEqual(rfb._ardHpWantsLocalCursor(),true);
+    strictEqual(rfb._ardHp.busy,false);
+    rfb._ardHpPresentCursor(false,true);
+    strictEqual(rfb._ardHpCursorOverlay,null);
+    strictEqual(first.closed,true);
+    strictEqual(rfb._canvas.style.cursor,'none');
+    rfb._ardHpPresentCursor(false,false);
+    strictEqual(rfb._ardHpCursorOverlay,null);
+    strictEqual(rfb._canvas.style.cursor,'default');
+    rfb._ardHpPresentCursor(true,true);
+    const second = rfb._ardHpCursorOverlay;
+    rfb._sendMouse(540,302,0);
+    rfb._ardHpOnState('closed');
+    t.mock.timers.tick(500);
+    strictEqual(second.closed,true);
+    strictEqual(rfb._ardHpCursorOverlay,null);
+    strictEqual(rfb._canvas.style.cursor,'default');
+    strictEqual(reads.length,1);
+});
+
 it('keeps the old cursor policy through media handoff and relies on local movement in cursorless HP', async t => {
     const {rfb,settle} = resizingClient(t);
     const moves = [], images = [];
