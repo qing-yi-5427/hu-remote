@@ -228,6 +228,11 @@ SSH 主机指纹已更改，连接已阻止	SSH 主機指紋已變更，已阻�
 静音	靜音	Mute	消音	음소거	Stummschalten	Couper le son	Silenciar
 画中画	子母畫面	Picture-in-picture	ピクチャインピクチャ	화면 속 화면	Bild im Bild	Image dans l’image	Imagen en imagen
 会话诊断	連線診斷	Session diagnostics	セッション診断	세션 진단	Sitzungsdiagnose	Diagnostic de session	Diagnóstico de sesión
+等待会话统计	等待連線統計資料	Waiting for session statistics…	セッション統計を待っています…	세션 통계를 기다리는 중…	Warte auf Sitzungsstatistik…	En attente des statistiques de session…	Esperando las estadísticas de la sesión…
+标准模式	標準模式	Standard mode	標準モード	표준 모드	Standardmodus	Mode standard	Modo estándar
+未知	未知	Unknown	不明	알 수 없음	Unbekannt	Inconnu	Desconocido
+最近 1 秒的桌面更新	最近 1 秒的桌面更新	Desktop updates (last 1 s)	直近 1 秒間のデスクトップ更新	최근 1초간 데스크탑 업데이트	Desktop-Aktualisierungen (letzte 1 s)	Mises à jour du bureau sur 1 s	Actualizaciones del escritorio en 1 s
+%d 次	%d 次	%d	%d 回	%d회	%d	%d	%d
 解锁 Mac	解鎖 Mac	Unlock Mac	Mac のロックを解除	Mac 잠금 해제	Mac entsperren	Déverrouiller le Mac	Desbloquear Mac
 请确认焦点在 Mac 密码框。验证后将输入登录密码。	請確認游標位於 Mac 密碼欄位。驗證後將輸入登入密碼。	Make sure the Mac password field is focused. Hu will type your login password after verification.	Mac のパスワード欄が選択されていることを確認してください。認証後にログインパスワードを入力します。	Mac 암호 입력란에 커서가 있는지 확인하세요. 인증 후 로그인 암호가 입력됩니다.	Prüfe, ob das Passwortfeld auf dem Mac aktiv ist. Nach der Bestätigung gibt Hu dein Anmeldepasswort ein.	Vérifiez que le champ de mot de passe du Mac est actif. Après vérification, Hu saisira votre mot de passe.	Asegúrate de que el campo de contraseña del Mac esté activo. Tras la verificación, Hu escribirá tu contraseña de inicio de sesión.
 验证	驗證	Verify	認証	인증	Bestätigen	Vérifier	Verificar

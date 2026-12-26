@@ -1,0 +1,67 @@
+package top.qyvega.hu
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SessionStatsTest {
+    private fun sample(vararg fields: Pair<String, Any?>) = SessionStats(mapOf(*fields)::get)
+    private fun SessionStats.text() = describe { it }
+
+    @Test fun standardCountsIncludeIdleSecondsAndExcludeLegacyVideoPlaceholders() {
+        for (n in listOf(0, 13)) {
+            val stats = sample("codec" to "standard", "standardUpdates" to n, "width" to 1920, "height" to 1080,
+                "encrypted" to false, "fps" to 0, "surfaceHz" to 0, "surfaceP95Ms" to 0, "drops" to 0,
+                "lost" to 0, "packets" to 0, "backlog" to 0, "decoder" to "private", "audioUnderruns" to 0)
+            assertEquals(mapOf("codec" to "standard", "standardUpdates" to n, "width" to 1920,
+                "height" to 1080, "encrypted" to false), stats.report)
+            assertEquals("1920 × 1080   ·   标准模式\n\n最近 1 秒的桌面更新   $n 次\n\n加密会话   关", stats.text())
+        }
+    }
+
+    @Test fun unavailableAndInvalidAreDifferentFromZero() {
+        val missing = sample("codec" to "standard")
+        assertEquals("标准模式\n\n最近 1 秒的桌面更新   —\n\n加密会话   —", missing.text())
+        for (bad in listOf(null, -1, 1.5, "0", false, Double.NaN, Double.POSITIVE_INFINITY, Long.MAX_VALUE)) {
+            val stats = sample("codec" to "standard", "standardUpdates" to bad, "encrypted" to "false",
+                "width" to 0, "height" to -1)
+            assertEquals(missing.text(), stats.text())
+            assertEquals(mapOf("codec" to "standard"), stats.report)
+        }
+    }
+
+    @Test fun highPerformanceRetainsMeasuredZeroAndFractionalTiming() {
+        val stats = sample("codec" to "hevc", "standardUpdates" to 12, "fps" to 60, "surfaceHz" to 59.8,
+            "surfaceP95Ms" to 16.65, "submitToCommitP95Ms" to 7, "audioQueueMs" to 51,
+            "audioUnderruns" to 0, "drops" to 2, "lost" to 0, "packets" to 123, "backlog" to 1)
+        assertFalse("standardUpdates" in stats.report)
+        assertEquals(59.8, stats.report["surfaceHz"])
+        assertEquals(16.65, stats.report["surfaceP95Ms"])
+        assertEquals(2, stats.report["drops"])
+        assertEquals(123, stats.report["packets"])
+        val text = stats.text()
+        for (expected in listOf("HEVC", "60 /s", "59.8 Hz", "P95 7 ms", "51 ms", "欠载 0", "丢包   0", "解码积压   1"))
+            assertTrue(expected, expected in text)
+        assertFalse("桌面更新" in text)
+    }
+
+    @Test fun partialNativeSamplesDoNotSynthesizeAbsentMetrics() {
+        val stats = sample("codec" to "h264", "surfaceHz" to 30, "surfaceP95Ms" to null,
+            "audioUnderruns" to 1, "fps" to "private", "lost" to -1, "encrypted" to true)
+        assertEquals("H264\n\n视频输出回调   30 Hz\n\n欠载 1\n\n加密会话   开", stats.text())
+        assertEquals(mapOf("codec" to "h264", "surfaceHz" to 30, "audioUnderruns" to 1,
+            "encrypted" to true), stats.report)
+    }
+
+    @Test fun unknownCodecAndLocalDecoderCannotLeakIntoReport() {
+        val stats = sample("codec" to "private", "decoder" to "local decoder", "host" to "private",
+            "user" to "private", "clipboard" to "private", "adaptiveLevel" to 1, "audio" to true,
+            "reduced" to false, "encrypted" to "private")
+        assertEquals(mapOf("codec" to "unknown", "adaptiveLevel" to 1, "audio" to true, "reduced" to false),
+            stats.report)
+        assertTrue("local decoder" in stats.text())
+        assertFalse("private" in stats.text())
+        assertEquals("未知\n\n加密会话   —", sample().text())
+    }
+}

@@ -44,7 +44,7 @@ internal class RemoteSession(
     private var displays=JSONArray()
     private var authFailed=false
     private var hostError=false
-    private var stats=JSONObject()
+    private var stats: SessionStats?=null
     private var showStats: TextView?=null
     private val frame=FrameLayout(a).apply { setBackgroundColor(Color.BLACK) }
     private val screen=FrameLayout(a)
@@ -240,9 +240,8 @@ internal class RemoteSession(
             "consent" -> if (value=="waiting") label.text=t("等待 Mac 允许")
             "keyboard" -> if (ready && !observing) web?.setKeyboard(data.optBoolean("show"),true)
             "displays" -> displays=data.optJSONArray("items") ?: JSONArray()
-            "stats" -> {
-                stats=data
-                a.support.saveStats(stats)
+            "stats" -> if (ready) {
+                stats=a.support.saveStats(data)
                 showStats?.text=statsText()
             }
             "scriptError" -> if (!ready && !ended) label.text=t("正在检查查看器")
@@ -264,6 +263,9 @@ internal class RemoteSession(
 
     private fun connected() {
         if (ready || ended) return
+        stats=null
+        a.support.clearStats()
+        showStats?.text=statsText()
         canReopenTunnel=route.ssh
         handler.removeCallbacks(timeout)
         ready=true
@@ -506,18 +508,8 @@ internal class RemoteSession(
         }
     }
 
-    private fun statsText() = with(stats) {
-        fun n(k: String)=optInt(k)
-        listOf(profile.title, "${n("width")} × ${n("height")}   ·   ${optString("codec").uppercase()}",
-            if (route.ssh) t("使用 SSH 隧道") else t("直连"),
-            optString("decoder").take(80),t("画面提交") + "   ${n("fps")} /s",
-            t("视频输出回调") + "   ${n("surfaceHz")} Hz   ·   P95 ${n("surfaceP95Ms")} ms",
-            if (has("submitToCommitP95Ms")) t("视频解码与提交")+"   P95 ${n("submitToCommitP95Ms")} ms" else "",
-            if (has("audioQueueMs")) t("音频缓冲")+"   ${n("audioQueueMs")} ms   ·   "+t("欠载")+" ${n("audioUnderruns")}" else "",
-            t("解码积压") + "   ${n("backlog")}", t("丢包") + "   ${n("lost")}",
-            t("加密会话") + "   " + t(if(optBoolean("encrypted")) "开" else "关")
-        ).filter { it.isNotEmpty() }.joinToString("\n\n")
-    }
+    private fun statsText() = listOf(profile.title, if (route.ssh) t("使用 SSH 隧道") else t("直连"),
+        stats?.describe(::t) ?: t("等待会话统计")).filter { it.isNotEmpty() }.joinToString("\n\n")
 
     private fun diagnostics() {
         command("stats")

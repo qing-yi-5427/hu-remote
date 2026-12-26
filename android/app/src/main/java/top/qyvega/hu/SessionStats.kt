@@ -1,0 +1,67 @@
+package top.qyvega.hu
+
+import java.util.Locale
+
+/** One sample shared by the local panel and the export allowlist. Never retain the raw message. */
+internal class SessionStats(read: (String) -> Any?) {
+    private val updates = count(read("standardUpdates"))
+    private val codec = (read("codec") as? String)?.takeIf { it == "standard" || it == "h264" || it == "hevc" }
+        ?: if (updates != null) "standard" else "unknown"
+    private val decoder = (read("decoder") as? String)?.take(80)?.trim().orEmpty()
+
+    // The local decoder name, profile and arbitrary bridge fields must never appear in a report.
+    val report: Map<String, Any> = buildMap {
+        put("codec", codec)
+        for (key in listOf("width", "height")) {
+            count(read(key))?.takeIf { it > 0 }?.let { put(key, it) }
+        }
+        for (key in listOf("audio", "encrypted", "reduced")) {
+            (read(key) as? Boolean)?.let { put(key, it) }
+        }
+        if (codec == "standard") {
+            updates?.let { put("standardUpdates", it) }
+        } else {
+            for (key in listOf("drops", "lost", "packets", "backlog", "audioUnderruns", "adaptiveLevel")) {
+                count(read(key))?.let { put(key, it) }
+            }
+            for (key in listOf("fps", "surfaceHz", "surfaceP95Ms", "audioQueueMs", "submitToCommitP95Ms")) {
+                number(read(key))?.let { put(key, if (it % 1.0 == 0.0) it.toInt() else it) }
+            }
+        }
+    }
+
+    fun describe(t: (String) -> String): String = buildList {
+        val mode = when (codec) {
+            "standard" -> t("标准模式")
+            "unknown" -> t("未知")
+            else -> codec.uppercase()
+        }
+        val width = report["width"]
+        val height = report["height"]
+        add(if (width != null && height != null) "$width × $height   ·   $mode" else mode)
+        if (codec == "standard") {
+            val value = updates?.let { t("%d 次").replace("%d", it.toString()) } ?: "—"
+            add(t("最近 1 秒的桌面更新") + "   " + value)
+        } else {
+            fun metric(key: String) = report[key]?.let {
+                if (it is Double) "%.1f".format(Locale.ROOT, it) else it.toString()
+            }
+            if (decoder.isNotEmpty()) add(decoder)
+            metric("fps")?.let { add(t("画面提交") + "   $it /s") }
+            val output = listOfNotNull(metric("surfaceHz")?.let { "$it Hz" },
+                metric("surfaceP95Ms")?.let { "P95 $it ms" })
+            if (output.isNotEmpty()) add(t("视频输出回调") + "   " + output.joinToString("   ·   "))
+            metric("submitToCommitP95Ms")?.let { add(t("视频解码与提交") + "   P95 $it ms") }
+            val audio = listOfNotNull(metric("audioQueueMs")?.let { t("音频缓冲") + "   $it ms" },
+                metric("audioUnderruns")?.let { t("欠载") + " $it" })
+            if (audio.isNotEmpty()) add(audio.joinToString("   ·   "))
+            metric("backlog")?.let { add(t("解码积压") + "   " + it) }
+            metric("lost")?.let { add(t("丢包") + "   " + it) }
+        }
+        val encrypted = report["encrypted"] as? Boolean
+        add(t("加密会话") + "   " + (encrypted?.let { t(if (it) "开" else "关") } ?: "—"))
+    }.joinToString("\n\n")
+
+    private fun number(raw: Any?) = (raw as? Number)?.toDouble()?.takeIf { it in 0.0..Int.MAX_VALUE.toDouble() }
+    private fun count(raw: Any?) = number(raw)?.takeIf { it % 1.0 == 0.0 }?.toInt()
+}

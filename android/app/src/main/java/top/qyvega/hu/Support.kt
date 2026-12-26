@@ -40,13 +40,12 @@ internal class Support(a: MainActivity) : Design(a) {
                 ?.forEach { it.delete() }
         }
     }
-    fun saveStats(json: JSONObject) {
-        stats = JSONObject()
-        for (key in listOf("width","height","fps","surfaceHz","surfaceP95Ms","drops","lost","packets","backlog",
-            "audioQueueMs","audioUnderruns","adaptiveLevel","submitToCommitP95Ms"))
-            if (json.has(key)) stats.put(key,json.optInt(key))
-        for (key in listOf("audio","encrypted","reduced")) stats.put(key,json.optBoolean(key))
-        stats.put("codec",json.optString("codec").takeIf { it in listOf("h264","hevc","standard") } ?: "unknown")
+    fun clearStats() { stats = JSONObject() }
+
+    fun saveStats(json: JSONObject): SessionStats {
+        val sample = SessionStats(json::opt)
+        stats = JSONObject(sample.report)
+        return sample
     }
     internal fun report() = JSONObject().put("app", BuildConfig.VERSION_NAME)
         .put("android",Build.VERSION.SDK_INT).put("webview",WebView.getCurrentWebViewPackage()?.versionName)

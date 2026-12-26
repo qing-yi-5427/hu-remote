@@ -46,28 +46,93 @@ function selectedPaths(rfb, signal) {
     });
 }
 
-function diagnostics(rfb) {
-    const hp = rfb?._ardHp;
-    const pipe = hp?.stats?.pipeline;
-    const net = hp?.stats?.network?.video || [];
-    const video = hp?.video;
-    const rendered = hp?._sink?.stats;
-    const playback = hp?._audio?._sink?.playbackStats;
-    const current = rendered && performance.now() - rendered.surfaceAt < 1500;
+// Count complete RFB messages, not canvas flips. The parser may be called
+// many times for a fragmented update, and a resize can flip without an FBU.
+function watchUpdates(rfb) {
+    const parse = rfb?._framebufferUpdate;
+    if (typeof parse !== 'function') return;
+    const own = Object.prototype.hasOwnProperty.call(rfb, '_framebufferUpdate');
+    const times = new Float64Array(4096);
+    let first = 0, count = 0, discarded = -Infinity;
+    function expire(now) {
+        while (count && times[first] <= now - 1000) {
+            first = (first + 1) % times.length;
+            count--;
+        }
+    }
+    function processUpdate() {
+        const complete = parse.call(this);
+        if (complete === true && !this._ardHp) {
+            const now = performance.now();
+            expire(now);
+            // Bound memory even for a flood of tiny control rectangles.
+            // Report again only when every missing update is out of range.
+            if (count === times.length) {
+                discarded = times[first];
+                first = (first + 1) % times.length;
+                count--;
+            }
+            times[(first + count) % times.length] = now;
+            count++;
+        }
+        return complete;
+    }
+    try { rfb._framebufferUpdate = processUpdate; }
+    catch { return; } // A read-only parser can still display a session.
     return {
+        rfb,
+        read() {
+            if (rfb._framebufferUpdate !== processUpdate) return;
+            const now = performance.now();
+            expire(now);
+            if (discarded <= now - 1000) return count;
+        },
+        close() {
+            if (rfb._framebufferUpdate !== processUpdate) return;
+            if (own) rfb._framebufferUpdate = parse;
+            else delete rfb._framebufferUpdate;
+        },
+    };
+}
+
+function diagnostics(rfb, updates) {
+    const hp = rfb?._ardHp;
+    const video = hp?.video;
+    const session = {
         width:video?.width || rfb?._fbWidth || 0,
         height:video?.height || rfb?._fbHeight || 0,
-        codec:video?.codec || 'standard',
-        decoder:hp?._sink?.stats?.decoder || '',
+        codec:hp ? video?.codec || 'unknown' : 'standard',
         audio:!!hp?.audioReady, encrypted:!!rfb?._ardEncryptionEnabled,
+        reduced:!!rfb?._huReducedColor,
+    };
+    if (!hp) {
+        if (rfb?._rfbConnectionState === 'connected' && updates?.rfb === rfb) {
+            const value = updates.read();
+            if (value !== undefined) session.standardUpdates = value;
+        }
+        return session;
+    }
+    const pipe = hp?.stats?.pipeline;
+    const net = hp?.stats?.network?.video || [];
+    const rendered = hp?._sink?.stats;
+    const playback = hp?._audio?._sink?.playbackStats;
+    const age = performance.now() - rendered?.surfaceAt;
+    const current = Number.isFinite(rendered?.surfaceAt) && age >= 0 && age < 1500;
+    // The first native callback signals readiness, with no interval yet.
+    if (current && rendered.surfaceUpdates > 1) {
+        if (Number.isFinite(rendered.surfaceHz)) session.surfaceHz = rendered.surfaceHz;
+        if (Number.isFinite(rendered.surfaceP95Ms)) session.surfaceP95Ms = rendered.surfaceP95Ms;
+    }
+    return {
+        ...session,
+        decoder:hp?._sink?.stats?.decoder || '',
         fps:pipe?.ms > 0 ? Math.round(1000 * pipe.commits / pipe.ms) : 0,
-        surfaceHz:current ? rendered.surfaceHz : 0, surfaceP95Ms:current ? rendered.surfaceP95Ms : 0,
         audioQueueMs:playback?.queuedMs, audioUnderruns:playback?.underruns,
         adaptiveLevel:hp?.stats?.adaptiveLevel || 0,
         submitToCommitP95Ms:current ? rendered.submitToCommitP95Ms : undefined,
         backlog:pipe?.backlog || 0, drops:pipe?.dropped || 0,
         lost:net.reduce((n, s) => n + (s.lost || 0), 0),
-        packets:hp?.stats?.videoPackets || 0, reduced:!!rfb?._huReducedColor,
+        packets:hp?.stats?.videoPackets || 0,
     };
 }
 
@@ -77,7 +142,7 @@ export function install(UI, readOnly, clip, toggleClipboard, observe) {
     const canWrite = rfb => !readOnly && current() === rfb && usable(rfb);
     installMedia(UI);
     installInput(UI, {beforePaste:clip.beforePaste, beforeCopy:clip.beginCopy});
-    let job;
+    let job, updates;
     async function transfer(rfb, data) {
         if (job || !canWrite(rfb)) return post('transferError');
         job = new AbortController();
@@ -123,12 +188,22 @@ export function install(UI, readOnly, clip, toggleClipboard, observe) {
     UI.connect = function (...args) {
         connect.apply(UI, args);
         const rfb = current();
+        if (updates?.rfb !== rfb) {
+            updates?.close();
+            updates = watchUpdates(rfb);
+        }
         if (!rfb) return;
         // RAW is encoding 0. Avoid one WebView canvas upload per scanline,
         // while keeping each decoded stripe at or below 256 KiB.
         const raw = rfb._decoders?.[0];
         if (raw) raw.maxBlitPixels = 65536;
-        rfb.addEventListener('disconnect', () => job?.abort(), {once:true});
+        rfb.addEventListener('disconnect', () => {
+            if (updates?.rfb === rfb) {
+                updates.close();
+                updates = undefined;
+            }
+            job?.abort();
+        }, {once:true});
         rfb.addEventListener('securityfailure', () => post('authError'), {once:true});
         rfb.addEventListener('mirraconsent', e => post('consent', {value:e.detail.state}));
         rfb.addEventListener('arddisplayinfo', () => {
@@ -162,7 +237,7 @@ export function install(UI, readOnly, clip, toggleClipboard, observe) {
                 window.dispatchEvent(new CustomEvent('deskministate', {detail:data}));
                 break;
             case 'ack': ack(data.id, data.ok); break;
-            case 'stats': post('stats', diagnostics(rfb)); break;
+            case 'stats': post('stats', diagnostics(rfb, updates)); break;
             case 'display':
                 if (rfb && (data.index === -1 || rfb._ardDisplays?.[data.index]))
                     rfb.ardSelectedDisplay = data.index === -1 ? null : rfb._ardDisplays[data.index].id;
