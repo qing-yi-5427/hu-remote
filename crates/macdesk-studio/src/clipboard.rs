@@ -1,5 +1,6 @@
 use clipboard_win::{Clipboard as WindowsClipboard, Getter, formats::Unicode, raw};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use zeroize::Zeroizing;
 
@@ -14,7 +15,11 @@ enum Operation {
         force: bool,
         #[serde(default)]
         observe: bool,
+        #[serde(rename = "copyId")]
+        copy_id: Option<u32>,
     },
+    #[serde(rename = "copy")]
+    Copy { id: u32 },
     #[serde(rename = "baseline")]
     Baseline,
     #[serde(rename = "write")]
@@ -36,12 +41,28 @@ struct Reply {
     baseline: Option<u32>,
 }
 
+// A copy initiated in the foreground can finish just after Alt+Tab. The
+// sequence is fixed at the gesture, even if a later poll observes a new copy.
+#[derive(Clone, Copy)]
+struct PendingCopy {
+    id: u32,
+    sequence: u32,
+    deadline: Instant,
+}
+
+impl PendingCopy {
+    fn expected(self, id: u32, now: Instant) -> Option<u32> {
+        (self.id == id && self.sequence != 0 && now < self.deadline).then_some(self.sequence)
+    }
+}
+
 pub struct Clipboard {
     owner: isize,
     device: Option<arboard::Clipboard>,
     seen: u32,
     baseline: u32,
     remote: Option<u32>,
+    pending_copy: Option<PendingCopy>,
 }
 
 impl Clipboard {
@@ -53,6 +74,7 @@ impl Clipboard {
             seen: baseline,
             baseline,
             remote: None,
+            pending_copy: None,
         }
     }
 
@@ -68,10 +90,28 @@ impl Clipboard {
                 self.baseline = sequence();
                 self.seen = self.baseline;
                 self.remote = None;
+                self.pending_copy = None;
             }
-            Operation::Read { id, force, observe } => {
+            Operation::Copy { id } => {
+                self.pending_copy = Some(PendingCopy {
+                    id,
+                    sequence: sequence(),
+                    deadline: Instant::now() + Duration::from_secs(2),
+                });
+            }
+            Operation::Read {
+                id,
+                force,
+                observe,
+                copy_id,
+            } => {
                 let before = sequence();
-                let text = if observe {
+                // A quick Ctrl+V should use the new Mac pasteboard instead of
+                // pushing the old Windows text back before the reply arrives.
+                let prefer_mac = copy_id.is_some_and(|id| self.copy_sequence(id) == Some(before));
+                let text = if prefer_mac {
+                    None
+                } else if observe {
                     self.seen = before;
                     None
                 } else {
@@ -79,14 +119,16 @@ impl Clipboard {
                 };
                 let current = sequence();
                 let text = (before == current).then_some(text).flatten();
-                let image = (!observe && text.is_none())
+                let image = (!observe && !prefer_mac && text.is_none())
                     .then(crate::image_clipboard::image_sequence)
                     .flatten()
                     .filter(|&image| image == current);
                 send_reply(
                     view,
                     Reply {
-                        remote: before == current && current != 0 && self.remote == Some(current),
+                        remote: before == current
+                            && current != 0
+                            && (prefer_mac || self.remote == Some(current)),
                         id,
                         text,
                         image,
@@ -100,7 +142,7 @@ impl Clipboard {
                 force,
                 request_id,
             } => {
-                let outcome = self.write(text, force);
+                let outcome = self.write(text, force, request_id);
                 let request = request_id.map_or_else(|| "null".to_owned(), |id| id.to_string());
                 let _ = view.evaluate_script(&format!(
                     "window.perchDeskClipboardWriteStatus?.('{outcome}',{force},{request})"
@@ -133,8 +175,19 @@ impl Clipboard {
         text.filter(|text| text.len() <= MAX_BYTES && !text.contains('\0'))
     }
 
-    fn write(&mut self, text: String, force: bool) -> &'static str {
+    fn copy_sequence(&self, id: u32) -> Option<u32> {
+        self.pending_copy?.expected(id, Instant::now())
+    }
+
+    fn write(&mut self, text: String, force: bool, request_id: Option<u32>) -> &'static str {
         let text = Zeroizing::new(text);
+        let expected = match (force, request_id) {
+            (false, Some(id)) => match self.copy_sequence(id) {
+                Some(expected) => expected,
+                None => return "local-changed",
+            },
+            _ => self.seen,
+        };
         if text.len() > MAX_BYTES || text.contains('\0') {
             return "unsupported";
         }
@@ -143,6 +196,9 @@ impl Clipboard {
         let Ok(_clipboard) = WindowsClipboard::new_for(self.owner as _) else {
             return "busy";
         };
+        if !force && sequence() != expected {
+            return "local-changed";
+        }
         let mut local = Zeroizing::new(String::new());
         let local_text = if raw::is_format_avail((&Unicode).into()) {
             if Unicode.read_clipboard(&mut *local).is_err() {
@@ -153,7 +209,7 @@ impl Clipboard {
             None
         };
         // Reading Unicode can cause a delayed clipboard format to render.
-        let replace = match should_replace(self.seen, sequence(), local_text, &text, force) {
+        let replace = match should_replace(expected, sequence(), local_text, &text, force) {
             Ok(replace) => replace,
             Err(outcome) => return outcome,
         };
@@ -163,6 +219,7 @@ impl Clipboard {
         let current = sequence();
         self.seen = current;
         self.remote = Some(current);
+        self.pending_copy = None;
         "written"
     }
 }
@@ -204,7 +261,7 @@ pub fn observe(view: &wry::WebView, json: &str) {
         return;
     }
     match serde_json::from_str::<Operation>(json) {
-        Ok(Operation::Baseline) => (),
+        Ok(Operation::Baseline | Operation::Copy { .. }) => (),
         Ok(Operation::Read { id, .. }) => send_reply(
             view,
             Reply {
@@ -232,7 +289,61 @@ fn sequence() -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::should_replace;
+    use super::{Duration, Instant, Operation, PendingCopy, should_replace};
+
+    #[test]
+    fn delayed_copy_cannot_win_over_a_newer_windows_copy_or_cross_requests() {
+        let now = Instant::now();
+        let copy = PendingCopy {
+            id: 34,
+            sequence: 41,
+            deadline: now + Duration::from_secs(2),
+        };
+        let expected = copy.expected(34, now).unwrap();
+        assert_eq!(
+            should_replace(expected, 41, None, "remote", false),
+            Ok(true)
+        );
+        assert_eq!(
+            should_replace(expected, 42, Some("new"), "remote", false),
+            Err("local-changed")
+        );
+        assert_eq!(copy.expected(33, now), None);
+        assert_eq!(copy.expected(34, copy.deadline), None);
+        assert_eq!(
+            PendingCopy {
+                sequence: 0,
+                ..copy
+            }
+            .expected(34, now),
+            None
+        );
+    }
+
+    #[test]
+    fn keyboard_copy_and_paste_keep_their_sequence_guard_across_ipc() {
+        let parse = |s: &str| serde_json::from_str::<Operation>(s).unwrap();
+        assert!(matches!(
+            parse(r#"{"kind":"copy","id":7}"#),
+            Operation::Copy { id: 7 }
+        ));
+        assert!(matches!(
+            parse(r#"{"kind":"write","requestId":7,"force":false,"text":"demo"}"#),
+            Operation::Write {
+                request_id: Some(7),
+                force: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(r#"{"kind":"read","id":9,"copyId":7,"force":true}"#),
+            Operation::Read {
+                copy_id: Some(7),
+                force: true,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn an_unseen_copy_blocks_automatic_writes_even_when_its_text_was_reused() {

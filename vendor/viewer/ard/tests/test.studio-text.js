@@ -284,3 +284,168 @@ test('a pending paste and queued key never move to a replacement session', async
     deepStrictEqual(sent,[]);
     deepStrictEqual(events,['MetaLeft']);
 });
+
+function copyFixture(t, {ctrlCommand = true, toWindows = true, toMac = true} = {}) {
+    t.mock.timers.enable({apis:['setTimeout','setInterval']});
+    const keys = [], ipc = [], pulls = [], sent = [], notices = [];
+    let focused = true, enabled = true;
+    const rfb = session(sent);
+    let current = rfb;
+    rfb.requestRemoteClipboard = () => pulls.push('request');
+    rfb._keyboard.onkeyevent = (_,code,down) => keys.push([code,down]);
+    globalThis.window = Object.assign(new EventTarget(), {
+        ipc: { postMessage(raw) { ipc.push(JSON.parse(raw.slice('text-clipboard:'.length))); } },
+    });
+    globalThis.document = {hasFocus:()=>focused};
+    t.after(() => {
+        window.dispatchEvent(new Event('pagehide'));
+        delete globalThis.window;
+        delete globalThis.document;
+    });
+    const clip = installStudioText({current:()=>current,sync:()=>enabled,ctrlCommand,toWindows,toMac,notify:m=>notices.push(m)});
+    clip.attach(rfb);
+    function press(code='KeyC', ctrlFirst=false) {
+        const key = rfb._keyboard.onkeyevent;
+        const symbol = code === 'KeyC' ? 99 : 120;
+        key(0xffe3,'ControlLeft',true);
+        key(symbol,code,true);
+        if (ctrlFirst) key(0xffe3,'ControlLeft',false);
+        key(symbol,code,false);
+        if (!ctrlFirst) key(0xffe3,'ControlLeft',false);
+    }
+    return {clip,rfb,keys,ipc,pulls,press,sent,notices,
+        writes:()=>ipc.filter(m=>m.kind==='write'),
+        blur(){ focused=false; window.dispatchEvent(new Event('blur')); },
+        change(){ if (rfb._perchRemoteChanged()) rfb.requestRemoteClipboard(); },
+        replace(){ current=session([]); clip.attach(current); },
+        pause(){ enabled=false; clip.resetSync(); enabled=true; clip.resetSync(); },
+    };
+}
+
+for (const code of ['KeyC','KeyX']) for (const ctrlFirst of [true,false]) {
+    test(code+' finishes the foreground copy after blur, Ctrl released first='+ctrlFirst, t => {
+        const f=copyFixture(t);
+        f.press(code,ctrlFirst);
+        f.blur();
+        f.change();
+        f.rfb._writeClipboard('新文本');
+        strictEqual(f.writes().length,1);
+        const [written]=f.writes();
+        strictEqual(written.force,false);
+        strictEqual(written.text,'新文本');
+        strictEqual(written.requestId,f.ipc.find(m=>m.kind==='copy').id);
+        window.perchDeskClipboardWriteStatus('written',false,written.requestId);
+        f.change();
+        f.rfb._writeClipboard('unrelated background text');
+        t.mock.timers.tick(2500);
+        strictEqual(f.writes().length,1);
+        strictEqual(f.pulls.length,1);
+        strictEqual(f.ipc.some(m=>m.kind==='read'),false);
+        deepStrictEqual(f.keys.slice(0,2),[['MetaLeft',true],[code,true]]);
+        strictEqual(f.keys.length,4);
+    });
+}
+
+test('a delayed reply survives blur after a change notice, without a duplicate pull', t => {
+    const f=copyFixture(t);
+    f.press();
+    f.change();
+    f.blur();
+    t.mock.timers.tick(300);
+    f.rfb._writeClipboard('result');
+    strictEqual(f.pulls.length,1);
+    strictEqual(f.writes().length,1);
+});
+
+test('without a Mac change notice a single copy pull survives blur and early Ctrl release', t => {
+    const f=copyFixture(t,{toMac:false});
+    f.press('KeyC',true);
+    f.blur();
+    f.rfb._writeClipboard('late poll before the new request');
+    strictEqual(f.writes().length,0);
+    t.mock.timers.tick(280);
+    strictEqual(f.pulls.length,1);
+    f.rfb._writeClipboard('new');
+    deepStrictEqual(f.writes().map(m=>m.text),['new']);
+});
+
+for (const how of ['timeout','disconnect','reconnect','pause','closed','inactive','viewOnly','noMapping','noReceive','shift','tooLarge']) {
+    test('no background write for '+how, t => {
+        const f=copyFixture(t,{ctrlCommand:how!=='noMapping',toWindows:how!=='noReceive'});
+        if (how==='inactive') f.blur();
+        if (how==='viewOnly') f.rfb.viewOnly=true;
+        if (how==='shift') f.rfb._keyboard.onkeyevent(0xffe1,'ShiftLeft',true);
+        f.press();
+        f.blur();
+        if (how==='timeout') t.mock.timers.tick(3000);
+        if (how==='disconnect') f.rfb.dispatchEvent(new Event('disconnect'));
+        if (how==='reconnect') f.replace();
+        if (how==='pause') f.pause();
+        if (how==='closed') window.dispatchEvent(new Event('pagehide'));
+        if (how==='tooLarge') f.rfb._perchClipboardTooLarge(new Error('large'),false);
+        f.change();
+        f.rfb._writeClipboard('should be ignored');
+        strictEqual(f.writes().length,0);
+        strictEqual(f.rfb._perchAcceptImage(),false);
+    });
+}
+
+test('a busy copy can retry briefly but a newer Windows copy or Ctrl+C supersedes it', t => {
+    const f=copyFixture(t);
+    f.press();
+    f.change();
+    f.rfb._writeClipboard('first');
+    const first=f.writes()[0].requestId;
+    window.perchDeskClipboardWriteStatus('busy',false,first);
+    t.mock.timers.tick(100);
+    strictEqual(f.writes().length,2);
+    window.perchDeskClipboardWriteStatus('busy',false,first);
+    f.press();
+    f.blur();
+    f.change();
+    f.rfb._writeClipboard('second');
+    const second=f.writes().at(-1).requestId;
+    strictEqual(second!==first,true);
+    window.perchDeskClipboardWriteStatus('local-changed',false,second);
+    t.mock.timers.tick(2500);
+    deepStrictEqual(f.writes().map(m=>m.text),['first','first','second']);
+});
+
+for (const localChanged of [false,true]) {
+    test('immediate Cmd+V respects the newer clipboard, Windows changed='+localChanged, async t => {
+        const f=copyFixture(t);
+        f.press();
+        const copy=f.ipc.find(m=>m.kind==='copy');
+        const key=f.rfb._keyboard.onkeyevent;
+        key(0xffe3,'ControlLeft',true);
+        key(118,'KeyV',true);
+        key(118,'KeyV',false);
+        key(0xffe3,'ControlLeft',false);
+        await Promise.resolve();
+        const read=f.ipc.find(m=>m.kind==='read');
+        strictEqual(read.copyId,copy.id);
+        window.perchDeskClipboardResult({id:read.id,remote:!localChanged,
+            sequence:localChanged ? 52 : 51,text:localChanged ? 'new local' : null});
+        await new Promise(resolve=>setImmediate(resolve));
+        deepStrictEqual(f.sent,localChanged ? ['new local'] : []);
+        deepStrictEqual(f.keys.slice(-4),[['MetaLeft',true],['KeyV',true],['KeyV',false],['MetaLeft',false]]);
+    });
+}
+
+test('copy retries are finite and persistent contention is reported', t => {
+    const f=copyFixture(t);
+    f.press();
+    f.change();
+    f.rfb._writeClipboard('copy');
+    const id=f.writes()[0].requestId;
+    for (let attempt=0;attempt<4;attempt++) {
+        window.perchDeskClipboardWriteStatus('busy',false,id);
+        t.mock.timers.tick(135);
+    }
+    strictEqual(f.writes().length,4);
+    strictEqual(f.notices.length,1);
+    f.blur();
+    f.change();
+    f.rfb._writeClipboard('background text');
+    strictEqual(f.writes().length,4);
+});

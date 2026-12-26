@@ -57,7 +57,7 @@ struct Incoming {
     text: Zeroizing<String>,
     sequence: Sequence,
     deadline: Instant,
-    manual: bool,
+    kind: RequestKind,
     previous: Option<Option<u64>>,
 }
 
@@ -95,6 +95,20 @@ impl State {
         }
     }
 
+    // Only a foreground Copy or Cut may finish after Alt+Tab. Never start
+    // ordinary polling in the background or retain a copy indefinitely.
+    fn finishing_copy(&self, now: Instant) -> bool {
+        self.enabled
+            && self.prefer_mac.is_some()
+            && (matches!(self.deliberate, Some((RequestKind::Copy, due)) if now < due + REQUEST_TIMEOUT)
+                || self.requested.as_ref().is_some_and(|request| {
+                    request.kind == RequestKind::Copy && !request.stale && now < request.deadline
+                })
+                || self.incoming.as_ref().is_some_and(|candidate| {
+                    candidate.kind == RequestKind::Copy && now < candidate.deadline
+                }))
+    }
+
     fn update(&mut self, enabled: bool, focused: bool, sequence: Sequence) -> bool {
         self.enabled = enabled;
         if !enabled {
@@ -102,6 +116,8 @@ impl State {
             self.prefer_mac = None;
             self.seen_mac = None;
             self.sent_windows = None;
+            self.deliberate = None;
+            self.invalidate_receive();
         }
         let active = enabled && focused;
         if self.active == active {
@@ -114,7 +130,7 @@ impl State {
             if self.seen_windows.is_none() {
                 self.seen_windows = sequence;
             }
-        } else {
+        } else if !self.finishing_copy(Instant::now()) {
             self.deliberate = None;
             self.invalidate_receive();
         }
@@ -162,7 +178,10 @@ impl State {
     ) -> Option<&'static str> {
         let (kind, expected) = if native {
             let request = self.requested.take()?;
-            if request.stale || request.sequence != sequence {
+            if request.stale
+                || request.sequence != sequence
+                || (request.kind == RequestKind::Copy && now >= request.deadline)
+            {
                 return (request.kind == RequestKind::Manual && !request.stale)
                     .then_some("Windows 剪贴板已更新，保留了新内容。");
             }
@@ -181,7 +200,10 @@ impl State {
             };
             (kind, sequence)
         };
-        if !self.active || self.local_changed(sequence) {
+        if !self.enabled
+            || (!self.active && kind != RequestKind::Copy)
+            || self.local_changed(sequence)
+        {
             return None;
         }
         let fingerprint = match &reply {
@@ -220,7 +242,7 @@ impl State {
             text,
             sequence: expected,
             deadline: now + RETRY_WINDOW,
-            manual: kind == RequestKind::Manual,
+            kind,
             previous,
         });
         None
@@ -281,7 +303,10 @@ impl Clipboard {
     pub fn changed(&mut self) {
         if self.to_windows && self.state.active {
             self.next_remote = Instant::now();
-            if self.state.seen_mac.is_some() && self.state.deliberate.is_none() {
+            if matches!(self.state.deliberate, Some((RequestKind::Copy, _))) {
+                // A real change notice can beat the fallback pull.
+                self.state.deliberate = Some((RequestKind::Copy, self.next_remote));
+            } else if self.state.seen_mac.is_some() && self.state.deliberate.is_none() {
                 self.state.deliberate = Some((RequestKind::Notification, self.next_remote));
             }
             self.note_activity(self.next_remote);
@@ -293,7 +318,7 @@ impl Clipboard {
         control: &SessionControl,
         reply: ClipboardReply,
     ) -> Option<&'static str> {
-        let sequence = if self.state.active {
+        let sequence = if self.state.active || self.state.finishing_copy(Instant::now()) {
             raw::seq_num()
         } else {
             None
@@ -327,6 +352,14 @@ impl Clipboard {
                 .is_some_and(|request| !request.stale && request.sequence == sequence);
         let previous = self.state.seen_mac;
         let notice = self.state.accept(reply, native, sequence, now);
+        if self
+            .state
+            .incoming
+            .as_ref()
+            .is_some_and(|candidate| candidate.kind == RequestKind::Copy)
+        {
+            self.next_work = now;
+        }
         // A response to a poll is not new activity when the pasteboard is unchanged.
         if previous != self.state.seen_mac {
             self.note_activity(now);
@@ -342,7 +375,7 @@ impl Clipboard {
         if !self.to_windows || !self.state.active {
             return;
         }
-        let delay = Duration::from_millis(220);
+        let delay = Duration::from_millis(160);
         let now = Instant::now();
         self.note_activity(now);
         self.state.mac_copy(raw::seq_num(), now + delay);
@@ -444,21 +477,29 @@ impl Clipboard {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context, control: &SessionControl) -> Option<&'static str> {
-        if !self.state.active {
+        let now = Instant::now();
+        if !self.state.active && !self.state.finishing_copy(now) {
+            self.state.deliberate = None;
+            self.state.invalidate_receive();
             return None;
         }
-        let now = Instant::now();
         let mut notice = std::mem::take(&mut self.paste_error)
             .then_some("未能同步本地文本，已取消粘贴。请重试或暂停同步后粘贴 Mac 内容。");
         if now >= self.next_work {
             self.next_work = now + LOCAL_POLL;
             let sequence = raw::seq_num();
             if self.state.local_changed(sequence) {
+                if !self.state.active {
+                    // Leave a newer Windows copy untouched for the next focus.
+                    self.state.deliberate = None;
+                    self.state.invalidate_receive();
+                    return None;
+                }
                 if self
                     .state
                     .incoming
                     .as_ref()
-                    .is_some_and(|candidate| candidate.manual)
+                    .is_some_and(|candidate| candidate.kind == RequestKind::Manual)
                 {
                     notice = Some("Windows 剪贴板已更新，保留了新内容。");
                 }
@@ -490,7 +531,7 @@ impl Clipboard {
         {
             let kind = if let Some((kind, due)) = self.state.deliberate {
                 (now >= due).then_some(kind)
-            } else if now >= self.next_remote {
+            } else if self.state.active && now >= self.next_remote {
                 Some(if self.state.seen_mac.is_none() {
                     RequestKind::Baseline
                 } else {
@@ -502,8 +543,13 @@ impl Clipboard {
             if let Some(kind) = kind {
                 self.state.deliberate = None;
                 self.next_remote = now + self.remote_interval(now);
+                let expected = if kind == RequestKind::Copy {
+                    self.state.prefer_mac
+                } else {
+                    raw::seq_num()
+                };
                 if control.request_clipboard().is_ok() {
-                    self.state.begin_request(kind, raw::seq_num(), now);
+                    self.state.begin_request(kind, expected, now);
                 }
             }
         } else if !control.supports_clipboard_requests()
@@ -552,8 +598,7 @@ impl Clipboard {
     ) -> Option<&'static str> {
         let candidate = self.state.incoming.take()?;
         if sequence != candidate.sequence {
-            return candidate
-                .manual
+            return (candidate.kind == RequestKind::Manual)
                 .then_some("Windows 剪贴板已更新，保留了新内容。");
         }
         match write(&candidate) {
@@ -561,10 +606,9 @@ impl Clipboard {
                 self.state.seen_windows = sequence;
                 self.state.prefer_mac = sequence;
                 self.state.sent_windows = None;
-                candidate.manual.then_some("已接收 Mac 剪贴板文本。")
+                (candidate.kind == RequestKind::Manual).then_some("已接收 Mac 剪贴板文本。")
             }
-            Ok(None) => candidate
-                .manual
+            Ok(None) => (candidate.kind == RequestKind::Manual)
                 .then_some("Windows 剪贴板已更新，保留了新内容。"),
             Err(()) if now < candidate.deadline => {
                 self.state.incoming = Some(candidate);
@@ -572,8 +616,7 @@ impl Clipboard {
             }
             Err(()) => {
                 self.state.seen_mac = candidate.previous.or(Some(None));
-                candidate
-                    .manual
+                (candidate.kind == RequestKind::Manual)
                     .then_some("Windows 剪贴板暂不可用，请重试。")
             }
         }
@@ -852,6 +895,81 @@ mod tests {
         state.begin_request(RequestKind::Copy, clipboard, now);
         state.accept(text("new Mac copy"), true, clipboard, now);
         assert_eq!(&**state.incoming.unwrap().text, "new Mac copy");
+    }
+
+    #[test]
+    fn shortcut_can_finish_after_blur_before_pull_during_reply_or_before_write() {
+        for blur in 0..3 {
+            let now = Instant::now();
+            let seq = NonZeroU32::new(8);
+            let mut clip = Clipboard::new(0);
+            clip.state.update(true, true, seq);
+            clip.state.mac_copy(seq, now + Duration::from_millis(160));
+            if blur == 0 {
+                clip.state.update(true, false, None);
+                assert!(clip.state.finishing_copy(now));
+            }
+            assert!(matches!(
+                clip.state.deliberate.take(),
+                Some((RequestKind::Copy, _))
+            ));
+            clip.state.begin_request(RequestKind::Copy, seq, now);
+            if blur == 1 {
+                clip.state.update(true, false, None);
+                assert!(clip.state.finishing_copy(now));
+            }
+            clip.incoming_at(text("new Mac copy"), true, seq, now);
+            if blur == 2 {
+                clip.state.update(true, false, None);
+            }
+            assert!(!clip.state.active && clip.state.finishing_copy(now));
+            clip.apply_candidate(now, seq, |_| Err(()));
+            assert!(clip.state.finishing_copy(now));
+            let written = NonZeroU32::new(9);
+            clip.apply_candidate(now + LOCAL_POLL, seq, |candidate| {
+                assert_eq!(&**candidate.text, "new Mac copy");
+                Ok(Some(written))
+            });
+            assert_eq!(clip.state.seen_windows, written);
+            assert!(!clip.state.finishing_copy(now));
+            clip.incoming_at(text("background"), false, written, now);
+            assert!(clip.state.incoming.is_none());
+        }
+    }
+
+    #[test]
+    fn copy_while_switching_preserves_local_edits_and_respects_pause_and_timeout() {
+        let now = Instant::now();
+        let seq = NonZeroU32::new(18);
+        for (enabled, current, elapsed) in [
+            (false, seq, Duration::ZERO),
+            (true, NonZeroU32::new(19), Duration::ZERO),
+            (true, seq, REQUEST_TIMEOUT),
+        ] {
+            let mut state = State::new();
+            state.update(true, true, seq);
+            state.mac_copy(seq, now);
+            state.deliberate = None;
+            state.begin_request(RequestKind::Copy, seq, now);
+            state.update(true, false, None);
+            state.update(enabled, false, None);
+            state.accept(text("late"), true, current, now + elapsed);
+            assert!(state.incoming.is_none() && !state.finishing_copy(now + elapsed));
+        }
+    }
+
+    #[test]
+    fn vnc_shortcut_allows_one_broadcast_after_blur() {
+        let now = Instant::now();
+        let seq = NonZeroU32::new(8);
+        let mut state = State::new();
+        state.update(true, true, seq);
+        state.mac_copy(seq, now + RETRY_WINDOW);
+        state.update(true, false, None);
+        state.accept(text("shortcut"), false, seq, now);
+        assert_eq!(&**state.incoming.take().unwrap().text, "shortcut");
+        state.accept(text("background"), false, seq, now);
+        assert!(state.incoming.is_none());
     }
 
     #[test]
