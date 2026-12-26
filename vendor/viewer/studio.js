@@ -5,6 +5,7 @@ import { FIXED_WINDOW_DEFAULT, fixedWindowCss, parseFixedWindow } from './ard/st
 
 (() => {
     document.documentElement.lang = language;
+    document.documentElement.style.colorScheme = window.perchDeskColorScheme || '';
     if (!location.pathname.endsWith('/ard.html')) applyStaticTranslations();
     const send = action => window.ipc?.postMessage(action);
     const isViewer = location.pathname.endsWith('/ard.html');

@@ -71,15 +71,16 @@ test('the startup and active pages both wire the caption button to native fullsc
         });
         Object.assign(globalThis, {
             MutationObserver: class { observe() {} },
-            window: { ipc: { postMessage(message) { messages.push(message); } }, addEventListener() {} },
+            window: { perchDeskColorScheme: 'dark', ipc: { postMessage(message) { messages.push(message); } }, addEventListener() {} },
             document: {
-                createElement: element, body: element(), documentElement: {classList:classes()},
+                createElement: element, body: element(), documentElement: {classList:classes(), style:{}},
                 getElementById: () => null, querySelectorAll: () => [], addEventListener() {},
             },
             location: new URL(`http://localhost/fixture/${page}`),
         });
         try {
             await import(new URL(`../../studio.js?page=${page}`, import.meta.url));
+            strictEqual(document.documentElement.style.colorScheme, 'dark');
             const caption = document.body.children[0].children.at(-1);
             strictEqual(caption.className, 'deskCaption');
             const border = document.body.children.find(el => el.id === 'deskResize');

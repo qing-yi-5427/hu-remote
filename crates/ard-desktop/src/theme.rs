@@ -1,3 +1,5 @@
+use crate::i18n::t;
+use ard_links::appearance::Appearance;
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -5,17 +7,67 @@ use eframe::egui::{
     Sense, Shape, Stroke, Ui, Vec2, vec2,
 };
 
-pub const APP: Color32 = Color32::from_rgb(243, 243, 243);
-pub const RAIL: Color32 = Color32::from_rgb(243, 243, 243);
-pub const SURFACE: Color32 = Color32::WHITE;
-pub const TEXT: Color32 = Color32::from_rgb(31, 31, 31);
-pub const MUTED: Color32 = Color32::from_rgb(89, 89, 89);
-pub const LINE: Color32 = Color32::from_rgb(227, 227, 227);
-pub const ACCENT: Color32 = Color32::from_rgb(0, 95, 184);
-pub const PALE: Color32 = Color32::from_rgb(227, 241, 255);
-pub const HOVER: Color32 = Color32::from_rgb(232, 232, 232);
-pub const DANGER: Color32 = Color32::from_rgb(160, 40, 47);
-pub const GOOD: Color32 = Color32::from_rgb(23, 121, 88);
+// The native launcher and the native viewer share Studio's light and dark
+// chrome. Remote video, cursor and screenshot textures are always untinted.
+pub struct Palette {
+    pub app: Color32,
+    pub surface: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub line: Color32,
+    pub hover: Color32,
+    pub selected: Color32,
+    pub accent: Color32,
+    pub on_accent: Color32,
+    pub good: Color32,
+    pub danger: Color32,
+    pub good_bg: Color32,
+    pub danger_bg: Color32,
+    pub underline: Color32,
+}
+
+const LIGHT: Palette = Palette {
+    app: Color32::from_gray(243),
+    surface: Color32::WHITE,
+    text: Color32::from_gray(31),
+    muted: Color32::from_gray(89),
+    line: Color32::from_gray(227),
+    hover: Color32::from_gray(232),
+    selected: Color32::from_rgb(227, 241, 255),
+    accent: Color32::from_rgb(0, 95, 184),
+    on_accent: Color32::WHITE,
+    good: Color32::from_rgb(23, 121, 88),
+    danger: Color32::from_rgb(160, 40, 47),
+    good_bg: Color32::from_rgb(231, 246, 240),
+    danger_bg: Color32::from_rgb(253, 239, 240),
+    underline: Color32::from_gray(172),
+};
+
+const DARK: Palette = Palette {
+    app: Color32::from_gray(32),
+    surface: Color32::from_gray(44),
+    text: Color32::from_gray(243),
+    muted: Color32::from_gray(193),
+    line: Color32::from_gray(69),
+    hover: Color32::from_gray(57),
+    selected: Color32::from_rgb(38, 70, 99),
+    accent: Color32::from_rgb(114, 186, 255),
+    on_accent: Color32::from_rgb(16, 24, 32),
+    good: Color32::from_rgb(107, 215, 172),
+    danger: Color32::from_rgb(255, 163, 168),
+    good_bg: Color32::from_rgb(28, 57, 47),
+    danger_bg: Color32::from_rgb(68, 37, 41),
+    underline: Color32::from_gray(114),
+};
+
+pub fn palette(ui: &Ui) -> &'static Palette {
+    if ui.visuals().dark_mode {
+        &DARK
+    } else {
+        &LIGHT
+    }
+}
+
 pub const VIEW: Color32 = Color32::from_rgb(16, 21, 31);
 
 pub fn install_fonts(ctx: &egui::Context) {
@@ -63,35 +115,48 @@ pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
     ctx.set_style_of(egui::Theme::Light, style(false));
     ctx.set_style_of(egui::Theme::Dark, style(true));
-    ctx.set_theme(egui::ThemePreference::Light);
-    ctx.options_mut(|options| options.zoom_with_keyboard = false);
+    ctx.options_mut(|options| {
+        options.zoom_with_keyboard = false;
+        options.fallback_theme = egui::Theme::Light;
+    });
+    set_appearance(ctx, Appearance::System);
 }
 
-pub fn set_viewer_theme(ctx: &egui::Context, theme: Option<crate::profiles::ViewerTheme>) {
-    use crate::profiles::ViewerTheme;
-    ctx.set_theme(match theme {
-        Some(ViewerTheme::System) => egui::ThemePreference::System,
-        Some(ViewerTheme::Dark) => egui::ThemePreference::Dark,
-        Some(ViewerTheme::Light) | None => egui::ThemePreference::Light,
+pub fn set_appearance(ctx: &egui::Context, value: Appearance) {
+    ctx.set_theme(match value {
+        Appearance::System => egui::ThemePreference::System,
+        Appearance::Light => egui::ThemePreference::Light,
+        Appearance::Dark => egui::ThemePreference::Dark,
     });
+    ctx.request_repaint();
+}
+
+pub fn appearance(ctx: &egui::Context) -> Appearance {
+    ctx.options(|options| match options.theme_preference {
+        egui::ThemePreference::System => Appearance::System,
+        egui::ThemePreference::Light => Appearance::Light,
+        egui::ThemePreference::Dark => Appearance::Dark,
+    })
+}
+
+pub fn appearance_choices(ui: &mut Ui) -> Option<Appearance> {
+    let mut current = appearance(ui.ctx());
+    let mut choice = None;
+    for (value, label) in [
+        (Appearance::System, t("跟随系统")),
+        (Appearance::Light, t("浅色")),
+        (Appearance::Dark, t("深色")),
+    ] {
+        if ui.radio_value(&mut current, value, label).clicked() {
+            choice = Some(value);
+            ui.close();
+        }
+    }
+    choice
 }
 
 fn style(dark: bool) -> egui::Style {
-    // Match the WebView toolbar, menus and text in Studio's Windows theme.
-    let (app, surface, text, muted, line, hover, selected, accent) = if dark {
-        (
-            Color32::from_gray(32),
-            Color32::from_gray(44),
-            Color32::from_gray(243),
-            Color32::from_gray(193),
-            Color32::from_gray(69),
-            Color32::from_gray(57),
-            Color32::from_rgb(38, 70, 99),
-            Color32::from_rgb(114, 186, 255),
-        )
-    } else {
-        (APP, SURFACE, TEXT, MUTED, LINE, HOVER, PALE, ACCENT)
-    };
+    let colors = if dark { &DARK } else { &LIGHT };
     let mut style = egui::Style {
         visuals: if dark {
             egui::Visuals::dark()
@@ -100,25 +165,25 @@ fn style(dark: bool) -> egui::Style {
         },
         ..Default::default()
     };
-    style.visuals.override_text_color = Some(text);
-    style.visuals.weak_text_color = Some(muted);
-    style.visuals.panel_fill = app;
-    style.visuals.window_fill = surface;
-    style.visuals.extreme_bg_color = surface;
-    style.visuals.faint_bg_color = app;
-    style.visuals.selection.bg_fill = selected;
-    style.visuals.selection.stroke = Stroke::new(1.0_f32, accent);
-    style.visuals.widgets.inactive.bg_fill = surface;
-    style.visuals.widgets.inactive.weak_bg_fill = surface;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, line);
-    style.visuals.widgets.hovered.bg_fill = hover;
-    style.visuals.widgets.hovered.weak_bg_fill = hover;
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, line);
-    style.visuals.widgets.active.bg_fill = selected;
-    style.visuals.widgets.active.weak_bg_fill = selected;
-    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
-    style.visuals.widgets.open.bg_fill = selected;
-    style.visuals.widgets.open.weak_bg_fill = selected;
+    style.visuals.override_text_color = Some(colors.text);
+    style.visuals.weak_text_color = Some(colors.muted);
+    style.visuals.panel_fill = colors.app;
+    style.visuals.window_fill = colors.surface;
+    style.visuals.extreme_bg_color = colors.surface;
+    style.visuals.faint_bg_color = colors.app;
+    style.visuals.selection.bg_fill = colors.selected;
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, colors.accent);
+    style.visuals.widgets.inactive.bg_fill = colors.surface;
+    style.visuals.widgets.inactive.weak_bg_fill = colors.surface;
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, colors.line);
+    style.visuals.widgets.hovered.bg_fill = colors.hover;
+    style.visuals.widgets.hovered.weak_bg_fill = colors.hover;
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, colors.line);
+    style.visuals.widgets.active.bg_fill = colors.selected;
+    style.visuals.widgets.active.weak_bg_fill = colors.selected;
+    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, colors.accent);
+    style.visuals.widgets.open.bg_fill = colors.selected;
+    style.visuals.widgets.open.weak_bg_fill = colors.selected;
     for widget in [
         &mut style.visuals.widgets.inactive,
         &mut style.visuals.widgets.hovered,
@@ -126,7 +191,7 @@ fn style(dark: bool) -> egui::Style {
         &mut style.visuals.widgets.open,
     ] {
         widget.corner_radius = CornerRadius::same(5);
-        widget.fg_stroke = Stroke::new(1.0_f32, text);
+        widget.fg_stroke = Stroke::new(1.0_f32, colors.text);
     }
     style.visuals.window_corner_radius = CornerRadius::same(12);
     style.spacing.icon_width = 17.0;
@@ -168,21 +233,24 @@ pub fn hint(ui: &mut Ui, text: impl Into<String>) {
 
 pub fn button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     let text = if primary {
-        egui::RichText::new(label).color(Color32::WHITE).strong()
+        egui::RichText::new(label)
+            .color(palette(ui).on_accent)
+            .strong()
     } else {
         egui::RichText::new(label).color(ui.visuals().text_color())
     };
     let mut button = egui::Button::new(text).min_size(vec2(if primary { 93.0 } else { 0.0 }, 34.0));
     if primary {
-        button = button.fill(ACCENT).stroke(Stroke::new(1.0_f32, ACCENT));
+        let accent = palette(ui).accent;
+        button = button.fill(accent).stroke(Stroke::new(1.0_f32, accent));
     }
     ui.add(button)
 }
 
-pub fn card() -> egui::Frame {
+pub fn card(ui: &Ui) -> egui::Frame {
     egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, LINE))
+        .fill(palette(ui).surface)
+        .stroke(Stroke::new(1.0_f32, palette(ui).line))
         .corner_radius(9)
         .inner_margin(egui::Margin::symmetric(22, 14))
 }
@@ -193,6 +261,7 @@ pub enum Glyph {
     Search,
     Save,
     Lock,
+    Appearance,
     More,
     Monitor,
     Back,
@@ -223,6 +292,7 @@ impl Glyph {
             Self::Folder => "文件工具",
             Self::Info => "关于",
             Self::Lock => "锁定",
+            Self::Appearance => "外观",
             Self::Save => "保存配置",
             Self::Add => "新建连接",
             Self::Search => "查找设备",
@@ -248,6 +318,7 @@ impl Glyph {
             Self::Search => '\u{e721}',
             Self::Save => '\u{e74e}',
             Self::Lock => '\u{e72e}',
+            Self::Appearance => '\u{e790}',
             Self::More => '\u{e712}',
             Self::Monitor => '\u{e7f4}',
             Self::Back => '\u{e72b}',
@@ -384,7 +455,7 @@ pub fn chromebutton(ui: &mut Ui, icon: TitleIcon, title: &str, size: Vec2) -> Re
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
     let fill = if response.hovered() || response.has_focus() {
         if matches!(icon, TitleIcon::Close) {
-            DANGER
+            Color32::from_rgb(196, 43, 28)
         } else {
             ui.visuals().selection.bg_fill
         }
@@ -392,7 +463,7 @@ pub fn chromebutton(ui: &mut Ui, icon: TitleIcon, title: &str, size: Vec2) -> Re
         Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, 0, fill);
-    let color = if fill == DANGER {
+    let color = if matches!(icon, TitleIcon::Close) && fill != Color32::TRANSPARENT {
         Color32::WHITE
     } else {
         ui.visuals().text_color()
@@ -430,10 +501,9 @@ pub fn set_taskbar_icon(hwnd: isize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profiles::ViewerTheme;
 
     #[test]
-    fn original_toolbar_follows_windows_supports_overrides_and_restores_the_launcher() {
+    fn shared_appearance_follows_windows_and_supports_both_overrides() {
         let ctx = egui::Context::default();
         install(&ctx);
         let frame = |system_theme| {
@@ -446,19 +516,21 @@ mod tests {
             );
             ctx.style().visuals.clone()
         };
-        set_viewer_theme(&ctx, Some(ViewerTheme::System));
+        set_appearance(&ctx, Appearance::System);
         let dark = frame(egui::Theme::Dark);
         assert!(dark.dark_mode);
         assert_eq!(dark.panel_fill, Color32::from_gray(32));
         assert_eq!(dark.text_color(), Color32::from_gray(243));
         assert!(dark.weak_text_color().r() > dark.window_fill.r() + 100);
-        assert_eq!(frame(egui::Theme::Light).panel_fill, APP);
-        set_viewer_theme(&ctx, Some(ViewerTheme::Dark));
+        assert_eq!(frame(egui::Theme::Light).panel_fill, LIGHT.app);
+        set_appearance(&ctx, Appearance::Dark);
         assert!(frame(egui::Theme::Light).dark_mode);
-        set_viewer_theme(&ctx, Some(ViewerTheme::Light));
+        set_appearance(&ctx, Appearance::Light);
         assert!(!frame(egui::Theme::Dark).dark_mode);
-        set_viewer_theme(&ctx, Some(ViewerTheme::Dark));
-        set_viewer_theme(&ctx, None);
-        assert_eq!(frame(egui::Theme::Dark).text_color(), TEXT);
+        set_appearance(&ctx, Appearance::Dark);
+        set_appearance(&ctx, Appearance::System);
+        assert_eq!(frame(egui::Theme::Dark).text_color(), DARK.text);
+        assert_eq!(frame(egui::Theme::Light).text_color(), LIGHT.text);
+        assert_eq!(appearance(&ctx), Appearance::System);
     }
 }

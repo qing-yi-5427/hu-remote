@@ -4,7 +4,7 @@ use eframe::egui::{self, Ui};
 use tempfile::TempPath;
 
 use crate::i18n::{t, tf};
-use crate::theme::{self, DANGER};
+use crate::theme;
 use crate::updates::{self, DownloadCancellation, Release};
 use crate::{background, poll_background, update_install};
 
@@ -255,9 +255,13 @@ impl Settings {
             && let Some(message) = update_detail(error)
         {
             ui.add(
-                egui::Label::new(egui::RichText::new(t(message)).size(13.0).color(DANGER))
-                    .wrap()
-                    .selectable(true),
+                egui::Label::new(
+                    egui::RichText::new(t(message))
+                        .size(13.0)
+                        .color(theme::palette(ui).danger),
+                )
+                .wrap()
+                .selectable(true),
             );
         }
         let button = ui

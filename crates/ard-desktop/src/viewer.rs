@@ -11,8 +11,9 @@ use eframe::egui::{
 use crate::clipboard::{Clipboard, ClipboardReply};
 use crate::i18n::t;
 use crate::input::{self, InputOptions, RemoteInput, Screen};
-use crate::profiles::{Profile, ViewerTheme};
+use crate::profiles::Profile;
 use crate::theme::{self, Glyph};
+use ard_links::appearance::Appearance;
 
 pub enum Action {
     Return,
@@ -21,10 +22,8 @@ pub enum Action {
     Pin,
     Unlock,
     Studio,
-    Preferences {
-        theme: ViewerTheme,
-        reverse_scroll: bool,
-    },
+    Appearance(Appearance),
+    ReverseScroll(bool),
 }
 
 pub struct Viewer {
@@ -394,12 +393,7 @@ impl Viewer {
                     if !mode.mini {
                         ui.separator();
                         let (rect, _) = ui.allocate_exact_size(vec2(8.0, 24.0), Sense::hover());
-                        let connected = if ui.visuals().dark_mode {
-                            Color32::from_rgb(107, 215, 172)
-                        } else {
-                            theme::GOOD
-                        };
-                        theme::status_dot(ui, rect.center(), connected);
+                        theme::status_dot(ui, rect.center(), theme::palette(ui).good);
                         let device_width = (ui.available_width()
                             - if icon_only { 360. } else { 480. })
                         .clamp(70.0, 174.0);
@@ -451,33 +445,22 @@ impl Viewer {
                                 ui.close();
                             }
                             ui.separator();
-                            let profile = &mut self.profile;
-                            let mut changed = false;
-                            if !profile.read_only {
-                                changed |= ui
-                                    .checkbox(&mut profile.reverse_scroll, t("反转鼠标滚动方向"))
-                                    .changed();
+                            if !self.profile.read_only
+                                && ui
+                                    .checkbox(
+                                        &mut self.profile.reverse_scroll,
+                                        t("反转鼠标滚动方向"),
+                                    )
+                                    .changed()
+                            {
+                                *action = Some(Action::ReverseScroll(self.profile.reverse_scroll));
                             }
-                            ui.menu_button(t("控制栏外观"), |ui| {
-                                for (value, label) in [
-                                    (ViewerTheme::System, t("跟随系统")),
-                                    (ViewerTheme::Light, t("浅色")),
-                                    (ViewerTheme::Dark, t("深色")),
-                                ] {
-                                    if ui
-                                        .radio_value(&mut profile.viewer_theme, value, label)
-                                        .changed()
-                                    {
-                                        changed = true;
-                                        ui.close();
-                                    }
-                                }
-                            });
-                            if changed {
-                                *action = Some(Action::Preferences {
-                                    theme: profile.viewer_theme,
-                                    reverse_scroll: profile.reverse_scroll,
-                                });
+                            if let Some(choice) = ui
+                                .menu_button(t("外观"), theme::appearance_choices)
+                                .inner
+                                .flatten()
+                            {
+                                *action = Some(Action::Appearance(choice));
                             }
                             self.diagnostics(ui);
                         })

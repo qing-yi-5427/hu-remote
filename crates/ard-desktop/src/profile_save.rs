@@ -38,19 +38,17 @@ impl App {
         }
     }
 
-    pub(super) fn save_viewer_preferences(&mut self, ctx: &egui::Context) {
+    pub(super) fn save_scroll_preference(&mut self, ctx: &egui::Context) {
         let Some(plan) = &self.plan else { return };
         // An automatic login save owns the original draft until it returns.
-        // The plan already carries the live choices through reconnects.
+        // The plan already carries the scroll direction through reconnects.
         if self.profile_save.is_some()
             || !self.profile.matches_credential(&plan.profile)
-            || (self.profile.viewer_theme == plan.profile.viewer_theme
-                && self.profile.reverse_scroll == plan.profile.reverse_scroll)
+            || self.profile.reverse_scroll == plan.profile.reverse_scroll
         {
             return;
         }
         let before = self.profile.clone();
-        self.profile.viewer_theme = plan.profile.viewer_theme;
         self.profile.reverse_scroll = plan.profile.reverse_scroll;
         if self.preferences_have_saved_host() {
             self.record_preferences(before);
@@ -255,7 +253,7 @@ impl App {
             Ok(saved) => {
                 let warning = self.apply_profile_save(saved, current);
                 if current {
-                    self.save_viewer_preferences(ctx);
+                    self.save_scroll_preference(ctx);
                 }
                 warning
             }

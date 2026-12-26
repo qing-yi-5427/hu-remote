@@ -35,7 +35,7 @@ async function launch(query, actions = []) {
         window: {ipc: {postMessage: send}, addEventListener: (name, callback) => hostEvents.set(name, callback)},
         document: {
             createElement: element, body: element(),
-            documentElement: {classList:{contains: () => false}}, addEventListener() {},
+            documentElement: {classList:{contains: () => false}, style:{}}, addEventListener() {},
             getElementById: id => elements[id],
             querySelectorAll: () => [],
         },
@@ -47,6 +47,7 @@ async function launch(query, actions = []) {
     try {
         // Evaluate the actual ESM launcher on each fresh simulated page.
         await import(launcher.href + '?fixture=' + ++launchCount);
+        strictEqual(document.documentElement.style.colorScheme, '');
     } finally {
         delete globalThis.MutationObserver;
         delete globalThis.window;

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 mod address;
+pub mod appearance;
 mod shell;
 pub mod window_size;
 pub use address::{connect_local, is_local_name};

@@ -10,6 +10,7 @@ mod picture_buffer;
 mod settings;
 mod srtp;
 mod window_size;
+use ard_links::appearance::{self, Appearance};
 use ard_links::window_size::{FixedWindowSize, MachineKey};
 use std::io::Read;
 use std::{collections::HashMap, error::Error, net::SocketAddr, path::PathBuf, rc::Rc};
@@ -24,7 +25,26 @@ use window_size::FixedWindow;
 use wry::{WebViewBuilder, WebViewBuilderExtWindows};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+// WebView2's InPrivate profile can ignore a preferred browser theme.
+// Use the document's color-scheme for both light-dark() and form controls.
+// Removing the override restores the live Windows preference from studio.css.
+fn color_scheme(value: Appearance) -> &'static str {
+    match value {
+        Appearance::System => "",
+        Appearance::Light => "light",
+        Appearance::Dark => "dark",
+    }
+}
+
+fn update_appearance(view: &wry::WebView, value: Appearance) {
+    let scheme = color_scheme(value);
+    let _ = view.evaluate_script(&format!(
+        "document.documentElement.style.colorScheme = '{scheme}';"
+    ));
+}
+
 pub(crate) enum StudioEvent {
+    Appearance(Appearance),
     Action(String),
     DownloadResult(String, &'static str),
     HevcShared(hevc_shared::Request),
@@ -366,6 +386,14 @@ fn run(
     .join("PerchDesk")
     .join("WebView");
     let preferences = profile.with_file_name("studio-controls.json");
+    let appearance_path = profile.with_file_name(appearance::FILE);
+    let appearance_proxy = proxy.clone();
+    let appearance_watch = appearance::watch(appearance_path.clone(), move |value| {
+        let _ = appearance_proxy.send_event(StudioEvent::Appearance(value));
+    })
+    .ok();
+    let mut appearance = appearance::load(&appearance_path).unwrap_or_default();
+    let scheme = color_scheme(appearance);
     let initial = settings::load(&preferences);
     let session_page = format!("{prefix}ard.html?");
     let settings_page = format!("{prefix}start.html");
@@ -376,7 +404,7 @@ fn run(
         .is_some_and(|value| value == "1");
     let js_locale = serde_json::to_string(locale)?;
     let initial_script = format!(
-        "window.macdeskSettings = {initial}; window.perchDeskLocale = {js_locale}; window.perchDeskNativePresentation = {native_gpu}; window.perchDeskNativeWideOnly = {auto_gpu};"
+        "window.macdeskSettings = {initial}; window.perchDeskLocale = {js_locale}; window.perchDeskColorScheme = '{scheme}'; window.perchDeskNativePresentation = {native_gpu}; window.perchDeskNativeWideOnly = {auto_gpu};"
     );
     let save_title = locale.text("另存到 Windows").to_owned();
     let settings_error = locale.text("无法保存输入设置：{error}").to_owned();
@@ -477,7 +505,7 @@ fn run(
     let mut last_dpi = window.scale_factor();
     let mut maximized = window.is_maximized();
     events.run(move |event, _, flow| {
-        let _keep = (&view, &runtime, &tunnel);
+        let _keep = (&view, &runtime, &tunnel, &appearance_watch);
         *flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent {
@@ -515,6 +543,12 @@ fn run(
                     && !window.is_minimized() && !window.is_maximized()
                 {
                     *new_inner_size = fixed.at_new_dpi(window.inner_size(), previous, scale_factor);
+                }
+            }
+            Event::UserEvent(StudioEvent::Appearance(value)) => {
+                if appearance != value {
+                    appearance = value;
+                    update_appearance(&view, appearance);
                 }
             }
             Event::UserEvent(StudioEvent::DownloadResult(url, status)) => {
@@ -653,8 +687,12 @@ fn run(
                         document.documentElement.classList.toggle('deskFullscreen', {fullscreen});\
                         document.getElementById('deskFullscreenButton')?.setAttribute('aria-pressed', '{fullscreen}');"
                     ));
-                    if action == "window-state" && let Some(saved) = &mini {
-                        notify_mini_state(&view, true, saved.size.to_logical(window.scale_factor()));
+                    if action == "window-state" {
+                        // Both the setup and session pages request state on load.
+                        update_appearance(&view, appearance);
+                        if let Some(saved) = &mini {
+                            notify_mini_state(&view, true, saved.size.to_logical(window.scale_factor()));
+                        }
                     }
                 }
                 "mini" if window.fullscreen().is_none() => {

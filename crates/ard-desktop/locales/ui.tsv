@@ -4,6 +4,8 @@ zh-CN	en
 删除配置	Delete connection
 取消	Cancel
 新建连接	New connection
+新建	New
+保存	Save
 查找设备	Find devices
 保存配置	Save connection
 创建桌面快捷方式	Create desktop shortcut
@@ -142,7 +144,9 @@ Mac 发出提示音	Mac played an alert sound
 ⌘ + Control + Q    锁定屏幕	⌘ + Control + Q    Lock screen
 Mac 快捷键与文字输入	Mac shortcuts and text entry
 反转鼠标滚动方向	Reverse scrolling
-控制栏外观	Toolbar appearance
+外观	Appearance
+统一设置首页、原屏和虚拟屏的外观。	Apply this appearance to the home screen, original display and virtual displays.
+无法保存外观设置。{}	Could not save the appearance setting. {}
 跟随系统	Use system setting
 浅色	Light
 深色	Dark

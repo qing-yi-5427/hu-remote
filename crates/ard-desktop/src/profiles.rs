@@ -4,6 +4,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ard_links::appearance::{self, Appearance};
 pub use ard_links::window_size::FixedWindowSize;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Security::Credentials::{
@@ -27,15 +28,6 @@ pub enum ScreenMode {
     #[default]
     Dynamic,
     Original,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ViewerTheme {
-    #[default]
-    System,
-    Light,
-    Dark,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,7 +121,10 @@ pub struct Profile {
     pub reconnect: bool,
     pub mac_shortcuts: bool,
     pub reverse_scroll: bool,
-    pub viewer_theme: ViewerTheme,
+    // Retain pre-0.2.33 data for migration and downgrades. It is never
+    // applied when selecting a connection or saving live preferences.
+    #[serde(rename = "viewer_theme", skip_serializing_if = "Option::is_none")]
+    pub legacy_theme: Option<Appearance>,
     pub read_only: bool,
     pub virtual_display: bool,
     pub reduced_color: bool,
@@ -170,7 +165,7 @@ impl Default for Profile {
             reconnect: true,
             mac_shortcuts: true,
             reverse_scroll: false,
-            viewer_theme: ViewerTheme::System,
+            legacy_theme: None,
             read_only: false,
             virtual_display: false,
             reduced_color: false,
@@ -249,7 +244,6 @@ launcher_preferences!(
     reconnect,
     mac_shortcuts,
     reverse_scroll,
-    viewer_theme,
     read_only,
     virtual_display,
     reduced_color,
@@ -301,6 +295,36 @@ pub fn apply_preferences(
     }
     *stored = merged.clone();
     Some((merged, retire))
+}
+
+// Import the old per-host preference only once. A concurrent explicit
+// selection in another launcher always wins over this migration.
+pub fn import_legacy_appearance(
+    path: &Path,
+    profiles: &[Profile],
+) -> io::Result<Option<Appearance>> {
+    if path.try_exists()? {
+        return Ok(None);
+    }
+    let mut choices = profiles
+        .iter()
+        .filter_map(|profile| profile.legacy_theme)
+        .filter(|value| *value != Appearance::System);
+    let Some(first) = choices.next() else {
+        return Ok(None);
+    };
+    let value = if choices.all(|value| value == first) {
+        first
+    } else {
+        Appearance::System
+    };
+    match write_json(path, &value, MOVEFILE_WRITE_THROUGH) {
+        Ok(()) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            appearance::load(path).map(Some)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub fn new_id() -> String {
@@ -374,6 +398,14 @@ pub fn read_bound_password(
 }
 
 pub fn store(path: &Path, value: &(impl Serialize + ?Sized)) -> io::Result<()> {
+    write_json(
+        path,
+        value,
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+    )
+}
+
+fn write_json(path: &Path, value: &(impl Serialize + ?Sized), flags: u32) -> io::Result<()> {
     let directory = path.parent().expect("profile directory");
     fs::create_dir_all(directory)?;
     let temporary = directory.join(format!("profiles-{}.tmp", new_id()));
@@ -389,13 +421,7 @@ pub fn store(path: &Path, value: &(impl Serialize + ?Sized)) -> io::Result<()> {
         drop(file);
         let source = wide_path(&temporary);
         let destination = wide_path(path);
-        let moved = unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
+        let moved = unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) };
         if moved == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -489,19 +515,20 @@ mod resolution_tests {
     fn original_viewer_preferences_merge_independently_and_keep_legacy_defaults() {
         let before: Profile = serde_json::from_str(r#"{"name":"legacy"}"#).unwrap();
         assert!(!before.reverse_scroll);
-        assert_eq!(before.viewer_theme, ViewerTheme::System);
+        assert_eq!(before.legacy_theme, None);
         let mut saved = before.clone();
         let mut draft = before.clone();
         draft.reverse_scroll = true;
         assert!(preferences_changed(&before, &draft));
         merge_preferences(&mut saved, &before, &draft).unwrap();
         let mut other = before.clone();
-        other.viewer_theme = ViewerTheme::Dark;
+        other.legacy_theme = Some(Appearance::Dark);
+        assert!(!preferences_changed(&before, &other));
         merge_preferences(&mut saved, &before, &other).unwrap();
         let reopened: Profile =
             serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
         assert!(reopened.reverse_scroll);
-        assert_eq!(reopened.viewer_theme, ViewerTheme::Dark);
+        assert_eq!(reopened.legacy_theme, None);
         assert!(reopened.matches_credential(&before));
         let mut form = before;
         refresh_preferences(&mut form, &reopened);

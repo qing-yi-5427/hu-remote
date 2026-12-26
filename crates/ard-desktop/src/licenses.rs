@@ -4,7 +4,7 @@ use eframe::egui::{self, Align, Button, Label, Layout, RichText, ScrollArea, Tex
 use serde::Deserialize;
 
 use crate::i18n::t;
-use crate::theme::{self, APP, Glyph, MUTED, RAIL, TEXT};
+use crate::theme::{self, Glyph};
 
 #[derive(Deserialize)]
 struct Summary {
@@ -75,7 +75,7 @@ impl Page {
         egui::TopBottomPanel::top("license-commands")
             .frame(
                 egui::Frame::new()
-                    .fill(APP)
+                    .fill(ctx.style().visuals.panel_fill)
                     .inner_margin(egui::Margin::symmetric(13, 4)),
             )
             .show_separator_line(false)
@@ -149,7 +149,7 @@ fn show_overview(ctx: &egui::Context, _state: &mut ViewState) {
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
-                .fill(APP)
+                .fill(ctx.style().visuals.panel_fill)
                 .inner_margin(egui::Margin::symmetric(24, 16)),
         )
         .show(ctx, |ui| {
@@ -158,7 +158,7 @@ fn show_overview(ctx: &egui::Context, _state: &mut ViewState) {
                 .id_salt("license-overview")
                 .show(ui, |ui| {
                     ui.set_max_width(ui.available_width().min(760.0));
-                    theme::card().show(ui, |ui| {
+                    theme::card(ui).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         if overview.is_empty() {
                             theme::hint(ui, t("开源许可暂不可用。"));
@@ -185,7 +185,7 @@ fn show_overview(ctx: &egui::Context, _state: &mut ViewState) {
                                         Label::new(
                                             RichText::new(item.license.as_str())
                                                 .size(13.0)
-                                                .color(MUTED),
+                                                .color(ui.visuals().weak_text_color()),
                                         )
                                         .wrap(),
                                     );
@@ -230,11 +230,11 @@ impl Complete {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(APP)
+                    .fill(ctx.style().visuals.panel_fill)
                     .inner_margin(egui::Margin::symmetric(16, 12)),
             )
             .show(ctx, |ui| {
-                theme::card().show(ui, |ui| {
+                theme::card(ui).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
                     show_scroll_thumb(ui);
                     let Some(index) = self.selected else {
@@ -277,7 +277,9 @@ impl Complete {
                             ui.add_space(8.0);
                             ui.add(
                                 Label::new(
-                                    RichText::new(item.text.as_str()).size(13.0).color(TEXT),
+                                    RichText::new(item.text.as_str())
+                                        .size(13.0)
+                                        .color(ui.visuals().text_color()),
                                 )
                                 .wrap()
                                 .selectable(true),
@@ -300,7 +302,7 @@ impl Complete {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(RAIL)
+                    .fill(ctx.style().visuals.panel_fill)
                     .inner_margin(egui::Margin::symmetric(12, 12)),
             )
             .show(ctx, |ui| {

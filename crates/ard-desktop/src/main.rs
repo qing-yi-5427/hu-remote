@@ -29,13 +29,14 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use ard_links::Discovered;
+use ard_links::appearance::{self, Appearance};
 use ard_links::window_size::MachineKey;
 use connection::{Plan, Task, Update};
 use eframe::egui::{self, Color32, Sense, Vec2, ViewportCommand, WindowLevel, vec2};
 use i18n::{Language, t, tf};
 use profiles::{Auth, FixedWindowSize, Profile, ScreenMode, VirtualResolution};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use theme::{LINE, TitleIcon};
+use theme::TitleIcon;
 use viewer::{Action, Mode, Viewer};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use zeroize::{Zeroize, Zeroizing};
@@ -94,6 +95,7 @@ struct App {
     brand_icon: egui::TextureHandle,
     licenses: Option<licenses::Page>,
     settings: settings::Settings,
+    _appearance_watch: Option<appearance::Watch>,
     path: Option<PathBuf>,
     profiles: Vec<Profile>,
     discovered: Vec<Discovered>,
@@ -150,7 +152,17 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, icon: &egui::IconData) -> Self {
-        Self::with_startup(cc, icon, profiles::path().ok(), Startup::from_args())
+        let mut app = Self::with_startup(cc, icon, profiles::path().ok(), Startup::from_args());
+        if let Some(path) = app.appearance_path() {
+            let ctx = cc.egui_ctx.clone();
+            app._appearance_watch = appearance::watch(path, move |value| {
+                if theme::appearance(&ctx) != value {
+                    theme::set_appearance(&ctx, value);
+                }
+            })
+            .ok();
+        }
+        app
     }
 
     fn with_startup(
@@ -187,6 +199,7 @@ impl App {
             ),
             licenses: None,
             settings: settings::Settings::default(),
+            _appearance_watch: None,
             path,
             profiles: Vec::new(),
             discovered: Vec::new(),
@@ -240,8 +253,13 @@ impl App {
             #[cfg(feature = "qa")]
             qa: qa::Run::from_args(),
         };
+        if let Some(path) = app.appearance_path()
+            && let Ok(value) = appearance::load(&path)
+        {
+            theme::set_appearance(&cc.egui_ctx, value);
+        }
         if !locked {
-            app.load_profiles();
+            app.load_profiles(&cc.egui_ctx);
         }
         app
     }
@@ -260,10 +278,40 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn load_profiles(&mut self) {
+    fn appearance_path(&self) -> Option<PathBuf> {
+        self.path
+            .as_ref()
+            .map(|path| path.with_file_name(appearance::FILE))
+    }
+
+    fn choose_appearance(&mut self, ctx: &egui::Context, value: Appearance) {
+        let saved = self
+            .appearance_path()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+            .and_then(|path| profiles::store(&path, &value));
+        match saved {
+            Ok(()) => theme::set_appearance(ctx, value),
+            Err(error) => {
+                let message = tf("无法保存外观设置。{}", &[&error]);
+                if let Some(viewer) = &mut self.viewer {
+                    viewer.show_notice(ctx, message);
+                } else {
+                    self.fail(message);
+                }
+            }
+        }
+    }
+
+    fn load_profiles(&mut self, ctx: &egui::Context) {
         if let Some(path) = &self.path {
             match profiles::load(path) {
                 Ok(profiles) => {
+                    let preference = path.with_file_name(appearance::FILE);
+                    match profiles::import_legacy_appearance(&preference, &profiles) {
+                        Ok(Some(value)) => theme::set_appearance(ctx, value),
+                        Ok(None) => {}
+                        Err(error) => self.fail(tf("无法保存外观设置。{}", &[&error])),
+                    }
                     self.profiles = profiles;
                     if self
                         .launch
@@ -705,7 +753,6 @@ impl App {
             return;
         };
         window::set_resize_border(self.hwnd, false);
-        theme::set_viewer_theme(ctx, None);
         self.placement
             .leave_original(self.hwnd, self.mode.mini || self.mode.fullscreen);
         if self.mode.fullscreen {
@@ -835,16 +882,11 @@ impl App {
                 }
             }
             Action::Studio => self.launch_studio(ctx, false),
-            Action::Preferences {
-                theme,
-                reverse_scroll,
-            } => {
-                theme::set_viewer_theme(ctx, Some(theme));
-                ctx.request_repaint();
+            Action::Appearance(value) => self.choose_appearance(ctx, value),
+            Action::ReverseScroll(reverse_scroll) => {
                 if let Some(plan) = &mut self.plan {
-                    plan.profile.viewer_theme = theme;
                     plan.profile.reverse_scroll = reverse_scroll;
-                    self.save_viewer_preferences(ctx);
+                    self.save_scroll_preference(ctx);
                 }
             }
         }
@@ -957,7 +999,7 @@ impl App {
                 (Verification::UnlockApp, Ok(())) => {
                     self.locked = false;
                     self.status = None;
-                    self.load_profiles();
+                    self.load_profiles(ctx);
                 }
                 (Verification::EnableAppLock, Ok(())) => match self.set_lock(true) {
                     Ok(()) => self.inform(t("下次打开互时将要求 Windows Hello 验证。")),
@@ -1013,7 +1055,6 @@ impl App {
                         None
                     };
                     if let Some(plan) = &self.plan {
-                        theme::set_viewer_theme(ctx, Some(plan.profile.viewer_theme));
                         let mut viewer =
                             Viewer::new(info, control, plan.profile.clone(), self.hwnd);
                         #[cfg(feature = "qa")]
@@ -1208,12 +1249,7 @@ impl App {
 
 impl eframe::App for App {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        if visuals.dark_mode {
-            visuals.panel_fill
-        } else {
-            LINE
-        }
-        .to_normalized_gamma_f32()
+        visuals.panel_fill.to_normalized_gamma_f32()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1416,6 +1452,10 @@ mod launcher_tests {
         if locked {
             fs::write(directory.path().join("hello.lock"), []).unwrap();
         }
+        launcher_at(path, startup)
+    }
+
+    fn launcher_at(path: std::path::PathBuf, startup: Startup) -> (App, egui::Context) {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let icon = egui::IconData {
@@ -1447,8 +1487,77 @@ mod launcher_tests {
     }
 
     #[test]
+    fn home_appearance_works_without_profiles_and_survives_restart() {
+        use ard_links::appearance::{self, Appearance};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        let (mut app, ctx) = launcher_at(path.clone(), Startup::default());
+        assert_eq!(super::theme::appearance(&ctx), Appearance::System);
+        assert!(
+            first_screen(&mut app, &ctx)
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::Button
+                    && node.label() == Some("外观")
+                    && !node.is_disabled())
+        );
+        for value in [Appearance::Dark, Appearance::Light, Appearance::System] {
+            app.choose_appearance(&ctx, value);
+            assert_eq!(super::theme::appearance(&ctx), value);
+            let (_, reopened) = launcher_at(path.clone(), Startup::default());
+            assert_eq!(super::theme::appearance(&reopened), value);
+            assert_eq!(
+                appearance::load(&path.with_file_name(appearance::FILE)).unwrap(),
+                value
+            );
+            assert!(!path.exists());
+        }
+        app.path = None;
+        app.choose_appearance(&ctx, Appearance::Dark);
+        assert!(app.status.is_some());
+        assert_eq!(super::theme::appearance(&ctx), Appearance::System);
+    }
+
+    #[test]
+    fn migration_respects_unlock_explicit_choices_and_conflicting_profiles() {
+        use ard_links::appearance::{self, Appearance};
+        for (other, expected) in [
+            ("system", Appearance::Dark),
+            ("dark", Appearance::Dark),
+            ("light", Appearance::System),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("profiles.json");
+            let preference = directory.path().join(appearance::FILE);
+            let lock = directory.path().join("hello.lock");
+            let old = format!(
+                r#"[{{"id":"a","viewer_theme":"dark"}},{{"id":"b","viewer_theme":"{other}"}}]"#
+            );
+            fs::write(&path, &old).unwrap();
+            fs::write(&lock, []).unwrap();
+            let (mut app, ctx) = launcher_at(path.clone(), Startup::default());
+            assert!(app.locked && !preference.exists());
+            fs::remove_file(lock).unwrap();
+            app.locked = false;
+            app.load_profiles(&ctx);
+            assert_eq!(super::theme::appearance(&ctx), expected);
+            assert_eq!(appearance::load(&preference).unwrap(), expected);
+            app.choose_appearance(&ctx, Appearance::Light);
+            app.select_profile(app.profiles[0].clone());
+            app.select_profile(app.profiles[1].clone());
+            assert_eq!(super::theme::appearance(&ctx), Appearance::Light);
+            let (_, reopened) = launcher_at(path.clone(), Startup::default());
+            assert_eq!(super::theme::appearance(&reopened), Appearance::Light);
+            app.choose_appearance(&ctx, Appearance::System);
+            let (_, reopened) = launcher_at(path.clone(), Startup::default());
+            assert_eq!(super::theme::appearance(&reopened), Appearance::System);
+            assert_eq!(fs::read_to_string(path).unwrap(), old);
+        }
+    }
+
+    #[test]
     fn original_viewer_preferences_survive_reconnect_and_a_pending_login_save() {
-        use profiles::ViewerTheme;
+        use ard_links::appearance::{self, Appearance};
 
         let a = Profile {
             screen: ScreenMode::Original,
@@ -1470,15 +1579,10 @@ mod launcher_tests {
             password: app.password.clone(),
             result,
         });
-        app.viewer_action(
-            &ctx,
-            super::Action::Preferences {
-                theme: ViewerTheme::Dark,
-                reverse_scroll: true,
-            },
-        );
+        app.viewer_action(&ctx, super::Action::Appearance(Appearance::Dark));
+        app.viewer_action(&ctx, super::Action::ReverseScroll(true));
         let reconnect = &app.plan.as_ref().unwrap().profile;
-        assert_eq!(reconnect.viewer_theme, ViewerTheme::Dark);
+        assert_eq!(super::theme::appearance(&ctx), Appearance::Dark);
         assert!(reconnect.reverse_scroll);
         assert!(app.profile == a);
         tx.send(Ok(super::SavedProfile {
@@ -1490,18 +1594,16 @@ mod launcher_tests {
         .unwrap();
         app.poll_profile_save(&ctx);
         let saved = profiles::load(&path).unwrap();
-        assert_eq!(saved[0].viewer_theme, ViewerTheme::Dark);
+        assert_eq!(saved[0].legacy_theme, None);
+        let preference = path.with_file_name(appearance::FILE);
+        assert_eq!(appearance::load(&preference).unwrap(), Appearance::Dark);
         assert!(saved[0].reverse_scroll);
         assert!(saved[0].matches_credential(&a) && saved[1] == b);
-        app.viewer_action(
-            &ctx,
-            super::Action::Preferences {
-                theme: ViewerTheme::Light,
-                reverse_scroll: false,
-            },
-        );
+        app.viewer_action(&ctx, super::Action::Appearance(Appearance::Light));
+        app.viewer_action(&ctx, super::Action::ReverseScroll(false));
         let saved = profiles::load(&path).unwrap();
-        assert_eq!(saved[0].viewer_theme, ViewerTheme::Light);
+        assert_eq!(saved[0].legacy_theme, None);
+        assert_eq!(appearance::load(&preference).unwrap(), Appearance::Light);
         assert!(!saved[0].reverse_scroll);
     }
 

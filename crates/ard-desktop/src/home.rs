@@ -1,11 +1,9 @@
-use eframe::egui::{self, Align, Color32, Layout, Sense, Stroke, Ui, Vec2, vec2};
+use eframe::egui::{self, Align, Layout, Sense, Stroke, Ui, Vec2, vec2};
 use zeroize::Zeroize;
 
 use crate::i18n::{self, Language, t, tf};
 use crate::profiles::{Auth, Profile, ScreenMode, VideoCodec, VirtualResolution};
-use crate::theme::{
-    self, ACCENT, APP, DANGER, GOOD, Glyph, HOVER, LINE, MUTED, RAIL, SURFACE, TEXT,
-};
+use crate::theme::{self, Glyph, palette};
 use crate::{App, Notice, Verification};
 
 #[derive(Default)]
@@ -122,7 +120,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(APP)
+                    .fill(ctx.style().visuals.panel_fill)
                     .inner_margin(egui::Margin::symmetric(23, 10)),
             )
             .show(ctx, |ui| self.connection_form(ui, ctx, busy, connecting));
@@ -179,7 +177,7 @@ impl App {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(APP)
+                    .fill(ctx.style().visuals.panel_fill)
                     .inner_margin(egui::Margin::symmetric(13, 4)),
             )
             .show(ctx, |ui| {
@@ -201,6 +199,16 @@ impl App {
                         qa.home_language_control(&_language_control, ui.clip_rect());
                     }
                     self.choose_language(ctx, language);
+                    let appearance = theme::command_menu(
+                        ui,
+                        Glyph::Appearance,
+                        t("外观"),
+                        theme::appearance_choices,
+                    );
+                    appearance.response.on_hover_text(t("统一设置首页、原屏和虚拟屏的外观。"));
+                    if let Some(choice) = appearance.inner.flatten() {
+                        self.choose_appearance(ctx, choice);
+                    }
                     let caption = if self.lock_enabled {
                         t("已启用启动保护")
                     } else {
@@ -221,11 +229,14 @@ impl App {
                             },
                         );
                     }
+                    let compact = current == Language::English && ui.available_width() < 440.;
                     ui.with_layout(
                         Layout::left_to_right(Align::Center).with_main_wrap(true),
                         |ui| {
                             ui.add_enabled_ui(!busy, |ui| {
-                                if theme::command(ui, Glyph::Add, t("新建连接")).clicked() {
+                                if theme::command(ui, Glyph::Add, t(if compact { "新建" } else { "新建连接" }))
+                                    .on_hover_text(t("新建连接"))
+                                    .clicked() {
                                     self.select_profile(Profile::default());
                                 }
                                 if ui
@@ -239,7 +250,8 @@ impl App {
                                     self.scan(ctx);
                                 }
                                 if ui.add_enabled_ui(self.profile_save.is_none(), |ui| {
-                                    theme::command(ui, Glyph::Save, t("保存配置"))
+                                    theme::command(ui, Glyph::Save, t(if compact { "保存" } else { "保存配置" }))
+                                        .on_hover_text(t("保存配置"))
                                 }).inner.clicked() {
                                     self.save_profile();
                                 }
@@ -269,7 +281,7 @@ impl App {
                                         .add_enabled(
                                             exists && self.profile_save.is_none(),
                                             egui::Button::new(
-                                                egui::RichText::new(t("删除配置…")).color(DANGER),
+                                                egui::RichText::new(t("删除配置…")).color(palette(ui).danger),
                                             ),
                                         )
                                         .clicked()
@@ -294,12 +306,12 @@ impl App {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(RAIL)
+                    .fill(ctx.style().visuals.panel_fill)
                     .inner_margin(egui::Margin::symmetric(12, 17)),
             )
             .show(ctx, |ui| {
                 egui::TopBottomPanel::bottom("home-footer")
-                    .frame(egui::Frame::new().fill(RAIL))
+                    .frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill))
                     .show_separator_line(false)
                     .show_inside(ui, |ui| {
                         self.home_update(ui, busy);
@@ -482,8 +494,13 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.add(
-                egui::Label::new(egui::RichText::new(heading).size(25.).strong().color(TEXT))
-                    .truncate(),
+                egui::Label::new(
+                    egui::RichText::new(heading)
+                        .size(25.)
+                        .strong()
+                        .color(palette(ui).text),
+                )
+                .truncate(),
             )
             .on_hover_text(heading);
         });
@@ -506,7 +523,7 @@ impl App {
             scroll = scroll.vertical_scroll_offset(0.);
         }
         scroll.show(ui, |ui| {
-            let mut card = theme::card();
+            let mut card = theme::card(ui);
             if max_height < 400. {
                 ui.spacing_mut().item_spacing.y = 3.;
                 card = card.inner_margin(egui::Margin::symmetric(16, 8));
@@ -641,7 +658,11 @@ impl App {
                 }
                 if let Some(status) = &self.status {
                     let text = egui::RichText::new(&status.text)
-                        .color(if status.error { DANGER } else { GOOD })
+                        .color(if status.error {
+                            palette(ui).danger
+                        } else {
+                            palette(ui).good
+                        })
                         .size(13.);
                     ui.add(egui::Label::new(text).truncate())
                         .on_hover_text(&status.text);
@@ -649,7 +670,7 @@ impl App {
             });
         }
         egui::Frame::new()
-            .fill(SURFACE)
+            .fill(palette(ui).surface)
             .corner_radius(9)
             .inner_margin(egui::Margin::symmetric(14, 8))
             .show(ui, |ui| {
@@ -670,7 +691,10 @@ impl App {
                         } else {
                             tf("正在连接 {}", &[&self.label])
                         };
-                        ui.add(egui::Label::new(egui::RichText::new(text).color(MUTED)).truncate());
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(text).color(palette(ui).muted))
+                                .truncate(),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::button(ui, t("取消"), false).clicked() {
                                 action = FormAction::Cancel;
@@ -813,7 +837,7 @@ impl App {
             VirtualResolution::FixedWindow | VirtualResolution::Fixed4k
         );
         egui::Frame::new()
-            .fill(APP)
+            .fill(palette(ui).app)
             .corner_radius(6)
             .inner_margin(3)
             .show(ui, |ui| {
@@ -860,7 +884,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 let label = ui.label(
                     egui::RichText::new(t("初始画面区（物理像素）"))
-                        .color(TEXT)
+                        .color(palette(ui).text)
                         .size(13.0)
                         .strong(),
                 );
@@ -876,7 +900,11 @@ impl App {
                 underline(ui, &response);
             });
             if let Err(error) = self.fixed_window_size() {
-                ui.label(egui::RichText::new(error).size(13.0).color(DANGER));
+                ui.label(
+                    egui::RichText::new(error)
+                        .size(13.0)
+                        .color(palette(ui).danger),
+                );
             }
         }
     }
@@ -1109,12 +1137,12 @@ impl App {
 
     pub fn locked_ui(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(APP))
+            .frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill))
             .show(ctx, |_| {});
         egui::Area::new(egui::Id::new("locked"))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                theme::card().show(ui, |ui| {
+                theme::card(ui).show(ui, |ui| {
                     ui.set_width(359.0);
                     theme::heading(ui, t("互已锁定"), 26.0);
                     theme::hint(ui, t("使用 Windows Hello 验证身份，打开已保存的连接。"));
@@ -1170,17 +1198,18 @@ fn mode_tile(
     label: &str,
     description: &str,
 ) -> egui::Response {
+    let colors = palette(ui);
     let wrap = (width - 34.0).max(1.0);
     let title = ui.painter().layout(
         label.to_owned(),
         egui::FontId::proportional(14.0),
-        TEXT,
+        colors.text,
         wrap,
     );
     let body = ui.painter().layout(
         description.to_owned(),
         egui::FontId::proportional(12.0),
-        MUTED,
+        colors.muted,
         wrap,
     );
     let text_height = title.size().y + 3.0 + body.size().y;
@@ -1190,11 +1219,11 @@ fn mode_tile(
         egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, active, label)
     });
     let fill = if active {
-        SURFACE
+        colors.surface
     } else if response.hovered() {
-        HOVER
+        colors.hover
     } else {
-        APP
+        colors.app
     };
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 4, fill);
@@ -1202,7 +1231,14 @@ fn mode_tile(
         painter.rect_stroke(
             rect,
             4,
-            Stroke::new(1.0_f32, if response.has_focus() { ACCENT } else { LINE }),
+            Stroke::new(
+                1.0_f32,
+                if response.has_focus() {
+                    colors.accent
+                } else {
+                    colors.line
+                },
+            ),
             egui::StrokeKind::Inside,
         );
     }
@@ -1211,15 +1247,15 @@ fn mode_tile(
     painter.circle_stroke(
         radio,
         4.5,
-        Stroke::new(1.0_f32, if active { ACCENT } else { MUTED }),
+        Stroke::new(1.0_f32, if active { colors.accent } else { colors.muted }),
     );
     if active {
-        painter.circle_filled(radio, 2.5, ACCENT);
+        painter.circle_filled(radio, 2.5, colors.accent);
     }
     let origin = egui::pos2(rect.min.x + 27.0, text_top);
     let body_offset = title.size().y + 3.0;
-    painter.galley(origin, title, TEXT);
-    painter.galley(origin + vec2(0.0, body_offset), body, MUTED);
+    painter.galley(origin, title, colors.text);
+    painter.galley(origin + vec2(0.0, body_offset), body, colors.muted);
     response
 }
 
@@ -1230,6 +1266,7 @@ fn device_row(
     selected: bool,
     enabled: bool,
 ) -> egui::Response {
+    let colors = palette(ui);
     let height = if address.is_empty() { 38.0 } else { 48.0 };
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), height),
@@ -1243,24 +1280,28 @@ fn device_row(
         egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, name)
     });
     if selected || response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, 5, HOVER);
+        ui.painter().rect_filled(rect, 5, colors.hover);
     }
     if selected {
         let mark =
             egui::Rect::from_center_size(rect.left_center() + vec2(2.0, 0.0), vec2(3.0, 17.0));
-        ui.painter().rect_filled(mark, 2, ACCENT);
+        ui.painter().rect_filled(mark, 2, colors.accent);
     }
     theme::draw_glyph(
         ui,
         Glyph::Monitor,
         rect.left_center() + vec2(22.0, 0.0),
-        if selected { ACCENT } else { MUTED },
+        if selected {
+            colors.accent
+        } else {
+            colors.muted
+        },
     );
     let painter = ui.painter().with_clip_rect(rect.shrink(5.0));
     let fit = |s: &str, sz: f32| {
         let fits = |text: String| {
             painter
-                .layout_no_wrap(text, egui::FontId::proportional(sz), TEXT)
+                .layout_no_wrap(text, egui::FontId::proportional(sz), colors.text)
                 .size()
                 .x
                 <= rect.width() - 46.
@@ -1293,7 +1334,7 @@ fn device_row(
         egui::Align2::LEFT_CENTER,
         fit(name, 14.),
         egui::FontId::proportional(14.0),
-        TEXT,
+        colors.text,
     );
     if !address.is_empty() {
         painter.text(
@@ -1301,7 +1342,7 @@ fn device_row(
             egui::Align2::LEFT_CENTER,
             fit(address, 12.),
             egui::FontId::proportional(12.0),
-            MUTED,
+            colors.muted,
         );
     }
     if address.is_empty() {
@@ -1312,12 +1353,22 @@ fn device_row(
 }
 
 fn section(ui: &mut Ui, text: &str) {
-    ui.label(egui::RichText::new(text).size(13.0).strong().color(MUTED));
+    ui.label(
+        egui::RichText::new(text)
+            .size(13.0)
+            .strong()
+            .color(palette(ui).muted),
+    );
 }
 
 fn field_label(ui: &mut Ui, name: &str) -> egui::Id {
-    ui.label(egui::RichText::new(name).color(TEXT).size(13.0).strong())
-        .id
+    ui.label(
+        egui::RichText::new(name)
+            .color(palette(ui).text)
+            .size(13.0)
+            .strong(),
+    )
+    .id
 }
 
 fn field(ui: &mut Ui, label: egui::Id, value: &mut String, hint: &str, max: usize) {
@@ -1325,7 +1376,7 @@ fn field(ui: &mut Ui, label: egui::Id, value: &mut String, hint: &str, max: usiz
         .add_sized(
             [ui.available_width(), 34.0],
             egui::TextEdit::singleline(value)
-                .hint_text(egui::RichText::new(hint).color(MUTED))
+                .hint_text(egui::RichText::new(hint).color(palette(ui).muted))
                 .char_limit(max)
                 .margin(egui::Margin::symmetric(10, 6)),
         )
@@ -1336,9 +1387,9 @@ fn field(ui: &mut Ui, label: egui::Id, value: &mut String, hint: &str, max: usiz
 fn underline(ui: &Ui, response: &egui::Response) {
     let line = response.rect.shrink2(vec2(3.5, 0.8));
     let stroke = if response.has_focus() {
-        Stroke::new(2.0_f32, ACCENT)
+        Stroke::new(2.0_f32, palette(ui).accent)
     } else {
-        Stroke::new(1.0_f32, Color32::from_gray(172))
+        Stroke::new(1.0_f32, palette(ui).underline)
     };
     ui.painter()
         .line_segment([line.left_bottom(), line.right_bottom()], stroke);
@@ -1356,7 +1407,7 @@ fn password_field(ui: &mut Ui, label: egui::Id, password: &mut String, visible: 
             .add_sized(
                 [width, 34.0],
                 egui::TextEdit::singleline(password)
-                    .hint_text(egui::RichText::new(t("输入密码")).color(MUTED))
+                    .hint_text(egui::RichText::new(t("输入密码")).color(palette(ui).muted))
                     .margin(egui::Margin::symmetric(10, 6))
                     .password(!*visible)
                     .char_limit(512),
@@ -1412,11 +1463,16 @@ fn row(
 }
 
 fn show_notice(ui: &mut Ui, notice: &Notice) {
-    let accent = if notice.error { DANGER } else { GOOD };
-    let pale = if notice.error {
-        Color32::from_rgb(253, 239, 240)
+    let colors = palette(ui);
+    let accent = if notice.error {
+        colors.danger
     } else {
-        Color32::from_rgb(231, 246, 240)
+        colors.good
+    };
+    let pale = if notice.error {
+        colors.danger_bg
+    } else {
+        colors.good_bg
     };
     egui::Frame::new()
         .fill(pale)
