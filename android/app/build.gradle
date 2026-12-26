@@ -1,0 +1,105 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+// Windows inherits this version from Cargo's workspace.package. Read it even
+// for Android Studio builds that do not go through the PowerShell entry point.
+def manifestText = providers.fileContents(rootProject.layout.projectDirectory.file('../Cargo.toml')).asText.get()
+def packageSection = manifestText.split(/(?m)^\[/).find { it.startsWith('workspace.package]') }
+def versionLine = (packageSection ?: '') =~ /(?m)^\s*version\s*=\s*"((?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2}))"\s*(?:#.*)?$/
+if (!versionLine.find()) throw new GradleException('Expected a numeric workspace.package.version in Cargo.toml')
+def huVersion = versionLine.group(1)
+def parts = huVersion.tokenize('.').collect { it.toLong() }
+def huCode = parts[0] * 1000000L + parts[1] * 1000L + parts[2]
+if (huCode < 1 || huCode > 2100000000L) throw new GradleException('Android versionCode out of range')
+
+def viewer = tasks.register('bundleViewer', Sync) {
+    from('../../vendor/viewer') {
+        exclude '**/sources/**', 'ard/tests/**', 'tools/**', 'noVNC/docs/**', 'start.html', 'studio.js', 'studio.css', 'licenses/**'
+    }
+    from('../viewer')
+    into layout.buildDirectory.dir('generated/viewer')
+    // Keep Android's script policy free of inline code. Reuse the shared
+    // session state machine verbatim, with a separate platform entry point.
+    doLast {
+        def page = new File(destinationDir, 'ard.html')
+        def html = page.getText('UTF-8')
+        def script = html =~ /(?s)<script type="module">(.+?)<\/script>/
+        assert script.count == 1
+        new File(destinationDir, 'viewer.js').setText(script[0][1], 'UTF-8')
+        page.setText(script.replaceFirst('<script type="module" src="viewer.js"></script>')
+            .replace('<script type="module" src="studio.js"></script>', '<script src="bootstrap.js"></script>')
+            .replace('href="studio.css"', 'href="android.css"'), 'UTF-8')
+    }
+}
+
+android {
+    namespace 'top.qyvega.hu'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'top.qyvega.hu'
+        minSdk 30
+        targetSdk 35
+        versionCode huCode.toInteger()
+        versionName huVersion
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+    buildFeatures { buildConfig true }
+    sourceSets {
+        main.assets.srcDir layout.buildDirectory.dir('generated/viewer')
+        main.jniLibs.srcDir layout.buildDirectory.dir('generated/relayJni')
+        debug.assets.srcDir '../tests/media'
+        debug.assets.srcDir layout.buildDirectory.dir('generated/mediaFixtures')
+    }
+    buildTypes {
+        debug { applicationIdSuffix '.debug' }
+        preview {
+            applicationIdSuffix '.preview'
+            signingConfig signingConfigs.debug
+            debuggable false
+            matchingFallbacks = ['release']
+        }
+        release {
+            if (System.getenv('HU_SIGN_FILE')) {
+                signingConfig signingConfigs.create('localRelease') {
+                    storeFile file(System.getenv('HU_SIGN_FILE'))
+                    storePassword System.getenv('HU_SIGN_PASSWORD')
+                    keyAlias System.getenv('HU_SIGN_ALIAS')
+                    keyPassword System.getenv('HU_KEY_PASSWORD') ?: System.getenv('HU_SIGN_PASSWORD')
+                }
+            }
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    packaging {
+        resources.excludes += ['META-INF/versions/**','META-INF/*.SF','META-INF/*.DSA','META-INF/*.RSA','META-INF/DEPENDENCIES']
+    }
+}
+
+tasks.named('preBuild').configure { dependsOn viewer }
+tasks.register('noticeInputs') {
+    doLast {
+        def artifacts = configurations.releaseRuntimeClasspath.resolvedConfiguration.resolvedArtifacts
+        def tsv = layout.buildDirectory.file('generated/notices/maven.tsv').get().asFile
+        tsv.parentFile.mkdirs()
+        tsv.setText(artifacts.collect { artifact ->
+            def id = artifact.moduleVersion.id
+            [id.group,id.name,id.version,artifact.file.absolutePath].join('\t')
+        }.sort().join('\n') + '\n','UTF-8')
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core:1.13.1'
+    implementation 'androidx.webkit:webkit:1.11.0'
+    implementation 'com.github.mwiede:jsch:2.28.9'
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.84'
+    testImplementation 'junit:junit:4.13.2'
+    androidTestImplementation 'androidx.test:runner:1.5.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+}

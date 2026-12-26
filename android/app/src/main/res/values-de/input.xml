@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hu_shortcut_service">Hu · Tastenkürzel für externe Tastaturen</string>
+    <string name="hu_shortcut_service_description">Wenn diese Option in Hu aktiviert ist, können Sie Tastenkürzel wie ⌘Tab und ⌘Leertaste an Ihren Mac senden. Hu fordert die Tastenfilterung nur an, wenn Sie den Mac im Vordergrund steuern und der entfernte Schreibtisch den Fokus hat. Hu liest keine Bildschirminhalte und protokolliert keine Tasteneingaben. Deaktivieren Sie den Dienst hier, um die Filterung zu beenden.</string>
+</resources>

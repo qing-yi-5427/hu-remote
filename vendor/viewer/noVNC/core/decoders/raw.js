@@ -10,6 +10,9 @@
 export default class RawDecoder {
     constructor() {
         this._lines = 0;
+        // A viewer may coalesce scanlines to limit canvas uploads. Zero
+        // preserves the original one-line-at-a-time behaviour.
+        this.maxBlitPixels = 0;
     }
 
     decodeRect(x, y, width, height, sock, display, depth) {
@@ -23,35 +26,40 @@ export default class RawDecoder {
 
         const pixelSize = depth == 8 ? 1 : 4;
         const bytesPerLine = width * pixelSize;
+        const maxRows = Math.max(1, Math.floor(this.maxBlitPixels / width));
 
         while (this._lines > 0) {
-            if (sock.rQwait("RAW", bytesPerLine)) {
+            // Wait for a bounded stripe. A queue view must never survive
+            // a return to the event loop (the receive buffer may move).
+            const rows = Math.min(this._lines, maxRows);
+            if (sock.rQwait("RAW", rows * bytesPerLine)) {
                 return false;
             }
 
             const curY = y + (height - this._lines);
 
-            let data = sock.rQshiftBytes(bytesPerLine, false);
+            const pixels = rows * width;
+            let data = sock.rQshiftBytes(rows * bytesPerLine, false);
 
             // Convert data if needed
             if (depth == 8) {
-                const newdata = new Uint8Array(width * 4);
-                for (let i = 0; i < width; i++) {
+                const newdata = new Uint8Array(pixels * 4);
+                for (let i = 0; i < pixels; i++) {
                     newdata[i * 4 + 0] = ((data[i] >> 0) & 0x3) * 255 / 3;
                     newdata[i * 4 + 1] = ((data[i] >> 2) & 0x3) * 255 / 3;
                     newdata[i * 4 + 2] = ((data[i] >> 4) & 0x3) * 255 / 3;
                     newdata[i * 4 + 3] = 255;
                 }
                 data = newdata;
+            } else {
+                // Make sure the image is fully opaque
+                for (let i = 0; i < pixels; i++) {
+                    data[i * 4 + 3] = 255;
+                }
             }
 
-            // Max sure the image is fully opaque
-            for (let i = 0; i < width; i++) {
-                data[i * 4 + 3] = 255;
-            }
-
-            display.blitImage(x, curY, width, 1, data, 0);
-            this._lines--;
+            display.blitImage(x, curY, width, rows, data, 0);
+            this._lines -= rows;
         }
 
         return true;

@@ -638,7 +638,11 @@ export class HpSession {
 
     _retryPresentation(reason, detail) {
         if (reason !== 'presentation' || this.stats.presentationFallback) return false;
-        if (this._videoCodecs[0] === 'h264' && this._prepareAvc && this._requestedStripes === 4) {
+        if (this._videoCodecs[0] === 'h264' && globalThis.window?.HuMedia) {
+            // Android disables its failed MediaCodec path for this target.
+            // Keep the same desktop geometry on the WebCodecs recovery.
+            this.stats.presentationFallback = {from:'MediaCodec', to:'WebCodecs', detail};
+        } else if (this._videoCodecs[0] === 'h264' && this._prepareAvc && this._requestedStripes === 4) {
             // One native failure disables only this session's AVC presenter.
             // Keep the same full-resolution four-stripe offer for WebCodecs.
             this._prepareAvc = null;
@@ -1280,6 +1284,7 @@ export class HpSession {
             resyncDrops:a?.skipped, waitingForIdr:s?.waitingForIdr, submitted:s?.submitted,
             decoded:s?.decoded, dropped:s?.dropped, commits:s?.commits,
         };
+        if (globalThis.window?.Hu) counters.referenceOnly = s?.referenceOnly;
         const interval = {ms:Math.round(now - this._sampleAt), buffered:this._assembler?.diag.buffered,
             backlog:this._sink?.backlog || 0, awaitingIdr:!!this._sink?.awaitingAvcIdr};
         for (const [key, total] of Object.entries(counters)) {

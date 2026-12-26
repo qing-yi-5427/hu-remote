@@ -6,7 +6,9 @@
 !/Cargo.toml
 !/Cargo.lock
 !/README.md
+!/WINDOWS.md
 !/update.json
+!/build.ps1
 !/crates/
 !/vendor/
 /vendor/viewer/ard/tests/*
@@ -14,6 +16,7 @@
 !/tools/
 /tools/*
 !/tools/package.py
+!/tools/native_build.py
 !/tools/generate_license_catalog.py
 !/qa/
 /qa/*
@@ -29,3 +32,17 @@ target/
 *.pdb
 !/qa/hp_input_breakdown.py
 !/qa/test_hp_input_breakdown.py
+
+!/android/
+/android/**/build/
+/android/.gradle/
+/android/.kotlin/
+/android/local.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.dpapi
+**/key.properties
+/android/.qa/
+/android/relay/target/

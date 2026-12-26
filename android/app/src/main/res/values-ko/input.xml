@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hu_shortcut_service">互 · 외장 키보드 단축키</string>
+    <string name="hu_shortcut_service_description">互에서 이 기능을 켜면 외장 키보드의 ⌘Tab, ⌘스페이스 등의 단축키를 Mac으로 보낼 수 있습니다. 앱이 전면에 있고 제어 중인 원격 화면에 초점이 있을 때만 키 필터링을 요청합니다. 화면 내용을 읽거나 키 입력을 기록하지 않습니다. 여기서 서비스를 끄면 필터링이 중지됩니다.</string>
+</resources>

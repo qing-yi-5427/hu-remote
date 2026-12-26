@@ -1,0 +1,28 @@
+<resources>
+    <string name="app_name" translatable="false">互</string>
+    <style name="AppTheme" parent="android:style/Theme.Light.NoTitleBar">
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">always</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#0068DD</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowBackground">#F4F7FC</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+    <style name="DarkTheme" parent="android:style/Theme.NoTitleBar">
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">always</item>
+        <item name="android:colorAccent">#8CBEFF</item>
+        <item name="android:windowBackground">#11151B</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

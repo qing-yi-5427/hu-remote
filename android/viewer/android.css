@@ -1,0 +1,10 @@
+html,body { margin:0; padding:0; overflow:hidden; color-scheme:dark; background:#11151c; }
+#noVNC_container { position:absolute!important; inset:0!important; width:100%!important; height:100%!important; background:transparent!important; }
+#noVNC_container, #noVNC_container * { touch-action:none; }
+#noVNC_control_bar_anchor, #noVNC_control_bar_hint, #noVNC_connect_dlg, #noVNC_credentials_dlg,
+#noVNC_status, #noVNC_fallback_error, #noVNC_transition { display:none!important; }
+#noVNC_container.mirraAwaitingEncryption, .deskPreparingVirtual #noVNC_container { visibility:hidden; }
+.noVNC_panel { max-height:95vh; overflow-y:auto; }
+.noVNC_panel, .noVNC_panel input { font:16px sans-serif; }
+.noVNC_panel input[type=button], .noVNC_panel button { min-height:44px; }
+.huNativeVideo, .huNativeVideo body { background:transparent!important; }

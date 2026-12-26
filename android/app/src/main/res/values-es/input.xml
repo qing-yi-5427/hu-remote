@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hu_shortcut_service">Hu · Atajos del teclado externo</string>
+    <string name="hu_shortcut_service_description">Activa esta opción en Hu para enviar al Mac atajos del teclado físico como ⌘Tab y ⌘Espacio. Hu solo solicita filtrar teclas cuando el escritorio remoto tiene el foco y controlas el Mac en primer plano. No lee el contenido de la pantalla ni registra las pulsaciones. Desactiva este servicio aquí para detener el filtrado.</string>
+</resources>

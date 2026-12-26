@@ -1,0 +1,631 @@
+package top.qyvega.hu
+
+import android.app.PictureInPictureParams
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Rational
+import android.view.*
+import android.widget.*
+import org.json.JSONArray
+import org.json.JSONObject
+import top.qyvega.hu.input.RemoteWebView
+import java.util.UUID
+import kotlin.math.abs
+
+internal class RemoteSession(
+    a: MainActivity,
+    val profile: Profile,
+    private val login: Login,
+    private val resolved: String?
+) : Design(a) {
+    val id = UUID.randomUUID().toString()
+    private var relay: Relay?=null
+    private var ssh: Tunnel?=null
+    private var viewer: Viewer?=null
+    private val handler=Handler(Looper.getMainLooper())
+    val web: RemoteWebView? get()=viewer?.web
+    var exchange=Exchange(a,this)
+        private set
+    var route=profile
+        private set
+    private var wakeSent=false
+    private var canReopenTunnel=false
+    var ready=false
+        private set
+    var observing=profile.observe
+        private set
+    @Volatile private var ended=false
+    private var captureTipShown=false
+    private var authenticated=false
+    private var muted=false
+    private var displays=JSONArray()
+    private var authFailed=false
+    private var hostError=false
+    private var stats=JSONObject()
+    private var showStats: TextView?=null
+    private val frame=FrameLayout(a).apply { setBackgroundColor(Color.BLACK) }
+    private val screen=FrameLayout(a)
+    private val focusListener=ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+        if (focused && !ended) exchange.onFocus()
+    }
+    private val loading=column().apply { gravity=Gravity.CENTER; glass(dark,26,.91f); pad(24) }
+    private val label=text(t("正在连接"),17,ink,true).apply { gravity=Gravity.CENTER }
+    private val dock=row()
+    private val shelf=HorizontalScrollView(a)
+    private var compactIme=false
+    private var compactExpanded=false
+    private val compactKeys=icon("cmd",t("快捷键"),0xc9202531.toInt(),Color.WHITE,19) {
+        compactExpanded=!compactExpanded
+        if (!compactExpanded) clearModifiers()
+        frame.rootWindowInsets?.let(::insets)
+    }.apply { isFocusable=false }
+    private var expanded=false
+    private var imeHeight=0
+    private val held=mutableMapOf<String,TextView>()
+    private val timeout=Runnable { fail(t("连接超时")) }
+    private val backgroundEnd=Runnable { end() }
+    private val diagnostics=object : Runnable {
+        override fun run() {
+            if (ended) return
+            if (ready && a.foreground) command("stats")
+            handler.postDelayed(this,1000)
+        }
+    }
+
+    fun start(testPage: String?) {
+        a.root.removeAllViews()
+        a.root.setBackgroundColor(Color.BLACK)
+        a.root.addView(frame,MATCH,MATCH)
+        frame.addView(screen,MATCH,MATCH)
+        screen.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
+        loading.add(ImageView(a).apply { setImageResource(R.drawable.hu) },d(54),d(54))
+        loading.add(label,gap=12)
+        loading.add(hint(profile.title).apply { gravity=Gravity.CENTER; maxLines=2 },gap=6)
+        loading.add(button(t("取消")) { end() },gap=19)
+        frame.addView(loading, FrameLayout.LayoutParams(minOf(d(342),a.windowManager.currentWindowMetrics.bounds.width()-d(30)),WRAP,Gravity.CENTER))
+        frame.addView(dock,FrameLayout.LayoutParams(WRAP,WRAP,Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        frame.addView(shelf,FrameLayout.LayoutParams(WRAP,WRAP,Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM))
+        frame.addView(compactKeys,FrameLayout.LayoutParams(d(44),d(44),Gravity.TOP or Gravity.START))
+        compactKeys.show(false)
+        shelf.visibility=View.GONE
+        dock.visibility=View.GONE
+        if (testPage!=null && BuildConfig.DEBUG) loading.show(false)
+        dial(testPage)
+    }
+
+    private fun dial(testPage: String?) {
+        val target=route
+        val wakeAddress=target.wake.takeUnless { wakeSent }.orEmpty()
+        wakeSent=true
+        handler.removeCallbacks(timeout)
+        handler.postDelayed(timeout,if (profile.auth=="account") 55000 else 135000)
+        a.io.execute {
+            var tunnel: Tunnel?=null
+            try {
+                if (wakeAddress.isNotEmpty()) {
+                    if (ended) return@execute
+                    runCatching { wake(wakeAddress) }
+                    Thread.sleep(1350)
+                }
+                if (ended) return@execute
+                if (target.ssh) tunnel=Tunnel.open(a,target,login)
+                if (ended) { tunnel?.close(); return@execute }
+                val connection=Relay.start(a,target.host,target.port,target.fallback.ifEmpty { null },
+                    target.fallbackPort,tunnel?.port,resolved,allowSshFallback=target.canFallbackToSsh)
+                a.runOnUiThread {
+                    if (ended) { connection.close(); tunnel?.close(); return@runOnUiThread }
+                    relay=connection
+                    ssh=tunnel
+                    runCatching {
+                        viewer=Viewer(a,this,screen,connection.baseUrl,testPage)
+                        web?.apply {
+                            onInputReset={ clearModifiers() }
+                            onToolbarConsumed={ clearModifiers() }
+                            onCaptureChanged={ captured ->
+                                if (captured && !captureTipShown && a.canInteract) {
+                                    captureTipShown=true
+                                    a.notice(t("按 Esc 释放鼠标"))
+                                }
+                            }
+                            onKeyboardVisibility={ if (!it) clearModifiers() }
+                        }
+                        if (testPage!=null) handler.removeCallbacks(timeout)
+                    }.onFailure {
+                        if (BuildConfig.DEBUG) android.util.Log.w("HuViewer","Viewer creation "+it.javaClass.simpleName)
+                        fail(t("请更新 Android 系统 WebView"))
+                    }
+                }
+            } catch (e: Throwable) {
+                tunnel?.close()
+                a.runOnUiThread {
+                    if (ended) return@runOnUiThread
+                    when (e) {
+                        is UnknownKey -> {
+                            handler.removeCallbacks(timeout)
+                            val fingerprint=e.fingerprint
+                            panel(t("核对 SSH 主机指纹")) {
+                                body.add(text(profile.tunnelHost+"\n\n"+fingerprint).apply { setTextIsSelectable(true); pad(6,12) })
+                                actions.add(button(t("取消")) { close(); end() },0,WRAP,1f)
+                                done(t("信任并连接")) {
+                                    close()
+                                    if (runCatching { Tunnel.trust(a,profile,fingerprint) }.isSuccess) dial(testPage)
+                                    else fail(t("无法保存设备"))
+                                }
+                            }.dialog.setOnCancelListener { end() }
+                        }
+                        is ChangedKey -> fail(t("SSH 主机指纹已更改，连接已阻止"))
+                        else -> fail(t(if (target.ssh) "无法建立 SSH 隧道" else "无法建立连接"))
+                    }
+                }
+            }
+        }
+    }
+
+    fun command(name: String, data: JSONObject = JSONObject()) { viewer?.command(name,data) }
+
+    // Never change a credential's saved destination. A direct route may fall
+    // back only if the native connector never established any TCP connection.
+    // A previously working SSH route can only reopen another verified tunnel.
+    private fun retryTunnel(): Boolean {
+        if (authFailed || hostError || ended) return false
+        val fallback=route.canFallbackToSsh && !authenticated && relay?.claimSshFallback()==true
+        val reopen=route.ssh && canReopenTunnel && ssh?.isConnected==false && a.prefs.flag("reconnect",true)
+        if (!fallback && !reopen) return false
+        canReopenTunnel=false
+        suspendInput()
+        authenticated=false
+        handler.removeCallbacks(diagnostics)
+        a.dialogs.toList().forEach { it.dismiss() }
+        viewer?.close()
+        viewer=null
+        exchange.close()
+        exchange=Exchange(a,this)
+        val previousRelay=relay
+        val previousTunnel=ssh
+        relay=null
+        ssh=null
+        a.io.execute { previousRelay?.close(); previousTunnel?.close() }
+        displays=JSONArray()
+        route=profile.forTunnel()
+        label.text=t(if (fallback) "正在通过 SSH 连接" else "正在重连")
+        dial(null)
+        return true
+    }
+
+    fun event(kind: String,data: JSONObject) {
+        if (ended) return
+        val value=data.optString("value")
+        when (kind) {
+            "loaded" -> label.text=t("正在连接")
+            "status" -> when(data.optString("event")) {
+                "signin" -> if (profile.auth=="account" && !authFailed) {
+                    label.text=t("正在验证账户")
+                    command("login",JSONObject().put("user",profile.user).put("password",login.password))
+                }
+                "login-confirmed" -> {
+                    authenticated=true
+                    if (profile.remember || a.vault.profiles().any { it.id==profile.id })
+                        runCatching { a.vault.save(profile,login) }.onFailure { a.notice(t("无法保存设备")) }
+                }
+                "virtual-display-requested" -> label.text=t("正在创建虚拟屏")
+                "mirraWin:ready" -> connected()
+                "mirraWin:ended" -> suspendInput()
+                "virtual-display-ended" -> end()
+            }
+            "authError" -> authFailed=true
+            "hostError" -> hostError=true
+            "state" -> when (value) {
+                "connecting" -> label.text=t("正在连接")
+                "reconnecting","disconnected" -> {
+                    val source=viewer
+                    if (value=="reconnecting") {
+                        suspendInput()
+                        label.text=t("正在重连")
+                        handler.removeCallbacks(timeout)
+                        handler.postDelayed(timeout,65000)
+                    }
+                    handler.post {
+                        if (ended || source!==viewer || retryTunnel()) return@post
+                        if (value=="disconnected") fail(t(when {
+                            hostError -> "设备身份校验失败，请核对地址和密钥"
+                            authFailed -> "登录失败，请检查账户、密码或共享权限"
+                            else -> "连接已断开，请检查网络和屏幕共享设置"
+                        }))
+                    }
+                }
+            }
+            "consent" -> if (value=="waiting") label.text=t("等待 Mac 允许")
+            "keyboard" -> if (ready && !observing) web?.setKeyboard(data.optBoolean("show"),true)
+            "displays" -> displays=data.optJSONArray("items") ?: JSONArray()
+            "stats" -> {
+                stats=data
+                a.support.saveStats(stats)
+                showStats?.text=statsText()
+            }
+            "scriptError" -> if (!ready && !ended) label.text=t("正在检查查看器")
+            else -> exchange.message(kind,data)
+        }
+    }
+
+    private fun suspendInput() {
+        ready=false
+        updatePip()
+        web?.remoteInput=false
+        dock.show(false)
+        shelf.show(false)
+        compactKeys.show(false)
+        compactIme=false
+        compactExpanded=false
+        loading.show(true)
+    }
+
+    private fun connected() {
+        if (ready || ended) return
+        canReopenTunnel=route.ssh
+        handler.removeCallbacks(timeout)
+        ready=true
+        updatePip()
+        loading.show(false)
+        web?.inputForeground=a.canInteract
+        web?.remoteInput=!observing
+        web?.requestFocus()
+        exchange.start()
+        buildDock()
+        buildShelf()
+        frame.requestApplyInsets()
+        command("audio",JSONObject().put("muted",muted))
+        handler.removeCallbacks(diagnostics)
+        handler.post(diagnostics)
+        runCatching { SessionService.start(a,this) }.onFailure { a.notice(t("后台连接不可用")) }
+        if (a.foreground && !BuildConfig.DEBUG) a.notifyPermission()
+    }
+
+    private fun buildDock() {
+        dock.removeAllViews()
+        dock.show(ready && !a.isInPictureInPictureMode && !compactIme)
+        dock.background=shaped(0xc9202531.toInt(),d(32),0x4fffffff)
+        dock.pad(4,3)
+        fun tool(name:String,title:String,tint:Int=Color.WHITE,action:()->Unit): View {
+            val b=icon(name,t(title),0,tint,19,action).apply { isFocusable=false }
+            dock.add(b,d(41),d(39))
+            return b
+        }
+        val handle=tool(when { expanded -> "close"; observing -> "eye"; else -> "menu" },"会话工具") {
+            expanded=!expanded
+            buildDock()
+        }
+        var downX=0f; var downY=0f; var startX=0f; var startY=0f; var moving=false
+        handle.setOnTouchListener { view,e ->
+            when(e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX=e.rawX; downY=e.rawY; startX=dock.translationX; startY=dock.translationY
+                    moving=false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val x=e.rawX-downX; val y=e.rawY-downY
+                    if (abs(x)+abs(y)>d(6)) moving=true
+                    if (moving) { dock.translationX=startX+x; dock.translationY=startY+y; clampDock() }
+                }
+                MotionEvent.ACTION_UP -> if (!moving) view.performClick()
+            }
+            true
+        }
+        if (expanded) {
+            if (!observing) {
+                tool("keyboard","软键盘") { web?.toggleKeyboard() }
+                tool("cmd","快捷键") { shortcuts() }
+                if (a.resources.configuration.screenWidthDp>=490) {
+                    tool("mouse","锁定鼠标") { web?.toggleCapture() }
+                    tool("clip","剪贴板") { exchange.clipboard() }
+                    tool("file","文件传输") { exchange.files() }
+                }
+            }
+            tool(if (muted) "mute" else "audio","声音") { mute() }
+            tool("more","更多") { menu() }
+            tool("power","断开连接",color("FF958D")) { confirmEnd() }
+        }
+        dock.post { clampDock() }
+    }
+
+    private fun clampDock() {
+        dock.translationX=dock.translationX.coerceIn(-dock.left.toFloat(),maxOf(-dock.left,frame.width-dock.right).toFloat())
+        dock.translationY=dock.translationY.coerceIn(0f,maxOf(0,frame.height-dock.bottom-imeHeight).toFloat())
+    }
+
+    private fun buildShelf() {
+        shelf.removeAllViews()
+        held.clear()
+        val line=row().apply { pad(5,3); background=shaped(0xe5262a33.toInt(),d(21)) }
+        for ((label,value) in listOf("Esc" to "Esc","⌃" to "Ctrl","⌥" to "Opt","⇧" to "Shift","⌘" to "Cmd",
+            "⇥" to "Tab","←" to "Left","↓" to "Down","↑" to "Up","→" to "Right","⌫" to "Backspace","⌨" to "Keyboard")) {
+            val key=text(label,17,Color.WHITE,true).apply {
+                gravity=Gravity.CENTER; background=target(0x18ffffff,12)
+                contentDescription=value
+                setOnClickListener {
+                    when (value) {
+                        "Cmd","Opt","Shift","Ctrl" -> {
+                            val on=value !in held
+                            web?.modifier(value,on)
+                            if (on) held[value]=this else held.remove(value)
+                            background=target(if (on) blue else 0x18ffffff,12)
+                        }
+                        "Keyboard" -> web?.setKeyboard(false)
+                        else -> { web?.shortcut(value); clearModifiers() }
+                    }
+                }
+                isFocusable=false
+            }
+            line.add(key,d(46),d(40),gap=4)
+        }
+        shelf.addView(line)
+        shelf.isHorizontalScrollBarEnabled=false
+    }
+
+    private fun clearModifiers() {
+        val keys=held.toMap()
+        held.clear()
+        for ((label,key) in keys) {
+            web?.modifier(label,false)
+            key.background=target(0x18ffffff,12)
+        }
+    }
+
+    fun insets(ins: WindowInsets) {
+        val bar=ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+        imeHeight=ins.getInsets(WindowInsets.Type.ime()).bottom
+        val show=imeHeight>0 && ready && !observing && !a.isInPictureInPictureMode
+        // Landscape keyboards can leave less than 100dp of desktop. Keep its center
+        // clear until the user asks for the modifier row.
+        compactIme=show && a.windowManager.currentWindowMetrics.bounds.height()-imeHeight-bar.top<d(190)
+        if (!compactIme) compactExpanded=false
+        val rowVisible=show && (!compactIme || compactExpanded)
+        dock.show(ready && !a.isInPictureInPictureMode && !compactIme)
+        compactKeys.show(compactIme)
+        compactKeys.isSelected=compactExpanded
+        val keyLayout=compactKeys.layoutParams as FrameLayout.LayoutParams
+        val rtl=frame.layoutDirection==View.LAYOUT_DIRECTION_RTL
+        val start=if (rtl) bar.right else bar.left
+        if (keyLayout.marginStart!=start+d(6) || keyLayout.topMargin!=bar.top+d(6)) {
+            keyLayout.marginStart=start+d(6)
+            keyLayout.topMargin=bar.top+d(6)
+            compactKeys.layoutParams=keyLayout
+        }
+        shelf.show(rowVisible)
+        val margin=(shelf.layoutParams as FrameLayout.LayoutParams)
+        val side=maxOf(start+if (compactIme) d(56) else 0,maxOf(bar.left,bar.right))
+        if (margin.bottomMargin!=imeHeight || margin.leftMargin!=side || margin.rightMargin!=side) {
+            margin.setMargins(side,0,side,imeHeight)
+            shelf.layoutParams=margin
+        }
+        val top=d(6)+bar.top
+        val layout=dock.layoutParams as FrameLayout.LayoutParams
+        if (top!=layout.topMargin) { layout.topMargin=top; dock.layoutParams=layout }
+        web?.setKeyboardInset(when { rowVisible -> imeHeight+d(48); show -> imeHeight; else -> 0 })
+    }
+
+    fun afterFocus(action: () -> Unit) {
+        var tries=0
+        fun next() {
+            if (ended || !ready) return
+            if (a.canInteract && a.hasWindowFocus()) {
+                web?.requestFocus()
+                action()
+            } else if (++tries<40) handler.postDelayed({ next() },25)
+        }
+        handler.postDelayed({ next() },35)
+    }
+
+    // A temporary pause belongs to this account session only. It can never
+    // promote a saved view-only profile or a guest's consent grant.
+    internal fun observe(enabled:Boolean):Boolean {
+        if (ended || !ready || profile.observe || profile.auth!="account" || exchange.transferring) return false
+        if (observing==enabled) return true
+        if (enabled) web?.remoteInput=false
+        observing=enabled
+        exchange.controlChanged()
+        command("observe",JSONObject().put("enabled",enabled))
+        if (!enabled) web?.remoteInput=true
+        expanded=false
+        buildDock()
+        frame.requestApplyInsets()
+        return true
+    }
+
+    fun menu() {
+        if (!ready) return
+        panel(t("会话工具")) {
+            if (!profile.observe && profile.auth=="account" && !exchange.transferring) {
+                body.add(switch("仅观看",observing) { value ->
+                    close()
+                    observe(value)
+                })
+            }
+            if (!observing) {
+                option("cmd",t("快捷键")) { shortcuts() }
+                option("keyboard",t("软键盘")) { afterFocus { web?.toggleKeyboard() } }
+                option("mouse",t("锁定鼠标"),t("按 Esc 释放鼠标")) { afterFocus { web?.toggleCapture() } }
+                if (web?.systemShortcutsSuspended==true) option("keyboard",t("接管系统快捷键")) {
+                    afterFocus { web?.resumeSystemShortcuts() }
+                }
+                option("clip",t("剪贴板")) { exchange.clipboard() }
+                option("file",t("文件传输")) { exchange.files() }
+                body.add(switch("触控板",a.prefs.inputs().trackpad) {
+                    a.prefs.set("trackpad",it)
+                    web?.inputOptions=a.prefs.inputs()
+                })
+            }
+            if (displays.length()>1) option("mac",t("切换显示器")) { displays() }
+            option(if (muted) "mute" else "audio",t(if(muted) "恢复声音" else "静音")) { mute() }
+            option("pip",t("画中画")) { afterFocus { pip() } }
+            option("chart",t("会话诊断")) { diagnostics() }
+            option("power",t("断开连接"),danger=true) { end() }
+        }
+    }
+
+    private fun mute() {
+        muted=!muted
+        command("audio",JSONObject().put("muted",muted))
+        buildDock()
+    }
+
+    private fun shortcuts() {
+        val options=Settings(a)
+        panel(t("快捷键")) {
+            val list=a.prefs.shortcuts()
+            for (pair in list.chunked(2)) {
+                val line=row()
+                for (shortcut in pair) {
+                    line.add(button(options.chord(shortcut)) { close(); afterFocus { web?.shortcut(shortcut) } },
+                        0,WRAP,1f,if (line.childCount>0) 8 else 0)
+                }
+                body.add(line,gap=7)
+            }
+            if (authenticated && profile.auth=="account") option("lock",t("解锁 Mac")) {
+                ask(t("解锁 Mac"),t("请确认焦点在 Mac 密码框。验证后将输入登录密码。"),t("验证")) {
+                    a.verify(t("解锁 Mac")) {
+                        afterFocus {
+                            if (a.session===this@RemoteSession && ready && !observing) web?.typeText(login.password)
+                        }
+                    }
+                }
+            }
+            option("edit",t("编辑快捷键菜单")) { options.shortcuts() }
+        }
+    }
+
+    private fun displays() {
+        panel(t("切换显示器")) {
+            option("mac",t("全部显示器")) { command("display",JSONObject().put("index",-1)) }
+            for (i in 0 until displays.length()) {
+                val v=displays.getJSONObject(i)
+                option("mac","${i+1}   ·   ${v.optInt("w")} × ${v.optInt("h")}") { command("display",JSONObject().put("index",i)) }
+            }
+        }
+    }
+
+    private fun statsText() = with(stats) {
+        fun n(k: String)=optInt(k)
+        listOf(profile.title, "${n("width")} × ${n("height")}   ·   ${optString("codec").uppercase()}",
+            if (route.ssh) t("使用 SSH 隧道") else t("直连"),
+            optString("decoder").take(80),t("画面提交") + "   ${n("fps")} /s",
+            t("视频输出回调") + "   ${n("surfaceHz")} Hz   ·   P95 ${n("surfaceP95Ms")} ms",
+            if (has("submitToCommitP95Ms")) t("视频解码与提交")+"   P95 ${n("submitToCommitP95Ms")} ms" else "",
+            if (has("audioQueueMs")) t("音频缓冲")+"   ${n("audioQueueMs")} ms   ·   "+t("欠载")+" ${n("audioUnderruns")}" else "",
+            t("解码积压") + "   ${n("backlog")}", t("丢包") + "   ${n("lost")}",
+            t("加密会话") + "   " + t(if(optBoolean("encrypted")) "开" else "关")
+        ).filter { it.isNotEmpty() }.joinToString("\n\n")
+    }
+
+    private fun diagnostics() {
+        command("stats")
+        val panel=panel(t("会话诊断")) {
+            showStats=text(statsText()).apply { pad(10,8) }
+            body.add(showStats!!)
+            done(t("诊断与反馈")) { close(); a.support.feedback() }
+        }
+        panel.dialog.setOnDismissListener { a.dialogs.remove(panel.dialog); showStats=null }
+    }
+
+    private fun pipParams(): PictureInPictureParams {
+        val aspect=(frame.width.toFloat()/maxOf(frame.height,1)).coerceIn(.43f,2.38f)
+        val visible=android.graphics.Rect()
+        val params=PictureInPictureParams.Builder().setAspectRatio(Rational((aspect*1000).toInt(),1000))
+        if (frame.getGlobalVisibleRect(visible) && !visible.isEmpty) params.setSourceRectHint(visible)
+        if (Build.VERSION.SDK_INT >= 31) params.setAutoEnterEnabled(ready && a.canAutoPip)
+        return params.build()
+    }
+    fun updatePip() {
+        if (Build.VERSION.SDK_INT>=31 && a.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE))
+            runCatching { a.setPictureInPictureParams(pipParams()) }
+    }
+    fun pip() {
+        if (!ready || a.isInPictureInPictureMode) return
+        if (!a.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            a.notice(t("系统不支持此操作"))
+            return
+        }
+        mini(true)
+        if (!runCatching { a.enterPictureInPictureMode(pipParams()) }.getOrDefault(false)) mini(false)
+    }
+    fun mini(active: Boolean) {
+        command("mini",JSONObject().put("active",active))
+        dock.show(!active && ready)
+        if (active) {
+            web?.inputForeground=false
+            shelf.show(false)
+            compactKeys.show(false)
+            compactExpanded=false
+        } else {
+            web?.inputForeground=a.canInteract
+            frame.requestApplyInsets()
+        }
+    }
+
+    fun configuration() {
+        if (ready) { buildDock(); frame.requestApplyInsets(); frame.post { if (!ended) updatePip() } }
+    }
+
+    fun resume() {
+        handler.removeCallbacks(backgroundEnd)
+        web?.inputForeground=a.canInteract
+        if (ready) {
+            web?.requestFocus()
+            command("audio",JSONObject().put("muted",muted))
+            exchange.onFocus()
+        }
+    }
+
+    fun pause() { web?.inputForeground=false }
+
+    fun background() {
+        if (a.isInPictureInPictureMode) return
+        val minutes=a.prefs.value("timeout","10").toIntOrNull() ?: 10
+        if (minutes<0) { end(); return }
+        if (minutes>0) handler.postDelayed(backgroundEnd,minutes*60000L)
+        if (!a.prefs.flag("backgroundAudio",true)) command("audio",JSONObject().put("muted",true))
+    }
+
+    fun back() {
+        if (!ready) end()
+        else if (imeHeight>0) web?.setKeyboard(false)
+        else menu()
+    }
+    private fun confirmEnd()=ask(t("断开连接"),profile.title,t("断开连接")) { end() }
+
+    fun fail(message: String) {
+        if (ended) return
+        end()
+        if (!a.foreground || a.isFinishing || a.isDestroyed) return
+        panel(t("连接失败")) {
+            body.add(text(message).apply { pad(5,9) })
+            option("edit",t("编辑 Mac")) { a.edit(profile) }
+            option("chart",t("诊断与反馈")) { a.support.feedback() }
+        }
+    }
+
+    fun end(returnHome: Boolean = true) {
+        if (ended) return
+        ended=true
+        ready=false
+        updatePip()
+        handler.removeCallbacksAndMessages(null)
+        screen.viewTreeObserver.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener)
+        a.dialogs.toList().forEach { it.dismiss() }
+        web?.releaseInput()
+        command("disconnect")
+        viewer?.close()
+        exchange.close()
+        viewer=null
+        login.erase()
+        SessionService.finish(a,this)
+        a.io.execute { relay?.close(); ssh?.close() }
+        a.session=null
+        if (returnHome) {
+            a.home("home")
+            if (a.isInPictureInPictureMode) a.finish()
+        }
+    }
+}

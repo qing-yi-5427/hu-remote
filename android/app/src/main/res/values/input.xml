@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hu_shortcut_service">Hu · External keyboard shortcuts</string>
+    <string name="hu_shortcut_service_description">When you turn this on in Hu, the focused remote desktop can send physical keyboard shortcuts such as ⌘Tab and ⌘Space to your Mac. Hu requests key filtering only while you control a Mac in the foreground. It does not read screen content or record keystrokes. Turn this service off here to stop filtering.</string>
+</resources>

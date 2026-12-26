@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hu_shortcut_service">Hu · Raccourcis du clavier externe</string>
+    <string name="hu_shortcut_service_description">Activez cette option dans Hu pour envoyer les raccourcis du clavier physique, comme ⌘Tab ou ⌘Espace, au Mac. Hu ne demande le filtrage des touches que si le bureau distant est actif au premier plan et que vous contrôlez le Mac. Hu ne lit pas le contenu de l’écran et n’enregistre pas les frappes. Désactivez ce service ici pour arrêter le filtrage.</string>
+</resources>

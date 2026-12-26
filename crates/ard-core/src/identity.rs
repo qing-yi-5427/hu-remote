@@ -41,7 +41,9 @@ impl HostIdentity {
         self.check_or_record(fingerprint)
     }
 
-    fn at(dir: &Path, host: &str, port: u16) -> Self {
+    /// Use a platform-provided private directory, e.g. Android's noBackupFilesDir.
+    /// The directory determines the trust namespace. Never take it from a peer.
+    pub fn at(dir: &Path, host: &str, port: u16) -> Self {
         let name = host
             .trim()
             .trim_matches(['[', ']'])
@@ -148,5 +150,21 @@ mod tests {
         a.forget().unwrap();
         b.check_or_record(&[3; 32]).unwrap();
         assert!(other.check_or_record(&[3; 32]).is_err());
+    }
+
+    #[test]
+    fn platform_trust_directories_are_separate_and_normalize_ipv6() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a");
+        let second = dir.path().join("b");
+        let key = HostIdentity::at(&first, "[2001:db8::7]", 5900);
+        key.check_or_record(&[1; 32]).unwrap();
+        let same = HostIdentity::at(&first, "2001:DB8:0:0:0:0:0:7", 5900);
+        assert!(same.check_or_record(&[2; 32]).is_err());
+        let other = HostIdentity::at(&second, "2001:db8::7", 5900);
+        other.check_or_record(&[2; 32]).unwrap();
+        key.forget().unwrap();
+        same.check_or_record(&[4; 32]).unwrap();
+        assert!(other.check_or_record(&[4; 32]).is_err());
     }
 }

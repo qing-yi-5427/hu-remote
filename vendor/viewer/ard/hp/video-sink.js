@@ -20,6 +20,7 @@ import { extendSeq } from './seq.js';
 let traceGeneration = 0;
 let avcHardware = 'no-preference';
 let nativeHevcAvailable = false;
+let AndroidAvc;
 const hevcFallback = new WeakMap();
 const useCanvas2dNext = new WeakSet();
 const useSharedHevcNext = new WeakSet();
@@ -232,13 +233,20 @@ export class VideoSink {
 
     // Explicit desktop AVC sessions never wait for an unused HEVC decoder.
     static async codecCapabilities({ allowNativeHevc = true, checkAutoHevc = true, avcOnly = false } = {}) {
+        const android = !!globalThis.window?.Hu;
+        // The Android package has MediaCodec and a binary WebMessage port.
+        // No desktop decoder endpoints exist on its private relay.
+        if (android && window.HuMedia) {
+            try { ({AndroidAvc} = await import('../../media.js')); }
+            catch { /* WebCodecs is still usable. */ }
+        }
         const [avc, webHevc, localHevc] = await Promise.all([
             VideoSink._probeAvc(),
             !avcOnly && VideoSink.isSupported(DEFAULT_CODEC),
-            !avcOnly && allowNativeHevc && NativeHevc.isSupported(),
+            !android && !avcOnly && allowNativeHevc && NativeHevc.isSupported(),
         ]);
         nativeHevcAvailable = localHevc;
-        return { codecs: [avc && 'h264', (webHevc || localHevc) && 'hevc'].filter(Boolean),
+        return { codecs: [(avc || (android && AndroidAvc?.available())) && 'h264', (webHevc || localHevc) && 'hevc'].filter(Boolean),
             preferNativeHevc: localHevc && checkAutoHevc && hasPlanarHevc4k() };
     }
 
@@ -294,7 +302,8 @@ export class VideoSink {
         this._latestStripe = Array(this._stripes).fill(null);
         this._latestStripeDon = Array(this._stripes).fill(null);
         this._decoder = null;
-        this._allowNativeAvc = allowNativeAvc;
+        this._allowNativeAvc = allowNativeAvc && !window.Hu;
+        this._androidAvc = !!window.Hu && !!AndroidAvc?.available(target);
         this._requestAvcRefresh = requestAvcRefresh;
         this._allowAvcVideo = this._stripes === 1 && !!window.ipc && AvcVideoPresenter.isSupported();
         this._avcSlowDraws = 0;
@@ -345,6 +354,7 @@ export class VideoSink {
         this._observer.observe(target);
         if (target.parentElement) this._observer.observe(target.parentElement);
         window.addEventListener('resize', this._align);
+        if (window.Hu) window.addEventListener('huviewport', this._align);
         this._align();
 
         // Panning a clipped view changes what the canvas shows without
@@ -448,7 +458,12 @@ export class VideoSink {
         };
         const gamut = window.matchMedia?.('(color-gamut: p3)');
         const colorChanged = () => {
-            if (this._decoder?.nativePresentation) this._nativePresentationFailed('display color gamut changed');
+            if (!this._decoder?.nativePresentation) return;
+            // Android composes full pictures in the window's color space.
+            // A split renderer needs a fresh EGL surface on a new display.
+            if (this._androidAvc && this._gpuAvc) {
+                if (this._fullShown && this._stripes > 1) this._decoderFailed('display color gamut changed', 'gpu-pressure');
+            } else this._nativePresentationFailed('display color gamut changed');
         };
         const abort = new AbortController(), signal = abort.signal;
         this._gpuTransitions = new Set();
@@ -474,7 +489,9 @@ export class VideoSink {
         this._gpuLayoutDirty = false;
         const decoder = this._decoder?.nativePresentation ? this._decoder : this._heldGpu;
         if (!decoder || !this._painted) return;
-        const softwareCursor = document.querySelector('.noVNC_software_cursor');
+        const android = AndroidAvc && decoder instanceof AndroidAvc;
+        // Android places the video below the WebView and its cursor.
+        const softwareCursor = !android && document.querySelector('.noVNC_software_cursor');
         if (this._decoder === decoder && softwareCursor?.width > 0 && softwareCursor.height > 0 &&
             getComputedStyle(softwareCursor).visibility === 'visible') {
             this._nativePresentationFailed('software cursor requires shared presentation');
@@ -483,7 +500,7 @@ export class VideoSink {
         const target = this._target.getBoundingClientRect();
         const viewport = {width:window.innerWidth, height:window.innerHeight, dpr:window.devicePixelRatio};
         let rect = null, overlays = [];
-        let disposition = document.hidden ? 'document hidden' : document.querySelector('dialog[open]') ? 'dialog open' : 'viewport';
+        let disposition = document.hidden ? 'document hidden' : !android && document.querySelector('dialog[open]') ? 'dialog open' : 'viewport';
         let maskedBy;
         // The classic framebuffer and this overlay are siblings. Virtual
         // login deliberately leaves the classic canvas transparent while
@@ -497,7 +514,7 @@ export class VideoSink {
             }
         }
         if (disposition === 'viewport') {
-            overlays = [...document.querySelectorAll(GPU_OVERLAYS)].filter(element => {
+            overlays = android ? [] : [...document.querySelectorAll(GPU_OVERLAYS)].filter(element => {
                 const style = getComputedStyle(element);
                 return style.display !== 'none' && style.visibility === 'visible' && Number(style.opacity) > 0;
             });
@@ -540,14 +557,23 @@ export class VideoSink {
                 if (this._decoder === decoder) this._decoderFailed('decoder: ' + (e && e.message ? e.message : e));
             },
         });
-        try { decoder.configure(decoderConfig(codec)); } catch (err) { if (decoder.state !== 'closed') decoder.close(); throw err; }
+        const config = decoderConfig(codec);
+        if (window.Hu) {
+            // Some Android WebViews install their default 1280x720 surface
+            // when the Annex B configuration omits the coded dimensions.
+            config.codedWidth = this._canvas.width;
+            config.codedHeight = this._stripes === 1 ? this._canvas.height :
+                Math.ceil(this._canvas.height / this._stripes / 16) * 16;
+        }
+        try { decoder.configure(config); } catch (err) { if (decoder.state !== 'closed') decoder.close(); throw err; }
         this._avcWebCodecs = codec.startsWith('avc1.');
         return decoder;
     }
 
     _configureNative(Decoder) {
+        const android = Decoder === AndroidAvc;
         if (Decoder === NativeHevc && !this._gpuAvc) this._useCanvas2d = useCanvas2dNext.delete(this._target);
-        const gpu = Decoder === NativeHevc && this._allowGpu ? {
+        const gpu = android || (Decoder === NativeHevc && this._allowGpu) ? {
             avc: !!this._gpuAvc,
             width: this._canvas.width, height: this._canvas.height, stripes: this._stripes,
             wide: this._canvasOptions.colorSpace === 'display-p3',
@@ -592,10 +618,23 @@ export class VideoSink {
                 this._confirmFullPicture(fullPicture);
             },
         } : undefined;
-        const decoder = new Decoder(frame => {
+        const output = frame => {
             if (this._decoder === decoder) this._paint(frame);
             else frame.close();
-        }, timestamp => {
+        };
+        const referenceOnly = timestamp => {
+            if (this._decoder !== decoder) return;
+            this._sourceOf.delete(timestamp);
+            this._stripeOf.delete(timestamp);
+            this.stats.decoded++;
+            this.stats.referenceOnly = (this.stats.referenceOnly || 0) + 1;
+            this._flushCaptures();
+        };
+        const decoder = android ? new Decoder(output, gpu, this._target, this.stats, (reason, transient) => {
+            if (this._decoder !== decoder) return;
+            if (transient && this._fullShown) this._decoderFailed(reason, 'gpu-pressure');
+            else this._nativePresentationFailed(reason);
+        }, referenceOnly) : new Decoder(output, timestamp => {
             if (this._decoder !== decoder) return;
             const stripe = this._stripeOf.get(timestamp);
             const source = this._sourceOf.get(timestamp);
@@ -623,19 +662,12 @@ export class VideoSink {
             }
             this._decoderFailed(reason);
         }, Decoder === NativeHevc ? sample => this._stageHevc(sample) : undefined, this._preparedNative,
-        timestamp => {
-            if (this._decoder !== decoder) return;
-            this._sourceOf.delete(timestamp);
-            this._stripeOf.delete(timestamp);
-            this.stats.decoded++;
-            this.stats.referenceOnly = (this.stats.referenceOnly || 0) + 1;
-            this._flushCaptures();
-        }, gpu);
+        referenceOnly, gpu);
         if (Decoder === NativeHevc) this._preparedNative = null;
         if (decoder.nativePresentation) {
             this._gpuAcks = [];
             this.stats.nativeLayout = {};
-            this.stats.renderer = this._gpuAvc ? 'D3D11 NV12' : 'D3D11 I444';
+            this.stats.renderer = android ? 'TextureView' : this._gpuAvc ? 'D3D11 NV12' : 'D3D11 I444';
             this._watchGpuLayout();
         }
         return decoder;
@@ -1276,11 +1308,25 @@ export class VideoSink {
     }
 
     _catchUpHevc(decoder, source) {
+        const android = AndroidAvc && decoder instanceof AndroidAvc;
+        const striped = android && this._stripes > 1;
         if (!this._hasCompleteSurface() || this._catchUpSource !== null || source !== this._latestSource ||
-            decoder.processingQueueSize < CATCH_UP_AFTER_PICTURES) return;
+            decoder.processingQueueSize < (android ? 5 * this._stripes : CATCH_UP_AFTER_PICTURES)) return;
         // A group of fresh packets is common on a fast LAN. Allow it to
         // drain normally unless the queue already holds about 13 captures.
-        if (decoder.processingQueueSize < 52 && decoder.transportStats.oldestQueuedAgeMs < 110) return;
+        if (decoder.processingQueueSize < 52 && decoder.transportStats.oldestQueuedAgeMs < (android ? 80 : 110)) return;
+        if (striped && decoder.processingQueueSize < 64) {
+            // In sustained overload, jumping all the way to the newest
+            // capture on every ACK can starve the display. Keep a steady
+            // cadence by skipping one or two complete desktops at a time.
+            const masks = new Map();
+            for (const [don, frame] of this._sourceOf) {
+                masks.set(frame, (masks.get(frame) || 0) | (1 << this._stripeOf.get(don)));
+            }
+            const ordered = [...masks.keys()].sort((a, b) => a - b);
+            const skip = decoder.processingQueueSize < 32 ? 1 : 2;
+            source = ordered.find((frame, i) => i >= skip && masks.get(frame) === (1 << this._stripes) - 1) ?? source;
+        }
         const covered = new Set(this._captures.get(source)?.frames.keys());
         const obsolete = [];
         for (const [don, capture] of this._sourceOf) {
@@ -1322,7 +1368,10 @@ export class VideoSink {
                 }
                 const codec = avc ? avcStartupCodec(picture.data) : codecFromAnnexB(picture.data) || DEFAULT_CODEC;
                 if (!codec) { this.stats.dropped++; return; }
-                if (avc && !idr) {
+                if (avc && idr && this._androidAvc) {
+                    this._gpuAvc = true;
+                    decoder = this._configureNative(AndroidAvc);
+                } else if (avc && !idr) {
                     if (!this._allowNativeAvc || !window.ipc) {
                         this.stats.waitingForIdr = (this.stats.waitingForIdr || 0) + 1;
                         this._awaitingAvcIdr = true;
@@ -1346,7 +1395,8 @@ export class VideoSink {
                     });
                     decoder = this._gpuAvc ? this._configureNative(NativeHevc) : this._configure(codec);
                 }
-                this.stats.decoder = decoder instanceof NativeAvc ? 'OpenH264' :
+                this.stats.decoder = AndroidAvc && decoder instanceof AndroidAvc ? 'MediaCodec' :
+                    decoder instanceof NativeAvc ? 'OpenH264' :
                     decoder instanceof NativeHevc ? 'NVDEC' : 'WebCodecs';
                 this._preparedNative?.close();
                 this._preparedNative = null;
@@ -1364,10 +1414,10 @@ export class VideoSink {
                 if (arrivals.size > 128) arrivals.delete(arrivals.keys().next().value);
             }
             this._sourceOf.set(picture.don, source);
-            if (decoder instanceof NativeAvc || decoder instanceof NativeHevc) {
+            if (decoder instanceof NativeAvc || decoder instanceof NativeHevc || (AndroidAvc && decoder instanceof AndroidAvc)) {
                 decoder.submit(picture, owned);
                 this.stats.submitted++;
-                if (decoder instanceof NativeHevc) this._catchUpHevc(decoder, source);
+                if (!(decoder instanceof NativeAvc)) this._catchUpHevc(decoder, source);
                 return;
             }
             const chunk = {
@@ -1385,7 +1435,8 @@ export class VideoSink {
             decoder.decode(new EncodedVideoChunk(chunk));
             this.stats.submitted++;
         } catch (e) {
-            if (this._decoder?.nativePresentation && !this._fullShown) this._nativePresentationFailed('decode: ' + e.message);
+            if (this._androidAvc && this._fullShown && e.cause === 'gpu-pressure') this._decoderFailed(e.message, 'gpu-pressure');
+            else if (this._decoder?.nativePresentation && (!this._fullShown || this._androidAvc)) this._nativePresentationFailed('decode: ' + e.message);
             else this._decoderFailed('decode: ' + e.message, e instanceof HevcQueuePressure ? 'gpu-pressure' : undefined);
         }
     }
@@ -1394,7 +1445,7 @@ export class VideoSink {
     // decoded picture for ordering. Such a tail may need future input, so the
     // session's media/picture watchdogs and the decoder's pending limit still apply.
     get backlog() {
-        if (this._decoder instanceof NativeAvc || this._decoder instanceof NativeHevc) {
+        if (this._decoder instanceof NativeAvc || this._decoder instanceof NativeHevc || (AndroidAvc && this._decoder instanceof AndroidAvc)) {
             return this._decoder.processingQueueSize + (this._gpuAcks?.length ?? 0);
         }
         // WebCodecs dequeues work when it hands it to the codec. The codec
@@ -1439,6 +1490,7 @@ export class VideoSink {
         }
         this.holdPicture();
         if (this._gpuAvc && kind === 'decoder') kind = 'presentation';
+        if (this._androidAvc && this._gpuAvc && kind === 'presentation') AndroidAvc.disable(this._target);
         const first = this._hevcFallbackReason;
         this._onError(first ? first + ' (WebCodecs fallback: ' + reason + ')' : reason, kind);
     }
@@ -1501,6 +1553,7 @@ export class VideoSink {
         this._gpuUiObserver?.disconnect();
         this._observer.disconnect();
         window.removeEventListener('resize', this._align);
+        if (window.Hu) window.removeEventListener('huviewport', this._align);
         clearTimeout(this._layoutCheck);
         if (this._watchId != null) cancelAnimationFrame(this._watchId);
         this._canvas.remove();

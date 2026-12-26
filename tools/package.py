@@ -12,7 +12,6 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "dist"
-APP = OUT / "互-便携版"
 TARGET = "x86_64-pc-windows-msvc"
 EXECUTABLE = "hu-remote.exe"
 
@@ -29,22 +28,50 @@ def archive(destination, entries):
 
 def files(root):
     excluded={"__pycache__","target",".git","node_modules"}
-    return (p for p in root.rglob("*") if p.is_file() and not excluded.intersection(p.relative_to(root).parts)
-            and not p.name.endswith(".pyc"))
+    private={".pyc",".jks",".keystore",".p12",".pfx",".dpapi",".key"}
+    return (p for p in root.rglob("*") if not p.is_symlink() and p.is_file()
+            and not excluded.intersection(p.relative_to(root).parts)
+            and p.suffix.lower() not in private and p.name.lower() not in {"key.properties","local.properties"})
 
 
-def source_entries():
-    for name in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "README.md", ".gitignore", "update.json"]:
+def source_entries(update_manifest=ROOT / "update.json"):
+    # The archive must describe the EXE built in this run, even before the
+    # checked-in update feed has been refreshed for the next release.
+    yield update_manifest, "update.json"
+    for name in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "README.md", "WINDOWS.md", ".gitignore"]:
         yield ROOT / name, name
+    if (ROOT / "build.ps1").is_file():
+        yield ROOT / "build.ps1", "build.ps1"
+        # Include only Android sources and the reproducible wrapper. Local SDK
+        # settings, keystores, captures and build caches are never distributed.
+        base = ROOT / "android"
+        for name in ("README.md", "build-relay.ps1", "build.gradle", "settings.gradle",
+                     "gradle.properties", "gradlew", "gradlew.bat", "gradle/wrapper/gradle-wrapper.jar",
+                     "gradle/wrapper/gradle-wrapper.properties", "app/build.gradle",
+                     "relay/Cargo.toml", "relay/Cargo.lock", "tools/notices.py"):
+            item = base / name
+            if item.is_file():
+                yield item, item.relative_to(ROOT)
+        for directory in ("relay/src", "viewer", "app/src/main", "app/src/androidTest",
+                          "app/src/test", "app/src/debug", "tests"):
+            for item in files(base / directory):
+                if item.suffix not in (".kt", ".xml", ".png", ".js", ".css", ".rs", ".html",
+                                       ".mjs", ".tsv", ".md", ".py", ".ps1") and item.name!="notices.txt":
+                    continue
+                if directory == "app/src/debug" and item.relative_to(base / directory).as_posix() not in (
+                        "AndroidManifest.xml", "java/top/qyvega/hu/HpLoopback.kt",
+                        "java/top/qyvega/hu/input/InputTestActivity.kt"):
+                    continue
+                yield item, item.relative_to(ROOT)
     for directory in ["crates", "vendor"]:
         for path in files(ROOT / directory):
             yield path, path.relative_to(ROOT)
-    for name in ["tools/package.py", "tools/generate_license_catalog.py",
+    for name in ["tools/package.py", "tools/native_build.py", "tools/generate_license_catalog.py",
                  "qa/native_loopback.py", "qa/keep_awake_ssh_loopback.py", "qa/update_loopback.py"]:
         yield ROOT / name, name
 
 
-def licenses(metadata):
+def licenses(metadata, app):
     texts = {}
     listing = []
     for pkg in sorted(metadata["packages"], key=lambda p:(p["name"],p["version"])):
@@ -66,7 +93,7 @@ def licenses(metadata):
             texts[name]=data
             refs.append(name)
         listing.append({"crate":pkg["name"],"version":pkg["version"],"license":pkg["license"],"repository":pkg["repository"],"notices":refs})
-    with zipfile.ZipFile(APP/"ThirdParty.zip","w",zipfile.ZIP_DEFLATED) as z:
+    with zipfile.ZipFile(app/"ThirdParty.zip","w",zipfile.ZIP_DEFLATED) as z:
         z.writestr("crates.json",json.dumps(listing,ensure_ascii=False,indent=2))
         z.write(ROOT/"vendor/viewer/licenses/catalog.json", "licenses/catalog.json")
         z.write(ROOT/"vendor/viewer/ard/hp/h264.js", "vendor/viewer/ard/hp/h264.js")
@@ -90,19 +117,26 @@ def licenses(metadata):
 
 
 def main():
+    from native_build import check_paths, release_environment
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archives", action="store_true", help="Also generate offline binary and source ZIPs")
+    parser.add_argument("--output-dir", type=Path, default=OUT, help="Destination directory for Windows artifacts")
     args = parser.parse_args()
+    out = args.output_dir.resolve()
+    app = out / "互-便携版"
     info=run("rustc","-vV",output=True).decode()
     if f"host: {TARGET}" not in info:
         raise SystemExit("This release script requires the Windows x64 MSVC host toolchain.")
-    run("cargo","build","-p","ard-desktop","--release","--locked")
+    subprocess.run(["cargo","build","-p","ard-desktop","--release","--locked"],
+                   cwd=ROOT, env=release_environment(ROOT), check=True)
     metadata=json.loads(run("cargo","metadata","--locked","--format-version","1","--filter-platform",TARGET,output=True))
-    OUT.mkdir(parents=True,exist_ok=True)
-    public_executable = OUT / EXECUTABLE
+    out.mkdir(parents=True,exist_ok=True)
+    public_executable = out / EXECUTABLE
     # Keep the current portable installation intact on copy failure.
     source_exe = Path(metadata["target_directory"]) / "release" / EXECUTABLE
-    with tempfile.TemporaryDirectory(dir=OUT, prefix=".pack-") as staging:
+    check_paths(source_exe)
+    with tempfile.TemporaryDirectory(dir=out, prefix=".pack-") as staging:
         candidate = Path(staging) / EXECUTABLE
         shutil.copy2(source_exe, candidate)
         if hashlib.sha256(source_exe.read_bytes()).digest() != hashlib.sha256(candidate.read_bytes()).digest():
@@ -111,27 +145,27 @@ def main():
     version = next(pkg["version"] for pkg in metadata["packages"] if pkg["name"] == "ard-desktop")
     update = {"version": version, "size": public_executable.stat().st_size,
               "sha256": hashlib.sha256(public_executable.read_bytes()).hexdigest()}
-    (OUT / "update.json").write_text(json.dumps(update, indent=2) + "\n", encoding="utf-8")
+    (out / "update.json").write_text(json.dumps(update, indent=2) + "\n", encoding="utf-8")
     if not args.archives:
         checksum = f"{update['sha256']}  {EXECUTABLE}\n"
-        (OUT / "SHA256SUMS.txt").write_text(checksum, encoding="utf-8")
+        (out / "SHA256SUMS.txt").write_text(checksum, encoding="utf-8")
         print(checksum, end="")
         return
-    APP.mkdir(parents=True,exist_ok=True)
-    executable = APP / EXECUTABLE
+    app.mkdir(parents=True,exist_ok=True)
+    executable = app / EXECUTABLE
     shutil.copy2(public_executable, executable)
     included = [executable]
-    readme = APP / "README.md"
-    shutil.copy2(ROOT / "README.md", readme)
+    readme = app / "README.md"
+    shutil.copy2(ROOT / "WINDOWS.md", readme)
     included.append(readme)
-    licenses(metadata);included.append(APP/"ThirdParty.zip")
-    binary=OUT/"互-Windows-x64.zip"
-    archive(binary,[(p,p.relative_to(APP)) for p in included])
+    licenses(metadata,app);included.append(app/"ThirdParty.zip")
+    binary=out/"互-Windows-x64.zip"
+    archive(binary,[(p,p.relative_to(app)) for p in included])
 
-    source=OUT/"互-源码.zip"
-    archive(source,source_entries())
+    source=out/"互-源码.zip"
+    archive(source,source_entries(out / "update.json"))
     sums="".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in (public_executable,binary,source))
-    (OUT/"SHA256SUMS.txt").write_text(sums,encoding="utf-8")
+    (out/"SHA256SUMS.txt").write_text(sums,encoding="utf-8")
     print(sums,end="")
 
 

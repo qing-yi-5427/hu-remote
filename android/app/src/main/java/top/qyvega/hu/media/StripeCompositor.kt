@@ -1,0 +1,267 @@
+package top.qyvega.hu.media
+
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14 as EGL
+import android.opengl.EGLConfig
+import android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES
+import android.opengl.GLES20 as GL
+import android.os.Handler
+import android.view.Surface
+import java.io.Closeable
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.ArrayDeque
+import kotlin.math.min
+
+/**
+ * ARD's four horizontal regions belong to one decoder reference chain.
+ * Acquire exactly one SurfaceTexture image per codec output, then keep that
+ * stripe in an on-GPU slot until the shared capture scheduler commits it or
+ * supersedes it. Unchanged regions remain in their existing slots.
+ */
+internal class StripeCompositor(
+    private val width: Int,
+    private val height: Int,
+    private val stripes: Int,
+) : Closeable {
+    private class Slot(val texture: Int, var width: Int = 0, var height: Int = 0)
+
+    private val pending = HashMap<Int, Slot>()
+    private val shown = arrayOfNulls<Slot>(stripes)
+    private val free = ArrayDeque<Slot>()
+    private val budget = (96 * 1024 * 1024 / (width * (height / stripes + 64) * 4)).coerceIn(stripes * 2 + 1, 16)
+    val canStage: Boolean get() = pending.size + shown.count { it != null } < budget
+
+    private val vertices = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+        put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
+        position(0)
+    }
+    private val matrix = FloatArray(16)
+    private var display = EGL.EGL_NO_DISPLAY
+    private var context = EGL.EGL_NO_CONTEXT
+    private var surface = EGL.EGL_NO_SURFACE
+    private var source: SurfaceTexture? = null
+    private var framebuffer = 0
+    private var external = 0
+    private var capture = 0
+    private var compose = 0
+    private var transform = 0
+    private var crop = 0
+    private var rowHeight = 0
+    private var programInUse = 0
+    private var swaps = 0
+    var input: Surface? = null
+        private set
+    var wideOutput = false
+        private set
+
+    fun open(window: Surface, p3: Boolean, wide: Boolean, handler: Handler, onFrame: () -> Unit) {
+        display = EGL.eglGetDisplay(EGL.EGL_DEFAULT_DISPLAY)
+        check(display != EGL.EGL_NO_DISPLAY && EGL.eglInitialize(display, null, 0, null, 0))
+        val attrs = intArrayOf(
+            EGL.EGL_SURFACE_TYPE, EGL.EGL_WINDOW_BIT,
+            EGL.EGL_RENDERABLE_TYPE, EGL.EGL_OPENGL_ES2_BIT,
+            EGL.EGL_RED_SIZE, 8, EGL.EGL_GREEN_SIZE, 8, EGL.EGL_BLUE_SIZE, 8, EGL.EGL_ALPHA_SIZE, 8,
+            EGL.EGL_NONE,
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        check(EGL.eglChooseConfig(display, attrs, 0, configs, 0, 1, IntArray(1), 0))
+        val config = checkNotNull(configs[0])
+        context = EGL.eglCreateContext(display, config, EGL.EGL_NO_CONTEXT,
+            intArrayOf(EGL.EGL_CONTEXT_CLIENT_VERSION, 2, EGL.EGL_NONE), 0)
+        check(context != EGL.EGL_NO_CONTEXT)
+        if (p3 && wide && EGL.eglQueryString(display, EGL.EGL_EXTENSIONS)
+                .contains("EGL_EXT_gl_colorspace_display_p3_passthrough")) {
+            // The sampler already returns transfer-encoded RGB. Pass through
+            // P3 values only when the display and EGL producer both opt in.
+            surface = EGL.eglCreateWindowSurface(display, config, window,
+                intArrayOf(0x309D, 0x3490, EGL.EGL_NONE), 0)
+            wideOutput = surface != EGL.EGL_NO_SURFACE
+        }
+        if (!wideOutput) {
+            surface = EGL.eglCreateWindowSurface(display, config, window, intArrayOf(EGL.EGL_NONE), 0)
+        }
+        check(surface != EGL.EGL_NO_SURFACE && EGL.eglMakeCurrent(display, surface, surface, context))
+        EGL.eglSwapInterval(display, 0)
+        val ids = IntArray(1)
+        GL.glGetIntegerv(GL.GL_MAX_TEXTURE_SIZE, ids, 0)
+        check(ids[0] >= width && ids[0] >= height / stripes)
+        GL.glGenFramebuffers(1, ids, 0)
+        framebuffer = ids[0]
+        capture = program(ACQUIRE, if (p3 && !wideOutput) CONVERT_P3 else COPY)
+        compose = program(PLACE, PAINT)
+        transform = GL.glGetUniformLocation(capture, "transform")
+        crop = GL.glGetUniformLocation(compose, "crop")
+        external = texture(GL_TEXTURE_EXTERNAL_OES)
+        val texture = SurfaceTexture(external)
+        source = texture
+        texture.setOnFrameAvailableListener({ onFrame() }, handler)
+        input = Surface(texture)
+    }
+
+    private fun texture(target: Int): Int {
+        val ids = IntArray(1)
+        GL.glGenTextures(1, ids, 0)
+        GL.glBindTexture(target, ids[0])
+        GL.glTexParameteri(target, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
+        GL.glTexParameteri(target, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+        GL.glTexParameteri(target, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+        GL.glTexParameteri(target, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+        return ids[0]
+    }
+
+    private fun use(program: Int) {
+        if (programInUse == program) return
+        programInUse = program
+        GL.glUseProgram(program)
+        GL.glEnableVertexAttribArray(0)
+        GL.glVertexAttribPointer(0, 2, GL.GL_FLOAT, false, 0, vertices)
+    }
+
+    fun stage(token: Int, w: Int, h: Int, acquired: () -> Unit) {
+        val stream = source!!
+        stream.updateTexImage()
+        stream.getTransformMatrix(matrix)
+        val slot = free.pollFirst() ?: Slot(texture(GL.GL_TEXTURE_2D))
+        check(pending.put(token, slot) == null)
+        acquired()
+        val allocate = slot.width != w || slot.height != h
+        if (allocate) {
+            slot.width = w
+            slot.height = h
+            GL.glBindTexture(GL.GL_TEXTURE_2D, slot.texture)
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, null)
+        }
+        if (programInUse != capture) GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, framebuffer)
+        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, slot.texture, 0)
+        if (allocate) check(GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) == GL.GL_FRAMEBUFFER_COMPLETE)
+        GL.glBindTexture(GL_TEXTURE_EXTERNAL_OES, external)
+        GL.glViewport(0, 0, w, h)
+        use(capture)
+        GL.glUniformMatrix4fv(transform, 1, false, matrix, 0)
+        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    fun present(words: IntArray, visible: Boolean) {
+        val rows = words[1]
+        require(rows > 0 && rows <= height && (stripes - 1) * rows < height && rows * stripes >= height)
+        rowHeight = rows
+        for (index in 2 until words.size step 2) {
+            val stripe = words[index]
+            require(stripe in shown.indices)
+            val slot = checkNotNull(pending.remove(words[index + 1]))
+            require(slot.width >= width && slot.height >= min(rowHeight, height - stripe * rowHeight))
+            shown[stripe]?.let { free.addLast(it) }
+            shown[stripe] = slot
+        }
+        if (visible) draw()
+    }
+
+    fun discard(token: Int) {
+        pending.remove(token)?.let { free.addLast(it) }
+    }
+
+    fun draw() {
+        if (shown.any { it == null }) return
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+        use(compose)
+        for (index in shown.indices) {
+            val slot = shown[index]!!
+            val top = index * rowHeight
+            val rows = min(rowHeight, height - top)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, slot.texture)
+            GL.glViewport(0, height - top - rows, width, rows)
+            // Keep the first rows of the last band and crop codec padding at
+            // the bottom. 2160p, for instance, uses four 544-row rasters.
+            GL.glUniform2f(crop, width.toFloat() / slot.width, rows.toFloat() / slot.height)
+            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+        }
+        // Avoid a synchronous error query on every frame. Allocation errors
+        // and the result of every swap are still checked immediately.
+        if (swaps++ % 120 == 0) check(GL.glGetError() == GL.GL_NO_ERROR)
+        check(EGL.eglSwapBuffers(display, surface))
+    }
+
+    private fun program(vertex: String, fragment: String): Int {
+        val id = GL.glCreateProgram()
+        val success = IntArray(1)
+        fun add(type: Int, text: String) {
+            val shader = GL.glCreateShader(type)
+            GL.glShaderSource(shader, text)
+            GL.glCompileShader(shader)
+            GL.glGetShaderiv(shader, GL.GL_COMPILE_STATUS, success, 0)
+            check(success[0] != 0)
+            GL.glAttachShader(id, shader)
+            GL.glDeleteShader(shader)
+        }
+        add(GL.GL_VERTEX_SHADER, vertex)
+        add(GL.GL_FRAGMENT_SHADER, fragment)
+        GL.glBindAttribLocation(id, 0, "position")
+        GL.glLinkProgram(id)
+        GL.glGetProgramiv(id, GL.GL_LINK_STATUS, success, 0)
+        check(success[0] != 0)
+        return id
+    }
+
+    override fun close() {
+        input?.release()
+        source?.setOnFrameAvailableListener(null)
+        source?.release()
+        if (display == EGL.EGL_NO_DISPLAY) return
+        // No objects are shared with another context.
+        EGL.eglMakeCurrent(display, EGL.EGL_NO_SURFACE, EGL.EGL_NO_SURFACE, EGL.EGL_NO_CONTEXT)
+        if (surface != EGL.EGL_NO_SURFACE) EGL.eglDestroySurface(display, surface)
+        if (context != EGL.EGL_NO_CONTEXT) EGL.eglDestroyContext(display, context)
+        EGL.eglReleaseThread()
+        EGL.eglTerminate(display)
+    }
+
+    companion object {
+        private const val ACQUIRE = """
+            attribute vec2 position;
+            uniform mat4 transform;
+            varying vec2 uv;
+            void main() {
+                gl_Position = vec4(position, 0., 1.);
+                uv = (transform * vec4(position * .5 + .5, 0., 1.)).xy;
+            }
+        """
+        private const val PLACE = """
+            attribute vec2 position;
+            uniform vec2 crop;
+            varying vec2 uv;
+            void main() {
+                gl_Position = vec4(position, 0., 1.);
+                uv = (position * .5 + .5) * crop + vec2(0., 1. - crop.y);
+            }
+        """
+        private const val EXTERNAL = """
+            #extension GL_OES_EGL_image_external : require
+            precision highp float;
+            varying vec2 uv;
+            uniform samplerExternalOES image;
+        """
+        private const val COPY = EXTERNAL + """
+            void main() { gl_FragColor = vec4(texture2D(image, uv).rgb, 1.); }
+        """
+        // D65 Display P3 and sRGB use the same transfer function and white
+        // point. Convert in linear light before clipping to the smaller gamut.
+        private const val CONVERT_P3 = EXTERNAL + """
+            void main() {
+                vec3 c = texture2D(image, uv).rgb;
+                c = mix(c / 12.92, pow((c + .055) / 1.055, vec3(2.4)), step(vec3(.04045), c));
+                vec3 rgb = clamp(mat3(1.22494,-.04206,-.01964, -.22494,1.04206,-.07864,
+                                      0.,0.,1.09828) * c, 0., 1.);
+                rgb = mix(rgb * 12.92, 1.055 * pow(rgb, vec3(1. / 2.4)) - .055,
+                          step(vec3(.0031308), rgb));
+                gl_FragColor = vec4(rgb, 1.);
+            }
+        """
+        private const val PAINT = """
+            precision highp float;
+            varying vec2 uv;
+            uniform sampler2D image;
+            void main() { gl_FragColor = texture2D(image, uv); }
+        """
+    }
+}

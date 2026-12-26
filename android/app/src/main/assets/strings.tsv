@@ -1,0 +1,295 @@
+互	互	Hu	互	Hu	Hu	Hu	Hu
+开	開	On	オン	켜짐	Ein	Activé	Sí
+关	關	Off	オフ	꺼짐	Aus	Désactivé	No
+关闭	關閉	Close	閉じる	닫기	Schließen	Fermer	Cerrar
+取消	取消	Cancel	キャンセル	취소	Abbrechen	Annuler	Cancelar
+返回	返回	Back	戻る	뒤로	Zurück	Retour	Atrás
+保存	儲存	Save	保存	저장	Speichern	Enregistrer	Guardar
+连接	連線	Connect	接続	연결	Verbinden	Connexion	Conectar
+重置	重置	Reset	リセット	재설정	Zurücksetzen	Réinitialiser	Restablecer
+已重置	已重置	Reset complete	リセットしました	재설정 완료	Zurückgesetzt	Réinitialisation terminée	Se ha restablecido
+操作失败	操作失敗	Action failed	操作に失敗しました	작업 실패	Aktion fehlgeschlagen	Échec de l’opération	Error al realizar la acción
+删除	刪除	Delete	削除	삭제	Löschen	Supprimer	Eliminar
+更多	更多	More	その他	더 보기	Mehr	Plus	Más
+我的 Mac	我的 Mac	My Macs	マイ Mac	내 Mac	Meine Macs	Mes Mac	Mis Mac
+键盘与指针	鍵盤與指標	Input	キーボードとポインタ	키보드 및 포인터	Eingabe	Saisie	Entrada
+设置	設定	Settings	設定	설정	Einstellungen	Réglages	Ajustes
+连接指南	連線指南	Connection guide	接続ガイド	연결 가이드	Verbindungsanleitung	Guide de connexion	Guía de conexión
+编辑 Mac	編輯 Mac	Edit Mac	Mac を編集	Mac 편집	Mac bearbeiten	Modifier le Mac	Editar Mac
+添加 Mac	加入 Mac	Add Mac	Mac を追加	Mac 추가	Mac hinzufügen	Ajouter un Mac	Añadir Mac
+上次意外退出	上次意外結束	Hu closed unexpectedly	前回、互が予期せず終了しました	Hu가 예기치 않게 종료됨	Hu wurde unerwartet beendet	Hu s’est fermé inopinément	Hu se cerró de forma inesperada
+查看诊断与反馈	檢視診斷與意見回饋	View diagnostics and send feedback	診断とフィードバックを開く	진단 및 피드백 보기	Diagnose und Feedback öffnen	Voir le diagnostic et donner votre avis	Ver diagnóstico y enviar comentarios
+连接你的 Mac	連線到你的 Mac	Connect to your Mac	Mac に接続	Mac에 연결하기	Mit deinem Mac verbinden	Connectez-vous à votre Mac	Conéctate al Mac
+打开 Mac 的屏幕共享，在同一网络下选择设备，或直接输入地址。	開啟 Mac 的「螢幕共享」，選擇同一網路上的裝置，或直接輸入位址。	Turn on Screen Sharing on your Mac. Choose a Mac on this network or enter its address.	Mac で「画面共有」をオンにし、同じネットワークの Mac を選ぶか、アドレスを入力します。	Mac에서 화면 공유를 켜세요. 같은 네트워크에 있는 Mac을 선택하거나 주소를 입력하세요.	Aktiviere die Bildschirmfreigabe auf deinem Mac. Wähle einen Mac im selben Netzwerk oder gib seine Adresse ein.	Activez le partage d’écran sur le Mac. Sélectionnez un Mac sur ce réseau ou saisissez son adresse.	Activa Compartir pantalla en el Mac. Elige un Mac de esta red o introduce su dirección.
+已保存	已儲存	Saved	保存済み	저장됨	Gespeichert	Enregistrés	Guardados
+高性能虚拟屏	高效能虛擬螢幕	High-performance virtual display	高性能仮想ディスプレイ	고성능 가상 디스플레이	Virtuelles Hochleistungsdisplay	Écran virtuel haute performance	Pantalla virtual de alto rendimiento
+Mac 原屏	Mac 原有螢幕	Mac display	Mac の画面	Mac 화면	Mac-Bildschirm	Écran du Mac	Pantalla del Mac
+局域网中的 Mac	區域網路中的 Mac	Macs on this network	ローカルネットワーク上の Mac	이 네트워크의 Mac	Macs im Netzwerk	Mac sur ce réseau	Mac en esta red
+正在查找设备	正在搜尋裝置	Looking for Macs…	Mac を検索中…	Mac 검색 중…	Macs werden gesucht…	Recherche de Mac…	Buscando equipos Mac…
+自动发现已关闭	已關閉自動探索	Discovery is off	自動検出はオフです	자동 검색 꺼짐	Automatische Suche aus	Détection automatique désactivée	Detección automática desactivada
+输入 IP 地址或主机名	輸入 IP 位址或主機名稱	Enter an IP address or hostname	IP アドレスかホスト名を入力	IP 주소 또는 호스트 이름 입력	IP-Adresse oder Hostnamen eingeben	Saisir l’adresse IP ou le nom d’hôte	Introduce la IP o el nombre de host
+已发送唤醒包	已傳送喚醒封包	Wake packet sent	起動パケットを送信しました	깨우기 패킷 전송됨	Aufweckpaket gesendet	Paquet de réveil envoyé	Paquete de activación enviado
+发送失败	傳送失敗	Couldn’t send	送信に失敗しました	전송 실패	Senden fehlgeschlagen	Échec de l’envoi	Error de envío
+添加到主屏幕	加入主畫面	Add to Home screen	ホーム画面に追加	홈 화면에 추가	Zum Startbildschirm hinzufügen	Ajouter à l’écran d’accueil	Añadir a la pantalla de inicio
+系统不支持此操作	系統不支援此操作	Unavailable on this device	この端末では利用できません	이 기기에서 지원하지 않음	Auf diesem Gerät nicht verfügbar	Indisponible sur cet appareil	No disponible en este dispositivo
+删除设备	刪除裝置	Remove Mac	Mac を削除	Mac 삭제	Mac entfernen	Supprimer le Mac	Eliminar Mac
+在 Mac 上打开「系统设置 → 通用 → 共享 → 屏幕共享」，允许你的账户访问。	在 Mac 上開啟「系統設定 → 一般 → 共享 → 螢幕共享」，允許你的帳號存取。	On the Mac, open System Settings → General → Sharing → Screen Sharing and allow access for your account.	Mac の「システム設定 → 一般 → 共有 → 画面共有」で、自分のアカウントにアクセスを許可します。	Mac에서 시스템 설정 → 일반 → 공유 → 화면 공유를 열고 내 계정에 접근을 허용하세요.	Öffne auf dem Mac „Systemeinstellungen → Allgemein → Freigaben → Bildschirmfreigabe“ und erlaube deinem Account den Zugriff.	Sur le Mac, ouvrez Réglages Système → Général → Partage → Partage d’écran et autorisez l’accès à votre compte.	En el Mac, abre Ajustes del Sistema → General → Compartir → Compartir pantalla y permite el acceso a tu cuenta.
+在同一网络下选择 Mac，也可以填写地址和屏幕共享端口。首次登录请核对设备。	選擇同一網路上的 Mac，或輸入位址和螢幕共享連接埠。首次登入時請確認裝置身分。	Choose a Mac on the same network or enter its address and Screen Sharing port. Verify the Mac before you first sign in.	同じネットワーク上の Mac を選ぶか、アドレスと画面共有のポートを入力します。初回ログイン時に接続先を確認してください。	같은 네트워크의 Mac을 선택하거나 주소와 화면 공유 포트를 입력하세요. 처음 로그인할 때 대상 기기를 확인하세요.	Wähle einen Mac im selben Netzwerk oder gib seine Adresse und den Port der Bildschirmfreigabe ein. Prüfe das Gerät vor der ersten Anmeldung.	Choisissez un Mac sur le même réseau ou saisissez son adresse et le port de partage d’écran. Vérifiez l’appareil à la première connexion.	Elige un Mac de la misma red o introduce su dirección y el puerto de Compartir pantalla. Verifica el equipo antes del primer inicio de sesión.
+Apple 芯片 Mac 可使用高性能虚拟屏和声音。原屏会显示 Mac 当前的桌面。	配備 Apple 晶片的 Mac 支援高效能虛擬螢幕和音訊。原有螢幕會顯示 Mac 目前的桌面。	Macs with Apple silicon support a high-performance virtual display with audio. Mac display shows the current desktop.	Apple シリコン搭載 Mac では音声付きの高性能仮想ディスプレイを使えます。「Mac の画面」には現在のデスクトップが表示されます。	Apple Silicon Mac은 고성능 가상 디스플레이와 오디오를 지원합니다. Mac 화면 모드에서는 현재 데스크탑을 봅니다.	Macs mit Apple Chip unterstützen ein virtuelles Hochleistungsdisplay mit Ton. „Mac-Bildschirm“ zeigt den aktuellen Schreibtisch.	Les Mac avec puce Apple prennent en charge l’écran virtuel haute performance avec audio. Le mode Écran du Mac affiche le bureau actuel.	Los Mac con chip de Apple admiten una pantalla virtual de alto rendimiento con audio. El modo Pantalla del Mac muestra el escritorio actual.
+用单指移动指针，双指滚动或轻点右击，三指轻点打开键盘。外接键盘按 ⌘ 或 Win 发送 Command。	用單指移動指標，雙指捲動或輕點以按右鍵，三指輕點打開鍵盤。外接鍵盤按 ⌘ 或 Win 可送出 Command。	Move the pointer with one finger. Scroll or right-click with two fingers. Tap with three fingers for the keyboard. On a physical keyboard, ⌘ or Win sends Command.	1 本指でポインタを移動、2 本指でスクロールまたはタップして右クリック、3 本指のタップでキーボードを表示します。外付けキーボードの ⌘ と Win は Command に対応します。	한 손가락으로 포인터를 옮기고 두 손가락으로 스크롤하거나 탭해 우클릭하세요. 세 손가락으로 탭하면 키보드가 열립니다. 외장 키보드의 ⌘ 또는 Win은 Command로 전송됩니다.	Ein Finger bewegt den Zeiger. Mit zwei Fingern scrollst du oder tippst für einen Rechtsklick. Tippe mit drei Fingern für die Tastatur. ⌘ oder Win sendet die Befehlstaste.	Déplacez le pointeur avec un doigt. Avec deux doigts, faites défiler ou touchez pour un clic droit. Touchez avec trois doigts pour ouvrir le clavier. Sur un clavier externe, ⌘ ou Win envoie Commande.	Mueve el puntero con un dedo. Con dos dedos, desplázate o toca para hacer clic derecho. Toca con tres dedos para abrir el teclado. En un teclado externo, ⌘ o Win envía Comando.
+解锁互	解鎖互	Unlock Hu	互をロック解除	Hu 잠금 해제	Hu entsperren	Déverrouiller Hu	Desbloquear Hu
+请先设置系统锁屏密码	請先設定裝置鎖定密碼	Set up a screen lock first	先に画面ロックを設定してください	먼저 화면 잠금을 설정하세요	Richte zuerst eine Displaysperre ein	Configurez d’abord le verrouillage de l’écran	Primero configura el bloqueo de pantalla
+远程桌面	遠端桌面	Remote desktop	リモートデスクトップ	원격 데스크톱	Remote-Desktop	Bureau à distance	Escritorio remoto
+屏幕共享进行中	螢幕共享中	Screen sharing is active	画面共有中	화면 공유 중	Bildschirmfreigabe aktiv	Partage d’écran en cours	Pantalla compartida
+点按返回远程桌面	點一下返回遠端桌面	Tap to return to your Mac	タップして Mac に戻る	탭하여 Mac으로 돌아가기	Tippen, um zum Mac zurückzukehren	Touchez pour revenir au Mac	Toca para volver al Mac
+断开连接	中斷連線	Disconnect	切断	연결 끊기	Trennen	Déconnexion	Desconectar
+设备地址	裝置位址	Device address	接続先	기기 주소	Geräteadresse	Adresse du Mac	Dirección del Mac
+IP 地址或主机名	IP 位址或主機名稱	IP address or hostname	IP アドレスまたはホスト名	IP 주소 또는 호스트 이름	IP-Adresse oder Hostname	Adresse IP ou nom d’hôte	IP o nombre de host
+端口	連接埠	Port	ポート	포트	Port	Port	Puerto
+显示名称（可选）	顯示名稱（選填）	Display name (optional)	表示名（任意）	표시 이름(선택)	Anzeigename (optional)	Nom affiché (facultatif)	Nombre visible (opcional)
+登录方式	登入方式	Sign-in method	ログイン方法	로그인 방식	Anmeldung	Mode de connexion	Inicio de sesión
+账户	帳號	Account	アカウント	계정	Account	Compte	Cuenta
+请求控制	要求控制	Ask to control	操作を依頼	제어 요청	Steuern	Contrôler	Controlar
+请求观看	要求觀看	Ask to view	表示を依頼	보기 요청	Ansehen	Observer	Observar
+Mac 用户名	Mac 使用者名稱	Mac username	Mac のユーザ名	Mac 사용자 이름	Mac-Benutzername	Utilisateur du Mac	Usuario del Mac
+你的名字	你的名字	Your name	あなたの名前	이름	Dein Name	Votre nom	Tu nombre
+Mac 登录密码	Mac 登入密碼	Mac login password	Mac のログインパスワード	Mac 로그인 암호	Mac-Anmeldepasswort	Mot de passe du Mac	Contraseña del Mac
+记住密码和密钥	記住密碼和金鑰	Remember password and key	パスワードと鍵を保存	암호 및 키 저장	Passwort und Schlüssel sichern	Mémoriser le mot de passe et la clé	Recordar contraseña y clave
+仅观看	僅觀看	View only	表示のみ	보기만	Nur anzeigen	Lecture seule	Solo ver
+Mac 前的人同意后，可访问当前屏幕。	Mac 前的人同意後，即可存取目前的螢幕。	The person at the Mac must approve access to the current screen.	Mac の利用者が承認すると、現在の画面にアクセスできます。	Mac 사용자가 승인하면 현재 화면에 접근할 수 있습니다.	Die Person am Mac muss den Zugriff auf den aktuellen Bildschirm erlauben.	La personne devant le Mac doit autoriser l’accès à l’écran actuel.	La persona que usa el Mac debe autorizar el acceso a la pantalla actual.
+显示方式	顯示方式	Display mode	表示モード	화면 모드	Anzeigemodus	Mode d’affichage	Modo de pantalla
+操作 Mac 显示器上的桌面。	操作 Mac 顯示器上的桌面。	Use the desktop shown on the Mac.	Mac のディスプレイに表示中のデスクトップを操作します。	Mac에 표시된 데스크탑을 제어합니다.	Bediene den Schreibtisch auf dem Mac-Bildschirm.	Utilisez le bureau affiché sur le Mac.	Usa el escritorio que se muestra en el Mac.
+SSH 隧道使用标准模式，不传输声音。	SSH 通道使用標準模式，不傳送音訊。	SSH tunnels use standard mode without audio.	SSH トンネルでは音声なしの標準モードを使用します。	SSH 터널은 오디오 없이 표준 모드로 연결됩니다.	SSH-Tunnel nutzen den Standardmodus ohne Ton.	Le tunnel SSH utilise le mode standard sans audio.	El túnel SSH usa el modo estándar sin audio.
+随窗口调整分辨率，最高 60 帧，支持 Mac 声音。	配合視窗調整解析度，最高每秒 60 格，可播放 Mac 音訊。	Fits the window at up to 60 fps with Mac audio.	ウインドウに合わせて解像度を調整します。最大 60 fps で Mac の音声も再生できます。	창 크기에 맞춰 해상도를 조절합니다. 최대 60fps와 Mac 오디오를 지원합니다.	Passt die Auflösung ans Fenster an. Bis zu 60 Bilder/s mit Mac-Ton.	Résolution adaptée à la fenêtre, jusqu’à 60 i/s avec le son du Mac.	Se ajusta a la ventana, hasta 60 fps con audio del Mac.
+请求独立桌面，实际分辨率由 Mac 决定。	要求獨立桌面，實際解析度由 Mac 決定。	Requests a separate desktop. The Mac sets its resolution.	専用デスクトップを要求します。解像度は Mac が決定します。	별도 데스크탑을 요청합니다. 해상도는 Mac에서 결정합니다.	Fordert einen eigenen Schreibtisch an. Der Mac legt die Auflösung fest.	Demande un bureau distinct. Le Mac choisit la résolution.	Solicita un escritorio independiente. El Mac elige la resolución.
+分辨率	解析度	Resolution	解像度	해상도	Auflösung	Résolution	Resolución
+自动 Retina	自動 Retina	Auto Retina	Retina（自動）	Retina 자동	Retina (automatisch)	Retina automatique	Retina automática
+更多空间	更多空間	More space	スペースを拡大	더 많은 공간	Mehr Fläche	Plus d’espace	Más espacio
+固定 4K	固定 4K	Fixed 4K	4K 固定	4K 고정	Festes 4K	4K fixe	4K fija
+自定义尺寸	自訂尺寸	Custom size	サイズを指定	사용자 지정 크기	Eigene Größe	Taille personnalisée	Tamaño personalizado
+宽度	寬度	Width	幅	너비	Breite	Largeur	Ancho
+高度	高度	Height	高さ	높이	Höhe	Hauteur	Alto
+视频格式	影片格式	Video format	ビデオ形式	비디오 형식	Videoformat	Format vidéo	Formato de vídeo
+自动	自動	Auto	自動	자동	Auto	Auto	Auto
+高性能	高效能	High speed	高性能	고성능	Schnell	Rapide	Rápido
+标准虚拟屏	標準虛擬螢幕	Standard	標準仮想	표준 가상	Standard	Standard	Estándar
+原屏	原有螢幕	Mac display	Mac の画面	Mac 화면	Mac-Display	Écran Mac	Pantalla Mac
+网络与安全	網路與安全	Network & security	ネットワークとセキュリティ	네트워크 및 보안	Netzwerk und Sicherheit	Réseau et sécurité	Red y seguridad
+使用 SSH 隧道	使用 SSH 通道	Use SSH tunnel	SSH トンネルを使用	SSH 터널 사용	SSH-Tunnel verwenden	Utiliser un tunnel SSH	Usar túnel SSH
+连接顺序	連線順序	Connection order	接続順序	연결 순서	Verbindungsreihenfolge	Ordre de connexion	Orden de conexión
+重新查找	重新搜尋	Search again	再検索	다시 검색	Erneut suchen	Relancer la recherche	Buscar de nuevo
+连接局域网后自动查找	連接區域網路後自動搜尋	Search will start on a local network	ローカルネットワークに接続すると検索を開始します	로컬 네트워크 연결 시 자동 검색	Suche startet im lokalen Netzwerk	Recherche automatique sur un réseau local	La búsqueda se iniciará en la red local
+暂时无法查找，请重试	暫時無法搜尋，請重試	Discovery unavailable. Try again.	検索できません。再試行してください	검색할 수 없습니다. 다시 시도하세요	Suche nicht verfügbar. Bitte erneut versuchen.	Recherche indisponible. Veuillez réessayer.	No se puede buscar. Vuelve a intentarlo.
+已发现的设备都在已保存列表中	找到的裝置都已儲存	All discovered devices are already saved	見つかったデバイスはすべて保存済みです	검색된 기기가 모두 저장되어 있습니다	Alle gefundenen Geräte sind bereits gespeichert	Tous les appareils détectés sont déjà enregistrés	Ya se han guardado todos los dispositivos encontrados
+直连	直連	Direct	直接接続	직접 연결	Direkt	Directe	Directa
+直连优先	優先直連	Direct first	直接優先	직접 우선	Direkt zuerst	Directe d’abord	Directa primero
+仅 SSH	僅 SSH	SSH only	SSH のみ	SSH 전용	Nur SSH	SSH seul	Solo SSH
+主地址和备用地址都无法接通时，才尝试 SSH。验证失败时停止。	主位址和備用位址都無法連線時，才嘗試 SSH。驗證失敗時停止。	Try SSH only if neither address can be reached. Stop if authentication fails.	両方のアドレスに接続できない場合のみ SSH を試します。認証に失敗した場合は中止します。	두 주소 모두에 연결할 수 없을 때만 SSH를 시도합니다. 인증 실패 시 중단합니다.	SSH wird nur versucht, wenn beide Adressen unerreichbar sind. Bei fehlgeschlagener Authentifizierung wird abgebrochen.	Essayer SSH uniquement si les deux adresses sont inaccessibles. Arrêter si l’authentification échoue.	Se intenta usar SSH solo si ninguna dirección está disponible. El proceso se detiene si falla la autenticación.
+正在通过 SSH 连接	正在透過 SSH 連線	Connecting via SSH	SSH で接続中	SSH로 연결 중	Verbindung über SSH	Connexion via SSH	Conectando mediante SSH
+连接 Mac 自带的远程登录。首次连接需核对 SSH 指纹。	連線到 Mac 內建的「遠端登入」。首次連線請核對 SSH 指紋。	Uses Remote Login on the Mac. Verify the SSH fingerprint on first connection.	Mac の「リモートログイン」を使います。初回接続時に SSH フィンガープリントを確認してください。	Mac의 원격 로그인을 사용합니다. 처음 연결할 때 SSH 지문을 확인하세요.	Nutzt die entfernte Anmeldung des Mac. Prüfe bei der ersten Verbindung den SSH-Fingerabdruck.	Utilise la session à distance du Mac. Vérifiez l’empreinte SSH à la première connexion.	Usa Inicio de sesión remoto del Mac. Verifica la huella SSH en la primera conexión.
+SSH 地址（默认同上）	SSH 位址（預設同上）	SSH host (same by default)	SSH ホスト（既定は上と同じ）	SSH 주소(기본값은 위와 동일)	SSH-Host (wie oben)	Hôte SSH (identique par défaut)	Host SSH (el mismo por defecto)
+SSH 用户（默认同上）	SSH 使用者（預設同上）	SSH user (same by default)	SSH ユーザ名（既定は上と同じ）	SSH 사용자(기본값은 위와 동일)	SSH-Benutzer (wie oben)	Utilisateur SSH (identique par défaut)	Usuario SSH (el mismo por defecto)
+导入 SSH 私钥	匯入 SSH 私密金鑰	Import SSH private key	SSH 秘密鍵を読み込む	SSH 개인 키 가져오기	Privaten SSH-Schlüssel importieren	Importer la clé privée SSH	Importar clave privada SSH
+移除 SSH 私钥	移除 SSH 私密金鑰	Remove SSH private key	SSH 秘密鍵を削除	SSH 개인 키 제거	Privaten SSH-Schlüssel entfernen	Retirer la clé privée SSH	Quitar clave privada SSH
+私钥口令（可选）	私密金鑰密碼（選填）	Key passphrase (optional)	鍵のパスフレーズ（任意）	키 암호문(선택)	Passphrase (optional)	Phrase secrète (facultatif)	Frase de contraseña (opcional)
+同一台 Mac 的备用地址	同一台 Mac 的備用位址	Alternate address for this Mac	同じ Mac の予備アドレス	이 Mac의 대체 주소	Ersatzadresse für diesen Mac	Autre adresse de ce Mac	Dirección alternativa del mismo Mac
+域名、IPv4 或 IPv6	網域名稱、IPv4 或 IPv6	Domain, IPv4 or IPv6	ドメイン、IPv4 または IPv6	도메인, IPv4 또는 IPv6	Domain, IPv4 oder IPv6	Domaine, IPv4 ou IPv6	Dominio, IPv4 o IPv6
+标准模式始终省流量	標準模式一律節省流量	Always save data in standard mode	標準モードで常に通信量を節約	표준 모드에서 항상 데이터 절약	Im Standardmodus immer Daten sparen	Économiser les données en mode standard	Ahorrar siempre datos en modo estándar
+网络唤醒	網路喚醒	Wake on LAN	ネットワーク経由でスリープ解除	네트워크로 깨우기	Wake-on-LAN	Réveil par le réseau	Activar por red
+网卡 MAC 地址（可选）	網路卡 MAC 位址（選填）	MAC address (optional)	MAC アドレス（任意）	MAC 주소(선택)	MAC-Adresse (optional)	Adresse MAC (facultatif)	Dirección MAC (opcional)
+重置设备身份	重置裝置身分	Reset device trust	デバイスの信頼設定をリセット	기기 신뢰 재설정	Gerätevertrauen zurücksetzen	Réinitialiser la confiance	Restablecer confianza
+请先确认设备没有被替换。下次连接会重新验证。	請先確認裝置未被更換。下次連線時會重新驗證。	Check that this is still the same Mac. You’ll verify it again on the next connection.	同じ Mac であることを確認してください。次回接続時に再認証します。	같은 Mac인지 먼저 확인하세요. 다음 연결 시 다시 확인합니다.	Vergewissere dich, dass es noch derselbe Mac ist. Bei der nächsten Verbindung wird er erneut geprüft.	Assurez-vous qu’il s’agit toujours du même Mac. Il sera vérifié à la prochaine connexion.	Comprueba que sigue siendo el mismo Mac. Se verificará de nuevo en la próxima conexión.
+请检查设备地址和端口	請檢查裝置位址和連接埠	Check the Mac’s address and port	Mac のアドレスとポートを確認してください	Mac 주소와 포트를 확인하세요	Prüfe Adresse und Port des Mac	Vérifiez l’adresse et le port du Mac	Revisa la dirección y el puerto del Mac
+请检查备用地址和端口	請檢查備用位址和連接埠	Check the alternate address and port	予備アドレスとポートを確認してください	대체 주소와 포트를 확인하세요	Prüfe Ersatzadresse und Port	Vérifiez l’autre adresse et son port	Revisa la dirección alternativa y el puerto
+请检查 SSH 设置	請檢查 SSH 設定	Check the SSH settings	SSH 設定を確認してください	SSH 설정을 확인하세요	Prüfe die SSH-Einstellungen	Vérifiez les réglages SSH	Revisa los ajustes de SSH
+请检查网卡 MAC 地址	請檢查網路卡 MAC 位址	Check the network adapter’s MAC address	ネットワークアダプタの MAC アドレスを確認してください	네트워크 어댑터의 MAC 주소를 확인하세요	Prüfe die MAC-Adresse des Netzwerkadapters	Vérifiez l’adresse MAC de la carte réseau	Revisa la dirección MAC del adaptador de red
+请输入名字，最多 63 个字节	請輸入名字，最多 63 個位元組	Enter a name of up to 63 bytes	名前は 63 バイト以内で入力してください	이름은 최대 63바이트로 입력하세요	Gib einen Namen mit höchstens 63 Byte ein	Saisissez un nom de 63 octets maximum	Introduce un nombre de hasta 63 bytes
+请输入密码，最多 63 个字节	請輸入密碼，最多 63 個位元組	Enter a password of up to 63 bytes	パスワードは 63 バイト以内で入力してください	암호는 최대 63바이트로 입력하세요	Gib ein Passwort mit höchstens 63 Byte ein	Saisissez un mot de passe de 63 octets maximum	Introduce una contraseña de hasta 63 bytes
+连接目标已更改，请重新输入密码	連線目標已變更，請重新輸入密碼	The destination changed. Enter the password again.	接続先が変わりました。パスワードを再入力してください。	연결 대상이 변경되었습니다. 암호를 다시 입력하세요.	Das Ziel wurde geändert. Gib das Passwort erneut ein.	La destination a changé. Ressaisissez le mot de passe.	El destino ha cambiado. Vuelve a introducir la contraseña.
+连接目标已更改，请重新导入私钥	連線目標已變更，請重新匯入私密金鑰	The destination changed. Import the private key again.	接続先が変わりました。秘密鍵を再度読み込んでください。	연결 대상이 변경되었습니다. 개인 키를 다시 가져오세요.	Das Ziel wurde geändert. Importiere den privaten Schlüssel erneut.	La destination a changé. Importez de nouveau la clé privée.	El destino ha cambiado. Vuelve a importar la clave privada.
+请输入偶数尺寸，至少 800 × 480，总像素不超过 4K	請輸入偶數尺寸，至少 800 × 480，總像素不超過 4K	Use even dimensions of at least 800 × 480, up to 4K total pixels.	幅と高さは偶数で、800 × 480 以上、総画素数は 4K 以下にしてください。	가로와 세로를 짝수로 입력하세요. 최소 800 × 480, 총 픽셀 수는 4K 이하여야 합니다.	Nutze gerade Maße ab 800 × 480 mit maximal der Pixelzahl von 4K.	Utilisez des dimensions paires d’au moins 800 × 480, sans dépasser le nombre de pixels de la 4K.	Usa dimensiones pares de al menos 800 × 480, sin superar los píxeles totales de 4K.
+无法保存设备	無法儲存裝置	Couldn’t save this Mac	Mac を保存できません	Mac을 저장할 수 없습니다	Mac konnte nicht gespeichert werden	Impossible d’enregistrer ce Mac	No se pudo guardar el Mac
+无法打开文件	無法開啟檔案	Couldn’t open the file	ファイルを開けません	파일을 열 수 없습니다	Datei kann nicht geöffnet werden	Impossible d’ouvrir le fichier	No se pudo abrir el archivo
+外接键盘	外接鍵盤	External keyboard	外付けキーボード	외장 키보드	Externe Tastatur	Clavier externe	Teclado externo
+接管系统快捷键	接管系統快速鍵	Send system shortcuts to Mac	システムのショートカットを Mac に送信	시스템 단축키를 Mac으로 전송	Systemkürzel an den Mac senden	Envoyer les raccourcis système au Mac	Enviar atajos del sistema al Mac
+仅远程桌面在前台时接管系统组合键。长按 Esc 退出。	僅在遠端桌面位於前景時接管系統組合鍵。長按 Esc 退出。	Only captures shortcuts while the remote desktop is in the foreground. Hold Esc to exit.	リモートデスクトップが前面にある間だけ有効です。Esc の長押しで解除できます。	원격 데스크톱이 전면에 있을 때만 단축키를 전달합니다. Esc를 길게 누르면 종료됩니다.	Nur aktiv, wenn der Remote-Desktop im Vordergrund ist. Halte Esc zum Beenden gedrückt.	Actif uniquement lorsque le bureau distant est au premier plan. Maintenez Échap pour quitter.	Solo se capturan atajos con el escritorio remoto en primer plano. Mantén Esc para salir.
+需要在系统辅助功能里启用快捷键服务。仅处理前台会话的按键。	需在系統輔助使用設定中啟用快速鍵服務。只處理前景連線的按鍵。	Enable the shortcut service in Android Accessibility. It only handles keys in the foreground session.	Android のユーザー補助設定でショートカットサービスを有効にしてください。前面のセッションでのみキーを処理します。	Android 접근성 설정에서 단축키 서비스를 켜세요. 전면 세션의 키만 처리합니다.	Aktiviere den Dienst in den Android-Bedienungshilfen. Er verarbeitet nur Eingaben in der aktiven Sitzung.	Activez le service de raccourcis dans les réglages d’accessibilité Android. Seule la session au premier plan est concernée.	Activa el servicio de atajos en Accesibilidad de Android. Solo procesa las teclas de la sesión en primer plano.
+辅助功能快捷键服务	輔助使用快速鍵服務	Accessibility shortcut service	ユーザー補助のショートカットサービス	접근성 단축키 서비스	Dienst für Tastenkürzel	Service d’accessibilité pour les raccourcis	Servicio de accesibilidad para atajos
+Ctrl 发送 ⌘	Ctrl 送出 ⌘	Send Ctrl as ⌘	Ctrl を ⌘ として送信	Ctrl을 ⌘로 전송	Strg als ⌘ senden	Envoyer Ctrl comme ⌘	Enviar Ctrl como ⌘
+交换 Alt 和 Win 的位置	交換 Alt 和 Win 的位置	Swap Alt and Win	Alt と Win を入れ替える	Alt와 Win 바꾸기	Alt und Win tauschen	Inverser Alt et Win	Intercambiar Alt y Win
+原样发送 Caps Lock	原樣送出 Caps Lock	Pass Caps Lock through	Caps Lock をそのまま送信	Caps Lock 그대로 전송	Feststelltaste unverändert senden	Transmettre Verr. maj. tel quel	Enviar Bloq Mayús sin cambios
+默认 Win 对应 ⌘，Alt 对应 ⌥，单按 Caps Lock 发送 ⌃空格切换 Mac 输入法。	預設 Win 對應 ⌘，Alt 對應 ⌥。單按 Caps Lock 會送出 ⌃空白鍵，切換 Mac 輸入法。	By default, Win sends ⌘ and Alt sends ⌥. Press Caps Lock alone to send ⌃Space and switch the Mac’s input source.	通常、Win は ⌘、Alt は ⌥ に対応します。Caps Lock を単独で押すと ⌃スペースを送り、Mac の入力ソースを切り替えます。	기본적으로 Win은 ⌘, Alt는 ⌥로 전송됩니다. Caps Lock만 누르면 ⌃스페이스가 전송되어 Mac 입력 소스가 바뀝니다.	Win sendet standardmäßig ⌘ und Alt sendet ⌥. Die Feststelltaste allein sendet ⌃Leertaste und wechselt die Eingabequelle des Mac.	Par défaut, Win envoie ⌘ et Alt envoie ⌥. La touche Verr. maj. seule envoie ⌃Espace pour changer de source de saisie sur le Mac.	Por defecto, Win envía ⌘ y Alt envía ⌥. Pulsa solo Bloq Mayús para enviar ⌃Espacio y cambiar la fuente de entrada del Mac.
+使用本地键盘布局输入字符	使用本機鍵盤配置輸入字元	Use the local keyboard layout	端末のキーボード配列で入力	기기 키보드 레이아웃 사용	Lokales Tastaturlayout verwenden	Utiliser la disposition locale du clavier	Usar la distribución del teclado local
+文本光标自动唤起软键盘	文字游標自動叫出螢幕鍵盤	Show keyboard at text cursor	文字カーソルでキーボードを自動表示	텍스트 커서에서 키보드 자동 표시	Bei Textcursor Tastatur einblenden	Afficher le clavier au curseur de texte	Mostrar teclado con el cursor de texto
+检测到实体键盘时不自动弹出。	偵測到實體鍵盤時不會自動彈出。	Stays hidden when a physical keyboard is connected.	物理キーボードの接続時は自動表示しません。	실물 키보드가 연결되어 있으면 자동 표시되지 않습니다.	Bei angeschlossener Tastatur bleibt die Bildschirmtastatur ausgeblendet.	Le clavier ne s’ouvre pas automatiquement si un clavier physique est connecté.	No aparece automáticamente si hay un teclado físico conectado.
+编辑快捷键菜单	編輯快速鍵選單	Edit shortcut menu	ショートカットメニューを編集	단축키 메뉴 편집	Kürzelmenü bearbeiten	Modifier le menu des raccourcis	Editar el menú de atajos
+鼠标与触控板	滑鼠與觸控式軌跡板	Mouse & trackpad	マウスとトラックパッド	마우스 및 트랙패드	Maus und Trackpad	Souris et trackpad	Ratón y trackpad
+触控板	觸控式軌跡板	Trackpad	トラックパッド	트랙패드	Trackpad	Trackpad	Trackpad
+直接触控	直接觸控	Direct touch	直接タッチ	직접 터치	Direkteingabe	Tactile direct	Toque directo
+反转滚动方向	反轉捲動方向	Reverse scrolling	スクロール方向を反転	스크롤 방향 반전	Scrollrichtung umkehren	Inverser le défilement	Invertir desplazamiento
+指针速度	指標速度	Pointer speed	ポインタの速度	포인터 속도	Zeigergeschwindigkeit	Vitesse du pointeur	Velocidad del puntero
+电视遥控器控制指针	電視遙控器控制指標	Move pointer with TV remote	テレビのリモコンでポインタを操作	TV 리모컨으로 포인터 이동	Zeiger per TV-Fernbedienung steuern	Piloter le pointeur avec la télécommande	Controlar el puntero con el mando de TV
+三指手势	三指手勢	Three-finger gestures	3 本指のジェスチャ	세 손가락 제스처	Dreifingergesten	Gestes à trois doigts	Gestos con tres dedos
+上滑	向上滑	Swipe up	上にスワイプ	위로 쓸기	Nach oben streichen	Balayer vers le haut	Deslizar arriba
+下滑	向下滑	Swipe down	下にスワイプ	아래로 쓸기	Nach unten streichen	Balayer vers le bas	Deslizar abajo
+左滑	向左滑	Swipe left	左にスワイプ	왼쪽으로 쓸기	Nach links streichen	Balayer vers la gauche	Deslizar a la izquierda
+右滑	向右滑	Swipe right	右にスワイプ	오른쪽으로 쓸기	Nach rechts streichen	Balayer vers la droite	Deslizar a la derecha
+轻点	輕點	Tap	タップ	탭	Tippen	Toucher	Tocar
+使用 Cmd、Opt、Ctrl、Shift 和键名，以 + 连接。Keyboard 表示软键盘。	使用 Cmd、Opt、Ctrl、Shift 和按鍵名稱，以 + 連接。Keyboard 代表螢幕鍵盤。	Join Cmd, Opt, Ctrl, Shift and a key name with +. Use Keyboard for the on-screen keyboard.	Cmd、Opt、Ctrl、Shift とキー名を + でつなぎます。画面キーボードは Keyboard と入力します。	Cmd, Opt, Ctrl, Shift와 키 이름을 +로 연결하세요. 화면 키보드는 Keyboard로 지정하세요.	Verbinde Cmd, Opt, Ctrl, Shift und den Tastennamen mit +. Keyboard steht für die Bildschirmtastatur.	Reliez Cmd, Opt, Ctrl, Shift et le nom d’une touche avec +. Utilisez Keyboard pour le clavier à l’écran.	Une Cmd, Opt, Ctrl, Shift y el nombre de la tecla con +. Usa Keyboard para el teclado en pantalla.
+无效快捷键	無效的快速鍵	Invalid shortcut	無効なショートカットです	잘못된 단축키	Ungültiges Tastenkürzel	Raccourci non valide	Atajo no válido
+每行一个组合键，按行排序，最多 32 个。	每行一組快速鍵，依行排列，最多 32 組。	One shortcut per line, in menu order. Up to 32 shortcuts.	メニューの順に 1 行に 1 つ、最大 32 個まで入力できます。	메뉴 순서대로 한 줄에 하나씩 최대 32개를 입력하세요.	Ein Kürzel pro Zeile in Menü-Reihenfolge, maximal 32.	Un raccourci par ligne, dans l’ordre du menu. Maximum 32.	Un atajo por línea, en el orden del menú. Máximo 32.
+仅在控制 Mac 时转发外接键盘快捷键，不读取屏幕内容，不记录按键。你可以随时在系统设置中关闭。	僅在控制 Mac 時轉送外接鍵盤快速鍵，不讀取螢幕內容，也不記錄按鍵。可隨時在系統設定關閉。	Hu forwards external keyboard shortcuts only while you control a Mac. It never reads screen content or records keystrokes. You can turn it off in system settings.	Mac の操作中のみ外付けキーボードのショートカットを転送します。画面の読み取りやキー入力の記録はしません。システム設定でいつでも無効にできます。	Mac을 제어하는 동안에만 외장 키보드 단축키를 전달합니다. 화면을 읽거나 키 입력을 기록하지 않습니다. 시스템 설정에서 언제든지 끌 수 있습니다.	Hu leitet Tastenkürzel nur beim Steuern eines Mac weiter. Der Dienst liest keine Bildschirminhalte und protokolliert keine Tasten. Du kannst ihn jederzeit in den Systemeinstellungen deaktivieren.	Hu transmet les raccourcis externes uniquement lorsque vous contrôlez un Mac. Le service ne lit pas l’écran et n’enregistre pas les frappes. Vous pouvez le désactiver dans les réglages système.	Hu solo reenvía atajos externos mientras controlas un Mac. El servicio no lee la pantalla ni registra las pulsaciones. Puedes desactivarlo en los ajustes del sistema.
+打开设置	打開設定	Open settings	設定を開く	설정 열기	Einstellungen öffnen	Ouvrir les réglages	Abrir ajustes
+外观	外觀	Appearance	外観	화면 스타일	Erscheinungsbild	Apparence	Aspecto
+跟随系统	跟隨系統	System	システム	시스템	System	Système	Sistema
+浅色	淺色	Light	ライト	라이트	Hell	Clair	Claro
+深色	深色	Dark	ダーク	다크	Dunkel	Sombre	Oscuro
+语言	語言	Language	言語	언어	Sprache	Langue	Idioma
+连接与后台	連線與背景執行	Connection & background	接続とバックグラウンド	연결 및 백그라운드	Verbindung und Hintergrund	Connexion et arrière-plan	Conexión y segundo plano
+自动发现局域网设备	自動探索區域網路裝置	Find Macs on this network	ネットワーク上の Mac を自動検出	네트워크에서 Mac 자동 검색	Macs im Netzwerk automatisch finden	Détecter les Mac du réseau	Detectar Mac en la red local
+自动重连	自動重新連線	Reconnect automatically	自動再接続	자동 재연결	Automatisch neu verbinden	Reconnexion automatique	Reconexión automática
+自动同步剪贴板	自動同步剪貼簿	Sync clipboard automatically	クリップボードを自動同期	클립보드 자동 동기화	Zwischenablage automatisch abgleichen	Synchroniser le presse-papiers	Sincronizar el portapapeles
+返回桌面时进入画中画	返回主畫面時進入子母畫面	Picture-in-picture on Home	ホームに戻るとピクチャインピクチャ	홈으로 이동 시 화면 속 화면	Bild im Bild auf dem Startbildschirm	Image dans l’image à l’accueil	Imagen en imagen al ir a Inicio
+后台继续播放声音	在背景繼續播放音訊	Keep playing audio in background	バックグラウンドで音声を再生	백그라운드 오디오 재생	Ton im Hintergrund weiter abspielen	Continuer l’audio en arrière-plan	Reproducir audio en segundo plano
+立即断开	立即中斷	Disconnect immediately	すぐに切断	즉시 연결 끊기	Sofort trennen	Déconnexion immédiate	Desconectar de inmediato
+保持连接	保持連線	Stay connected	接続を維持	연결 유지	Verbunden bleiben	Rester connecté	Mantener la conexión
+后台超时	背景逾時	Background timeout	バックグラウンドの制限時間	백그라운드 제한 시간	Zeitlimit im Hintergrund	Délai en arrière-plan	Límite en segundo plano
+隐私与安全	隱私權與安全性	Privacy & security	プライバシーとセキュリティ	개인정보 보호 및 보안	Datenschutz und Sicherheit	Confidentialité et sécurité	Privacidad y seguridad
+应用锁	App 鎖定	App lock	アプリロック	앱 잠금	App-Sperre	Verrouillage de l’app	Bloqueo de la app
+开启后，返回应用需要指纹、面容或锁屏密码，并停用自动画中画。	開啟後，返回 App 需使用指紋、臉部或裝置密碼，並停用自動子母畫面。	Require fingerprint, face or screen lock when returning to Hu. Disables automatic picture-in-picture.	アプリに戻るときに指紋、顔、または画面ロックで認証します。自動ピクチャインピクチャは無効になります。	앱으로 돌아올 때 지문, 얼굴 또는 화면 잠금으로 인증합니다. 자동 화면 속 화면은 꺼집니다.	Beim Zurückkehren mit Fingerabdruck, Gesicht oder Displaysperre entsperren. Automatisches Bild im Bild wird deaktiviert.	Au retour dans Hu, utilisez votre empreinte, votre visage ou le code de l’appareil. L’image dans l’image automatique est désactivée.	Al volver a Hu, usa la huella, el rostro o el bloqueo de pantalla. Se desactiva la imagen en imagen automática.
+关于	關於	About	このアプリについて	정보	Info	À propos	Acerca de
+检查更新	檢查更新	Check for updates	アップデートを確認	업데이트 확인	Nach Updates suchen	Rechercher des mises à jour	Buscar actualizaciones
+诊断与反馈	診斷與意見回饋	Diagnostics & feedback	診断とフィードバック	진단 및 피드백	Diagnose und Feedback	Diagnostic et avis	Diagnóstico y comentarios
+开源许可	開放原始碼授權	Open-source licenses	オープンソースライセンス	오픈소스 라이선스	Open-Source-Lizenzen	Licences open source	Licencias de código abierto
+软键盘	螢幕鍵盤	On-screen keyboard	画面キーボード	화면 키보드	Bildschirmtastatur	Clavier à l’écran	Teclado en pantalla
+报告只含版本和会话统计。检查内容后可保存或选择分享对象。	報告僅包含版本和連線統計。檢查內容後可儲存，或選擇分享對象。	The report includes only version and session statistics. Review it before saving or sharing it.	レポートにはバージョンとセッション統計のみが含まれます。内容を確認してから保存または共有できます。	보고서에는 버전 및 세션 통계만 포함됩니다. 내용을 확인하고 저장하거나 공유하세요.	Der Bericht enthält nur Version und Sitzungsstatistiken. Prüfe ihn vor dem Speichern oder Teilen.	Le rapport contient uniquement la version et les statistiques de session. Vérifiez-le avant de l’enregistrer ou de le partager.	El informe solo incluye la versión y las estadísticas de sesión. Revísalo antes de guardarlo o compartirlo.
+描述问题（可选）	描述問題（選填）	Describe the issue (optional)	問題の説明（任意）	문제 설명(선택)	Problem beschreiben (optional)	Décrivez le problème (facultatif)	Describe el problema (opcional)
+已保存至下载文件夹	已儲存到「下載項目」	Saved to Downloads	ダウンロードフォルダに保存しました	다운로드 폴더에 저장됨	Unter Downloads gespeichert	Enregistré dans Téléchargements	Guardado en Descargas
+打开 GitHub 反馈页	開啟 GitHub 意見回饋頁面	Report an issue on GitHub	GitHub で問題を報告	GitHub에 문제 신고	Problem auf GitHub melden	Signaler un problème sur GitHub	Informar de un problema en GitHub
+分享报告	分享報告	Share report	レポートを共有	보고서 공유	Bericht teilen	Partager le rapport	Compartir informe
+查看源代码	檢視原始碼	View source code	ソースコードを表示	소스 코드 보기	Quellcode ansehen	Voir le code source	Ver código fuente
+正在检查更新	正在檢查更新	Checking for updates…	アップデートを確認中…	업데이트 확인 중…	Suche nach Updates…	Recherche de mises à jour…	Buscando actualizaciones…
+发现新版本	找到新版本	Update available	アップデートがあります	새 버전 사용 가능	Update verfügbar	Mise à jour disponible	Actualización disponible
+下载	下載項目	Downloads	ダウンロード	다운로드	Downloads	Téléchargements	Descargas
+没有可用的 Android 更新	沒有可用的 Android 更新	No Android update available	Android 版は最新です	사용 가능한 Android 업데이트 없음	Kein Android-Update verfügbar	Aucune mise à jour Android disponible	No hay actualizaciones para Android
+检查更新失败	檢查更新失敗	Couldn’t check for updates	アップデートを確認できません	업데이트를 확인할 수 없습니다	Update-Suche fehlgeschlagen	Impossible de rechercher les mises à jour	No se pudieron buscar actualizaciones
+下载或签名校验失败	下載或簽章驗證失敗	Download or signature check failed	ダウンロードまたは署名の検証に失敗しました	다운로드 또는 서명 확인 실패	Download oder Signaturprüfung fehlgeschlagen	Échec du téléchargement ou de la vérification de la signature	Falló la descarga o la verificación de la firma
+简体中文	簡體中文	Simplified Chinese	簡体字中国語	중국어 간체	Chinesisch (vereinfacht)	Chinois simplifié	Chino simplificado
+繁體中文	繁體中文	Traditional Chinese	繁体字中国語	중국어 번체	Chinesisch (traditionell)	Chinois traditionnel	Chino tradicional
+日本語	日文	Japanese	日本語	일본어	Japanisch	Japonais	Japonés
+剪贴板不可用	剪貼簿無法使用	Clipboard unavailable	クリップボードを利用できません	클립보드 사용 불가	Zwischenablage nicht verfügbar	Presse-papiers indisponible	Portapapeles no disponible
+已复制	已拷貝	Copied	コピーしました	복사됨	Kopiert	Copié	Copiado
+剪贴板	剪貼簿	Clipboard	クリップボード	클립보드	Zwischenablage	Presse-papiers	Portapapeles
+发送本机剪贴板	傳送本機剪貼簿	Send clipboard to Mac	端末のクリップボードを Mac に送信	기기 클립보드를 Mac에 전송	Zwischenablage an Mac senden	Envoyer le presse-papiers au Mac	Enviar portapapeles al Mac
+读取 Mac 剪贴板	讀取 Mac 剪貼簿	Get Mac clipboard	Mac のクリップボードを取得	Mac 클립보드 가져오기	Mac-Zwischenablage abrufen	Lire le presse-papiers du Mac	Leer portapapeles del Mac
+同步会话中的文字、PNG 和 JPEG 图片，单张不超过 8 MiB。	同步連線中的文字、PNG 和 JPEG 圖片，每張不超過 8 MiB。	Sync text and PNG or JPEG images during the session. Up to 8 MiB per image.	セッション中にテキストと PNG・JPEG 画像を同期します。画像は 1 枚 8 MiB までです。	세션 중 텍스트와 PNG, JPEG 이미지를 동기화합니다. 이미지당 최대 8 MiB입니다.	Text und PNG- oder JPEG-Bilder während der Sitzung abgleichen. Maximal 8 MiB pro Bild.	Synchronisez le texte et les images PNG ou JPEG pendant la session. Maximum 8 MiB par image.	Sincroniza texto e imágenes PNG o JPEG durante la sesión. Máximo 8 MiB por imagen.
+文件传输	檔案傳輸	File transfer	ファイル転送	파일 전송	Dateiübertragung	Transfert de fichiers	Transferencia de archivos
+发送文件	傳送檔案	Send files	ファイルを送信	파일 보내기	Dateien senden	Envoyer des fichiers	Enviar archivos
+也可以拖放文件到远程桌面	也可以將檔案拖放到遠端桌面	You can also drop files on the remote desktop	リモートデスクトップへのドラッグ＆ドロップも可能です	원격 데스크톱에 파일을 끌어다 놓을 수도 있습니다	Du kannst Dateien auch auf den Remote-Desktop ziehen	Vous pouvez aussi déposer des fichiers sur le bureau distant	También puedes arrastrar archivos al escritorio remoto
+接收 Finder 选中项	接收 Finder 所選項目	Get Finder selection	Finder の選択項目を受信	Finder 선택 항목 받기	Finder-Auswahl empfangen	Recevoir la sélection du Finder	Recibir selección del Finder
+按完整路径接收	依完整路徑接收	Get file by full path	フルパスで受信	전체 경로로 받기	Über vollständigen Pfad empfangen	Recevoir par chemin complet	Recibir por ruta completa
+接收文件	接收檔案	Receive files	ファイルを受信	파일 받기	Dateien empfangen	Recevoir des fichiers	Recibir archivos
+接收	接收	Receive	受信	받기	Empfangen	Recevoir	Recibir
+请检查文件路径	請檢查檔案路徑	Check the file path	ファイルパスを確認してください	파일 경로를 확인하세요	Prüfe den Dateipfad	Vérifiez le chemin du fichier	Revisa la ruta del archivo
+单个文件最多 128 MiB，接收后保存在 Download/Hu。	每個檔案最多 128 MiB，接收後儲存在 Download/Hu。	Up to 128 MiB per file. Received files are saved in Download/Hu.	1 ファイル 128 MiB までです。受信したファイルは Download/Hu に保存されます。	파일당 최대 128 MiB입니다. 받은 파일은 Download/Hu에 저장됩니다.	Maximal 128 MiB pro Datei. Empfangene Dateien werden in Download/Hu gespeichert.	Maximum 128 MiB par fichier. Les fichiers reçus sont enregistrés dans Download/Hu.	Hasta 128 MiB por archivo. Los archivos recibidos se guardan en Download/Hu.
+Mac 目标文件夹	Mac 目標檔案夾	Destination folder on Mac	Mac の保存先フォルダ	Mac 대상 폴더	Zielordner auf dem Mac	Dossier de destination sur le Mac	Carpeta de destino en el Mac
+桌面	桌面	Desktop	デスクトップ	데스크탑	Schreibtisch	Bureau	Escritorio
+文稿	文件	Documents	書類	문서	Dokumente	Documents	Documentos
+已选择文件	已選擇檔案	Files selected	選択したファイル	선택한 파일	Ausgewählte Dateien	Fichiers sélectionnés	Archivos seleccionados
+选择文件	選擇檔案	Choose files	ファイルを選択	파일 선택	Dateien auswählen	Choisir les fichiers	Elegir archivos
+发送	傳送	Send	送信	보내기	Senden	Envoyer	Enviar
+正在准备	正在準備	Preparing…	準備中…	준비 중…	Vorbereitung…	Préparation…	Preparando…
+已发送	已傳送	Sent	送信しました	전송됨	Gesendet	Envoyé	Enviado
+传输失败，请检查文件、路径和共享权限	傳輸失敗，請檢查檔案、路徑和共享權限	Transfer failed. Check the file, path and sharing permissions.	転送できません。ファイル、パス、共有のアクセス権を確認してください。	전송에 실패했습니다. 파일, 경로 및 공유 권한을 확인하세요.	Übertragung fehlgeschlagen. Prüfe Datei, Pfad und Freigaberechte.	Échec du transfert. Vérifiez le fichier, le chemin et les autorisations de partage.	Error de transferencia. Revisa el archivo, la ruta y los permisos de uso compartido.
+正在连接	正在連線	Connecting…	接続中…	연결 중…	Verbindung wird hergestellt…	Connexion en cours…	Conectando…
+连接超时	連線逾時	Connection timed out	接続がタイムアウトしました	연결 시간 초과	Zeitüberschreitung beim Verbinden	Délai de connexion dépassé	Se agotó el tiempo de conexión
+按 Esc 释放鼠标	按 Esc 釋放滑鼠	Press Esc to release the mouse	Esc でマウスを解放	Esc를 눌러 마우스 잠금 해제	Esc gibt die Maus frei	Appuyez sur Échap pour libérer la souris	Pulsa Esc para liberar el ratón
+请更新 Android 系统 WebView	請更新 Android System WebView	Update Android System WebView	Android System WebView を更新してください	Android 시스템 WebView를 업데이트하세요	Aktualisiere Android System WebView	Mettez à jour Android System WebView	Actualiza Android System WebView
+核对 SSH 主机指纹	核對 SSH 主機指紋	Verify SSH host fingerprint	SSH ホストのフィンガープリントを確認	SSH 호스트 지문 확인	SSH-Host-Fingerabdruck prüfen	Vérifier l’empreinte de l’hôte SSH	Verifica la huella del host SSH
+信任并连接	信任並連線	Trust and connect	信頼して接続	신뢰하고 연결	Vertrauen und verbinden	Faire confiance et se connecter	Confiar y conectar
+SSH 主机指纹已更改，连接已阻止	SSH 主機指紋已變更，已阻擋連線	Connection blocked. The SSH host fingerprint changed.	SSH ホストのフィンガープリントが変わったため、接続をブロックしました。	SSH 호스트 지문이 변경되어 연결이 차단되었습니다.	Verbindung blockiert. Der SSH-Host-Fingerabdruck hat sich geändert.	Connexion bloquée. L’empreinte de l’hôte SSH a changé.	Conexión bloqueada. La huella del host SSH ha cambiado.
+无法建立 SSH 隧道	無法建立 SSH 通道	Couldn’t open the SSH tunnel	SSH トンネルを確立できません	SSH 터널을 열 수 없습니다	SSH-Tunnel konnte nicht geöffnet werden	Impossible d’ouvrir le tunnel SSH	No se pudo abrir el túnel SSH
+无法建立连接	無法建立連線	Couldn’t connect	接続できません	연결할 수 없습니다	Keine Verbindung möglich	Connexion impossible	No se pudo conectar
+正在验证账户	正在驗證帳號	Verifying account…	アカウントを確認中…	계정 확인 중…	Account wird geprüft…	Vérification du compte…	Verificando cuenta…
+正在创建虚拟屏	正在建立虛擬螢幕	Creating virtual display…	仮想ディスプレイを作成中…	가상 디스플레이 생성 중…	Virtuelles Display wird erstellt…	Création de l’écran virtuel…	Creando pantalla virtual…
+正在重连	正在重新連線	Reconnecting…	再接続中…	다시 연결 중…	Erneute Verbindung…	Reconnexion…	Reconectando…
+设备身份校验失败，请核对地址和密钥	裝置身分驗證失敗，請核對位址和金鑰	Couldn’t verify the Mac. Check the address and key.	Mac を確認できません。アドレスと鍵を確認してください。	Mac을 확인할 수 없습니다. 주소와 키를 확인하세요.	Der Mac konnte nicht überprüft werden. Prüfe Adresse und Schlüssel.	Impossible de vérifier le Mac. Vérifiez l’adresse et la clé.	No se pudo verificar el Mac. Revisa la dirección y la clave.
+登录失败，请检查账户、密码或共享权限	登入失敗，請檢查帳號、密碼或共享權限	Sign-in failed. Check your account, password and sharing permissions.	ログインできません。アカウント、パスワード、共有のアクセス権を確認してください。	로그인에 실패했습니다. 계정, 암호 및 공유 권한을 확인하세요.	Anmeldung fehlgeschlagen. Prüfe Account, Passwort und Freigaberechte.	Échec de la connexion. Vérifiez le compte, le mot de passe et les autorisations de partage.	Error al iniciar sesión. Revisa la cuenta, la contraseña y los permisos de uso compartido.
+连接已断开，请检查网络和屏幕共享设置	連線已中斷，請檢查網路和螢幕共享設定	Disconnected. Check your network and Screen Sharing settings.	接続が切れました。ネットワークと画面共有の設定を確認してください。	연결이 끊어졌습니다. 네트워크와 화면 공유 설정을 확인하세요.	Verbindung getrennt. Prüfe Netzwerk und Bildschirmfreigabe.	Connexion interrompue. Vérifiez le réseau et les réglages du partage d’écran.	Se perdió la conexión. Revisa la red y los ajustes de Compartir pantalla.
+等待 Mac 允许	等待 Mac 允許	Waiting for approval on the Mac…	Mac での承認を待っています…	Mac 승인 대기 중…	Warte auf Zustimmung am Mac…	En attente d’autorisation sur le Mac…	Esperando autorización en el Mac…
+正在检查查看器	正在檢查檢視器	Checking viewer…	ビューアを確認中…	뷰어 확인 중…	Anzeige wird geprüft…	Vérification de la visionneuse…	Comprobando visor…
+后台连接不可用	背景連線無法使用	Background connection unavailable	バックグラウンド接続を利用できません	백그라운드 연결 불가	Hintergrundverbindung nicht verfügbar	Connexion en arrière-plan indisponible	Conexión en segundo plano no disponible
+会话工具	連線工具	Session tools	セッションツール	세션 도구	Sitzungswerkzeuge	Outils de session	Herramientas de sesión
+快捷键	快速鍵	Shortcuts	ショートカット	단축키	Tastenkürzel	Raccourcis	Atajos
+锁定鼠标	鎖定滑鼠	Lock mouse	マウスを固定	마우스 잠금	Maus einfangen	Capturer la souris	Capturar ratón
+声音	音訊	Audio	音声	오디오	Ton	Audio	Audio
+切换显示器	切換顯示器	Switch display	ディスプレイを切り替える	디스플레이 전환	Bildschirm wechseln	Changer d’écran	Cambiar de pantalla
+恢复声音	恢復音訊	Unmute	消音を解除	음소거 해제	Ton einschalten	Réactiver le son	Activar sonido
+静音	靜音	Mute	消音	음소거	Stummschalten	Couper le son	Silenciar
+画中画	子母畫面	Picture-in-picture	ピクチャインピクチャ	화면 속 화면	Bild im Bild	Image dans l’image	Imagen en imagen
+会话诊断	連線診斷	Session diagnostics	セッション診断	세션 진단	Sitzungsdiagnose	Diagnostic de session	Diagnóstico de sesión
+解锁 Mac	解鎖 Mac	Unlock Mac	Mac のロックを解除	Mac 잠금 해제	Mac entsperren	Déverrouiller le Mac	Desbloquear Mac
+请确认焦点在 Mac 密码框。验证后将输入登录密码。	請確認游標位於 Mac 密碼欄位。驗證後將輸入登入密碼。	Make sure the Mac password field is focused. Hu will type your login password after verification.	Mac のパスワード欄が選択されていることを確認してください。認証後にログインパスワードを入力します。	Mac 암호 입력란에 커서가 있는지 확인하세요. 인증 후 로그인 암호가 입력됩니다.	Prüfe, ob das Passwortfeld auf dem Mac aktiv ist. Nach der Bestätigung gibt Hu dein Anmeldepasswort ein.	Vérifiez que le champ de mot de passe du Mac est actif. Après vérification, Hu saisira votre mot de passe.	Asegúrate de que el campo de contraseña del Mac esté activo. Tras la verificación, Hu escribirá tu contraseña de inicio de sesión.
+验证	驗證	Verify	認証	인증	Bestätigen	Vérifier	Verificar
+全部显示器	所有顯示器	All displays	すべてのディスプレイ	모든 디스플레이	Alle Bildschirme	Tous les écrans	Todas las pantallas
+画面提交	畫面提交	Frames submitted	フレーム送出	프레임 제출	Übergebene Bilder	Images soumises	Fotogramas enviados
+视频输出回调	影片輸出回呼	Video output callbacks	映像出力コールバック	비디오 출력 콜백	Videoausgabe-Callbacks	Rappels de sortie vidéo	Callbacks de salida de vídeo
+解码积压	解碼積壓	Decoder backlog	未処理フレーム	디코딩 대기	Dekodierwarteschlange	File de décodage	Cola de decodificación
+丢包	封包遺失	Packets lost	パケット損失	손실 패킷	Verlorene Pakete	Paquets perdus	Paquetes perdidos
+视频解码与提交	影片解碼與提交	Video decode and submission	動画のデコードと送信	동영상 디코딩 및 제출	Videodekodierung und Übergabe	Décodage et envoi vidéo	Decodificación y envío de vídeo
+音频缓冲	音訊緩衝	Audio buffer	音声バッファ	오디오 버퍼	Audiopuffer	Mémoire tampon audio	Búfer de audio
+欠载	欠載	Underruns	バッファ不足	언더런	Pufferunterläufe	Sous-alimentations	Agotamientos
+继续	繼續	Continue	続ける	계속	Weiter	Continuer	Continuar
+内容过长，请缩短描述或保存报告。	內容過長，請縮短描述或儲存報告。	Shorten your description or save the report.	説明を短くするか、レポートを保存してください。	설명을 줄이거나 보고서를 저장하세요.	Beschreibung kürzen oder Bericht speichern.	Raccourcissez la description ou enregistrez le rapport.	Acorta la descripción o guarda el informe.
+将把描述和诊断报告带到 GitHub。提交后内容公开，并获得问题编号。请先移除隐私信息。	將把描述和診斷報告帶到 GitHub。送出後內容公開，並取得問題編號。請先移除私人資訊。	GitHub will receive your description and diagnostics. Submitting makes the issue public and assigns it a number. Remove private information first.	説明と診断レポートを GitHub に渡します。投稿すると内容が公開され、番号が付きます。個人情報は削除してください。	설명과 진단 보고서가 GitHub로 전달됩니다. 제출하면 내용이 공개되고 번호가 부여됩니다. 개인 정보를 먼저 삭제하세요.	Beschreibung und Diagnose werden an GitHub übergeben. Nach dem Absenden ist die Meldung öffentlich und erhält eine Nummer. Private Daten bitte vorher entfernen.	GitHub recevra la description et le diagnostic. Une fois envoyé, le ticket sera public et numéroté. Retirez les données privées au préalable.	GitHub recibirá tu descripción y diagnóstico. Al enviar, la incidencia será pública y obtendrá un número. Elimina antes tus datos privados.
+加密会话	加密連線	Encrypted session	セッション暗号化	세션 암호화	Verschlüsselte Sitzung	Session chiffrée	Sesión cifrada
+连接失败	連線失敗	Connection failed	接続に失敗しました	연결 실패	Verbindung fehlgeschlagen	Échec de la connexion	Error de conexión
+无法载入查看器	無法載入檢視器	Couldn’t load the viewer	ビューアを読み込めません	뷰어를 불러올 수 없습니다	Anzeige konnte nicht geladen werden	Impossible de charger la visionneuse	No se pudo cargar el visor
+查看器已停止	檢視器已停止	Viewer stopped	ビューアが停止しました	뷰어가 중지되었습니다	Anzeige wurde beendet	La visionneuse s’est arrêtée	El visor se ha detenido
+下载更新	下載更新	Download update	アップデートをダウンロード	업데이트 다운로드	Update laden	Télécharger la mise à jour	Descargar actualización
+移动指针	移動指標	Move pointer	ポインタ移動	포인터 이동	Zeiger bewegen	Déplacer le pointeur	Mover puntero
+右击	按右鍵	Right-click	右クリック	오른쪽 클릭	Rechtsklick	Clic droit	Clic secundario
+按下	按下	Press	押す	누르기	Drücken	Appuyer	Pulsar
+横向滚动	水平捲動	Horizontal scroll	横スクロール	가로 스크롤	Horizontal scrollen	Défilement horizontal	Desplazamiento horizontal
+纵向滚动	垂直捲動	Vertical scroll	縦スクロール	세로 스크롤	Vertikal scrollen	Défilement vertical	Desplazamiento vertical
+捏合	捏合	Pinch in	ピンチイン	오므리기	Zuziehen	Pincer	Pellizcar
+张开	張開	Pinch out	ピンチアウト	벌리기	Aufziehen	Écarter	Separar
+三指轻点	三指點一下	Three-finger tap	3本指でタップ	세 손가락 탭	Mit drei Fingern tippen	Toucher à trois doigts	Toque con tres dedos
+四指上滑	四指向上滑	Swipe up with four fingers	4本指で上にスワイプ	네 손가락으로 위로 쓸기	Mit vier Fingern nach oben	Quatre doigts vers le haut	Cuatro dedos hacia arriba
+四指下滑	四指向下滑	Swipe down with four fingers	4本指で下にスワイプ	네 손가락으로 아래로 쓸기	Mit vier Fingern nach unten	Quatre doigts vers le bas	Cuatro dedos hacia abajo
+四指左滑	四指向左滑	Swipe left with four fingers	4本指で左にスワイプ	네 손가락으로 왼쪽으로 쓸기	Mit vier Fingern nach links	Quatre doigts vers la gauche	Cuatro dedos a la izquierda
+四指右滑	四指向右滑	Swipe right with four fingers	4本指で右にスワイプ	네 손가락으로 오른쪽으로 쓸기	Mit vier Fingern nach rechts	Quatre doigts vers la droite	Cuatro dedos a la derecha
+拖移	拖移	Drag	ドラッグ	드래그	Ziehen	Faire glisser	Arrastrar
+滚动	捲動	Scroll	スクロール	스크롤	Scrollen	Défilement	Desplazar
+等待手势	等待手勢	Waiting for a gesture	ジェスチャを待機中	제스처 대기 중	Warte auf Geste	En attente d’un geste	Esperando un gesto
+接管触控板	擷取觸控式軌跡板	Capture trackpad	トラックパッドをキャプチャ	트랙패드 캡처	Trackpad erfassen	Capturer le trackpad	Capturar trackpad
+已识别触控板	已偵測到觸控式軌跡板	Trackpad detected	トラックパッドを検出	트랙패드 감지됨	Trackpad erkannt	Trackpad détecté	Trackpad detectado
+未识别到独立触控板	未偵測到獨立觸控式軌跡板	No separate trackpad detected	独立したトラックパッドがありません	별도 트랙패드를 찾을 수 없음	Kein separates Trackpad erkannt	Aucun trackpad distinct détecté	No se detecta un trackpad independiente
+最多触点	最多觸控點	Max contacts	最大タッチ数	최대 터치 수	Max. Kontakte	Contacts max.	Contactos máx.
+释放触控板	釋放觸控式軌跡板	Release trackpad	キャプチャを解除	트랙패드 해제	Trackpad freigeben	Libérer le trackpad	Liberar trackpad
+触控板自测	觸控式軌跡板測試	Trackpad test	トラックパッドのテスト	트랙패드 테스트	Trackpad testen	Test du trackpad	Prueba de trackpad
+在下方区域试试移动、双指滚动、捏合与三指滑动。接管后按 Esc 释放。测试不会连接 Mac。	在下方試試移動、雙指捲動、捏合和三指滑動。擷取後按 Esc 釋放。測試不會連線到 Mac。	Try moving, scrolling with two fingers, pinching and swiping with three fingers below. Press Esc to release capture. This test stays offline.	下の領域で移動、2本指スクロール、ピンチ、3本指スワイプを試してください。Escでキャプチャを解除します。Macには接続しません。	아래에서 이동, 두 손가락 스크롤, 오므리기, 세 손가락 쓸기를 테스트하세요. Esc로 캡처를 해제합니다. Mac에 연결하지 않습니다.	Unten bewegen, mit zwei Fingern scrollen, zoomen und mit drei Fingern wischen. Esc beendet die Erfassung. Der Test läuft offline.	Essayez ci-dessous le déplacement, le défilement à deux doigts, le pincement et le balayage à trois doigts. Échap libère le trackpad. Le test reste hors ligne.	Prueba abajo el movimiento, el desplazamiento con dos dedos, el pellizco y el deslizamiento con tres dedos. Pulsa Esc para liberar el trackpad. La prueba es local.
+键盘盖触控板	鍵盤保護蓋觸控式軌跡板	Keyboard cover trackpad	キーボードカバーのトラックパッド	키보드 커버 트랙패드	Trackpad der Tastaturhülle	Trackpad de l’étui clavier	Trackpad de la funda con teclado
+在本机验证触点和手势	在本機驗證觸控點和手勢	Check contacts and gestures locally	この端末でタッチとジェスチャを確認	이 기기에서 터치와 제스처 확인	Kontakte und Gesten lokal prüfen	Vérifier les contacts et les gestes ici	Probar contactos y gestos en este dispositivo
+会话中自动接管触控板	連線時自動擷取觸控式軌跡板	Auto-capture during sessions	接続中に自動でキャプチャ	세션 중 트랙패드 자동 캡처	In Sitzungen automatisch erfassen	Capture automatique en session	Captura automática durante la sesión
+接管后用三指上滑打开调度中心，下滑查看应用窗口，左右滑动切换桌面。按 Esc 释放。	擷取後用三指上滑開啟指揮中心，下滑檢視 App 視窗，左右滑動切換桌面。按 Esc 釋放。	Once captured, swipe up with three fingers for Mission Control, down for app windows or sideways to switch desktops. Press Esc to release.	キャプチャ後、3本指で上にスワイプするとMission Control、下でアプリのウインドウ、左右でデスクトップ切替。Escで解除します。	캡처한 뒤 세 손가락으로 위로 쓸어 Mission Control을 열고 아래로 쓸어 앱 윈도우를 봅니다. 좌우로 쓸어 데스크탑을 전환합니다. Esc로 해제합니다.	Nach der Erfassung mit drei Fingern wischen. Nach oben für Mission Control, nach unten für App-Fenster, seitwärts für Schreibtische. Esc gibt das Trackpad frei.	Une fois le trackpad capturé, balayez à trois doigts vers le haut pour Mission Control, vers le bas pour les fenêtres de l’app ou de côté pour changer de bureau. Échap libère le trackpad.	Tras la captura, desliza tres dedos hacia arriba para Mission Control, hacia abajo para ver las ventanas de la app o a los lados para cambiar de escritorio. Pulsa Esc para salir.
+三指拖移，四指切换桌面	三指拖移，四指切換桌面	Three-finger drag, four-finger desktop switch	3本指でドラッグ、4本指でデスクトップ切替	세 손가락으로 드래그, 네 손가락으로 데스크탑 전환	Mit drei Fingern ziehen, mit vier wechseln	Glisser à trois doigts, changer de bureau à quatre	Arrastrar con tres dedos y cambiar de escritorio con cuatro
+捏合仅缩放本地画面	捏合只縮放本機畫面	Pinch to zoom the local view only	ピンチで端末の表示のみ拡大縮小	핀치로 로컬 화면만 확대 및 축소	Nur lokale Ansicht zoomen	Pincer pour zoomer uniquement la vue locale	Pellizcar para ampliar solo la vista local
+默认捏合发送 Mac 应用的缩放快捷键。	預設捏合會傳送 Mac App 的縮放快速鍵。	By default, pinching sends zoom shortcuts to the Mac app.	通常はピンチでMacアプリのズーム用ショートカットを送信します。	기본적으로 핀치는 Mac 앱에 확대 및 축소 단축키를 보냅니다.	Standardmäßig sendet die Geste Zoom-Kurzbefehle an die Mac-App.	Par défaut, le pincement envoie les raccourcis de zoom à l’app Mac.	Por defecto, el pellizco envía atajos de zoom a la app del Mac.
+触控板手势	觸控式軌跡板手勢	Trackpad gestures	トラックパッドのジェスチャ	트랙패드 제스처	Trackpad-Gesten	Gestes du trackpad	Gestos del trackpad
+触屏三指手势	觸控螢幕三指手勢	Three-finger touchscreen gestures	画面の3本指ジェスチャ	터치스크린 세 손가락 제스처	Dreifingergesten am Touchscreen	Gestes à trois doigts sur écran tactile	Gestos de tres dedos en pantalla táctil
+外接设备	外接裝置	External devices	外部デバイス	외부 기기	Externe Geräte	Appareils externes	Dispositivos externos
+实体键盘	實體鍵盤	Physical keyboard	物理キーボード	하드웨어 키보드	Physische Tastatur	Clavier physique	Teclado físico
+鼠标	滑鼠	Mouse	マウス	마우스	Maus	Souris	Ratón
+已连接	已連線	Connected	接続済み	연결됨	Verbunden	Connecté	Conectado
+未连接	未連線	Disconnected	未接続	연결되지 않음	Nicht verbunden	Déconnecté	Desconectado
+会话中接管	連線時擷取	Capture during sessions	接続中にキャプチャ	세션 중 캡처	In Sitzungen erfassen	Capturer en session	Capturar durante la sesión
+触控板已就绪	觸控式軌跡板已就緒	Trackpad ready	トラックパッド準備完了	트랙패드 준비됨	Trackpad bereit	Trackpad prêt	Trackpad listo
+在本机测试	在本機測試	Test on this device	この端末でテスト	이 기기에서 테스트	Lokal testen	Tester sur cet appareil	Probar en este dispositivo
+快捷键自测	快速鍵測試	Shortcut test	ショートカットのテスト	단축키 테스트	Kurzbefehle testen	Test des raccourcis	Prueba de atajos
+在下方按键，检查发送到 Mac 的组合键。不会连接 Mac 或保存记录。	請在下方按鍵，檢查傳送到 Mac 的組合鍵。不會連線到 Mac 或儲存記錄。	Press keys below to check which shortcuts the Mac would receive. This test stays offline and saves no history.	下でキーを押すと、Macに送られるショートカットを確認できます。Macへの接続や履歴の保存は行いません。	아래에서 키를 눌러 Mac에 전송될 단축키를 확인하세요. Mac에 연결하거나 기록을 저장하지 않습니다.	Drücke Tasten, um die Kurzbefehle für den Mac zu prüfen. Der Test läuft offline und speichert keinen Verlauf.	Appuyez sur des touches pour vérifier les raccourcis que recevrait le Mac. Le test reste hors ligne et ne garde aucun historique.	Pulsa las teclas para comprobar qué atajos recibiría el Mac. La prueba no se conecta al Mac ni guarda un historial.
+等待按键	等待按鍵	Waiting for a key	キー入力を待機中	키 입력 대기 중	Warte auf Taste	En attente d’une touche	Esperando una tecla
+未找到映射	找不到對應按鍵	No mapping found	割り当てなし	매핑 없음	Nicht zugeordnet	Aucune correspondance	Sin asignación
+释放	放開	Released	離したキー	놓음	Losgelassen	Relâchées	Soltadas
+未释放	尚未放開	Held	押下中	누른 상태	Gehalten	Maintenues	Pulsadas
+点按以开启自动发现	點一下開啟自動探索	Tap to enable automatic discovery	タップして自動検出をオンにする	탭하여 자동 탐색 켜기	Tippen, um die automatische Suche zu aktivieren	Touchez pour activer la détection automatique	Toca para activar la detección automática

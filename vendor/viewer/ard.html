@@ -57,12 +57,13 @@
         import { installWindowsUi } from './ard/mirra-win-ui.js';
         import { installStudioText } from './ard/studio-text.js';
 
-        const mirraHost = window.ipc ? { postMessage() {} } : null;
+        const androidViewer = window.Hu ? await import('./android.js') : null;
+        const mirraHost = androidViewer ? window.ipc : window.ipc ? { postMessage() {} } : null;
         const launch = new URLSearchParams(location.search);
         const keepAwake = !!window.ipc && launch.get('keepAwake') === '1';
         const requestMode = mirraHost && ['observe', 'control'].includes(launch.get('consent')) ? launch.get('consent') : '';
         const readOnly = requestMode === 'observe' || launch.get('deskReadOnly') === '1';
-        const requestName = requestMode ? launch.get('requester') : '';
+        const requestName = requestMode ? (window.Hu?.requester ?? launch.get('requester')) : '';
 
         let response;
 
@@ -514,7 +515,7 @@
             // for the one about to be made.
             rfb._ardVirtualLogin = (choice && !ardAskOnThisConnect && isNaN(virtualLoginParam))
                 ? (choice.display === 'virtual' ? 2 : 0) : ardVirtualLogin;
-            rfb._ardQualityPreset = hp ? 'highperf'
+            rfb._ardQualityPreset = hp ? 'highperf' : rfb._huReducedColor && !ardQualityParam ? 'thousands'
                 : (ardInitialQuality === 'highperf' ? 'adaptive' : ardInitialQuality);
             rfb._ardHpAllowed = hp;
             if (!hp) ardHpAttempt = null;
@@ -896,7 +897,7 @@
 
         // ardControlMode: 0=observe, 1=shared control (default), 2=exclusive
         const ardControlModeParam = parseInt(getParamCI('ardControlMode'), 10);
-        const ardInitialControlMode = readOnly ? 0 : ([0, 1, 2].includes(ardControlModeParam) ? ardControlModeParam : 1);
+        let ardInitialControlMode = readOnly ? 0 : ([0, 1, 2].includes(ardControlModeParam) ? ardControlModeParam : 1);
 
         // ARD info panel toggle — use noVNC's class-based panel system
         const ardInfoBtn = document.getElementById('ard_info_button');
@@ -925,7 +926,7 @@
         const toMac = launch.get('deskClipboardToMac') !== '0';
         const toWindows = launch.get('deskClipboardToWindows') !== '0';
         let ardClipboardSyncEnabled = !readOnly && launch.get('deskClipboard') !== '0'; // matches init default (AutoPasteboard ON)
-        const studioText = mirraHost ? installStudioText({
+        const studioText = androidViewer ? androidViewer.clipboard(UI, () => ardClipboardSyncEnabled, readOnly) : mirraHost ? installStudioText({
             current: () => UI.rfb,
             sync: () => ardClipboardSyncEnabled, toMac, toWindows,
             ctrlCommand: launch.get('deskCtrlCommand') !== '0',
@@ -1504,7 +1505,7 @@
                 // Preserve the reason when the automatic fallback creates a fresh RFB.
                 if (ardHpBlockReason) UI.rfb._huFallback = ardHpBlockReason;
                 UI.rfb._ardControlMode = ardInitialControlMode;
-                if(readOnly) UI.rfb.viewOnly=true;
+                if(readOnly || (androidViewer && ardInitialControlMode === 0)) UI.rfb.viewOnly=true;
                 UI.rfb._mirraWindowsViewer = !!mirraHost;
                 const connecting = UI.rfb;
                 connecting.addEventListener('securityfailure', () => {
@@ -1527,8 +1528,16 @@
                 if (mirraHost) UI.rfb._mouseMoveInterval = 8;
                 if (mirraHost) UI.rfb._ardVerifyHost = async der => {
                     const reply = await fetch('host-identity', {method:'POST', body:der});
-                    if (!reply.ok) throw new Error(t((await reply.text()) || '无法读取或保存 Mac 的登录密钥。请检查本地配置目录。'));
+                    if (!reply.ok) {
+                        if (androidViewer) window.Hu.post('hostError');
+                        throw new Error(t((await reply.text()) || '无法读取或保存 Mac 的登录密钥。请检查本地配置目录。'));
+                    }
+                    if (androidViewer && UI.rfb === connecting) {
+                        connecting._huReducedColor = reply.headers.get('X-Hu-Reduced-Color') === '1';
+                        ardApplySessionChoice();
+                    }
                 };
+                if (androidViewer && requestMode) androidViewer.routeInfo(UI, connecting, ardApplySessionChoice);
                 studioText?.attach(UI.rfb);
                 // What is already known (a reconnect, or the URL) is in
                 // place from the start; the question after sign-in can
@@ -1925,7 +1934,26 @@
                 UI.openConnectPanel();
             });
         if (mirraHost) {
-            installWindowsUi(UI, readOnly, studioText);
+            if (androidViewer) {
+                androidViewer.install(UI, readOnly, studioText, ardToggleClipboardSync, enabled => {
+                    if (readOnly || requestMode) return;
+                    // Retain the pause if this same viewer reconnects. Release
+                    // all input while the old mode can still send key-up.
+                    ardInitialControlMode = enabled ? 0 : 1;
+                    const rfb = UI.rfb;
+                    if (!rfb?._rfbAppleARD || rfb._rfbConnectionState !== 'connected' ||
+                        !rfb._ardEncryptionEnabled) return;
+                    window.huInput?.('release');
+                    studioText?.invalidate();
+                    if (enabled) {
+                        rfb.enableClipboardSync(false);
+                        rfb._ardClipboardOutgoing = null;
+                    }
+                    ardSetControlModeUI(ardInitialControlMode);
+                    if (!enabled) rfb.enableClipboardSync(ardClipboardSyncEnabled && toWindows);
+                });
+                await ardCodecProbe;
+            } else installWindowsUi(UI, readOnly, studioText);
             UI.start({
                 settings: { defaults, mandatory },
                 language: upstreamLanguage,

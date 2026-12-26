@@ -2144,13 +2144,16 @@ RFB.prototype._ardHpStart = function () {
     if (!holdOffer && !this._ardEncryptionEnabled) {
         Log.Warn("ARD HP: this connection is not encrypted, so the media keys are not either");
     }
-    const windowsAvc = this._mirraWindowsViewer && this.ardOnVirtualDisplay() &&
+    const android = !!globalThis.window?.Hu;
+    const windowsAvc = this._mirraWindowsViewer && (android || this.ardOnVirtualDisplay()) &&
         this._ardHpVirtualDisplay !== false && this._ardVideoCodecs?.includes('h264');
     // At 4K one AVC stream can be source-limited even with an empty
     // decoder queue. Smaller desktops keep the cheaper single-picture path.
     const mode = windowsAvc && this._ardHpRequestedDisplay &&
         virtualDisplayFor(this._ardHpRequestedDisplay).modes[0];
-    const largeAvc = mode && mode.pixelWidth * mode.pixelHeight >= 3840 * 2000;
+    // Android prefers one decoder and direct output, even at 4K. Keep the
+    // existing four-stripe retry for Macs rejecting a single-stream offer.
+    const largeAvc = !android && mode && mode.pixelWidth * mode.pixelHeight >= 3840 * 2000;
     const allowNativePresentation = this._mirraWindowsViewer;
     const prepareNative = (stripes, initial, avc) => {
         if (!VideoSink.nativePresentationAllowed(this._canvas)) return avc ? null : VideoSink.prepareHevc(null, initial);
@@ -2175,7 +2178,7 @@ RFB.prototype._ardHpStart = function () {
         autoHevcFallback: !!this._ardAutoHevcFallback,
         captureWithoutCursor: () => this._ardHpWantsLocalCursor(),
         captureOnVirtualDisplay: () => this._ardHpCursorOfferIsVirtual(),
-        prepareHevc: this._mirraWindowsViewer ? (stripes, initial) => prepareNative(stripes, initial, false) : undefined,
+        prepareHevc: this._mirraWindowsViewer && !android ? (stripes, initial) => prepareNative(stripes, initial, false) : undefined,
         prepareAvc: largeAvc ? (stripes, initial) => prepareNative(stripes, initial, true) : undefined,
         endpoint: this._ardHpEndpoint,
         sendOffer: bytes => {
@@ -3049,11 +3052,6 @@ Websock.prototype._encryptedRecv = function (incoming) {
         // Append decrypted VNC data to receive queue
         const vncData = plaintext.subarray(2, 2 + payloadLen);
         if (vncData.length > 0) {
-            // Debug: log first byte (VNC message type) of each decrypted packet
-            Log.Debug("ARD enc-recv: seq=" + (this._encRecvSeq - 1) +
-                      " len=" + vncData.length +
-                      " type=0x" + vncData[0].toString(16) +
-                      (vncData.length > 1 ? " [" + Array.from(vncData.subarray(0, Math.min(8, vncData.length))).map(b => b.toString(16).padStart(2, '0')).join(' ') + "]" : ""));
             if (this._rQlen === this._rQi) {
                 this._rQlen = 0;
                 this._rQi = 0;

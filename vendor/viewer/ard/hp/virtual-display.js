@@ -128,6 +128,14 @@ export function virtualDisplayFor({ width, height, scale = 2 }) {
  * also halved the size or not answered.
  */
 export function parseDisplayRequest(text, viewport) {
+    const display = parseRequestedMode(text, viewport);
+    if (display && /^window@auto$/i.test(text) && globalThis.window?.Hu && window.huAutoDisplay) {
+        return window.huAutoDisplay(display);
+    }
+    return display;
+}
+
+function parseRequestedMode(text, viewport) {
     if (typeof text !== 'string') return null;
     const w = /^window(?:@([12]|auto|logical))?$/i.exec(text);
     if (w) {

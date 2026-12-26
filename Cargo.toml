@@ -2,5 +2,8 @@
 resolver = "3"
 members = ["crates/*"]
 
+[workspace.package]
+version = "0.3.0"
+
 [profile.release]
 strip = "debuginfo"

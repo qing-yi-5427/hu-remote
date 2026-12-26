@@ -1,0 +1,41 @@
+[workspace]
+
+[package]
+name = "hurelay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ard-core = { path = "../../crates/ard-core" }
+ard-resolve = { path = "../../crates/ard-resolve" }
+aes = { version = "0.8", features = ["zeroize"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "ws", "json"] }
+bytes = "1"
+futures-util = { version = "0.3", features = ["sink"] }
+hmac = "0.12"
+jni = "0.21"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+socket2 = "0.6"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+zeroize = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+rsa = "0.9"
+tempfile = "3"
+tokio-tungstenite = "0.29"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

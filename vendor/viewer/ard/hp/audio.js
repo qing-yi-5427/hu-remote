@@ -21,9 +21,15 @@ export class AudioPipeline {
             createDecoder = () => m.AacEldDecoder.create();
         }
         if (!createSink) {
-            const m = await import('./audio-sink.js');
-            if (!m.AudioSink.isSupported()) throw new Error('no AudioWorklet');
-            createSink = () => m.AudioSink.create();
+            createSink = async () => {
+                if (globalThis.window?.HuMedia) {
+                    try { return await (await import('../../media.js')).AndroidAudio.create(); }
+                    catch { /* Fall back to the worklet if AudioTrack cannot be opened. */ }
+                }
+                const m = await import('./audio-sink.js');
+                if (!m.AudioSink.isSupported()) throw new Error('no AudioWorklet');
+                return m.AudioSink.create();
+            };
         }
         const decoder = await createDecoder();
         let sink;

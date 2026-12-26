@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hu_shortcut_service">互 · 外接键盘快捷键</string>
+    <string name="hu_shortcut_service_description">在「互」开启快捷键接管后，可以把实体键盘的 ⌘Tab、⌘空格等组合键发送到 Mac。仅在前台控制 Mac 且远程画面获得焦点时申请过滤按键。不会读取屏幕内容或记录按键。可在此关闭服务以停用过滤。</string>
+</resources>
