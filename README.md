@@ -16,7 +16,7 @@
 
 ## 在平板上用键盘和触控板
 
-接上键盘盖或外接键鼠，Win 键对应 ⌘，Alt 对应 ⌥。触控板双指滚动，三指上滑打开调度中心，左右滑动切换桌面。按 Esc 可释放指针。可在「键盘与指针」里自测和修改映射。
+Win 键对应 ⌘，Alt 对应 ⌥。先在「键盘与指针」里自测，并开启「会话中自动接管触控板」。支持多点输入的触控板可以双指滚动、三指上滑打开调度中心、三指左右滑切换桌面。单按实体 Esc 释放指针。[键盘盖设置与手势](https://huremote.qyvega.top/guides/tablet-trackpad/)
 
 [Windows 指南](WINDOWS.md) · [Android 指南](android/README.md) · [实测与限制](android/tests/acceptance.md)
 

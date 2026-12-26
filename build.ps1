@@ -127,6 +127,7 @@ try {
         if ($Test) {
             $scripts = Get-ChildItem -Path 'android/tests/*.mjs' | Where-Object Name -ne 'hp-loopback.mjs'
             Invoke-HuTool node (@('--test')+$scripts.FullName)
+            Invoke-HuTool python @('-B','-m','unittest','discover','-b','-s','android/tests','-p','test_*.py')
             Invoke-HuTool cargo @('test','--release','--manifest-path','android/relay/Cargo.toml','--locked','--','--include-ignored')
         }
         $tasks=@('-p','android','--no-daemon','--console=plain',':app:noticeInputs',":app:assemble$variantTitle")

@@ -119,9 +119,11 @@ python -B android/tests/tablet.py --disposable-emulator emulator-5574 --repeat-m
 
 脚本要求 Android 模拟器标志、离线状态和测试 APK。它启动三个只监听回环地址的临时服务，拒绝覆盖现有端口映射，并在退出时清理自己的反向映射和服务。当前 Python 需有 cryptography。SSH 可使用当前 Python 的 Paramiko 或 uv 的离线缓存。
 
-首次全屏时，Android 的退出手势教学可能抢走窗口焦点。脚本只在前台属于测试应用、系统提示窗口和教学按钮都匹配时关闭这条提示。应用的剪贴板焦点保护始终开启。整套测试应显示 20 项通过，跳过也会报错。`--repeat-media` 追加一次连续三轮连接测试。
+首次全屏时，Android 的退出手势教学可能抢走窗口焦点。脚本只在前台属于测试应用、系统提示窗口和教学按钮都匹配时关闭这条提示。整套测试需要实际弹出软键盘，脚本在一次性模拟器上临时允许连接实体键盘时显示屏幕键盘，并在测试结束或抛出异常时恢复原值。单独使用 `--media-only` 不会修改此设置。应用的剪贴板焦点保护始终开启。整套测试应显示 20 项通过，跳过也会报错。`--repeat-media` 追加一次连续三轮连接测试。
 
 使用 `--media-only` 可以单独跑三轮连续重连。脚本分别打印每轮的视频提交率、显示回调率和音频欠载。用例通过只表示加密会话、视频、音频和反馈都能持续工作。请单独查看输出的性能数字。
+
+如果整套回归中 `HpLoopbackAndroidTest` 失败，先按上文命令读取本轮调试包的 `files/hp-loopback.json`，重测会覆盖它。检查 `rejected`、`relayErrors`、`audioErrors` 以及各项进展条件。应用的 `rejected` 是接收方向的会话累计值，夹具的 `rejectedFeedback` 是反向反馈统计，两者分开看。需要检查重新协商时，手动运行带 `--report` 的高性能模拟端，核对同一轮的 `offers`、`requestedStripes` 和输出路径。播放中途若重建了解码器，部分计数会重置，跨越重建点的差分速率不适合作为稳定帧率。
 
 ### 分步运行
 
@@ -151,12 +153,18 @@ python -B android/tests/mac_fixture.py --motion-fps 60 --report android/.qa/moti
 adb -s $device shell dumpsys SurfaceFlinger --list | Select-String 'top.qyvega.hu.preview/top.qyvega.hu.MainActivity#'
 # 从实际输出复制当前主窗口的图层名，包含末尾的编号。
 $layer = 'top.qyvega.hu.preview/top.qyvega.hu.MainActivity#123'
-python -B android/tests/surface_rate.py $device $layer --seconds 120
+python -B android/tests/surface_rate.py $device $layer --seconds 120 --buckets
 ```
 
-模拟端的 960×600 桌面每次修改中央 256×192 的 RAW 矩形。以报告中 `motionSent` 的增量除以 `motionSeconds` 的增量核对发送速率。发送受阻会跳过已过期的帧，避免事后补发造成虚高。
+正式包的主窗口图层名为 `top.qyvega.hu/top.qyvega.hu.MainActivity#编号`。用 `adb -s $device shell dumpsys SurfaceFlinger --list` 查找实际编号。标准桌面采用 WebView，v0.3.0 会话诊断里的视频提交和输出回调只统计高性能视频，原屏模式下显示的 0 不能用来判断刷新速度。
 
-脚本取指定图层实际呈现时间戳，去重后计算频率、帧间隔中位数、P95 和超过 50 ms 的间隔数。如果相邻采样没有重叠、图层改变或画面停止，会报错。结果包括该图层的所有提交，无法证明每帧内容唯一，也不代表真实局域网视频的端到端延迟。
+模拟端的 960×600 桌面每次修改中央 256×192 的 RAW 矩形。发送计数每秒落盘一次。分别在测试前后读取同一会话的数据，以 `motionSent` 增量除以 `motionSeconds` 增量计算发送速率，并与 `motionSlots` 增量比较。发送受阻会跳过过期帧。不要用显示端的采样秒数代替发送端计数的时间跨度。
+
+脚本对指定图层的呈现时间戳去重，计算帧率、帧间隔中位数、P95、P99、最长间隔和超过 50 ms 的间隔数。如果相邻采样没有重叠、图层改变或画面停止，会报错。结果包含该图层的所有提交，无法证明每帧内容唯一，也不能测量真实网络上的端到端延迟。
+
+- `refreshPeriodNs` 是 SurfaceFlinger 报告的刷新周期 T。`ge1_5T`、`ge2_5T`、`ge3_5T` 分别统计间隔达到 1.5、2.5、3.5 个刷新周期的次数，三项有重叠。缺少周期或采样期间最大与最小周期相差超过 1% 时，这组指标返回 `null`。
+- `--buckets` 按每个间隔的结束时间分到 10 秒窗口。最后一个窗口可能不足 10 秒，比较持续表现时请看完整窗口。
+- 在仓库根目录运行 `python -B -m unittest android.tests.test_surface_rate` 即可离线验证计算和时间边界。
 
 ## 收尾
 

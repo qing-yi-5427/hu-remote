@@ -2,14 +2,79 @@
 
 import argparse
 import json
-import math
 import shlex
 import statistics
 import subprocess
 import time
 
 
-def measure(serial, layer, seconds):
+SECOND = 1_000_000_000
+BUCKET = 10 * SECOND
+
+
+def parse_sample(output):
+    lines = output.strip().splitlines()
+    header = lines[0].strip() if lines else ""
+    period = int(header) if header.isdecimal() else 0
+    # Invalid/absent headers must never be treated as 60 Hz. A missing
+    # header can also mean the first row is itself a presentation.
+    if not 1_000_000 <= period <= 100_000_000:
+        period = None
+    present = set()
+    for row in lines:
+        columns = row.split()
+        if len(columns) == 3 and columns[1].isdecimal():
+            timestamp = int(columns[1])
+            if 0 < timestamp < 2**63 - 1:
+                present.add(timestamp)
+    return period, present
+
+
+def interval_stats(gaps, duration, period):
+    gaps = sorted(gaps)
+    n = len(gaps)
+
+    def rank(p):
+        return round(gaps[(n * p - 1) // 100] / 1e6, 3) if n else None
+
+    result = dict(seconds=round(duration / SECOND, 3), intervals=n,
+                  fps=round(n * SECOND / duration, 2),
+                  medianMs=round(statistics.median(gaps) / 1e6, 3) if n else None,
+                  p95Ms=rank(95), over50ms=sum(gap > 50_000_000 for gap in gaps),
+                  p99Ms=rank(99), maxMs=rank(100))
+    # Include equality and avoid rounding half-period thresholds in ms.
+    for half, key in ((3, "ge1_5T"), (5, "ge2_5T"), (7, "ge3_5T")):
+        result[key] = None if period is None else sum(2 * gap >= half * period for gap in gaps)
+    return result
+
+
+def summarize(observed, periods, buckets=False):
+    times = sorted(set(observed))
+    if len(times) < 3:
+        raise ValueError("no motion in the sample")
+    # Rate switches cannot be assigned precisely to historical timestamps.
+    # Retain absolute intervals, but withhold multiples of an unknown period.
+    period = None
+    if periods and None not in periods and (max(periods) - min(periods)) * 100 <= min(periods):
+        period = statistics.median_low(periods)
+    duration = times[-1] - times[0]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    result = interval_stats(gaps, duration, period)
+    result.update(refreshPeriodNs=period, refreshHz=round(SECOND / period, 3) if period else None)
+    if buckets:
+        # Count each completed interval once, in (start, end]. Keep empty
+        # windows and use the actual duration of the final partial window.
+        windows = [[] for _ in range(0, duration, BUCKET)]
+        for end, gap in zip(times[1:], gaps):
+            windows[(end - times[0] - 1) // BUCKET].append(gap)
+        result["buckets"] = [
+            dict(startSeconds=start // SECOND, **interval_stats(window, min(BUCKET, duration - start), period))
+            for start, window in zip(range(0, duration, BUCKET), windows)
+        ]
+    return result
+
+
+def measure(serial, layer, seconds, buckets=False):
     def shell(*args):
         return subprocess.check_output(["adb", "-s", serial, "shell", shlex.join(args)],
                                        encoding="utf-8", timeout=5)
@@ -17,15 +82,11 @@ def measure(serial, layer, seconds):
     if layer not in shell("dumpsys", "SurfaceFlinger", "--list"):
         raise ValueError("select an active layer using dumpsys SurfaceFlinger --list")
 
+    periods = []
+
     def sample():
-        output = shell("dumpsys", "SurfaceFlinger", "--latency", layer)
-        present = set()
-        for row in output.splitlines():
-            columns = row.split()
-            if len(columns) == 3 and columns[1].isdigit():
-                timestamp = int(columns[1])
-                if 0 < timestamp < 2**63 - 1:
-                    present.add(timestamp)
+        period, present = parse_sample(shell("dumpsys", "SurfaceFlinger", "--latency", layer))
+        periods.append(period)
         return present
 
     previous = sample()
@@ -43,18 +104,12 @@ def measure(serial, layer, seconds):
         observed.update(t for t in current if t > start)
         previous = current
     elapsed = time.monotonic() - begin
-    times = sorted(observed)
-    intervals = sorted((b - a) / 1e6 for a, b in zip(times, times[1:]))
-    if len(intervals) < 2:
+    if len(observed) < 3:
         raise ValueError("no motion in the sample")
-    duration = (times[-1] - times[0]) / 1e9
+    duration = (max(observed) - start) / SECOND
     if abs(duration - elapsed) > 0.5:
         raise RuntimeError("motion did not cover the sample")
-    return dict(seconds=round(duration, 3), intervals=len(intervals),
-                fps=round(len(intervals) / duration, 2),
-                medianMs=round(statistics.median(intervals), 3),
-                p95Ms=round(intervals[math.ceil(.95 * len(intervals)) - 1], 3),
-                over50ms=sum(i > 50 for i in intervals))
+    return summarize(observed, periods, buckets)
 
 
 if __name__ == "__main__":
@@ -62,5 +117,6 @@ if __name__ == "__main__":
     parser.add_argument("serial")
     parser.add_argument("layer")
     parser.add_argument("--seconds", type=int, default=12)
+    parser.add_argument("--buckets", action="store_true", help="Also report 10-second windows")
     args = parser.parse_args()
-    print(json.dumps(measure(args.serial, args.layer, args.seconds)))
+    print(json.dumps(measure(args.serial, args.layer, args.seconds, args.buckets)))

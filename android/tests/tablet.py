@@ -1,6 +1,6 @@
 """Run Hu's Android regression suite against disposable, offline emulators only."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import importlib.util
 import json
 import os
@@ -85,6 +85,25 @@ class Tablet:
 
     def run(self, *args):
         return subprocess.check_output(self.adb + list(args), encoding="utf-8", timeout=12).strip()
+
+    @contextmanager
+    def software_keyboard(self):
+        # The full suite asks for an actual on-screen IME, even when the AVD
+        # also emulates a hardware keyboard. Never change a physical device.
+        key = "show_ime_with_hard_keyboard"
+        read = ("shell", "settings", "get", "secure", key)
+        previous = self.run(*read)
+        if previous not in ("0", "null"):
+            yield
+            return
+        restore = ("delete", "secure", key) if previous == "null" else ("put", "secure", key, previous)
+        try:
+            self.run("shell", "settings", "put", "secure", key, "1")
+            print("Enabled the emulator's on-screen keyboard for the UI suite.", flush=True)
+            yield
+        finally:
+            if self.run(*read) == "1":
+                self.run("shell", "settings", *restore)
 
     def map(self, stack, remote, local):
         src, dst = f"tcp:{remote}", f"tcp:{int(local)}"
@@ -201,7 +220,8 @@ def main():
             if name == "hp":
                 tablet.map(stack, 15911, server["bridge"])
         if not args.media_only:
-            tablet.test([arg for flag in SWITCHES for arg in ("-e", flag, "true")], 20)
+            with tablet.software_keyboard():
+                tablet.test([arg for flag in SWITCHES for arg in ("-e", flag, "true")], 20)
         if args.repeat_media or args.media_only:
             tablet.media()
 
