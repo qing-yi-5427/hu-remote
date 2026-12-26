@@ -31,6 +31,15 @@ pub enum ScreenMode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum ViewerTheme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum VirtualResolution {
     #[default]
     Auto,
@@ -119,6 +128,8 @@ pub struct Profile {
     pub clipboard_to_windows: bool,
     pub reconnect: bool,
     pub mac_shortcuts: bool,
+    pub reverse_scroll: bool,
+    pub viewer_theme: ViewerTheme,
     pub read_only: bool,
     pub virtual_display: bool,
     pub reduced_color: bool,
@@ -158,6 +169,8 @@ impl Default for Profile {
             clipboard_to_windows: true,
             reconnect: true,
             mac_shortcuts: true,
+            reverse_scroll: false,
+            viewer_theme: ViewerTheme::System,
             read_only: false,
             virtual_display: false,
             reduced_color: false,
@@ -235,6 +248,8 @@ launcher_preferences!(
     clipboard_to_windows,
     reconnect,
     mac_shortcuts,
+    reverse_scroll,
+    viewer_theme,
     read_only,
     virtual_display,
     reduced_color,
@@ -469,6 +484,29 @@ pub fn delete_password(id: &str) -> io::Result<()> {
 #[cfg(test)]
 mod resolution_tests {
     use super::*;
+
+    #[test]
+    fn original_viewer_preferences_merge_independently_and_keep_legacy_defaults() {
+        let before: Profile = serde_json::from_str(r#"{"name":"legacy"}"#).unwrap();
+        assert!(!before.reverse_scroll);
+        assert_eq!(before.viewer_theme, ViewerTheme::System);
+        let mut saved = before.clone();
+        let mut draft = before.clone();
+        draft.reverse_scroll = true;
+        assert!(preferences_changed(&before, &draft));
+        merge_preferences(&mut saved, &before, &draft).unwrap();
+        let mut other = before.clone();
+        other.viewer_theme = ViewerTheme::Dark;
+        merge_preferences(&mut saved, &before, &other).unwrap();
+        let reopened: Profile =
+            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(reopened.reverse_scroll);
+        assert_eq!(reopened.viewer_theme, ViewerTheme::Dark);
+        assert!(reopened.matches_credential(&before));
+        let mut form = before;
+        refresh_preferences(&mut form, &reopened);
+        assert!(!preferences_changed(&form, &reopened));
+    }
 
     #[test]
     fn clipboard_directions_inherit_the_old_master_and_merge_independently() {

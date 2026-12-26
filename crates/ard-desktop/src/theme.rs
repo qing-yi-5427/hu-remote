@@ -61,28 +61,64 @@ pub fn install_fonts(ctx: &egui::Context) {
 
 pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
+    ctx.set_style_of(egui::Theme::Light, style(false));
+    ctx.set_style_of(egui::Theme::Dark, style(true));
+    ctx.set_theme(egui::ThemePreference::Light);
+    ctx.options_mut(|options| options.zoom_with_keyboard = false);
+}
+
+pub fn set_viewer_theme(ctx: &egui::Context, theme: Option<crate::profiles::ViewerTheme>) {
+    use crate::profiles::ViewerTheme;
+    ctx.set_theme(match theme {
+        Some(ViewerTheme::System) => egui::ThemePreference::System,
+        Some(ViewerTheme::Dark) => egui::ThemePreference::Dark,
+        Some(ViewerTheme::Light) | None => egui::ThemePreference::Light,
+    });
+}
+
+fn style(dark: bool) -> egui::Style {
+    // Match the WebView toolbar, menus and text in Studio's Windows theme.
+    let (app, surface, text, muted, line, hover, selected, accent) = if dark {
+        (
+            Color32::from_gray(32),
+            Color32::from_gray(44),
+            Color32::from_gray(243),
+            Color32::from_gray(193),
+            Color32::from_gray(69),
+            Color32::from_gray(57),
+            Color32::from_rgb(38, 70, 99),
+            Color32::from_rgb(114, 186, 255),
+        )
+    } else {
+        (APP, SURFACE, TEXT, MUTED, LINE, HOVER, PALE, ACCENT)
+    };
     let mut style = egui::Style {
-        visuals: egui::Visuals::light(),
+        visuals: if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        },
         ..Default::default()
     };
-    style.visuals.override_text_color = Some(TEXT);
-    style.visuals.panel_fill = APP;
-    style.visuals.window_fill = SURFACE;
-    style.visuals.extreme_bg_color = SURFACE;
-    style.visuals.faint_bg_color = APP;
-    style.visuals.selection.bg_fill = PALE;
-    style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    style.visuals.widgets.inactive.bg_fill = SURFACE;
-    style.visuals.widgets.inactive.weak_bg_fill = SURFACE;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
-    style.visuals.widgets.hovered.bg_fill = HOVER;
-    style.visuals.widgets.hovered.weak_bg_fill = HOVER;
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, LINE);
-    style.visuals.widgets.active.bg_fill = PALE;
-    style.visuals.widgets.active.weak_bg_fill = PALE;
-    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    style.visuals.widgets.open.bg_fill = PALE;
-    style.visuals.widgets.open.weak_bg_fill = PALE;
+    style.visuals.override_text_color = Some(text);
+    style.visuals.weak_text_color = Some(muted);
+    style.visuals.panel_fill = app;
+    style.visuals.window_fill = surface;
+    style.visuals.extreme_bg_color = surface;
+    style.visuals.faint_bg_color = app;
+    style.visuals.selection.bg_fill = selected;
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, accent);
+    style.visuals.widgets.inactive.bg_fill = surface;
+    style.visuals.widgets.inactive.weak_bg_fill = surface;
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, line);
+    style.visuals.widgets.hovered.bg_fill = hover;
+    style.visuals.widgets.hovered.weak_bg_fill = hover;
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, line);
+    style.visuals.widgets.active.bg_fill = selected;
+    style.visuals.widgets.active.weak_bg_fill = selected;
+    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
+    style.visuals.widgets.open.bg_fill = selected;
+    style.visuals.widgets.open.weak_bg_fill = selected;
     for widget in [
         &mut style.visuals.widgets.inactive,
         &mut style.visuals.widgets.hovered,
@@ -90,7 +126,7 @@ pub fn install(ctx: &egui::Context) {
         &mut style.visuals.widgets.open,
     ] {
         widget.corner_radius = CornerRadius::same(5);
-        widget.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        widget.fg_stroke = Stroke::new(1.0_f32, text);
     }
     style.visuals.window_corner_radius = CornerRadius::same(12);
     style.spacing.icon_width = 17.0;
@@ -110,24 +146,31 @@ pub fn install(ctx: &egui::Context) {
     style
         .text_styles
         .insert(egui::TextStyle::Heading, FontId::proportional(29.0));
-    ctx.set_style_of(egui::Theme::Light, style);
-    ctx.set_theme(egui::ThemePreference::Light);
-    ctx.options_mut(|options| options.zoom_with_keyboard = false);
+    style
 }
 
 pub fn heading(ui: &mut Ui, text: &str, size: f32) {
-    ui.label(egui::RichText::new(text).size(size).strong().color(TEXT));
+    ui.label(
+        egui::RichText::new(text)
+            .size(size)
+            .strong()
+            .color(ui.visuals().text_color()),
+    );
 }
 
 pub fn hint(ui: &mut Ui, text: impl Into<String>) {
-    ui.label(egui::RichText::new(text.into()).size(13.0).color(MUTED));
+    ui.label(
+        egui::RichText::new(text.into())
+            .size(13.0)
+            .color(ui.visuals().weak_text_color()),
+    );
 }
 
 pub fn button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     let text = if primary {
         egui::RichText::new(label).color(Color32::WHITE).strong()
     } else {
-        egui::RichText::new(label).color(TEXT)
+        egui::RichText::new(label).color(ui.visuals().text_color())
     };
     let mut button = egui::Button::new(text).min_size(vec2(if primary { 93.0 } else { 0.0 }, 34.0));
     if primary {
@@ -227,14 +270,14 @@ fn fluent_family() -> FontFamily {
     FontFamily::Name("Fluent".into())
 }
 
-pub fn glyph_text(glyph: Glyph, label: &str) -> egui::text::LayoutJob {
+fn glyph_text(glyph: Glyph, label: &str, color: Color32) -> egui::text::LayoutJob {
     let mut text = egui::text::LayoutJob::default();
     text.append(
         &glyph.code().to_string(),
         0.0,
         egui::TextFormat {
             font_id: FontId::new(15.0, fluent_family()),
-            color: TEXT,
+            color,
             ..Default::default()
         },
     );
@@ -242,7 +285,7 @@ pub fn glyph_text(glyph: Glyph, label: &str) -> egui::text::LayoutJob {
         text.append(
             label,
             8.0,
-            egui::TextFormat::simple(FontId::proportional(13.0), TEXT),
+            egui::TextFormat::simple(FontId::proportional(13.0), color),
         );
     }
     text
@@ -260,7 +303,7 @@ pub fn draw_glyph(ui: &Ui, glyph: Glyph, at: Pos2, color: Color32) {
 
 pub fn command(ui: &mut Ui, glyph: Glyph, label: &str) -> Response {
     let response = ui.add(
-        egui::Button::new(glyph_text(glyph, label))
+        egui::Button::new(glyph_text(glyph, label, ui.visuals().text_color()))
             .min_size(vec2(34.0, 32.0))
             .frame_when_inactive(false),
     );
@@ -279,7 +322,10 @@ pub fn command_menu<R>(
             let inactive = &mut ui.visuals_mut().widgets.inactive;
             inactive.weak_bg_fill = Color32::TRANSPARENT;
             inactive.bg_stroke = Stroke::NONE;
-            ui.menu_button(glyph_text(glyph, label), contents)
+            ui.menu_button(
+                glyph_text(glyph, label, ui.visuals().text_color()),
+                contents,
+            )
         })
         .inner;
     glyph.name_button(&result.response, label);
@@ -340,13 +386,17 @@ pub fn chromebutton(ui: &mut Ui, icon: TitleIcon, title: &str, size: Vec2) -> Re
         if matches!(icon, TitleIcon::Close) {
             DANGER
         } else {
-            PALE
+            ui.visuals().selection.bg_fill
         }
     } else {
         Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, 0, fill);
-    let color = if fill == DANGER { Color32::WHITE } else { TEXT };
+    let color = if fill == DANGER {
+        Color32::WHITE
+    } else {
+        ui.visuals().text_color()
+    };
     title_icon(ui, icon, rect, color);
     response.on_hover_text(title)
 }
@@ -374,5 +424,41 @@ pub fn set_taskbar_icon(hwnd: isize) {
         if !icon.is_null() {
             SendMessageW(hwnd as _, WM_SETICON, ICON_BIG as _, icon as _);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profiles::ViewerTheme;
+
+    #[test]
+    fn original_toolbar_follows_windows_supports_overrides_and_restores_the_launcher() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let frame = |system_theme| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    system_theme: Some(system_theme),
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            ctx.style().visuals.clone()
+        };
+        set_viewer_theme(&ctx, Some(ViewerTheme::System));
+        let dark = frame(egui::Theme::Dark);
+        assert!(dark.dark_mode);
+        assert_eq!(dark.panel_fill, Color32::from_gray(32));
+        assert_eq!(dark.text_color(), Color32::from_gray(243));
+        assert!(dark.weak_text_color().r() > dark.window_fill.r() + 100);
+        assert_eq!(frame(egui::Theme::Light).panel_fill, APP);
+        set_viewer_theme(&ctx, Some(ViewerTheme::Dark));
+        assert!(frame(egui::Theme::Light).dark_mode);
+        set_viewer_theme(&ctx, Some(ViewerTheme::Light));
+        assert!(!frame(egui::Theme::Dark).dark_mode);
+        set_viewer_theme(&ctx, Some(ViewerTheme::Dark));
+        set_viewer_theme(&ctx, None);
+        assert_eq!(frame(egui::Theme::Dark).text_color(), TEXT);
     }
 }

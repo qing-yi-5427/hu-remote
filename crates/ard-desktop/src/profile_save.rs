@@ -38,6 +38,32 @@ impl App {
         }
     }
 
+    pub(super) fn save_viewer_preferences(&mut self, ctx: &egui::Context) {
+        let Some(plan) = &self.plan else { return };
+        // An automatic login save owns the original draft until it returns.
+        // The plan already carries the live choices through reconnects.
+        if self.profile_save.is_some()
+            || !self.profile.matches_credential(&plan.profile)
+            || (self.profile.viewer_theme == plan.profile.viewer_theme
+                && self.profile.reverse_scroll == plan.profile.reverse_scroll)
+        {
+            return;
+        }
+        let before = self.profile.clone();
+        self.profile.viewer_theme = plan.profile.viewer_theme;
+        self.profile.reverse_scroll = plan.profile.reverse_scroll;
+        if self.preferences_have_saved_host() {
+            self.record_preferences(before);
+            if let Err(error) = self.flush_preferences() {
+                if let Some(viewer) = &mut self.viewer {
+                    viewer.show_notice(ctx, error);
+                } else {
+                    self.fail(error);
+                }
+            }
+        }
+    }
+
     pub(super) fn preferences_have_saved_host(&self) -> bool {
         self.profiles.iter().any(|saved| {
             saved.id == self.profile.id
@@ -226,7 +252,13 @@ impl App {
             && save.fixed_window_input == self.fixed_window_input
             && save.password == self.password;
         let warning = match result {
-            Ok(saved) => self.apply_profile_save(saved, current),
+            Ok(saved) => {
+                let warning = self.apply_profile_save(saved, current);
+                if current {
+                    self.save_viewer_preferences(ctx);
+                }
+                warning
+            }
             Err(error) => Some(error),
         };
         if let Some(message) = warning {

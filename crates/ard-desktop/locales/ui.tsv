@@ -49,7 +49,7 @@ Mac 账户名称	Mac account name
 使用 Mac 原屏	Use the Mac display
 保持 Mac 分辨率	Keep the Mac resolution
 高性能，随窗口调整	High performance, resizes with the window
-高性能，固定窗口尺寸	High performance, fixed window size
+高性能，固定虚拟屏分辨率	High performance, fixed resolution
 清晰优先（自动）	Sharpness first (Auto)
 按窗口大小和屏幕缩放自动调整，在高 DPI 下优先保持文字清晰。	Adapts to the window and display scaling to keep text sharp on high-DPI screens.
 桌面空间优先	Prioritize workspace
@@ -60,9 +60,9 @@ Mac 账户名称	Mac account name
 始终请求 2× Retina，达到分辨率上限时工作区可能缩小。	Requests 2× Retina even when the resolution limit requires a smaller workspace.
 固定 4K 桌面	Fixed 4K desktop
 请求固定 3840 × 2160 桌面，改变窗口大小时只缩放画面。	Requests a fixed 3840 × 2160 desktop and scales the picture as the window resizes.
-固定窗口尺寸	Fixed window size
-按物理像素固定 Windows 远程画面区，标题栏不计入。	Fixes the Windows video area in physical pixels, excluding the title bar.
-远程画面区（物理像素）	Video area (physical pixels)
+自定义画面尺寸	Custom video size
+按指定的物理像素大小打开画面，不含标题栏。拖动窗口边缘只缩放画面，Mac 分辨率保持不变。	Sets the initial video area in physical pixels, excluding the title bar. Resizing the window scales the picture without changing the Mac resolution.
+初始画面区（物理像素）	Initial video area (physical pixels)
 宽 × 高	Width × height
 请输入宽 × 高，例如 2560 × 1440。宽度 640–16384，高度 480–16384 像素。	Enter width × height, for example 2560 × 1440. Width must be 640–16384 and height 480–16384 pixels.
 虚拟屏分辨率	Virtual display resolution
@@ -141,6 +141,11 @@ Mac 发出提示音	Mac played an alert sound
 ⌘ + Option + Esc    强制退出	⌘ + Option + Esc    Force quit
 ⌘ + Control + Q    锁定屏幕	⌘ + Control + Q    Lock screen
 Mac 快捷键与文字输入	Mac shortcuts and text entry
+反转鼠标滚动方向	Reverse scrolling
+控制栏外观	Toolbar appearance
+跟随系统	Use system setting
+浅色	Light
+深色	Dark
 向 Mac 输入文字	Type text on the Mac
 把文字输入到 Mac 当前焦点位置。	Type text into the focused field on the Mac.
 输入到 Mac	Type on Mac

@@ -255,17 +255,18 @@ fn run(
         .with_title(locale.text("互 · 高级共享"))
         .with_window_icon(Some(icon.clone()))
         .with_taskbar_icon(Some(icon))
+        // Tao performs all eight border hit tests for a frameless window
+        // without the system's invisible shadow insets.
+        .with_undecorated_shadow(false)
         .with_decorations(false);
     let geometry = windows.geometry(fixed_window, 0);
     let mut builder = builder.with_inner_size(PhysicalSize::<u32>::from(geometry.client));
     if let Some(position) = geometry.position {
         builder = builder.with_position(PhysicalPosition::<i32>::from(position));
     }
-    let builder = if fixed_window.is_some() {
-        builder.with_resizable(false).with_maximizable(false)
-    } else {
-        builder.with_min_inner_size(window_size::MINIMUM)
-    };
+    if fixed_window.is_none() {
+        builder = builder.with_min_inner_size(window_size::MINIMUM);
+    }
     // Tao uses the system default if the upper left corner falls in a gap
     // between monitors. Correct that before showing a restored window. Let
     // Tao handle the first show itself for explicit no-activation launches.
@@ -473,6 +474,8 @@ fn run(
     let mut mini: Option<MiniRestore> = None;
     let mut awake_lease = None;
     let mut awake_generation = 0u64;
+    let mut last_dpi = window.scale_factor();
+    let mut maximized = window.is_maximized();
     events.run(move |event, _, flow| {
         let _keep = (&view, &runtime, &tunnel);
         *flow = ControlFlow::Wait;
@@ -491,13 +494,27 @@ fn run(
             Event::WindowEvent {
                 event: WindowEvent::Resized(_) | WindowEvent::Moved(_),
                 ..
-            } => windows.observe(&window, fixed_window.is_some(), mini.is_some()),
+            } => {
+                windows.observe(&window, fixed_window.is_some(), mini.is_some());
+                // Also cover native maximize/restore (Win+Up, Snap, double click).
+                let current = window.is_maximized();
+                if maximized != current {
+                    maximized = current;
+                    let _ = view.evaluate_script(&format!(
+                        "document.documentElement.classList.toggle('deskMaximized', {maximized});"
+                    ));
+                }
+            }
             Event::WindowEvent {
                 event: WindowEvent::ScaleFactorChanged { scale_factor, new_inner_size },
                 ..
-            } if mini.is_none() && window.fullscreen().is_none() && !window.is_minimized() => {
-                if let Some(fixed) = fixed_window {
-                    *new_inner_size = fixed.client_size(scale_factor);
+            } => {
+                let previous = std::mem::replace(&mut last_dpi, scale_factor);
+                if let Some(fixed) = fixed_window
+                    && mini.is_none() && window.fullscreen().is_none()
+                    && !window.is_minimized() && !window.is_maximized()
+                {
+                    *new_inner_size = fixed.at_new_dpi(window.inner_size(), previous, scale_factor);
                 }
             }
             Event::UserEvent(StudioEvent::DownloadResult(url, status)) => {
@@ -578,12 +595,17 @@ fn run(
                 "drag" => {
                     let _ = window.drag_window();
                 }
+                request if request.starts_with("resize:") => {
+                    if window.fullscreen().is_none() && !window.is_maximized()
+                        && let Some(direction) = window_size::resize_direction(&request[7..])
+                    {
+                        let _ = window.drag_resize_window(direction);
+                    }
+                }
                 "fixed-window:reset" => {
                     if fixed_window.is_some() {
                         windows.save(&window, true, mini.is_some());
                         fixed_window = None;
-                        window.set_resizable(true);
-                        window.set_maximizable(true);
                         window.set_min_inner_size(Some(window_size::MINIMUM));
                         if window.fullscreen().is_none() {
                             windows.restore(&window, None);
@@ -605,8 +627,6 @@ fn run(
                             return true;
                         }
                         fixed_window = None;
-                        window.set_resizable(true);
-                        window.set_maximizable(true);
                         window.set_min_inner_size(Some(window_size::MINIMUM));
                         windows.restore(&window, None);
                         false
@@ -617,7 +637,7 @@ fn run(
                     ));
                 }
                 "minimize" => window.set_minimized(true),
-                "maximize" if fixed_window.is_none() && window.fullscreen().is_none() => {
+                "maximize" if window.fullscreen().is_none() => {
                     window.set_maximized(!window.is_maximized());
                 }
                 "fullscreen" | "window-state" => {
@@ -626,12 +646,11 @@ fn run(
                         windows.save(&window, fixed_window.is_some(), mini.is_some());
                         fullscreen = !fullscreen;
                         window.set_fullscreen(fullscreen.then(|| Fullscreen::Borderless(window.current_monitor())));
-                        if !fullscreen && mini.is_none() && let Some(fixed) = fixed_window {
-                            fixed.apply(&window);
-                        }
                     }
+                    maximized = window.is_maximized();
                     let _ = view.evaluate_script(&format!(
-                        "document.documentElement.classList.toggle('deskFullscreen', {fullscreen});\
+                        "document.documentElement.classList.toggle('deskMaximized', {maximized});\
+                        document.documentElement.classList.toggle('deskFullscreen', {fullscreen});\
                         document.getElementById('deskFullscreenButton')?.setAttribute('aria-pressed', '{fullscreen}');"
                     ));
                     if action == "window-state" && let Some(saved) = &mini {
@@ -641,10 +660,7 @@ fn run(
                 "mini" if window.fullscreen().is_none() => {
                     if mini.take().is_some() {
                         window.set_always_on_top(false);
-                        if let Some(fixed) = fixed_window {
-                            fixed.apply(&window);
-                        }
-                        windows.restore(&window, fixed_window);
+                        windows.restore_from_mini(&window, fixed_window);
                         notify_mini_state(&view, false, window.inner_size().to_logical(window.scale_factor()));
                     } else {
                         windows.save(&window, fixed_window.is_some(), false);
@@ -652,10 +668,6 @@ fn run(
                         window.set_maximized(false);
                         mini = Some(MiniRestore { size });
                         notify_mini_state(&view, true, size.to_logical(window.scale_factor()));
-                        if fixed_window.is_some() {
-                            window.set_resizable(true);
-                            window.set_min_inner_size(Some(window_size::MINIMUM));
-                        }
                         window.set_inner_size(LogicalSize::new(480., 330.));
                         window.set_always_on_top(true);
                     }

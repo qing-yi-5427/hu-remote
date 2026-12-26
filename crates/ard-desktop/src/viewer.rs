@@ -11,7 +11,7 @@ use eframe::egui::{
 use crate::clipboard::{Clipboard, ClipboardReply};
 use crate::i18n::t;
 use crate::input::{self, InputOptions, RemoteInput, Screen};
-use crate::profiles::Profile;
+use crate::profiles::{Profile, ViewerTheme};
 use crate::theme::{self, Glyph};
 
 pub enum Action {
@@ -21,6 +21,10 @@ pub enum Action {
     Pin,
     Unlock,
     Studio,
+    Preferences {
+        theme: ViewerTheme,
+        reverse_scroll: bool,
+    },
 }
 
 pub struct Viewer {
@@ -308,7 +312,7 @@ impl Viewer {
                     .interactable(false)
                     .show(ctx, |ui| {
                         egui::Frame::new()
-                            .fill(theme::SURFACE)
+                            .fill(ui.visuals().window_fill)
                             .corner_radius(8)
                             .inner_margin(10)
                             .show(ui, |ui| {
@@ -374,7 +378,7 @@ impl Viewer {
     }
 
     fn toolbar(&mut self, ctx: &egui::Context, mode: Mode, action: &mut Option<Action>) -> Rect {
-        toolbar_panel()
+        toolbar_panel(ctx)
             .show(ctx, |ui| {
                 let icon_only = mode.mini || ui.available_width() < 795.0;
                 let compact = ui.available_width() < 605.0 || mode.mini;
@@ -390,7 +394,12 @@ impl Viewer {
                     if !mode.mini {
                         ui.separator();
                         let (rect, _) = ui.allocate_exact_size(vec2(8.0, 24.0), Sense::hover());
-                        theme::status_dot(ui, rect.center(), theme::GOOD);
+                        let connected = if ui.visuals().dark_mode {
+                            Color32::from_rgb(107, 215, 172)
+                        } else {
+                            theme::GOOD
+                        };
+                        theme::status_dot(ui, rect.center(), connected);
                         let device_width = (ui.available_width()
                             - if icon_only { 360. } else { 480. })
                         .clamp(70.0, 174.0);
@@ -440,6 +449,35 @@ impl Viewer {
                             if ui.button(t("刷新画面")).clicked() {
                                 let _ = self.control.refresh();
                                 ui.close();
+                            }
+                            ui.separator();
+                            let profile = &mut self.profile;
+                            let mut changed = false;
+                            if !profile.read_only {
+                                changed |= ui
+                                    .checkbox(&mut profile.reverse_scroll, t("反转鼠标滚动方向"))
+                                    .changed();
+                            }
+                            ui.menu_button(t("控制栏外观"), |ui| {
+                                for (value, label) in [
+                                    (ViewerTheme::System, t("跟随系统")),
+                                    (ViewerTheme::Light, t("浅色")),
+                                    (ViewerTheme::Dark, t("深色")),
+                                ] {
+                                    if ui
+                                        .radio_value(&mut profile.viewer_theme, value, label)
+                                        .changed()
+                                    {
+                                        changed = true;
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            if changed {
+                                *action = Some(Action::Preferences {
+                                    theme: profile.viewer_theme,
+                                    reverse_scroll: profile.reverse_scroll,
+                                });
                             }
                             self.diagnostics(ui);
                         })
@@ -577,6 +615,7 @@ impl Viewer {
                         read_only: self.profile.read_only,
                         blocked,
                         mac_shortcuts: self.profile.mac_shortcuts,
+                        reverse_scroll: self.profile.reverse_scroll,
                         sync_clipboard: self.profile.clipboard,
                         fullscreen,
                         send_modifiers: !(self.actual_size
@@ -728,12 +767,12 @@ impl Viewer {
     }
 }
 
-fn toolbar_panel() -> egui::TopBottomPanel {
+fn toolbar_panel(ctx: &egui::Context) -> egui::TopBottomPanel {
     egui::TopBottomPanel::top("viewer-toolbar")
         .show_separator_line(false)
         .frame(
             egui::Frame::new()
-                .fill(theme::APP)
+                .fill(ctx.style().visuals.panel_fill)
                 .inner_margin(egui::Margin::symmetric(10, 4)),
         )
 }
@@ -1063,7 +1102,7 @@ mod tests {
             |ctx| {
                 if toolbar.visible(ctx, false) {
                     toolbar.bounds = Some(
-                        toolbar_panel()
+                        toolbar_panel(ctx)
                             .show(ctx, |ui| {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),

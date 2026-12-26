@@ -169,15 +169,8 @@ impl RemoteInput {
                 } => {
                     if let Some(pos) = pointer.or(hover).filter(|&pos| screen.contains(pos)) {
                         self.modifiers(control, *modifiers, options.mac_shortcuts);
-                        let multiplier = match unit {
-                            egui::MouseWheelUnit::Point => 1.0 / 24.0,
-                            egui::MouseWheelUnit::Line => 1.0,
-                            egui::MouseWheelUnit::Page => 6.0,
-                        };
-                        self.scroll += *delta * multiplier;
-                        let x = self.scroll.x.trunc().clamp(-48.0, 48.0) as i16;
-                        let y = self.scroll.y.trunc().clamp(-48.0, 48.0) as i16;
-                        self.scroll = Vec2::new(self.scroll.x.fract(), self.scroll.y.fract());
+                        let (x, y) =
+                            wheel_steps(&mut self.scroll, *unit, *delta, options.reverse_scroll);
                         if x != 0 || y != 0 {
                             let (px, py) = screen.map(pos);
                             let _ = control.scroll(px, py, x, y);
@@ -303,10 +296,29 @@ impl RemoteInput {
     }
 }
 
+fn wheel_steps(
+    remainder: &mut Vec2,
+    unit: egui::MouseWheelUnit,
+    delta: Vec2,
+    reverse: bool,
+) -> (i16, i16) {
+    let multiplier = match unit {
+        egui::MouseWheelUnit::Point => 1.0 / 24.0,
+        egui::MouseWheelUnit::Line => 1.0,
+        egui::MouseWheelUnit::Page => 6.0,
+    };
+    *remainder += delta * multiplier;
+    let ticks = |n: f32| n.trunc().clamp(-48.0, 48.0) as i16;
+    let (x, y) = (ticks(remainder.x), ticks(remainder.y));
+    *remainder = Vec2::new(remainder.x.fract(), remainder.y.fract());
+    if reverse { (-x, -y) } else { (x, y) }
+}
+
 pub struct InputOptions {
     pub read_only: bool,
     pub blocked: bool,
     pub mac_shortcuts: bool,
+    pub reverse_scroll: bool,
     pub sync_clipboard: bool,
     pub send_modifiers: bool,
     pub fullscreen: bool,
@@ -502,6 +514,24 @@ fn keysym(key: Key, shift: bool) -> Option<u32> {
 mod screen_tests {
     use super::*;
     use eframe::egui::{pos2, vec2};
+
+    #[test]
+    fn reversing_both_wheel_axes_keeps_precision_and_burst_limits() {
+        use egui::MouseWheelUnit::{Line, Page, Point};
+        for reverse in [false, true] {
+            let direction = if reverse { -1 } else { 1 };
+            let mut remainder = Vec2::ZERO;
+            let mut scroll = |unit, delta| wheel_steps(&mut remainder, unit, delta, reverse);
+            assert_eq!(scroll(Line, vec2(1.0, -2.0)), (direction, -2 * direction));
+            assert_eq!(scroll(Point, vec2(-12.0, 6.0)), (0, 0));
+            assert_eq!(scroll(Point, vec2(-12.0, 18.0)), (-direction, direction));
+            assert_eq!(
+                scroll(Page, vec2(1.0, -10.0)),
+                (6 * direction, -48 * direction)
+            );
+            assert_eq!(remainder, Vec2::ZERO);
+        }
+    }
 
     #[test]
     fn fit_centers_and_snaps_the_shared_draw_and_mouse_rect_at_fractional_dpi() {

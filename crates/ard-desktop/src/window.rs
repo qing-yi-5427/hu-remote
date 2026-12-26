@@ -2,12 +2,86 @@ use std::time::{Duration, Instant};
 
 use ard_links::window_size::{Geometry, MachineKey, WindowMemory, WindowSize};
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand, pos2, vec2};
-use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
+use windows_sys::Win32::UI::{
+    HiDpi::GetDpiForWindow,
+    Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+    WindowsAndMessaging::{
+        GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+        HTTOPLEFT, HTTOPRIGHT, IsZoomed, WM_NCDESTROY, WM_NCHITTEST,
+    },
+};
 
 const SETTLE: Duration = Duration::from_millis(225);
+
+// Winit's undecorated window has no non-client border. Let Windows own
+// sizing and cursor selection so a resize never becomes a press on the Mac.
+pub fn set_resize_border(hwnd: isize, enabled: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: only the UI thread changes the subclass of its own root window.
+    // The callback carries no application pointers or borrowed state.
+    unsafe {
+        if enabled {
+            SetWindowSubclass(hwnd as _, Some(resize_proc), 1, 0);
+        } else {
+            RemoveWindowSubclass(hwnd as _, Some(resize_proc), 1);
+        }
+    }
+}
+
+unsafe extern "system" fn resize_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: the subclass runs synchronously for the registered HWND.
+    unsafe {
+        if msg == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(resize_proc), id);
+        }
+        let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+        if msg == WM_NCHITTEST && result == HTCLIENT as LRESULT && IsZoomed(hwnd) == 0 {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect) != 0 {
+                return resize_hit(rect, lparam, GetDpiForWindow(hwnd)) as LRESULT;
+            }
+        }
+        result
+    }
+}
+
+fn resize_hit(rect: RECT, point: LPARAM, dpi: u32) -> u32 {
+    // WM_NCHITTEST uses signed screen coordinates, including left/top monitors.
+    let x = i32::from(point as i16);
+    let y = i32::from((point >> 16) as i16);
+    if !(rect.left..rect.right).contains(&x) || !(rect.top..rect.bottom).contains(&y) {
+        return HTCLIENT;
+    }
+    let edge = (5 * dpi.clamp(48, 960) + 48) as i32 / 96;
+    let side = |p, start, end| i32::from(p >= end - edge) - i32::from(p < start + edge);
+    match (
+        side(x, rect.left, rect.right),
+        side(y, rect.top, rect.bottom),
+    ) {
+        (-1, -1) => HTTOPLEFT,
+        (0, -1) => HTTOP,
+        (1, -1) => HTTOPRIGHT,
+        (-1, 0) => HTLEFT,
+        (1, 0) => HTRIGHT,
+        (-1, 1) => HTBOTTOMLEFT,
+        (0, 1) => HTBOTTOM,
+        (1, 1) => HTBOTTOMRIGHT,
+        _ => HTCLIENT,
+    }
+}
 
 pub fn set_double_click_time(ctx: &egui::Context, millis: u32) {
     ctx.options_mut(|options| {
@@ -48,6 +122,18 @@ impl NormalBounds {
 pub struct Snapshot {
     normal: Option<NormalBounds>,
     maximized: bool,
+}
+
+impl Snapshot {
+    pub fn enter_fullscreen(self, ctx: &egui::Context) {
+        // Winit clamps an undecorated, maximized HWND to rcWork during
+        // WM_NCCALCSIZE, even when its outer bounds cover the entire monitor.
+        // Leave maximized first and retain it in the restore snapshot.
+        if self.maximized {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+    }
 }
 
 #[derive(Default)]
@@ -293,6 +379,34 @@ pub fn fullscreen_pressed(ctx: &egui::Context) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frameless_resize_hits_all_edges_at_negative_screen_coordinates() {
+        let rect = RECT {
+            left: -1700,
+            top: -950,
+            right: -500,
+            bottom: -50,
+        };
+        let hit = |x: i32, y: i32, dpi| {
+            let packed = ((y as isize) << 16) | (x as isize & 0xffff);
+            resize_hit(rect, packed, dpi)
+        };
+        for dpi in [96, 120, 144, 192] {
+            let grid = [-950, -500, -51].map(|y| [-1700, -1100, -501].map(|x| hit(x, y, dpi)));
+            assert_eq!(
+                grid,
+                [
+                    [HTTOPLEFT, HTTOP, HTTOPRIGHT],
+                    [HTLEFT, HTCLIENT, HTRIGHT],
+                    [HTBOTTOMLEFT, HTBOTTOM, HTBOTTOMRIGHT],
+                ]
+            );
+            assert_eq!(hit(-500, -51, dpi), HTCLIENT);
+        }
+        assert_eq!(hit(-1694, -300, 96), HTCLIENT);
+        assert_eq!(hit(-1694, -300, 144), HTLEFT);
+    }
 
     #[test]
     fn viewport_geometry_is_in_windows_dips_regardless_of_application_zoom() {

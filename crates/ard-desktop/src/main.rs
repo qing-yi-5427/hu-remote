@@ -35,7 +35,7 @@ use eframe::egui::{self, Color32, Sense, Vec2, ViewportCommand, WindowLevel, vec
 use i18n::{Language, t, tf};
 use profiles::{Auth, FixedWindowSize, Profile, ScreenMode, VirtualResolution};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use theme::{APP, LINE, TitleIcon};
+use theme::{LINE, TitleIcon};
 use viewer::{Action, Mode, Viewer};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use zeroize::{Zeroize, Zeroizing};
@@ -704,6 +704,8 @@ impl App {
         let Some((launcher, fullscreen)) = self.launcher_restore.take() else {
             return;
         };
+        window::set_resize_border(self.hwnd, false);
+        theme::set_viewer_theme(ctx, None);
         self.placement
             .leave_original(self.hwnd, self.mode.mini || self.mode.fullscreen);
         if self.mode.fullscreen {
@@ -723,7 +725,7 @@ impl App {
         self.fullscreen_restore = fullscreen.then_some(launcher);
         self.placement.restore(ctx, self.hwnd, launcher, HOME_MIN);
         if fullscreen {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+            launcher.enter_fullscreen(ctx);
         }
     }
 
@@ -740,6 +742,7 @@ impl App {
                 .and_then(|plan| MachineKey::new(&plan.main.host, plan.main.port))
         };
         self.placement.enter_original(machine, self.hwnd, HOME_MIN);
+        window::set_resize_border(self.hwnd, !self.mode.fullscreen);
         ctx.request_repaint();
     }
 
@@ -764,7 +767,7 @@ impl App {
                 self.set_mini(ctx, false);
             }
             self.fullscreen_restore = Some(restore);
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+            restore.enter_fullscreen(ctx);
             self.placement.changed(ctx);
         } else {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
@@ -773,6 +776,7 @@ impl App {
             }
         }
         if let Some(viewer) = &mut self.viewer {
+            window::set_resize_border(self.hwnd, !enable);
             viewer.fullscreen_changed(ctx, enable);
         }
     }
@@ -831,6 +835,18 @@ impl App {
                 }
             }
             Action::Studio => self.launch_studio(ctx, false),
+            Action::Preferences {
+                theme,
+                reverse_scroll,
+            } => {
+                theme::set_viewer_theme(ctx, Some(theme));
+                ctx.request_repaint();
+                if let Some(plan) = &mut self.plan {
+                    plan.profile.viewer_theme = theme;
+                    plan.profile.reverse_scroll = reverse_scroll;
+                    self.save_viewer_preferences(ctx);
+                }
+            }
         }
     }
 
@@ -997,6 +1013,7 @@ impl App {
                         None
                     };
                     if let Some(plan) = &self.plan {
+                        theme::set_viewer_theme(ctx, Some(plan.profile.viewer_theme));
                         let mut viewer =
                             Viewer::new(info, control, plan.profile.clone(), self.hwnd);
                         #[cfg(feature = "qa")]
@@ -1090,7 +1107,7 @@ impl App {
             || self.mode.fullscreen
             || ctx.input(|input| input.viewport().maximized == Some(true));
         egui::TopBottomPanel::top("window-title")
-            .frame(egui::Frame::new().fill(APP))
+            .frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill))
             .exact_height(38.0)
             .show_separator_line(false)
             .show(ctx, |ui| {
@@ -1115,7 +1132,7 @@ impl App {
                         egui::Align2::LEFT_CENTER,
                         "互",
                         egui::FontId::proportional(13.0),
-                        theme::TEXT,
+                        ui.visuals().text_color(),
                     );
                     if response.double_clicked() {
                         self.toggle_maximize(ctx, maximized);
@@ -1190,8 +1207,13 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        LINE.to_normalized_gamma_f32()
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if visuals.dark_mode {
+            visuals.panel_fill
+        } else {
+            LINE
+        }
+        .to_normalized_gamma_f32()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1422,6 +1444,65 @@ mod launcher_tests {
         let mut args = launch.command.get_args();
         args.find(|arg| *arg == setting)?;
         args.next().map(|arg| arg.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn original_viewer_preferences_survive_reconnect_and_a_pending_login_save() {
+        use profiles::ViewerTheme;
+
+        let a = Profile {
+            screen: ScreenMode::Original,
+            ..profile("a", "First", "a.example")
+        };
+        let b = profile("b", "Second", "b.example");
+        let rows = vec![a.clone(), b.clone()];
+        let (mut app, ctx) = launcher(&rows, Startup::default(), false);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        profiles::store(&path, &rows).unwrap();
+        app.path = Some(path.clone());
+        app.select_profile(a.clone());
+        app.plan = Some(super::Plan::new(&a, "fixture").unwrap());
+        let (tx, result) = super::mpsc::channel();
+        app.profile_save = Some(super::PendingProfileSave {
+            draft: a.clone(),
+            fixed_window_input: app.fixed_window_input.clone(),
+            password: app.password.clone(),
+            result,
+        });
+        app.viewer_action(
+            &ctx,
+            super::Action::Preferences {
+                theme: ViewerTheme::Dark,
+                reverse_scroll: true,
+            },
+        );
+        let reconnect = &app.plan.as_ref().unwrap().profile;
+        assert_eq!(reconnect.viewer_theme, ViewerTheme::Dark);
+        assert!(reconnect.reverse_scroll);
+        assert!(app.profile == a);
+        tx.send(Ok(super::SavedProfile {
+            profile: a.clone(),
+            profiles: rows,
+            warning: None,
+        }))
+        .ok()
+        .unwrap();
+        app.poll_profile_save(&ctx);
+        let saved = profiles::load(&path).unwrap();
+        assert_eq!(saved[0].viewer_theme, ViewerTheme::Dark);
+        assert!(saved[0].reverse_scroll);
+        assert!(saved[0].matches_credential(&a) && saved[1] == b);
+        app.viewer_action(
+            &ctx,
+            super::Action::Preferences {
+                theme: ViewerTheme::Light,
+                reverse_scroll: false,
+            },
+        );
+        let saved = profiles::load(&path).unwrap();
+        assert_eq!(saved[0].viewer_theme, ViewerTheme::Light);
+        assert!(!saved[0].reverse_scroll);
     }
 
     #[test]
@@ -2308,7 +2389,10 @@ mod launcher_tests {
         );
         assert_eq!(
             render_window(&mut app, &ctx, 1.1, true, vec![f11(false)]),
-            [ViewportCommand::Fullscreen(true)]
+            [
+                ViewportCommand::Maximized(false),
+                ViewportCommand::Fullscreen(true)
+            ]
         );
         let commands = render_window(&mut app, &ctx, 1.2, true, {
             let mut release = f11(false);

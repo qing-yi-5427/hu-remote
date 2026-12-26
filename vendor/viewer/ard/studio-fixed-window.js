@@ -7,12 +7,16 @@ export function parseFixedWindow(text) {
     return width >= 640 && width <= 16384 && height >= 480 && height <= 16384 ? {width, height} : null;
 }
 
-export function fixedWindowCss(size, captionHeight, dpr) {
-    // CSS layout can have fractional dimensions at Windows DPI settings.
-    // Use the same rounded physical caption boundary as the host HWND.
+export function fixedWindowCss(size, captionHeight, dpr, viewport) {
+    // innerWidth/Height are rounded CSS pixels. Preserve the requested
+    // physical pixel boundary at launch, but follow the actual WebView after
+    // dragging or maximizing. The original size still drives the Mac offer.
+    const top = Math.round(captionHeight * dpr);
+    const initial = !viewport || (Math.abs(viewport.width - size.width / dpr) < 1 &&
+        Math.abs(viewport.height - (size.height + top) / dpr) < 1);
     return {
-        '--desk-fixed-width': `${size.width / dpr}px`,
-        '--desk-fixed-height': `${size.height / dpr}px`,
-        '--desk-fixed-top': `${Math.round(captionHeight * dpr) / dpr}px`,
+        '--desk-fixed-width': initial ? `${size.width / dpr}px` : '100%',
+        '--desk-fixed-height': initial ? `${size.height / dpr}px` : 'calc(100% - var(--desk-fixed-top))',
+        '--desk-fixed-top': `${top / dpr}px`,
     };
 }

@@ -42,8 +42,8 @@ const VIRTUAL_DISPLAY_OPTIONS: [(VirtualResolution, &str, &str); 6] = [
     ),
     (
         VirtualResolution::FixedWindow,
-        "固定窗口尺寸",
-        "按物理像素固定 Windows 远程画面区，标题栏不计入。",
+        "自定义画面尺寸",
+        "按指定的物理像素大小打开画面，不含标题栏。拖动窗口边缘只缩放画面，Mac 分辨率保持不变。",
     ),
     (
         VirtualResolution::Fixed4k,
@@ -808,7 +808,10 @@ impl App {
             self.profile.screen,
             &mut self.profile.virtual_resolution,
         );
-        let fixed = self.profile.virtual_resolution == VirtualResolution::FixedWindow;
+        let fixed = matches!(
+            self.profile.virtual_resolution,
+            VirtualResolution::FixedWindow | VirtualResolution::Fixed4k
+        );
         egui::Frame::new()
             .fill(APP)
             .corner_radius(6)
@@ -828,7 +831,7 @@ impl App {
                             if self.profile.ssh {
                                 t("SSH 标准虚拟会话")
                             } else if fixed {
-                                t("高性能，固定窗口尺寸")
+                                t("高性能，固定虚拟屏分辨率")
                             } else {
                                 t("高性能，随窗口调整")
                             },
@@ -856,7 +859,7 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let label = ui.label(
-                    egui::RichText::new(t("远程画面区（物理像素）"))
+                    egui::RichText::new(t("初始画面区（物理像素）"))
                         .color(TEXT)
                         .size(13.0)
                         .strong(),
@@ -947,6 +950,15 @@ impl App {
                         control,
                         egui::Checkbox::new(&mut self.profile.mac_shortcuts, t("Ctrl 发送 ⌘")),
                     );
+                    if self.profile.screen == ScreenMode::Original {
+                        ui.add_enabled(
+                            control,
+                            egui::Checkbox::new(
+                                &mut self.profile.reverse_scroll,
+                                t("反转鼠标滚动方向"),
+                            ),
+                        );
+                    }
                 });
                 ui.add_enabled_ui(!self.profile.read_only, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -1466,7 +1478,7 @@ mod tests {
                 .1
                 .clone();
             assert_eq!(choice.label(), Some(choice_name));
-            assert_eq!(choice.value(), Some(t("固定窗口尺寸")));
+            assert_eq!(choice.value(), Some(t("自定义画面尺寸")));
             assert!(!tree.nodes.iter().any(|(_, node)| {
                 node.role() == Role::Label && node.value() == Some(choice_name)
             }));

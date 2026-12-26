@@ -26,6 +26,19 @@ test('fixed CSS dimensions and caption boundary keep exact client pixels across 
     }
 });
 
+test('a resized or maximized local viewport scales a fixed display without cropping it', () => {
+    const size = Object.freeze(parseFixedWindow('2560×1440'));
+    const original = fixedWindowCss(size, 38, 1.5);
+    deepStrictEqual(fixedWindowCss(size, 38, 1.5, {width:1707, height:998}), original);
+    for (const viewport of [{width:840,height:575}, {width:1707,height:720}, {width:2560,height:1440}]) {
+        const css = fixedWindowCss(size, 38, 1.5, viewport);
+        strictEqual(css['--desk-fixed-width'], '100%');
+        strictEqual(css['--desk-fixed-height'], 'calc(100% - var(--desk-fixed-top))');
+        strictEqual(css['--desk-fixed-top'], original['--desk-fixed-top']);
+    }
+    deepStrictEqual(fixedWindowCss(size, 38, 1.5, {width:1707, height:998}), original);
+});
+
 test('screen-size and encoder limits affect only the selected Mac desktop', () => {
     for (const [text, expected] of [
         ['5120×1440', [4096,1152,2]], ['1440×2560', [1296,2304,1]],

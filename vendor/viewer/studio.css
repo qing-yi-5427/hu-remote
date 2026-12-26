@@ -61,6 +61,15 @@
 #deskBar strong {font-weight:600}
 #deskBar i,#deskTools i {font-family:"Segoe Fluent Icons","Segoe MDL2 Assets";font-style:normal;font-weight:400}
 .deskMark {display:block;width:23px;height:23px;flex:none}
+#deskResize {position:fixed;inset:0;z-index:11000;pointer-events:none;display:grid;
+    grid-template:5px 1fr 5px / 5px 1fr 5px}
+#deskResize span {pointer-events:auto;touch-action:none;user-select:none}
+#deskResize .e {grid-column:3}
+#deskResize :is(.e,.w) {cursor:ew-resize}
+#deskResize :is(.n,.s) {cursor:ns-resize}
+#deskResize :is(.nw,.se) {cursor:nwse-resize}
+#deskResize :is(.ne,.sw) {cursor:nesw-resize}
+:is(.deskMaximized,.deskFullscreen) #deskResize {display:none}
 #deskBar nav {margin-left:auto;display:flex;gap:2px}
 #deskBar button,#deskTools button {appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:8px;
     color:inherit;background:transparent;border:0;border-radius:4px;cursor:pointer;font:13px var(--ui);height:30px;min-width:34px;padding:0 9px}

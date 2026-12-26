@@ -1,6 +1,6 @@
 import { applyStaticTranslations, language, t } from './locale/studio.js';
 import { openStudioLicenses } from './ard/studio-licenses.js';
-import { bindFullscreenReveal, bindTitleBar } from './ard/studio-title-bar.js';
+import { bindFullscreenReveal, bindResizeBorder, bindTitleBar } from './ard/studio-title-bar.js';
 import { FIXED_WINDOW_DEFAULT, fixedWindowCss, parseFixedWindow } from './ard/studio-fixed-window.js';
 
 (() => {
@@ -95,15 +95,20 @@ import { FIXED_WINDOW_DEFAULT, fixedWindowCss, parseFixedWindow } from './ard/st
     const fullscreen=button(caps,'\ue740','',t('切换全屏 (F11)'),()=>send('fullscreen'));
     fullscreen.id='deskFullscreenButton'; fullscreen.setAttribute('aria-pressed','false');
     button(caps,'\ue921','',t('最小化'),()=>send('minimize'));
-    button(caps,'\ue922','',t('最大化或还原'),()=>send('maximize')).disabled = !!fixedWindow;
+    button(caps,'\ue922','',t('最大化或还原'),()=>send('maximize'));
     button(caps,'\ue8bb','',t('关闭窗口'),()=>send('close')).className='deskClose';
     bindTitleBar(bar, send);
     document.body.prepend(bar);
-    if (window.ipc) bindFullscreenReveal(bar);
+    if (window.ipc) {
+        bindFullscreenReveal(bar);
+        bindResizeBorder(send);
+    }
     if (fixedWindow) {
         const root = document.documentElement;
         const align = () => {
-            for (const [name, value] of Object.entries(fixedWindowCss(fixedWindow, bar.getBoundingClientRect().height, window.devicePixelRatio))) {
+            const viewport = {width: window.innerWidth, height: window.innerHeight};
+            const css = fixedWindowCss(fixedWindow, bar.getBoundingClientRect().height, window.devicePixelRatio, viewport);
+            for (const [name, value] of Object.entries(css)) {
                 root.style.setProperty(name, value);
             }
         };

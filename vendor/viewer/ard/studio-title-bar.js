@@ -2,6 +2,26 @@ const interactive = target => target.closest('button, a, input, select, textarea
 const TOP_DWELL_MS = 350;
 const atTopEdge = event => event.clientY >= 0 && event.clientY < 2;
 
+// WebView2 owns the child HWND under the pointer. Forward its outermost
+// pixels to Windows without pressing the remote canvas or dragging the bar.
+export function bindResizeBorder(send) {
+    const border = document.createElement('div');
+    border.id = 'deskResize';
+    border.setAttribute('aria-hidden', 'true');
+    for (const edge of ['nw', 'n', 'ne', 'w', 'e', 'sw', 's', 'se']) {
+        const grip = document.createElement('span');
+        grip.className = edge;
+        grip.onpointerdown = event => {
+            if (event.button !== 0 || event.isPrimary === false || document.pointerLockElement) return;
+            event.preventDefault();
+            event.stopPropagation();
+            send('resize:' + edge);
+        };
+        border.append(grip);
+    }
+    document.body.append(border);
+}
+
 export function bindTitleBar(bar, send) {
     let pressed = null;
     bar.onpointerdown = event => {

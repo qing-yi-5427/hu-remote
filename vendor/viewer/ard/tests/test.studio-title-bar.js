@@ -82,6 +82,22 @@ test('the startup and active pages both wire the caption button to native fullsc
             await import(new URL(`../../studio.js?page=${page}`, import.meta.url));
             const caption = document.body.children[0].children.at(-1);
             strictEqual(caption.className, 'deskCaption');
+            const border = document.body.children.find(el => el.id === 'deskResize');
+            strictEqual(border['aria-hidden'], 'true');
+            const directions = ['nw', 'n', 'ne', 'w', 'e', 'sw', 's', 'se'];
+            deepStrictEqual(border.children.map(grip => grip.className), directions);
+            for (const grip of border.children) {
+                grip.onpointerdown({ button: 2 });
+                grip.onpointerdown({ button: 0, isPrimary: false });
+                document.pointerLockElement = {};
+                grip.onpointerdown({ button: 0 });
+                document.pointerLockElement = null;
+                const calls = [];
+                grip.onpointerdown({ button: 0, preventDefault: () => calls.push('prevent'),
+                    stopPropagation: () => calls.push('stop') });
+                deepStrictEqual(calls, ['prevent', 'stop']);
+            }
+            deepStrictEqual(messages.splice(1), directions.map(edge => 'resize:' + edge));
             const fullscreen = caption.children.find(button => button.id === 'deskFullscreenButton');
             strictEqual(fullscreen['aria-pressed'], 'false');
             fullscreen.onclick();
