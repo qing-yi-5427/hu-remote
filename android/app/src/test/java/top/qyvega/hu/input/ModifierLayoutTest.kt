@@ -18,11 +18,11 @@ class ModifierLayoutTest {
     @Test fun allSixPresetsUseEachModifierOnceAndIdentifyThePhysicalCommandKey() {
         assertEquals(ModifierLayout.DEFAULT, InputOptions().modifierLayout)
         assertEquals(glyphs.keys.toList(), ModifierLayout.entries.map { it.code })
-        assertEquals(listOf("Win","Alt","Ctrl","Ctrl","Alt","Win"), ModifierLayout.entries.map { it.commandKey })
+        assertEquals(listOf("Meta","Alt","Ctrl","Ctrl","Alt","Meta"), ModifierLayout.entries.map { it.commandKey })
         for (layout in ModifierLayout.entries) {
             val expected = glyphs.getValue(layout.code)
-            assertEquals("Ctrl → ${expected[0]}    Win → ${expected[1]}    Alt → ${expected[2]}", layout.summary)
-            assertEquals(leftSymbols.values.toSet(), setOf(layout.ctrl, layout.win, layout.alt))
+            assertEquals("Ctrl → ${expected[0]}    Meta → ${expected[1]}    Alt → ${expected[2]}", layout.summary)
+            assertEquals(leftSymbols.values.toSet(), setOf(layout.ctrl, layout.meta, layout.alt))
         }
     }
 

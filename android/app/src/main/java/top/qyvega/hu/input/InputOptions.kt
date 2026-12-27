@@ -91,6 +91,27 @@ internal object MacKeys {
         return mods + sym
     }
 
+    /** Menu and gesture bindings name Mac keys, including the historical Meta alias. */
+    fun shortcutTitle(label: String): String {
+        val keys = parse(label) ?: return label
+        val modifiers = keys.dropLast(1).joinToString("") {
+            when (it) {
+                COMMAND -> "⌘"
+                OPTION -> "⌥"
+                CONTROL -> "⌃"
+                SHIFT -> "⇧"
+                else -> error("Unknown Mac modifier")
+            }
+        }
+        return modifiers + when (keys.last()) {
+            UP -> "↑"
+            DOWN -> "↓"
+            LEFT -> "←"
+            RIGHT -> "→"
+            else -> label.substringAfterLast('+').trim()
+        }
+    }
+
     fun unicode(point: Int): Int = when (point) {
         9 -> TAB
         10, 13 -> RETURN

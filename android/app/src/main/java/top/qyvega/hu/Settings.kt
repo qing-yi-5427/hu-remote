@@ -5,12 +5,14 @@ import android.content.Intent
 import android.view.Gravity
 import android.widget.*
 import top.qyvega.hu.input.InputOptions
+import top.qyvega.hu.input.MacKeys
 import top.qyvega.hu.input.ModifierLayout
 import top.qyvega.hu.input.ShortcutService
 
 internal class Settings(a: MainActivity) : Design(a) {
     private val prefs = a.prefs
     private val opts get() = prefs.inputs()
+    private val modifiers = ModifierLabels(::t)
     // Keep one scroll container for both columns. Narrow panes and large
     // text use the same sections in their original reading order.
     private fun columns(body: LinearLayout): Pair<LinearLayout,LinearLayout> {
@@ -55,8 +57,9 @@ internal class Settings(a: MainActivity) : Design(a) {
             "仅远程桌面在前台时接管系统组合键。长按 Esc 退出。"
             else "需要在系统辅助功能里启用快捷键服务。仅处理前台会话的按键。")).apply { pad(10,5) })
         keys.add(item("cmd",t("辅助功能快捷键服务"),t(if (ShortcutService.enabled) "开" else "关")) { service() })
-        keys.add(item("cmd",t("修饰键映射"),modifierSummary()) { modifierPicker() })
-        keys.add(hint("⌃ Control     ⌘ Command     ⌥ Option\n" + shortcutHint(prefs.modifierLayout)).apply { pad(10,4) })
+        keys.add(item("keyboard",t("修饰键映射"),modifierSummary()) { modifierPicker() })
+        keys.add(hint(modifiers.position).apply { pad(10,4) })
+        keys.add(hint(modifiers.legend + "\n" + modifiers.examples(prefs.modifierLayout)).apply { pad(10,4) })
         keys.add(switch("原样发送 Caps Lock",opts.capsLockPassthrough) { prefs.set("caps",it) })
         keys.add(hint(t("默认单按 Caps Lock 发送 ⌃空格切换 Mac 输入法。")).apply { pad(10,6) })
         keys.add(switch("使用本地键盘布局输入字符",opts.translateKeys) { prefs.set("translate",it) })
@@ -78,30 +81,30 @@ internal class Settings(a: MainActivity) : Design(a) {
         gestures(section(keyboard,"触屏三指手势"), false)
     }
 
-    fun modifierSummary() = prefs.modifierLayout.summary
-
-    private fun shortcutHint(layout: ModifierLayout): String {
-        val key = layout.commandKey
-        return t("复制") + " " + key + "+C     " + t("粘贴") + " " + key + "+V"
-    }
+    fun modifierSummary() = modifiers.summary(prefs.modifierLayout)
 
     fun modifierPicker() {
         val selected = prefs.modifierLayout
         panel(t("修饰键映射")) {
-            body.add(hint("⌃ Control     ⌘ Command     ⌥ Option").apply { pad(10,8) })
-            body.add(hint(shortcutHint(selected)).apply { pad(10,4) })
+            body.add(hint(modifiers.position).apply { pad(10,5) })
+            body.add(hint(modifiers.legend + "\n" + modifiers.examples(selected)).apply { pad(10,5) })
             ModifierLayout.entries.forEach { layout ->
                 val active = layout == selected
-                body.add(item(if (active) "check" else "keyboard", layout.summary,
-                    fill = if (active) alpha(accent,22) else 0,
-                    tint = if (active) accent else ink) {
+                body.add(row().apply {
+                    minimumHeight = d(49)
+                    pad(10,8)
+                    background = target(if (active) alpha(accent,22) else 0,16)
+                    isSelected = active
+                    add(text(modifiers.summary(layout),15,if (active) accent else ink,true),0,WRAP,1f)
+                    if (active) add(Glyph(a,"check",accent,20),d(20),d(24),gap=4)
+                }.action {
                     close()
                     if (!active) {
                         prefs.modifierLayout = layout
                         val session = a.session
                         if (session == null) a.home() else session.web?.inputOptions = prefs.inputs()
                     }
-                }.apply { isSelected = active })
+                })
             }
             body.add(hint(t("菜单和手势不变。部分组合键可能由系统先处理。")).apply { pad(10,8) })
         }
@@ -212,7 +215,5 @@ internal class Settings(a: MainActivity) : Design(a) {
         more.add(item("help",t("开源许可")) { a.support.licenses() })
     }
 
-    fun chord(key: String) = if (key=="Keyboard") t("软键盘") else key
-        .replace("Cmd+","⌘").replace("Opt+","⌥").replace("Shift+","⇧").replace("Ctrl+","⌃")
-        .replace("Up","↑").replace("Down","↓").replace("Left","←").replace("Right","→")
+    fun chord(key: String) = if (key.trim().equals("Keyboard", true)) t("软键盘") else MacKeys.shortcutTitle(key)
 }

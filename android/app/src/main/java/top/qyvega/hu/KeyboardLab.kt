@@ -18,6 +18,7 @@ internal class KeyboardLab(a: MainActivity) : Design(a) {
     fun open() {
         if (!a.canInteract || a.session != null) return
         val options = a.prefs.inputs()
+        val modifiers = ModifierLabels(::t)
         val lock = a.getSystemService(KeyguardManager::class.java)
         val idle = t("等待按键")
         val label = text(idle,28,accent,true).apply {
@@ -27,7 +28,9 @@ internal class KeyboardLab(a: MainActivity) : Design(a) {
             importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO
         }
         val counts = text("",14,secondary).apply { gravity = Gravity.CENTER }
-        val probe = ShortcutProbe(options,KeyCharacterMap::getDeadChar) { label.text = it ?: t("未找到映射") }
+        val probe = ShortcutProbe(options,KeyCharacterMap::getDeadChar) {
+            label.text = it?.let(modifiers::macResult) ?: t("未找到映射")
+        }
         val hide = Runnable { label.text = idle }
         fun update() {
             counts.text = listOf("按下" to probe.pressed, "释放" to probe.released, "未释放" to probe.remaining)
@@ -53,13 +56,16 @@ internal class KeyboardLab(a: MainActivity) : Design(a) {
             isSaveEnabled = false
             importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
             background = shaped(card,d(18))
+            minimumHeight = d(158)
             pad(12)
             add(label)
             add(counts,gap=14)
         }
         val lab = panel(t("快捷键自测"),640) {
+            body.add(text(modifiers.summary(options.modifierLayout),15,ink,true).apply { pad(7,4) })
+            body.add(hint(modifiers.position).apply { pad(7,3) })
             body.add(hint(t("在下方按键，检查发送到 Mac 的组合键。不会连接 Mac 或保存记录。")).apply { pad(7) })
-            body.add(surface,MATCH,d(158),gap=10)
+            body.add(surface,MATCH,WRAP,gap=10)
             actions.add(button(t("重置")) { reset(); surface.requestFocus() },0,WRAP,1f)
             actions.add(button(t("关闭"),true) { close() },0,WRAP,1f,10)
         }
@@ -82,15 +88,16 @@ internal class KeyboardLab(a: MainActivity) : Design(a) {
             ) return@key false
             val code = event.physicalCode()
             when (code) {
-                KeyEvent.KEYCODE_ESCAPE -> {
-                    if (event.action == KeyEvent.ACTION_DOWN) dialog.dismiss()
-                    return@key true
-                }
                 KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_HOME, KeyEvent.KEYCODE_APP_SWITCH,
                 KeyEvent.KEYCODE_POWER, KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN,
                 KeyEvent.KEYCODE_VOLUME_MUTE -> return@key false
             }
-            val handled = probe.key(event.hardwareKey(code))
+            val hardware = event.hardwareKey(code)
+            if (probe.closesDialog(hardware)) {
+                dialog.dismiss()
+                return@key true
+            }
+            val handled = probe.key(hardware)
             update()
             handled
         }

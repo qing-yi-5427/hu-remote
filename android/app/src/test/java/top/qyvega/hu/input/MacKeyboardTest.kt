@@ -34,7 +34,7 @@ class MacKeyboardTest {
     }
 
     @Test fun migratedLayoutsKeepCtrlCopyAndReleaseAllThreeModifiersIndependently() {
-        for ((code, win, alt) in listOf(Triple("mmo", 0xffe3, 0xffe9), Triple("mom", 0xffe9, 0xffe3))) {
+        for ((code, meta, alt) in listOf(Triple("mmo", 0xffe3, 0xffe9), Triple("mom", 0xffe9, 0xffe3))) {
             events.clear()
             options = options.copy(modifierLayout = ModifierLayout.fromPreferences(code, false, false))
             down(KEYCODE_CTRL_LEFT)
@@ -47,7 +47,7 @@ class MacKeyboardTest {
             up(KEYCODE_TAB)
             up(KEYCODE_META_LEFT)
             up(KEYCODE_ALT_LEFT)
-            assertEquals(code, listOf(0xffeb,99,-99,win,alt,-0xffeb,0xff09,-0xff09,-win,-alt), events)
+            assertEquals(code, listOf(0xffeb,99,-99,meta,alt,-0xffeb,0xff09,-0xff09,-meta,-alt), events)
             assertFalse(keyboard.hasModifiers())
         }
     }

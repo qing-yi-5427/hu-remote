@@ -55,6 +55,64 @@ class ShortcutProbeTest {
         assertEquals(0,probe.remaining)
     }
 
+    @Test fun modifiedEscapeStaysInTheTestEvenIfModifiersAreReleasedFirst() {
+        for ((layout, result) in listOf(ModifierLayout.DEFAULT to "⌥⌘Esc", ModifierLayout.MCO to "⌃⌥Esc")) {
+            val probe = probe(InputOptions(modifierLayout = layout))
+            val meta = HardwareKey(KEYCODE_META_RIGHT, true)
+            val alt = HardwareKey(KEYCODE_ALT_LEFT, true)
+            val esc = HardwareKey(KEYCODE_ESCAPE, true)
+            fun send(key: HardwareKey) {
+                assertFalse(probe.closesDialog(key))
+                assertTrue(probe.key(key))
+            }
+            send(meta)
+            send(alt)
+            send(esc)
+            assertEquals(result, display)
+            send(meta.copy(down = false))
+            send(alt.copy(down = false))
+            send(esc.copy(repeated = true))
+            send(esc.copy(down = false))
+            assertEquals(0, probe.remaining)
+            assertEquals(3, probe.pressed)
+            assertEquals(3, probe.released)
+            assertTrue(probe.closesDialog(esc))
+        }
+    }
+
+    @Test fun metaOnlyEscapeUsesTheMappedMacTargetAndCancelledEscapeCannotDismiss() {
+        val probe = probe(InputOptions(modifierLayout = ModifierLayout.COM))
+        val esc = HardwareKey(KEYCODE_ESCAPE, true, meta = META_META_RIGHT_ON)
+        assertFalse(probe.closesDialog(esc))
+        assertTrue(probe.key(esc))
+        assertEquals("⌥Esc", display)
+        val up = esc.copy(down = false, meta = 0)
+        assertFalse(probe.closesDialog(up))
+        assertTrue(probe.key(up))
+        assertEquals(0, probe.remaining)
+        assertFalse(probe.closesDialog(esc.copy(meta = 0, cancelled = true)))
+        assertTrue(probe.closesDialog(esc.copy(meta = 0)))
+        probe.clear()
+        assertFalse(probe.closesDialog(esc.copy(meta = 0, repeated = true)))
+    }
+
+    @Test fun menuAliasesAlwaysDescribeMacTargetsEvenWhenPhysicalMetaIsControl() {
+        val probe = probe(InputOptions(modifierLayout = ModifierLayout.MCO))
+        val tab = HardwareKey(KEYCODE_TAB, true, meta = META_META_ON)
+        probe.key(tab)
+        probe.key(tab.copy(down = false))
+        assertEquals("⌃Tab", display)
+        assertEquals(0, probe.remaining)
+        for (label in listOf("Meta+Tab", " mEtA + Tab ", "Cmd+Tab", "Command+Tab", "⌘+Tab")) {
+            assertEquals(listOf(MacKeys.COMMAND, MacKeys.TAB), MacKeys.parse(label))
+            assertEquals("⌘Tab", MacKeys.shortcutTitle(label))
+        }
+        assertEquals("⌘⇧←", MacKeys.shortcutTitle("meta + Shift + Left"))
+        assertEquals("⌃⌥↑", MacKeys.shortcutTitle("Ctrl+Alt+Up"))
+        assertEquals("⌘⇧4", MacKeys.shortcutTitle("Cmd+Shift+4"))
+        assertEquals("Meta++", MacKeys.shortcutTitle("Meta++"))
+    }
+
     @Test fun clearingOnFocusLossDropsAllHeldKeysAndCounts() {
         val probe = probe()
         probe.key(HardwareKey(KEYCODE_META_RIGHT,true))

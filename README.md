@@ -2,9 +2,9 @@
 
 用 Windows 电脑、Android 平板或手机远程操作 Mac。Mac 端只需打开系统自带的「屏幕共享」。
 
-**[下载 Windows x64](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.1/hu-remote.exe)　·　[下载 Android 11+](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.1/hu-android-0.3.1.apk)**
+**[下载 Windows x64](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.2/hu-remote.exe)　·　[下载 Android 11+](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.2/hu-android-0.3.2.apk)**
 
-[v0.3.1 更新记录](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.3.1) · [SHA-256 校验值](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.1/SHA256SUMS.txt) · [官网与演示](https://huremote.qyvega.top/) · [English](https://huremote.qyvega.top/en/)
+[v0.3.2 更新记录](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.3.2) · [SHA-256 校验值](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.2/SHA256SUMS.txt) · [官网与演示](https://huremote.qyvega.top/) · [English](https://huremote.qyvega.top/en/)
 
 ## 第一次连接
 
@@ -16,12 +16,12 @@
 
 ## 键盘和触控板
 
-| 默认布局 | Ctrl | Win / Meta | Alt | 复制 / 粘贴 |
+| 默认布局 | Ctrl | Win / 四叶键（Meta） | Alt | 复制 / 粘贴 |
 | --- | --- | --- | --- | --- |
 | Windows | ⌘ Command | ⌃ Control | ⌥ Option | Ctrl+C / Ctrl+V |
-| Android | ⌃ Control | ⌘ Command | ⌥ Option | Win+C / Win+V |
+| Android | ⌃ Control | ⌘ Command | ⌥ Option | 四叶键+C / 四叶键+V |
 
-两端均可在「修饰键映射」里选六种排列。Windows 从「高级设置 → 键鼠与剪贴板」进入，Android 从「键盘与指针」或「会话工具」进入。想让空格旁边的 Alt 和 Mac 的 ⌘ 位置一致，可选 **Ctrl → ⌃、Win → ⌥、Alt → ⌘**。
+两端均可在「修饰键映射」里选六种排列。Windows 从「高级设置 → 键鼠与剪贴板」进入，Android 从「键盘与指针」或「会话工具」进入。小米键盘上，Fn 和 Alt 之间印着四个小圆圈的就是四叶键。想让空格旁的 Alt 对应 Mac 的 ⌘，可选 **Ctrl → ⌃、四叶键（Windows 上为 Win）→ ⌥、Alt → ⌘**。
 
 在平板上，先到「键盘与指针」自测，并开启「会话中自动接管触控板」。支持多点输入的触控板可以双指滚动、三指上滑打开调度中心、三指左右滑切换桌面。单按实体 Esc 释放指针。[键盘盖设置与手势](https://huremote.qyvega.top/guides/tablet-trackpad/)
 

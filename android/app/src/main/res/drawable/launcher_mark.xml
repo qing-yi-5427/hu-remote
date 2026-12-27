@@ -1,0 +1,4 @@
+<!-- Allow for Android's 1.5x adaptive icon foreground and rounded launcher masks. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/hu"
+    android:inset="26%" />

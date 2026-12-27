@@ -8,11 +8,14 @@ internal class ShortcutProbe(
 ) {
     private val held = linkedSetOf<Int>()
     private val keyboard = MacKeyboard(::edges, combine)
+    private val localKeys = LocalKeys()
     var pressed = 0
         private set
     var released = 0
         private set
     val remaining get() = held.size
+
+    fun closesDialog(key: HardwareKey) = localKeys.bareEscape(key, keyboard.hasModifiers(key.meta))
 
     fun key(key: HardwareKey): Boolean {
         val mapped = keyboard.key(key, options)
@@ -64,6 +67,7 @@ internal class ShortcutProbe(
     private fun down(left: Int) = left in held || left + 1 in held
 
     fun clear() {
+        localKeys.clear()
         keyboard.release()
         held.clear()
         pressed = 0

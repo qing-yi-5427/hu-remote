@@ -100,7 +100,7 @@ internal open class Design(val a: MainActivity) {
         overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
         addView(inner, FrameLayout.LayoutParams(MATCH, WRAP))
     }
-    fun text(value: String, size: Int = 15, tint: Int = ink, bold: Boolean = false) = TextView(a).apply {
+    fun text(value: CharSequence, size: Int = 15, tint: Int = ink, bold: Boolean = false) = TextView(a).apply {
         text = value
         textSize = size.toFloat()
         setTextColor(tint)
@@ -108,7 +108,7 @@ internal open class Design(val a: MainActivity) {
         setLineSpacing(d(2).toFloat(),1f)
         if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
     }
-    fun hint(s: String) = text(s, 13, secondary)
+    fun hint(s: CharSequence) = text(s, 13, secondary)
     fun heading(key: String) = text(t(key), 13, secondary, true).apply { pad(6, 5) }
 
     fun target(fill: Int = 0, radius: Int = 18, primary: Boolean = false): StateListDrawable {
@@ -146,7 +146,7 @@ internal open class Design(val a: MainActivity) {
             background = target(if (primary) blue else card, 30, primary)
         }.action(click)
 
-    fun item(symbol: String, title: String, detail: String = "", fill: Int = 0, tint: Int = ink, click: () -> Unit): LinearLayout =
+    fun item(symbol: String, title: String, detail: CharSequence = "", fill: Int = 0, tint: Int = ink, click: () -> Unit): LinearLayout =
         row().apply {
             pad(12, 9)
             minimumHeight = d(49)
@@ -229,7 +229,7 @@ internal open class Design(val a: MainActivity) {
 
     inner class Panel(val dialog: Dialog, val body: LinearLayout, val actions: LinearLayout) {
         fun close() = dialog.dismiss()
-        fun option(symbol: String, label: String, detail: String = "", danger: Boolean = false, click: () -> Unit) {
+        fun option(symbol: String, label: String, detail: CharSequence = "", danger: Boolean = false, click: () -> Unit) {
             body.add(item(symbol, label, detail, tint=if(danger) red else ink) { close(); click() })
         }
         fun done(label: String, click: () -> Unit) {

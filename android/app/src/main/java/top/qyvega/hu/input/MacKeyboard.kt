@@ -287,7 +287,7 @@ internal class MacKeyboard(
             val left = when (key) {
                 KEYCODE_SHIFT_LEFT, KEYCODE_SHIFT_RIGHT -> MacKeys.SHIFT
                 KEYCODE_CTRL_LEFT, KEYCODE_CTRL_RIGHT -> options.modifierLayout.ctrl
-                KEYCODE_META_LEFT, KEYCODE_META_RIGHT -> options.modifierLayout.win
+                KEYCODE_META_LEFT, KEYCODE_META_RIGHT -> options.modifierLayout.meta
                 KEYCODE_ALT_LEFT, KEYCODE_ALT_RIGHT -> options.modifierLayout.alt
                 else -> return null
             }

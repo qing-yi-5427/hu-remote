@@ -2,9 +2,9 @@
 
 「互」支持外接键盘、鼠标和键盘盖触控板。首次使用建议先做[触控板自测](#键盘触控板和鼠标)，确认 Android 能传给应用的触点数。手机、折叠屏和分屏窗口会按实际可用宽度调整导航、设备列表、表单和会话工具栏。界面支持浅色、深色和跟随系统，提供八种语言。
 
-Android 和 Windows 本次版本均为 v0.3.1。需要 Android 11 或以上和支持受限来源消息的 Android System WebView。[实测表现与已知限制](tests/acceptance.md)
+Android 和 Windows 本次版本均为 v0.3.2。需要 Android 11 或以上和支持受限来源消息的 Android System WebView。[实测表现与已知限制](tests/acceptance.md)
 
-新安装选择 [hu-android-0.3.1.apk](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.1/hu-android-0.3.1.apk)。预览升级包仅供本地测试。已安装预览版的设备可用同一预览签名原位升级，保留已有配置。正式版可以与预览版并存，两者的包名、签名和应用数据独立。首次使用正式版时需要重新配置连接。
+新安装选择 [hu-android-0.3.2.apk](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.2/hu-android-0.3.2.apk)。预览升级包仅供本地测试。已安装预览版的设备可用同一预览签名原位升级，保留已有配置。正式版可以与预览版并存，两者的包名、签名和应用数据独立。首次使用正式版时需要重新配置连接。
 
 ## 第一次连接
 
@@ -39,7 +39,7 @@ Android 和 Windows 本次版本均为 v0.3.1。需要 Android 11 或以上和�
 
 | 操作 | 默认效果 |
 | --- | --- |
-| Ctrl、Win / Meta、Alt | 分别对应 ⌃ Control、⌘ Command、⌥ Option，默认用 Win+C 复制、Win+V 粘贴。 |
+| Ctrl、四叶键（Meta）、Alt | 分别对应 ⌃ Control、⌘ Command、⌥ Option，默认用四叶键+C 复制、四叶键+V 粘贴。 |
 | 单按 Caps Lock | 发送 ⌃空格切换 Mac 输入法，可以改为原样发送。 |
 | 一指移动、轻点、按下拖动 | 移动、单击和拖移。外接鼠标支持左右中键、滚轮和指针锁定。 |
 | 双指轻点、双指滑动 | 辅助点按、横纵滚动。可反转滚动方向。 |
@@ -49,9 +49,11 @@ Android 和 Windows 本次版本均为 v0.3.1。需要 Android 11 或以上和�
 | 单按实体 Esc | 释放已接管的指针。桌面区域仍能操作 Mac。 |
 | 长按实体 Esc | 暂停系统组合键接管。可从会话工具恢复。 |
 
-在「键盘与指针 → 修饰键映射」里可查看、切换六套排列。控制会话中也可以从「会话工具」直接切换，无需重连。希望 Ctrl+C 复制，可选 Ctrl → ⌘、Win → ⌃、Alt → ⌥。喜欢 Mac 的按键位置，可选 Ctrl → ⌃、Win → ⌥、Alt → ⌘。菜单和手势发出的 Mac 快捷键保持不变。
+小米平板键盘上，Fn 和 Alt 之间印着四个小圆圈的按键是四叶键（Meta）。其他外接键盘上，同一位置的按键可能标为 Win 或 ⌘。
 
-升级时，原来只勾选「Ctrl 发送 ⌘」的用户会改为 Win 发送 ⌃。原来还勾选了「交换 Alt 和 Win」的用户会保留 Win → ⌥，改为 Alt → ⌃。两种情况下都保留 Ctrl+C 复制。
+在「键盘与指针 → 修饰键映射」里可查看、切换六套排列。控制会话中也可以从「会话工具」直接切换，无需重连。希望 Ctrl+C 复制，可选 Ctrl → ⌘、四叶键 → ⌃、Alt → ⌥。喜欢 Mac 的按键位置，可选 Ctrl → ⌃、四叶键 → ⌥、Alt → ⌘。菜单和手势发出的 Mac 快捷键保持不变。
+
+升级时，原来只勾选「Ctrl 发送 ⌘」的用户会改为四叶键发送 ⌃。原来还勾选了「交换 Alt 和 Win」的用户会保留四叶键 → ⌥，改为 Alt → ⌃。两种情况下都保留 Ctrl+C 复制。
 
 外接触控板和触屏的三指绑定可以分别修改。切换空间等手势会发送对应的 Mac 快捷键，效果取决于 macOS 的快捷键设置。三指和四指滑动需要 Android 提供相应数量的原始触点。只上报系统手势的设备仍可能支持双指滚动和捏合。厂商预留的手势和按键可能会被系统截留。
 
@@ -96,11 +98,11 @@ cargo install cargo-ndk --locked
 
 | 构建 | 应用 ID | 说明 |
 | --- | --- | --- |
-| 默认 Preview | `top.qyvega.hu.preview` | 不可调试，使用本机调试签名。输出 `android/hu-android-0.3.1-preview.apk` 和 SHA-256 文件。 |
+| 默认 Preview | `top.qyvega.hu.preview` | 不可调试，使用本机调试签名。输出 `android/hu-android-0.3.2-preview.apk` 和 SHA-256 文件。 |
 | `-AndroidVariant Debug -TabletMedia` | `top.qyvega.hu.debug` | 包含离线测试入口和本地生成的媒体样本，同时编译 AndroidTest。 |
-| `-AndroidVariant Release` | `top.qyvega.hu` | 使用独立正式密钥，输出 `android/hu-android-0.3.1.apk` 和 SHA-256 文件。 |
+| `-AndroidVariant Release` | `top.qyvega.hu` | 使用独立正式密钥，输出 `android/hu-android-0.3.2.apk` 和 SHA-256 文件。 |
 
-两端以根目录 `Cargo.toml` 的 `workspace.package.version` 为准。Android 的 `versionCode` 等于主版本号 × 1,000,000 ＋ 次版本号 × 1,000 ＋ 修订号，v0.3.1 对应 3001。次版本和修订号各占三位。应用只接受同一渠道中版本更高、摘要及签名均匹配的更新。
+两端以根目录 `Cargo.toml` 的 `workspace.package.version` 为准。Android 的 `versionCode` 等于主版本号 × 1,000,000 ＋ 次版本号 × 1,000 ＋ 修订号，v0.3.2 对应 3002。次版本和修订号各占三位。应用只接受同一渠道中版本更高、摘要及签名均匹配的更新。
 
 在已配置的 Windows 发布账户上执行 `./build.ps1 Both -Offline -Test -Archives -AndroidVariant Release`。脚本在仓库外读取本地密钥库，用当前 Windows 账户解开口令，并核对签名证书指纹。也可由发布环境提供 `HU_SIGN_FILE`（密钥库绝对路径）、`HU_SIGN_ALIAS`、`HU_SIGN_PASSWORD` 和可选的 `HU_KEY_PASSWORD`。未配置密钥时构建会停止。请勿将签名材料提交到仓库或附在安装包中。
 
