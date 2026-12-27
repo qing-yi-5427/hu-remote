@@ -10,6 +10,7 @@ import time
 
 SECOND = 1_000_000_000
 BUCKET = 10 * SECOND
+POLL_SECONDS = .45
 
 
 def parse_sample(output):
@@ -75,17 +76,17 @@ def summarize(observed, periods, buckets=False):
 
 
 def measure(serial, layer, seconds, buckets=False):
-    def shell(*args):
+    def shell(*args, timeout=5):
         return subprocess.check_output(["adb", "-s", serial, "shell", shlex.join(args)],
-                                       encoding="utf-8", timeout=5)
+                                       encoding="utf-8", timeout=timeout)
 
     if layer not in shell("dumpsys", "SurfaceFlinger", "--list"):
         raise ValueError("select an active layer using dumpsys SurfaceFlinger --list")
 
     periods = []
 
-    def sample():
-        period, present = parse_sample(shell("dumpsys", "SurfaceFlinger", "--latency", layer))
+    def sample(timeout=5):
+        period, present = parse_sample(shell("dumpsys", "SurfaceFlinger", "--latency", layer, timeout=timeout))
         periods.append(period)
         return present
 
@@ -94,11 +95,21 @@ def measure(serial, layer, seconds, buckets=False):
         raise ValueError("no timestamps, check layer name and presentation support")
     start = max(previous)
     observed = {start}
+    timeouts = 0
     begin = time.monotonic()
     while time.monotonic() - begin < seconds:
-        # A layer typically retains 128 timestamps. Require overlap on every read.
-        time.sleep(.45)
-        current = sample()
+        # A typical 128-entry history lasts just 0.89 s at 144 Hz. Budget
+        # the sleep and two reads within 120 periods, leaving some headroom.
+        # The budget never substitutes for actual overlap, even on retry.
+        period = periods[-1]
+        timeout = min(.75, max(.05, (120 * period / SECOND - POLL_SECONDS) / 2)) if period else .2
+        time.sleep(POLL_SECONDS)
+        try:
+            current = sample(timeout)
+        except subprocess.TimeoutExpired:
+            # Discard partial stdout. Retry once against the same last good snapshot.
+            timeouts += 1
+            current = sample(timeout)
         if not current.intersection(previous):
             raise RuntimeError("lost frame history or layer changed")
         observed.update(t for t in current if t > start)
@@ -109,7 +120,10 @@ def measure(serial, layer, seconds, buckets=False):
     duration = (max(observed) - start) / SECOND
     if abs(duration - elapsed) > 0.5:
         raise RuntimeError("motion did not cover the sample")
-    return summarize(observed, periods, buckets)
+    result = summarize(observed, periods, buckets)
+    if timeouts:
+        result["pollTimeouts"] = timeouts
+    return result
 
 
 if __name__ == "__main__":

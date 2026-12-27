@@ -5,6 +5,8 @@ python -B android/tests/hp_fixture.py --report android/.qa/hp-fixture.json
 
 For tablet streams generate media-fixtures.py --tablet, then add e.g.
 --size 2728x1818 --stripes 4. Four stripes use the viewer's real retry path.
+For 4K run media-fixtures.py --uhd and use --size 3840x2160.
+For numbered 1080p run media-fixtures.py --numbered and use --numbered --stripes 1.
 
 The default bridge uses adb reverse of TCP 15910 and 15911. The Android debug
 helper relays encrypted datagrams to its own 127.0.0.1:5900/5901 and returns
@@ -39,11 +41,18 @@ MEDIA = Path(__file__).resolve().parents[1] / "app/build/generated/mediaFixtures
 BLOB = "avcMediaStreamNegotiatorMediaBlob"
 
 
-def stream_units(size, stripes):
+def stream_units(size, stripes, numbered=False):
     suffix = "" if size == (1920, 1080) else f"-{size[0]}x{size[1]}"
-    path = MEDIA / ("media-" + ("full" if stripes == 1 else "stripes") + suffix + ".bin")
+    kind = "full" if stripes == 1 else "stripes"
+    if numbered:
+        check(not suffix and stripes == 1, "numbered-requires-1080p-single-stream")
+        kind = "numbered"
+    path = MEDIA / f"media-{kind}{suffix}.bin"
     if not path.is_file():
-        raise SystemExit("Generate the synthetic media with android/tests/media-fixtures.py first.")
+        mode = " --numbered" if numbered else ""
+        if suffix:
+            mode = " --uhd" if size == (3840, 2160) else " --tablet"
+        raise SystemExit(f"Generate the synthetic media with android/tests/media-fixtures.py{mode} first.")
     data = path.read_bytes()
     frames, offset = [], 0
     while offset < len(data):
@@ -54,7 +63,7 @@ def stream_units(size, stripes):
         check(units, "empty-access-unit")
         frames.append(units)
         offset += length
-    check(len(frames) == 60 * stripes, "test-duration")
+    check(len(frames) == (128 if numbered else 60 * stripes), "test-duration")
     return frames
 
 
@@ -264,16 +273,53 @@ class Link:
 class HighPerformance(Session):
     high_performance = True
 
-    def __init__(self, client, key, report, link, size, streams, seconds, stripes):
+    def __init__(self, client, key, report, link, size, streams, seconds, stripes, pause_ms=0):
         super().__init__(client, key, report)
         self.size, self.streams, self.link, self.seconds = size, streams, link, seconds
         self.stripes = stripes
         self.started = False
         self.stop = threading.Event()
         self.worker = None
+        self.session_start = time.monotonic()
+        self.pause_ms = pause_ms
+        self.paused_at = None
         self.stats.update(offers=0, videoPackets=0, audioPackets=0, videoBytes=0, audioFeedback=0,
                           videoFeedback=0, rejectedFeedback=0, acks=0, rateReports=0,
-                          width=size[0], height=size[1], requestedStripes=[])
+                          rejectedBeforeRestartMedia=0, rejectedAudioFeedback=0, rejectedVideoFeedback=0,
+                          width=size[0], height=size[1], requestedStripes=[], offerEvents=[],
+                          pauseMs=pause_ms, pauseCount=0, workerStopTimeouts=0)
+
+    def elapsed_ms(self):
+        return round((time.monotonic() - self.session_start) * 1000)
+
+    def pause_step(self):
+        # Pause only the sender. Keep processing all reverse traffic each
+        # pass, in order, even during the delay and up to worker shutdown.
+        if self.paused_at is None:
+            if self.stats["pauseCount"]:
+                return 0
+            self.paused_at = time.monotonic()
+            self.stats.update(pauseCount=1, pauseAtMs=self.elapsed_ms(), pauseAtOffer=self.stats["offers"],
+                              pauseAtFrame=self.stats["frames"])
+        remaining = self.paused_at + self.pause_ms / 1000 - time.monotonic()
+        if remaining > 0:
+            self.stop.wait(min(.01, remaining))
+            return None
+        return self.finish_pause(False)
+
+    def finish_pause(self, interrupted):
+        elapsed = time.monotonic() - self.paused_at
+        self.paused_at = None
+        self.stats.update(pauseElapsedMs=round(elapsed * 1000), pauseInterrupted=interrupted)
+        return elapsed
+
+    def sent_at(self, key, previous):
+        # Largest interval between completed sends within a single worker.
+        # Count an intentional short pause, never the gap between offers.
+        now = time.monotonic_ns()
+        if previous is not None:
+            self.stats[key] = max(self.stats.get(key, 0), (now - previous) // 1000)
+        return now
 
     def frame(self):
         if self.started:
@@ -287,12 +333,18 @@ class HighPerformance(Session):
         if message[0] != 28:
             return super().dispatch(message)
         check(self.stats["encrypted"] and self.stats["offers"] < 8, "media-state")
-        self.stop_worker()
+        arrived = self.elapsed_ms()
+        if not self.stop_worker():
+            raise ProtocolError("media-worker-timeout")
         audio, video, requested = offer(message)
         base = self.stats["offers"] * 16
         self.stats["offers"] += 1
         self.stats["requestedStripes"].append(requested)
         accepted = self.stripes or requested
+        self.stats["offerEvents"].append(dict(atMs=arrived, offer=self.stats["offers"],
+            requested=requested, stripes=accepted, startsMedia=accepted <= requested,
+            **{k: self.stats[k] for k in ("frames", "videoPackets", "audioPackets", "videoFeedback",
+                                          "audioFeedback", "rejectedFeedback")}))
         self.send(answer(self.size, accepted, base))
         if accepted > requested:
             # A Mac requiring four stripes cannot honour a one-stream offer.
@@ -307,8 +359,10 @@ class HighPerformance(Session):
 
     def feed(self, channels, stripes, base):
         try:
+            stream = self.streams[stripes]
             origin = time.monotonic() + .12
             a, v = 0, 0
+            last_audio = last_frame = None
             while not self.stop.is_set():
                 for ch, packet in self.link.feedback():
                     if channels[ch].valid_feedback(packet):
@@ -318,24 +372,38 @@ class HighPerformance(Session):
                         elif ch == 1 and packet[:4] == b"\x80\xcc\0\x07":
                             self.stats["rateReports"] += 1
                     else:
+                        # Arrival channel and local send progress only. Never
+                        # trust, save or retry an unverified packet.
                         self.stats["rejectedFeedback"] += 1
+                        self.stats["rejectedVideoFeedback" if ch else "rejectedAudioFeedback"] += 1
+                        if base and not a and not v:
+                            self.stats["rejectedBeforeRestartMedia"] += 1
+                if self.pause_ms and v == 180:
+                    # Shift both deadlines together without bursting a backlog.
+                    delay = self.pause_step()
+                    if delay is None:
+                        continue
+                    origin += delay
                 elapsed = time.monotonic() - origin
                 if elapsed > self.seconds:
                     self.stats["phase"] = "media-complete"
                     break
                 if elapsed >= a / 100:
                     self.link.send(0, [channels[0].packet(AUDIO+base, a*480, 96, SILENCE)])
+                    last_audio = self.sent_at("peakAudioSendGapUs", last_audio)
                     a += 1
                     self.stats["audioPackets"] += 1
                 if elapsed >= v / 60:
                     for stripe in range(stripes):
                         don = v * stripes + stripe
-                        parts = list(payloads(self.streams[stripes][don % (60*stripes)], don))
+                        parts = list(payloads(stream[don % len(stream)], don))
                         ext = struct.pack(">HHHH", 0x9311, 1, len(parts), v)
                         packets = [channels[1].packet(VIDEO+base+stripe, v*1500,
                                                        123 | (128 if i == len(parts)-1 else 0), part, ext)
                                    for i, part in enumerate(parts)]
                         self.link.send(1, packets)
+                        if stripe + 1 == stripes:
+                            last_frame = self.sent_at("peakFrameSendGapUs", last_frame)
                         self.stats["videoPackets"] += len(packets)
                         self.stats["videoBytes"] += sum(map(len, packets))
                     v += 1
@@ -343,22 +411,39 @@ class HighPerformance(Session):
                     if v % 60 == 0:
                         self.report()
                 due = origin + min(a/100, v/60)
-                self.stop.wait(max(0, min(.01, due-time.monotonic())))
+                # On Windows a timed Event.wait can turn a 60 Hz fixture into
+                # pairs of frames ~31 ms apart. Bound stop latency to one
+                # audio interval while using the same timer as the RAW peer.
+                delay = due - time.monotonic()
+                if delay > 0 and not self.stop.is_set():
+                    time.sleep(min(.01, delay))
         except (OSError, EOFError, ProtocolError):
             if not self.stop.is_set():
                 self.stats["mediaClosed"] = True
+        finally:
+            if self.paused_at is not None:
+                self.finish_pause(True)
 
     def stop_worker(self):
         self.stop.set()
-        if self.worker:
+        if self.stats.get("workerStopTimeouts"):
+            return False
+        if self.worker is not None:
             self.worker.join(timeout=5)
+            if self.worker.is_alive():
+                # Never clear this stop event for a replacement worker.
+                self.stats["workerStopTimeouts"] = 1
+                self.link.close()
+                return False
             self.worker = None
+        return True
 
     def run(self):
         try:
             super().run()
         finally:
-            self.stop_worker()
+            self.stats["workerStopped"] = self.stop_worker()
+            self.stats["sessionElapsedMs"] = self.elapsed_ms()
             self.report()
 
 
@@ -372,7 +457,7 @@ def listen(port):
 def serve(options):
     size = tuple(map(int, options.size.split("x")))
     counts = [options.stripes] if options.stripes else [1, 4]
-    streams = {n: stream_units(size, n) for n in counts}
+    streams = {n: stream_units(size, n, options.numbered) for n in counts}
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     results = {"loopbackOnly": True, "bridge": not options.direct, "sessions": []}
     path = options.report
@@ -410,7 +495,10 @@ def serve(options):
                         with client:
                             client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                             session = HighPerformance(client, key, report, link, size, streams,
-                                                      options.seconds, options.stripes)
+                                                      options.seconds, options.stripes, options.pause_ms)
+                            session.stats["session"] = len(results["sessions"]) + 1
+                            if options.numbered:
+                                session.stats["numbered"] = True
                             results["sessions"].append(session.stats)
                             report()
                             session.run()
@@ -427,17 +515,31 @@ def serve(options):
                 bridge.close()
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--direct", action="store_true", help="Host loopback tests only")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--ephemeral", action="store_true")
     parser.add_argument("--seconds", type=int, default=30, choices=range(2, 121), metavar="2..120")
-    parser.add_argument("--size", choices=("1920x1080", "2728x1818", "3408x2272"), default="1920x1080")
+    parser.add_argument("--size", choices=("1920x1080", "2728x1818", "3408x2272", "3840x2160"),
+                        default="1920x1080")
     parser.add_argument("--stripes", type=int, choices=(1, 4), help="Require this H.264 stream count")
+    parser.add_argument("--numbered", action="store_true", help="Use the numbered 1080p single stream")
+    parser.add_argument("--pause-ms", type=int, default=0, metavar="0|50..5000",
+                        help="Pause once after 180 pictures per session. The default is uninterrupted.")
     args = parser.parse_args()
+    if args.numbered:
+        if args.size != "1920x1080" or args.stripes == 4:
+            parser.error("--numbered requires --size 1920x1080 and --stripes 1")
+        args.stripes = 1
+    if args.pause_ms and not 50 <= args.pause_ms <= 5000:
+        parser.error("--pause-ms expects 0 or a value from 50 to 5000")
     try:
         serve(args)
     except KeyboardInterrupt:
         pass
+
+
+if __name__ == "__main__":
+    main()

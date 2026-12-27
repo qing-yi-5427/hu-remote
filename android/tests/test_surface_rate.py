@@ -69,6 +69,56 @@ class SurfaceRateTest(unittest.TestCase):
         self.assertEqual(shell.call_count, 3)
         self.assertEqual(result["fps"], 100)
         self.assertEqual(result["buckets"][0]["intervals"], 100)
+        self.assertNotIn("pollTimeouts", result)
+
+    def test_one_timeout_retries_same_layer_without_partial_output_or_another_sleep(self):
+        partial = rate.subprocess.TimeoutExpired("fake", .75, output=b"10000000\n0 12345 0\n")
+        rows = "\n".join(f"0 {n * 16_666_667 + 1} 0" for n in range(91))
+        responses = ["layer", "16666667\n0 1 0", partial, "16666667\n" + rows]
+        with patch.object(rate.subprocess, "check_output", side_effect=responses) as shell, \
+                patch.object(rate.time, "monotonic", side_effect=[0, 0, 1.5, 1.5]), \
+                patch.object(rate.time, "sleep") as sleep:
+            result = rate.measure("fake", "layer", 1, True)
+        sleep.assert_called_once_with(.45)
+        self.assertEqual(shell.call_args_list[2], shell.call_args_list[3])
+        self.assertEqual(result["pollTimeouts"], 1)
+        self.assertEqual(result["intervals"], 90)
+        self.assertEqual(result["buckets"][0]["intervals"], 90)
+        self.assertEqual(result["refreshPeriodNs"], 16_666_667)
+
+    def test_retry_deadlines_fit_high_refresh_history(self):
+        for hz in (60, 120, 144):
+            period = round(rate.SECOND / hz)
+            responses = ["layer", f"{period}\n0 1 0", rate.subprocess.TimeoutExpired("fake", .1),
+                         rate.subprocess.TimeoutExpired("fake", .1)]
+            with self.subTest(hz=hz), patch.object(rate.subprocess, "check_output", side_effect=responses) as shell, \
+                    patch.object(rate.time, "sleep") as sleep, self.assertRaises(rate.subprocess.TimeoutExpired):
+                rate.measure("fake", "layer", 1)
+            self.assertEqual(shell.call_count, 4)
+            deadlines = [c.kwargs["timeout"] for c in shell.call_args_list]
+            self.assertEqual(deadlines[:2], [5, 5])
+            self.assertTrue(all(0 < deadline <= .75 for deadline in deadlines[2:]))
+            self.assertLess(sleep.call_args.args[0] + sum(deadlines[2:]), 127 * period / rate.SECOND)
+
+    def test_retry_must_overlap_last_complete_snapshot_and_cover_elapsed_time(self):
+        for recovered, reason in [("", "lost frame history"),
+                                  ("0 12345 0\n0 1000000001 0", "lost frame history"),
+                                  ("0 1 0\n0 2 0\n0 3 0", "motion did not cover")]:
+            # A partial response must not bridge a gap between complete snapshots.
+            timeout = rate.subprocess.TimeoutExpired("fake", .75, output=b"16666667\n0 1 0\n0 12345 0")
+            responses = ["layer", "16666667\n0 1 0", timeout, "16666667\n" + recovered]
+            with self.subTest(recovered=recovered), \
+                    patch.object(rate.subprocess, "check_output", side_effect=responses), \
+                    patch.object(rate.time, "monotonic", side_effect=[0, 0, 1, 1]), \
+                    patch.object(rate.time, "sleep"), self.assertRaisesRegex(RuntimeError, reason):
+                rate.measure("fake", "layer", 1)
+
+    def test_no_retry_before_establishing_the_baseline(self):
+        with patch.object(rate.subprocess, "check_output",
+                          side_effect=["layer", rate.subprocess.TimeoutExpired("fake", 5)]) as shell, \
+                self.assertRaises(rate.subprocess.TimeoutExpired):
+            rate.measure("fake", "layer", 1)
+        self.assertEqual(shell.call_count, 2)
 
 
 if __name__ == "__main__":

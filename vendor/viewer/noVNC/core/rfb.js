@@ -180,6 +180,7 @@ export default class RFB extends EventTargetMixin {
 
         this._FBU = {
             rects: 0,
+            totalRects: 0,
             x: 0,
             y: 0,
             width: 0,
@@ -2636,6 +2637,7 @@ export default class RFB extends EventTargetMixin {
             if (this._sock.rQwait("FBU header", 3, 1)) { return false; }
             this._sock.rQskipBytes(1);  // Padding
             this._FBU.rects = this._sock.rQshift16();
+            this._FBU.totalRects = this._FBU.rects;
 
             // Make sure the previous frame is fully rendered first
             // to avoid building up an excessive queue
@@ -2671,6 +2673,11 @@ export default class RFB extends EventTargetMixin {
                 return false;
             }
 
+            // An opt-in presenter can distinguish a complete, single metadata
+            // rectangle from a pixel update after the parser clears encoding.
+            if (this._FBU.singleEncoding !== undefined && this._FBU.totalRects === 1) {
+                this._FBU.singleEncoding = this._FBU.encoding;
+            }
             this._FBU.rects--;
             this._FBU.encoding = null;
         }

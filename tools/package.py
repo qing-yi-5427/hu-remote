@@ -11,7 +11,7 @@ import os
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "dist"
+OUT = ROOT / "dist" / "platforms" / "windows-x64"
 TARGET = "x86_64-pc-windows-msvc"
 EXECUTABLE = "hu-remote.exe"
 
@@ -55,8 +55,10 @@ def source_entries(update_manifest=ROOT / "update.json"):
         for directory in ("relay/src", "viewer", "app/src/main", "app/src/androidTest",
                           "app/src/test", "app/src/debug", "tests"):
             for item in files(base / directory):
-                if item.suffix not in (".kt", ".xml", ".png", ".js", ".css", ".rs", ".html",
-                                       ".mjs", ".tsv", ".md", ".py", ".ps1") and item.name!="notices.txt":
+                if (item.suffix not in (".kt", ".xml", ".png", ".js", ".css", ".rs", ".html",
+                                        ".mjs", ".tsv", ".md", ".py", ".ps1")
+                        and item.name != "notices.txt"
+                        and item.relative_to(base).as_posix() not in ("tests/hp_link.c", "tests/hp_pacer.c")):
                     continue
                 if directory == "app/src/debug" and item.relative_to(base / directory).as_posix() not in (
                         "AndroidManifest.xml", "java/top/qyvega/hu/HpLoopback.kt",
@@ -67,7 +69,8 @@ def source_entries(update_manifest=ROOT / "update.json"):
         for path in files(ROOT / directory):
             yield path, path.relative_to(ROOT)
     for name in ["tools/package.py", "tools/native_build.py", "tools/generate_license_catalog.py",
-                 "qa/native_loopback.py", "qa/keep_awake_ssh_loopback.py", "qa/update_loopback.py"]:
+                 "qa/native_loopback.py", "qa/keep_awake_ssh_loopback.py", "qa/update_loopback.py",
+                 "qa/hp_input_breakdown.py", "qa/test_hp_input_breakdown.py", "qa/office-replay.mjs"]:
         yield ROOT / name, name
 
 
@@ -121,7 +124,8 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archives", action="store_true", help="Also generate offline binary and source ZIPs")
-    parser.add_argument("--output-dir", type=Path, default=OUT, help="Destination directory for Windows artifacts")
+    parser.add_argument("--output-dir", type=Path, default=OUT,
+                        help="Windows output directory (default: dist/platforms/windows-x64)")
     args = parser.parse_args()
     out = args.output_dir.resolve()
     app = out / "互-便携版"

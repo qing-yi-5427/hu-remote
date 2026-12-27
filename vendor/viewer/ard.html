@@ -930,6 +930,7 @@
             current: () => UI.rfb,
             sync: () => ardClipboardSyncEnabled, toMac, toWindows,
             ctrlCommand: launch.get('deskCtrlCommand') !== '0',
+            modifierLayout: launch.get('deskModifierLayout'),
             notify: message => UI.showStatus(message, 'normal', 3500),
         }) : null;
 

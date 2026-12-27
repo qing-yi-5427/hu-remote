@@ -82,13 +82,13 @@ class LocalCursor {
         this.original = rfb._cursor?._canvas;
         if (this.original) this.original.style.display = 'none';
         this.observer = new MutationObserver(refresh);
-        this.observer.observe(rfb._canvas, {attributes:true, attributeFilter:['style']});
+        this.observer.observe(rfb._canvas, {attributes:true, attributeFilter:['style','width','height']});
         if (this.original) this.observer.observe(this.original, {attributes:true, attributeFilter:['width','height']});
     }
 
     move(x, y) {
         const {node, rfb} = this;
-        node.hidden = rfb._ardCursorVisible === false || !!rfb._ardHideLocalCursorInHp?.();
+        node.hidden = rfb.viewOnly || rfb._ardCursorVisible === false || !!rfb._ardHideLocalCursorInHp?.();
         if (node.hidden) return;
         const id = rfb._ardCurrentCursorId;
         if (id !== this.id || rfb._cursorImage !== this.image || !this.drawn) {
@@ -154,8 +154,10 @@ class Desktop {
         // InputPipe already coalesces high-rate motion and flushes before button edges.
         rfb._mouseMoveInterval = 0;
         rfb._canvas.style.flexShrink = '0';
-        this.cursor = new LocalCursor(rfb, () => this.paint());
+        let width = rfb._fbWidth, height = rfb._fbHeight;
         this.resize = () => {
+            width = rfb._fbWidth;
+            height = rfb._fbHeight;
             if (this.zoom !== 1) {
                 this.zoom = 1;
                 this.rfb.scaleViewport = true;
@@ -163,7 +165,38 @@ class Desktop {
             }
             this.place(true);
         };
+        // DisplayInfo announces before noVNC resizes, DisplayInfo2 afterwards.
+        // Compare the applied desktop size, not the reported monitor list.
+        // HP changes input geometry only after its replacement picture arrives.
+        const standard = () => !rfb._ardHp && !rfb._ardHpAllowed && !rfb._ardHpCompact &&
+            !rfb._ardVirtualMediaPending && !rfb._ardHpPendingResize;
+        const resized = () => width !== rfb._fbWidth || height !== rfb._fbHeight;
+        // Standard DesktopSize (-223) updates canvas attributes without an
+        // arddisplayinfo event. No observer runs for ordinary pixel writes.
+        this.cursor = new LocalCursor(rfb, () => {
+            if (!this.displayInfo) return;
+            if (resized() && standard() && rfb._fbWidth > 0 && rfb._fbHeight > 0) return this.resize();
+            this.paint();
+        });
+        this.displayInfo = () => {
+            if (!standard()) return;
+            const zoom = this.zoom, scale = rfb._display.scale;
+            const {scrollLeft, scrollTop} = rfb._screen;
+            queueMicrotask(() => {
+                if (!this.displayInfo || !standard() || !(rfb._fbWidth > 0 && rfb._fbHeight > 0)) return;
+                if (resized()) return this.resize();
+                // Legacy DisplayInfo calls _resize even at the same size. It
+                // forces unscaled pixels and can clamp the scroll offsets.
+                if (zoom > 1 && zoom === this.zoom && scale !== 1 && rfb._display.scale === 1) {
+                    rfb._display.scale = scale;
+                    rfb._screen.scrollLeft = scrollLeft;
+                    rfb._screen.scrollTop = scrollTop;
+                    this.paint();
+                }
+            });
+        };
         window.addEventListener('resize', this.resize);
+        rfb.addEventListener('arddisplayinfo', this.displayInfo);
         rfb.addEventListener('ardhpresized', this.resize);
         this.paint();
     }
@@ -173,6 +206,8 @@ class Desktop {
         this.cursor.close();
         this.rfb._mouseMoveInterval = this.previousInterval;
         window.removeEventListener('resize', this.resize);
+        this.rfb.removeEventListener('arddisplayinfo', this.displayInfo);
+        this.displayInfo = null;
         this.rfb.removeEventListener('ardhpresized', this.resize);
     }
 
@@ -456,4 +491,6 @@ export function installInput(UI, {beforePaste, afterCopy, beforeCopy} = {}) {
     };
     window.addEventListener('blur', release);
     document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
+    // Changing viewOnly does not itself change the canvas or move the mouse.
+    return () => { if (rfb === UI.rfb) desktop?.paint(); };
 }

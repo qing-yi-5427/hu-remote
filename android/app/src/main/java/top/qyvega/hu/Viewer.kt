@@ -133,10 +133,13 @@ internal class Viewer(
         require(base.matches(Regex("http://127[.]0[.]0[.]1:[0-9]+/[a-f0-9]{32}/")))
         val locale = if (a.prefs.locale.startsWith("zh")) "zh-CN" else "en"
         val requester = if (s.profile.auth!="account") s.profile.user else ""
-        config="window.Hu.requester="+JSONObject.quote(requester)+";window.perchDeskLocale={language:'$locale'};"
+        val nativeRaw = android.os.Build.VERSION.SDK_INT >= 34 && a.prefs.flag("nativeRaw", true)
+        config="window.Hu.requester="+JSONObject.quote(requester)+";window.Hu.nativeRaw=$nativeRaw;window.perchDeskLocale={language:'$locale'};"
         configure()
         parent.addView(web,MATCH,MATCH)
-        media=AndroidMedia(web,origin)
+        media=AndroidMedia(web,origin) {
+            if (!closed && !benchmark && a.session===s) s.audioInterrupted(this)
+        }
         web.loadUrl(page)
     }
 

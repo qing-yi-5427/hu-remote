@@ -1,16 +1,19 @@
 // Android-only WebMessage adapter. The Android app installs HuMedia on its
-// private loopback origin. Only compressed video, geometry and PCM sound
-// cross the bridge. The decoded video never returns to JavaScript.
+// private loopback origin. HP sends compressed video, geometry and PCM.
+// A standard desktop can send bounded opaque patches, never decoded HP frames.
 import { AvcColor } from './ard/hp/avc-color.js';
 import { virtualDisplayFor } from './ard/hp/virtual-display.js';
 
 const sessions = new Map();
 const revealed = new Map();
 const failed = new WeakSet();
+const textureRetry = new WeakMap();
 let nextId = 0;
 const MAX_PICTURES = 192; // four stripes may arrive while the codec starts
 const MAX_UNIT = 8 * 1024 * 1024;
 const MAX_QUEUED = 16 * 1024 * 1024;
+const MAX_REPLY = 200;
+const MAX_REPLIES = 8; // VideoReplies groups only already waiting callbacks
 
 function p95(ring, count) {
     const values = ring.slice(0, Math.min(count, ring.length)).sort();
@@ -18,27 +21,44 @@ function p95(ring, count) {
     return Math.round(1000 * values[Math.ceil(values.length * .95) - 1]) / 1000;
 }
 
-function send(id, op, words = [], bytes) {
+function send(id, op, words = [], bytes, owned = false) {
     const header = 8 + 4 * words.length;
-    const buffer = new ArrayBuffer(header + (bytes?.byteLength || 0));
+    // Only a private Annex B allocation from the assembler may be prefixed.
+    // Never overwrite a caller's packet or send unused trailing bytes.
+    const reuse = owned === true && op === 2 && bytes instanceof Uint8Array &&
+        bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === header &&
+        header + bytes.byteLength === bytes.buffer.byteLength;
+    const buffer = reuse ? bytes.buffer : new ArrayBuffer(header + (bytes?.byteLength || 0));
     const data = new DataView(buffer);
     data.setInt32(0, id, true);
     data.setInt32(4, op, true);
     words.forEach((word, i) => data.setInt32(8 + 4 * i, word, true));
-    if (bytes) new Uint8Array(buffer, header).set(bytes);
+    if (bytes && !reuse) new Uint8Array(buffer, header).set(bytes);
     window.HuMedia.postMessage(buffer);
 }
 
+function deliver(line, next) {
+    if (line.length > MAX_REPLY) return;
+    const [id, op, ...args] = line.split(' ').map(Number);
+    const channel = sessions.get(id);
+    if (!channel || !args.every(Number.isFinite)) return;
+    if (next && op === 2 && channel instanceof AndroidAvc) channel.receive(op, args, next);
+    else channel.receive(op, args);
+}
+
+function receive({data}) {
+    if (typeof data !== 'string' || data.length > MAX_REPLIES * (MAX_REPLY + 1) - 1) return;
+    if (!data.includes('\n')) return deliver(data);
+    const lines = data.split('\n');
+    const prefix = data.slice(0, data.indexOf(' ') + 1);
+    if (lines.length > MAX_REPLIES || !prefix || lines.some(line => !line.startsWith(prefix))) return;
+    // Each item has the same validation and ownership transfer as a single
+    // reply. The previous callback may have closed or replaced this stream.
+    for (let i = 0; i < lines.length; i++) deliver(lines[i], lines[i + 1]);
+}
+
 function register(receiver) {
-    if (!sessions.size) {
-        window.HuMedia.onmessage = ({data}) => {
-            if (typeof data !== 'string' || data.length > 200) return;
-            const [id, op, ...args] = data.split(' ').map(Number);
-            const channel = sessions.get(id);
-            if (!channel || !args.every(Number.isFinite)) return;
-            channel.receive(op, args);
-        };
-    }
+    if (!sessions.size) window.HuMedia.onmessage = receive;
     const id = ++nextId;
     sessions.set(id, receiver);
     return id;
@@ -65,12 +85,35 @@ function transparentVideo(target, id, show) {
     if (!show && ![...revealed.values()].includes(target)) target.classList.remove('huNativeTarget');
 }
 
+// The visible canvas and the cursor remain owned by the viewer. A dedicated
+// stream id prevents a late swap from revealing a previous desktop.
+export function desktopChannel(target, receive) {
+    const id = register({receive});
+    return {
+        open(box) { send(id, 14, [target.width, target.height, ...box]); },
+        patch(token, x, y, image) {
+            send(id, 15, [token, x, y, image.width, image.height], image.data);
+        },
+        show() { transparentVideo(target, id, true); },
+        close() {
+            if (!sessions.delete(id)) return;
+            if (revealed.has(id)) transparentVideo(target, id, false);
+            send(id, 16);
+        },
+    };
+}
+
 export class AndroidAvc {
+    static get packetPrefix() { return 16; } // stream, op, token and key flag
+
     static available(target) {
         return typeof globalThis.window?.HuMedia?.postMessage === 'function' && !failed.has(target);
     }
 
-    static disable(target) { failed.add(target); }
+    static disable(target) {
+        textureRetry.delete(target);
+        failed.add(target);
+    }
 
     constructor(output, gpu, target, stats, error, referenceOnly) {
         this.target = target;
@@ -91,6 +134,20 @@ export class AndroidAvc {
         this.id = register(this);
     }
 
+    // Scope the one-shot fallback to a live predecessor on the same canvas.
+    // Neither a new session nor a size change may inherit it.
+    retryWithTexture() {
+        if (!this.overlapDirect || this.state !== 'configured' || this.stats.nativeLayout?.firstVisibleAcknowledgement ||
+            textureRetry.has(this.target)) return false;
+        for (const [id, target] of revealed) {
+            if (id === this.id || target !== this.target) continue;
+            this.overlapDirect = false;
+            textureRetry.set(target, {id, width:this.gpu.width, height:this.gpu.height});
+            return true;
+        }
+        return false;
+    }
+
     get decodeQueueSize() { return this.pending.size; }
     get processingQueueSize() { return this.pending.size; }
     get presentationBlocked() { return this.sent - this.acked >= 3; }
@@ -102,19 +159,66 @@ export class AndroidAvc {
     // Drop only display work. All access units still enter MediaCodec in
     // order. The shared scheduler authorizes this only after a newer full
     // capture has reached the decoder.
-    omitDisplay(timestamps) {
+    omitDisplay(timestamps, burst = false) {
         const selected = new Set(timestamps);
         const tokens = [];
         for (const [token, frame] of this.pending) {
             if (frame.omit || !selected.has(frame.timestamp)) continue;
             frame.omit = true;
+            if (burst) frame.burst = true;
             tokens.push(token);
         }
         if (tokens.length) send(this.id, 13, tokens);
         return new Set(tokens);
     }
 
-    submit(picture) {
+    resetRecovery() {
+        this.recoveryAt = undefined;
+        this.recoveryBurst = null;
+    }
+
+    // A short downstream outage can be followed by several complete desktop
+    // frames in one refresh. Keep the first response and the newest picture.
+    // Feed every access unit to the codec so AVC references stay intact.
+    recoverBurst(source, don, now) {
+        const gap = now - this.recoveryAt;
+        this.recoveryAt = now;
+        const start = gap >= 80 && gap < 200;
+        const burst = this.recoveryBurst;
+        if (!start && !burst) return;
+        this.recoveryBurst = null;
+        if (!this.nativeReclaims || !this.acked || this.presentationBlocked ||
+            this.stats.renderer !== 'SurfaceView') return;
+        const placement = this.gpu.recoveryPlacement?.(source, don, start ? source : burst.source);
+        if (placement == null) return;
+        if (start) {
+            this.recoveryBurst = {start:now, source, placement, dons:[don]};
+            return;
+        }
+        // Bound the whole burst, never a sliding window. The source number is
+        // extended by the assembler's consumer, unlike decoder tokens or DONs.
+        if (burst.placement !== placement || source !== burst.source + burst.dons.length ||
+            gap < 0 || gap > 12 || now - burst.start > 30 || burst.dons.includes(don)) return;
+        const count = burst.dons.push(don);
+        if (count < 8) this.recoveryBurst = burst;
+        if (count < 4 || count % 2) return;
+
+        // At pictures 4, 6 and 8 reclaim only the two preceding, still
+        // outstanding outputs. Never touch an acknowledged or ambiguous pair.
+        const left = burst.dons[count - 3], right = burst.dons[count - 2];
+        let a = 0, b = 0;
+        for (const frame of this.pending.values()) {
+            if (frame.timestamp !== left && frame.timestamp !== right) continue;
+            if (frame.omit) return;
+            if (frame.timestamp === left) a++;
+            else b++;
+        }
+        if (a === 1 && b === 1 && this.omitDisplay([left, right], true).size) {
+            this.stats.burstRecoveries = (this.stats.burstRecoveries || 0) + 1;
+        }
+    }
+
+    submit(picture, owned = false) {
         const size = picture.data.byteLength;
         if (!size || size > MAX_UNIT) throw new Error('MediaCodec queue limit for one access unit');
         if (this.pending.size >= MAX_PICTURES || this.bytes + size > MAX_QUEUED) {
@@ -123,7 +227,11 @@ export class AndroidAvc {
         if (!this.next) {
             const {width, height, stripes, wide} = this.gpu;
             const p3 = new AvcColor().forPicture(picture.data)?.primaries === 'smpte432';
-            const flags = (wide ? 1 : 0) | (p3 ? 2 : 0) | (this.stats.measure ? 4 : 0);
+            const retry = textureRetry.get(this.target);
+            textureRetry.delete(this.target);
+            this.forceTexture = !!retry && revealed.get(retry.id) === this.target && stripes === 1 &&
+                retry.width === width && retry.height === height;
+            const flags = (wide ? 1 : 0) | (p3 ? 2 : 0) | (this.stats.measure ? 4 : 0) | (this.forceTexture ? 8 : 0);
             send(this.id, 1, [width, height, stripes, flags]);
         }
         // Tokens are local to a stream. They survive the Apple DON wrap and
@@ -138,10 +246,13 @@ export class AndroidAvc {
         }
         this.pending.set(token, {timestamp:picture.don, size, at});
         this.bytes += size;
-        send(this.id, 2, [token, picture.key ? 1 : 0], picture.data);
+        send(this.id, 2, [token, picture.key ? 1 : 0], picture.data, owned);
+        // Every submission advances recovery time. Only a newer desktop
+        // advances previousAt and the source cadence above.
+        return at;
     }
 
-    receive(op, args) {
+    receive(op, args, next) {
         if (this.state === 'closed') return;
         const [a, b, c, d] = args;
         if (op === 4) {
@@ -155,6 +266,13 @@ export class AndroidAvc {
             this.stats.surfaceAt = performance.now();
             const measure = this.stats.measure;
             if (measure && args.length > 3) measure.intervalsUs.push(...args.slice(3, 13));
+            // Debug samples carry individual intervals. Production sends
+            // only two aggregate counts, absent on the first callback.
+            const long = d, total = args[4];
+            const valid = !measure && args.length === 5 && Number.isInteger(long) && Number.isInteger(total) &&
+                total > 0 && total <= 120 && long >= 0 && long <= total;
+            this.stats.surfaceLong = valid ? long : undefined;
+            this.stats.surfaceIntervals = valid ? total : undefined;
             return;
         }
         if (this.state !== 'configured') return;
@@ -163,6 +281,8 @@ export class AndroidAvc {
             this.stats.lowLatency = !!b;
             this.stats.renderer = c ? 'OpenGL ES · TextureView' : args[4] ? 'SurfaceView' : 'TextureView';
             this.stats.outputColor = c ? (d ? 'Display P3' : 'sRGB') : 'Android';
+            this.nativeReclaims = args[5] === 1;
+            this.overlapDirect = !this.forceTexture && this.gpu.stripes === 1 && c === 0 && args[4] === 1 && args[6] === 1;
         } else if (op === 2 || op === 13) {
             const meta = this.pending.get(a);
             if (!meta) return this.error('MediaCodec unknown output');
@@ -171,8 +291,9 @@ export class AndroidAvc {
             if (meta.omit) {
                 // The output may already have crossed the bridge by the time
                 // the local catch-up request reaches the decoder.
-                if (op === 2) send(this.id, 5, [a]);
-                this.referenceOnly(meta.timestamp);
+                if (op === 2 && !this.nativeReclaims) send(this.id, 5, [a]);
+                // A pair can complete on opposite sides of a sample boundary.
+                this.referenceOnly(meta.timestamp, meta.burst === true);
                 return;
             }
             if (!(b > 0 && c > 0)) return this.error('MediaCodec invalid output');
@@ -183,6 +304,20 @@ export class AndroidAvc {
                     frame.token = 0;
                 },
             };
+            // Only consider the immediately adjacent ready notice. A commit,
+            // placement, startup, error, omitted picture or format change ends
+            // the run. No timer, extra turn or advance consumption of replies.
+            if (next && next.length <= MAX_REPLY && this.gpu.stripes === 1 && !this.presentationBlocked &&
+                b === this.gpu.width && c === this.gpu.height && performance.now() - meta.at >= 100) {
+                const row = next.split(' ').map(Number);
+                if (args.length === (this.stats.measure ? 6 : 3) && args.every(Number.isSafeInteger) &&
+                    row.length === args.length + 2 && /^\d+(?: \d+)+$/.test(next) &&
+                    row.every(Number.isSafeInteger) && row[0] === this.id && row[1] === 2 &&
+                    row[3] === b && row[4] === c) {
+                    const ready = this.pending.get(row[2]);
+                    if (ready && !ready.omit) frame.nextReadyDon = ready.timestamp;
+                }
+            }
             if (this.stats.measure) {
                 frame.readyAt = performance.now();
                 frame.nativeMs = args.slice(3, 6).map(t => t / 1000);
@@ -219,7 +354,7 @@ export class AndroidAvc {
         } else if (op === 5) {
             // Temporary surface loss, queue pressure and a recoverable codec
             // exception can reuse MediaCodec on the next negotiated stream.
-            this.error('MediaCodec failed (' + a + ')', [2,5,15].includes(a));
+            this.error('MediaCodec failed (' + a + ')', [2,5,15].includes(a), a === 2);
         }
     }
 
@@ -257,7 +392,7 @@ export class AndroidAvc {
         if (this.state !== 'configured') return;
         this.state = 'held';
         this.pending.clear();
-        send(this.id, 6);
+        try { send(this.id, 6); } catch { /* Preserve the original failure if the bridge is gone. */ }
     }
 
     close() {
@@ -265,8 +400,9 @@ export class AndroidAvc {
         this.state = 'closed';
         this.pending.clear();
         sessions.delete(this.id);
+        if (textureRetry.get(this.target)?.id === this.id) textureRetry.delete(this.target);
         if (revealed.has(this.id)) transparentVideo(this.target, this.id, false);
-        send(this.id, 7);
+        try { send(this.id, 7); } catch { /* Local teardown is already complete. */ }
     }
 }
 
@@ -309,24 +445,32 @@ export class AndroidAudio {
     }
 
     releaseTrack() {
-        if (!sessions.delete(this.id)) return;
+        if (!sessions.delete(this.id)) return false;
         this.active = false;
         this.report = undefined;
         try { send(this.id, 12); } catch { /* The viewer is closing. */ }
+        return true;
     }
 
     async recover() {
-        // The native track already attempted a route restart. Keep the
-        // session's decoder and move output to Web Audio only once.
-        this.releaseTrack();
+        // A send failure can race an AudioTrack error or close. Only the
+        // caller that detached the track may open a replacement.
+        if (!this.releaseTrack()) return;
+        this.outputFailures = 1;
+        let sink;
         try {
             const {AudioSink} = await import('./ard/hp/audio-sink.js');
             if (this.closed || !AudioSink.isSupported()) return;
-            const sink = await AudioSink.create();
-            if (this.closed) return sink.close();
+            sink = await AudioSink.create();
+            if (this.closed) return;
             sink.setMuted(!!this.muted);
             this.worklet = sink;
         } catch { /* A device can lose both outputs without losing video. */ }
+        finally {
+            if (sink && sink !== this.worklet) {
+                try { sink.close(); } catch { /* The new output never became active. */ }
+            }
+        }
     }
 
     push(left, right) {
@@ -342,7 +486,17 @@ export class AndroidAudio {
             out.setInt16(8 + 4 * i, sample(left[i]), true);
             out.setInt16(10 + 4 * i, sample(right[i]), true);
         }
-        window.HuMedia.postMessage(buffer);
+        // Never retry a block that might already be playing. Keep decoding
+        // while a replacement output opens, without buffering stale audio.
+        try {
+            const sent = window.HuMedia.postMessage(buffer);
+            if (sent?.catch) sent.catch(() => this.recover());
+        } catch { this.recover(); }
+    }
+
+    control(op, words) {
+        if (!sessions.has(this.id)) return;
+        try { send(this.id, op, words); } catch { this.recover(); }
     }
 
     setMuted(muted) {
@@ -350,13 +504,13 @@ export class AndroidAudio {
         this.muted = !!muted;
         if (muted) this.active = false;
         if (this.worklet) this.worklet.setMuted(this.muted);
-        else if (sessions.has(this.id)) send(this.id, 10, [muted ? 1 : 0]);
+        else this.control(10, [muted ? 1 : 0]);
     }
 
     resetStream() {
         if (this.closed) return;
         if (this.worklet) this.worklet.resetStream();
-        else if (sessions.has(this.id)) send(this.id, 11);
+        else this.control(11);
     }
 
     close() {
@@ -391,11 +545,16 @@ export class AdaptiveQuality {
         const video = hp.stats.network?.video || [];
         const received = video.reduce((n, stream) => n + stream.received, 0);
         const lost = video.reduce((n, stream) => n + stream.lost, 0);
+        // Count only confirmed burst omissions in this exact interval.
+        // Missing or inconsistent telemetry must not mask decoder pressure.
+        const burst = report.burstReferenceOnly;
+        const ordinary = stripes === 1 && Number.isSafeInteger(burst) && burst > 0 &&
+            burst <= referenceOnly && burst <= decoded ? referenceOnly - burst : referenceOnly;
         const pressure = backlog >= 5 * stripes || (backlog >= 2 * stripes && decoded < submitted * .85) ||
-            (referenceOnly >= 2 * stripes && referenceOnly > submitted * .15);
+            (ordinary >= 2 * stripes && ordinary > submitted * .15);
         const loss = received + lost >= 80 && lost / (received + lost) >= .025;
         this.bad = pressure || loss ? this.bad + 1 : 0;
-        this.good = !this.bad && backlog <= stripes && !lost && !referenceOnly ? this.good + 1 : 0;
+        this.good = !this.bad && backlog <= stripes && !lost && !ordinary ? this.good + 1 : 0;
         if (this.level < 2 && this.bad >= 3 && now - this.last >= 8000) return this.level + 1;
         if (this.level && this.good >= 30 && now - this.last >= 30000) return this.level - 1;
         return this.level;

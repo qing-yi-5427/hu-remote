@@ -40,6 +40,7 @@ internal class StripeCompositor(
     private var display = EGL.EGL_NO_DISPLAY
     private var context = EGL.EGL_NO_CONTEXT
     private var surface = EGL.EGL_NO_SURFACE
+    private var current = false
     private var source: SurfaceTexture? = null
     private var framebuffer = 0
     private var external = 0
@@ -56,8 +57,9 @@ internal class StripeCompositor(
         private set
 
     fun open(window: Surface, p3: Boolean, wide: Boolean, handler: Handler, onFrame: () -> Unit) {
-        display = EGL.eglGetDisplay(EGL.EGL_DEFAULT_DISPLAY)
-        check(display != EGL.EGL_NO_DISPLAY && EGL.eglInitialize(display, null, 0, null, 0))
+        val candidate = EGL.eglGetDisplay(EGL.EGL_DEFAULT_DISPLAY)
+        check(candidate != EGL.EGL_NO_DISPLAY && EGL.eglInitialize(candidate, null, 0, null, 0))
+        display = candidate
         val attrs = intArrayOf(
             EGL.EGL_SURFACE_TYPE, EGL.EGL_WINDOW_BIT,
             EGL.EGL_RENDERABLE_TYPE, EGL.EGL_OPENGL_ES2_BIT,
@@ -82,6 +84,7 @@ internal class StripeCompositor(
             surface = EGL.eglCreateWindowSurface(display, config, window, intArrayOf(EGL.EGL_NONE), 0)
         }
         check(surface != EGL.EGL_NO_SURFACE && EGL.eglMakeCurrent(display, surface, surface, context))
+        current = true
         EGL.eglSwapInterval(display, 0)
         val ids = IntArray(1)
         GL.glGetIntegerv(GL.GL_MAX_TEXTURE_SIZE, ids, 0)
@@ -118,9 +121,15 @@ internal class StripeCompositor(
         GL.glVertexAttribPointer(0, 2, GL.GL_FLOAT, false, 0, vertices)
     }
 
-    fun stage(token: Int, w: Int, h: Int, acquired: () -> Unit) {
+    fun stage(token: Int, w: Int, h: Int, discard: Boolean, acquired: () -> Unit) {
         val stream = source!!
         stream.updateTexImage()
+        // An obsolete stripe still consumes exactly one latched image, but
+        // needs no GPU slot, color conversion or texture copy.
+        if (discard) {
+            acquired()
+            return
+        }
         stream.getTransformMatrix(matrix)
         val slot = free.pollFirst() ?: Slot(texture(GL.GL_TEXTURE_2D))
         check(pending.put(token, slot) == null)
@@ -204,16 +213,26 @@ internal class StripeCompositor(
     }
 
     override fun close() {
-        input?.release()
-        source?.setOnFrameAvailableListener(null)
-        source?.release()
-        if (display == EGL.EGL_NO_DISPLAY) return
-        // No objects are shared with another context.
-        EGL.eglMakeCurrent(display, EGL.EGL_NO_SURFACE, EGL.EGL_NO_SURFACE, EGL.EGL_NO_CONTEXT)
-        if (surface != EGL.EGL_NO_SURFACE) EGL.eglDestroySurface(display, surface)
-        if (context != EGL.EGL_NO_CONTEXT) EGL.eglDestroyContext(display, context)
-        EGL.eglReleaseThread()
-        EGL.eglTerminate(display)
+        // This producer and its texture are ours. AvcDecoder owns the output wrapper.
+        MediaLifetime.release { input?.release() }
+        input = null
+        MediaLifetime.release { source?.setOnFrameAvailableListener(null) }
+        MediaLifetime.release { source?.release() }
+        source = null
+        val active = display
+        if (active == EGL.EGL_NO_DISPLAY) return
+        display = EGL.EGL_NO_DISPLAY
+        // The private context owns the GL textures, programs and framebuffer.
+        MediaLifetime.releaseEgl(current) {
+            EGL.eglMakeCurrent(active, EGL.EGL_NO_SURFACE, EGL.EGL_NO_SURFACE, EGL.EGL_NO_CONTEXT)
+        }
+        current = false
+        MediaLifetime.releaseEgl(surface != EGL.EGL_NO_SURFACE) { EGL.eglDestroySurface(active, surface) }
+        surface = EGL.EGL_NO_SURFACE
+        MediaLifetime.releaseEgl(context != EGL.EGL_NO_CONTEXT) { EGL.eglDestroyContext(active, context) }
+        context = EGL.EGL_NO_CONTEXT
+        MediaLifetime.releaseEgl { EGL.eglReleaseThread() }
+        MediaLifetime.releaseEgl { EGL.eglTerminate(active) }
     }
 
     companion object {

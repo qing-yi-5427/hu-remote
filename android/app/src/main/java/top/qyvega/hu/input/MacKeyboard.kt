@@ -286,9 +286,9 @@ internal class MacKeyboard(
         private fun modifier(key: Int, options: InputOptions): Int? {
             val left = when (key) {
                 KEYCODE_SHIFT_LEFT, KEYCODE_SHIFT_RIGHT -> MacKeys.SHIFT
-                KEYCODE_CTRL_LEFT, KEYCODE_CTRL_RIGHT -> if (options.ctrlCommand) MacKeys.COMMAND else MacKeys.CONTROL
-                KEYCODE_ALT_LEFT, KEYCODE_ALT_RIGHT -> if (options.swapAltMeta) MacKeys.COMMAND else MacKeys.OPTION
-                KEYCODE_META_LEFT, KEYCODE_META_RIGHT -> if (options.swapAltMeta) MacKeys.OPTION else MacKeys.COMMAND
+                KEYCODE_CTRL_LEFT, KEYCODE_CTRL_RIGHT -> options.modifierLayout.ctrl
+                KEYCODE_META_LEFT, KEYCODE_META_RIGHT -> options.modifierLayout.win
+                KEYCODE_ALT_LEFT, KEYCODE_ALT_RIGHT -> options.modifierLayout.alt
                 else -> return null
             }
             return when (key) {

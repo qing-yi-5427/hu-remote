@@ -121,6 +121,7 @@ export default class Display {
         if (deltaX === 0 && deltaY === 0) {
             return;
         }
+        if (this._rawDamage) this._restoreRaw();
         Log.Debug("viewportChange deltaX: " + deltaX + ", deltaY: " + deltaY);
 
         vp.x += deltaX;
@@ -154,6 +155,7 @@ export default class Display {
 
         const vp = this._viewportLoc;
         if (vp.w !== width || vp.h !== height) {
+            if (this._rawDamage) this._restoreRaw();
             vp.w = width;
             vp.h = height;
 
@@ -187,6 +189,7 @@ export default class Display {
     }
 
     resize(width, height) {
+        if (this._rawDamage) this._restoreRaw();
         this._prevDrawStyle = "";
 
         this._fbWidth = width;
@@ -221,14 +224,17 @@ export default class Display {
     }
 
     getImageData() {
+        if (this._rawDamage) this._restoreRaw();
         return this._drawCtx.getImageData(0, 0, this.width, this.height);
     }
 
     toDataURL(type, encoderOptions) {
+        if (this._rawDamage) this._restoreRaw();
         return this._backbuffer.toDataURL(type, encoderOptions);
     }
 
     toBlob(callback, type, quality) {
+        if (this._rawDamage) this._restoreRaw();
         return this._backbuffer.toBlob(callback, type, quality);
     }
 
@@ -324,6 +330,7 @@ export default class Display {
                 'color': color
             });
         } else {
+            if (this._rawDamage) this._restoreRaw();
             this._setFillColor(color);
             this._drawCtx.fillRect(x, y, width, height);
             this._damage(x, y, width, height);
@@ -342,6 +349,7 @@ export default class Display {
                 'height': h,
             });
         } else {
+            if (this._rawDamage) this._restoreRaw();
             // Due to this bug among others [1] we need to disable the image-smoothing to
             // avoid getting a blur effect when copying data.
             //
@@ -391,6 +399,59 @@ export default class Display {
         });
     }
 
+    // Android may submit a complete opaque RAW tile. Only the last tile of
+    // a complete FBU in an unmodified full viewport may go straight to the
+    // visible canvas. Mixed and incremental updates still commit at flip().
+    blitCompleteRaw(x, y, image, final) {
+        const { width, height } = image;
+        const vp = this._viewportLoc;
+        const damage = this._damageBounds;
+        if (final && !this._clipViewport && !this.pending() &&
+            damage.right === 0 && damage.bottom === 0 &&
+            vp.x === 0 && vp.y === 0 && vp.w === this._fbWidth && vp.h === this._fbHeight &&
+            this._target.width === vp.w && this._target.height === vp.h &&
+            x >= 0 && y >= 0 && x + width <= vp.w && y + height <= vp.h) {
+            this._trackRaw(x, y, width, height);
+            this._targetCtx.putImageData(image, x, y);
+            return true;
+        }
+        if (this._rawDamage) this._restoreRaw();
+        this._drawCtx.putImageData(image, x, y);
+        this._damage(x, y, width, height);
+        return false;
+    }
+
+    // Only the opaque tiles are authoritative on the visible canvas. A
+    // bounding box would copy composited pixels from gaps between tiles.
+    // Keep at most eight rects, without retaining the borrowed image data.
+    _trackRaw(x, y, width, height) {
+        if (!this._rawRects) {
+            this._rawRects = new Int32Array(8 * 4);
+            this._rawDamage = 0;
+        }
+        const r = this._rawRects;
+        for (let i = this._rawDamage - 4; i >= 0; i -= 4) {
+            if (x >= r[i] && y >= r[i + 1] &&
+                x + width <= r[i] + r[i + 2] && y + height <= r[i + 1] + r[i + 3]) return;
+        }
+        if (this._rawDamage === r.length) this._restoreRaw();
+        const i = this._rawDamage;
+        r[i] = x;
+        r[i + 1] = y;
+        r[i + 2] = width;
+        r[i + 3] = height;
+        this._rawDamage += 4;
+    }
+
+    _restoreRaw() {
+        const r = this._rawRects;
+        for (let i = 0; i < this._rawDamage; i += 4) {
+            const x = r[i], y = r[i + 1], w = r[i + 2], h = r[i + 3];
+            this._drawCtx.drawImage(this._target, x, y, w, h, x, y, w, h);
+        }
+        this._rawDamage = 0;
+    }
+
     blitImage(x, y, width, height, arr, offset, fromQueue) {
         if (this._renderQ.length !== 0 && !fromQueue) {
             // NB(directxman12): it's technically more performant here to use preallocated arrays,
@@ -407,6 +468,7 @@ export default class Display {
                 'height': height,
             });
         } else {
+            if (this._rawDamage) this._restoreRaw();
             // NB(directxman12): arr must be an Type Array view
             let data = new Uint8ClampedArray(arr.buffer,
                                              arr.byteOffset + offset,
@@ -418,6 +480,7 @@ export default class Display {
     }
 
     drawImage(img, ...args) {
+        if (this._rawDamage) this._restoreRaw();
         this._drawCtx.drawImage(img, ...args);
 
         if (args.length <= 4) {

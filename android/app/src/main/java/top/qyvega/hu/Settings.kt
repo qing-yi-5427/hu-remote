@@ -5,6 +5,7 @@ import android.content.Intent
 import android.view.Gravity
 import android.widget.*
 import top.qyvega.hu.input.InputOptions
+import top.qyvega.hu.input.ModifierLayout
 import top.qyvega.hu.input.ShortcutService
 
 internal class Settings(a: MainActivity) : Design(a) {
@@ -54,10 +55,10 @@ internal class Settings(a: MainActivity) : Design(a) {
             "仅远程桌面在前台时接管系统组合键。长按 Esc 退出。"
             else "需要在系统辅助功能里启用快捷键服务。仅处理前台会话的按键。")).apply { pad(10,5) })
         keys.add(item("cmd",t("辅助功能快捷键服务"),t(if (ShortcutService.enabled) "开" else "关")) { service() })
-        keys.add(switch("Ctrl 发送 ⌘",opts.ctrlCommand) { prefs.set("ctrlCommand",it) })
-        keys.add(switch("交换 Alt 和 Win 的位置",opts.swapAltMeta) { prefs.set("swapAltMeta",it) })
+        keys.add(item("cmd",t("修饰键映射"),modifierSummary()) { modifierPicker() })
+        keys.add(hint("⌃ Control     ⌘ Command     ⌥ Option\n" + shortcutHint(prefs.modifierLayout)).apply { pad(10,4) })
         keys.add(switch("原样发送 Caps Lock",opts.capsLockPassthrough) { prefs.set("caps",it) })
-        keys.add(hint(t("默认 Win 对应 ⌘，Alt 对应 ⌥，单按 Caps Lock 发送 ⌃空格切换 Mac 输入法。")).apply { pad(10,6) })
+        keys.add(hint(t("默认单按 Caps Lock 发送 ⌃空格切换 Mac 输入法。")).apply { pad(10,6) })
         keys.add(switch("使用本地键盘布局输入字符",opts.translateKeys) { prefs.set("translate",it) })
         keys.add(switch("文本光标自动唤起软键盘",opts.autoKeyboard) { prefs.set("autoKeyboard",it) })
         keys.add(hint(t("检测到实体键盘时不自动弹出。")).apply { pad(10,6) })
@@ -76,6 +77,36 @@ internal class Settings(a: MainActivity) : Design(a) {
         gestures(section(pointer,"触控板手势"), true)
         gestures(section(keyboard,"触屏三指手势"), false)
     }
+
+    fun modifierSummary() = prefs.modifierLayout.summary
+
+    private fun shortcutHint(layout: ModifierLayout): String {
+        val key = layout.commandKey
+        return t("复制") + " " + key + "+C     " + t("粘贴") + " " + key + "+V"
+    }
+
+    fun modifierPicker() {
+        val selected = prefs.modifierLayout
+        panel(t("修饰键映射")) {
+            body.add(hint("⌃ Control     ⌘ Command     ⌥ Option").apply { pad(10,8) })
+            body.add(hint(shortcutHint(selected)).apply { pad(10,4) })
+            ModifierLayout.entries.forEach { layout ->
+                val active = layout == selected
+                body.add(item(if (active) "check" else "keyboard", layout.summary,
+                    fill = if (active) alpha(accent,22) else 0,
+                    tint = if (active) accent else ink) {
+                    close()
+                    if (!active) {
+                        prefs.modifierLayout = layout
+                        val session = a.session
+                        if (session == null) a.home() else session.web?.inputOptions = prefs.inputs()
+                    }
+                }.apply { isSelected = active })
+            }
+            body.add(hint(t("菜单和手势不变。部分组合键可能由系统先处理。")).apply { pad(10,8) })
+        }
+    }
+
     private fun gestures(gestures: LinearLayout, external: Boolean) {
         val defaults=if (external) InputOptions.defaultTrackpadBindings else InputOptions.defaultBindings
         val bindings=if (external) opts.trackpadBindings else opts.bindings
@@ -147,6 +178,11 @@ internal class Settings(a: MainActivity) : Design(a) {
         val connection = section(network,"连接与后台")
         connection.add(switch("自动发现局域网设备",a.discoveryEnabled) { prefs.set("discover",it) })
         connection.add(switch("自动重连",prefs.flag("reconnect",true)) { prefs.set("reconnect",it) })
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            connection.add(switch("标准桌面原生显示",prefs.flag("nativeRaw",true)) { prefs.set("nativeRaw",it) })
+        }
+        connection.add(switch("低延迟 Wi-Fi",prefs.lowLatencyWifi) { prefs.lowLatencyWifi=it })
+        connection.add(hint(t("仅在前台高性能会话中启用，可能增加耗电或降低吞吐量。")).apply { pad(10,5) })
         connection.add(switch("自动同步剪贴板",prefs.flag("sync",true)) { prefs.set("sync",it) })
         connection.add(switch("返回桌面时进入画中画",prefs.flag("pip")) { prefs.set("pip",it) })
         connection.add(switch("后台继续播放声音",prefs.flag("backgroundAudio",true)) { prefs.set("backgroundAudio",it) })

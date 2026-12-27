@@ -9,6 +9,22 @@ class SessionStatsTest {
     private fun sample(vararg fields: Pair<String, Any?>) = SessionStats(mapOf(*fields)::get)
     private fun SessionStats.text() = describe { it }
 
+    @Test fun longCallbackWindowsAndMediaRejectionStaySeparateFromNetworkLoss() {
+        val hp = sample("codec" to "h264", "mediaRejected" to 0, "lost" to 7,
+            "surfaceIntervals" to 120, "surfaceLong" to 3)
+        assertTrue("媒体拒收   0" in hp.text())
+        assertTrue("丢包   7" in hp.text())
+        assertTrue("回调间隔超过 50 毫秒   3/120" in hp.text())
+        for ((n, total) in listOf(1 to 0, 3 to 2, -1 to 9, 1 to 121, 1.5 to 10, null to 10)) {
+            val bad = sample("codec" to "h264", "mediaRejected" to "0",
+                "surfaceLong" to n, "surfaceIntervals" to total)
+            assertEquals(mapOf("codec" to "h264"), bad.report)
+        }
+        val classic = sample("codec" to "standard", "mediaRejected" to 9,
+            "surfaceLong" to 2, "surfaceIntervals" to 9)
+        assertEquals(mapOf("codec" to "standard"), classic.report)
+    }
+
     @Test fun standardCountsIncludeIdleSecondsAndExcludeLegacyVideoPlaceholders() {
         for (n in listOf(0, 13)) {
             val stats = sample("codec" to "standard", "standardUpdates" to n, "width" to 1920, "height" to 1080,
@@ -18,6 +34,16 @@ class SessionStatsTest {
                 "height" to 1080, "encrypted" to false), stats.report)
             assertEquals("1920 × 1080   ·   标准模式\n\n最近 1 秒的桌面更新   $n 次\n\n加密会话   关", stats.text())
         }
+    }
+
+    @Test fun onlyAnActiveStandardPlaneReportsNativeRendering() {
+        val active = sample("codec" to "standard", "nativeRaw" to true)
+        assertTrue("SurfaceView" in active.text())
+        assertEquals(true, active.report["nativeRaw"])
+        for (value in listOf(false, 1, "true", null)) {
+            assertFalse("nativeRaw" in sample("codec" to "standard", "nativeRaw" to value).report)
+        }
+        assertFalse("nativeRaw" in sample("codec" to "h264", "nativeRaw" to true).report)
     }
 
     @Test fun unavailableAndInvalidAreDifferentFromZero() {

@@ -30,6 +30,53 @@ pub enum ScreenMode {
     Original,
 }
 
+/// In physical Ctrl / Win / Alt order. A position selects Mac Control,
+/// Command or Option. Keep this encoding identical across the two viewers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ModifierLayout(&'static str);
+
+impl ModifierLayout {
+    pub const MAPPINGS: [Self; 6] = [
+        Self("cmo"),
+        Self("com"),
+        Self("mco"),
+        Self("moc"),
+        Self("ocm"),
+        Self("omc"),
+    ];
+    pub const WINDOWS: Self = Self("mco");
+
+    pub fn as_str(self) -> &'static str {
+        self.0
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::MAPPINGS.into_iter().find(|layout| layout.0 == code)
+    }
+
+    pub fn command_key(self) -> &'static str {
+        ["Ctrl", "Win", "Alt"][self.0.find('m').expect("every mapping has Command")]
+    }
+}
+
+impl<'de> Deserialize<'de> for ModifierLayout {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Layout(String),
+            SendCtrlAsCommand(bool),
+        }
+        Ok(match Stored::deserialize(input)? {
+            // Keep Ctrl+C and give the former duplicate Command key Control.
+            Stored::Layout(code) if code == "mom" => Self("moc"),
+            Stored::Layout(code) => Self::from_code(&code).unwrap_or(Self::WINDOWS),
+            Stored::SendCtrlAsCommand(true) => Self::WINDOWS,
+            Stored::SendCtrlAsCommand(false) => Self("cmo"),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VirtualResolution {
@@ -119,7 +166,8 @@ pub struct Profile {
     pub clipboard_to_mac: bool,
     pub clipboard_to_windows: bool,
     pub reconnect: bool,
-    pub mac_shortcuts: bool,
+    #[serde(rename = "modifier_layout", alias = "mac_shortcuts")]
+    pub key_layout: ModifierLayout,
     pub reverse_scroll: bool,
     // Retain pre-0.2.33 data for migration and downgrades. It is never
     // applied when selecting a connection or saving live preferences.
@@ -163,7 +211,7 @@ impl Default for Profile {
             clipboard_to_mac: true,
             clipboard_to_windows: true,
             reconnect: true,
-            mac_shortcuts: true,
+            key_layout: ModifierLayout::WINDOWS,
             reverse_scroll: false,
             legacy_theme: None,
             read_only: false,
@@ -180,6 +228,10 @@ impl Default for Profile {
 }
 
 impl Profile {
+    pub fn modifier_layout(&self) -> ModifierLayout {
+        self.key_layout
+    }
+
     pub fn title(&self) -> &str {
         if self.name.trim().is_empty() {
             self.host.trim()
@@ -242,7 +294,7 @@ launcher_preferences!(
     clipboard_to_mac,
     clipboard_to_windows,
     reconnect,
-    mac_shortcuts,
+    key_layout,
     reverse_scroll,
     read_only,
     virtual_display,
@@ -510,6 +562,57 @@ pub fn delete_password(id: &str) -> io::Result<()> {
 #[cfg(test)]
 mod resolution_tests {
     use super::*;
+
+    #[test]
+    fn modifier_layout_migrates_duplicate_keys_and_has_six_distinct_presets() {
+        assert_eq!(Profile::default().modifier_layout().as_str(), "mco");
+        for (text, code) in [
+            ("{}", "mco"),
+            (r#"{"mac_shortcuts":true}"#, "mco"),
+            (r#"{"modifier_layout":"mmo"}"#, "mco"),
+            (r#"{"modifier_layout":"mom"}"#, "moc"),
+            (r#"{"mac_shortcuts":false}"#, "cmo"),
+            (r#"{"modifier_layout":"unknown"}"#, "mco"),
+        ] {
+            let old: Profile = serde_json::from_str(text).unwrap();
+            assert_eq!(old.modifier_layout().as_str(), code);
+            let json = serde_json::to_string(&old).unwrap();
+            assert!(!json.contains("mac_shortcuts"));
+            let reopened: Profile = serde_json::from_str(&json).unwrap();
+            assert_eq!(reopened.modifier_layout(), old.modifier_layout());
+        }
+        let mut choices = std::collections::BTreeSet::new();
+        for layout in ModifierLayout::MAPPINGS {
+            let mut letters: Vec<_> = layout.as_str().chars().collect();
+            letters.sort_unstable();
+            assert_eq!(letters, ['c', 'm', 'o']);
+            assert!(choices.insert(layout.as_str()));
+            let command_key = match layout.as_str() {
+                "mco" | "moc" => "Ctrl",
+                "cmo" | "omc" => "Win",
+                "ocm" | "com" => "Alt",
+                _ => unreachable!(),
+            };
+            assert_eq!(layout.command_key(), command_key);
+            let before: Profile = serde_json::from_str(r#"{"mac_shortcuts":true}"#).unwrap();
+            let draft = Profile {
+                key_layout: layout,
+                ..before.clone()
+            };
+            let mut stored = before.clone();
+            stored.reverse_scroll = true;
+            assert_eq!(
+                preferences_changed(&before, &draft),
+                layout != before.modifier_layout()
+            );
+            merge_preferences(&mut stored, &before, &draft).unwrap();
+            assert!(stored.reverse_scroll && stored.matches_credential(&before));
+            let reopened: Profile =
+                serde_json::from_slice(&serde_json::to_vec(&stored).unwrap()).unwrap();
+            assert_eq!(reopened.modifier_layout(), layout);
+        }
+        assert_eq!(choices.len(), 6);
+    }
 
     #[test]
     fn original_viewer_preferences_merge_independently_and_keep_legacy_defaults() {

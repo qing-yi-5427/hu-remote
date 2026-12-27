@@ -2,7 +2,7 @@ use eframe::egui::{self, Align, Layout, Sense, Stroke, Ui, Vec2, vec2};
 use zeroize::Zeroize;
 
 use crate::i18n::{self, Language, t, tf};
-use crate::profiles::{Auth, Profile, ScreenMode, VideoCodec, VirtualResolution};
+use crate::profiles::{Auth, ModifierLayout, Profile, ScreenMode, VideoCodec, VirtualResolution};
 use crate::theme::{self, Glyph, palette};
 use crate::{App, Notice, Verification};
 
@@ -51,6 +51,54 @@ const VIRTUAL_DISPLAY_OPTIONS: [(VirtualResolution, &str, &str); 6] = [
 ];
 
 const DISPLAY_CHOICE_WIDTH: f32 = 185.0;
+
+fn modifier_caption(layout: ModifierLayout) -> String {
+    let [ctrl, win, alt] = layout.as_str().as_bytes() else {
+        unreachable!("exactly three physical modifiers")
+    };
+    let symbol = |key: &u8| match key {
+        b'c' => "⌃",
+        b'm' => "⌘",
+        b'o' => "⌥",
+        _ => unreachable!("validated modifier layout"),
+    };
+    format!(
+        "Ctrl → {}     Win → {}     Alt → {}",
+        symbol(ctrl),
+        symbol(win),
+        symbol(alt)
+    )
+}
+
+fn modifier_choice(ui: &mut Ui, selected: &mut ModifierLayout) {
+    let label = t("修饰键映射");
+    ui.horizontal_wrapped(|ui| {
+        field_label(ui, label);
+        let caption = modifier_caption(*selected);
+        let response = egui::ComboBox::from_id_salt("modifier-layout")
+            .width(244.0)
+            .height(275.0)
+            .selected_text(&caption)
+            .show_ui(ui, |ui| {
+                for layout in ModifierLayout::MAPPINGS {
+                    ui.selectable_value(selected, layout, modifier_caption(layout));
+                }
+            })
+            .response;
+        response.widget_info(|| {
+            let mut info =
+                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, response.enabled(), label);
+            info.current_text_value = Some(modifier_caption(*selected));
+            info
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        theme::hint(ui, "⌃ Control     ⌘ Command     ⌥ Option");
+        let key = selected.command_key();
+        theme::hint(ui, tf("复制 {}+C，粘贴 {}+V。", &[&key, &key]));
+    });
+    theme::hint(ui, t("部分 Win 组合键可能由 Windows 先处理。"));
+}
 
 fn virtual_display_choice(ui: &mut Ui, selected: &mut VirtualResolution) {
     let (_, label, hint) = VIRTUAL_DISPLAY_OPTIONS
@@ -974,10 +1022,6 @@ impl App {
                         control,
                         egui::Checkbox::new(&mut self.profile.clipboard, t("同步剪贴板")),
                     );
-                    ui.add_enabled(
-                        control,
-                        egui::Checkbox::new(&mut self.profile.mac_shortcuts, t("Ctrl 发送 ⌘")),
-                    );
                     if self.profile.screen == ScreenMode::Original {
                         ui.add_enabled(
                             control,
@@ -993,6 +1037,7 @@ impl App {
                         ui.checkbox(&mut self.profile.clipboard_to_mac, "Windows → Mac");
                         ui.checkbox(&mut self.profile.clipboard_to_windows, "Mac → Windows");
                     });
+                    modifier_choice(ui, &mut self.profile.key_layout);
                 });
             });
         egui::CollapsingHeader::new(t("网络与唤醒"))

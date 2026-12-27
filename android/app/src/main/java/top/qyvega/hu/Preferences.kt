@@ -3,8 +3,13 @@ package top.qyvega.hu
 import android.content.Context
 import android.content.res.Configuration
 import top.qyvega.hu.input.InputOptions
+import top.qyvega.hu.input.ModifierLayout
 import top.qyvega.hu.input.ShortcutService
 import java.util.Locale
+
+private const val LOW_LATENCY_WIFI = "lowLatencyWifi"
+
+internal fun readLowLatencyWifi(read: (String, Boolean) -> Boolean) = read(LOW_LATENCY_WIFI, true)
 
 class Preferences(private val context: Context) {
     private val prefs = context.getSharedPreferences("options", Context.MODE_PRIVATE)
@@ -12,6 +17,10 @@ class Preferences(private val context: Context) {
     fun set(key: String, value: Boolean) { prefs.edit().putBoolean(key, value).apply() }
     fun value(key: String, default: String = "") = prefs.getString(key, default) ?: default
     fun set(key: String, value: String) { prefs.edit().putString(key, value).apply() }
+    internal var lowLatencyWifi: Boolean
+        get() = readLowLatencyWifi(::flag)
+        set(enabled) = set(LOW_LATENCY_WIFI, enabled)
+
     val dark get() = when (value("appearance")) {
         "light" -> false
         "dark" -> true
@@ -43,10 +52,13 @@ class Preferences(private val context: Context) {
     fun shortcuts() = value("shortcuts").split('\n').filter { InputOptions.validShortcut(it) }
         .ifEmpty { InputOptions.defaultShortcuts }
 
+    internal var modifierLayout: ModifierLayout
+        get() = ModifierLayout.fromPreferences(value("modifierLayout"), flag("ctrlCommand"), flag("swapAltMeta"))
+        set(layout) = set("modifierLayout", layout.code)
+
     fun inputs() = InputOptions(
         trackpad = flag("trackpad", true),
-        ctrlCommand = flag("ctrlCommand"),
-        swapAltMeta = flag("swapAltMeta"),
+        modifierLayout = modifierLayout,
         capsLockPassthrough = flag("caps"),
         translateKeys = flag("translate"),
         reverseScroll = flag("reverseScroll"),

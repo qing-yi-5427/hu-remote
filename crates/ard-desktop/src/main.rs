@@ -629,9 +629,7 @@ impl App {
         if !self.profile.clipboard_to_windows {
             command.args(["--clipboard-to-windows", "0"]);
         }
-        if !self.profile.mac_shortcuts {
-            command.arg("--ctrl-command").arg("0");
-        }
+        command.args(["--modifier-layout", self.profile.modifier_layout().as_str()]);
         if !self.profile.reconnect {
             command.arg("--reconnect").arg("0");
         }
@@ -2080,6 +2078,67 @@ mod launcher_tests {
     }
 
     #[test]
+    fn old_shortcut_settings_show_unique_keys_and_round_trip_for_each_mac() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        let rows = [true, false].map(|ctrl| {
+            let id = if ctrl { "first" } else { "second" };
+            let mut row = serde_json::to_value(profile(id, id, &format!("{id}.example"))).unwrap();
+            row.as_object_mut().unwrap().remove("modifier_layout");
+            row["mac_shortcuts"] = ctrl.into();
+            row
+        });
+        profiles::store(&path, &rows).unwrap();
+        let (mut app, ctx) = launcher_at(path.clone(), Startup::default());
+        let loaded = profiles::load(&path).unwrap();
+        let check = |app: &mut App, ctx: &egui::Context, caption: &str| {
+            app.advanced = true;
+            let tree = first_screen(app, ctx);
+            assert!(
+                tree.nodes.iter().any(|(_, node)| {
+                    node.role() == Role::ComboBox
+                        && node.label() == Some("修饰键映射")
+                        && node.value() == Some(caption)
+                }),
+                "missing mapping {caption}"
+            );
+        };
+        app.select_profile(loaded[0].clone());
+        check(&mut app, &ctx, "Ctrl → ⌘     Win → ⌃     Alt → ⌥");
+        let before = app.profile.clone();
+        app.profile.key_layout = profiles::ModifierLayout::from_code("com").unwrap();
+        app.record_preferences(before);
+        app.select_profile(loaded[1].clone());
+        check(&mut app, &ctx, "Ctrl → ⌃     Win → ⌘     Alt → ⌥");
+        drop(app);
+
+        let (mut app, ctx) = launcher_at(path.clone(), Startup::default());
+        let reopened = profiles::load(&path).unwrap();
+        assert_eq!(reopened[1].modifier_layout().as_str(), "cmo");
+        app.select_profile(reopened[0].clone());
+        check(&mut app, &ctx, "Ctrl → ⌃     Win → ⌥     Alt → ⌘");
+        assert!(!fs::read_to_string(path).unwrap().contains("mac_shortcuts"));
+    }
+
+    #[test]
+    fn modifier_layout_reaches_studio_for_both_screen_modes() {
+        let host = profile("keys", "Keyboard fixture", "keys.example");
+        let (mut app, _ctx) = launcher(&[host], Startup::default(), false);
+        for layout in profiles::ModifierLayout::MAPPINGS {
+            app.profile.key_layout = layout;
+            for screen in [ScreenMode::Dynamic, ScreenMode::Original] {
+                app.profile.screen = screen;
+                let launch = app.studio_command(true).unwrap();
+                assert_eq!(
+                    command_setting(&launch, "--modifier-layout").as_deref(),
+                    Some(layout.as_str())
+                );
+                assert!(command_setting(&launch, "--ctrl-command").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn clipboard_options_keep_their_state_and_do_not_overlap_when_read_only() {
         let saved = profile("check", "Checkbox fixture", "check.example");
         let (mut app, ctx) = launcher(&[saved], Startup::default(), false);
@@ -2106,14 +2165,18 @@ mod launcher_tests {
                     .platform_output
                     .accesskit_update
                     .unwrap();
-                let mut bounds = vec![];
-                for label in [
-                    "仅查看",
-                    "同步剪贴板",
-                    "Ctrl 发送 ⌘",
-                    "Windows → Mac",
-                    "Mac → Windows",
-                ] {
+                let picker = tree
+                    .nodes
+                    .iter()
+                    .map(|(_, n)| n)
+                    .find(|node| {
+                        node.label() == Some("修饰键映射") && node.role() == Role::ComboBox
+                    })
+                    .expect("missing modifier layout selector");
+                assert_eq!(picker.is_disabled(), locked);
+                let mut bounds = vec![picker.bounds().unwrap()];
+                for label in ["仅查看", "同步剪贴板", "Windows → Mac", "Mac → Windows"]
+                {
                     let node = tree
                         .nodes
                         .iter()

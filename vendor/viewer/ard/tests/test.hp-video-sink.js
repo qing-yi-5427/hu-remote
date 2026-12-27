@@ -2188,6 +2188,86 @@ for (const native of [true, false]) {
     });
 }
 
+function androidSurfaceClock(t) {
+    t.mock.timers.enable({apis:['setTimeout']});
+    let callbacks = 0, now = 0, source = 0;
+    const viewport = Object.assign(new EventTarget(), {Hu:{}, devicePixelRatio:1, innerWidth:4, innerHeight:8});
+    const {sink} = raster(t,4,8,1,{window:viewport, performance:{now:() => now}, requestAnimationFrame:() => ++callbacks},
+        {view:() => ({x:0,y:0,w:4,h:8,fbWidth:4,fbHeight:8,scale:1})});
+    sink._androidAvc = sink._gpuAvc = sink._fullShown = sink._painted = true;
+    sink._decoder = {nativePresentation:true, holdGpu(){}, close(){}};
+    sink._gpuPlacementId = 2;
+    sink.stats.renderer = 'SurfaceView';
+    sink.stats.nativeLayout = {latest:{rect:[0,0,4,8,0,0,4,8]}, acknowledgement:{count:2,current:true,visible:true}};
+    sink._placeGpu = () => {};
+    const commit = () => sink._picturePresented(++source,true,[0]);
+    const tick = ms => { now += ms; t.mock.timers.tick(ms); };
+    sink._watch();
+    commit();
+    strictEqual(callbacks,2); // first commit still wakes a sleeping viewer
+    sink._watch();
+    return {sink,viewport,commit,tick,count:() => callbacks};
+}
+
+it('keeps the fitted Android SurfaceView poll running across continuous commits', t => {
+    const {sink,commit,tick,count} = androidSurfaceClock(t);
+    for (let i = 0; i < 6; ++i) {
+        tick(16);
+        commit();
+    }
+    strictEqual(count(),2);
+    strictEqual(sink.stats.commits,7);
+    strictEqual(sink.stats.paintedRefreshes,1);
+    tick(24);
+    strictEqual(count(),3); // fixed 120 ms deadline, not 120 ms after the last commit
+    sink._watch();
+    strictEqual(sink.stats.paintedRefreshes,2);
+    tick(100);
+    commit();
+    strictEqual(count(),4); // first after idle, before the next scheduled poll
+    sink._watch();
+    sink.close();
+    tick(200);
+    strictEqual(count(),4);
+});
+
+it('still wakes on Android input, viewport movement and window resize between polls', t => {
+    const {sink,viewport,commit,tick,count} = androidSurfaceClock(t);
+    tick(16);
+    commit();
+    strictEqual(count(),2);
+    sink.noteInput();
+    commit();
+    strictEqual(count(),3);
+    sink._watch();
+    viewport.dispatchEvent(new Event('huviewport'));
+    strictEqual(count(),4);
+    sink._watch();
+    viewport.dispatchEvent(new Event('resize'));
+    strictEqual(count(),5);
+    sink.close();
+});
+
+for (const [name, change] of [
+    ['non-Android decoder', s => s._androidAvc = false],
+    ['TextureView', s => s.stats.renderer = 'TextureView'],
+    ['multiple stripes', s => s._stripes = 4],
+    ['unconfirmed placement', s => s._gpuPlacementId++],
+    ['clipped desktop', s => s.stats.nativeLayout.latest.rect[6]--],
+    ['dirty layout', s => s._gpuLayoutDirty = true],
+    ['transition', s => s._gpuTransitions = new Set([{}])],
+    ['catch-up', s => s._catchUpSource = 5],
+]) {
+    it('does not defer a commit wake for ' + name, t => {
+        const {sink,tick,commit,count} = androidSurfaceClock(t);
+        change(sink);
+        tick(16);
+        commit();
+        strictEqual(count(),3);
+        sink.close();
+    });
+}
+
 it('keeps the AVC frame clock active between outputs and releases it only at idle', t => {
     t.mock.timers.enable({apis:['setTimeout']});
     let callbacks = 0;

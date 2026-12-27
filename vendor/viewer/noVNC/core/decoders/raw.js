@@ -41,6 +41,14 @@ export default class RawDecoder {
             const pixels = rows * width;
             let data = sock.rQshiftBytes(rows * bytesPerLine, false);
 
+            // An opt-in presenter may consume a complete RGBX rectangle in
+            // this call. Never expose incremental scanlines or a partial tile.
+            if (this.blitComplete && depth === 24 && rows === height &&
+                this.blitComplete(display, x, curY, width, height, data)) {
+                this._lines = 0;
+                return true;
+            }
+
             // Convert data if needed
             if (depth == 8) {
                 const newdata = new Uint8Array(pixels * 4);

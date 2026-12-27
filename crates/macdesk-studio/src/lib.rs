@@ -372,6 +372,7 @@ fn run(
             ("--clipboard-to-mac", "clipboardToMac"),
             ("--clipboard-to-windows", "clipboardToWindows"),
             ("--ctrl-command", "ctrlCommand"),
+            ("--modifier-layout", "modifierLayout"),
             ("--reconnect", "reconnect"),
         ] {
             if let Some(v) = options.get(cli) {

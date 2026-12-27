@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { deepEqual, equal } from 'node:assert/strict';
+import { deepEqual, equal, throws } from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 
 // Mirror the Android asset overlay and use the production noVNC parser.
@@ -142,8 +142,9 @@ test('high performance reports its own metrics and excludes control-channel upda
     const rfb = standard();
     rfb._ardHp = {
         video:{width:1920, height:1080, codec:'h264'},
-        _sink:{stats:{decoder:'MediaCodec', surfaceUpdates:20, surfaceAt:0, surfaceHz:58, surfaceP95Ms:24}},
-        stats:{pipeline:{ms:500, commits:29, dropped:1, backlog:2},
+        _sink:{stats:{decoder:'MediaCodec', surfaceUpdates:20, surfaceAt:0, surfaceHz:58, surfaceP95Ms:24,
+            surfaceLong:2, surfaceIntervals:19}},
+        stats:{authFailures:7, pipeline:{ms:500, commits:29, dropped:1, backlog:2},
             network:{video:[{lost:3}]}, videoPackets:400},
     };
     connect(rfb);
@@ -152,7 +153,11 @@ test('high performance reports its own metrics and excludes control-channel upda
     equal('standardUpdates' in hp, false);
     deepEqual([hp.codec,hp.fps,hp.surfaceHz,hp.surfaceP95Ms,hp.drops,hp.backlog,hp.lost,hp.packets],
         ['h264',58,58,24,1,2,3,400]);
+    deepEqual([hp.mediaRejected,hp.surfaceLong,hp.surfaceIntervals], [7,2,19]);
+    rfb._ardHp.stats.authFailures = 0;
+    equal(stats().mediaRejected, 0);
     rfb._ardHp = null;
+    equal('mediaRejected' in stats() || 'surfaceIntervals' in stats(), false);
     equal(stats().standardUpdates, 0);
 });
 
@@ -164,12 +169,134 @@ test('negotiating HP and stale callback samples never masquerade as measured zer
     equal(stats().codec, 'unknown');
     equal('standardUpdates' in stats(), false);
     equal('surfaceHz' in stats(), false);
+    equal('mediaRejected' in stats(), false);
     const output = {surfaceUpdates:1, surfaceAt:0, surfaceHz:0, surfaceP95Ms:0};
     rfb._ardHp._sink = {stats:output};
     equal('surfaceP95Ms' in stats(), false);
     output.surfaceUpdates = 10;
     equal(stats().surfaceHz, 0);
     equal(stats().surfaceP95Ms, 0);
+    output.surfaceLong = 0;
+    output.surfaceIntervals = 9;
+    equal(stats().surfaceLong, 0);
     at(1500);
+    equal('surfaceLong' in stats() || 'surfaceIntervals' in stats(), false);
     equal('surfaceHz' in stats() || 'surfaceP95Ms' in stats(), false);
+});
+
+const {profile} = await import('./media/standard-profile.js');
+
+function motion(t) {
+    const {connect, stats} = viewer(t);
+    const original = globalThis.ImageData;
+    globalThis.ImageData = class {
+        constructor(data, width, height) { Object.assign(this, {data, width, height}); }
+    };
+    t.after(() => {
+        if (original) globalThis.ImageData = original;
+        else delete globalThis.ImageData;
+    });
+    const sock = new Websock(), raw = new RawDecoder();
+    sock.init();
+    const display = {pending:() => false, flip() {}, blitImage() {}, blitCompleteRaw:() => true};
+    const rfb = Object.assign(Object.create(RFB.prototype), {
+        _listeners:new Map(), _rfbConnectionState:'connected', _ardEncryptionEnabled:true, _rfbAppleARD:true,
+        _fbWidth:960, _fbHeight:600, _fbDepth:24, _enabledContinuousUpdates:true,
+        _FBU:{rects:0, encoding:null}, _decoders:{0:raw}, _sock:sock, _display:display,
+    });
+    sock.on('message', () => rfb._handleMessage());
+    connect(rfb);
+    const packet = Buffer.alloc(16 + 256 * 192 * 4);
+    [1, 352, 204, 256, 192].forEach((v, i) => packet.writeUInt16BE(v, 2 + i*2));
+    return {rfb, raw, display, stats, packet, feed:(data = packet) => sock._recvMessage({data})};
+}
+
+for (const variant of ['A', 'B']) test('WebView profile ' + variant + ' times completed motion tiles only', t => {
+    const {rfb, raw, display, stats, packet, feed} = motion(t);
+    const {blitComplete} = raw, {flip} = display;
+    let tick = 0;
+    const timer = profile(rfb, variant, () => tick++);
+    feed(); // warmup
+    timer.start();
+    feed(packet.subarray(0, 850));
+    tick += 120;
+    feed(packet.subarray(850));
+    tick += 20;
+    feed();
+    tick += 45;
+    feed();
+    tick += 46;
+    feed();
+    const mixed = Buffer.concat([packet, packet.subarray(4)]);
+    mixed.writeUInt16BE(2, 2);
+    feed(mixed);
+    const report = timer.stop();
+    equal(report.variant, variant);
+    equal(report.frames, 4);
+    equal(report.direct, variant === 'B' ? 4 : 0);
+    equal(report.overflow, false);
+    for (const key of ['decode', 'blit', 'flip']) equal(report[key].p99, 1);
+    equal(report.submit.max, 4);
+    equal(report.beforeDecode.n, 3);
+    deepEqual(report.updateGap, {n:3, p50:50, p95:51, p99:51, max:51, ge25:3, over50:1});
+    equal(stats().standardUpdates, 6);
+    equal(display.flip, flip);
+    equal(raw.blitComplete, blitComplete);
+    equal(Object.hasOwn(raw, 'decodeRect'), false);
+    throws(() => timer.stop());
+});
+
+test('WebView profiler rejects other paths and restores on disconnect', t => {
+    const {rfb, raw, display} = motion(t);
+    const {blitComplete} = raw, {flip} = display;
+    throws(() => profile(rfb, 'C'));
+    window.Hu.nativeRaw = true;
+    throws(() => profile(rfb, 'A'));
+    window.Hu.nativeRaw = false;
+    rfb._ardHp = {};
+    throws(() => profile(rfb, 'B'));
+    rfb._ardHp = null;
+    const timer = profile(rfb, 'A');
+    timer.start();
+    rfb.dispatchEvent(new Event('disconnect'));
+    equal(raw.blitComplete, blitComplete);
+    equal(display.flip, flip);
+    throws(() => timer.stop());
+});
+
+test('WebView profile includes the nine fixture cells and skips unrelated coordinates', t => {
+    const {rfb, packet, feed} = motion(t);
+    let tick = 0;
+    const timer = profile(rfb, 'B', () => tick++);
+    timer.start();
+    for (const x of [32, 352, 672, 673]) {
+        for (const y of [4, 204, 404, 405]) {
+            packet.writeUInt16BE(x, 4);
+            packet.writeUInt16BE(y, 6);
+            feed();
+        }
+    }
+    const report = timer.stop();
+    equal(report.frames, 9);
+    equal(report.direct, 9);
+});
+
+test('WebView profile caps samples and counts only confirmed front writes', () => {
+    const display = {pending:() => false, flip() {}, blitImage() {}, blitCompleteRaw:() => false};
+    const raw = {blitComplete() {}, decodeRect() { display.blitCompleteRaw(); return true; }};
+    const rfb = Object.assign(new EventTarget(), {
+        _rfbConnectionState:'connected', _rfbAppleARD:true, _ardEncryptionEnabled:true,
+        _fbWidth:960, _fbHeight:600, _fbDepth:24, _FBU:{totalRects:1}, _decoders:{0:raw}, _display:display,
+    });
+    const timer = profile(rfb, 'B', () => 0);
+    timer.start();
+    for (let i = 0; i <= 10000; i++) {
+        raw.decodeRect(352, 204, 256, 192);
+        display.flip();
+    }
+    const report = timer.stop();
+    equal(report.overflow, true);
+    equal(report.frames, 10000);
+    equal(report.updateGap.n, 9999);
+    equal(report.direct, 0);
 });

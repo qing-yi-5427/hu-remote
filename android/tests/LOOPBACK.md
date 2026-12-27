@@ -24,6 +24,18 @@ cargo test --offline --locked --manifest-path android/relay/Cargo.toml --release
 Remove-Item Env:HU_HP_SIZE
 ```
 
+要单独复测 4K 传输，运行下面的命令。只产生两段 3840×2160 合成素材，已有的 1080p 和平板尺寸素材保留。这里核对的是单分区与四分区媒体协商、加密传输、分区拼接与解码。画面节奏用[编号回放](media.md)另测。
+
+```powershell
+python -B android/tests/media-fixtures.py --uhd
+$env:HU_HP_SIZE = '3840x2160'
+try {
+    cargo test --offline --locked --manifest-path android/relay/Cargo.toml --release -- --ignored --exact tests::high_performance_loopback --nocapture
+} finally {
+    Remove-Item Env:HU_HP_SIZE
+}
+```
+
 ## Android 调试包
 
 仅使用指定的测试环境。以下示例假设已安装同次构建的 debug 和 debugAndroidTest APK。将设备选择器换成自己的模拟器序列号。
@@ -119,11 +131,42 @@ python -B android/tests/tablet.py --disposable-emulator emulator-5574 --repeat-m
 
 脚本要求 Android 模拟器标志、离线状态和测试 APK。它启动三个只监听回环地址的临时服务，拒绝覆盖现有端口映射，并在退出时清理自己的反向映射和服务。当前 Python 需有 cryptography。SSH 可使用当前 Python 的 Paramiko 或 uv 的离线缓存。
 
-首次全屏时，Android 的退出手势教学可能抢走窗口焦点。脚本只在前台属于测试应用、系统提示窗口和教学按钮都匹配时关闭这条提示。整套测试需要实际弹出软键盘，脚本在一次性模拟器上临时允许连接实体键盘时显示屏幕键盘，并在测试结束或抛出异常时恢复原值。单独使用 `--media-only` 不会修改此设置。应用的剪贴板焦点保护始终开启。整套测试应显示 20 项通过，跳过也会报错。`--repeat-media` 追加一次连续三轮连接测试。
+首次全屏时，Android 的退出手势教学可能抢走窗口焦点。脚本只在前台属于测试应用、系统提示窗口和教学按钮都匹配时关闭这条提示。整套测试需要实际弹出软键盘，脚本在一次性模拟器上临时允许连接实体键盘时显示屏幕键盘，并在测试结束或抛出异常时恢复原值。单独使用 `--media-only` 不会修改此设置。应用的剪贴板焦点保护始终开启。整套测试还会检查分区丢弃后的画面完整性、音频焦点切换，以及标准桌面原生层的边缘更新、拆卸重建和异常队列回退。音频测试只在模拟器使用无声数据，暂时失去焦点后自动恢复，永久失去焦点后等用户明确恢复。Android 14 以上应显示 26 项通过，旧版少 4 项原生图层测试，适用用例跳过也会报错。`--repeat-media` 追加一次连续三轮连接测试。
 
-使用 `--media-only` 可以单独跑三轮连续重连。脚本分别打印每轮的视频提交率、显示回调率和音频欠载。用例通过只表示加密会话、视频、音频和反馈都能持续工作。请单独查看输出的性能数字。
+使用 `--media-only` 可以单独跑三轮连续重连。脚本分别打印每轮的视频提交率、输出回调率和音频欠载。默认验收加密会话、双向媒体进展、音视频解码和断开后的资源释放。单独启用 `--measure-surface` 或 `--measure-udp` 只增加测量，不改变通过条件。
 
-如果整套回归中 `HpLoopbackAndroidTest` 失败，先按上文命令读取本轮调试包的 `files/hp-loopback.json`，重测会覆盖它。检查 `rejected`、`relayErrors`、`audioErrors` 以及各项进展条件。应用的 `rejected` 是接收方向的会话累计值，夹具的 `rejectedFeedback` 是反向反馈统计，两者分开看。需要检查重新协商时，手动运行带 `--report` 的高性能模拟端，核对同一轮的 `offers`、`requestedStripes` 和输出路径。播放中途若重建了解码器，部分计数会重置，跨越重建点的差分速率不适合作为稳定帧率。
+如果整套回归中 `HpLoopbackAndroidTest` 失败，先按上文命令读取本轮调试包的 `files/hp-loopback.json`，重测会覆盖它。检查 `rejected`、`relayErrors`、`audioErrors` 以及各项进展条件。`audioErrors` 包括解码错误、播放循环抛错和原生音频输出异常，即使切换备用输出后已恢复声音，也保留故障计数。应用的 `rejected` 是接收方向的会话累计值，夹具的 `rejectedFeedback` 是反向反馈统计，两者分开看。需要检查重新协商时，手动运行带 `--report` 的高性能模拟端，核对同一轮的 `offers`、`requestedStripes` 和输出路径。播放中途若重建了解码器，部分计数会重置，跨越重建点的差分速率不适合作为稳定帧率。
+
+### 连续重连和释放审计
+
+先安装同一次构建的 debug 和 AndroidTest 包。每次运行用新的报告路径。下面的命令在同一调试进程中建立 20 次独立的本地会话，每轮取 6 段至少 5 秒的稳定窗口，共计至少 10 分钟的稳态采样。请另留启动、预热和释放时间。
+
+```powershell
+python -B android/tests/tablet.py --disposable-emulator $device --media-only --media-cycles 20 `
+    --media-windows 6 --measure-udp --measure-surface --require-continuity `
+    --report android/.qa/hp-warm.json
+```
+
+- 用 `--media-cycles 1 --media-windows 2` 快速检查环境。轮数可取 1 到 20，窗口数可取 1 到 12，默认每轮 1 段。手工运行仪器测试时用 `huHpCycles` 和 `huHpWindows`，多窗口夹具加 `--seconds 120`。
+- 加 `--fresh-process` 并换一个报告路径，逐轮重启调试进程。若再冷启动同一模拟器，保持窗口、ABI、APK 和负载一致，把结果单列。
+- 每轮按 `windows` 中的所有段验收。顶层速率是最后一段的值。检查每段的 `sampleTunnelVideo`，它反映模拟器内转发到 UDP 前的包间隔，可能包含 ADB 传输抖动。与发送端的 `peakFrameSendGapUs` 交叉检查。
+- 断开后等待至少 2.2 秒。看 `resources` 中音频和视频的启动与结束计数、工作线程、端口复用和释放错误。`finalUnderruns` 在释放音轨时结算，全进程线程数、文件描述符数和原生堆仅供趋势排查。末窗画面计数冻结后再发一次中继统计请求，`finalRelaySample` 和 `finalRelayAfterMs` 标出新编号和相对端点的时间。终检拒收和错误会进入整轮峰值，未拿到新统计不能通过。只有部分轮次的报告不能通过验收。
+
+### 可选性能验收
+
+以下门槛仅用于示范，限 `--media-only`。每轮单独判定，任一轮未达标都会以非零状态退出。
+
+```powershell
+python -B android/tests/tablet.py --disposable-emulator emulator-5574 --media-only --media-cycles 3 `
+    --min-commit-hz 58 --measure-surface --min-surface-hz 55 --max-surface-over50ms 0 `
+    --measure-udp --require-continuity --report android/.qa/media-acceptance.json
+```
+
+- `--min-commit-hz` 比较每轮所有至少 5 秒的稳定可见窗口内的整屏提交率 `commitsHz`。最低速率必须为有限正数。
+- `--min-surface-hz` 和 `--max-surface-over50ms` 需要显式指定 `--measure-surface`，分别限制同一窗口内 SurfaceFlinger 图层呈现率的下限和间隔严格超过 50 ms 的次数上限。上限允许为零。SurfaceView 取 BLAST 子图层，TextureView 取可能含其他界面刷新的主窗口。时间戳不能证明每帧画面内容唯一。缺少有效图层数据时验收失败，不用输出回调率 `updatesHz` 代替。同轮连续窗口在图层、解码和流代次一致且历史覆盖完整时，将跨界呈现间隔计入后一窗一次，`boundaryIntervals` 标出纳入数量。首尾覆盖差仍分别保留。不同代、不同图层或不连续的样本不拼接。
+- `--require-continuity` 需要 `--measure-udp`，用于未安排停流的测试。每轮仅允许一次协商，重新协商、组帧停顿、采样窗口失效、应用拒收、模拟端反馈拒收均须为零。已启用的图层采样也必须有效。整次调用中虚拟机的 UDP `RcvbufErrors` 增量须为零，计数不可读或回退也会失败。此项包含虚拟机中其他进程的活动，不能归因到某一轮。
+
+启用任一门槛后，控制台和 `--report` 会分别给出 `functionalPassed`、`performancePassed`、门槛 `performanceLimits` 和具体原因 `performanceFailures`。报告的 `passed` 要求两项都通过。做[计划停流和恢复测试](media.md)时省略 `--require-continuity`，仍可按速率和长间隔门槛验收恢复后的稳定窗口。
 
 ### 分步运行
 
@@ -147,6 +190,19 @@ adb -s $device shell am instrument -w -e huMacFixture true -e huWindow true -e c
 python -B android/tests/mac_fixture.py --motion-fps 60 --report android/.qa/motion.json
 ```
 
+预装 debug 与 AndroidTest 包后，可用自动交叉测试比较两种 WebView 绘制路径。模拟器保持飞行模式，确认 `adb -s $device reverse tcp:15900 tcp:15900` 已生效。保留上面运行中的动态测试端，在另一终端执行。
+
+```powershell
+python -B android/tests/standard_compare.py $device android/.qa/motion.json android/.qa/standard-short.json `
+    --same-apk --instrument-profile --seconds 12 --pairs 1
+```
+
+默认反复更新中央 256×192 矩形。也可给 `mac_fixture.py` 增加 `--motion-grid`，每帧轮换九个不相交的同尺寸区域，用于触发第九个区域进入前的延迟同步。两种负载分别运行，报告里 `grid` 标明该轮是否轮换，混用负载会终止对照。编号录屏请单独使用 `--motion-numbered`。
+
+A 使用后台绘制再复制，B 使用完整小矩形直写和按需同步。自动测试两组均采样 WebView 主窗口，临时关闭剪贴板同步与原生标准桌面，结束时恢复。去掉最后两个参数并换一个输出路径可运行 4 对、每轮 120 秒的交叉测试。检查每轮的 `flags`、发送间隔、宿主机总 CPU 和实际图层间隔，保留异常轮次。JS 阶段检查与图层采样相隔约 1 秒启动，不能做逐帧减法。
+
+手工比较同一 APK 的 WebView 与原生标准桌面时，保留 `--same-apk`，去掉 `--instrument-profile`。默认使用 debug 包，预览包另加 `--a top.qyvega.hu.preview --b top.qyvega.hu.preview`。按每轮提示先切换「标准桌面原生显示」，A 关闭、B 开启，再打开新会话。B 需要 Android 14 及以上。脚本在采样前后根据 `parentId` 核对指定包的 `SurfaceView[包名/top.qyvega.hu.MainActivity]#编号` → `HuRaw#编号` → `bbq-wrapper#编号`，只采样最后一层的 EGL 提交。若图层关系缺失、重名、归属不清或中途换层，本轮报错。父层的 `(BLAST)` 和主窗口均不能替代该子层。
+
 用保留的 15900 映射，在一次性模拟器的预览包中连接 `127.0.0.1:15900`。只填模拟用户 `fixture` 和模拟密码 `fixture-pass`，选择「原屏」。每次启动新的模拟端都有独立的临时主机密钥，请使用独立的测试配置。观察四个色块中央是否有渐变动画。预热 5 秒以上，收起工具栏，不要触碰窗口。
 
 ```powershell
@@ -156,9 +212,11 @@ $layer = 'top.qyvega.hu.preview/top.qyvega.hu.MainActivity#123'
 python -B android/tests/surface_rate.py $device $layer --seconds 120 --buckets
 ```
 
-正式包的主窗口图层名为 `top.qyvega.hu/top.qyvega.hu.MainActivity#编号`。用 `adb -s $device shell dumpsys SurfaceFlinger --list` 查找实际编号。标准桌面采用 WebView，v0.3.0 会话诊断里的视频提交和输出回调只统计高性能视频，原屏模式下显示的 0 不能用来判断刷新速度。
+上面的主窗口采样命令适用于 WebView。正式包的主窗口图层名为 `top.qyvega.hu/top.qyvega.hu.MainActivity#编号`。用 `adb -s $device shell dumpsys SurfaceFlinger --list` 查找实际编号。v0.3.0 正式版的标准桌面采用 WebView，性能预览包启用原生显示后请按上面的父子关系确认实际提交图层。v0.3.0 会话诊断里的视频提交和输出回调只统计高性能视频，原屏模式下显示的 0 不能用来判断刷新速度。
 
 模拟端的 960×600 桌面每次修改中央 256×192 的 RAW 矩形。发送计数每秒落盘一次。分别在测试前后读取同一会话的数据，以 `motionSent` 增量除以 `motionSeconds` 增量计算发送速率，并与 `motionSlots` 增量比较。发送受阻会跳过过期帧。不要用显示端的采样秒数代替发送端计数的时间跨度。
+
+同时检查 `motionGe25ms` 和 `motionOver50ms` 的增量。这两项记录主机端相邻两次发送完成的间隔，门槛分别为 ≥25 毫秒和 >50 毫秒。Windows 版夹具用短时睡眠控制节奏并轮询输入，避免套接字的等待精度影响 60 Hz 测量。对照两版时保持同一发送端、画布大小、采样时长和测试顺序，单独记录主机的长间隔。
 
 脚本对指定图层的呈现时间戳去重，计算帧率、帧间隔中位数、P95、P99、最长间隔和超过 50 ms 的间隔数。如果相邻采样没有重叠、图层改变或画面停止，会报错。结果包含该图层的所有提交，无法证明每帧内容唯一，也不能测量真实网络上的端到端延迟。
 

@@ -117,7 +117,7 @@ impl Viewer {
             texture: None,
             cursor: None,
             cursor_icon: egui::CursorIcon::Default,
-            input: RemoteInput::default(),
+            input: RemoteInput::new(hwnd),
             actual_size: false,
             pan: Pan::default(),
             full_toolbar: FullscreenToolbar::default(),
@@ -131,8 +131,7 @@ impl Viewer {
     }
 
     pub fn stop(&mut self) {
-        self.input
-            .release(&self.control, self.profile.mac_shortcuts);
+        self.input.release(&self.control);
         self.control.disconnect();
     }
 
@@ -256,8 +255,7 @@ impl Viewer {
     }
 
     pub fn prepare_dialog(&mut self) {
-        self.input
-            .release(&self.control, self.profile.mac_shortcuts);
+        self.input.release(&self.control);
     }
 
     pub fn type_verified_password(&mut self, value: &str) {
@@ -273,10 +271,15 @@ impl Viewer {
             && ctx.input(|input| input.key_pressed(egui::Key::F10) && input.modifiers.is_none())
             && !modal_open
             && !self.text_entry
+            && !self.input.win_held()
         {
             self.full_toolbar.pinned = !self.full_toolbar.pinned;
         }
-        if crate::window::fullscreen_pressed(ctx) && !modal_open && !self.text_entry {
+        if crate::window::fullscreen_pressed(ctx)
+            && !modal_open
+            && !self.text_entry
+            && !self.input.win_held()
+        {
             action = Some(Action::Fullscreen);
         }
         let mut fullscreen_extent = None;
@@ -476,7 +479,11 @@ impl Viewer {
                             }),
                         )
                         .on_hover_text(if self.actual_size {
-                            t("原始像素尺寸。按住 Alt 并拖动可平移。")
+                            if Pan::shortcut(&self.profile).ctrl {
+                                t("原始像素尺寸。按住 Ctrl+Alt 并拖动可平移。")
+                            } else {
+                                t("原始像素尺寸。按住 Alt 并拖动可平移。")
+                            }
                         } else {
                             t("单击切换为原始像素尺寸。")
                         })
@@ -550,13 +557,15 @@ impl Viewer {
                         .map_or(TextureOptions::LINEAR, |tex| tex.options);
                     self.paint_frame(ctx, frame, options);
                     self.pan.cancel_drag();
-                    self.input
-                        .release(&self.control, self.profile.mac_shortcuts);
+                    self.input.release(&self.control);
                     return;
                 };
+                let shortcut = Pan::shortcut(&self.profile);
+                let pannable = self.actual_size && screen.clip.size() != screen.image.size();
                 let mut panning = false;
-                if self.actual_size && !blocked {
-                    panning = ctx.input(|input| self.pan.update(input, &screen, pixels_per_point));
+                if pannable && !blocked {
+                    panning = ctx
+                        .input(|input| self.pan.update(input, &screen, pixels_per_point, shortcut));
                     if panning {
                         screen = place(&mut self.pan.offset_px).expect("drawable canvas");
                     }
@@ -597,12 +606,12 @@ impl Viewer {
                     &InputOptions {
                         read_only: self.profile.read_only,
                         blocked,
-                        mac_shortcuts: self.profile.mac_shortcuts,
+                        layout: self.profile.modifier_layout(),
                         reverse_scroll: self.profile.reverse_scroll,
                         sync_clipboard: self.profile.clipboard,
                         fullscreen,
-                        send_modifiers: !(self.actual_size
-                            && ctx.input(|input| input.modifiers.alt)),
+                        send_modifiers: !(pannable
+                            && ctx.input(|input| input.modifiers.contains(shortcut))),
                     },
                     &mut self.clipboard,
                 );
@@ -692,8 +701,7 @@ impl Viewer {
                 ),
             ] {
                 if ui.button(label).clicked() {
-                    self.input
-                        .chord(&self.control, self.profile.mac_shortcuts, modifiers, symbol);
+                    self.input.chord(&self.control, modifiers, symbol);
                     ui.close();
                 }
             }
@@ -767,12 +775,27 @@ fn fullscreen_exit(ui: &mut egui::Ui, icon_only: bool) -> egui::Response {
 }
 
 impl Pan {
+    fn shortcut(profile: &Profile) -> egui::Modifiers {
+        // Alt-click must reach the Mac when it means Command or Control.
+        if profile.read_only || profile.modifier_layout().as_str().ends_with('o') {
+            egui::Modifiers::ALT
+        } else {
+            egui::Modifiers::CTRL | egui::Modifiers::ALT
+        }
+    }
+
     fn cancel_drag(&mut self) {
         self.dragging = false;
         self.last_pos_px = None;
     }
 
-    fn update(&mut self, input: &egui::InputState, screen: &Screen, pixels_per_point: f32) -> bool {
+    fn update(
+        &mut self,
+        input: &egui::InputState,
+        screen: &Screen,
+        pixels_per_point: f32,
+        shortcut: egui::Modifiers,
+    ) -> bool {
         if !input.focused {
             self.cancel_drag();
             return false;
@@ -781,7 +804,6 @@ impl Pan {
             self.pixels_per_point = pixels_per_point;
             self.last_pos_px = None;
         }
-        let overflow = screen.clip.size() != screen.image.size();
         let mut captured = self.dragging;
         for event in &input.raw.events {
             match event {
@@ -790,7 +812,7 @@ impl Pan {
                     button: PointerButton::Primary,
                     pressed: true,
                     modifiers,
-                } if overflow && modifiers.alt && screen.contains(*pos) => {
+                } if modifiers.contains(shortcut) && screen.contains(*pos) => {
                     self.dragging = true;
                     self.last_pos_px = Some(pos.to_vec2() * pixels_per_point);
                     captured = true;
@@ -1205,6 +1227,10 @@ mod tests {
     }
 
     fn run_pan(pan: &mut Pan, events: Vec<egui::Event>, dpi: f32) -> bool {
+        run_pan_with(pan, events, dpi, &Profile::default())
+    }
+
+    fn run_pan_with(pan: &mut Pan, events: Vec<egui::Event>, dpi: f32, profile: &Profile) -> bool {
         let ctx = egui::Context::default();
         let bounds = Rect::from_min_size(pos2(0.0, 70.0), vec2(800.0, 500.0));
         let screen = Screen::place(bounds, [2560, 1440], dpi, true, &mut pan.offset_px).unwrap();
@@ -1215,7 +1241,8 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                captured = ctx.input(|input| pan.update(input, &screen, dpi));
+                captured =
+                    ctx.input(|input| pan.update(input, &screen, dpi, Pan::shortcut(profile)));
             },
         );
         captured
@@ -1227,6 +1254,37 @@ mod tests {
             button: PointerButton::Primary,
             pressed,
             modifiers: egui::Modifiers::ALT,
+        }
+    }
+
+    #[test]
+    fn pan_reserves_alt_click_only_for_option_or_view_only() {
+        use egui::Modifiers;
+        for key_layout in crate::profiles::ModifierLayout::MAPPINGS {
+            for read_only in [false, true] {
+                let profile = Profile {
+                    key_layout,
+                    read_only,
+                    ..Profile::default()
+                };
+                let alt_pans = read_only || matches!(key_layout.as_str(), "mco" | "cmo");
+                for (modifiers, expected) in [
+                    (Modifiers::ALT, alt_pans),
+                    (Modifiers::CTRL | Modifiers::ALT, true),
+                    (Modifiers::CTRL, false),
+                ] {
+                    let mut pan = Pan::default();
+                    let button = |pressed, x| egui::Event::PointerButton {
+                        pos: pos2(x, 300.0),
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers,
+                    };
+                    let events = vec![button(true, 400.0), button(false, 420.0)];
+                    assert_eq!(run_pan_with(&mut pan, events, 1.0, &profile), expected);
+                    assert_eq!(pan.offset_px.x, if expected { 20.0 } else { 0.0 });
+                }
+            }
         }
     }
 

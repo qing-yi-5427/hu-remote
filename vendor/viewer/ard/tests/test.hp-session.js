@@ -2246,6 +2246,59 @@ describe('High Performance session', () => {
         ok(!session.failure);
     });
 
+    it('stops old feedback on the watchdog tick but allows the new stream during activation', async () => {
+        await stream();
+        const sent = [];
+        const native = {
+            releaseShared() {}, abandon() {}, async prepare() {},
+            feedback(channel) { sent.push(channel); return true; },
+            // A staged frame can need an immediate ACK before _endReoffer.
+            activate() { session._sendRtcp(1, new Uint8Array(16)); },
+        };
+        session._ctx = {native};
+        session._nativeMedia = native;
+        session._sendRtcp(0, new Uint8Array(16));
+        session._rateFeedback.report = () => new Uint8Array(32);
+        session._lastMediaAt = -6000;
+        session._tick();
+        ok(session.reoffering());
+        await until(() => offers.length === 2, 'the recovery re-offer');
+        session._sendRtcp(0, new Uint8Array(16));
+        deepStrictEqual(sent, [0]);
+        session.handleAnswer(await answer());
+        await until(() => sinks.length === 2, 'the replacement');
+        deepStrictEqual(sent, [0,1]);
+        session._sendRtcp(0, new Uint8Array(16));
+        deepStrictEqual(sent, [0,1,0]);
+    });
+
+    it('cancels both queued and in-flight old feedback during recovery', async () => {
+        await stream();
+        let finish, calls = 0;
+        const count = ws.sent.length;
+        session._ctx.videoOut = {
+            protectRtcp: () => new Promise(resolve => { calls++; finish = resolve; }),
+        };
+        session._sendRtcp(1, new Uint8Array(16));
+        session._sendRtcp(1, new Uint8Array(16));
+        await until(() => !!finish, 'waiting for the first feedback write');
+        session._streamingFail('media-stopped');
+        finish(new Uint8Array(30));
+        await settle();
+        strictEqual(calls, 1);
+        strictEqual(ws.sent.length, count);
+    });
+
+    it('keeps the active stream reporting during an ordinary resize', async () => {
+        await stream();
+        const count = ws.sent.length;
+        session.reoffer();
+        await until(() => offers.length === 2, 'resize in progress');
+        session._ctx.audioOut = { protectRtcp: async () => new Uint8Array(30) };
+        session._sendRtcp(0, new Uint8Array(16));
+        await until(() => ws.sent.length === count + 1, 'feedback for the active stream');
+    });
+
     it('keeps streaming when a recovery re-offer is answered', async () => {
         await stream();
         session._streamingFail('media-stopped');

@@ -14,7 +14,7 @@ function session(sent) {
     });
 }
 
-function inputFixture(t, ctrlCommand = true) {
+function inputFixture(t, ctrlCommand, modifierLayout) {
     const keys = [];
     let focused = true;
     const rfb = session([]);
@@ -27,7 +27,7 @@ function inputFixture(t, ctrlCommand = true) {
         delete globalThis.window;
         delete globalThis.document;
     });
-    const clip = installStudioText({current:()=>rfb, sync:()=>false, ctrlCommand, notify() {}});
+    const clip = installStudioText({current:()=>rfb, sync:()=>false, ctrlCommand, modifierLayout, notify() {}});
     clip.attach(rfb);
     return {rfb, keys, clip, key:rfb._keyboard.onkeyevent, blur:()=>{focused=false;}};
 }
@@ -36,6 +36,86 @@ const switchKeys = [
     [0xffe3, 'ControlLeft', true], [32, 'Space', true],
     [32, 'Space', false], [0xffe3, 'ControlLeft', false],
 ];
+
+const physical = ['Control','Meta','Alt'];
+const mac = {c:['Control',0xffe3], m:['Meta',0xffeb], o:['Alt',0xffe9]};
+const layoutCases = [
+    ...['cmo','com','mco','moc','ocm','omc'].map(layout=>[layout, false, layout]),
+    ['mmo', false, 'mco'], ['mom', false, 'moc'],
+    [undefined, undefined, 'mco'], [undefined, true, 'mco'], [undefined, false, 'cmo'],
+    ['mmc', true, 'mco'], ['mmm', false, 'cmo'],
+];
+
+for (const [layout, ctrlCommand, roles] of layoutCases) {
+    test(layout+' Ctrl switch '+ctrlCommand+' maps both sides to '+roles+' and preserves direct Mac actions', t => {
+        const {key, keys, clip} = inputFixture(t, ctrlCommand, layout);
+        for (const [i, source] of physical.entries()) for (const side of ['Left','Right']) {
+            const [name, sym] = mac[roles[i]];
+            const expected = [sym + Number(side === 'Right'), name + side];
+            key(0, source+side, true);
+            key(0, source+side, true);
+            key(0, source+side, false);
+            deepStrictEqual(keys.splice(0), [[...expected,true,null],[...expected,false,null]]);
+        }
+        key(0xffe5, 'CapsLock', true);
+        key(0xffe5, 'CapsLock', false);
+        clip.switchInputSource();
+        deepStrictEqual(keys, [...switchKeys, ...switchKeys]);
+    });
+}
+
+test('migrated mmo sends distinct Ctrl and Win targets with independent releases', t => {
+    const {key, keys} = inputFixture(t, true, 'mmo');
+    key(0xffe3, 'ControlLeft', true);
+    key(0xffeb, 'MetaLeft', true);
+    key(0xffe3, 'ControlLeft', false);
+    key(0xffe4, 'ControlRight', true);
+    key(0xffeb, 'MetaLeft', false);
+    key(0xffe4, 'ControlRight', false);
+    deepStrictEqual(keys, [
+        [0xffeb,'MetaLeft',true,null], [0xffe3,'ControlLeft',true,null],
+        [0xffeb,'MetaLeft',false,null], [0xffec,'MetaRight',true,null],
+        [0xffe3,'ControlLeft',false,null], [0xffec,'MetaRight',false,null],
+    ]);
+});
+
+test('standard RFB preserves physical keys and lock state even with an explicit layout', t => {
+    const {rfb, key, keys} = inputFixture(t, true, 'moc');
+    rfb._rfbAppleARD = false;
+    key(0xffe3, 'ControlLeft', true, false, true);
+    key(0xffea, 'AltRight', true, false, true);
+    key(0xffea, 'AltRight', false, false, true);
+    key(0xffe3, 'ControlLeft', false, false, true);
+    deepStrictEqual(keys, [[0xffe3,'ControlLeft',true,true],[0xffea,'AltRight',true,true],
+        [0xffea,'AltRight',false,true],[0xffe3,'ControlLeft',false,true]]);
+});
+
+test('Windows noVNC merges AltGr and releases remapped modifiers on blur', async t => {
+    const {key, keys} = inputFixture(t, true, 'com');
+    t.mock.getter(globalThis, 'navigator', () => ({platform:'Win32', userAgent:'Windows'}));
+    globalThis.MutationObserver = class {};
+    t.after(() => { delete globalThis.MutationObserver; });
+    Object.assign(document, {
+        documentElement:{}, body:{appendChild(node) { node.parentNode = this; }, removeChild() {}},
+        createElement:() => ({style:{}, appendChild() {}, offsetWidth:1}),
+    });
+    const {default:Keyboard} = await import('../../noVNC/core/input/keyboard.js');
+    const keyboard = new Keyboard(new EventTarget());
+    keyboard.onkeyevent = key;
+    keyboard.grab();
+    const press = (code, key, timeStamp) => keyboard._handleKeyDown({
+        code, key, timeStamp, location:code.endsWith('Right') ? 2 : 1,
+        getModifierState:()=>false, stopPropagation() {}, preventDefault() {},
+    });
+    press('ControlLeft','Control',5);
+    press('AltRight','Alt',6);
+    window.dispatchEvent(new Event('blur'));
+    press('AltRight','Alt',150);
+    window.dispatchEvent(new Event('blur'));
+    keyboard.ungrab();
+    deepStrictEqual(keys, [[0xfe03,'AltRight',true,null],[0xfe03,'AltRight',false,null],
+        [0xffec,'MetaRight',true,null],[0xffec,'MetaRight',false,null]]);
+});
 
 for (const mapping of [true,false]) {
     test('Caps Lock switches once with clipboard off and Ctrl → Command ' + mapping, t => {
@@ -186,7 +266,7 @@ for (const mode of ['pause', 'blur', 'resume', 'switch', 'manual', 'timeout']) {
         clip.attach(active);
         if (mode === 'timeout') {
             for (const [key, down] of [['ControlLeft',true],['KeyV',true],['KeyV',false],['ControlLeft',false]])
-                active._keyboard.onkeyevent(0,key,down);
+                active._keyboard.onkeyevent(key === 'KeyV' ? 118 : 0xffe3,key,down);
             await new Promise(resolve => setTimeout(resolve, 540));
             deepStrictEqual(keys, [['MetaLeft',true],['MetaLeft',false]]);
             deepStrictEqual(sent, []);
@@ -274,7 +354,8 @@ test('a pending paste and queued key never move to a replacement session', async
     });
     const clip = installStudioText({current:()=>active,sync:()=>true,ctrlCommand:true,notify() {}});
     clip.attach(active);
-    for (const key of ['ControlLeft','KeyV','KeyB']) active._keyboard.onkeyevent(0,key,true);
+    for (const [key,sym] of [['ControlLeft',0xffe3],['KeyV',118],['KeyB',98]])
+        active._keyboard.onkeyevent(sym,key,true);
     await Promise.resolve();
     strictEqual(messages.length,1);
     active = session(sent);
@@ -285,7 +366,7 @@ test('a pending paste and queued key never move to a replacement session', async
     deepStrictEqual(events,['MetaLeft']);
 });
 
-function copyFixture(t, {ctrlCommand = true, toWindows = true, toMac = true} = {}) {
+function copyFixture(t, {ctrlCommand, modifierLayout, toWindows = true, toMac = true} = {}) {
     t.mock.timers.enable({apis:['setTimeout','setInterval']});
     const keys = [], ipc = [], pulls = [], sent = [], notices = [];
     let focused = true, enabled = true;
@@ -302,7 +383,8 @@ function copyFixture(t, {ctrlCommand = true, toWindows = true, toMac = true} = {
         delete globalThis.window;
         delete globalThis.document;
     });
-    const clip = installStudioText({current:()=>current,sync:()=>enabled,ctrlCommand,toWindows,toMac,notify:m=>notices.push(m)});
+    const clip = installStudioText({current:()=>current,sync:()=>enabled,ctrlCommand,modifierLayout,
+        toWindows,toMac,notify:m=>notices.push(m)});
     clip.attach(rfb);
     function press(code='KeyC', ctrlFirst=false) {
         const key = rfb._keyboard.onkeyevent;
@@ -321,6 +403,199 @@ function copyFixture(t, {ctrlCommand = true, toWindows = true, toMac = true} = {
         pause(){ enabled=false; clip.resetSync(); enabled=true; clip.resetSync(); },
     };
 }
+
+function chord(f, modifiers, code, sym = code.charCodeAt(3) + 32) {
+    const key = f.rfb._keyboard.onkeyevent;
+    for (const mod of modifiers) key(0, mod, true);
+    key(sym, code, true);
+    for (const mod of modifiers) key(0, mod, false);
+    key(sym, code, false);
+}
+
+test('Dvorak Cmd+J/Q/K and missing keysyms on physical C/X/V never access the clipboard', async t => {
+    const f = copyFixture(t, {modifierLayout:'ocm'});
+    for (const [code, sym] of [['KeyC',106],['KeyX',113],['KeyV',107],['KeyV',0]]) {
+        chord(f, ['AltLeft'], code, sym);
+    }
+    await new Promise(resolve=>setImmediate(resolve));
+    deepStrictEqual(f.ipc, []);
+    deepStrictEqual(f.notices, []);
+    deepStrictEqual(f.sent, []);
+    strictEqual(f.keys.length, 16);
+});
+
+test('Dvorak Cmd+C/X/V sync the logical shortcuts on I/B/Period', async t => {
+    const f = copyFixture(t, {modifierLayout:'ocm'});
+    chord(f, ['AltLeft'], 'KeyI', 99);
+    chord(f, ['AltLeft'], 'KeyB', 88);
+    chord(f, ['AltLeft'], 'Period', 118);
+    await Promise.resolve();
+    deepStrictEqual(f.ipc.map(m=>m.kind), ['copy','copy','read']);
+    const read = f.ipc.at(-1);
+    strictEqual(read.copyId, f.ipc[1].id);
+    window.perchDeskClipboardResult({id:read.id,sequence:1,text:'sent'});
+    await new Promise(resolve=>setImmediate(resolve));
+    deepStrictEqual(f.sent, ['sent']);
+    deepStrictEqual(f.keys.slice(-4), [['MetaLeft',true],['Period',true],['MetaLeft',false],['Period',false]]);
+});
+
+test('failed logical paste suppresses its own release, not a later physical KeyV', async t => {
+    const f = copyFixture(t);
+    chord(f, ['ControlLeft'], 'Period', 118);
+    chord(f, ['ControlLeft'], 'KeyV', 107);
+    await Promise.resolve();
+    window.perchDeskClipboardResult({id:f.ipc[0].id,sequence:1});
+    await new Promise(resolve=>setImmediate(resolve));
+    strictEqual(f.notices.length, 1);
+    deepStrictEqual(f.keys, [['MetaLeft',true],['MetaLeft',false],
+        ['MetaLeft',true],['KeyV',true],['MetaLeft',false],['KeyV',false]]);
+});
+
+test('a failed repeat of a successful logical paste still releases the letter', async t => {
+    const f = copyFixture(t);
+    const key = f.rfb._keyboard.onkeyevent;
+    key(0xffe3, 'ControlLeft', true);
+    key(118, 'Period', true);
+    key(118, 'Period', true);
+    key(118, 'Period', false);
+    key(0xffe3, 'ControlLeft', false);
+    await Promise.resolve();
+    window.perchDeskClipboardResult({id:f.ipc[0].id,sequence:1,text:'sent'});
+    await new Promise(resolve=>setImmediate(resolve));
+    window.perchDeskClipboardResult({id:f.ipc[1].id,sequence:2});
+    await new Promise(resolve=>setImmediate(resolve));
+    deepStrictEqual(f.sent, ['sent']);
+    strictEqual(f.notices.length, 1);
+    deepStrictEqual(f.keys, [['MetaLeft',true],['Period',true],['Period',false],['MetaLeft',false]]);
+});
+
+for (const viewOnly of [false,true]) {
+    test('Dvorak respects '+(viewOnly ? 'view-only sessions' : 'disabled clipboard directions'), async t => {
+        const f = copyFixture(t, {modifierLayout:'ocm', toMac:viewOnly, toWindows:viewOnly});
+        f.rfb.viewOnly = viewOnly;
+        chord(f, ['AltLeft'], 'KeyI', 99);
+        chord(f, ['AltLeft'], 'KeyB', 120);
+        chord(f, ['AltLeft'], 'Period', 118);
+        await new Promise(resolve=>setImmediate(resolve));
+        deepStrictEqual(f.ipc, []);
+        deepStrictEqual(f.notices, []);
+    });
+}
+
+test('QEMU uses the physical position only when an XT scancode exists', async t => {
+    const f = copyFixture(t);
+    f.rfb._qemuExtKeyEventSupported = true;
+    chord(f, ['ControlLeft'], 'KeyI', 99);
+    chord(f, ['ControlLeft'], 'Period', 118);
+    chord(f, ['ControlLeft'], 'KeyC', 106);
+    chord(f, ['ControlLeft'], 'Unidentified', 120);
+    chord(f, ['ControlLeft'], 'KeyV', 107);
+    await Promise.resolve();
+    deepStrictEqual(f.ipc.map(m=>m.kind), ['copy','copy','read']);
+    window.perchDeskClipboardResult({id:f.ipc.at(-1).id,sequence:1,text:'sent'});
+    await new Promise(resolve=>setImmediate(resolve));
+    deepStrictEqual(f.sent, ['sent']);
+});
+
+for (const [layout, ctrlCommand, roles] of layoutCases) {
+    test(layout+' Ctrl switch '+ctrlCommand+' copies only with the unique Command in '+roles, t => {
+        const f = copyFixture(t, {modifierLayout:layout, ctrlCommand});
+        for (const code of ['KeyC','KeyX','KeyV']) chord(f, ['ControlLeft','MetaLeft'], code);
+        deepStrictEqual(f.ipc, []);
+        for (const [i, source] of physical.entries()) for (const side of ['Left','Right']) {
+            const before = f.ipc.length;
+            chord(f, [source+side], side === 'Left' ? 'KeyC' : 'KeyX');
+            deepStrictEqual(f.ipc.slice(before).map(m=>m.kind), roles[i] === 'm' ? ['copy'] : []);
+        }
+    });
+}
+
+for (const toMac of [false,true]) for (const toWindows of [false,true]) {
+    test('Alt→Command respects clipboard direction send='+toMac+' receive='+toWindows, async t => {
+        const f = copyFixture(t, {modifierLayout:'ocm', ctrlCommand:false, toMac, toWindows});
+        chord(f, ['AltRight'], 'KeyX');
+        if (toWindows) {
+            f.change();
+            f.rfb._writeClipboard('from Mac');
+            const write = f.writes()[0];
+            strictEqual(write.requestId, f.ipc[0].id);
+            window.perchDeskClipboardWriteStatus('written', false, write.requestId);
+        }
+        deepStrictEqual(f.ipc.map(m=>m.kind), toWindows ? ['copy','write'] : []);
+        chord(f, ['AltRight'], 'KeyV');
+        await Promise.resolve();
+        const read = f.ipc.find(m=>m.kind === 'read');
+        strictEqual(!!read, toMac);
+        if (toMac) {
+            strictEqual(read.force, true);
+            deepStrictEqual(f.keys.slice(4), [['MetaRight',true]]);
+            window.perchDeskClipboardResult({id:read.id,sequence:1,text:'from Windows'});
+        }
+        await new Promise(resolve=>setImmediate(resolve));
+        deepStrictEqual(f.sent, toMac ? ['from Windows'] : []);
+        deepStrictEqual(f.keys.slice(4), [['MetaRight',true],['KeyV',true],['MetaRight',false],['KeyV',false]]);
+    });
+}
+
+test('Cmd plus another modifier and AltGr combinations pass through without clipboard traffic', t => {
+    const f = copyFixture(t, {modifierLayout:'ocm'});
+    const key = f.rfb._keyboard.onkeyevent;
+    for (const extra of ['ShiftRight','ControlLeft','MetaRight']) {
+        for (const code of ['KeyC','KeyX','KeyV']) chord(f, ['AltLeft',extra], code);
+    }
+    for (const sym of [0xfe03, 0xff7e]) {
+        key(sym, 'AltRight', true);
+        chord(f, [], 'KeyC');
+        chord(f, [], 'KeyV');
+        key(0xffea, 'AltRight', false);
+        deepStrictEqual(f.keys.slice(-6), [['AltRight',true],['KeyC',true],['KeyC',false],
+            ['KeyV',true],['KeyV',false],['AltRight',false]]);
+    }
+    deepStrictEqual(f.ipc, []);
+    strictEqual(f.keys.length, 9*6+12);
+});
+
+test('a blocked modifier press cannot arm clipboard sync after the session becomes ready', t => {
+    const f = copyFixture(t, {modifierLayout:'cmo'});
+    const key = f.rfb._keyboard.onkeyevent;
+    f.rfb._ardVirtualMediaPending = true;
+    key(0xffeb,'MetaLeft',true);
+    f.rfb._ardVirtualMediaPending = false;
+    chord(f, [], 'KeyC');
+    key(0xffeb,'MetaLeft',false);
+    deepStrictEqual(f.ipc, []);
+    chord(f, ['MetaLeft'], 'KeyC');
+    deepStrictEqual(f.ipc.map(m=>m.kind), ['copy']);
+});
+
+test('disconnect cancels a Win→Command paste and invalidates queued keys and late replies', async t => {
+    const f = copyFixture(t, {modifierLayout:'cmo'});
+    chord(f, ['MetaLeft'], 'KeyV');
+    chord(f, ['MetaLeft'], 'KeyC');
+    await Promise.resolve();
+    const [read] = f.ipc;
+    strictEqual(read.kind, 'read');
+    f.rfb.dispatchEvent(new Event('disconnect'));
+    window.perchDeskClipboardResult({id:read.id,sequence:2,text:'stale'});
+    await new Promise(resolve=>setImmediate(resolve));
+    deepStrictEqual(f.ipc.map(m=>m.kind), ['read']);
+    deepStrictEqual(f.keys, [['MetaLeft',true]]);
+    deepStrictEqual(f.notices, []);
+    deepStrictEqual(f.sent, []);
+});
+
+test('a queued paste releases Command on Ctrl after migrating mmo and losing focus', async t => {
+    const f = copyFixture(t, {modifierLayout:'mmo'});
+    chord(f, ['ControlLeft'], 'KeyV');
+    await Promise.resolve();
+    const [read] = f.ipc;
+    strictEqual(read.kind, 'read');
+    f.blur();
+    window.perchDeskClipboardResult({id:read.id,sequence:2,text:'stale'});
+    await new Promise(resolve=>setImmediate(resolve));
+    deepStrictEqual(f.keys, [['MetaLeft',true],['MetaLeft',false]]);
+    deepStrictEqual(f.sent, []);
+});
 
 for (const code of ['KeyC','KeyX']) for (const ctrlFirst of [true,false]) {
     test(code+' finishes the foreground copy after blur, Ctrl released first='+ctrlFirst, t => {

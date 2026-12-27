@@ -1,10 +1,46 @@
 // Android session adapter. Protocol and reconnect decisions stay in the shared viewer.
 import { installInput } from './input.js';
 import { installMedia } from './media.js';
+import { rawSurface } from './raw-surface.js';
 import { uploadFile, downloadFile } from './ard/mirra-transfer.js';
 import { securityTypeARD, securityTypeRSATunnel } from './ard/ard-constants.js';
 import { usable, ack, pickedFile, sendBlob } from './clipboard.js';
 export { clipboard } from './clipboard.js';
+
+// Bound both decoded stripes and the reusable Android pixel buffer to 256 KiB.
+const RAW_PIXELS = 65536;
+
+function configureRaw(rfb, surface) {
+    const raw = rfb._decoders?.[0];
+    if (!raw) return;
+    raw.maxBlitPixels = RAW_PIXELS;
+    if (typeof rfb._display?.blitCompleteRaw !== 'function') return;
+
+    // Only synchronous uploads can reuse the same pixels across updates.
+    let bytes, words, image;
+    raw.blitComplete = (display, x, y, width, height, data) => {
+        if (rfb._ardHp || rfb._ardHpAllowed || rfb._ardHpCompact ||
+            display.pending() || width * height > RAW_PIXELS) return false;
+        if (!bytes) {
+            bytes = new Uint8ClampedArray(RAW_PIXELS * 4);
+            words = new Uint32Array(bytes.buffer);
+        }
+        // A size change needs only a different view of the same storage.
+        if (!image || image.width !== width || image.height !== height) {
+            image = new ImageData(bytes.subarray(0, data.length), width, height);
+        }
+        if ((data.byteOffset & 3) === 0) {
+            // Android's little-endian ABIs put the RGBX pad in the high byte.
+            const src = new Uint32Array(data.buffer, data.byteOffset, data.length / 4);
+            for (let i = 0; i < src.length; i++) words[i] = src[i] | 0xff000000;
+        } else {
+            bytes.set(data);
+            for (let i = 3; i < data.length; i += 4) bytes[i] = 255;
+        }
+        if (display.blitCompleteRaw(x, y, image, rfb._FBU.rects === 1)) surface?.tile(x,y,image);
+        return true;
+    };
+}
 
 export async function routeInfo(UI, connecting, apply) {
     try {
@@ -52,6 +88,7 @@ function watchUpdates(rfb) {
     const parse = rfb?._framebufferUpdate;
     if (typeof parse !== 'function') return;
     const own = Object.prototype.hasOwnProperty.call(rfb, '_framebufferUpdate');
+    const surface = rawSurface(rfb);
     const times = new Float64Array(4096);
     let first = 0, count = 0, discarded = -Infinity;
     function expire(now) {
@@ -62,6 +99,7 @@ function watchUpdates(rfb) {
     }
     function processUpdate() {
         const complete = parse.call(this);
+        if (complete === true && surface) surface.complete(performance.now());
         if (complete === true && !this._ardHp) {
             const now = performance.now();
             expire(now);
@@ -80,7 +118,7 @@ function watchUpdates(rfb) {
     try { rfb._framebufferUpdate = processUpdate; }
     catch { return; } // A read-only parser can still display a session.
     return {
-        rfb,
+        rfb, surface,
         read() {
             if (rfb._framebufferUpdate !== processUpdate) return;
             const now = performance.now();
@@ -88,6 +126,7 @@ function watchUpdates(rfb) {
             if (discarded <= now - 1000) return count;
         },
         close() {
+            surface?.close();
             if (rfb._framebufferUpdate !== processUpdate) return;
             if (own) rfb._framebufferUpdate = parse;
             else delete rfb._framebufferUpdate;
@@ -109,6 +148,7 @@ function diagnostics(rfb, updates) {
         if (rfb?._rfbConnectionState === 'connected' && updates?.rfb === rfb) {
             const value = updates.read();
             if (value !== undefined) session.standardUpdates = value;
+            if (updates.surface?.visible) session.nativeRaw = true;
         }
         return session;
     }
@@ -122,7 +162,12 @@ function diagnostics(rfb, updates) {
     if (current && rendered.surfaceUpdates > 1) {
         if (Number.isFinite(rendered.surfaceHz)) session.surfaceHz = rendered.surfaceHz;
         if (Number.isFinite(rendered.surfaceP95Ms)) session.surfaceP95Ms = rendered.surfaceP95Ms;
+        if (Number.isInteger(rendered.surfaceLong) && Number.isInteger(rendered.surfaceIntervals)) {
+            session.surfaceLong = rendered.surfaceLong;
+            session.surfaceIntervals = rendered.surfaceIntervals;
+        }
     }
+    if (Number.isInteger(hp?.stats?.authFailures)) session.mediaRejected = hp.stats.authFailures;
     return {
         ...session,
         decoder:hp?._sink?.stats?.decoder || '',
@@ -141,7 +186,7 @@ export function install(UI, readOnly, clip, toggleClipboard, observe) {
     const current = () => UI.rfb;
     const canWrite = rfb => !readOnly && current() === rfb && usable(rfb);
     installMedia(UI);
-    installInput(UI, {beforePaste:clip.beforePaste, beforeCopy:clip.beginCopy});
+    const refreshCursor = installInput(UI, {beforePaste:clip.beforePaste, beforeCopy:clip.beginCopy});
     let job, updates;
     async function transfer(rfb, data) {
         if (job || !canWrite(rfb)) return post('transferError');
@@ -193,10 +238,7 @@ export function install(UI, readOnly, clip, toggleClipboard, observe) {
             updates = watchUpdates(rfb);
         }
         if (!rfb) return;
-        // RAW is encoding 0. Avoid one WebView canvas upload per scanline,
-        // while keeping each decoded stripe at or below 256 KiB.
-        const raw = rfb._decoders?.[0];
-        if (raw) raw.maxBlitPixels = 65536;
+        configureRaw(rfb, updates?.surface);
         rfb.addEventListener('disconnect', () => {
             if (updates?.rfb === rfb) {
                 updates.close();
@@ -229,7 +271,10 @@ export function install(UI, readOnly, clip, toggleClipboard, observe) {
             }
             case 'audio': if (rfb) rfb.ardAudioMuted = data.muted; break;
             case 'observe':
-                if (!readOnly && !job && typeof data.enabled === 'boolean') observe(data.enabled);
+                if (!readOnly && !job && typeof data.enabled === 'boolean') {
+                    observe(data.enabled);
+                    refreshCursor();
+                }
                 break;
             case 'disconnect': job?.abort(); UI.disconnect(); break;
             case 'mini':

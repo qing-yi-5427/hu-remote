@@ -20,9 +20,16 @@ internal class SessionStats(read: (String) -> Any?) {
         }
         if (codec == "standard") {
             updates?.let { put("standardUpdates", it) }
+            if (read("nativeRaw") == true) put("nativeRaw", true)
         } else {
-            for (key in listOf("drops", "lost", "packets", "backlog", "audioUnderruns", "adaptiveLevel")) {
+            for (key in listOf("drops", "lost", "packets", "backlog", "audioUnderruns", "adaptiveLevel", "mediaRejected")) {
                 count(read(key))?.let { put(key, it) }
+            }
+            val n = count(read("surfaceIntervals"))
+            val long = count(read("surfaceLong"))
+            if (n != null && n in 1..120 && long != null && long <= n) {
+                put("surfaceLong", long)
+                put("surfaceIntervals", n)
             }
             for (key in listOf("fps", "surfaceHz", "surfaceP95Ms", "audioQueueMs", "submitToCommitP95Ms")) {
                 number(read(key))?.let { put(key, if (it % 1.0 == 0.0) it.toInt() else it) }
@@ -32,7 +39,7 @@ internal class SessionStats(read: (String) -> Any?) {
 
     fun describe(t: (String) -> String): String = buildList {
         val mode = when (codec) {
-            "standard" -> t("标准模式")
+            "standard" -> t("标准模式") + if (report["nativeRaw"] == true) "   ·   SurfaceView" else ""
             "unknown" -> t("未知")
             else -> codec.uppercase()
         }
@@ -51,12 +58,14 @@ internal class SessionStats(read: (String) -> Any?) {
             val output = listOfNotNull(metric("surfaceHz")?.let { "$it Hz" },
                 metric("surfaceP95Ms")?.let { "P95 $it ms" })
             if (output.isNotEmpty()) add(t("视频输出回调") + "   " + output.joinToString("   ·   "))
+            metric("surfaceLong")?.let { add(t("回调间隔超过 50 毫秒") + "   $it/${report["surfaceIntervals"]}") }
             metric("submitToCommitP95Ms")?.let { add(t("视频解码与提交") + "   P95 $it ms") }
             val audio = listOfNotNull(metric("audioQueueMs")?.let { t("音频缓冲") + "   $it ms" },
                 metric("audioUnderruns")?.let { t("欠载") + " $it" })
             if (audio.isNotEmpty()) add(audio.joinToString("   ·   "))
             metric("backlog")?.let { add(t("解码积压") + "   " + it) }
             metric("lost")?.let { add(t("丢包") + "   " + it) }
+            metric("mediaRejected")?.let { add(t("媒体拒收") + "   " + it) }
         }
         val encrypted = report["encrypted"] as? Boolean
         add(t("加密会话") + "   " + (encrypted?.let { t(if (it) "开" else "关") } ?: "—"))

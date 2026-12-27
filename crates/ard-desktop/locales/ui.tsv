@@ -79,7 +79,9 @@ HEVC 4:4:4（实验）	HEVC 4:4:4 (experimental)
 可选	Optional
 同步剪贴板	Sync clipboard
 自动重连	Auto-reconnect
-Ctrl 发送 ⌘	Send Ctrl as ⌘
+修饰键映射	Modifier key mapping
+复制 {}+C，粘贴 {}+V。	Copy with {}+C, paste with {}+V.
+部分 Win 组合键可能由 Windows 先处理。	Windows may handle some Win shortcuts first.
 仅查看	View only
 兼容连接使用独立会话	Separate session in compatibility mode
 以标准协议请求 Mac 提供独立的登录会话。	Request a separate Mac login session over the standard protocol.
@@ -123,6 +125,7 @@ Mac 发出提示音	Mac played an alert sound
 窗口选项	Window options
 适应窗口	Fit to window
 原始像素尺寸。按住 Alt 并拖动可平移。	Actual pixels. Hold Alt and drag to pan.
+原始像素尺寸。按住 Ctrl+Alt 并拖动可平移。	Actual pixels. Hold Ctrl+Alt and drag to pan.
 单击切换为原始像素尺寸。	Click to show actual pixels.
 剪贴板	Clipboard
 按键	Keys

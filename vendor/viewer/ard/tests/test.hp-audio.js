@@ -172,6 +172,19 @@ describe('Audio pipeline', () => {
         strictEqual(pipeline.stats.frames, 7);
     });
 
+    it('hands off a decoded batch to a synchronous sink without yielding between blocks', async () => {
+        const { played, decoder, sink } = fakes(false);
+        sink.push = left => {
+            played.push(left[0]);
+            if (left[0] === 2) queueMicrotask(() => played.push('yield'));
+        };
+        const pipeline = new AudioPipeline(decoder, sink);
+        for (const n of [1, 2, 3]) pipeline.push(packet(n));
+        await settle();
+        deepStrictEqual(played, [1, 2, 3, 'yield']);
+        pipeline.close();
+    });
+
     it('fills a gap with silence', async () => {
         const { played, decoder, sink } = fakes(false);
         const pipeline = new AudioPipeline(decoder, sink);
@@ -179,6 +192,110 @@ describe('Audio pipeline', () => {
         await settle();
         deepStrictEqual(played, [1, 0, 0, 4, 5, 6, 7, 8]);
         strictEqual(pipeline.stats.concealed, 2);
+    });
+
+    for (const failure of ['throws', 'rejects']) {
+        const fail = () => {
+            const error = new Error('audio unavailable');
+            if (failure === 'throws') throw error;
+            return Promise.reject(error);
+        };
+
+        it('keeps new audio moving when the decoder ' + failure, async () => {
+            const { played, decoder, sink } = fakes(false);
+            const decode = decoder.decode;
+            decoder.decode = units => units[0][0] === 1 ? fail() : decode(units);
+            const pipeline = new AudioPipeline(decoder, sink);
+            for (const n of [1, 2, 3]) pipeline.push(packet(n));
+            await settle();
+            deepStrictEqual(played, [2, 3]);
+            strictEqual(pipeline.stats.errors, 1);
+            strictEqual(pipeline._busy, false);
+            strictEqual(pipeline._queue.length, 0);
+            pipeline.close();
+        });
+
+        it('keeps the rest of the batch without replay when the output ' + failure, async () => {
+            const { played, decoder, sink } = fakes(false);
+            const attempted = [];
+            sink.push = left => {
+                attempted.push(left[0]);
+                if (left[0] === 2) return fail();
+                played.push(left[0]);
+            };
+            const pipeline = new AudioPipeline(decoder, sink);
+            for (const n of [1, 2, 3, 4]) pipeline.push(packet(n));
+            await settle();
+            deepStrictEqual(attempted, [1, 2, 3, 4]);
+            deepStrictEqual(played, [1, 3, 4]);
+            strictEqual(pipeline.stats.frames, 3);
+            strictEqual(pipeline.stats.errors, 1);
+            strictEqual(pipeline._busy, false);
+            strictEqual(pipeline._queue.length, 0);
+            pipeline.close();
+        });
+    }
+
+    it('drains a restarted stream after the previous decode rejects, without overlapping decodes', async () => {
+        const { played, decoder, sink } = fakes(false);
+        const pending = Promise.withResolvers();
+        const decode = decoder.decode, batches = [];
+        decoder.decode = units => {
+            batches.push(units.map(u => u[0]));
+            return batches.length === 1 ? pending.promise : decode(units);
+        };
+        const pipeline = new AudioPipeline(decoder, sink);
+        for (const n of [1, 2, 4]) pipeline.push(packet(n));
+        pipeline.resetStream();
+        pipeline.push(packet(80));
+        deepStrictEqual(batches, [[1]]);
+        pending.reject(new Error('previous stream'));
+        await settle();
+        deepStrictEqual(batches, [[1], [80]]);
+        deepStrictEqual(played, [80]);
+        strictEqual(pipeline.stats.errors, 0);
+        strictEqual(pipeline._busy, false);
+        strictEqual(pipeline._queue.length, 0);
+        pipeline.close();
+    });
+
+    it('clears queued and out-of-order packets even if output rejects after close', async () => {
+        const { decoder, sink } = fakes(false);
+        const pending = Promise.withResolvers(), attempted = [];
+        sink.push = left => { attempted.push(left[0]); return pending.promise; };
+        const pipeline = new AudioPipeline(decoder, sink);
+        for (const n of [1, 2, 4]) pipeline.push(packet(n));
+        await settle();
+        deepStrictEqual(attempted, [1]);
+        pipeline.close();
+        strictEqual(pipeline._reorder._waiting.size, 0);
+        strictEqual(pipeline._queue.length, 0);
+        pending.reject(new Error('closed'));
+        pipeline.push(packet(5));
+        await settle();
+        deepStrictEqual(attempted, [1]);
+        strictEqual(pipeline._busy, false);
+        ok(decoder.closed && sink.closed);
+    });
+
+    it('never continues the previous batch after a stream reset during async playback', async () => {
+        const { decoder, sink } = fakes(false);
+        const pending = Promise.withResolvers(), attempted = [];
+        sink.push = left => {
+            attempted.push(left[0]);
+            if (left[0] === 2) return pending.promise;
+        };
+        const pipeline = new AudioPipeline(decoder, sink);
+        for (const n of [1, 2, 3]) pipeline.push(packet(n));
+        await settle();
+        pipeline.resetStream();
+        pipeline.push(packet(80));
+        pending.resolve();
+        await settle();
+        deepStrictEqual(attempted, [1, 2, 80]);
+        strictEqual(pipeline.stats.frames, 2);
+        strictEqual(pipeline._busy, false);
+        pipeline.close();
     });
 
     it('closes its decoder and sink and then ignores packets', async () => {

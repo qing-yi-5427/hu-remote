@@ -931,6 +931,7 @@ export class HpSession {
         this._answer = answer;
         this._acceptedVideoCodecs = this._videoCodecs;
         assembler.traceStripes = !!sink.stripeTrace;
+        assembler.avcPrefix = sink.avcPrefix || 0;
         this._assembler = assembler;
         this._sink = sink;
         // The old sink is kept until the new picture shows; hold it where
@@ -996,6 +997,7 @@ export class HpSession {
             },
         });
         assembler.traceStripes = !!sink.stripeTrace;
+        assembler.avcPrefix = sink.avcPrefix || 0;
         this._assembler = assembler;
         this._sink = sink;
         this._log('answer: ' + answer.video.width + 'x' + answer.video.height +
@@ -1169,11 +1171,21 @@ export class HpSession {
 
     // ----- media out -----
 
+    // A watchdog can start recovery on the same tick as a rate report.
+    // Retire the old sender immediately, including writes already queued on
+    // its promise chain. Ordinary resizing keeps its active stream. During
+    // activation a staged picture can need an ACK before _endReoffer().
+    _feedbackActive(media) {
+        return !!media && this._ctx === media && (!this._reoffering || !this._recovering ||
+            this._secrets === this._pendingSecrets);
+    }
+
     // Packets on one channel are protected and sent strictly in order, so
     // the SRTCP index on the wire never goes backwards.
     _sendRtcp(channel, plain) {
         const media = this._ctx;
-        if (media?.native) {
+        if (!this._feedbackActive(media)) return;
+        if (media.native) {
             if (media.native !== this._nativeMedia || !this._wsOpen) return;
             try {
                 if (media.native.feedback(channel, plain)) this.stats.sent++;
@@ -1184,9 +1196,9 @@ export class HpSession {
         }
         const ctx = channel === CHANNEL_VIDEO ? media.videoOut : media.audioOut;
         this._sendChain[channel] = this._sendChain[channel].then(async () => {
-            if (this._ctx !== media || !this._ws || !this._wsOpen) return;
+            if (!this._feedbackActive(media) || !this._ws || !this._wsOpen) return;
             const packet = await ctx.protectRtcp(plain);
-            if (this._ctx !== media || !this._ws || !this._wsOpen) return;
+            if (!this._feedbackActive(media) || !this._ws || !this._wsOpen) return;
             const msg = new Uint8Array(packet.length + 1);
             msg[0] = channel;
             msg.set(packet, 1);
@@ -1284,7 +1296,10 @@ export class HpSession {
             resyncDrops:a?.skipped, waitingForIdr:s?.waitingForIdr, submitted:s?.submitted,
             decoded:s?.decoded, dropped:s?.dropped, commits:s?.commits,
         };
-        if (globalThis.window?.Hu) counters.referenceOnly = s?.referenceOnly;
+        if (globalThis.window?.Hu) {
+            counters.referenceOnly = s?.referenceOnly;
+            counters.burstReferenceOnly = s?.burstReferenceOnly;
+        }
         const interval = {ms:Math.round(now - this._sampleAt), buffered:this._assembler?.diag.buffered,
             backlog:this._sink?.backlog || 0, awaitingIdr:!!this._sink?.awaitingAvcIdr};
         for (const [key, total] of Object.entries(counters)) {

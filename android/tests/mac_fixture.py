@@ -104,6 +104,33 @@ def raw(x, y, w, h, rgb):
     return struct.pack(">HHHHi", x, y, w, h, 0) + (bytes(rgb) + b"\xff") * (w * h)
 
 
+def motion_tile(slot, grid):
+    """Single RAW tile. Nine disjoint regions also exercise the lazy backfill limit."""
+    cell = slot % 9 if grid else 4
+    x, y = 32 + (cell % 3) * 320, 4 + (cell // 3) * 200
+    # A 126-frame cycle visits all nine cells equally, including across the wrap.
+    cycle = 126 if grid else 120
+    half, third = cycle // 2, cycle // 3
+    return update(raw(x, y, 256, 192, (
+        80 + abs(half - slot) * 2, 60 + abs(half - ((slot + third) % cycle)) * 3,
+        60 + abs(half - ((slot + 2 * third) % cycle)) * 3)))
+
+
+def numbered_motion(index):
+    """One 256x192 RAW rectangle. The lower band inverts all 16 cells."""
+    bits = [1, 0] + [(index >> i) & 1 for i in range(7)] + [1, 0, 1, 0, 1, 0, 1]
+    rows = []
+    t = index * 3
+    for y in range(12):
+        if y in (1, 2, 3, 8, 9, 10):
+            row = b"".join((bytes([241 if bit ^ (y >= 8) else 16]) * 3 + b"\xff") * 16 for bit in bits)
+        else:
+            row = b"".join(bytes(((23*x+t) % 220 + 20, (55*y+t) % 200 + 40,
+                                  (23*x+3*y+t) % 190 + 50, 255)) * 16 for x in range(16))
+        rows.append(row * 16)
+    return update(struct.pack(">HHHHi", 352, 204, 256, 192, 0) + b"".join(rows))
+
+
 def picture():
     w, h = (v // 2 for v in SIZE)
     display = (struct.pack(">HHHHi4HIHHI", 0, 0, 0, 0, 1101, *SIZE, 1, 0, 1, *SIZE, 0)
@@ -440,35 +467,64 @@ class Session:
         elif tag == 34:
             self.transfer(message)
 
-    def motion(self, fps):
+    def motion(self, fps, numbered=False, timing=None, grid=False, echo_keys=False):
         """Animate a 256 x 192 region on the same desktop. No full-frame encoding."""
+        # A fresh anonymous run tag lets paired samplers reject restarts.
+        self.stats.update(motionId=os.urandom(8).hex(), motionRate=fps, motionNumbered=numbered,
+                          motionGrid=grid, motionKeyEcho=echo_keys)
         # Keep the regular four-quadrant image visible as a reference behind it.
-        frames = [update(raw(352, 204, 256, 192, (
-            80 + abs(60 - n) * 2, 60 + abs(60 - ((n + 40) % 120)) * 3,
-            60 + abs(60 - ((n + 80) % 120)) * 3))) for n in range(120)]
+        if numbered or echo_keys:
+            frames = [numbered_motion(n) for n in range(128)]
+        else:
+            frames = [motion_tile(n, grid) for n in range(126 if grid else 120)]
         start = time.perf_counter()
+        if timing is not None:
+            timing.update(fps=fps, startNs=round(start * 1e9), tape=[])
         count, slot, published = 0, 0, -1
+        previous, over25, over50, slow = None, 0, 0, 0
         while True:
             elapsed = time.perf_counter() - start
             if elapsed * fps >= slot:
                 # Skip late slots so that a blocked socket never creates a burst.
                 slot = int(elapsed * fps) + 1
-                self.send(frames[(slot - 1) % len(frames)])
+                measure = timing is not None and len(timing["tape"]) < 7200
+                # Echo the cumulative down count on the next regular update.
+                # Never transmit key identities or insert extra frames on input.
+                index = self.stats["keyDown"] if echo_keys else slot - 1
+                before_ns = time.perf_counter_ns()
+                self.send(frames[index % len(frames)])
+                # The nominal rate alone hides host timer jitter. These are
+                # send-completion intervals, not client presentation times.
+                sent = time.perf_counter()
+                # Includes fixture encoding and socket backpressure. A slow send
+                # consumes at least half the frame budget even if spacing recovers.
+                slow += (round(sent * 1e9) - before_ns) * 2 * fps >= 1_000_000_000
+                if measure:
+                    timing["tape"].append((slot - 1, before_ns, round(sent * 1e9)))
+                if previous is not None:
+                    over25 += sent - previous >= .025
+                    over50 += sent - previous > .050
+                previous = sent
                 count += 1
                 if int(elapsed) != published:
-                    self.stats.update(motionSent=count, motionSlots=slot, motionSeconds=round(elapsed, 4))
+                    self.stats.update(motionSent=count, motionSlots=slot, motionSeconds=round(elapsed, 4),
+                                      motionGe25ms=over25, motionOver50ms=over50, motionSlowSends=slow)
                     self.report()
                     published = int(elapsed)
-            elif self.data or select.select([self.client], [], [], slot / fps - elapsed)[0]:
+            elif self.data or select.select([self.client], [], [], 0 if os.name == "nt" else slot / fps - elapsed)[0]:
                 self.dispatch(client_message(self.read))
+            elif os.name == "nt":
+                # A Windows socket timeout can overshoot an entire refresh.
+                # Keep servicing input, but let Python's sleep timer pace output.
+                time.sleep(min(.002, slot / fps - elapsed))
 
-    def run(self, motion_fps=0):
+    def run(self, motion_fps=0, motion_numbered=False, timing=None, grid=False, echo_keys=False):
         try:
             self.login()
             self.frame()
             self.report()
             if motion_fps:
-                self.motion(motion_fps)
+                self.motion(motion_fps, motion_numbered, timing, grid, echo_keys)
             while True:
                 self.dispatch(client_message(self.read))
                 self.report()
@@ -483,7 +539,8 @@ class Session:
             self.report()
 
 
-def serve(report_path, once, ephemeral=False, motion_fps=0):
+def serve(report_path, once, ephemeral=False, motion_fps=0, motion_numbered=False, timing_path=None,
+          grid=False, echo_keys=False):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     result = dict(loopbackOnly=True, size=SIZE, colors=COLORS, sessions=[])
 
@@ -514,21 +571,51 @@ def serve(report_path, once, ephemeral=False, motion_fps=0):
                 session = Session(client, key, publish)
                 result["sessions"].append(session.stats)
                 publish()
-                session.run(motion_fps)
+                timing = {} if timing_path else None
+                session.run(motion_fps, motion_numbered, timing, grid, echo_keys)
+                if timing:
+                    # Keep disk I/O out of individual sends. Never include peer metadata.
+                    with timing_path.open("x", encoding="utf-8") as stream:
+                        json.dump(timing, stream)
                 print(json.dumps(session.stats), flush=True)
             if once:
                 return
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--ephemeral", action="store_true", help="Choose a free loopback port for self-tests.")
-    parser.add_argument("--motion-fps", type=int, choices=(0, 30, 60), default=0,
+    parser.add_argument("--motion-fps", type=int, choices=(0, 30, 59, 60), default=0,
                         help="Continuously update a 256x192 region of the standard desktop.")
+    parser.add_argument("--motion-numbered", action="store_true",
+                        help="Encode the scheduled slot modulo 128 in complementary bands.")
+    parser.add_argument("--motion-key-echo", action="store_true",
+                        help="Show the key-down count modulo 128 on each scheduled update.")
+    parser.add_argument("--motion-grid", action="store_true",
+                        help="Cycle one 256x192 tile over nine non-overlapping regions.")
+    parser.add_argument("--motion-timing", type=Path,
+                        help="Record up to 7200 send intervals in a new JSON file on disconnect.")
     args = parser.parse_args()
+    if args.motion_key_echo and (not args.motion_fps or args.motion_numbered or args.motion_grid or args.motion_timing):
+        parser.error("--motion-key-echo needs --motion-fps and cannot be combined with other motion modes")
+    if args.motion_grid and (args.motion_numbered or not args.motion_fps):
+        parser.error("--motion-grid needs --motion-fps and cannot be combined with --motion-numbered")
+    if args.motion_numbered and not args.motion_fps:
+        parser.error("--motion-numbered needs --motion-fps 30, 59 or 60")
+    if args.motion_timing:
+        if not args.once or not args.motion_numbered:
+            parser.error("--motion-timing requires --once and --motion-numbered")
+        if args.motion_timing.exists() or (args.report and args.report.resolve() == args.motion_timing.resolve()):
+            parser.error("--motion-timing requires a new path separate from --report")
+        args.motion_timing.parent.mkdir(parents=True, exist_ok=True)
     try:
-        serve(args.report, args.once, args.ephemeral, args.motion_fps)
+        serve(args.report, args.once, args.ephemeral, args.motion_fps, args.motion_numbered,
+              args.motion_timing, args.motion_grid, args.motion_key_echo)
     except KeyboardInterrupt:
         pass
+
+
+if __name__ == "__main__":
+    main()

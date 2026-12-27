@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { setImmediate, setTimeout } from 'node:timers/promises';
 import { installInput, textCursor } from '../viewer/input.js';
 
@@ -21,7 +22,12 @@ function fixture(hooks = {}, {width = screenWidth, height = screenHeight} = {}) 
             };
         },
     });
-    globalThis.MutationObserver = class { observe(){} disconnect(){} };
+    const watched = new Map();
+    globalThis.MutationObserver = class {
+        constructor(callback) { this.callback = callback; }
+        observe(target, options) { watched.set(target, {callback:this.callback, ...options}); }
+        disconnect() { watched.clear(); }
+    };
     globalThis.Path2D = class { constructor(path) { paths.push(path); } };
     const screen = {scrollLeft:0, scrollTop:0, style:{}};
     const display = {scale:.5};
@@ -29,7 +35,7 @@ function fixture(hooks = {}, {width = screenWidth, height = screenHeight} = {}) 
         style:{},
         getBoundingClientRect() {
             const offset = Number.parseInt(screen.style.transform?.slice('translateY('.length)) || 0;
-            const w = width * 2 * display.scale, h = height * 2 * display.scale;
+            const w = rfb._fbWidth * display.scale, h = rfb._fbHeight * display.scale;
             return {width:w, height:h, left:Math.max(0,(screenWidth-w)/2)-screen.scrollLeft,
                 top:Math.max(0,(screenHeight-h)/2)-screen.scrollTop+offset};
         },
@@ -37,18 +43,26 @@ function fixture(hooks = {}, {width = screenWidth, height = screenHeight} = {}) 
     const rfb = Object.assign(new EventTarget(), {
         _rfbAppleARD:true, _ardEncryptionEnabled:true, _ardVirtualMediaPending:false,
         _rfbConnectionState:'connected', _canvas:canvas, _screen:screen, _display:display,
+        _fbWidth:width*2, _fbHeight:height*2,
         _ardCurrentCursorId:0, viewOnly:false,
         sendKey(sym, code, down) { keys.push(down ? sym : -sym); },
         _handleMouseMove(x,y) { moves.push([x,y]); },
         _handleMouseButton(x,y,b) { buttons.push([x,y,b]); },
         _handleWheel({clientX,clientY,deltaX,deltaY}) { wheels.push([clientX,clientY,deltaX,deltaY]); },
     });
-    Object.defineProperty(rfb, 'scaleViewport', {set(v) {display.scale = v ? .5 : 1;}});
+    Object.defineProperty(rfb, 'scaleViewport', {set(v) {
+        display.scale = v ? Math.min(screenWidth / rfb._fbWidth, screenHeight / rfb._fbHeight) : 1;
+    }});
     const UI = {connected:true, rfb};
-    installInput(UI, hooks);
+    const refreshCursor = installInput(UI, hooks);
+    const mutate = attributeName => {
+        const entry = watched.get(canvas);
+        if (entry?.attributeFilter.includes(attributeName)) entry.callback([{target:canvas, attributeName}]);
+    };
     const input = window.huInput;
     input('start');
-    return {input, keys, moves, buttons, wheels, keyboard, UI, rfb, screen, canvas, display, paths, cursor};
+    return {input, keys, moves, buttons, wheels, keyboard, UI, rfb, screen, canvas, display, paths, cursor,
+        refreshCursor, mutate, watched};
 }
 
 test('raw signed keysyms bypass desktop remapping and release in reverse order', () => {
@@ -227,6 +241,24 @@ test('local overlay uses each predefined ARD cursor and preserves resize and han
     assert.equal(cursor.hidden,true);
 });
 
+test('observe mode immediately hides a stationary local cursor until control returns', () => {
+    const {input, rfb, cursor, moves, refreshCursor, mutate} = fixture();
+    input('move',.75,.25,false);
+    assert.equal(cursor.hidden,false);
+    input('release');
+    rfb.viewOnly = true;
+    refreshCursor();
+    assert.equal(cursor.hidden,true);
+    rfb._ardCurrentCursorId = 1;
+    mutate('style');
+    assert.equal(cursor.hidden,true);
+    rfb.viewOnly = false;
+    refreshCursor();
+    assert.equal(cursor.hidden,false);
+    assert.equal(cursor.style.transform,'translate3d(738px,138px,0)');
+    assert.deepEqual(moves,[[750,150]]);
+});
+
 test('zoom holds the pinch focal point, clamps to 6× and resets on rotation', () => {
     const {input, display, screen, moves} = fixture();
     let updates = 0;
@@ -262,6 +294,94 @@ test('captured pad zoom follows the current Mac cursor and ignores invalid scale
     assert.equal(screen.scrollLeft,0);
     assert.equal(screen.scrollTop,0);
     assert.deepEqual(keys,[]);
+});
+
+for (const timing of ['before','after']) {
+    test('standard display change resets pinch only on real resize, display info ' + timing + ' resize', async () => {
+        const {input, rfb, display, screen, moves} = fixture();
+        input('move',.75,.25,false);
+        input('zoomAtPointer',3);
+        const announce = () => rfb.dispatchEvent(new Event('arddisplayinfo'));
+        announce();
+        if (timing === 'before') {
+            // The legacy handler calls _resize even for the same dimensions.
+            display.scale = 1;
+            screen.scrollLeft = 1000; // browser clamps to the temporarily narrower canvas
+        }
+        await Promise.resolve();
+        assert.equal(display.scale,1.5);
+        assert.equal(screen.scrollLeft,1500);
+        assert.equal(screen.scrollTop,300);
+
+        // DisplayInfo emits before _resize, DisplayInfo2 afterwards. With
+        // scaleViewport off, noVNC sets scale to 1 on a server resize.
+        if (timing === 'before') announce();
+        rfb._fbWidth = 4000;
+        rfb._fbHeight = 1600;
+        display.scale = 1;
+        if (timing === 'after') announce();
+        await Promise.resolve();
+        assert.equal(display.scale,.25);
+        assert.equal(screen.scrollLeft,0);
+        assert.equal(screen.scrollTop,0);
+        input('zoomAtPointer',2);
+        assert.equal(display.scale,.5);
+        assert.equal(screen.scrollLeft,750);
+        assert.equal(screen.scrollTop,0);
+        input('move',.75,1/3,false);
+        assert.deepEqual(moves.at(-1),[1500,200]);
+        announce();
+        await Promise.resolve();
+        assert.equal(display.scale,.5);
+    });
+}
+
+test('DesktopSize without ARD display info resets real changes and retains the pointer hotspot', () => {
+    const {input, rfb, display, screen, moves, cursor, watched, mutate} = fixture();
+    input('move',.75,.25,false);
+    input('zoomAtPointer',3);
+    mutate('width'); // same framebuffer, no reset
+    assert.equal(display.scale,1.5);
+    assert.equal(screen.scrollLeft,1500);
+    // Standard -223 changes the canvas before forcing scale=1 on an unscaled viewport.
+    rfb._fbWidth = 4000;
+    rfb._fbHeight = 1600;
+    display.scale = 1;
+    mutate('height');
+    assert.equal(display.scale,.25);
+    assert.equal(screen.scrollLeft,0);
+    assert.equal(screen.scrollTop,0);
+    assert.equal(cursor.style.transform,'translate3d(748px,198px,0)');
+    input('zoomAtPointer',2);
+    assert.equal(display.scale,.5);
+    assert.equal(screen.scrollLeft,750);
+    assert.deepEqual(moves,[[750,150]]);
+    rfb.dispatchEvent(new Event('disconnect'));
+    assert.equal(watched.size,0);
+});
+
+test('display info waits for HP presentation and never resizes after disconnect', async () => {
+    const {input, rfb, display, screen, mutate} = fixture();
+    input('zoomAtPointer',3);
+    rfb._ardHp = {};
+    rfb._fbWidth = 4000;
+    mutate('width');
+    rfb.dispatchEvent(new Event('arddisplayinfo'));
+    await Promise.resolve();
+    assert.equal(display.scale,1.5);
+    rfb.dispatchEvent(new Event('ardhpresized'));
+    assert.equal(display.scale,.25);
+    assert.equal(screen.scrollLeft,0);
+    rfb._ardHp = null;
+    input('zoomAtPointer',2);
+    rfb._fbHeight = 3200;
+    rfb.dispatchEvent(new Event('arddisplayinfo'));
+    rfb.dispatchEvent(new Event('disconnect'));
+    await Promise.resolve();
+    assert.equal(display.scale,.5);
+    for (const event of ['arddisplayinfo','ardhpresized']) {
+        assert.equal(getEventListeners(rfb,event).length,0);
+    }
 });
 
 test('a short Mac desktop is centered in the space above the phone keyboard', () => {

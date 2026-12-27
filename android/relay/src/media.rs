@@ -21,13 +21,18 @@ use std::{
     io,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
 use tokio::net::UdpSocket;
 
+mod ingress;
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+mod kernel;
+#[cfg(test)]
+mod schedule_tests;
 #[cfg(test)]
 mod tests;
 
@@ -35,41 +40,114 @@ const PORTS: [u16; 2] = [5900, 5901];
 const BATCH_LIMIT: usize = 65_536; // NativeMedia.read() limit.
 const BURST: usize = 64;
 
+#[derive(Clone, Copy, Default)]
+struct BatchTiming {
+    total_us: u64,
+    feed_us: u64,
+    flush_us: u64,
+    channel: Option<usize>,
+    accepted: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Stats {
     packets: [AtomicU64; 2],
     inline_bytes: AtomicU64,
-    batches: AtomicU64,
+    batches: [AtomicU64; 2],
+    single_video_batches: AtomicU64,
     peak_batch: AtomicU64,
     batch_us: AtomicU64,
     flush_us: AtomicU64,
-    retries: AtomicU64,
+    slowest: Mutex<BatchTiming>,
+    burst_hits: [AtomicU64; 2],
+    ingress: Arc<ingress::Counters>,
     feedback_messages: AtomicU64,
     feedback_reports: AtomicU64,
-    rejected: AtomicU64,
+    rejected_by_channel: [AtomicU64; 2],
+    rejected_other_port: AtomicU64,
+    configurations: AtomicU64,
+    commits: AtomicU64,
     errors: AtomicU64,
 }
 
-pub(crate) async fn stats(State(s): State<Arc<Session>>) -> Response {
+impl Stats {
+    fn record_timing(&self, timing: BatchTiming) {
+        self.flush_us.fetch_max(timing.flush_us, Relaxed);
+        // The atomic is a quick filter. Publish the complete slowest turn
+        // together so a stats read cannot mix phases from different turns.
+        let current = self.batch_us.load(Relaxed);
+        if current != 0 && timing.total_us <= current {
+            return;
+        }
+        let mut peak = self.slowest.lock().unwrap_or_else(|e| e.into_inner());
+        if peak.channel.is_none() || timing.total_us > peak.total_us {
+            *peak = timing;
+            self.batch_us.store(timing.total_us, Relaxed);
+        }
+    }
+}
+
+pub(crate) async fn stats(
+    State(s): State<Arc<Session>>,
+    #[cfg(any(target_os = "android", target_os = "linux"))] uri: Uri,
+) -> Response {
     if s.target.identity.is_none() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let m = &s.stats;
-    axum::Json(serde_json::json!({
+    // Enable per-datagram clock reads only for sessions requesting diagnostics.
+    m.ingress.time_receives.store(true, Relaxed);
+    let [audio_blocked, video_blocked] = m
+        .ingress
+        .receive_gaps_blocked
+        .each_ref()
+        .map(|v| v.load(Relaxed));
+    let [audio_batches, video_batches] = m.batches.each_ref().map(|v| v.load(Relaxed));
+    let [audio_rejected, video_rejected] =
+        m.rejected_by_channel.each_ref().map(|v| v.load(Relaxed));
+    let peak = *m.slowest.lock().unwrap_or_else(|e| e.into_inner());
+    let report = serde_json::json!({
         "audioPackets": m.packets[0].load(Relaxed),
         "videoPackets": m.packets[1].load(Relaxed),
         "inlineBytes": m.inline_bytes.load(Relaxed),
-        "batches": m.batches.load(Relaxed),
+        "batches": audio_batches + video_batches,
+        "audioBatches": audio_batches,
+        "videoBatches": video_batches,
+        "singleVideoBatches": m.single_video_batches.load(Relaxed),
         "peakBatchPackets": m.peak_batch.load(Relaxed),
-        "peakBatchUs": m.batch_us.load(Relaxed),
+        "peakBatchUs": peak.total_us,
+        "peakBatchFeedUs": peak.feed_us,
+        "peakBatchFlushUs": peak.flush_us,
+        "peakBatchChannel": peak.channel,
+        "peakBatchAccepted": peak.accepted,
         "peakFlushUs": m.flush_us.load(Relaxed),
-        "receiveRetries": m.retries.load(Relaxed),
+        "audioBurstHits": m.burst_hits[0].load(Relaxed),
+        "videoBurstHits": m.burst_hits[1].load(Relaxed),
+        "audioQueuePeakBytes": m.ingress.peak_bytes[0].load(Relaxed),
+        "videoQueuePeakBytes": m.ingress.peak_bytes[1].load(Relaxed),
+        "receiveRetries": m.ingress.retries.load(Relaxed),
+        "audioReceiveGaps": m.ingress.receive_gaps[0].load(Relaxed),
+        "videoReceiveGaps": m.ingress.receive_gaps[1].load(Relaxed),
+        "audioReceiveGapPeakUs": m.ingress.receive_gap_peak_us[0].load(Relaxed),
+        "videoReceiveGapPeakUs": m.ingress.receive_gap_peak_us[1].load(Relaxed),
+        "audioReceiveGapsBlocked": audio_blocked,
+        "videoReceiveGapsBlocked": video_blocked,
         "feedbackMessages": m.feedback_messages.load(Relaxed),
         "feedbackReports": m.feedback_reports.load(Relaxed),
-        "rejected": m.rejected.load(Relaxed),
+        "rejected": audio_rejected + video_rejected,
+        "audioRejected": audio_rejected,
+        "videoRejected": video_rejected,
+        "rejectedOtherPort": m.rejected_other_port.load(Relaxed),
+        "configurations": m.configurations.load(Relaxed),
+        "commits": m.commits.load(Relaxed),
         "errors": m.errors.load(Relaxed),
-    }))
-    .into_response()
+    });
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let report = m
+        .ingress
+        .kernel
+        .report(report, uri.query() == Some("kernel=1"));
+    axum::Json(report).into_response()
 }
 
 fn with_port(mut addr: SocketAddr, port: u16) -> SocketAddr {
@@ -147,6 +225,8 @@ pub(crate) async fn upgrade(
     stream.prime(&udp).await;
     ws.on_upgrade(move |mut ws| async move {
         let _slot = slot;
+        // Drop the last binding before returning the session permit.
+        let udp = Arc::new(udp);
         let result = tokio::select! {
             biased;
             _ = route.changed() => return,
@@ -217,11 +297,15 @@ impl Stream {
         match bytes.first().copied() {
             Some(srtp::CONFIGURE) => {
                 let epoch = receiver.configure(&bytes).ok_or_else(invalid)?;
+                stats.configurations.fetch_add(1, Relaxed);
                 let mut ready = [srtp::READY, 0, 0, 0, 0];
                 ready[1..].copy_from_slice(&epoch.to_be_bytes());
                 Ok(Some(Message::Binary(Bytes::copy_from_slice(&ready))))
             }
-            Some(srtp::COMMIT) if receiver.commit(&bytes) => Ok(None),
+            Some(srtp::COMMIT) if receiver.commit(&bytes) => {
+                stats.commits.fetch_add(1, Relaxed);
+                Ok(None)
+            }
             Some(srtp::FEEDBACK | srtp::PICTURE_ACKS) => {
                 let records = srtp::feedback_records(&bytes).ok_or_else(invalid)?;
                 stats.feedback_messages.fetch_add(1, Relaxed);
@@ -240,25 +324,56 @@ impl Stream {
     }
 }
 
-fn take_batch(batch: &mut BytesMut, rejected: u32, stats: &Stats) -> Message {
+fn take_batch(
+    batch: &mut BytesMut,
+    rejected: u32,
+    channel: usize,
+    count: usize,
+    stats: &Stats,
+) -> Message {
     batch[1..5].copy_from_slice(&rejected.to_be_bytes());
     stats.inline_bytes.fetch_add(batch.len() as u64, Relaxed);
-    stats.batches.fetch_add(1, Relaxed);
+    stats.batches[channel].fetch_add(1, Relaxed);
+    if channel == 1 && count == 1 {
+        stats.single_video_batches.fetch_add(1, Relaxed);
+    }
     Message::Binary(batch.split().freeze())
+}
+
+async fn timed_feed(
+    socket: &mut WebSocket,
+    message: Message,
+    spent: &mut Duration,
+) -> io::Result<()> {
+    let start = Instant::now();
+    socket.feed(message).await.map_err(io::Error::other)?;
+    *spent += start.elapsed();
+    Ok(())
 }
 
 async fn pump(
     socket: &mut WebSocket,
-    udp: &[UdpSocket; 2],
+    udp: &Arc<[UdpSocket; 2]>,
     mut stream: Stream,
     stats: &Stats,
 ) -> io::Result<()> {
     let mut packet = vec![0u8; BATCH_LIMIT];
     let mut batch = BytesMut::with_capacity(BATCH_LIMIT);
-    let mut retries = [0; 2];
-    // Fair selection gives reports, audio and video a turn even under
-    // continuous input. The kernel's bounded socket queue provides backpressure.
+    // Socket reads keep running when WebView stalls a write. This single
+    // consumer still owns all control and ordered per-stream processing.
+    let mut ingress = ingress::Ingress::new(
+        Arc::clone(udp),
+        stream.remote.ip(),
+        Arc::clone(&stats.ingress),
+    );
+    let mut saturated = false;
     loop {
+        if saturated {
+            // A ready queue can keep this task running even without a write.
+            // Allow cancellation and the readers to run between full bursts.
+            tokio::task::yield_now().await;
+            saturated = false;
+        }
         let index = tokio::select! {
             control = socket.next() => {
                 match control {
@@ -273,59 +388,51 @@ async fn pump(
                 }
                 continue;
             },
-            ready = udp[0].readable() => { ready?; 0 },
-            ready = udp[1].readable() => { ready?; 1 },
+            ready = ingress.readable(0) => { ready?; 0 },
+            ready = ingress.readable(1) => { ready?; 1 },
         };
         let start = Instant::now();
+        let mut feed = Duration::ZERO;
         packet[0] = index as u8;
         let mut accepted = 0;
-        for _ in 0..BURST {
-            let (n, from) = match udp[index].try_recv_from(&mut packet[1..]) {
+        let mut records = 0;
+        for received in 0..BURST {
+            let (n, port) = match ingress.try_recv(index, &mut packet[1..]) {
                 Ok(result) => result,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err)
-                    if retries[index] < 3
-                        && matches!(
-                            err.kind(),
-                            io::ErrorKind::ConnectionRefused
-                                | io::ErrorKind::ConnectionReset
-                                | io::ErrorKind::Interrupted
-                        ) =>
-                {
-                    retries[index] += 1;
-                    stats.retries.fetch_add(1, Relaxed);
-                    break;
-                }
                 Err(err) => return Err(err),
             };
-            retries[index] = 0;
-            if n == 0 || from.ip() != stream.remote.ip() {
-                continue;
+            if received + 1 == BURST {
+                stats.burst_hits[index].fetch_add(1, Relaxed);
+                saturated = true;
             }
             let Some(receiver) = &mut stream.receiver else {
-                socket
-                    .feed(Message::Binary(Bytes::copy_from_slice(&packet[..n + 1])))
-                    .await
-                    .map_err(io::Error::other)?;
+                let message = Message::Binary(Bytes::copy_from_slice(&packet[..n + 1]));
+                timed_feed(socket, message, &mut feed).await?;
                 accepted += 1;
                 continue;
             };
             let Some((epoch, length)) = receiver.open(index as u8, &mut packet[1..=n]) else {
-                stats.rejected.fetch_add(1, Relaxed);
+                stats.rejected_by_channel[index].fetch_add(1, Relaxed);
+                // A sender port change is only a clue. Port numbers never
+                // leave the pump and don't affect validation or routing.
+                if port != stream.ports[index] {
+                    stats.rejected_other_port.fetch_add(1, Relaxed);
+                }
                 continue;
             };
             if !batch.is_empty() && batch.len() + 7 + length > BATCH_LIMIT {
-                socket
-                    .feed(take_batch(&mut batch, receiver.rejected(), stats))
-                    .await
-                    .map_err(io::Error::other)?;
+                let message = take_batch(&mut batch, receiver.rejected(), index, records, stats);
+                timed_feed(socket, message, &mut feed).await?;
             }
             if batch.is_empty() {
+                records = 0;
                 if !batch.try_reclaim(BATCH_LIMIT) {
                     batch = BytesMut::with_capacity(BATCH_LIMIT);
                 }
                 batch.extend_from_slice(&[srtp::BATCH, 0, 0, 0, 0]);
             }
+            records += 1;
             batch.extend_from_slice(&epoch.to_be_bytes());
             batch.extend_from_slice(&[index as u8]);
             batch.extend_from_slice(&(length as u16).to_be_bytes());
@@ -336,20 +443,20 @@ async fn pump(
             continue;
         }
         if let Some(receiver) = &stream.receiver {
-            socket
-                .feed(take_batch(&mut batch, receiver.rejected(), stats))
-                .await
-                .map_err(io::Error::other)?;
+            let message = take_batch(&mut batch, receiver.rejected(), index, records, stats);
+            timed_feed(socket, message, &mut feed).await?;
         }
         stats.peak_batch.fetch_max(accepted, Relaxed);
         stats.packets[index].fetch_add(accepted, Relaxed);
         let flush = Instant::now();
         socket.flush().await.map_err(io::Error::other)?;
-        stats
-            .flush_us
-            .fetch_max(flush.elapsed().as_micros() as u64, Relaxed);
-        stats
-            .batch_us
-            .fetch_max(start.elapsed().as_micros() as u64, Relaxed);
+        let end = Instant::now();
+        stats.record_timing(BatchTiming {
+            total_us: (end - start).as_micros() as u64,
+            feed_us: feed.as_micros() as u64,
+            flush_us: (end - flush).as_micros() as u64,
+            channel: Some(index),
+            accepted,
+        });
     }
 }

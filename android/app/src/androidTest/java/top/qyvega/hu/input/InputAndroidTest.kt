@@ -62,6 +62,54 @@ class InputAndroidTest {
                     checkKeyboard()
                 }
                 assertEquals("[65515,65289,-65289,-65515,65507,32,-32,-65507]", js("window.keys.splice(0)"))
+                for (layout in ModifierLayout.entries) {
+                    scenario.onActivity {
+                        view.inputOptions = InputOptions(modifierLayout = layout)
+                        for (code in listOf(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_META_LEFT,
+                            KeyEvent.KEYCODE_ALT_LEFT)) {
+                            assertTrue(view.handleRemoteKey(key(code)))
+                            assertTrue(view.handleRemoteKey(key(KeyEvent.KEYCODE_TAB)))
+                            assertTrue(view.handleRemoteKey(key(KeyEvent.KEYCODE_TAB, up = true)))
+                            assertTrue(view.handleRemoteKey(key(code, up = true)))
+                        }
+                    }
+                    val chords = layout.code.flatMap { target ->
+                        val sym = when (target) {
+                            'c' -> 0xffe3
+                            'm' -> 0xffeb
+                            'o' -> 0xffe9
+                            else -> error("Invalid modifier")
+                        }
+                        listOf(sym, 0xff09, -0xff09, -sym)
+                    }
+                    assertEquals(layout.code, chords.joinToString(",", "[", "]"), js("window.keys.splice(0)"))
+                }
+                scenario.onActivity {
+                    // A live layout change must release the *old* symbol, even without a key-up.
+                    view.inputOptions = InputOptions(modifierLayout = ModifierLayout.MCO)
+                    assertTrue(view.handleRemoteKey(key(KeyEvent.KEYCODE_CTRL_RIGHT)))
+                    view.inputOptions = InputOptions()
+                    assertTrue(view.handleRemoteKey(key(KeyEvent.KEYCODE_CTRL_RIGHT)))
+                    assertTrue(view.handleRemoteKey(key(KeyEvent.KEYCODE_CTRL_RIGHT, up = true)))
+                }
+                assertEquals("[65516,-65516,65508,-65508]", js("window.keys.splice(0)"))
+                scenario.onActivity {
+                    view.inputOptions = InputOptions(keyboardPointer = true, modifierLayout = ModifierLayout.MCO)
+                    checkTvKeyboardChord(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_DPAD_LEFT, 9999)
+                    checkTvKeyboardChord(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_ENTER, KeyCharacterMap.VIRTUAL_KEYBOARD)
+                }
+                assertEquals("[65507,65361,-65507,-65361,65515,65293,-65515,-65293]", js("window.keys.splice(0)"))
+                assertEquals("[]", js("window.buttons.splice(0)"))
+                scenario.onActivity {
+                    for (code in listOf(KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER)) {
+                        assertTrue(view.handleRemoteKey(key(code, source = InputDevice.SOURCE_DPAD)))
+                        assertTrue(view.handleRemoteKey(key(code, up = true, source = InputDevice.SOURCE_DPAD)))
+                    }
+                    view.inputOptions = InputOptions()
+                }
+                assertEquals("[]", js("window.keys.splice(0)"))
+                assertEquals("[1,0]", js("window.buttons.splice(0)"))
+                assertEquals("true", js("window.moves.splice(0).length > 0"))
                 scenario.onActivity { checkEditor() }
                 assertEquals(
                     listOf(0x1004e92,-0x1004e92,0x101f600,-0x101f600,65288,-65288,97,-97,
@@ -170,11 +218,19 @@ class InputAndroidTest {
     private fun capturing(activity: InputTestActivity): Boolean =
         WindowManager.LayoutParams::class.java.getMethod("hasKeyboardCapture").invoke(activity.window.attributes) == true
 
-    private fun key(code: Int, up: Boolean = false, soft: Boolean = false, meta: Int = 0): KeyEvent {
+    private fun key(code: Int, up: Boolean = false, soft: Boolean = false, meta: Int = 0,
+                    deviceId: Int = 9999, source: Int = InputDevice.SOURCE_KEYBOARD): KeyEvent {
         val time = SystemClock.uptimeMillis()
         return KeyEvent(time,time,if (up) KeyEvent.ACTION_UP else KeyEvent.ACTION_DOWN,code,0,meta,
-            if (soft) KeyCharacterMap.VIRTUAL_KEYBOARD else 9999,0,
-            if (soft) KeyEvent.FLAG_SOFT_KEYBOARD else 0,InputDevice.SOURCE_KEYBOARD)
+            if (soft) KeyCharacterMap.VIRTUAL_KEYBOARD else deviceId,0,
+            if (soft) KeyEvent.FLAG_SOFT_KEYBOARD else 0,source)
+    }
+
+    private fun checkTvKeyboardChord(modifier: Int, code: Int, deviceId: Int) {
+        assertTrue(view.handleRemoteKey(key(modifier, deviceId = deviceId)))
+        assertTrue(view.handleRemoteKey(key(code, deviceId = deviceId)))
+        assertTrue(view.handleRemoteKey(key(modifier, up = true, deviceId = deviceId)))
+        assertTrue(view.handleRemoteKey(key(code, up = true, deviceId = deviceId)))
     }
 
     private fun checkKeyboard() {

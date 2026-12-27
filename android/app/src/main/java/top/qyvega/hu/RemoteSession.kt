@@ -48,8 +48,19 @@ internal class RemoteSession(
     private var showStats: TextView?=null
     private val frame=FrameLayout(a).apply { setBackgroundColor(Color.BLACK) }
     private val screen=FrameLayout(a)
+    private val wifi=if (a.prefs.lowLatencyWifi) SessionWifi.forContext(a) else null
+    private var miniRequested=false
+    private fun syncWifi() = wifi?.sync(
+        connected=ready && !ended && a.session===this,
+        interactive=!miniRequested && a.canInteract && screen.hasWindowFocus(),
+        report=stats?.report
+    )
     private val focusListener=ViewTreeObserver.OnWindowFocusChangeListener { focused ->
-        if (focused && !ended) exchange.onFocus()
+        if (!focused) wifi?.pause()
+        else if (!ended) {
+            syncWifi()
+            exchange.onFocus()
+        }
     }
     private val loading=column().apply { gravity=Gravity.CENTER; glass(dark,26,.91f); pad(24) }
     private val label=text(t("正在连接"),17,ink,true).apply { gravity=Gravity.CENTER }
@@ -226,7 +237,7 @@ internal class RemoteSession(
                         label.text=t("正在重连")
                         handler.removeCallbacks(timeout)
                         handler.postDelayed(timeout,65000)
-                    }
+                    } else wifi?.pause()
                     handler.post {
                         if (ended || source!==viewer || retryTunnel()) return@post
                         if (value=="disconnected") fail(t(when {
@@ -242,6 +253,7 @@ internal class RemoteSession(
             "displays" -> displays=data.optJSONArray("items") ?: JSONArray()
             "stats" -> if (ready) {
                 stats=a.support.saveStats(data)
+                syncWifi()
                 showStats?.text=statsText()
             }
             "scriptError" -> if (!ready && !ended) label.text=t("正在检查查看器")
@@ -251,6 +263,7 @@ internal class RemoteSession(
 
     private fun suspendInput() {
         ready=false
+        wifi?.pause()
         updatePip()
         web?.remoteInput=false
         dock.show(false)
@@ -325,7 +338,7 @@ internal class RemoteSession(
                     tool("file","文件传输") { exchange.files() }
                 }
             }
-            tool(if (muted) "mute" else "audio","声音") { mute() }
+            tool(if (muted) "mute" else "audio",if (muted) "恢复声音" else "静音") { mute() }
             tool("more","更多") { menu() }
             tool("power","断开连接",color("FF958D")) { confirmEnd() }
         }
@@ -447,6 +460,8 @@ internal class RemoteSession(
             }
             if (!observing) {
                 option("cmd",t("快捷键")) { shortcuts() }
+                val settings = Settings(a)
+                option("keyboard",t("修饰键映射"),settings.modifierSummary()) { settings.modifierPicker() }
                 option("keyboard",t("软键盘")) { afterFocus { web?.toggleKeyboard() } }
                 option("mouse",t("锁定鼠标"),t("按 Esc 释放鼠标")) { afterFocus { web?.toggleCapture() } }
                 if (web?.systemShortcutsSuspended==true) option("keyboard",t("接管系统快捷键")) {
@@ -465,6 +480,10 @@ internal class RemoteSession(
             option("chart",t("会话诊断")) { diagnostics() }
             option("power",t("断开连接"),danger=true) { end() }
         }
+    }
+
+    fun audioInterrupted(source: Viewer) {
+        if (!ended && viewer===source && !muted) mute()
     }
 
     private fun mute() {
@@ -543,6 +562,8 @@ internal class RemoteSession(
         if (!runCatching { a.enterPictureInPictureMode(pipParams()) }.getOrDefault(false)) mini(false)
     }
     fun mini(active: Boolean) {
+        miniRequested=active
+        syncWifi()
         command("mini",JSONObject().put("active",active))
         dock.show(!active && ready)
         if (active) {
@@ -562,6 +583,7 @@ internal class RemoteSession(
 
     fun resume() {
         handler.removeCallbacks(backgroundEnd)
+        syncWifi()
         web?.inputForeground=a.canInteract
         if (ready) {
             web?.requestFocus()
@@ -570,9 +592,13 @@ internal class RemoteSession(
         }
     }
 
-    fun pause() { web?.inputForeground=false }
+    fun pause() {
+        wifi?.pause()
+        web?.inputForeground=false
+    }
 
     fun background() {
+        wifi?.pause()
         if (a.isInPictureInPictureMode) return
         val minutes=a.prefs.value("timeout","10").toIntOrNull() ?: 10
         if (minutes<0) { end(); return }
@@ -601,6 +627,7 @@ internal class RemoteSession(
     fun end(returnHome: Boolean = true) {
         if (ended) return
         ended=true
+        wifi?.close()
         ready=false
         updatePip()
         handler.removeCallbacksAndMessages(null)

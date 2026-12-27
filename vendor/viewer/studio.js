@@ -168,6 +168,8 @@ import { FIXED_WINDOW_DEFAULT, fixedWindowCss, parseFixedWindow } from './ard/st
         params.set('deskClipboardToMac',q.get('clipboardToMac')==='0'?'0':'1');
         params.set('deskClipboardToWindows',q.get('clipboardToWindows')==='0'?'0':'1');
         params.set('deskCtrlCommand',q.get('ctrlCommand')==='0'?'0':'1');
+        const modifierLayout = q.get('modifierLayout');
+        if (modifierLayout) params.set('deskModifierLayout', modifierLayout);
         params.set('deskReconnect',q.get('reconnect')==='0'?'0':'1');
         const codec = q.get('codec');
         if (q.get('keepAwake') === '1' && ['virtual', 'highperf'].includes(params.get('ardSessionType'))) {

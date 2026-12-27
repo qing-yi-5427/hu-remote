@@ -130,7 +130,7 @@ function inSequenceOrder(parts) {
 
 // Join the ordered parts of a picture into Annex B. Returns null when the
 // fragments do not form whole NAL units.
-function assemble(parts, avc, nativeHevc) {
+function assemble(parts, avc, nativeHevc, avcPrefix = 0) {
     const units = [];
     let open = null;            // fragmented unit being rebuilt: { type, chunks }
 
@@ -195,9 +195,10 @@ function assemble(parts, avc, nativeHevc) {
         randomAccess = vcl >= 17 && vcl <= 20;
     }
 
-    // Only the desktop HEVC bridge prefixes the private Annex B buffer
-    // with a float64 DON. Keep AVC whole for WebCodecs ownership transfer.
-    const data = nativeHevc && !avc ? new Uint8Array(new ArrayBuffer(size + 8), 8) : new Uint8Array(size);
+    // Native sinks may write their local header into this private allocation.
+    // Keep AVC whole for WebCodecs ownership transfer on all other routes.
+    const prefix = avc ? avcPrefix : nativeHevc ? 8 : 0;
+    const data = prefix ? new Uint8Array(new ArrayBuffer(size + prefix), prefix) : new Uint8Array(size);
     let o = 0;
     for (const chunks of units) {
         data[o + 3] = 1;                                // 00 00 00 01
@@ -222,6 +223,7 @@ export class VideoAssembler {
         this._preferAvcIdr = preferAvcIdr && stripes > 1;
         this._provisionalDon = null;
         this._nativeHevc = nativeHevc;
+        this.avcPrefix = 0; // Room for the native decoder header, set by the local sink.
         this._bytes = 0;
         this._params = new Map();       // stripe and extended RTP sequence → orphan avcC
         this._avcSeq = new Map();       // stripe → highest observed extended RTP sequence
@@ -396,7 +398,7 @@ export class VideoAssembler {
         pic.parts.set(seq, part);
         if (pic.parts.size < pic.count) return;
 
-        const built = assemble(inSequenceOrder(pic.parts), this.codec === 'h264', this._nativeHevc);
+        const built = assemble(inSequenceOrder(pic.parts), this.codec === 'h264', this._nativeHevc, this.avcPrefix);
         if (!built) {
             // Stays incomplete; emission stops at it like at a missing picture
             stats.malformed++;

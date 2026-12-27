@@ -1,4 +1,5 @@
 import { t } from '../locale/studio.js';
+import XtScancode from '../noVNC/core/input/xtscancodes.js';
 import { systemImages } from './studio-images.js';
 
 const maxCharacters = 1024 * 1024;
@@ -6,7 +7,31 @@ const copyWindowMs = 1800;
 const copyFallbackMs = 160;
 const encoded = new TextEncoder();
 
-export function installStudioText({ current, sync, ctrlCommand, notify, toMac = true, toWindows = true }) {
+const layouts = new Set(['cmo', 'com', 'mco', 'moc', 'ocm', 'omc']);
+const modifierKeys = { c:['Control', 0xffe3], m:['Meta', 0xffeb], o:['Alt', 0xffe9] };
+// Match RFB.sendKey: only the QEMU extension with an XT code sends the
+// physical position. A Dvorak KeyV, for example, normally sends 'k'.
+const clipboardCodes = {67:'KeyC', 99:'KeyC', 88:'KeyX', 120:'KeyX', 86:'KeyV', 118:'KeyV'};
+
+function keyboardMap(layout, ctrlCommand) {
+    // Keep Command on Ctrl when migrating a layout that assigned it twice.
+    if (layout === 'mmo') layout = 'mco';
+    if (layout === 'mom') layout = 'moc';
+    const roles = layouts.has(layout) ? layout : ctrlCommand === false ? 'cmo' : 'mco';
+    const map = new Map();
+    for (let i = 0; i < roles.length; i++) {
+        const [key, base] = modifierKeys[roles[i]];
+        for (const side of ['Left','Right']) {
+            map.set(['Control','Meta','Alt'][i] + side, {
+                code:key + side, keysym:base + Number(side === 'Right'), command:roles[i] === 'm',
+            });
+        }
+    }
+    return map;
+}
+
+export function installStudioText({ current, sync, ctrlCommand, modifierLayout, notify, toMac = true, toWindows = true }) {
+    const modifiers = keyboardMap(modifierLayout, ctrlCommand);
     let nextId = 0;
     let generation = 0;
     let polling = false;
@@ -233,6 +258,7 @@ export function installStudioText({ current, sync, ctrlCommand, notify, toMac = 
     window.addEventListener('pagehide', () => { clearInterval(pollHandle); invalidate(); cancel(); }, { once: true });
 
     function attach(rfb) {
+        let disconnected = false;
         if (attached) {
             resetSync();
             // Also exclude copies made during a slow reconnect handshake.
@@ -242,6 +268,8 @@ export function installStudioText({ current, sync, ctrlCommand, notify, toMac = 
         } else attached = true;
         window.dispatchEvent(new Event('perchdesk-text-session'));
         rfb.addEventListener('disconnect', () => {
+            disconnected = true;
+            if (rfb === current()) stopLocalTransfers();
             if (pendingCopy?.rfb === rfb) finishCopy();
             if (requested?.rfb === rfb) cancel();
         }, { once: true });
@@ -315,10 +343,12 @@ export function installStudioText({ current, sync, ctrlCommand, notify, toMac = 
         };
         const original = rfb._keyboard.onkeyevent;
         const held = new Set();
+        const mapped = new Map();
         const letters = new Map();
         let consumeCaps = false;
-        let pendingKeys, suppressV = false;
+        let pendingKeys, suppressedPaste = null;
         rfb._keyboard.onkeyevent = (keysym, code, down, ...locks) => {
+            if (disconnected) return;
             const mapsCaps = rfb._rfbAppleARD && !window.macdeskSettings?.capsLockPassthrough;
             const alreadyDown = held.has(code);
             if (down) held.add(code); else held.delete(code);
@@ -343,26 +373,37 @@ export function installStudioText({ current, sync, ctrlCommand, notify, toMac = 
                 letters.delete(code);
             }
             if (mapsCaps) locks[1] = null;
-            const mapsCtrl = ctrlCommand && rfb._rfbAppleARD;
-            const windowsCtrl = held.has('ControlLeft') || held.has('ControlRight');
-            const onlyCtrl = windowsCtrl && !held.has('AltLeft') && !held.has('AltRight') &&
-                !held.has('ShiftLeft') && !held.has('ShiftRight');
-            const clipboardChord = mapsCtrl && onlyCtrl && sync() && usable(rfb);
-            const paste = toMac && clipboardChord && down && code === 'KeyV';
-            const copy = toWindows && clipboardChord && down && !alreadyDown &&
-                (code === 'KeyC' || code === 'KeyX') && !rfb._ardVirtualMediaPending && document.hasFocus();
-            if (mapsCtrl && (code === 'ControlLeft' || code === 'ControlRight')) {
-                const left = code === 'ControlLeft';
-                keysym = left ? 0xffeb : 0xffec; // X11 Super, macOS Command
-                code = left ? 'MetaLeft' : 'MetaRight';
+            if (rfb._rfbAppleARD && modifiers.has(code)) {
+                // Remember the actual down target for noVNC's keyup and blur releases.
+                // AltGr arrives as ISO_Level3_Shift or Mode_switch, often on AltRight.
+                let target = mapped.get(code);
+                if (down) {
+                    if (alreadyDown || !usable(rfb) || rfb._ardVirtualMediaPending) return;
+                    target = keysym === 0xfe03 || keysym === 0xff7e ? {code, keysym} : modifiers.get(code);
+                    mapped.set(code, target);
+                } else {
+                    if (!target) return;
+                    mapped.delete(code);
+                }
+                ({keysym, code} = target);
             }
+            const shortcut = rfb._qemuExtKeyEventSupported && XtScancode[code] ? code : clipboardCodes[keysym];
+            const clipboardChord = down && (shortcut === 'KeyC' || shortcut === 'KeyX' || shortcut === 'KeyV') &&
+                mapped.size > 0 && held.size === mapped.size + 1 && [...mapped.values()].every(k => k.command) &&
+                sync() && usable(rfb) && !rfb._ardVirtualMediaPending && document.hasFocus();
+            const paste = toMac && clipboardChord && shortcut === 'KeyV';
+            const copy = toWindows && clipboardChord && !alreadyDown && shortcut !== 'KeyV';
             const epoch = generation;
             const forward = () => {
+                if (disconnected) return;
                 if (switchSource) {
                     if (epoch === generation) switchInputSource(rfb);
                     return;
                 }
-                if (code === 'KeyV' && !down && suppressV) { suppressV = false; return; }
+                if (suppressedPaste !== null && suppressedPaste === code) {
+                    suppressedPaste = null;
+                    if (!down) return;
+                }
                 if (rfb !== current() || rfb._rfbConnectionState !== 'connected') return;
                 original(keysym, code, down, ...locks);
                 if (copy && epoch === generation && !requested && usable(rfb) && sync()) beginCopy(rfb);
@@ -370,10 +411,13 @@ export function installStudioText({ current, sync, ctrlCommand, notify, toMac = 
             if (paste || pendingKeys) {
                 const before = pendingKeys || Promise.resolve();
                 const task = before.then(async () => {
+                    if (disconnected) return;
                     if (paste) {
                         const sent = epoch === generation && await sendLocal(true, rfb, true, true).catch(() => false);
-                        suppressV = !sent || epoch !== generation || !usable(rfb);
-                        if (suppressV) {
+                        if (disconnected) return;
+                        if (!sent || epoch !== generation || !usable(rfb)) {
+                            // Failed repeats still owe a release for a successful initial press.
+                            if (!alreadyDown) suppressedPaste = code;
                             if (usable(rfb)) notify(t('剪贴板同步未完成，已取消粘贴。请重试或暂停同步后粘贴 Mac 内容。'));
                             return;
                         }

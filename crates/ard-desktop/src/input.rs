@@ -1,72 +1,153 @@
 use std::collections::BTreeMap;
 
 use crate::clipboard::Clipboard;
+use crate::profiles::ModifierLayout;
 use ard_core::SessionControl;
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
+
+#[path = "clipboard_keys.rs"]
+mod clipboard_keys;
 
 pub const SHIFT: u32 = 0xffe1;
 pub const CONTROL: u32 = 0xffe3;
 pub const OPTION: u32 = 0xffe9;
 pub const COMMAND: u32 = 0xffeb;
 
+// Keep the actual remote state so a release never depends on a later layout.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+struct MacModifiers {
+    shift: bool,
+    control: bool,
+    command: bool,
+    option: bool,
+}
+
+impl MacModifiers {
+    fn mapped(layout: ModifierLayout, local: Modifiers) -> Self {
+        let mut held = Self {
+            shift: local.shift,
+            ..Self::default()
+        };
+        let physical = [local.ctrl, local.mac_cmd, local.alt];
+        for (down, key) in physical.into_iter().zip(layout.as_str().bytes()) {
+            match key {
+                b'c' => held.control = down,
+                b'm' => held.command = down,
+                b'o' => held.option = down,
+                _ => unreachable!("validated modifier layout"),
+            }
+        }
+        held
+    }
+
+    fn command_only(self) -> bool {
+        self.command && !self.shift && !self.control && !self.option
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Output<'a> {
+    Key(u32, bool),
+    Pointer(u16, u16, u8),
+    Scroll(u16, u16, i16, i16),
+    Text(&'a str),
+}
+
+impl Output<'_> {
+    fn send(self, control: &SessionControl) -> bool {
+        match self {
+            Self::Key(symbol, down) => control.key(symbol, down),
+            Self::Pointer(x, y, buttons) => control.pointer(x, y, buttons),
+            Self::Scroll(x, y, dx, dy) => control.scroll(x, y, dx, dy),
+            Self::Text(text) => control.type_text(text),
+        }
+        .is_ok()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClipboardAction {
+    BeforePaste,
+    AfterCopy,
+}
+
 #[derive(Default)]
 pub struct RemoteInput {
     pressed: BTreeMap<Key, u32>,
-    mods: Modifiers,
+    mods: MacModifiers,
+    hwnd: isize,
     buttons: u8,
     position: Option<(u16, u16)>,
     scroll: Vec2,
     captured: bool,
+    shortcuts: clipboard_keys::Capture,
     paste_pending_release: bool,
 }
 
 impl RemoteInput {
-    pub fn release(&mut self, control: &SessionControl, mac_shortcuts: bool) {
+    pub fn new(hwnd: isize) -> Self {
+        Self {
+            hwnd,
+            ..Self::default()
+        }
+    }
+
+    // egui-winit sets mac_cmd only on macOS. Query only the two Win keys,
+    // on this window's input queue, while it owns the foreground and capture.
+    pub fn win_held(&self) -> bool {
+        #[cfg(windows)]
+        if self.captured && self.hwnd != 0 {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LWIN, VK_RWIN};
+            use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+            // SAFETY: no pointers are dereferenced and both virtual keys are valid.
+            return unsafe {
+                GetForegroundWindow() as isize == self.hwnd
+                    && (GetKeyState(i32::from(VK_LWIN)) < 0 || GetKeyState(i32::from(VK_RWIN)) < 0)
+            };
+        }
+        false
+    }
+
+    pub fn release(&mut self, control: &SessionControl) {
+        self.release_with(&mut |event| event.send(control));
+    }
+
+    fn release_with(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
         for symbol in std::mem::take(&mut self.pressed).into_values() {
-            let _ = control.key(symbol, false);
+            send(Output::Key(symbol, false));
         }
         if self.buttons != 0 {
             self.buttons = 0;
             if let Some((x, y)) = self.position {
-                let _ = control.pointer(x, y, 0);
+                send(Output::Pointer(x, y, 0));
             }
         }
-        self.modifiers(control, Modifiers::NONE, mac_shortcuts);
+        self.modifiers(send, MacModifiers::default());
         self.captured = false;
+        self.shortcuts = clipboard_keys::Capture::default();
         self.paste_pending_release = false;
         self.scroll = Vec2::ZERO;
     }
 
-    fn modifiers(&mut self, control: &SessionControl, next: Modifiers, mac_shortcuts: bool) {
-        for (before, after, symbol) in [
+    fn modifiers(&mut self, send: &mut impl FnMut(Output<'_>) -> bool, next: MacModifiers) {
+        let keys = [
             (self.mods.shift, next.shift, SHIFT),
-            (
-                self.mods.ctrl,
-                next.ctrl,
-                if mac_shortcuts { COMMAND } else { CONTROL },
-            ),
-            (self.mods.alt, next.alt, OPTION),
-            (
-                self.mods.mac_cmd && !self.mods.ctrl,
-                next.mac_cmd && !next.ctrl,
-                COMMAND,
-            ),
-        ] {
-            if before != after {
-                let _ = control.key(symbol, after);
+            (self.mods.control, next.control, CONTROL),
+            (self.mods.command, next.command, COMMAND),
+            (self.mods.option, next.option, OPTION),
+        ];
+        for down in [false, true] {
+            for (before, after, symbol) in keys {
+                if before != after && after == down {
+                    send(Output::Key(symbol, after));
+                }
             }
         }
         self.mods = next;
     }
 
-    pub fn chord(
-        &mut self,
-        control: &SessionControl,
-        mac_shortcuts: bool,
-        modifiers: &[u32],
-        symbol: u32,
-    ) {
-        self.release(control, mac_shortcuts);
+    pub fn chord(&mut self, control: &SessionControl, modifiers: &[u32], symbol: u32) {
+        self.release(control);
         for &modifier in modifiers {
             let _ = control.key(modifier, true);
         }
@@ -85,41 +166,104 @@ impl RemoteInput {
         clipboard: &mut Clipboard,
     ) {
         if options.read_only || options.blocked {
-            self.release(control, options.mac_shortcuts);
+            self.release(control);
             return;
         }
+        let send = &mut |event: Output<'_>| event.send(control);
+        let shortcuts = self.shortcuts.drain();
+        let sync = &mut |action| match action {
+            ClipboardAction::BeforePaste => clipboard.paste(control),
+            ClipboardAction::AfterCopy => {
+                clipboard.copied_on_mac(ctx, control);
+                true
+            }
+        };
         let clipboard_frame = ctx.input(|input| {
             if !input.focused {
-                self.release(control, options.mac_shortcuts);
+                self.release(control);
                 return None;
             }
             // Native clipboard access and copy-triggered repaint must run outside
             // the Context lock. Leave the ordinary input burst borrowed.
             let state = (input.modifiers, input.pointer.hover_pos());
             let events = &input.raw.events;
-            if events
-                .iter()
-                .any(|event| matches!(event, Event::Copy | Event::Cut | Event::Paste(_)))
+            if options.sync_clipboard
+                && events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Copy
+                            | Event::Cut
+                            | Event::Paste(_)
+                            | Event::Key {
+                                key: Key::C | Key::V | Key::X,
+                                pressed: true,
+                                ..
+                            }
+                    )
+                })
             {
-                return Some((events.clone(), state));
+                // The application clipboard owns both sync directions. The
+                // text carried by egui's Paste is never typed or retained.
+                let owned: Vec<_> = events
+                    .iter()
+                    .map(|event| match event {
+                        Event::Paste(_) => Event::Paste(String::new()),
+                        _ => event.clone(),
+                    })
+                    .collect();
+                return Some((owned, state));
             }
-            self.process_events(ctx, (events, state), control, screen, options, clipboard);
+            self.process_events((events, state), shortcuts, screen, options, send, sync);
             None
         });
         if let Some((events, state)) = clipboard_frame {
-            self.process_events(ctx, (&events, state), control, screen, options, clipboard);
+            self.process_events((&events, state), shortcuts, screen, options, send, sync);
+        }
+    }
+
+    // An ordinary keydown owns its key until release. egui has already
+    // consumed the down event for clipboard shortcuts, so those use a tap.
+    fn press(
+        &mut self,
+        send: &mut impl FnMut(Output<'_>) -> bool,
+        sync: &mut impl FnMut(ClipboardAction) -> bool,
+        sync_clipboard: bool,
+        identity: Option<Key>,
+        symbol: u32,
+    ) {
+        let command = sync_clipboard && self.mods.command_only();
+        if command && symbol == u32::from(b'v') && !sync(ClipboardAction::BeforePaste) {
+            return;
+        }
+        if let Some(identity) = identity
+            && let Some(previous) = self.pressed.insert(identity, symbol)
+            && previous != symbol
+        {
+            send(Output::Key(previous, false));
+        }
+        let sent = send(Output::Key(symbol, true));
+        if identity.is_none() {
+            send(Output::Key(symbol, false));
+        }
+        if sent && command && (symbol == u32::from(b'c') || symbol == u32::from(b'x')) {
+            sync(ClipboardAction::AfterCopy);
         }
     }
 
     fn process_events(
         &mut self,
-        ctx: &egui::Context,
         (events, (current_mods, hover)): (&[Event], (Modifiers, Option<Pos2>)),
-        control: &SessionControl,
+        mut shortcuts: clipboard_keys::Frame,
         screen: &Screen,
         options: &InputOptions,
-        clipboard: &mut Clipboard,
+        send: &mut impl FnMut(Output<'_>) -> bool,
+        sync: &mut impl FnMut(ClipboardAction) -> bool,
     ) {
+        let mut win = self.win_held();
+        let mapped = |mut local: Modifiers, win| {
+            local.mac_cmd |= win;
+            MacModifiers::mapped(options.layout, local)
+        };
         let mut pointer_motion = None;
         let mut ignore_text = None;
         let mut pointer = None;
@@ -133,7 +277,7 @@ impl RemoteInput {
                 continue;
             }
             if let Some(position) = pointer_motion.take() {
-                self.set_pointer(control, position, false);
+                self.set_pointer(send, position, false);
             }
             match event {
                 Event::PointerButton {
@@ -151,15 +295,22 @@ impl RemoteInput {
                         PointerButton::Extra2 => 0,
                     };
                     if *pressed && screen.contains(*pos) {
-                        self.captured = true;
-                        self.modifiers(control, *modifiers, options.mac_shortcuts);
+                        if !self.captured {
+                            self.captured = true;
+                            shortcuts = clipboard_keys::Frame::default();
+                            self.shortcuts = clipboard_keys::Capture::start(self.hwnd);
+                            win = self.win_held();
+                        }
+                        self.modifiers(send, mapped(*modifiers, win));
                         self.buttons |= bit;
-                        self.set_pointer(control, screen.map(*pos), true);
+                        self.set_pointer(send, screen.map(*pos), true);
                     } else if !pressed && self.buttons & bit != 0 {
+                        self.modifiers(send, mapped(*modifiers, win));
                         self.buttons &= !bit;
-                        self.set_pointer(control, screen.map(*pos), true);
+                        self.set_pointer(send, screen.map(*pos), true);
                     } else if *pressed && !screen.contains(*pos) {
-                        self.release(control, options.mac_shortcuts);
+                        self.release_with(send);
+                        win = false;
                     }
                 }
                 Event::MouseWheel {
@@ -168,12 +319,15 @@ impl RemoteInput {
                     modifiers,
                 } => {
                     if let Some(pos) = pointer.or(hover).filter(|&pos| screen.contains(pos)) {
-                        self.modifiers(control, *modifiers, options.mac_shortcuts);
+                        self.modifiers(send, mapped(*modifiers, win));
                         let (x, y) =
                             wheel_steps(&mut self.scroll, *unit, *delta, options.reverse_scroll);
                         if x != 0 || y != 0 {
                             let (px, py) = screen.map(pos);
-                            let _ = control.scroll(px, py, x, y);
+                            send(Output::Scroll(px, py, x, y));
+                        }
+                        if !self.captured {
+                            self.modifiers(send, MacModifiers::default());
                         }
                     }
                 }
@@ -184,13 +338,32 @@ impl RemoteInput {
                     modifiers,
                     ..
                 } if self.captured => {
-                    if (*key == Key::F11 || (*key == Key::F10 && options.fullscreen))
+                    if *pressed
+                        && (*key == Key::F11 || (*key == Key::F10 && options.fullscreen))
                         && modifiers.is_none()
+                        && !win
                     {
                         continue;
                     }
-                    self.modifiers(control, *modifiers, options.mac_shortcuts);
                     let identity = physical_key.unwrap_or(*key);
+                    // egui emits no Paste at all when Windows has no text.
+                    // An observed keyup still confirms this was a real chord,
+                    // even if Ctrl/Shift was released first. Never upload here.
+                    if !pressed
+                        && matches!(key, Key::V | Key::Insert)
+                        && !self.paste_pending_release
+                        && !self.pressed.contains_key(&identity)
+                        && let Some((original, local)) = shortcuts.take(Key::V)
+                        && original == *key
+                    {
+                        self.modifiers(send, mapped(local, false));
+                        if let Some(symbol) = keysym(original, local.shift) {
+                            self.press(send, sync, false, None, symbol);
+                        }
+                        self.modifiers(send, mapped(*modifiers, win));
+                        continue;
+                    }
+                    self.modifiers(send, mapped(*modifiers, win));
                     if *pressed {
                         let following_text = events.get(index + 1).and_then(|event| match event {
                             Event::Text(text) => Some(text.as_str()),
@@ -203,29 +376,40 @@ impl RemoteInput {
                                 _ => None,
                             }
                         });
-                        if single_symbol.is_some() {
+                        // Win/Alt can produce a Text event even when the Mac
+                        // receives a shortcut. Use its actual key, exactly once.
+                        let shortcut = if self.mods.command || self.mods.control {
+                            keysym(*key, modifiers.shift)
+                        } else {
+                            None
+                        };
+                        if single_symbol.is_some() || shortcut.is_some() && following_text.is_some()
+                        {
                             ignore_text = Some(index + 1);
                         }
-                        let symbol = match following_text {
+                        let symbol = shortcut.or_else(|| match following_text {
                             Some(_) => single_symbol.map(unicode),
                             None => keysym(*key, modifiers.shift),
-                        };
+                        });
                         if let Some(symbol) = symbol {
-                            if let Some(previous) = self
-                                .pressed
-                                .insert(identity, symbol)
-                                .filter(|&previous| previous != symbol)
-                            {
-                                let _ = control.key(previous, false);
+                            if *key == Key::V {
+                                self.paste_pending_release = true;
                             }
-                            let _ = control.key(symbol, true);
+                            let clipboard_key = matches!(key, Key::C | Key::V | Key::X);
+                            self.press(
+                                send,
+                                sync,
+                                options.sync_clipboard && clipboard_key,
+                                Some(identity),
+                                symbol,
+                            );
                         }
                     } else {
                         if let Some(symbol) = self.pressed.remove(&identity) {
-                            let _ = control.key(symbol, false);
+                            send(Output::Key(symbol, false));
                         } else if *key == Key::V && modifiers.ctrl && !self.paste_pending_release {
                             // The desktop integration omits Paste when Windows has no text.
-                            tap(control, u32::from(b'v'));
+                            self.press(send, sync, false, None, u32::from(b'v'));
                         }
                         if *key == Key::V {
                             self.paste_pending_release = false;
@@ -233,65 +417,73 @@ impl RemoteInput {
                     }
                 }
                 Event::Text(text) if self.captured && ignore_text != Some(index) => {
-                    let _ = control.type_text(text);
+                    send(Output::Text(text));
                 }
                 Event::Ime(egui::ImeEvent::Commit(text)) if self.captured => {
-                    let _ = control.type_text(text);
+                    send(Output::Text(text));
                 }
                 Event::Copy | Event::Cut | Event::Paste(_) if self.captured => {
-                    self.modifiers(control, current_mods, options.mac_shortcuts);
-                    let symbol = match event {
-                        Event::Copy => b'c',
-                        Event::Cut => b'x',
-                        _ => b'v',
+                    let letter = match event {
+                        Event::Copy => Key::C,
+                        Event::Cut => Key::X,
+                        _ => Key::V,
                     };
-                    if symbol == b'v' {
+                    let observed = shortcuts.take(letter);
+                    let original = observed.map_or(letter, |(key, _)| key);
+                    let after = match events.get(index + 1) {
+                        Some(Event::Key {
+                            key,
+                            pressed: false,
+                            modifiers,
+                            ..
+                        }) if *key == original => *modifiers,
+                        _ => current_mods,
+                    };
+                    // Keyup and frame-end modifiers can already lack Shift/Alt.
+                    // Keep the old copy fallback when no keydown was observed
+                    // (e.g. the click that enabled capture was in this frame).
+                    let local = observed.map_or(
+                        Modifiers {
+                            ctrl: true,
+                            ..after
+                        },
+                        |(_, mods)| mods,
+                    );
+                    self.modifiers(send, mapped(local, observed.is_none() && win));
+                    if original == Key::V {
                         self.paste_pending_release = true;
-                        if options.sync_clipboard
-                            && options.mac_shortcuts
-                            && !clipboard.paste(control)
-                        {
-                            continue;
-                        }
                     }
-                    let modifier = if options.mac_shortcuts {
-                        COMMAND
-                    } else {
-                        CONTROL
-                    };
-                    let temporary = !self.mods.ctrl;
-                    if temporary {
-                        let _ = control.key(modifier, true);
+                    if let Some(symbol) = keysym(original, local.shift) {
+                        let sync_chord =
+                            options.sync_clipboard && (observed.is_some() || letter != Key::V);
+                        self.press(send, sync, sync_chord, None, symbol);
                     }
-                    tap(control, u32::from(symbol));
-                    if temporary {
-                        let _ = control.key(modifier, false);
-                    }
-                    if symbol != b'v'
-                        && options.sync_clipboard
-                        && options.mac_shortcuts
-                        && !current_mods.alt
-                        && !current_mods.shift
-                    {
-                        clipboard.copied_on_mac(ctx, control);
-                    }
+                    self.modifiers(send, mapped(after, win));
                 }
-                Event::WindowFocused(false) => self.release(control, options.mac_shortcuts),
+                Event::WindowFocused(false) => {
+                    self.release_with(send);
+                    win = false;
+                }
                 _ => {}
             }
         }
         if let Some(position) = pointer_motion {
-            self.set_pointer(control, position, false);
+            self.set_pointer(send, position, false);
         }
         if self.captured && options.send_modifiers {
-            self.modifiers(control, current_mods, options.mac_shortcuts);
+            self.modifiers(send, mapped(current_mods, win));
         }
     }
 
-    fn set_pointer(&mut self, control: &SessionControl, position: (u16, u16), force: bool) {
+    fn set_pointer(
+        &mut self,
+        send: &mut impl FnMut(Output<'_>) -> bool,
+        position: (u16, u16),
+        force: bool,
+    ) {
         if force || self.position != Some(position) {
             self.position = Some(position);
-            let _ = control.pointer(position.0, position.1, self.buttons);
+            send(Output::Pointer(position.0, position.1, self.buttons));
         }
     }
 }
@@ -317,7 +509,7 @@ fn wheel_steps(
 pub struct InputOptions {
     pub read_only: bool,
     pub blocked: bool,
-    pub mac_shortcuts: bool,
+    pub layout: ModifierLayout,
     pub reverse_scroll: bool,
     pub sync_clipboard: bool,
     pub send_modifiers: bool,
@@ -508,6 +700,473 @@ fn keysym(key: Key, shift: bool) -> Option<u32> {
         _ => return None,
     };
     Some(ascii as u32)
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Sent {
+        Down(u32),
+        Up(u32),
+        Buttons(u8),
+        Wheel,
+        Paste,
+        Copied,
+    }
+    use Sent::*;
+
+    fn captured() -> RemoteInput {
+        RemoteInput {
+            captured: true,
+            ..RemoteInput::default()
+        }
+    }
+
+    fn key(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            modifiers,
+            repeat: false,
+        }
+    }
+
+    // No OS clipboard, live window or session. Exercise the actual event
+    // sequence, including when clipboard work precedes or follows a key.
+    fn frame(
+        input: &mut RemoteInput,
+        code: &str,
+        modifiers: Modifiers,
+        events: &[Event],
+        clipboard: Option<bool>,
+    ) -> Vec<Sent> {
+        let mut shortcuts = clipboard_keys::Frame::default();
+        for event in events {
+            let key = match event {
+                Event::Copy => Key::C,
+                Event::Cut => Key::X,
+                Event::Paste(_) => Key::V,
+                _ => continue,
+            };
+            shortcuts.push(key, modifiers | Modifiers::CTRL);
+        }
+        frame_with(input, code, modifiers, events, clipboard, shortcuts)
+    }
+
+    fn frame_with(
+        input: &mut RemoteInput,
+        code: &str,
+        modifiers: Modifiers,
+        events: &[Event],
+        clipboard: Option<bool>,
+        shortcuts: clipboard_keys::Frame,
+    ) -> Vec<Sent> {
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+        let mut pan = Vec2::ZERO;
+        let screen = Screen::place(canvas, [100, 100], 1.0, false, &mut pan).unwrap();
+        let options = InputOptions {
+            read_only: false,
+            blocked: false,
+            layout: ModifierLayout::from_code(code).unwrap(),
+            reverse_scroll: false,
+            sync_clipboard: clipboard.is_some(),
+            send_modifiers: true,
+            fullscreen: true,
+        };
+        let output = RefCell::new(Vec::new());
+        input.process_events(
+            (events, (modifiers, Some(canvas.center()))),
+            shortcuts,
+            &screen,
+            &options,
+            &mut |event| {
+                output.borrow_mut().push(match event {
+                    Output::Key(symbol, true) => Down(symbol),
+                    Output::Key(symbol, false) => Up(symbol),
+                    Output::Pointer(_, _, buttons) => Buttons(buttons),
+                    Output::Scroll(..) => Wheel,
+                    Output::Text(_) => panic!("shortcut text leaked"),
+                });
+                true
+            },
+            &mut |event| {
+                output.borrow_mut().push(match event {
+                    ClipboardAction::BeforePaste => Paste,
+                    ClipboardAction::AfterCopy => Copied,
+                });
+                clipboard.unwrap()
+            },
+        );
+        output.into_inner()
+    }
+
+    const META: Modifiers = Modifiers {
+        mac_cmd: true,
+        ..Modifiers::NONE
+    };
+    const PHYSICAL: [Modifiers; 3] = [Modifiers::CTRL, META, Modifiers::ALT];
+    const LAYOUTS: [(&str, [u32; 3]); 6] = [
+        ("cmo", [CONTROL, COMMAND, OPTION]),
+        ("com", [CONTROL, OPTION, COMMAND]),
+        ("mco", [COMMAND, CONTROL, OPTION]),
+        ("moc", [COMMAND, OPTION, CONTROL]),
+        ("ocm", [OPTION, CONTROL, COMMAND]),
+        ("omc", [OPTION, COMMAND, CONTROL]),
+    ];
+
+    #[test]
+    fn all_layouts_translate_ctrl_win_alt_and_release_the_actual_remote_key() {
+        for (code, targets) in LAYOUTS {
+            for (local, remote) in PHYSICAL.into_iter().zip(targets) {
+                let mut input = captured();
+                assert_eq!(frame(&mut input, code, local, &[], None), [Down(remote)]);
+                assert_eq!(
+                    frame(&mut input, "mco", Modifiers::NONE, &[], None),
+                    [Up(remote)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_modifier_pairs_press_and_release_independently() {
+        for (code, targets) in LAYOUTS {
+            for (i, a) in PHYSICAL.into_iter().enumerate() {
+                for (j, b) in PHYSICAL.into_iter().enumerate() {
+                    if i == j {
+                        continue;
+                    }
+                    let mut input = captured();
+                    let mut update = |mods| frame(&mut input, code, mods, &[], None);
+                    assert_eq!(update(a), [Down(targets[i])]);
+                    assert_eq!(update(a | b), [Down(targets[j])]);
+                    assert_eq!(update(b), [Up(targets[i])]);
+                    assert_eq!(update(Modifiers::NONE), [Up(targets[j])]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn egui_clipboard_events_restore_physical_ctrl_even_after_fast_release() {
+        for (code, [target, _, _]) in LAYOUTS {
+            for (event, letter, symbol) in [
+                (Event::Copy, Key::C, b'c'),
+                (Event::Cut, Key::X, b'x'),
+                (Event::Paste("local".into()), Key::V, b'v'),
+            ] {
+                let events = [event, key(letter, false, Modifiers::NONE)];
+                let actual = frame(&mut captured(), code, Modifiers::NONE, &events, Some(true));
+                let mut expected = vec![Down(target)];
+                if target == COMMAND && symbol == b'v' {
+                    expected.push(Paste);
+                }
+                expected.extend([Down(symbol.into()), Up(symbol.into())]);
+                if target == COMMAND && symbol != b'v' {
+                    expected.push(Copied);
+                }
+                expected.push(Up(target));
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_release_uses_clipboard_keydown_not_keyup_or_frame_end() {
+        for (event, letter, symbol) in [
+            (Event::Copy, Key::C, b'C'),
+            (Event::Cut, Key::X, b'X'),
+            (Event::Paste(String::new()), Key::V, b'V'),
+        ] {
+            let mut seen = clipboard_keys::Frame::default();
+            seen.push(letter, Modifiers::CTRL | Modifiers::SHIFT);
+            for released in [Modifiers::CTRL, Modifiers::NONE] {
+                let events = [event.clone(), key(letter, false, released)];
+                assert_eq!(
+                    frame_with(
+                        &mut captured(),
+                        "mco",
+                        Modifiers::NONE,
+                        &events,
+                        Some(true),
+                        seen
+                    ),
+                    [
+                        Down(SHIFT),
+                        Down(COMMAND),
+                        Down(symbol.into()),
+                        Up(symbol.into()),
+                        Up(SHIFT),
+                        Up(COMMAND)
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_pastes_in_one_frame_preserve_modifiers_and_only_plain_command_syncs() {
+        let mut seen = clipboard_keys::Frame::default();
+        seen.push(Key::V, Modifiers::CTRL | META);
+        seen.push(Key::V, Modifiers::CTRL);
+        let events = [Event::Paste(String::new()), Event::Paste(String::new())];
+        let v = u32::from(b'v');
+        assert_eq!(
+            frame_with(
+                &mut captured(),
+                "mco",
+                Modifiers::NONE,
+                &events,
+                Some(true),
+                seen
+            ),
+            [
+                Down(CONTROL),
+                Down(COMMAND),
+                Down(v),
+                Up(v),
+                Up(CONTROL),
+                Up(COMMAND),
+                Down(COMMAND),
+                Paste,
+                Down(v),
+                Up(v),
+                Up(COMMAND)
+            ]
+        );
+    }
+
+    #[test]
+    fn no_windows_text_still_sends_one_chord_after_fast_ctrl_release_without_sync() {
+        let mut seen = clipboard_keys::Frame::default();
+        seen.push(Key::V, Modifiers::CTRL);
+        let release = key(Key::V, false, Modifiers::NONE);
+        let mut input = captured();
+        assert_eq!(
+            frame_with(
+                &mut input,
+                "mco",
+                Modifiers::NONE,
+                std::slice::from_ref(&release),
+                Some(true),
+                seen
+            ),
+            [
+                Down(COMMAND),
+                Down(b'v'.into()),
+                Up(b'v'.into()),
+                Up(COMMAND)
+            ]
+        );
+        assert!(frame(&mut input, "mco", Modifiers::NONE, &[release], Some(true)).is_empty());
+    }
+
+    #[test]
+    fn insert_delete_preserve_their_keys_and_unmatched_copy_keeps_sync() {
+        let mut seen = clipboard_keys::Frame::default();
+        seen.push(Key::Insert, Modifiers::SHIFT);
+        seen.push(Key::Delete, Modifiers::SHIFT);
+        seen.push(Key::Insert, Modifiers::CTRL);
+        let events = [
+            Event::Paste(String::new()),
+            Event::Cut,
+            Event::Copy,
+            Event::Copy,
+        ];
+        assert_eq!(
+            frame_with(
+                &mut captured(),
+                "mco",
+                Modifiers::NONE,
+                &events,
+                Some(true),
+                seen
+            ),
+            [
+                Down(SHIFT),
+                Down(0xff63),
+                Up(0xff63),
+                Up(SHIFT),
+                Down(SHIFT),
+                Down(0xffff),
+                Up(0xffff),
+                Up(SHIFT),
+                Down(COMMAND),
+                Down(0xff63),
+                Up(0xff63),
+                Up(COMMAND),
+                Down(COMMAND),
+                Down(b'c'.into()),
+                Up(b'c'.into()),
+                Copied,
+                Up(COMMAND)
+            ]
+        );
+    }
+
+    #[test]
+    fn releasing_ctrl_just_after_copy_does_not_repress_the_remote_modifier() {
+        let events = [Event::Copy, key(Key::C, false, Modifiers::CTRL)];
+        for (code, [target, _, _]) in LAYOUTS {
+            let mut expected = vec![Down(target), Down(b'c'.into()), Up(b'c'.into())];
+            if target == COMMAND {
+                expected.push(Copied);
+            }
+            expected.push(Up(target));
+            assert_eq!(
+                frame(&mut captured(), code, Modifiers::NONE, &events, Some(true)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn command_on_alt_or_win_synchronizes_ordinary_key_events_without_echoing_text() {
+        for (code, local) in [
+            ("com", Modifiers::ALT),
+            ("ocm", Modifiers::ALT),
+            ("cmo", META),
+            ("omc", META),
+        ] {
+            for (letter, symbol) in [(Key::V, b'v'), (Key::C, b'c'), (Key::X, b'x')] {
+                let events = [
+                    key(letter, true, local),
+                    Event::Text("ç".into()),
+                    key(letter, false, local),
+                ];
+                let mut expected = vec![Down(COMMAND)];
+                if letter == Key::V {
+                    expected.push(Paste);
+                }
+                expected.push(Down(symbol.into()));
+                if letter != Key::V {
+                    expected.push(Copied);
+                }
+                expected.push(Up(symbol.into()));
+                assert_eq!(
+                    frame(&mut captured(), code, local, &events, Some(true)),
+                    expected
+                );
+                assert_eq!(
+                    frame(&mut captured(), code, local, &events, None),
+                    [Down(COMMAND), Down(symbol.into()), Up(symbol.into())]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_paste_without_sync_or_windows_text_still_sends_exactly_one_chord() {
+        let ctrl = Modifiers::CTRL;
+        let release = key(Key::V, false, ctrl);
+        let events = [Event::Paste("local".into()), release.clone()];
+        for (code, [target, _, _]) in LAYOUTS {
+            let expected = [Down(target), Down(b'v'.into()), Up(b'v'.into())];
+            assert_eq!(frame(&mut captured(), code, ctrl, &events, None), expected);
+            assert_eq!(
+                frame(
+                    &mut captured(),
+                    code,
+                    ctrl,
+                    std::slice::from_ref(&release),
+                    None
+                ),
+                expected
+            );
+        }
+        // A rejected clipboard write must not trigger the empty-clipboard
+        // fallback on keyup and paste stale content from the Mac.
+        assert_eq!(
+            frame(&mut captured(), "mco", ctrl, &events, Some(false)),
+            [Down(COMMAND), Paste]
+        );
+    }
+
+    #[test]
+    fn extra_remote_modifiers_never_request_clipboard_sync() {
+        let local = Modifiers::CTRL | Modifiers::ALT;
+        let events = [Event::Copy, Event::Paste("local".into())];
+        assert_eq!(
+            frame(&mut captured(), "mco", local, &events, Some(false)),
+            [
+                Down(COMMAND),
+                Down(OPTION),
+                Down(b'c'.into()),
+                Up(b'c'.into()),
+                Down(b'v'.into()),
+                Up(b'v'.into())
+            ]
+        );
+        let shifted = Modifiers::SHIFT | META;
+        let events = [key(Key::C, true, shifted), key(Key::C, false, shifted)];
+        assert_eq!(
+            frame(&mut captured(), "cmo", shifted, &events, Some(false)),
+            [
+                Down(SHIFT),
+                Down(COMMAND),
+                Down(b'C'.into()),
+                Up(b'C'.into())
+            ]
+        );
+    }
+
+    #[test]
+    fn pointer_wheel_and_focus_loss_share_the_mapped_keyboard_state() {
+        let local = META | Modifiers::ALT;
+        let mut input = RemoteInput::default();
+        let events = [
+            Event::PointerButton {
+                pos: egui::pos2(10.0, 10.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: local,
+            },
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                modifiers: local,
+            },
+            key(Key::A, true, local),
+            Event::WindowFocused(false),
+            Event::Copy,
+        ];
+        assert_eq!(
+            frame(&mut input, "ocm", local, &events, Some(true)),
+            [
+                Down(CONTROL),
+                Down(COMMAND),
+                Buttons(1),
+                Wheel,
+                Down(b'a'.into()),
+                Up(b'a'.into()),
+                Buttons(0),
+                Up(CONTROL),
+                Up(COMMAND)
+            ]
+        );
+        assert!(!input.captured);
+        assert_eq!(input.mods, MacModifiers::default());
+    }
+
+    #[test]
+    fn plain_toolbar_keys_stay_local_and_modified_keyup_survives_win_release() {
+        for function in [Key::F10, Key::F11] {
+            let mut input = captured();
+            let none = Modifiers::NONE;
+            let local = [key(function, true, none), key(function, false, none)];
+            assert!(frame(&mut input, "mco", none, &local, None).is_empty());
+            let modified = [key(function, true, META), key(function, false, none)];
+            let symbol = keysym(function, false).unwrap();
+            assert_eq!(
+                frame(&mut input, "mco", none, &modified, None),
+                [Down(CONTROL), Down(symbol), Up(CONTROL), Up(symbol)]
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import java.io.Closeable
+import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.ceil
@@ -34,11 +35,17 @@ import kotlin.math.floor
  * Install on the UI thread before loading the bundled viewer. Older WebViews
  * use WebCodecs and AudioWorklet without registering a native endpoint.
  */
-class AndroidMedia(private val web: WebView, origin: String) : Closeable {
+class AndroidMedia(
+    private val web: WebView,
+    origin: String,
+    private val audioInterrupted: () -> Unit,
+) : Closeable {
     private val layers = FrameLayout(web.context)
     private val main = Handler(Looper.getMainLooper())
     private val video = mutableMapOf<Int, VideoLayer>()
     private val audio = mutableMapOf<Int, RemoteAudio>()
+    private var desktop: RawSurface? = null
+    private var desktopId = 0
     private var generation = 0
     private var installed = false
 
@@ -74,13 +81,14 @@ class AndroidMedia(private val web: WebView, origin: String) : Closeable {
         val op = packet.int
         if (id <= 0) return
         val epoch = generation
-        val respond: (String) -> Unit = { message ->
+        fun respond(message: String) {
             main.post { replyIfCurrent(reply, epoch, "$id $message") }
         }
         try {
             when (op) {
                 1 -> {
                     require(packet.remaining() == 16 && id !in video && video.size < 2)
+                    closeDesktop()
                     val width = packet.int
                     val height = packet.int
                     val stripes = packet.int
@@ -90,7 +98,9 @@ class AndroidMedia(private val web: WebView, origin: String) : Closeable {
                     // The WebView's canvas gamut can be narrower than the
                     // Android window used for direct video presentation.
                     val wide = (web.context as? Activity)?.window?.isWideColorGamut == true
-                    video[id] = VideoLayer(layers, width, height, stripes, if (wide) flags or 1 else flags, respond)
+                    val replies = VideoReplies(id, { main.post(it) }) { replyIfCurrent(reply, epoch, it) }
+                    video[id] = VideoLayer(layers, width, height, stripes, if (wide) flags or 1 else flags,
+                        video.values.singleOrNull(), replies::post)
                 }
                 2 -> {
                     require(packet.remaining() > 8)
@@ -114,7 +124,7 @@ class AndroidMedia(private val web: WebView, origin: String) : Closeable {
                 7 -> video.remove(id)?.close()
                 8 -> {
                     require(audio.isEmpty())
-                    audio[id] = RemoteAudio(web.context.applicationContext, respond)
+                    audio[id] = RemoteAudio(web.context.applicationContext, ::respond, audioInterrupted)
                 }
                 9 -> if (packet.remaining() == 480 * 4) audio[id]?.pcm(data)
                 10 -> if (packet.remaining() == 4) audio[id]?.mute(packet.int != 0)
@@ -123,15 +133,42 @@ class AndroidMedia(private val web: WebView, origin: String) : Closeable {
                 13 -> if (packet.remaining() in 4..768 && packet.remaining() % 4 == 0) {
                     video[id]?.omit(IntArray(packet.remaining() / 4) { packet.int })
                 }
+                14 -> {
+                    // A standard desktop has one fixed, uncropped Surface below
+                    // the transparent WebView. Never share a plane with HP video.
+                    require(Build.VERSION.SDK_INT >= 34 && packet.remaining() == 24)
+                    require(desktop == null && video.isEmpty() && audio.isEmpty())
+                    desktop = RawSurface(layers, packet.int, packet.int, packet.int, packet.int,
+                        packet.int, packet.int, web) { message ->
+                        // Swap completion and failure both arrive on the UI thread.
+                        replyIfCurrent(reply, epoch, "$id $message")
+                    }
+                    desktopId = id
+                }
+                15 -> {
+                    require(id == desktopId && packet.remaining() > 20)
+                    val token = packet.int
+                    require(token == 1 || data.size <= 28 + 256 * 1024)
+                    desktop?.submit(token, packet.int, packet.int, packet.int, packet.int, data)
+                }
+                16 -> if (id == desktopId && !packet.hasRemaining()) closeDesktop()
             }
         } catch (_: RuntimeException) {
+            if (op in 14..16 && id == desktopId) closeDesktop()
             respond("5 1")
         }
+    }
+
+    private fun closeDesktop() {
+        desktop?.close()
+        desktop = null
+        desktopId = 0
     }
 
     /** Close the current channels before a document reload, retaining the origin rule. */
     fun reset() {
         generation++
+        closeDesktop()
         audio.values.forEach { it.close() }
         video.values.forEach { it.close() }
         audio.clear()
@@ -154,27 +191,49 @@ private class VideoLayer(
     private val height: Int,
     private val stripes: Int,
     flags: Int,
+    previousLayer: VideoLayer?,
     private val reply: (String) -> Unit,
 ) : TextureView.SurfaceTextureListener, SurfaceHolder.Callback, Closeable {
     private val frame = FrameLayout(parent.context)
     // Android 14 introduced attachment-based SurfaceView lifetime. Direct
     // H.264 can stay on a compositor plane while the app is backgrounded.
-    // Older Android versions and replacement streams use TextureView so
-    // visibility transitions cannot destroy a live decoder's Surface.
-    private val direct = Build.VERSION.SDK_INT >= 34 && stripes == 1 && parent.childCount == 0
+    // A same-size restart can keep direct output. Don't use overlapping
+    // surfaces for resizes, unconfirmed first pictures or multi-stripe video.
+    // Bit 3 requests the ordinary TextureView path after a replacement
+    // could not present its first frame on a second compositor plane.
+    private val replacing: WeakReference<VideoLayer>? = if (flags and 8 == 0 && stripes == 1 &&
+        previousLayer?.canReplace(width, height) == true) WeakReference(previousLayer) else null
+    private val direct = flags and 8 == 0 && Build.VERSION.SDK_INT >= 34 && stripes == 1 &&
+        (parent.childCount == 0 || replacing != null)
     private val texture: View = if (direct) SurfaceView(parent.context) else TextureView(parent.context)
     // A fully transparent view may not acquire a SurfaceTexture. Keep an
     // opaque cover until the encrypted virtual-display gate approves reveal.
     private val cover = View(parent.context)
-    private val decoder = AvcDecoder(width, height, stripes, flags, reply, if (direct) ::rendered else null)
+    private val decoder = AvcDecoder(width, height, stripes, flags, reply,
+        if (direct) ::rendered else null, replacing != null)
     private val measure = flags and 4 != 0
     private var updates = 0
+    private var refreshHz = 0f
     private var previous = 0L
     private val intervals = IntArray(120)
-    private var pendingPlace = 0
+    private val placement = VideoPlacement()
     private var closed = false
+    private var lost = false
+    private var presented = false
+
+    private fun canReplace(w: Int, h: Int): Boolean = direct && !closed && !lost && presented &&
+        width == w && height == h && frame.visibility == View.VISIBLE && cover.visibility == View.GONE
 
     init {
+        MediaLifetime.initialize({ close() }) { attach() }
+    }
+
+    private fun attach() {
+        // A second SurfaceView may show through the first one's window hole.
+        // Queue the pause before the surface can be attached. A paused codec
+        // still acknowledges commits but keeps the latest buffer off screen
+        // until the viewer authorizes a non-empty placement.
+        if (replacing != null) decoder.pause(true)
         frame.setBackgroundColor(Color.BLACK)
         if (texture is SurfaceView && Build.VERSION.SDK_INT >= 34) {
             texture.setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT)
@@ -211,12 +270,21 @@ private class VideoLayer(
         rendered(SystemClock.elapsedRealtimeNanos())
     }
 
+    private fun updateDisplayRate() {
+        val rate = texture.display?.refreshRate?.takeIf { it in 60f..240f } ?: 60f
+        if (rate == refreshHz) return
+        refreshHz = rate
+        decoder.visible(rate)
+    }
+
     private fun rendered(now: Long) {
-        if (closed || now <= previous) return
+        if (closed || lost || now <= previous) return
+        val resumed = previous != 0L && now - previous >= 500_000_000L
         if (previous != 0L) intervals[(updates - 1) % intervals.size] = ((now - previous) / 1000).coerceAtMost(10_000_000).toInt()
         previous = now
         ++updates
         if (updates == 1) reply("6 1 0 0")
+        if (presented && direct && (resumed || updates % 60 == 0)) updateDisplayRate()
         if (updates % 10 == 0) {
             val times = intervals.copyOf(minOf(updates - 1, intervals.size)).apply { sort() }
             val p95 = times[(times.size * 95 - 1) / 100]
@@ -226,7 +294,11 @@ private class VideoLayer(
             val detail = if (measure) buildString {
                 val end = updates - 1
                 for (i in maxOf(0, end - 10) until end) append(' ').append(intervals[i % intervals.size])
-            } else ""
+            } else {
+                // Reuse this bounded sample. No extra bridge messages or
+                // frame-by-frame logging on a normal connection.
+                " ${times.count { it > 50_000 }} ${times.size}"
+            }
             reply("6 $updates $p95 $hz$detail")
         }
         reveal()
@@ -238,8 +310,11 @@ private class VideoLayer(
     }
 
     private fun lostSurface() {
-        if (!closed) {
+        if (!closed && !lost) {
+            lost = true
+            MediaLifetime.surfaceLosses.incrementAndGet()
             decoder.close()
+            MediaLifetime.release { cancelPlacement() }
             reply("5 2")
         }
     }
@@ -251,8 +326,9 @@ private class VideoLayer(
     fun hold() = decoder.close()
 
     fun place(serial: Int, rect: IntArray?) {
-        pendingPlace = 0
+        if (closed || lost) return
         if (rect == null) {
+            cancelPlacement()
             cover.visibility = View.VISIBLE
             decoder.pause(true)
             reply("4 $serial 0")
@@ -273,26 +349,78 @@ private class VideoLayer(
             ceil((x + rect[6]) / sx).toInt().coerceAtMost(width),
             ceil((y + rect[7]) / sy).toInt().coerceAtMost(height),
         )
+        // Coalesce only after applying the latest coordinates. Continuous
+        // movement must not postpone the first decoder release indefinitely.
+        if (!placement.request(serial)) return
+        // A retiring layer can still receive its own viewport updates.
+        // Only a new, previously cancelled handoff may show itself here.
+        if (!presented && replacing != null) frame.visibility = View.VISIBLE
+        if (replacing != null && !presented && frame.isHardwareAccelerated) {
+            // Do not release a buffer at the unscaled default location.
+            frame.viewTreeObserver.registerFrameCommitCallback { commitPlace(serial) }
+            frame.invalidate()
+            return
+        }
+        commitPlace(serial)
+    }
+
+    private fun commitPlace(serial: Int) {
+        if (!placement.commit(serial)) return
         decoder.pause(false)
-        pendingPlace = serial
         reveal()
     }
 
     private fun reveal() {
-        val serial = pendingPlace
-        if (serial == 0 || updates == 0 || closed) return
-        pendingPlace = 0
-        if (parent.getChildAt(parent.childCount - 1) !== frame) frame.bringToFront()
+        val handoff = placement.beginReveal(updates > 0)
+        if (handoff == 0) return
+        if (!presented) {
+            replacing?.get()?.takeUnless { it.closed }?.frame?.visibility = View.INVISIBLE
+            if (parent.getChildAt(parent.childCount - 1) !== frame) frame.bringToFront()
+        }
         cover.visibility = View.GONE
+        if (!presented && replacing != null && frame.isHardwareAccelerated) {
+            // A codec callback does not commit the removal of the cover or
+            // the change of layer order. Keep the old layer until both have
+            // reached the window, before JS is allowed to dispose of it.
+            frame.viewTreeObserver.registerFrameCommitCallback { confirmVisible(handoff) }
+            frame.invalidate()
+        } else confirmVisible(handoff)
+    }
+
+    private fun confirmVisible(handoff: Int) {
+        val serial = placement.takeVisible(handoff)
+        if (serial == 0) return
+        if (!presented && direct) updateDisplayRate()
+        presented = true
         reply("4 $serial 1")
+    }
+
+    private fun restorePrevious() {
+        val old = replacing?.get()?.takeUnless { it.closed || it.lost } ?: return
+        // Its own cover may have been requested independently. Never lift it.
+        old.frame.visibility = View.VISIBLE
+        if (parent.getChildAt(parent.childCount - 1) !== old.frame) old.frame.bringToFront()
+    }
+
+    private fun cancelPlacement() {
+        val interrupted = placement.cancel()
+        if (!presented && replacing != null) {
+            cover.visibility = View.VISIBLE
+            frame.visibility = View.INVISIBLE
+        }
+        if (interrupted) restorePrevious()
     }
 
     override fun close() {
         if (closed) return
         closed = true
         hold()
-        if (texture is SurfaceView) texture.holder.removeCallback(this)
-        else (texture as TextureView).surfaceTextureListener = null
-        parent.removeView(frame)
+        MediaLifetime.release { cancelPlacement() }
+        MediaLifetime.release {
+            if (texture is SurfaceView) texture.holder.removeCallback(this)
+            else (texture as TextureView).surfaceTextureListener = null
+        }
+        MediaLifetime.release { parent.removeView(frame) }
+        if (presented) MediaLifetime.release { restorePrevious() }
     }
 }

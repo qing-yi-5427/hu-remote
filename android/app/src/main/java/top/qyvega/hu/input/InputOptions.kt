@@ -3,8 +3,7 @@ package top.qyvega.hu.input
 /** Physical modifiers keep Mac positions by default. Screen shortcuts always use Mac names. */
 data class InputOptions(
     val trackpad: Boolean = true,
-    val ctrlCommand: Boolean = false,
-    val swapAltMeta: Boolean = false,
+    val modifierLayout: ModifierLayout = ModifierLayout.DEFAULT,
     val capsLockPassthrough: Boolean = false,
     val translateKeys: Boolean = false,
     val reverseScroll: Boolean = false,

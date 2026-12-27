@@ -33,26 +33,49 @@ class MacKeyboardTest {
         assertEquals(listOf(0xffe2,81,-0xffe2,-81), events)
     }
 
-    @Test fun ctrlAliasAndCommandHoldTheSameModifierUntilBothAreUp() {
-        options = options.copy(ctrlCommand = true)
-        down(KEYCODE_CTRL_LEFT)
-        down(KEYCODE_META_LEFT)
-        up(KEYCODE_CTRL_LEFT)
-        keyboard.shortcut("Cmd+Tab")
-        up(KEYCODE_META_LEFT)
-        assertEquals(listOf(0xffeb, 0xff09, -0xff09, -0xffeb), events)
+    @Test fun migratedLayoutsKeepCtrlCopyAndReleaseAllThreeModifiersIndependently() {
+        for ((code, win, alt) in listOf(Triple("mmo", 0xffe3, 0xffe9), Triple("mom", 0xffe9, 0xffe3))) {
+            events.clear()
+            options = options.copy(modifierLayout = ModifierLayout.fromPreferences(code, false, false))
+            down(KEYCODE_CTRL_LEFT)
+            down(KEYCODE_C, META_CTRL_ON)
+            up(KEYCODE_C)
+            down(KEYCODE_META_LEFT)
+            down(KEYCODE_ALT_LEFT)
+            up(KEYCODE_CTRL_LEFT)
+            down(KEYCODE_TAB, META_META_ON or META_ALT_ON)
+            up(KEYCODE_TAB)
+            up(KEYCODE_META_LEFT)
+            up(KEYCODE_ALT_LEFT)
+            assertEquals(code, listOf(0xffeb,99,-99,win,alt,-0xffeb,0xff09,-0xff09,-win,-alt), events)
+            assertFalse(keyboard.hasModifiers())
+        }
     }
 
     @Test fun swappingAltAndMetaPreservesRightSideIdentity() {
-        options = options.copy(swapAltMeta = true)
+        options = options.copy(modifierLayout = ModifierLayout.COM)
         down(KEYCODE_ALT_RIGHT)
         down(KEYCODE_META_RIGHT)
         keyboard.release()
         assertEquals(listOf(0xffec, 0xffea, -0xffea, -0xffec), events)
     }
 
-    @Test fun standaloneCapsTogglesInputSourceIgnoringLocalLedAndCtrlAlias() {
-        options = options.copy(ctrlCommand = true)
+    @Test fun changingLayoutNeverReinterpretsHeldKeysOrMacShortcuts() {
+        options = options.copy(modifierLayout = ModifierLayout.MOC)
+        down(KEYCODE_ALT_RIGHT) // Right Control
+        keyboard.shortcut("Ctrl+Right")
+        options = options.copy(modifierLayout = ModifierLayout.OCM)
+        up(KEYCODE_ALT_RIGHT)
+        keyboard.toolbar("Cmd", true)
+        down(KEYCODE_ALT_LEFT) // Left Command, already latched on the shelf
+        keyboard.finishPointerChord()
+        keyboard.release()
+        assertFalse(up(KEYCODE_ALT_LEFT))
+        assertEquals(listOf(0xffe4,0xff53,-0xff53,-0xffe4,0xffeb,-0xffeb),events)
+    }
+
+    @Test fun standaloneCapsTogglesInputSourceIgnoringLocalLedAndCtrlRemapping() {
+        options = options.copy(modifierLayout = ModifierLayout.MCO)
         down(KEYCODE_CAPS_LOCK)
         keyboard.key(HardwareKey(KEYCODE_CAPS_LOCK,true,1,repeated = true), options)
         up(KEYCODE_CAPS_LOCK)
@@ -80,8 +103,8 @@ class MacKeyboardTest {
         assertEquals(listOf(0xffe5,-0xffe5,0xffe3,32,-32,-0xffe3), events)
     }
 
-    @Test fun charsetAndKanaSwitchOnceAndAlwaysUseControlSpaceRegardlessOfAliases() {
-        options = options.copy(ctrlCommand=true,swapAltMeta=true)
+    @Test fun charsetAndKanaSwitchOnceAndAlwaysUseControlSpaceRegardlessOfLayout() {
+        options = options.copy(modifierLayout = ModifierLayout.MOC)
         for (key in listOf(KEYCODE_SWITCH_CHARSET,KEYCODE_KANA,KEYCODE_EISU,KEYCODE_LANGUAGE_SWITCH)) {
             events.clear()
             assertTrue(down(key))
@@ -218,17 +241,17 @@ class MacKeyboardTest {
     }
 
     @Test fun pointerOnlyModifiersUseTheKeyboardProfileAndOnlySpanOneClick() {
-        options = options.copy(swapAltMeta=true,ctrlCommand=true)
+        options = options.copy(modifierLayout = ModifierLayout.MOC)
         keyboard.beginPointerChord(META_ALT_ON or META_SHIFT_RIGHT_ON,options)
         keyboard.beginPointerChord(META_CTRL_ON,options)
-        assertEquals(listOf(0xffeb,0xffe2),events)
+        assertEquals(listOf(0xffe3,0xffe2),events)
         keyboard.finishPointerChord()
         keyboard.finishPointerChord()
         keyboard.beginPointerChord(META_CTRL_ON or META_ALT_ON,options)
         keyboard.finishPointerChord()
         keyboard.beginPointerChord(META_CAPS_LOCK_ON,options)
         keyboard.finishPointerChord()
-        assertEquals(listOf(0xffeb,0xffe2,-0xffe2,-0xffeb,0xffeb,-0xffeb),events)
+        assertEquals(listOf(0xffe3,0xffe2,-0xffe2,-0xffe3,0xffeb,0xffe3,-0xffe3,-0xffeb),events)
     }
 
     @Test fun stalePointerMetaNeverOverridesHeldPhysicalKeysOrExplicitShelf() {
@@ -276,7 +299,7 @@ class MacKeyboardTest {
     }
 
     @Test fun shortcutsAreValidatedAndNamedMacModifiersIgnoreProfileMappings() {
-        options = options.copy(ctrlCommand = true, swapAltMeta = true)
+        options = options.copy(modifierLayout = ModifierLayout.MOC)
         for (label in InputOptions.defaultBindings + InputOptions.defaultShortcuts +
             listOf("⌘+⇧+4", "Ctrl+Opt+Left", "Cmd+Plus", "F24", "PageUp", "Keyboard")
         ) assertTrue(label, InputOptions.validShortcut(label))

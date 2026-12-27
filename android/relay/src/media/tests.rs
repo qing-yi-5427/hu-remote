@@ -85,8 +85,10 @@ async fn round_trip(test_addr: SocketAddr) {
     assert_eq!(&received[..n], &hex(REPORT));
     for i in [1, 0] {
         let dest = targets[i].local_addr().unwrap();
+        // Send video from the other socket on the same interface. The
+        // different port must neither bypass nor preempt validation.
         for sample in [FIRST, FIRST, NEXT] {
-            peer[i].send_to(&hex(sample), dest).await.unwrap();
+            peer[0].send_to(&hex(sample), dest).await.unwrap();
         }
         let mut seq = Vec::new();
         while seq.len() < 2 {
@@ -102,7 +104,22 @@ async fn round_trip(test_addr: SocketAddr) {
         assert_eq!(seq, [65534, 0]);
     }
     assert_eq!(stats.feedback_reports.load(Relaxed), 1);
-    assert_eq!(stats.rejected.load(Relaxed), 2);
+    assert_eq!(
+        stats
+            .rejected_by_channel
+            .each_ref()
+            .map(|n| n.load(Relaxed)),
+        [1, 1]
+    );
+    assert_eq!(stats.rejected_other_port.load(Relaxed), 1);
+    assert_eq!(stats.configurations.load(Relaxed), 1);
+    assert_eq!(stats.commits.load(Relaxed), 1);
+    let batches = stats.batches.each_ref().map(|v| v.load(Relaxed));
+    assert!(batches.iter().all(|n| (1..=2).contains(n)));
+    assert_eq!(
+        stats.single_video_batches.load(Relaxed),
+        if batches[1] == 1 { 0 } else { 2 }
+    );
     assert_eq!(stats.packets.each_ref().map(|n| n.load(Relaxed)), [2, 2]);
     client.close(None).await.unwrap();
     task.abort();

@@ -304,6 +304,7 @@ export class VideoSink {
         this._decoder = null;
         this._allowNativeAvc = allowNativeAvc && !window.Hu;
         this._androidAvc = !!window.Hu && !!AndroidAvc?.available(target);
+        this.avcPrefix = this._androidAvc ? AndroidAvc.packetPrefix : 0;
         this._requestAvcRefresh = requestAvcRefresh;
         this._allowAvcVideo = this._stripes === 1 && !!window.ipc && AvcVideoPresenter.isSupported();
         this._avcSlowDraws = 0;
@@ -363,6 +364,7 @@ export class VideoSink {
         this._requestWatch = () => {
             if (this._closed || this._watchId != null) return;
             clearTimeout(this._layoutCheck);
+            this._layoutCheck = null;
             this._watchId = requestAnimationFrame(this._watch);
         };
         this._watch = () => {
@@ -444,6 +446,7 @@ export class VideoSink {
     _watchGpuLayout() {
         const mark = () => {
             this._gpuLayoutDirty = true;
+            if (this._androidAvc) this._decoder?.resetRecovery?.();
             this._requestWatch();
             // A newly shown browser can still have its animation frames
             // throttled. Do not let that strand the first placement.
@@ -618,20 +621,35 @@ export class VideoSink {
                 this._confirmFullPicture(fullPicture);
             },
         } : undefined;
+        if (android && this._stripes === 1) {
+            gpu.recoveryPlacement = (source, don, first) => {
+                const ack = this.stats.nativeLayout?.acknowledgement;
+                if (this._decoder !== decoder || !this._gpuAvc || !this._fullShown || !this._painted ||
+                    !this._hasCompleteSurface() || this._holding || this._nativeRevealing ||
+                    this._gpuLayoutDirty || this._gpuTransitions?.size || document.hidden ||
+                    !ack?.visible || !ack.current || ack.count !== this._gpuPlacementId ||
+                    this._gpuPlacementKey === 'hidden' || source !== this._latestSource ||
+                    this._stripeOf.get(don) !== 0 || (this._minimumSource !== null && this._minimumSource > first) ||
+                    (this._catchUpSource !== null && this._catchUpSource !== first)) return null;
+                return ack.count;
+            };
+        }
         const output = frame => {
             if (this._decoder === decoder) this._paint(frame);
             else frame.close();
         };
-        const referenceOnly = timestamp => {
+        const referenceOnly = (timestamp, burst) => {
             if (this._decoder !== decoder) return;
             this._sourceOf.delete(timestamp);
             this._stripeOf.delete(timestamp);
             this.stats.decoded++;
             this.stats.referenceOnly = (this.stats.referenceOnly || 0) + 1;
+            if (android && burst === true) this.stats.burstReferenceOnly = (this.stats.burstReferenceOnly || 0) + 1;
             this._flushCaptures();
         };
-        const decoder = android ? new Decoder(output, gpu, this._target, this.stats, (reason, transient) => {
+        const decoder = android ? new Decoder(output, gpu, this._target, this.stats, (reason, transient, surfaceLost) => {
             if (this._decoder !== decoder) return;
+            if (surfaceLost && this._retryAndroidTexture(reason)) return;
             if (transient && this._fullShown) this._decoderFailed(reason, 'gpu-pressure');
             else this._nativePresentationFailed(reason);
         }, referenceOnly) : new Decoder(output, timestamp => {
@@ -682,11 +700,21 @@ export class VideoSink {
         }
     }
 
+    _retryAndroidTexture(reason) {
+        if (!this._androidAvc || !this._gpuAvc || this._fullShown || this._closed || this._holding ||
+            !this._decoder?.retryWithTexture?.()) return false;
+        // Consume the ordinary bounded recovery budget without disabling
+        // MediaCodec for the same-size replacement's single texture attempt.
+        this._decoderFailed(reason, 'gpu-pressure');
+        return true;
+    }
+
     nativePresentationTimeout() {
         if (!this._decoder?.nativePresentation || this._fullShown) return false;
         const layout = this.stats.nativeLayout;
         const state = layout?.latest?.disposition ?? 'awaiting decoded picture';
-        this._nativePresentationFailed('the first picture did not reach the visible native surface (' + state + ')');
+        const reason = 'the first picture did not reach the visible native surface (' + state + ')';
+        if (!this._retryAndroidTexture(reason)) this._nativePresentationFailed(reason);
         return true;
     }
 
@@ -774,6 +802,21 @@ export class VideoSink {
             recent:rows.slice(-16).map(row => ({...row}))};
     }
 
+    // Android may identify another complete output already in this reply.
+    // Compare the extended capture numbers, never the token or the DON order.
+    _supersededInReply(source, nextDon) {
+        if (!this._androidAvc || !this._gpuAvc || this._stripes !== 1 || !this._fullShown ||
+            this._nativeRevealing || this._holding || this._captures.size || this._gpuLayoutDirty ||
+            this._gpuTransitions?.size || document.hidden) return false;
+        const ack = this.stats.nativeLayout?.acknowledgement;
+        if (!ack?.visible || !ack.current || ack.count !== this._gpuPlacementId || this._gpuPlacementKey === 'hidden') return false;
+        const newer = this._sourceOf.get(nextDon);
+        if (!(newer > source) || this._stripeOf.get(nextDon) !== 0 || !this._newerStripe(0, newer, nextDon)) return false;
+        // Another part of the same capture could still block the replacement.
+        for (const [don, capture] of this._sourceOf) if (capture === newer && don !== nextDon) return false;
+        return true;
+    }
+
     _paint(frame) {
         const stripe = this._stripeOf.get(frame.timestamp);
         const source = this._sourceOf.get(frame.timestamp);
@@ -794,6 +837,12 @@ export class VideoSink {
             this.stats.stripeSizes[stripe] = [frame.displayWidth, frame.displayHeight];
         }
         this.stats.decoded++;
+        if (stripe === 0 && frame.nextReadyDon !== undefined && this._supersededInReply(source, frame.nextReadyDon)) {
+            try { frame.close(); }
+            catch { return this._nativePresentationFailed('could not release obsolete AVC output'); }
+            this.stats.supersededOutputs = (this.stats.supersededOutputs || 0) + 1;
+            return;
+        }
         if (this._minimumSource !== null && source < this._minimumSource) {
             this.stats.supersededOutputs = (this.stats.supersededOutputs || 0) + 1;
             frame.close();
@@ -942,6 +991,10 @@ export class VideoSink {
     noteInput() {
         if (!this._closed && !this._holding && this._stripes > 1) {
             this._inputUntil = performance.now() + INPUT_WINDOW_MS;
+        } else if (this._androidAvc && this.stats.renderer === 'SurfaceView') {
+            // Wake on the first picture responding to a key or button edge.
+            this._surfaceCommitAt = null;
+            this._decoder?.resetRecovery?.();
         }
     }
 
@@ -1223,10 +1276,32 @@ export class VideoSink {
         }
     }
 
+    // A fitted SurfaceView presents independently of WebView. Keep its
+    // existing DPI poll deadline through a burst of consecutive pictures.
+    // Explicit viewport, visibility and layout events still wake immediately.
+    _canUseSurfacePoll(source) {
+        const now = performance.now();
+        const gap = now - (this._surfaceCommitAt ?? -Infinity);
+        this._surfaceCommitAt = now;
+        if (gap >= FITTED_VIEW_POLL_MS || this._layoutCheck == null || !this._fullShown ||
+            this._holding || this._nativeRevealing || this._gpuLayoutDirty || this._gpuTransitions?.size ||
+            this._catchUpSource !== null || this._lastPresentedCapture === null ||
+            source !== this._lastPresentedCapture + 1 || document.hidden) return false;
+        const layout = this.stats.nativeLayout;
+        const ack = layout?.acknowledgement, rect = layout?.latest?.rect;
+        // Zoom and IME panning can clip an otherwise full framebuffer.
+        return ack?.visible && ack.current && ack.count === this._gpuPlacementId && rect?.length === 8 &&
+            rect[0] === rect[4] && rect[1] === rect[5] && rect[2] === rect[6] && rect[3] === rect[7];
+    }
+
     _picturePresented(source, fullPicture, nativeStripes, trace) {
         if (trace) trace.nativeAckAt = performance.now();
         this.stats.commits++;
-        this._requestWatch();
+        // Count all commits. paintedRefreshes counts only observed WebView
+        // refreshes, while Android reports native surface updates separately.
+        const poll = this._androidAvc && this._gpuAvc && this._stripes === 1 && nativeStripes && fullPicture &&
+            this._decoder?.nativePresentation && this.stats.renderer === 'SurfaceView' && this._canUseSurfacePoll(source);
+        if (!poll) this._requestWatch();
         const newNativeCapture = nativeStripes && (this._lastPresentedCapture === null || source > this._lastPresentedCapture);
         if (nativeStripes || this._canvasAvc()) {
             if (this._lastPresentedCapture !== null && source <= this._lastPresentedCapture) this.guardSparse();
@@ -1314,8 +1389,15 @@ export class VideoSink {
             decoder.processingQueueSize < (android ? 5 * this._stripes : CATCH_UP_AFTER_PICTURES)) return;
         // A group of fresh packets is common on a fast LAN. Allow it to
         // drain normally unless the queue already holds about 13 captures.
-        if (decoder.processingQueueSize < 52 && decoder.transportStats.oldestQueuedAgeMs < (android ? 80 : 110)) return;
-        if (striped && decoder.processingQueueSize < 64) {
+        const queued = decoder.processingQueueSize;
+        const age = queued < 52 ? decoder.transportStats.oldestQueuedAgeMs : Infinity;
+        if (age < (android ? 80 : 110)) return;
+        // With five single-band pictures pending, jumping to the newest
+        // skips four consecutive display opportunities. Keep the next
+        // complete picture after one or two skips. A queue of 12 pictures
+        // or 200 ms (12 periods at 60 Hz) still calls for a full catch-up.
+        const single = android && this._stripes === 1 && queued < 12 && age < 200;
+        if (single || (striped && queued < 64)) {
             // In sustained overload, jumping all the way to the newest
             // capture on every ACK can starve the display. Keep a steady
             // cadence by skipping one or two complete desktops at a time.
@@ -1324,7 +1406,7 @@ export class VideoSink {
                 masks.set(frame, (masks.get(frame) || 0) | (1 << this._stripeOf.get(don)));
             }
             const ordered = [...masks.keys()].sort((a, b) => a - b);
-            const skip = decoder.processingQueueSize < 32 ? 1 : 2;
+            const skip = queued < 8 * this._stripes ? 1 : 2;
             source = ordered.find((frame, i) => i >= skip && masks.get(frame) === (1 << this._stripes) - 1) ?? source;
         }
         const covered = new Set(this._captures.get(source)?.frames.keys());
@@ -1415,9 +1497,12 @@ export class VideoSink {
             }
             this._sourceOf.set(picture.don, source);
             if (decoder instanceof NativeAvc || decoder instanceof NativeHevc || (AndroidAvc && decoder instanceof AndroidAvc)) {
-                decoder.submit(picture, owned);
+                const submittedAt = decoder.submit(picture, owned);
                 this.stats.submitted++;
                 if (!(decoder instanceof NativeAvc)) this._catchUpHevc(decoder, source);
+                if (this._stripes === 1 && AndroidAvc && decoder instanceof AndroidAvc) {
+                    decoder.recoverBurst(source, picture.don, submittedAt);
+                }
                 return;
             }
             const chunk = {

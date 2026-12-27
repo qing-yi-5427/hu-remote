@@ -255,7 +255,7 @@ internal class Home(a: MainActivity) : Design(a) {
             listOf("在 Mac 上打开「系统设置 → 通用 → 共享 → 屏幕共享」，允许你的账户访问。",
                 "在同一网络下选择 Mac，也可以填写地址和屏幕共享端口。首次登录请核对设备。",
                 "Apple 芯片 Mac 可使用高性能虚拟屏和声音。原屏会显示 Mac 当前的桌面。",
-                "用单指移动指针，双指滚动或轻点右击，三指轻点打开键盘。外接键盘按 ⌘ 或 Win 发送 Command。"
+                "用单指移动指针，双指滚动或轻点右击，三指轻点打开键盘。在「键盘与指针」查看或更改修饰键映射。"
             ).forEachIndexed { i, line -> body.add(text("${i+1}.  " + t(line)).apply { pad(5,8) }) }
             done(t("添加 Mac")) { close(); a.edit() }
         }

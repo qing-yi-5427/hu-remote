@@ -43,7 +43,7 @@ class ShortcutProbeTest {
     }
 
     @Test fun remappedMetaOnlyAndSyntheticSystemBindingsUseRealMacKeyboardOutput() {
-        val probe = probe(InputOptions(ctrlCommand=true))
+        val probe = probe(InputOptions(modifierLayout = ModifierLayout.MCO))
         val tab = HardwareKey(KEYCODE_TAB,true,meta=META_CTRL_ON)
         probe.key(tab)
         assertEquals("⌘Tab",display)

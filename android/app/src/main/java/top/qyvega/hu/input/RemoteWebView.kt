@@ -320,10 +320,18 @@ open class RemoteWebView(context: Context) : WebView(context) {
         }
         if (soft) return handleImeKey(event)
 
-        val remote = event.isFromSource(InputDevice.SOURCE_DPAD) &&
-            event.device?.keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC
-        if ((remote || inputOptions.keyboardPointer) && pointer.dpad(event)) return true
+        if (controlsPointer(event) && pointer.dpad(event)) return true
         return keyboard.key(key, inputOptions)
+    }
+
+    private fun controlsPointer(event: KeyEvent): Boolean {
+        val dpad = event.isFromSource(InputDevice.SOURCE_DPAD)
+        if (!dpad && !inputOptions.keyboardPointer) return false
+        // Some TV remotes identify as non-alphabetic keyboards. Never steal arrows or
+        // Enter from a typing keyboard, even if a modifier is released before the key.
+        val device = event.device
+        if (device == null || device.isVirtual) return dpad
+        return device.keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC
     }
 
     /** Android IMEs can emit a Shift down with no matching up. Only accept complete soft taps. */

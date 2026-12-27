@@ -62,6 +62,18 @@ test('the start button cannot submit a plain HTML form before the launcher is re
     strictEqual(/<button[^>]+class="primary"[^>]*\bdisabled\b/.test(page), true);
 });
 
+test('the selected physical keys survive normal, high-performance and SSH startup', async () => {
+    for (const layout of ['cmo', 'com', 'mco', 'moc', 'ocm', 'omc']) {
+        for (const mode of ['session=share', 'session=highperf', 'session=virtual&ssh=1']) {
+            const params = await launch(mode + '&modifierLayout=' + layout);
+            strictEqual(params.get('deskModifierLayout'), layout);
+        }
+    }
+    const legacy = await launch('session=highperf&ctrlCommand=0');
+    strictEqual(legacy.get('deskModifierLayout'), null);
+    strictEqual(legacy.get('deskCtrlCommand'), '0');
+});
+
 test('startup passes exact fixed-window pixels after the native host has locked the client area', async () => {
     const actions = [];
     const fixed = await launch('session=highperf&density=fixed-window&contentWidth=1441&contentHeight=2561', actions);

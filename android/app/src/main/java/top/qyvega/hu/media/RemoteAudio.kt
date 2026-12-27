@@ -9,6 +9,7 @@ import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import java.io.Closeable
@@ -17,15 +18,17 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 
 /** 48 kHz stereo, one ten-millisecond AAC-ELD frame per binary message. */
-internal class RemoteAudio(context: Context, private val reply: (String) -> Unit) : Closeable {
-    private val thread = HandlerThread("Hu audio", Process.THREAD_PRIORITY_AUDIO).apply { start() }
-    private val worker = Handler(thread.looper)
+internal class RemoteAudio(
+    context: Context,
+    private val reply: (String) -> Unit,
+    private val interrupted: () -> Unit,
+) : Closeable {
     private val manager = context.getSystemService(AudioManager::class.java)
     private val closed = AtomicBoolean()
     private val queue = AtomicInteger()
     private val overflow = AtomicInteger()
-    private val generation = AtomicInteger()
-    private var requested = false
+    private val generation = PcmEpoch()
+    private var focus: AudioFocusRequest? = null
     private var focused = false
     private var muted = false
     private var track: AudioTrack? = null
@@ -46,31 +49,54 @@ internal class RemoteAudio(context: Context, private val reply: (String) -> Unit
         .setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
         .build()
-    private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+    private val focusEvents = Handler(Looper.getMainLooper())
+    private val thread = HandlerThread("Hu audio", Process.THREAD_PRIORITY_AUDIO).apply { start() }
+    private val worker = Handler(thread.looper)
+
+    private fun buildFocusRequest(id: Int) = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(attributes)
         .setAcceptsDelayedFocusGain(true)
-        .setOnAudioFocusChangeListener({ change ->
-            if (!closed.get()) {
-                runCatching {
-                    when (change) {
-                        AudioManager.AUDIOFOCUS_GAIN -> {
-                            focused = requested && !muted
-                            track?.setVolume(1f)
-                        }
-                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> track?.setVolume(.2f)
-                        else -> {
-                            focused = false
-                            reset()
-                        }
-                    }
+        .setOnAudioFocusChangeListener({ change -> focusChanged(id, change) }, focusEvents)
+        .build()
+
+    // Permanent loss has no matching GAIN. Mark the session muted so the
+    // next tap explicitly asks for playback. Never retry on each 10 ms packet
+    // or steal focus on returning to the foreground. Both calls run on main.
+    private fun stopForFocus(id: Int) {
+        if (closed.get() || id != generation.focusId) return
+        mute(true)
+        interrupted()
+    }
+
+    private fun focusChanged(id: Int, change: Int) {
+        if (change == AudioManager.AUDIOFOCUS_LOSS) return stopForFocus(id)
+        // A full device buffer can keep the audio worker inside drain().
+        // Interrupt retries here, then serialize all AudioTrack operations
+        // on the worker in the same order as PCM, mute and flush messages.
+        val lost = change != AudioManager.AUDIOFOCUS_GAIN &&
+            change != AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+        if (closed.get() || !generation.acceptFocus(id, lost)) return
+        run {
+            if (focus == null || muted) return@run
+            when (change) {
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    focused = true
+                    track?.setVolume(1f)
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> track?.setVolume(.2f)
+                else -> {
+                    focused = false
+                    reset()
                 }
             }
-        }, worker).build()
+        }
+    }
 
     init {
+        MediaLifetime.audioStarts.incrementAndGet()
         run {
             openTrack()
-            reply("8")
+            if (!closed.get()) reply("8")
         }
     }
 
@@ -101,25 +127,12 @@ internal class RemoteAudio(context: Context, private val reply: (String) -> Unit
         if (Build.VERSION.SDK_INT >= 31) startFrames = output.setStartThresholdInFrames(startFrames)
     }
 
-    private fun write(output: AudioTrack, packet: ByteArray, bytes: Int): Int {
-        var offset = 0
-        if (output.playState != AudioTrack.PLAYSTATE_PLAYING) {
-            // Prime the device after a start, seek or focus interruption.
-            // A short write means its buffer filled before our requested size.
-            offset = output.write(packet, PcmClock.HEADER, bytes, AudioTrack.WRITE_NON_BLOCKING)
-            if (offset < 0) return offset
-            if (offset < bytes || accepted + offset / 4 >= startFrames) output.play()
-            if (offset == bytes) return offset
-        }
-        val n = output.write(packet, PcmClock.HEADER + offset, bytes - offset, AudioTrack.WRITE_BLOCKING)
-        return if (n < 0) n else n + offset
-    }
-
     private fun guarded(action: () -> Unit) {
         if (closed.get()) return
         try { action() } catch (_: RuntimeException) {
-            reply("5 20")
-            close()
+            if (!closed.compareAndSet(false, true)) return
+            MediaLifetime.trackErrors.incrementAndGet()
+            try { reply("5 20") } finally { release() }
         }
     }
 
@@ -129,7 +142,8 @@ internal class RemoteAudio(context: Context, private val reply: (String) -> Unit
 
     fun pcm(packet: ByteArray) {
         if (closed.get()) return
-        val epoch = generation.get()
+        val epoch = generation.current
+        val focusId = generation.focusId
         val receivedAt = SystemClock.elapsedRealtime()
         if (queue.incrementAndGet() > 32) {
             queue.decrementAndGet()
@@ -138,16 +152,22 @@ internal class RemoteAudio(context: Context, private val reply: (String) -> Unit
         }
         run {
             queue.decrementAndGet()
-            if (epoch != generation.get() || muted) return@run
-            if (!requested) {
-                requested = true
-                focused = manager.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            if (cancelled(epoch) || muted) return@run
+            if (focus == null) {
+                // A fresh listener lets us reject delayed callbacks after mute.
+                val request = buildFocusRequest(focusId)
+                focus = request
+                val result = manager.requestAudioFocus(request)
+                focused = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
                 if (focused) track?.setVolume(1f)
+                if (result == AudioManager.AUDIOFOCUS_REQUEST_FAILED) {
+                    focusEvents.post { stopForFocus(focusId) }
+                }
             }
             // Requesting focus can block long enough to fill a software queue.
             // Sample it after the call and finish collecting the entire burst
             // before writing the first packet into the device buffer.
-            if (!focused || closed.get() || epoch != generation.get()) return@run
+            if (!focused || cancelled(epoch)) return@run
             clock.arrived(receivedAt)
             if (!clock.started) {
                 val delay = clock.buffer(packet, startFrames, SystemClock.uptimeMillis())
@@ -160,40 +180,62 @@ internal class RemoteAudio(context: Context, private val reply: (String) -> Unit
             }
             val pending = queue.get()
             val block = clock.adjust(packet, pending, deviceMs) ?: return@run
-            playPacket(block, clock.bytes, pending)
+            playPacket(block, clock.bytes, pending, epoch)
         }
     }
 
     private fun startBuffered() {
         if (clock.started || queue.get() > 0 || !focused || muted) return
-        while (!closed.get() && primeEpoch == generation.get() && clock.buffered > 0) {
+        while (!cancelled(primeEpoch) && clock.buffered > 0) {
             val packet = clock.take()
-            playPacket(packet, PcmClock.BYTES, clock.buffered + queue.get())
+            playPacket(packet, PcmClock.BYTES, clock.buffered + queue.get(), primeEpoch)
         }
     }
 
-    private fun playPacket(packet: ByteArray, bytes: Int, pending: Int) {
+    // BT and USB route changes can invalidate a track. Keep the clock and decoder.
+    private fun reopen(output: AudioTrack): AudioTrack {
+        nextReopen = SystemClock.elapsedRealtime() + 1500
+        MediaLifetime.trackReopens.incrementAndGet()
+        previousUnderruns = finalUnderruns(output)
+        underruns = previousUnderruns
+        track = null
+        MediaLifetime.release { output.release() }
+        accepted = 0
+        samples = 0
+        deviceMs = 0
+        return openTrack()
+    }
+
+    private fun cancelled(epoch: Int) = closed.get() || epoch != generation.current
+
+    private fun playPacket(packet: ByteArray, bytes: Int, pending: Int, epoch: Int) {
         var output = track ?: return
-        var n = write(output, packet, bytes)
-        // A BT or USB route change can invalidate the track. Keep the RTP
-        // clock and decoder while replacing only the output.
-        if (n == AudioTrack.ERROR_DEAD_OBJECT && SystemClock.elapsedRealtime() >= nextReopen) {
-            nextReopen = SystemClock.elapsedRealtime() + 1500
-            previousUnderruns = underruns
-            output.release()
-            track = null
-            accepted = 0
-            samples = 0
-            output = openTrack()
-            n = write(output, packet, bytes)
+        var priming = output.playState != AudioTrack.PLAYSTATE_PLAYING
+        PcmWriter.drain(bytes, { cancelled(epoch) }, SystemClock::uptimeMillis, SystemClock::sleep,
+            recover = { error ->
+                if (error != AudioTrack.ERROR_DEAD_OBJECT || SystemClock.elapsedRealtime() < nextReopen) false
+                else {
+                    output = reopen(output)
+                    priming = true
+                    true
+                }
+            },
+            accept = { frames, short ->
+                accepted += frames
+                // A short write means the device filled before our requested threshold.
+                if (priming && (short || accepted >= startFrames)) {
+                    output.play()
+                    priming = false
+                }
+            },
+        ) { offset, size ->
+            output.write(packet, PcmClock.HEADER + offset, size, AudioTrack.WRITE_NON_BLOCKING)
         }
-        check(n >= 0)
-        accepted += n / 4
-        dropped += (bytes - n) / 4
+        if (cancelled(epoch)) return
         val playing = output.playState == AudioTrack.PLAYSTATE_PLAYING
         val notify = ++samples % 25 == 0 || samples == 1 || playing != reportedPlaying
         if (notify || samples % 5 == 0) {
-            val current = previousUnderruns + output.underrunCount
+            val current = max(underruns, previousUnderruns + output.underrunCount)
             if (current > underruns) clock.underrun(SystemClock.elapsedRealtime())
             underruns = current
             val deviceFrames = (accepted - output.playbackHeadPosition.toLong()) and 0xffff_ffffL
@@ -201,6 +243,11 @@ internal class RemoteAudio(context: Context, private val reply: (String) -> Unit
             if (notify) report(playing, pending, deviceMs)
         }
     }
+
+    // The last periodic update may predate a final underrun or a track loss.
+    private fun finalUnderruns(output: AudioTrack?): Int = try {
+        max(underruns, previousUnderruns + (output?.underrunCount ?: 0).coerceAtLeast(0))
+    } catch (_: RuntimeException) { underruns }
 
     private fun report(playing: Boolean, pending: Int, deviceMs: Int) {
         reportedPlaying = playing
@@ -225,14 +272,16 @@ internal class RemoteAudio(context: Context, private val reply: (String) -> Unit
     }
 
     private fun abandon() {
-        if (requested) manager.abandonAudioFocusRequest(focus)
-        requested = false
+        val request = focus
+        focus = null
         focused = false
+        if (request != null) manager.abandonAudioFocusRequest(request)
     }
 
     fun mute(value: Boolean) {
-        generation.incrementAndGet()
+        generation.invalidate(abandonFocus = value)
         run {
+            if (muted == value) return@run
             muted = value
             if (muted) {
                 reset()
@@ -242,19 +291,27 @@ internal class RemoteAudio(context: Context, private val reply: (String) -> Unit
     }
 
     fun flush() {
-        generation.incrementAndGet()
+        generation.invalidate()
         run { reset() }
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
+        if (closed.compareAndSet(false, true)) release()
+    }
+
+    private fun release() {
         worker.removeCallbacks(prime)
-        worker.post {
-            clock.reset()
-            runCatching { abandon() }
-            runCatching { track?.release() }
-            track = null
-            thread.quitSafely()
+        worker.postAtFrontOfQueue {
+            try {
+                clock.reset()
+                MediaLifetime.finalUnderruns.addAndGet(finalUnderruns(track))
+                MediaLifetime.release { abandon() }
+                MediaLifetime.release { track?.release() }
+                track = null
+            } finally {
+                MediaLifetime.audioEnds.incrementAndGet()
+                thread.quitSafely()
+            }
         }
     }
 }

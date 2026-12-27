@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.Process
+import android.view.Choreographer
 import android.view.Surface
 import java.io.Closeable
 import java.util.ArrayDeque
@@ -24,6 +25,7 @@ internal class AvcDecoder(
     private val flags: Int,
     private val reply: (String) -> Unit,
     private val rendered: ((Long) -> Unit)?,
+    private val replacementSurface: Boolean,
 ) : Closeable, MediaCodec.Callback() {
     private val thread = HandlerThread("Hu AVC", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val worker = Handler(thread.looper)
@@ -32,17 +34,23 @@ internal class AvcDecoder(
     private val count = AtomicInteger()
     private val inputs = ArrayDeque<Int>()
     private val units = ArrayDeque<AccessUnit>()
-    private val direct = HashMap<Int, Int>()
+    private val direct = HashMap<Int, SurfacePacer.Slot>()
+    private val pace = if (rendered != null && stripes == 1) SurfacePacer() else null
+    private var pulses: Choreographer? = null
+    private val wake = Runnable { guarded(11) { drainSurface() } }
+    private val pulse = Choreographer.FrameCallback { frameTime ->
+        guarded(11) { refreshSurface(frameTime) }
+    }
     private val ready = ArrayDeque<Output>()
     private val deferred = ArrayDeque<Commit>()
-    private val awaiting = HashSet<Int>()
+    private val awaiting = HashMap<Int, Long>()
     private val omit = HashSet<Int>()
     // Optional timestamps are collected only by the offline timing page.
     private val timings = if (flags and 4 != 0) HashMap<Int, Timing>() else null
     private var inFlight: Output? = null
     private var discardInFlight = false
     private var latest: Int? = null
-    private var screen: Surface? = null
+    private val screen = DecoderSurface<Surface>(if (rendered == null) Surface::release else null)
     private var compositor: StripeCompositor? = null
     private var codec: MediaCodec? = null
     private var rasterWidth = width
@@ -50,15 +58,18 @@ internal class AvcDecoder(
     private var paused = false
     private var lastToken = 0
 
+    init { MediaLifetime.avcStarts.incrementAndGet() }
+
     private class AccessUnit(val token: Int, val key: Boolean, val bytes: ByteArray)
     private class Output(val token: Int, val index: Int, val width: Int, val height: Int)
     private class Commit(val words: IntArray, val arrived: Long)
     private class Timing(val arrived: Long, var queued: Long = 0, var decoded: Long = 0)
 
     private fun fail(code: Int) {
-        if (closed.get()) return
-        reply("5 $code")
-        close()
+        if (!closed.compareAndSet(false, true)) return
+        MediaLifetime.lastCodecError.set(code)
+        MediaLifetime.codecErrors.incrementAndGet()
+        try { reply("5 $code") } finally { release() }
     }
 
     private inline fun guarded(code: Int, block: () -> Unit) {
@@ -68,11 +79,7 @@ internal class AvcDecoder(
 
     fun start(surface: Surface) {
         val posted = worker.post {
-            if (closed.get() || screen != null) {
-                if (rendered == null) surface.release()
-                return@post
-            }
-            screen = surface
+            if (!screen.take(surface, closed.get())) return@post
             guarded(3) {
                 val p3 = flags and 2 != 0
                 val wide = flags and 1 != 0
@@ -109,16 +116,19 @@ internal class AvcDecoder(
                     }, Handler(Looper.getMainLooper()))
                 }
                 decoder.start()
-                val mode = listOf(info.isHardwareAccelerated, low, compositor != null, compositor?.wideOutput == true, rendered != null)
+                // Bit 5 confirms native reclamation of omitted outputs. Bit 6
+                // identifies a direct replacement above a previously shown layer.
+                val mode = listOf(info.isHardwareAccelerated, low, compositor != null,
+                    compositor?.wideOutput == true, rendered != null, true, replacementSurface)
                 reply("1 " + mode.joinToString(" ") { if (it) "1" else "0" })
             }
         }
-        if (!posted && rendered == null) surface.release()
+        if (!posted) screen.reject(surface)
     }
 
     fun decode(token: Int, key: Boolean, data: ByteArray) {
         if (closed.get()) return
-        val arrived = if (timings != null) System.nanoTime() else 0
+        val arrived = if (timings != null || pace != null) System.nanoTime() else 0
         if (count.incrementAndGet() > 192 || queued.addAndGet(data.size) > 16 * 1024 * 1024) {
             fail(5)
             return
@@ -128,7 +138,8 @@ internal class AvcDecoder(
                 require(token > lastToken)
                 lastToken = token
                 require(awaiting.size < 192)
-                awaiting.add(token)
+                awaiting[token] = arrived
+                if (!paused) pace?.submitted(arrived)
                 timings?.put(token, Timing(arrived))
                 units.addLast(AccessUnit(token, key, data))
                 feed()
@@ -179,7 +190,7 @@ internal class AvcDecoder(
                 return@guarded
             }
             val token = (info.presentationTimeUs / 1000L).toInt()
-            require(awaiting.remove(token))
+            val submitted = checkNotNull(awaiting.remove(token))
             timings?.get(token)?.decoded = System.nanoTime()
             if (omit.remove(token)) {
                 codec.releaseOutputBuffer(index, false)
@@ -188,7 +199,7 @@ internal class AvcDecoder(
                 return@guarded
             }
             if (compositor == null) {
-                require(direct.put(token, index) == null)
+                require(direct.put(token, SurfacePacer.Slot(index, submitted)) == null)
                 reportReady(token, rasterWidth, rasterHeight)
             } else {
                 ready.addLast(Output(token, index, rasterWidth, rasterHeight))
@@ -214,16 +225,13 @@ internal class AvcDecoder(
         val output = checkNotNull(inFlight)
         val discard = discardInFlight
         discardInFlight = false
-        compositor!!.stage(output.token, output.width, output.height) {
+        compositor!!.stage(output.token, output.width, output.height, discard) {
             // The previous SurfaceTexture image is now latched. Pipeline
             // the next codec release with GL work on this acquired image.
             inFlight = null
             renderNext()
         }
-        if (discard) {
-            compositor!!.discard(output.token)
-            renderNext()
-        }
+
         // The listener and commit handlers share one worker. Commands
         // received before this callback can only refer to this output and
         // older, already staged slots. Nothing is shown until stage succeeds.
@@ -242,7 +250,7 @@ internal class AvcDecoder(
     }
 
     fun present(words: IntArray) {
-        val arrived = if (timings != null) System.nanoTime() else 0
+        val arrived = if (timings != null || pace != null) System.nanoTime() else 0
         worker.post {
             guarded(11) {
                 val acquiring = inFlight
@@ -264,31 +272,115 @@ internal class AvcDecoder(
             renderNext()
         } else {
             require(words.size == 4 && words[2] == 0)
-            val index = checkNotNull(direct.remove(words[3]))
-            if (paused) {
-                latest?.let { codec!!.releaseOutputBuffer(it, false) }
-                latest = index
-            } else releaseToScreen(index)
+            // The commit takes sole ownership now, before a later omit or
+            // discard can arrive. The GL staging queue is independent.
+            val slot = checkNotNull(direct.remove(words[3]))
+            if (pace != null && pulses != null && !paused) {
+                pace.enqueue(slot, words[0], arrived)
+                drainSurface()
+                return
+            }
+            presentSlot(slot.index)
         }
-        val detail = if (timings != null) " ${(begin - arrived) / 1000} ${(System.nanoTime() - begin) / 1000}" else ""
-        reply("3 ${words[0]}$detail")
+        acknowledge(words[0], arrived, begin)
     }
 
-    private fun releaseToScreen(index: Int) {
+    private fun acknowledge(serial: Int, arrived: Long, begin: Long) {
+        val detail = if (timings != null) " ${(begin - arrived) / 1000} ${(System.nanoTime() - begin) / 1000}" else ""
+        reply("3 $serial$detail")
+    }
+
+    // No pulse scheduling during first reveal, handoff or offscreen decode.
+    fun visible(refreshHz: Float) {
+        if (pace == null) return
+        worker.post {
+            guarded(11) {
+                if (pulses == null) pulses = runCatching { Choreographer.getInstance() }.getOrNull()
+                if (pace.displayRate(refreshHz)) {
+                    // Do not leave an old-mode timer in charge of the first
+                    // visible frame after a display change.
+                    pulses?.removeFrameCallback(pulse)
+                    drainSurface()
+                }
+            }
+        }
+    }
+
+    private fun refreshSurface(frameTime: Long) {
+        val queue = pace ?: return
+        if (!queue.awaitingRefresh || paused) return
+        if (queue.refresh(frameTime)) drainSurface() else pulses?.postFrameCallback(pulse)
+    }
+
+    private fun requestPulse(queue: SurfacePacer) {
+        if (!queue.awaitingRefresh) {
+            pulses?.postFrameCallback(pulse)
+            queue.requested()
+        }
+    }
+
+    private fun drainSurface() {
+        val queue = pace ?: return
+        worker.removeCallbacks(wake)
+        while (queue.hasPending && !closed.get()) {
+            val now = System.nanoTime()
+            val delay = if (paused) 0L else queue.waitNs(now)
+            if (delay > 0L) {
+                requestPulse(queue)
+                worker.postDelayed(wake, (delay + 500_000L) / 1_000_000L)
+                return
+            }
+            val slot = queue.take()
+            val released = presentSlot(slot.index, queue.presentationHint(slot))
+            if (!paused && !closed.get()) {
+                requestPulse(queue)
+                queue.released(released)
+            }
+            acknowledge(slot.serial, slot.committedNs, now)
+        }
+    }
+
+    private fun cancelPulse() {
+        if (pace == null) return
+        worker.removeCallbacks(wake)
+        if (pace.awaitingRefresh) pulses?.removeFrameCallback(pulse)
+        pace.reset()
+    }
+
+    private fun presentSlot(index: Int, hintNs: Long = 0L): Long {
+        if (!paused) return releaseToScreen(index, hintNs)
+        latest?.let { codec!!.releaseOutputBuffer(it, false) }
+        latest = index
+        return 0L
+    }
+
+    private fun releaseToScreen(index: Int, hintNs: Long = 0L): Long {
         // Presentation time belongs to the system clock. The access-unit
         // PTS is a private correlation token, never a wall-clock deadline.
-        if (rendered != null) codec!!.releaseOutputBuffer(index, System.nanoTime())
-        else codec!!.releaseOutputBuffer(index, true)
+        if (rendered == null) {
+            codec!!.releaseOutputBuffer(index, true)
+            return 0L
+        }
+        // Use this exact timestamp for stale-pulse rejection too. The
+        // decoder thread can be preempted after the earlier queue check.
+        val stamp = maxOf(System.nanoTime(), hintNs)
+        codec!!.releaseOutputBuffer(index, stamp)
+        return stamp
+    }
+
+    private fun discardOutput(token: Int) {
+        val renderer = compositor
+        if (renderer != null) {
+            if (token == inFlight?.token) discardInFlight = true
+            else renderer.discard(token)
+        } else direct.remove(token)?.let { codec!!.releaseOutputBuffer(it.index, false) }
     }
 
     fun discard(token: Int) {
         worker.post {
             guarded(12) {
-                if (compositor != null) {
-                    if (token == inFlight?.token) discardInFlight = true
-                    else compositor!!.discard(token)
-                    renderNext()
-                } else direct.remove(token)?.let { codec!!.releaseOutputBuffer(it, false) }
+                discardOutput(token)
+                renderNext()
             }
         }
     }
@@ -298,6 +390,10 @@ internal class AvcDecoder(
             guarded(14) {
                 for (token in tokens) {
                     if (token in awaiting) omit.add(token)
+                    // JS marks only outputs it has not received yet. If the
+                    // ready notice is crossing the bridge, release the slot
+                    // now. That original notice remains the sole completion.
+                    else discardOutput(token)
                 }
                 // Some decoded stripes may be waiting to enter the GL queue.
                 // These still belong to the codec and can be released now.
@@ -310,6 +406,7 @@ internal class AvcDecoder(
                     timings?.remove(output.token)
                     reply("13 ${output.token}")
                 }
+                renderNext()
             }
         }
     }
@@ -319,7 +416,11 @@ internal class AvcDecoder(
             guarded(13) {
                 if (value == paused) return@guarded
                 paused = value
-                if (!paused) {
+                if (paused) {
+                    cancelPulse()
+                    // Acknowledge in order and hold only the newest buffer.
+                    drainSurface()
+                } else {
                     latest?.let { releaseToScreen(it) }
                     latest = null
                     compositor?.draw()
@@ -329,20 +430,36 @@ internal class AvcDecoder(
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        worker.post {
-            units.clear()
-            ready.clear()
-            deferred.clear()
-            direct.clear()
-            timings?.clear()
-            runCatching { codec?.release() }
-            codec = null
-            runCatching { compositor?.close() }
-            compositor = null
-            if (rendered == null) screen?.release()
-            screen = null
-            thread.quitSafely()
+        if (closed.compareAndSet(false, true)) release()
+    }
+
+    private fun release() {
+        // Do not purge the queue. quitSafely lets pending start() calls run
+        // their rejection path and release any owned Surface wrappers.
+        worker.postAtFrontOfQueue {
+            try {
+                units.clear()
+                ready.clear()
+                deferred.clear()
+                MediaLifetime.release { cancelPulse() }
+                pulses = null
+                pace?.clear()
+                direct.clear()
+                inputs.clear()
+                awaiting.clear()
+                omit.clear()
+                timings?.clear()
+                latest = null
+                inFlight = null
+                MediaLifetime.release { codec?.release() }
+                codec = null
+                MediaLifetime.release { compositor?.close() }
+                compositor = null
+                screen.close()
+            } finally {
+                MediaLifetime.avcEnds.incrementAndGet()
+                thread.quitSafely()
+            }
         }
     }
 }
