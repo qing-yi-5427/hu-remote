@@ -19,6 +19,39 @@ else:
 
 
 TEST = "top.qyvega.hu.LinkWifiCheck#hold"
+_SCAN_TYPES = ("roam", "background", "nan", "pno", "hotspot_2")
+_SCAN_COUNTER = re.compile(r"\b(?:(" + "|".join(_SCAN_TYPES) + r")_)?scan_time_ms=(\d{1,20})\b")
+
+
+def _radio_counters(line):
+    """Keep only per-radio counters. Never combine the later total_* or per-link sections."""
+    blocks = line.split("Radio Stats from radio_id=")[1:]
+    if not blocks:
+        # Old unlabelled rows only support the original positional comparison.
+        return {i: {"": int(v)} for i, v in enumerate(re.findall(r"\bscan_time_ms=(\d{1,20})\b", line))}
+    radios = {}
+    for block in blocks:
+        ident = re.match(r"(\d{1,10})\b", block)
+        if not ident or ident[1] in radios:
+            return {}
+        fields = {}
+        block = re.split(r"\b(?:total_radio_on_time_ms|radio_id)=", block, maxsplit=1)[0]
+        for kind, value in _SCAN_COUNTER.findall(block):
+            fields[kind] = int(value) if kind not in fields else None
+        radios[ident[1]] = fields
+    return radios
+
+
+def _radio_delta(previous, current, kind):
+    if not previous or previous.keys() != current.keys():
+        return None
+    changes = []
+    for ident, counters in current.items():
+        old, new = previous[ident].get(kind), counters.get(kind)
+        if old is None or new is None or new < old:
+            return None
+        changes.append(new - old)
+    return changes
 
 
 def radio_samples(rows, origin, clocks, end):
@@ -37,12 +70,20 @@ def radio_samples(rows, origin, clocks, end):
         when = int(stamp[1])*1_000_000 - offset
         if not origin <= when <= end or (last is not None and when <= last):
             continue
-        counters = [int(s) for s in re.findall(r"\bscan_time_ms=(\d+)\b", line)]
-        changes = None
-        if previous and len(counters) == len(previous) and all(x >= y for x,y in zip(counters,previous)):
-            changes = [x-y for x,y in zip(counters,previous)]
-        result.append(dict(atMs=round((when-origin)/1e6, 3), active=active[1]=="true",
-                           scanDeltaMs=changes))
+        counters = _radio_counters(line)
+        changes = _radio_delta(previous, counters, "")
+        sample = dict(atMs=round((when-origin)/1e6, 3), active=active[1]=="true",
+                      scanDeltaMs=changes)
+        if changes is not None:
+            # Validate before summing: a reset can be hidden by another radio's increase.
+            types = {}
+            for kind in _SCAN_TYPES:
+                deltas = _radio_delta(previous, counters, kind)
+                if deltas is not None:
+                    types[kind.replace("_", "")] = sum(deltas)
+            if types:
+                sample["scanByTypeMs"] = types
+        result.append(sample)
         last, previous = when, counters
     return result
 

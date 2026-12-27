@@ -253,8 +253,22 @@ cargo test --release --locked --offline --manifest-path android/relay/Cargo.toml
 - 音频与视频分开统计。`ReceiveGaps` 统计应用相邻取包超过 50 ms，`ReceiveGapsTimed` 只算能取得有效内核间隔的部分，`ReceiveGapsAtKernel` 还要求对应的内核到包间隔超过 50 ms。`KernelUnavailable` 或 `KernelInvalid` 增加时，缺少时间戳的部分不能归因。内核时间戳也不等于无线电收到帧的时间。
 - `link_wifi_trial.py --isolated` 在独立前台诊断包里运行，省略 `--isolated` 时目标为预览包。用当前 `hp_link.c` 编译的测试探针在有线电脑和已授权的设备间测量。A 为不请求低延迟，B 为持有请求，`--order abba` 与 `--order baab` 可互换。`--load` 增加模拟画面流量，`--duplex` 额外发送反向探测包。上行从电脑用户态读取，电脑调度可能影响结果。持有请求不保证无线芯片已切换工作模式。
 - 双向测试各自记录每个发送调用前后的时间。`duplex_timing` 用调用前和对端读取后的时刻约束时钟偏移。两个偏移边界上都要重叠至少一半较短间隔。全程配对包含切换期，分段统计会裁去段首尾各 1 秒。旧格式只有发送返回时刻，`legacy-send-return-estimate` 只是估计。不要混用新旧两端。
-- 双向采样结束后，在设备支持时只保留系统报告的低延迟激活状态和相邻 `scan_time_ms` 增量。用 `link_correlation.compare_scans(report)` 对照相对时间。按 `uncertaintyMs` 排除时钟误差会改变归属的恢复点。统计中 `complete` 只计同一连续观测窗口内有完整覆盖且无歧义的区间，`allRecoveries` 含边缘区间内可确定的恢复点，`wholeGaps` 还要求停顿起止都在同一区间。计数器缺失或回退记为未知。采样粒度约 3 秒，不能据此得出扫描的发起者、精确时间或具体因果关系。
+- 双向采样结束后，在设备支持时保留低延迟激活状态和相邻 `scan_time_ms` 增量。可选的 `radio[].scanByTypeMs` 按类别汇总各无线电的扫描增量（`roam`、`background`、`nan`、`pno`、`hotspot2`），缺失或回退的类别省略，不与总量相加。用 `link_correlation.compare_scans(report)` 对照相对时间。按 `uncertaintyMs` 排除时钟误差会改变归属的恢复点。统计中 `complete` 只计同一连续观测窗口内有完整覆盖且无歧义的区间，`allRecoveries` 含边缘区间内可确定的恢复点，`wholeGaps` 还要求停顿起止都在同一区间。计数器缺失或回退记为未知。采样粒度约 3 秒，不能据此得出扫描的发起者、精确时间或具体因果关系。
 - 仅在已获授权的 Mac 测试中另采集 `mac_timing.py` 数据。用 `link_correlation.analyze` 离线比较两路独立探测包在同一设备上的间隔和补发时刻。Mac 接口计数包含所有流量，无法证明某个视频包的具体发送时刻。两路发送正常而接收一起延后时，应优先排查共同的无线链路、设备无线模块和驱动。
+
+### 在同一台平板上比较两款客户端
+
+先生成相同的合成素材。在已配对的平板与同一局域网内的有线 Windows 电脑上测试。把命令中的两个变量设为本机有线网卡 IPv4 和已授权平板的无线 ADB 序列号。
+
+```powershell
+python -B android/tests/media-fixtures.py --uhd
+python -B android/tests/hp_lan.py --allow-lan --pc $ethernetIPv4 --tablet $serial --size 3840x2160 --seconds 90 --report android/.qa/hu-lan.json
+```
+
+- 看到 `ready` 后 60 秒内，用独立的临时连接访问有线电脑的 TCP 15910。测试账号为 `fixture`，密码为 `fixture-pass`。选择高性能虚拟屏和 H.264。在客户端支持时选仅观看，关闭剪贴板、记住密码及自动重连。严禁填写真实账号。测试结束后删除临时配置及对应的测试主机记录。服务每次生成新的临时身份，重新测试时留意客户端对旧身份的校验。
+- 对直接请求虚拟屏的客户端（实测 Mirra 0.24），在同一命令中增加 `--preselected` 并换一个报告文件名。这个选项只改变会话初始化的消息顺序和能力协商。两种路径都会验证模拟账号并完成加密确认。视频、音频和发包调度相同。
+- 服务只接收选定平板的一次连接，忽略键鼠和剪贴板消息。若客户端重新发起媒体协商，本轮会标为失败，单独记录。音频和视频端口的首个空 UDP 包用于建立返回路径，单独统计。服务端 `rejectedFeedback` 表示回执验证未通过，应用内「会话诊断 → 媒体拒收」才是客户端计数。
+- 使用 `dumpsys SurfaceFlinger --list` 确定本次活动的视频 SurfaceView 图层，运行 `python -B android/tests/surface_rate.py $serial $layer --seconds 60 --long-gaps`，其中 `$layer` 为精确图层名。长帧时间从本次首个呈现时间戳起算，间距取相邻长帧起点之差。取稳定播放段，与有线电脑发帧间隔、独立网络探测和系统无线电统计对照。检查时间戳历史连续、有效时长、系统刷新率及低延迟锁实际生效情况。单独记录超过 50 和 90 毫秒的间隔。无线电开销是累计值，每个采样窗口可能包含多次活动，不能直接等同于停顿时长或指认某个应用。
 
 ### 直出画面的提交节奏
 

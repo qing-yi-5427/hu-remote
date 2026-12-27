@@ -30,6 +30,18 @@ class SurfaceRateTest(unittest.TestCase):
             self.assertEqual([result[k] for k in ("ge1_5T", "ge2_5T", "ge3_5T")], [5, 3, 1])
             self.assertNotIn("buckets", result)
 
+    def test_optional_gaps_use_relative_starts_and_unrounded_thresholds(self):
+        marks = times([50_000_000, 90_000_000, 10_000_000, 90_000_001, 100_000_000, 100_000_001])
+        report = rate.summarize(marks[::-1] + marks, [], long_gaps=True)
+        self.assertEqual((report["over50ms"], report["over90ms"], report["over100ms"]), (4, 3, 1))
+        self.assertEqual([r["startMs"] for r in report["longGaps"]], [50, 150, 240, 340])
+        self.assertEqual(report["medianLongGapSpacingMs"], 100)
+        self.assertIsNone(report["refreshHz"])
+        for gap in (50_000_000, 50_000_001):
+            one = rate.summarize(times([gap, 10_000_000]), [16_666_667], long_gaps=True)
+            self.assertEqual(len(one["longGaps"]), int(gap > 50_000_000))
+            self.assertIsNone(one["medianLongGapSpacingMs"])
+
     def test_old_fields_and_nearest_rank(self):
         stamps = times([16_000_000] * 95 + [32_000_000] * 3 + [50_000_000, 50_000_001])
         result = rate.summarize(stamps[::-1] + stamps, [16_000_000, 16_000_001])

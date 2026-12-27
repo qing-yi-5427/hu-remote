@@ -5,10 +5,12 @@ from unittest.mock import Mock, patch
 if __package__:
     from . import hp_link
     from .hp_link import private_address, read_trace, timing
+    from .link_correlation import compare_scans
     from .link_wifi_trial import phases, radio_samples
 else:
     import hp_link
     from hp_link import private_address, read_trace, timing
+    from link_correlation import compare_scans
     from link_wifi_trial import phases, radio_samples
 
 
@@ -21,6 +23,18 @@ def rows(times, ages=None):
 
 def sent(times):
     return [[i, t*1000] for i, t in enumerate(times)]
+
+
+def radio_series(*snapshots):
+    lines = []
+    for i, snapshot in enumerate(snapshots):
+        parts = [f"timestamp_ms={5000+i*100},rssi=-55,is_low_latency_activated=true"]
+        for radio, total, extra in snapshot:
+            parts.append(f"Radio Stats from radio_id={radio},scan_time_ms={total},{extra}")
+        parts.append(f"total_radio_on_time_ms=10000,total_scan_time_ms={200+i*10},"
+                     f"total_roam_scan_time_ms={90+i},radio_id=0,ssid=NEVER_EXPORT")
+        lines.append(",".join(parts))
+    return radio_samples("\n".join(lines), 4000*MS, [(0, 4000*MS, 5000*MS)], 6000*MS)
 
 
 class LinkTimingTest(unittest.TestCase):
@@ -48,6 +62,46 @@ class LinkTimingTest(unittest.TestCase):
         ])
         self.assertEqual(radio_samples(log, 2000*MS, clocks+[(2,3100*MS,4150*MS)], 4000*MS), [])
         self.assertEqual(radio_samples(log, 2000*MS, [], 4000*MS), [])
+
+    def test_radio_types_pair_by_id_and_never_double_count_or_export_identifiers(self):
+        def radio(ident, n):
+            return (ident, n*12, f"roam_scan_time_ms={n},background_scan_time_ms={n*2},"
+                    f"nan_scan_time_ms=0,pno_scan_time_ms={n*3},hotspot_2_scan_time_ms={n*4}")
+        series = radio_series([radio(4, 10), radio(2, 5)], [radio(2, 6), radio(4, 12)])
+        self.assertEqual(series, [
+            dict(atMs=0, active=True, scanDeltaMs=None),
+            dict(atMs=100, active=True, scanDeltaMs=[12, 24],
+                 scanByTypeMs=dict(roam=3, background=6, nan=0, pno=9, hotspot2=12)),
+        ])
+        times = [0, 20, 40, 60, 80, 100]
+        report = dict(pc=rows(times), sent=sent(times), uncertaintyMs=0, radio=series)
+        enriched = compare_scans(report)
+        del series[1]["scanByTypeMs"]
+        self.assertEqual(enriched, compare_scans(report))
+        self.assertEqual(enriched["pc"]["counts"]["increased"]["complete"], 1)
+
+    def test_radio_types_require_two_complete_monotonic_samples_for_each_counter(self):
+        def snapshot(a, b):
+            return [(0, 100, f"pno_scan_time_ms=2,roam_scan_time_ms={a}"),
+                    (1, 200, "pno_scan_time_ms=3," + b)]
+        series = radio_series(snapshot(4, "roam_scan_time_ms=10"),
+                              snapshot(14, "roam_scan_time_ms=0"),  # a reset hidden by the sum
+                              snapshot(14, ""), snapshot(14, "roam_scan_time_ms=1"),
+                              snapshot(14, "roam_scan_time_ms=1,roam_scan_time_ms=1"),
+                              snapshot(14, "roam_scan_time_ms=1"), snapshot(14, "roam_scan_time_ms=2"))
+        for sample in series[1:-1]:
+            self.assertEqual(sample["scanByTypeMs"], dict(pno=0))
+        self.assertEqual(series[-1]["scanByTypeMs"], dict(pno=0, roam=1))
+
+    def test_radio_reset_or_ambiguous_identity_invalidates_full_interval(self):
+        def radio(ident, n):
+            return (ident, n, "roam_scan_time_ms=10")
+        start = [radio(1, 50), radio(2, 60)]
+        for other in ([radio(1, 20), radio(2, 90)], [radio(1, 50), radio(3, 60)],
+                      [radio(1, 50), radio(1, 60)], [radio(1, 50), radio(2, -1)]):
+            with self.subTest(other=other):
+                _, sample = radio_series(start, other)
+                self.assertEqual(sample, dict(atMs=100, active=True, scanDeltaMs=None))
 
     def test_scheduling_gap(self):
         # The driver still delivered each marker on time, but three

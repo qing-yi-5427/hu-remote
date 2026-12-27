@@ -49,7 +49,7 @@ def interval_stats(gaps, duration, period):
     return result
 
 
-def summarize(observed, periods, buckets=False):
+def summarize(observed, periods, buckets=False, *, long_gaps=False):
     times = sorted(set(observed))
     if len(times) < 3:
         raise ValueError("no motion in the sample")
@@ -62,6 +62,16 @@ def summarize(observed, periods, buckets=False):
     gaps = [b - a for a, b in zip(times, times[1:])]
     result = interval_stats(gaps, duration, period)
     result.update(refreshPeriodNs=period, refreshHz=round(SECOND / period, 3) if period else None)
+    if long_gaps:
+        # Preserve strict thresholds before rounding. The trace is relative to
+        # the first present, never the wall clock or a previous session.
+        pauses = [(a - times[0], b - a) for a, b in zip(times, times[1:]) if b - a > 50_000_000]
+        spacing = [b[0] - a[0] for a, b in zip(pauses, pauses[1:])]
+        result.update(over90ms=sum(gap > 90_000_000 for _, gap in pauses),
+                      over100ms=sum(gap > 100_000_000 for _, gap in pauses),
+                      medianLongGapSpacingMs=round(statistics.median(spacing) / 1e6, 3) if spacing else None,
+                      longGaps=[dict(startMs=round(t / 1e6, 3), durationMs=round(gap / 1e6, 3))
+                                for t, gap in pauses])
     if buckets:
         # Count each completed interval once, in (start, end]. Keep empty
         # windows and use the actual duration of the final partial window.
@@ -75,7 +85,7 @@ def summarize(observed, periods, buckets=False):
     return result
 
 
-def measure(serial, layer, seconds, buckets=False):
+def measure(serial, layer, seconds, buckets=False, *, long_gaps=False):
     def shell(*args, timeout=5):
         return subprocess.check_output(["adb", "-s", serial, "shell", shlex.join(args)],
                                        encoding="utf-8", timeout=timeout)
@@ -120,7 +130,7 @@ def measure(serial, layer, seconds, buckets=False):
     duration = (max(observed) - start) / SECOND
     if abs(duration - elapsed) > 0.5:
         raise RuntimeError("motion did not cover the sample")
-    result = summarize(observed, periods, buckets)
+    result = summarize(observed, periods, buckets, long_gaps=long_gaps)
     if timeouts:
         result["pollTimeouts"] = timeouts
     return result
@@ -132,5 +142,7 @@ if __name__ == "__main__":
     parser.add_argument("layer")
     parser.add_argument("--seconds", type=int, default=12)
     parser.add_argument("--buckets", action="store_true", help="Also report 10-second windows")
+    parser.add_argument("--long-gaps", action="store_true",
+                        help="Include relative timing and cadence of presentation gaps over 50 ms")
     args = parser.parse_args()
-    print(json.dumps(measure(args.serial, args.layer, args.seconds, args.buckets)))
+    print(json.dumps(measure(args.serial, args.layer, args.seconds, args.buckets, long_gaps=args.long_gaps)))

@@ -193,6 +193,8 @@ def client_message(read):
 class Session:
     size = SIZE
     high_performance = False
+    public_format = serialization.PublicFormat.PKCS1
+    preselected = False
 
     def __init__(self, client, key, report):
         self.client = client
@@ -267,7 +269,7 @@ class Session:
         self.client.sendall(b"\x01\x21")
         check(self.receive(15) == b"\x21\0\0\0\x0a\x01\0RSA1\0\0\0\0", "rsa-request")
         public = self.key.public_key().public_bytes(serialization.Encoding.DER,
-                                                     serialization.PublicFormat.PKCS1)
+                                                     self.public_format)
         self.client.sendall(u32(len(public)+6) + b"\x01\0\0\0" + u16(len(public)) + public)
         self.stats["phase"] = "checking-identity"
         self.report()
@@ -293,28 +295,42 @@ class Session:
             capabilities[bit >> 3] |= 128 >> (bit & 7)
         if self.high_performance:
             capabilities[3] |= 0x0c
-        name = bytes(2) + u32(6) + capabilities + b"Hu Loopback"
+        name = bytes(2) + u32(2 if self.preselected else 6) + capabilities + b"Hu Loopback"
+        selection = b"" if self.preselected else struct.pack(">HHII", 10, 1, 7, 0)
         self.client.sendall(struct.pack(">HH", *self.size) + PIXEL_FORMAT + u32(len(name)) + name
-                            + struct.pack(">HHII", 10, 1, 7, 0))
-        select = self.receive(74)
-        check(select[:4] == b"\0H\0\x01" and select[8] in (0, 1, 2), "session-command")
-        self.stats.update(virtual=select[8] == 2, phase="encryption-request")
-        self.client.sendall(struct.pack(">HHI", 6, 1, 0))
-        offered = False
-        while True:
+                            + selection)
+        if not self.preselected:
+            select = self.receive(74)
+            check(select[:4] == b"\0H\0\x01" and select[8] in (0, 1, 2), "session-command")
+            self.stats.update(virtual=select[8] == 2)
+            self.client.sendall(struct.pack(">HHI", 6, 1, 0))
+        self.stats["phase"] = "encryption-request"
+        offered = requested = False
+        while not (offered and requested):
             message = client_message(self.receive)
             tag = message[0]
             if tag == 18:
                 check(message == b"\x12\0\0\x01\0\x01\0\x01\0\0\0\x01", "request")
-                break
+                check(not requested, "duplicate-request")
+                requested = True
+                if not self.preselected:
+                    break
+                continue
             check(tag in (0, 2, 10, 13, 21, 29, 33), "unexpected-setup")
             if tag == 2:
                 encodings = {v for v, in struct.iter_unpack(">i", message[4:])}
-                offered = 1103 in encodings
+                # Some ARD clients request the tunnel explicitly before listing
+                # video encodings and do not repeat 1103 in that list. Still
+                # require the full request and acknowledgement in both modes.
+                hp_encodings = self.high_performance and {1010, 1110} <= encodings
                 if self.high_performance:
-                    self.stats["hpEncodings"] = {1010, 1110} <= encodings
+                    self.stats["hpEncodings"] = hp_encodings
+                offered = 1103 in encodings or (self.preselected and requested and hp_encodings)
+                check(not (self.preselected and requested) or offered, "encryption-not-offered")
             elif tag == 29:
                 self.stats["virtualRequest"] = True
+                if self.preselected:
+                    self.stats["virtual"] = True
             elif tag == 10:
                 self.stats["control"] = message[3]
             elif tag == 0:
