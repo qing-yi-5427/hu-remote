@@ -149,20 +149,21 @@ class LanSafety(TestCase):
         self.assertFalse(lan_observe.assess(dict(report, mode="hevc")))
         self.assertTrue(lan_observe.assess(dict(report, mode="auto")))
         hevc = dict(report, android={**report["android"], "payloadType": 100})
-        for variant in ("baseline", "cadence", "parallel", "combined"):
+        for variant in ("baseline", "cadence", "parallel", "combined", "planes"):
             actual = dict(
                 hevc["android"],
-                activeCadence=variant in ("cadence", "combined"),
+                activeCadence=variant in ("cadence", "combined", "planes"),
                 videoStarts=1,
                 videoEnds=1,
                 mediaThreads=0,
                 releaseErrors=0,
                 planarHevc=True,
-                parallelHevc=variant in ("parallel", "combined"),
+                planeSlots=variant == "planes",
+                parallelHevc=variant in ("parallel", "combined", "planes"),
             )
             attempt = dict(hevc, android=actual, mode="hevc", variant=variant)
             self.assertTrue(lan_observe.assess(attempt))
-            for field in ("activeCadence", "parallelHevc"):
+            for field in ("activeCadence", "parallelHevc", "planeSlots"):
                 wrong = {**actual, field: not actual[field]}
                 self.assertFalse(lan_observe.assess(dict(attempt, android=wrong)))
             for metric in (

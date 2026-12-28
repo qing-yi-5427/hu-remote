@@ -172,7 +172,7 @@ def row(raw, index):
         "synthetic": flag(report, "synthetic"),
         "mode": category(report, "mode", ("hevc", "auto", "h264")),
         "size": category(report, "size", ("1920x1080", "3840x2160")),
-        "variant": category(report, "variant", ("baseline", "cadence", "parallel", "combined"))
+        "variant": category(report, "variant", ("baseline", "cadence", "parallel", "combined", "planes"))
         if "variant" in report
         else "baseline",
         "requestedSeconds": metric(report, "seconds"),
@@ -202,6 +202,8 @@ def row(raw, index):
         for value in ("n", "median", "max"):
             result[key + "_" + value] = metric(resources["measures"].get(key, {}), value)
     result.update(appSha256=app, observerSha256=observer, reportSha256=hashlib.sha256(raw).hexdigest())
+    if "planeSlots" in android:
+        result["android_planeSlots"] = flag(android, "planeSlots")
     for key in ("releaseMs", "mediaThreads", "releaseErrors", "videoStarts", "videoEnds"):
         if key in android:
             result["android_" + key] = metric(android, key)

@@ -84,16 +84,16 @@ class CodecProbe : Instrumentation() {
                 "tablet4" -> video(3408, 2272, 4)
                 "uhd" -> video(3840, 2160, 1)
                 "uhd4" -> video(3840, 2160, 4)
-                "matrix-legacy", "matrix-avc", "matrix-hevc420", "matrix-hevc444" -> {
+                "matrix-legacy", "matrix-avc", "matrix-hevc420", "matrix-hevc444", "matrix-planes" -> {
                     stage = "matrix"
                     MatrixProbe(mode, targetContext.assets, result) { guard() }.run()
                 }
                 "hevc420" -> video(1920, 1080, 4, hevc = 420)
                 "hardware444" -> video(1920, 1080, 4, hevc = 444)
                 "hardware444-uhd" -> video(3840, 2160, 4, hevc = 444)
-                "inline444-p3", "parallel444-p3" -> video(640, 384, 4, hevc = 444)
-                "hevc444", "inline444", "parallel444" -> video(1920, 1080, 4, hevc = 444)
-                "hevc-uhd", "inline444-uhd", "parallel444-uhd" -> video(3840, 2160, 4, hevc = 444)
+                "inline444-p3", "parallel444-p3", "planes444-p3" -> video(640, 384, 4, hevc = 444)
+                "hevc444", "inline444", "parallel444", "planes444" -> video(1920, 1080, 4, hevc = 444)
+                "hevc-uhd", "inline444-uhd", "parallel444-uhd", "planes444-uhd" -> video(3840, 2160, 4, hevc = 444)
                 else -> error("Unsupported mode")
             }
             guard(true)
@@ -184,11 +184,15 @@ class CodecProbe : Instrumentation() {
         val metadata = AtomicInteger()
         val compatibility = AtomicInteger()
         val parallel = AtomicInteger()
+        val retained = AtomicInteger()
+        val retain = mode.startsWith("planes")
+        val overlap = retain || mode.startsWith("parallel")
         val feed = object : VideoFeed {
+            override val planeSlots = retain
             override fun engine(): VideoEngine {
                 if (mode.startsWith("hardware") || hevc == 420) return VideoEngine()
-                if (mode.startsWith("inline") || mode.startsWith("parallel")) {
-                    val codec = Hevc444(w, h, mode.startsWith("parallel"))
+                if (mode.startsWith("inline") || overlap) {
+                    val codec = Hevc444(w, h, overlap)
                     if (!verifyP3) return VideoEngine(planar = codec)
                     return VideoEngine(planar = object : PlanarDecoder by codec {
                         private fun checked(token: Int, image: IntArray): Int {
@@ -247,6 +251,7 @@ class CodecProbe : Instrumentation() {
                         lowLatency.set(values[2].toInt())
                         compatibility.set(values.getOrNull(8)?.toInt() ?: 0)
                         parallel.set(values.getOrNull(9)?.toInt() ?: 0)
+                        retained.set(values.getOrNull(10)?.toInt() ?: 0)
                         hardware.set(values[1].toInt())
                     }
                     "5" -> error.set(values[1].toInt())
@@ -262,8 +267,9 @@ class CodecProbe : Instrumentation() {
                 }
                 result.put("hardware", hardware.get() == 1).put("lowLatency", lowLatency.get() == 1)
                     .put("planarHevc", compatibility.get() == 1).put("parallelHevc", parallel.get() == 1)
-                if (mode.startsWith("inline") || mode.startsWith("parallel")) {
-                    check(compatibility.get() == 1 && (parallel.get() == 1) == mode.startsWith("parallel"))
+                    .put("planeSlots", retained.get() == 1)
+                if (mode.startsWith("inline") || overlap) {
+                    check(compatibility.get() == 1 && (parallel.get() == 1) == overlap && (retained.get() == 1) == retain)
                 }
                 check(error.get() == 0)
                 stage = "decode"

@@ -18,7 +18,7 @@ MATRICES = {1: "bt709", 2: "unknown", 6: "smpte170m"}
 LABELS = tuple(itertools.product(MATRICES, (0, 1)))
 PATCHES = ((104, 90, 193), (160, 161, 55), (28, 128, 128), (218, 128, 128))
 MARKERS = ((81, 90, 240), (210, 16, 146), (81, 91, 81), (41, 240, 110))
-CASES = ("matrix-legacy", "matrix-avc", "matrix-hevc420", "matrix-hevc444")
+CASES = ("matrix-legacy", "matrix-avc", "matrix-hevc420", "matrix-hevc444", "matrix-planes")
 KEYS = {f"rgb_{matrix}_{full}_{index}" for matrix, full in LABELS for index in range(4)}
 
 

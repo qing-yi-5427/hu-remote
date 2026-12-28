@@ -64,6 +64,7 @@ BOOLEANS = {
     "resizing",
     "activeCadence",
     "parallelHevc",
+    "planeSlots",
     "passed",
 }
 NUMBERS = {
@@ -480,13 +481,14 @@ def assess(report):
         if "variant" in report:
             variant = report["variant"]
             if (
-                variant not in ("baseline", "cadence", "parallel", "combined")
+                variant not in ("baseline", "cadence", "parallel", "combined", "planes")
                 or android.get("releaseErrors") != 0
                 or android.get("mediaThreads") != 0
                 or android.get("videoStarts", 0) <= 0
                 or android["videoStarts"] != android.get("videoEnds")
-                or android.get("activeCadence") is not (variant in ("cadence", "combined"))
-                or android.get("parallelHevc") is not (variant in ("parallel", "combined"))
+                or android.get("activeCadence") is not (variant in ("cadence", "combined", "planes"))
+                or android.get("parallelHevc") is not (variant in ("parallel", "combined", "planes"))
+                or android.get("planeSlots", False) is not (variant == "planes")
                 or android.get("parallelHevc")
                 and (report["mode"] != "hevc" or not android.get("planarHevc"))
             ):
@@ -561,7 +563,7 @@ def main():
     parser.add_argument("--mode", required=True, choices=("original", "standard", "h264", "hevc", "auto"))
     parser.add_argument(
         "--variant",
-        choices=("baseline", "cadence", "parallel", "combined"),
+        choices=("baseline", "cadence", "parallel", "combined", "planes"),
         default="baseline",
         help="use an explicit experiment on an otherwise identical QA APK",
     )
@@ -576,7 +578,7 @@ def main():
         and args.mode not in ("h264", "auto", "hevc")
         or args.variant != "baseline"
         and args.mode not in ("h264", "auto", "hevc")
-        or args.variant in ("parallel", "combined")
+        or args.variant in ("parallel", "combined", "planes")
         and args.mode != "hevc"
         or args.mismatch_pin
         and not args.fixture

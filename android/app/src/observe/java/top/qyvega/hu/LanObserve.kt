@@ -42,9 +42,9 @@ class LanObserve : Instrumentation() {
             val seconds = checkNotNull(params.getString("seconds")).toInt()
             val size = checkNotNull(params.getString("size"))
             val variant = params.getString("variant") ?: "baseline"
-            check(variant in setOf("baseline", "cadence", "parallel", "combined"))
+            check(variant in setOf("baseline", "cadence", "parallel", "combined", "planes"))
             check(variant == "baseline" || mode in setOf("h264", "hevc", "auto"))
-            check(variant !in setOf("parallel", "combined") || mode == "hevc")
+            check(variant !in setOf("parallel", "combined", "planes") || mode == "hevc")
             check(mode in setOf("original","standard","h264","hevc","auto") && seconds in 5..45)
             check(size in setOf("1920x1080","3840x2160"))
             val dir = targetContext.cacheDir.resolve("qa-$nonce")
@@ -140,8 +140,9 @@ class LanObserve : Instrumentation() {
                 val actual = stats.optString("codec")
                 check(actual in setOf("h264", "hevc") && (mode == "auto" || mode == actual))
                 check(stats.optInt("commits",0) > 0)
-                check(stats.getBoolean("activeCadence") == (variant in setOf("cadence", "combined")))
-                check(stats.getBoolean("parallelHevc") == (variant in setOf("parallel", "combined")))
+                check(stats.getBoolean("activeCadence") == (variant in setOf("cadence", "combined", "planes")))
+                check(stats.getBoolean("parallelHevc") == (variant in setOf("parallel", "combined", "planes")))
+                check(stats.getBoolean("planeSlots") == (variant == "planes"))
                 check(stats.optInt("decoderErrors") == 0 && stats.optInt("videoChanges") == 0)
                 check(stats.optInt("assemblyStalls",-1) == 0 && stats.optInt("rejected",-1) == 0)
             } else {
@@ -229,8 +230,9 @@ class LanObserve : Instrumentation() {
                             override fun flush() = Unit
                             override fun close() = Unit
                         } },
-                        cadence = variant in setOf("cadence", "combined"),
-                        parallel = variant in setOf("parallel", "combined"))
+                        cadence = variant in setOf("cadence", "combined", "planes"),
+                        parallel = variant in setOf("parallel", "combined", "planes"),
+                        planeSlots = variant == "planes")
                 } else {
                     desktop = DesktopSurface(screen,handle,1,::reveal,{ fail(3) },true).apply {
                         measure = { _,_,_ -> renders.incrementAndGet() }
@@ -330,7 +332,7 @@ class LanObserve : Instrumentation() {
 
     companion object {
         private val SUMMARY = """streaming sampleVisible nativeSrtp encrypted width height stripes hardware lowLatency planarHevc decoderFailure
-            activeCadence spreadCount spreadMaxUs parallelHevc lateStripes supersededOutputs
+            activeCadence spreadCount spreadMaxUs parallelHevc planeSlots lateStripes supersededOutputs
             commits submitted decoded updates videoChanges audioFrames audioConcealed audioErrors decoderErrors
             referenceOnly catchUps peakPending assemblyStalls rejected beforeKey keyPictures assemblySkipped
             lost drops assemblyMalformed assemblyP95Ms receiveRetries videoRejected audioRejected

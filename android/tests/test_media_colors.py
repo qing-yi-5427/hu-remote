@@ -75,6 +75,9 @@ class MediaColors(TestCase):
 
     def test_unsupported_readbacks_do_not_turn_into_a_functional_pass(self):
         row = payload(1)
+        self.assertTrue(sample(dict(row, planeSlots=True), "matrix-planes")["passed"])
+        with self.assertRaises(probe.ProbeError):
+            sample(row, "matrix-planes")
         for case in ("matrix-avc", "matrix-legacy", "matrix-hevc420"):
             self.assertTrue(sample(dict(row, planarHevc=False), case)["passed"])
             with self.assertRaises(probe.ProbeError):

@@ -52,11 +52,11 @@ AUDIO = {"audio": 1, "audio-clean": 0, "audio-bursts": 58, "audio-restart": 1}
 CASES = [*AUDIO, *SIZES]
 # Isolate the vendor decoder without allowing known platform limitations to
 # be mistaken for a failure of the application's explicit HEVC path.
-for variant in ("hardware444", "inline444", "parallel444"):
+for variant in ("hardware444", "inline444", "parallel444", "planes444"):
     SIZES[variant] = (1920, 1080, 4)
     SIZES[variant + "-uhd"] = (3840, 2160, 4)
     HEVC[variant] = HEVC[variant + "-uhd"] = 444
-for variant in ("inline444-p3", "parallel444-p3"):
+for variant in ("inline444-p3", "parallel444-p3", "planes444-p3"):
     SIZES[variant] = (640, 384, 4)
     HEVC[variant] = 444
 STAGES = {
@@ -84,6 +84,7 @@ BOOL = {
     "lowLatency",
     "planarHevc",
     "parallelHevc",
+    "planeSlots",
     "p3ToSrgb",
     "chroma444",
     "passed",
@@ -250,7 +251,8 @@ def sample(raw, case, emulator):
             row.get("matrixSets") == 6
             and row.get("releaseErrors") == 0
             and row.get("codecError") == 0
-            and row.get("planarHevc") is (case == "matrix-hevc444")
+            and row.get("planarHevc") is (case in ("matrix-hevc444", "matrix-planes"))
+            and row.get("planeSlots", False) is (case == "matrix-planes")
             and (not row["planarHevc"] or row.get("hardware") is False)
             and media_colors.KEYS.issubset(row),
             "incomplete color readback",
@@ -274,9 +276,11 @@ def sample(raw, case, emulator):
             check(row.get("chroma444") is True, "lost full chroma resolution")
             check(not row.get("planarHevc") or row["hardware"] is False, "inconsistent HEVC decoder")
             check(not row.get("parallelHevc") or row.get("planarHevc") is True, "invalid HEVC worker")
-            if case.startswith(("inline", "parallel")):
+            if case.startswith(("inline", "parallel", "planes")):
                 check(
-                    row.get("planarHevc") is True and row.get("parallelHevc") is case.startswith("parallel"),
+                    row.get("planarHevc") is True
+                    and row.get("parallelHevc") is case.startswith(("parallel", "planes"))
+                    and row.get("planeSlots", False) is case.startswith("planes"),
                     "wrong software HEVC decoder",
                 )
             if case.endswith("-p3"):

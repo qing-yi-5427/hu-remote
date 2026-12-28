@@ -160,6 +160,12 @@ class ProbeTests(TestCase):
                     probe.sample(response(invalid), variant, False)
         p3 = dict(i444, parallelHevc=True, width=640, height=384, p3ToSrgb=True, p3Pictures=1204)
         self.assertTrue(probe.sample(response(p3), "parallel444-p3", False)["passed"])
+        planes = dict(p3, planeSlots=True)
+        self.assertTrue(probe.sample(response(planes), "planes444-p3", False)["passed"])
+        with self.assertRaises(probe.ProbeError):
+            probe.sample(response(p3), "planes444-p3", False)
+        with self.assertRaises(probe.ProbeError):
+            probe.sample(response(planes), "parallel444-p3", False)
         for invalid in (dict(p3, p3ToSrgb=False), dict(p3, p3Pictures=1203)):
             with self.assertRaises(probe.ProbeError):
                 probe.sample(response(invalid), "parallel444-p3", False)

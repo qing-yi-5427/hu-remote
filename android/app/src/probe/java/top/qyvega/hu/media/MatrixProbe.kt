@@ -20,7 +20,12 @@ internal class MatrixProbe(
     private val guard: () -> Unit,
 ) {
     private val legacy = mode == "matrix-legacy"
-    private val source = if (legacy) "avc" else mode.removePrefix("matrix-")
+    private val retain = mode == "matrix-planes"
+    private val source = when {
+        legacy -> "avc"
+        retain -> "hevc444"
+        else -> mode.removePrefix("matrix-")
+    }
     private val planar = source == "hevc444"
     private val width = 1920
     private val height = 1080
@@ -39,6 +44,7 @@ internal class MatrixProbe(
         }
         val failures = MediaLifetime.releaseErrors.get() - errors
         result.put("hardware", hardware == 1).put("planarHevc", planar).put("releaseErrors", failures)
+            .put("planeSlots", retain)
         check(hardware in 0..1 && failures == 0 && (!planar || hardware == 0))
     }
 
@@ -62,6 +68,7 @@ internal class MatrixProbe(
         }
 
         val feed = object : VideoFeed {
+            override val planeSlots = retain
             override fun engine(): VideoEngine {
                 if (source == "avc") return NativeVideo.engine(false, width, height, 4)
                 if (!planar) return VideoEngine()
@@ -95,6 +102,7 @@ internal class MatrixProbe(
                 when (parts[0]) {
                     "1" -> {
                         check((parts.getOrNull(8) == "1") == planar)
+                        check((parts.getOrNull(10) == "1") == retain)
                         seen.set(parts[1].toInt())
                     }
                     "2" -> ready(parts[1].toInt(), parts[2].toInt(), parts[3].toInt())
