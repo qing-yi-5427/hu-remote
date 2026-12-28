@@ -80,4 +80,14 @@ function vectors(emit) {
         strokes.push(shift(released, true), shift(released, false));
         emit(['doubleShift', first, released, both, split, stale, trace(strokes)]);
     }
+
+    for (const [code, slot, scan, extended] of [
+        ['KeyN', 'N', 0x31, false], ['KeyI', 'I', 0x17, false],
+        ['Space', 'Space', 0x39, false], ['Enter', 'Enter', 0x1c, false],
+        ['ArrowLeft', 'ArrowLeft', 0x4b, true], ['Backspace', 'Backspace', 0x0e, false],
+        ['Escape', 'Escape', 0x01, false], ['Digit1', '1', 0x02, false],
+    ]) for (const split of [false, true]) {
+        const strokes = [[code, 'Process', true], [code, 'Process', false]];
+        emit(['imeProcess', slot, scan, extended, split, trace(strokes)]);
+    }
 }

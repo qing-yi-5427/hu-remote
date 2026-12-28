@@ -180,3 +180,121 @@ pub(super) fn double_shift(r: &Value) -> Value {
     stroke(released, false, true, false, 50);
     wire(out)
 }
+
+pub(super) fn process(r: &Value) -> Value {
+    let mut h = Harness::default();
+    let physical = Key::from_name(r[1].as_str().unwrap()).unwrap();
+    let flags =
+        ((r[2].as_u64().unwrap() as isize) << 16) | (isize::from(r[3].as_bool().unwrap()) << 24);
+    let split = r[4].as_bool().unwrap();
+    let mut output = vec![];
+    h.state()
+        .keys
+        .capture
+        .simulate_flags(VK_PROCESSKEY, true, flags, 0);
+    let mut events = vec![key(physical, true)];
+    if split {
+        output.extend(h.frame(0., &events));
+        events.clear();
+    }
+    // A repaint or unrelated input can separate Process from IME start.
+    h.state()
+        .keys
+        .capture
+        .simulate_flags(VK_PROCESSKEY, false, flags, 1);
+    events.extend([
+        Event::PointerGone,
+        Event::Ime(egui::ImeEvent::Enabled),
+        key(physical, false),
+        Event::Ime(egui::ImeEvent::Disabled),
+    ]);
+    output.extend(h.frame(0.01, &events));
+    assert!(h.input.pressed.is_empty() && h.state().keys.is_empty());
+    wire(output)
+}
+
+#[test]
+fn ime_process_does_not_activate_keyboard_pointer_and_keeps_the_actual_commit() {
+    let mut h = Harness::default();
+    h.state().config.keyboard_pointer = true;
+    let capture = &mut h.state().keys.capture;
+    capture.simulate_flags(VK_PROCESSKEY, true, 0x14b << 16, 0);
+    capture.simulate_flags(VK_PROCESSKEY, false, 0x14b << 16, 1);
+    assert!(
+        h.frame(0., &[key(Key::ArrowLeft, true), key(Key::ArrowLeft, false)])
+            .is_empty()
+    );
+    let events = [
+        Event::Ime(egui::ImeEvent::Enabled),
+        Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+        Event::Ime(egui::ImeEvent::Commit("你".into())),
+        Event::Ime(egui::ImeEvent::Disabled),
+        Event::Text("你".into()),
+    ];
+    let mut texts = vec![];
+    h.input.process_events(
+        (&events, (Modifiers::NONE, Some(h.hover))),
+        clipboard_keys::Frame::default(),
+        &h.screen,
+        &h.options,
+        &mut |event| {
+            let Output::Text(s) = event else {
+                panic!("IME leaked {event:?}")
+            };
+            texts.push(s.to_owned());
+            true
+        },
+        &mut |_| panic!("unexpected clipboard action"),
+    );
+    assert_eq!(texts, ["你"]);
+
+    // No physical slot is known for this process message. It must not
+    // swallow the next real keyboard-pointer command in that frame.
+    h.state()
+        .keys
+        .capture
+        .simulate_flags(VK_PROCESSKEY, true, 0, 2);
+    h.state()
+        .keys
+        .capture
+        .simulate_flags(VK_LEFT, true, 0x14b << 16, 3);
+    assert_eq!(
+        h.frame(0.03, &[key(Key::ArrowLeft, true)]),
+        [Output::Pointer(188, 150, 0)]
+    );
+}
+
+#[test]
+fn process_is_not_a_remote_shortcut_or_unlock_but_still_releases_a_real_down() {
+    let mut h = Harness::default();
+    h.options.sync_clipboard = true;
+    h.state().locked = true;
+    for (scan, code, event) in [
+        (0x01, Key::Escape, key(Key::Escape, true)),
+        (0x2e, Key::C, Event::Copy),
+        (0x2d, Key::X, Event::Cut),
+        (0x2f, Key::V, Event::Paste("synthetic".into())),
+    ] {
+        let capture = &mut h.state().keys.capture;
+        capture.simulate_flags(VK_PROCESSKEY, true, scan << 16, 0);
+        capture.simulate_flags(VK_PROCESSKEY, false, scan << 16, 1);
+        assert!(h.frame(0., &[event, key(code, false)]).is_empty());
+        assert!(h.input.pointer_locked() && !h.input.paste_pending_release);
+    }
+    h.state()
+        .keys
+        .capture
+        .simulate_flags(VK_A, true, 0x1e << 16, 2);
+    assert_eq!(h.frame(0.01, &[key(Key::A, true)]), [Output::Key(97, true)]);
+    h.state()
+        .keys
+        .capture
+        .simulate_flags(VK_PROCESSKEY, false, 0x1e << 16, 3);
+    assert_eq!(
+        h.frame(0.02, &[key(Key::A, false)]),
+        [Output::Key(97, false)]
+    );
+    assert!(h.input.pressed.is_empty());
+    assert!(h.frame(0.03, &[key(Key::Escape, true)]).is_empty());
+    assert!(!h.input.pointer_locked());
+}

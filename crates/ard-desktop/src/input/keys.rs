@@ -152,6 +152,8 @@ pub(super) enum Location {
     // WM_(SYS)DEADCHAR supplies no printable text for this press. Ignore
     // egui's physical-key fallback and preserve the next composed text.
     DeadEcho,
+    // VK_PROCESSKEY means the Windows IME owns the physical key.
+    ProcessEcho,
 }
 
 #[derive(Default)]
@@ -201,6 +203,21 @@ impl Frame {
             Change::Boundary { location, .. } => Some(*location),
             _ => None,
         })
+    }
+}
+
+/// Only mark physical keys mapped by both winit 0.30 and egui-winit
+/// 0.33. A process event with no fallback must not consume the next real
+/// key. Classify the message in place, retaining neither scan nor text.
+fn process_fallback(flags: isize) -> bool {
+    let code = flags >> 16 & 0xff;
+    if flags & (1 << 24) != 0 {
+        // Extended Enter, divide and the navigation block.
+        matches!(code, 0x1c | 0x35 | 0x47..=0x49 | 0x4b | 0x4d | 0x4f..=0x53)
+    } else {
+        // Printable area, editing keys, function keys and numeric keypad.
+        matches!(code, 0x01..=0x1c | 0x1e..=0x29 | 0x2b..=0x35 | 0x39
+            | 0x3b..=0x44 | 0x47..=0x52 | 0x57 | 0x58 | 0x64..=0x6e | 0x76)
     }
 }
 
@@ -422,6 +439,15 @@ impl Pending {
             return;
         }
         let symbol = match vk {
+            VK_PROCESSKEY => {
+                if process_fallback(flags) {
+                    self.push(Change::Boundary {
+                        down,
+                        location: Location::ProcessEcho,
+                    });
+                }
+                return;
+            }
             VK_CAPITAL => CAPS,
             VK_SCROLL => 0xff14,
             VK_NUMLOCK => 0xff7f,

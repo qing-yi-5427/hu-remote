@@ -478,6 +478,23 @@ impl RemoteInput {
             if self.captured && self.studio.is_some() {
                 use keys::Location;
                 let boundary = match event {
+                    // IME startup can follow in a later repaint. Drop only
+                    // the fallback event from this native Process message.
+                    Event::Key {
+                        key,
+                        physical_key: Some(physical),
+                        pressed,
+                        ..
+                    } if key == physical
+                        && native.next_location() == Some(Location::ProcessEcho) =>
+                    {
+                        Some((*pressed, Location::ProcessEcho))
+                    }
+                    Event::Copy | Event::Cut | Event::Paste(_)
+                        if native.next_location() == Some(Location::ProcessEcho) =>
+                    {
+                        Some((true, Location::ProcessEcho))
+                    }
                     // A dead key has no logical character. Only winit's
                     // printable physical fallback can be its Key event.
                     Event::Key {
@@ -517,6 +534,16 @@ impl RemoteInput {
                         Location::ClearEcho | Location::MultiplyEcho
                     ) {
                         continue;
+                    }
+                    if native.location == Location::ProcessEcho {
+                        if matches!(event, Event::Key { key: Key::V, .. } | Event::Paste(_)) {
+                            // Do not infer a missing Ctrl+V on release.
+                            self.paste_pending_release = true;
+                        }
+                        // A real down preceding IME startup still owns its up.
+                        if !matches!(event, Event::Key { pressed: false, .. }) {
+                            continue;
+                        }
                     }
                     keypad = native.location == Location::Keypad
                         && match event {
