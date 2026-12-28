@@ -831,6 +831,7 @@ impl Shared {
             // cancels the matching job id, even across a route transition.
             Input::Refresh
             | Input::SelectDisplay(_)
+            | Input::ReconcileDisplay
             | Input::ClipboardSync { .. }
             | Input::CancelTransfer(_) => (),
             _ => self.advanced.writable()?,
@@ -1411,6 +1412,8 @@ fn open_session(
 
 #[cfg(test)]
 mod tests {
+    mod displays;
+
     use super::*;
     use crate::wire::Tunnel;
 

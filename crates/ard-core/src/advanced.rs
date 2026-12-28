@@ -46,6 +46,7 @@ pub struct AdvancedOptions {
 }
 
 pub enum StudioEvent {
+    /// Ordered by framebuffer x then y for per-platform display menus.
     Displays {
         displays: Vec<RemoteDisplay>,
         selected: Option<u32>,
@@ -110,7 +111,7 @@ impl AdvancedState {
         let enabled = options.is_some();
         let options = options.unwrap_or_default();
         let mut selection = Selection::default();
-        selection.prefer_main = options.prefer_main;
+        selection.prefer_main = options.prefer_main && display == DisplayMode::Shared;
         let observe_only = options.view_only || observe;
         Self {
             enabled,

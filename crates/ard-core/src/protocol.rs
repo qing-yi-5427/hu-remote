@@ -178,6 +178,8 @@ pub(crate) enum Input {
     Video(Signal),
     ViewportChanged,
     SelectDisplay(Option<u32>),
+    /// Apply the latest automatic choice without committing a user choice.
+    ReconcileDisplay,
     ViewOnly(bool),
     Wheel {
         x: u16,
@@ -234,6 +236,8 @@ pub(crate) struct PointerState {
     released_on_resize: u8,
     magnify: Option<(u16, u16)>,
     pressed: Vec<u32>,
+    /// None is the combined view requested in the initial session setup.
+    sent_display: Option<u32>,
 }
 
 impl PointerState {
@@ -285,10 +289,8 @@ impl Input {
                 return Ok(());
             }
         }
-        if matches!(
-            self,
-            Self::ViewportChanged | Self::SelectDisplay(_) | Self::ViewOnly(true)
-        ) && let Some((x, y)) = state.magnify.take()
+        if matches!(self, Self::ViewportChanged | Self::ViewOnly(true))
+            && let Some((x, y)) = state.magnify.take()
         {
             send(writer, &gestures::magnify(x, y, 8, 1.0))?;
         }
@@ -333,21 +335,30 @@ impl Input {
                     }
                 }
             }
-            Self::SelectDisplay(id) => {
+            Self::SelectDisplay(_) | Self::ReconcileDisplay => {
+                // Display IDs can change again before the writer wakes.
+                // Never put a stale automatic choice back into the list.
                 let mut selection = shared.advanced.selection.lock().unwrap();
-                if selection.select(id) {
-                    let displays = selection.displays.clone();
-                    drop(selection);
-                    if state.buttons != 0 {
-                        send(writer, &pointer(state.position.0, state.position.1, 0))?;
-                        state.released_on_resize |= std::mem::take(&mut state.buttons);
+                if let Self::SelectDisplay(id) = self {
+                    if !selection.select(id) {
+                        return Ok(());
                     }
-                    send(writer, &select_message(id))?;
-                    shared.send_event(Event::Studio(StudioEvent::Displays {
-                        displays,
-                        selected: id,
-                    }));
+                    shared.send_event(selection.event());
                 }
+                let selected = selection.selected;
+                drop(selection);
+                if selected == state.sent_display {
+                    return Ok(());
+                }
+                if let Some((x, y)) = state.magnify.take() {
+                    send(writer, &gestures::magnify(x, y, 8, 1.0))?;
+                }
+                if state.buttons != 0 {
+                    send(writer, &pointer(state.position.0, state.position.1, 0))?;
+                    state.released_on_resize |= std::mem::take(&mut state.buttons);
+                }
+                send(writer, &select_message(selected))?;
+                state.sent_display = selected;
             }
             Self::ViewOnly(enabled) => {
                 if enabled {
@@ -760,7 +771,19 @@ impl Protocol {
                 1101 if shared.native => {
                     let (width, height, count, _) =
                         (reader.u16()?, reader.u16()?, reader.u16()?, reader.u16()?);
-                    reader.skip(count as usize * 28)?;
+                    let ext = &shared.advanced;
+                    if reader.tunnel.is_some()
+                        && ext.enabled
+                        && ext.exchange_allowed()
+                        && ext.selection.lock().unwrap().accepts_legacy()
+                    {
+                        let displays = DisplayInfo::legacy(reader, count)?;
+                        let mut selection = ext.selection.lock().unwrap();
+                        selection.displays = displays;
+                        shared.send_event(selection.event());
+                    } else {
+                        reader.skip(usize::from(count) * 28)?;
+                    }
                     refresh |= self.resize(width, height, shared)?;
                 }
                 1102 if shared.native => {
@@ -895,7 +918,7 @@ impl Protocol {
 
     fn display_info2(
         &mut self,
-        reader: &mut impl Read,
+        reader: &mut Inbound<impl Read>,
         width: u16,
         height: u16,
         shared: &Shared,
@@ -904,10 +927,12 @@ impl Protocol {
         let content = reader.read_bytes(size, u16::MAX as usize)?;
         let info = DisplayInfo::parse(&content)?;
         let (raw_width, raw_height) = (info.width, info.height);
-        shared
-            .advanced
-            .current
-            .store(info.current, Ordering::Release);
+        if reader.tunnel.is_some() {
+            shared
+                .advanced
+                .current
+                .store(info.current, Ordering::Release);
+        }
         if let Some(route) = &shared.advanced.route {
             let prior = route.reported_virtual();
             let action = route.display_info(&info, (width, height));
@@ -939,21 +964,19 @@ impl Protocol {
                     .map_err(io::Error::other)?;
             }
         }
-        if shared.advanced.enabled
+        if reader.tunnel.is_some()
+            && shared.advanced.enabled
             && !info.displays.is_empty()
             && shared.advanced.exchange_allowed()
         {
             let mut selection = shared.advanced.selection.lock().unwrap();
             let changed = selection.update(info.displays);
-            let selected = selection.selected;
-            let displays = selection.displays.clone();
+            shared.send_event(selection.event());
             drop(selection);
             if changed && shared.advanced.display == crate::DisplayMode::Shared {
                 shared
-                    .queue(Input::SelectDisplay(selected))
+                    .queue(Input::ReconcileDisplay)
                     .map_err(io::Error::other)?;
-            } else {
-                shared.send_event(Event::Studio(StudioEvent::Displays { displays, selected }));
             }
         }
         let (width, height) = if width > 0 && height > 0 {

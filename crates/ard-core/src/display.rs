@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Native counterpart of vendor/viewer/ard/display-info.js.
 use crate::wire::{ReadWire, invalid};
+use crate::{Event, StudioEvent};
 use std::io;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +27,30 @@ pub(crate) struct DisplayInfo {
 }
 
 impl DisplayInfo {
+    /// Version 1 (1101) describes size and id only. Preserve server order
+    /// when coordinates and the main-display bit are unavailable.
+    pub fn legacy(reader: &mut impl io::Read, count: u16) -> io::Result<Vec<RemoteDisplay>> {
+        let mut displays = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let id = reader.u32()?;
+            let width = i32::from(reader.u16()?);
+            let height = i32::from(reader.u16()?);
+            reader.skip(20)?;
+            displays.push(RemoteDisplay {
+                id,
+                main: false,
+                scale: 1.,
+                x: 0,
+                y: 0,
+                fb_x: 0,
+                fb_y: 0,
+                width,
+                height,
+            });
+        }
+        Ok(displays)
+    }
+
     /// Input excludes the u16 frame length. A screen can vanish mid-report.
     /// Only complete entries in this record are meaningful.
     pub fn parse(mut data: &[u8]) -> io::Result<Self> {
@@ -40,7 +65,8 @@ impl DisplayInfo {
         let flags = data.u32()?;
         let count = data.u16()? as usize;
         let mut displays = Vec::with_capacity(count.min(data.len() / 56));
-        for mut row in data.chunks_exact(56).take(count) {
+        for entry in data.as_chunks::<56>().0.iter().take(count) {
+            let mut row = entry.as_slice();
             let scale = f64::from_be_bytes(row.array()?);
             row.skip(8)?;
             let id = row.u32()?;
@@ -87,9 +113,25 @@ pub(crate) struct Selection {
     pub selected: Option<u32>,
     pub prefer_main: bool,
     decided: bool,
+    detailed: bool,
 }
 
 impl Selection {
+    pub fn accepts_legacy(&self) -> bool {
+        !self.detailed
+    }
+
+    /// Keep the wire order for role recovery. displayMenuEntries orders
+    /// labels by the combined framebuffer, not by logical points or by id.
+    pub fn event(&self) -> Event {
+        let mut displays = self.displays.clone();
+        displays.sort_by_key(|d| (d.fb_x, d.fb_y));
+        Event::Studio(StudioEvent::Displays {
+            displays,
+            selected: self.selected,
+        })
+    }
+
     pub fn select(&mut self, id: Option<u32>) -> bool {
         if id.is_some_and(|id| !self.displays.iter().any(|d| d.id == id)) {
             return false;
@@ -106,6 +148,12 @@ impl Selection {
             return false;
         }
         let before = self.selected;
+        if !self.detailed && before.is_some_and(|id| !displays.iter().any(|d| d.id == id)) {
+            // A legacy list carries no role information. Its row number
+            // cannot identify a secondary screen in the detailed list.
+            self.displays.clear();
+        }
+        self.detailed = true;
         if let Some(id) = before
             && !displays.iter().any(|d| d.id == id)
         {
