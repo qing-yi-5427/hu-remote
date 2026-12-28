@@ -257,6 +257,12 @@ abstract class ExchangeCases {
                         // Restored focus alone must not let the local send
                         // overtake a key still waiting for the renderer.
                         SystemClock.sleep(220)
+                        if (args.getString("huCopyLate") == "true") {
+                            // A stalled input path may resume after the copy's
+                            // 1800 ms read deadline. A late key must never
+                            // overwrite the already synchronized newer clip.
+                            SystemClock.sleep(PendingTextCopy.WINDOW_MS + 100)
+                        }
                         checkpoint(scenario, Step.DELIVER_FOCUSED)
                     }
                     val expected=if (newer) localText else "Hu·copy-$command"
