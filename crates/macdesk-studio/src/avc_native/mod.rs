@@ -3,7 +3,6 @@
 
 mod foundation;
 mod graphics;
-#[cfg(test)]
 mod hevc_compat;
 mod software;
 
@@ -26,6 +25,13 @@ const MAX_PENDING: usize = 64;
 // In-box H.264 can emit its first DXGI output only on submission 17.
 const MAX_STARTUP_PICTURES: usize = 16;
 const MAX_STARTUP_BYTES: usize = 8 << 20;
+
+/// Probe only the optional software decoder and D3D11 presentation.
+/// This is a separate, opt-in capability. Never use it to enable Auto
+/// HEVC or report hardware decoding support.
+pub fn hevc_software_supported() -> bool {
+    hevc_compat::available() && graphics::device(None, false, false).is_ok()
+}
 
 pub fn supported() -> bool {
     graphics::choose().is_ok() && software::Software::new().is_ok()
@@ -92,8 +98,7 @@ impl Flow {
 enum Engine {
     Hardware(Box<foundation::Hardware>),
     Software(software::Software),
-    #[cfg(test)]
-    TestHevc(hevc_compat::Decoder),
+    Hevc(hevc_compat::Decoder),
 }
 
 impl Engine {
@@ -169,8 +174,7 @@ impl AvcDecoder {
     pub fn backend(&self) -> &'static str {
         match self.engine {
             Engine::Hardware(_) => "mf-d3d11",
-            #[cfg(test)]
-            Engine::TestHevc(_) => "ffmpeg-hevc444-d3d11",
+            Engine::Hevc(_) => "ffmpeg-hevc444-d3d11",
             Engine::Software(_) if self.warp => "openh264-warp",
             Engine::Software(_) => "openh264-d3d11",
         }
@@ -180,8 +184,7 @@ impl AvcDecoder {
         let hardware = match &mut self.engine {
             Engine::Software(sw) => return sw.submit(token, &pic.data, &mut self.flow),
             Engine::Hardware(hw) => hw,
-            #[cfg(test)]
-            Engine::TestHevc(sw) => return sw.submit(token, &pic.data, &mut self.flow),
+            Engine::Hevc(sw) => return sw.submit(token, &pic.data, &mut self.flow),
         };
         let result = hardware.submit(token, &pic.data, pic.random_access, &mut self.flow);
         if self.flow.started {

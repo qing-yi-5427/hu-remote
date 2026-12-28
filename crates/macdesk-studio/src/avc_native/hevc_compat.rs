@@ -1,5 +1,5 @@
-//! Private-desktop comparison of the Android 4:4:4 compatibility decoder
-//! against the Windows NVDEC path. The application does not load this engine.
+//! Optional HEVC 4:4:4 software backend, shared with Android through
+//! the replaceable v1 decoder interface. NVDEC remains first choice.
 
 use super::*;
 use libloading::os::windows::{
@@ -48,13 +48,13 @@ impl Decoder {
             return Err("invalid 4:4:4 stream");
         }
         let path = std::env::current_exe()
-            .map_err(|_| "test executable")?
+            .map_err(|_| "HEVC executable path")?
             .with_file_name("hu-avcodec-aac.dll");
         if !path.is_absolute() {
             return Err("invalid codec library location");
         }
-        // SAFETY: The private launcher copies the requested test module
-        // beside the test executable. Function signatures mirror the v1 C
+        // SAFETY: Use only the executable directory and system imports,
+        // never PATH or the working directory. Signatures mirror the v1 C
         // exports in android/tools/hevc.c. Keep the library until close.
         unsafe {
             let library = Library::load_with_flags(
@@ -147,8 +147,27 @@ impl Drop for Decoder {
     }
 }
 
+pub(super) fn available() -> bool {
+    // A decoder context with the negotiated full 4K upper test geometry.
+    // Opening it checks all v1 exports, the FFmpeg registration and ABI.
+    let mut stream = StreamConfig {
+        codec: VideoCodec::Hevc,
+        generation: 1,
+        ..Default::default()
+    };
+    stream.answer.video.width = 3840;
+    stream.answer.video.height = 2160;
+    stream.answer.video.stripes = 4;
+    Decoder::open(stream).is_ok()
+}
+
 impl AvcDecoder {
-    pub(super) fn compare_hevc(
+    pub(crate) fn hevc(surface: &VideoSurface, stream: StreamConfig, wide: bool) -> Report<Self> {
+        let device = graphics::device(None, false, false)?;
+        Self::hevc_with_device(surface, stream, wide, &device)
+    }
+
+    pub(super) fn hevc_with_device(
         surface: &VideoSurface,
         stream: StreamConfig,
         wide: bool,
@@ -159,7 +178,7 @@ impl AvcDecoder {
         Ok(Self::with_engine(
             stream,
             target,
-            Engine::TestHevc(decoder),
+            Engine::Hevc(decoder),
             false,
         ))
     }

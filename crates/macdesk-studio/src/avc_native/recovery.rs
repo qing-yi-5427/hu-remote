@@ -21,7 +21,7 @@ impl TestDecoder {
         let device = graphics::device(adapter, hardware, warp).unwrap();
         if mode == "hevc-cpu" {
             return Self::Direct(Box::new(
-                AvcDecoder::compare_hevc(surface, stream, wide, &device).unwrap(),
+                AvcDecoder::hevc_with_device(surface, stream, wide, &device).unwrap(),
             ));
         }
         Self::Direct(Box::new(

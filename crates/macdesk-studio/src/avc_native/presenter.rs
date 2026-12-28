@@ -230,6 +230,52 @@ impl NativePresenter {
         Ok(())
     }
 
+    /// Upload 8-bit HEVC stripes without chroma subsampling or an RGB round trip.
+    pub(crate) fn stage_i444(
+        &mut self,
+        token: i64,
+        size: (u16, u16),
+        planes: [(&[u8], u32); 3],
+        color: [u8; 4],
+    ) -> Report<()> {
+        let t = &mut self.target;
+        if t.kind != NativeFormat::Hevc444 {
+            return Err("expected HEVC stripe");
+        }
+        let frame = t.reserve_layer(token, size.0, size.1, color)?;
+        let w = u32::from(t.width);
+        let h = u32::from(size.1);
+        for (i, (bytes, pitch)) in planes.into_iter().enumerate() {
+            if pitch < w || u64::from(h - 1) * u64::from(pitch) + u64::from(w) > bytes.len() as u64
+            {
+                return Err("invalid HEVC plane");
+            }
+            let area = D3D11_BOX {
+                left: 0,
+                top: i as u32 * h,
+                front: 0,
+                right: w,
+                bottom: (i as u32 + 1) * h,
+                back: 1,
+            };
+            // SAFETY: Extents checked above, immediate context copies all
+            // required bytes before the caller can recycle the AVFrame.
+            unsafe {
+                t.context.UpdateSubresource(
+                    &t.atlas.texture,
+                    frame.layer as u32,
+                    Some(&area),
+                    bytes.as_ptr().cast(),
+                    pitch,
+                    0,
+                );
+            }
+        }
+        t.color = Some(color);
+        t.staged.insert(token, frame);
+        Ok(())
+    }
+
     pub(crate) fn stage_gpu(
         &mut self,
         token: i64,

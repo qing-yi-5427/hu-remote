@@ -261,7 +261,7 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
                     match &mut decoder.engine {
                         Engine::Hardware(hw) => hw.finish_clip(flow).unwrap(),
                         Engine::Software(sw) => sw.finish_clip(flow).unwrap(),
-                        Engine::TestHevc(_) => panic!("delayed HEVC output"),
+                        Engine::Hevc(_) => panic!("delayed HEVC output"),
                     }
                     assert!(flow.pending.is_empty());
                 }
