@@ -25,6 +25,7 @@ pub(crate) struct Driver<'a> {
     route: &'a Route,
     hp: Option<HpSession>,
     media: Option<MediaWorker>,
+    committed: Option<u64>,
     restore_control: bool,
     cursor: CursorPolicy,
     configured_cursor: Capture,
@@ -49,6 +50,7 @@ impl<'a> Driver<'a> {
             route,
             hp: None,
             media: None,
+            committed: None,
             restore_control: route.needs_observe(),
             configured_cursor: cursor.offer(),
             cursor,
@@ -75,6 +77,7 @@ impl<'a> Driver<'a> {
 
     fn bind(&mut self) -> Result<(), Error> {
         self.media.take();
+        self.committed = None;
         let opts = self.route.options.as_ref().ok_or(Error::Closed)?;
         let (local, peer) = self.shared.media_addresses()?;
         self.media = Some(MediaWorker::bind(
@@ -116,17 +119,25 @@ impl<'a> Driver<'a> {
                     wire,
                     keys,
                 } => {
+                    self.route.offered(generation);
                     self.worker()?.stage(generation, &keys)?;
                     self.send(&wire)?;
                 }
                 Action::Ports(ports) => self.worker()?.set_ports(ports)?,
                 Action::Activate(stream) => {
-                    self.route.activated(stream);
-                    publish_video(self.shared, stream);
-                    self.worker()?.commit(stream)?;
+                    if self.route.activated(stream) {
+                        publish_video(self.shared, stream);
+                        self.worker()?.commit(stream)?;
+                        self.committed = Some(stream.generation);
+                    } else {
+                        // The reader saw a contradiction while this answer
+                        // was queued. Discard staged datagrams as well.
+                        self.worker()?.abort(stream.generation)?;
+                    }
                 }
                 Action::RequestIntra { generation } => self.worker()?.full_intra(generation)?,
                 Action::Abandon { generation } => {
+                    self.route.abandoned(generation);
                     if let Some(worker) = &self.media {
                         let _ = worker.abort(generation);
                     }
@@ -191,6 +202,11 @@ impl<'a> Driver<'a> {
             }
             GateAction::Hold => {
                 self.restore_control = true;
+                if self.route.active().is_none()
+                    && let Some(generation) = self.committed
+                {
+                    self.worker()?.silence_feedback(generation)?;
+                }
                 protocol::Input::ViewOnly(true).send(self.writer, self.shared, pointer)?;
                 self.feed(Input::Hold)?;
             }

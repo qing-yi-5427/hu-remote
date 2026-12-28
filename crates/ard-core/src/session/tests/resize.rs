@@ -24,7 +24,7 @@ fn display(flags: u32) -> DisplayInfo {
     }
 }
 
-fn activated(granted: bool) -> (MemoryRfb, SessionControl) {
+fn opening(granted: bool) -> (MemoryRfb, SessionControl, StreamConfig) {
     let mut rfb = MemoryRfb::new();
     let video = VideoOptions::new(VideoCodec::H264, Arc::new(|_| {}));
     let access = &mut Arc::get_mut(&mut rfb.shared).unwrap().advanced;
@@ -45,7 +45,14 @@ fn activated(granted: bool) -> (MemoryRfb, SessionControl) {
     };
     stream.answer.video.width = 1920;
     stream.answer.video.height = 1080;
-    route.activated(stream);
+    (rfb, control, stream)
+}
+
+fn activated(granted: bool) -> (MemoryRfb, SessionControl) {
+    let (rfb, control, stream) = opening(granted);
+    let route = rfb.shared.advanced.route.as_ref().unwrap();
+    route.offered(stream.generation);
+    assert!(route.activated(stream));
     (rfb, control)
 }
 
@@ -73,7 +80,8 @@ fn frozen_capture_rejects_late_outputs_until_a_replacement_is_acknowledged() {
     assert!(!control.presented(1));
     for generation in [2, 3] {
         next.generation = generation;
-        route.activated(next);
+        route.offered(next.generation);
+        assert!(route.activated(next));
         assert!(control.before_present(generation));
         assert!(control.video_frozen(1));
         assert!(!control.video_frozen(generation));
@@ -114,6 +122,85 @@ fn display_hold_can_release_the_same_generation_but_revokes_a_frozen_picture() {
     assert_eq!(route.display_info(&display(5), (0, 0)), GateAction::Restart);
     assert!(!control.video_frozen(1));
     assert!(!control.presented(1));
+}
+
+#[test]
+fn lost_display_disowns_queued_answers_even_before_the_first_picture() {
+    for presented_first in [false, true] {
+        for answered_early in [false, true] {
+            let (rfb, control, mut stream) = opening(false);
+            let route = rfb.shared.advanced.route.as_ref().unwrap();
+            // A physical report preceding all virtual evidence is normal.
+            assert_eq!(route.display_info(&display(4), (0, 0)), GateAction::None);
+            assert_eq!(route.display_info(&display(5), (0, 0)), GateAction::None);
+            if presented_first {
+                route.offered(1);
+                assert!(route.activated(stream));
+                assert!(control.before_present(1) && control.presented(1));
+                assert!(route.begin_resize(NEXT, false).unwrap());
+                stream.generation += 1;
+            }
+            let old = stream.generation;
+            route.offered(old);
+            if answered_early {
+                assert!(route.activated(stream));
+                assert!(control.before_present(old));
+            }
+            // The TCP reader updates ownership synchronously. No writer
+            // signals are drained between these reports and the answer.
+            assert_eq!(route.display_info(&display(4), (0, 0)), GateAction::Hold);
+            assert_eq!(route.display_info(&display(5), (0, 0)), GateAction::Restart);
+            assert_eq!(
+                route
+                    .progress
+                    .generation
+                    .load(std::sync::atomic::Ordering::Acquire),
+                0
+            );
+            assert!(!route.activated(stream));
+            assert!(control.video_config().is_none());
+            assert!(!control.before_present(old) && !control.presented(old));
+            assert!(!control.video_frozen(1));
+            assert!(!control.accepts_keyboard_input() && control.exchange_permit().is_none());
+            route.offered(old + 1);
+            assert!(!route.activated(stream)); // cannot consume the new slot
+            stream.generation += 1;
+            assert!(route.activated(stream));
+            assert!(!route.activated(stream)); // once only
+            assert!(control.before_present(old + 1));
+            assert!(control.exchange_permit().is_none());
+            assert!(control.presented(old + 1));
+            assert!(control.exchange_permit().is_some());
+        }
+    }
+}
+
+#[test]
+fn an_offer_during_loss_or_before_a_second_loss_cannot_revive_the_display() {
+    let (rfb, control) = activated(false);
+    let route = rfb.shared.advanced.route.as_ref().unwrap();
+    let mut stream = control.video_config().unwrap();
+    route.display_info(&display(5), (0, 0));
+    assert!(control.before_present(1) && control.presented(1));
+    for generation in 2..=3 {
+        if generation == 3 {
+            route.offered(generation);
+        }
+        assert_eq!(route.display_info(&display(4), (0, 0)), GateAction::Hold);
+        if generation == 2 {
+            route.offered(generation);
+        }
+        assert_eq!(route.display_info(&display(5), (0, 0)), GateAction::Restart);
+        stream.generation = generation;
+        assert!(!route.activated(stream));
+        assert!(!control.before_present(generation));
+        assert!(!control.accepts_keyboard_input());
+    }
+    stream.generation = 4;
+    route.offered(4);
+    assert!(route.activated(stream));
+    assert!(control.before_present(4) && control.presented(4));
+    assert!(control.accepts_input());
 }
 
 #[test]
@@ -166,7 +253,8 @@ fn exchange_permit_cannot_cross_virtual_ownership_loss_or_keep_a_session_alive()
     assert!(control.exchange_permit().is_none());
     assert_eq!(route.display_info(&display(5), (0, 0)), GateAction::Restart);
     next.generation = 2;
-    route.activated(next);
+    route.offered(next.generation);
+    assert!(route.activated(next));
     assert!(control.before_present(2));
     assert!(control.exchange_permit().is_none());
     assert!(control.presented(2));

@@ -134,6 +134,9 @@ impl Progress {
 struct Ownership {
     gate: VirtualGate,
     outcome: Option<VideoOutcome>,
+    // The reader can revoke a display before the writer processes Hold.
+    // Keep the outstanding offer and its display authority under one lock.
+    offered: Option<u64>,
     active: Option<StreamConfig>,
     visible: bool,
     acknowledged: u64,
@@ -209,6 +212,7 @@ impl Route {
             inner: Mutex::new(Ownership {
                 gate,
                 outcome: None,
+                offered: None,
                 active: None,
                 visible: false,
                 acknowledged: 0,
@@ -328,17 +332,36 @@ impl Route {
     pub fn close(&self) {
         let mut state = self.inner.lock().unwrap();
         state.gate.close();
+        state.offered = None;
         state.active = None;
+        state.permitted = false;
         state.capture = Capture::default();
         self.progress.generation.store(0, Ordering::Release);
         self.sync(&state);
     }
 
-    pub fn activated(&self, stream: StreamConfig) {
+    pub(crate) fn offered(&self, generation: u64) {
         let mut state = self.inner.lock().unwrap();
-        if state.outcome.is_some() {
-            return;
+        state.offered =
+            (state.outcome.is_none() && state.gate.accepts_offer()).then_some(generation);
+    }
+
+    fn abandoned(&self, generation: u64) {
+        let mut state = self.inner.lock().unwrap();
+        if state.offered == Some(generation) {
+            state.offered = None;
         }
+    }
+
+    pub(crate) fn activated(&self, stream: StreamConfig) -> bool {
+        let mut state = self.inner.lock().unwrap();
+        if state.offered != Some(stream.generation)
+            || state.outcome.is_some()
+            || !state.gate.accepts_offer()
+        {
+            return false;
+        }
+        state.offered = None;
         state.gate.activated(stream.answer.video);
         state.active = Some(stream);
         state.permitted = false;
@@ -346,6 +369,19 @@ impl Route {
             .generation
             .store(stream.generation, Ordering::Release);
         self.sync(&state);
+        true
+    }
+
+    fn hold(&self, state: &mut Ownership) {
+        state.held = true;
+        state.permitted = false;
+        // A matching delayed first report can reveal the same decoder.
+        // An explicit loss of authority can never revive it or its successor.
+        if !state.gate.accepts_offer() {
+            state.offered = None;
+            state.active = None;
+            self.progress.generation.store(0, Ordering::Release);
+        }
     }
 
     pub fn sleep(&self, asleep: bool) {
@@ -363,6 +399,9 @@ impl Route {
     pub fn tick(&self) -> GateAction {
         let mut state = self.inner.lock().unwrap();
         let action = state.gate.tick(self.now());
+        if matches!(action, GateAction::Reject | GateAction::RemoteEnded) {
+            self.hold(&mut state);
+        }
         self.sync(&state);
         action
     }
@@ -379,10 +418,7 @@ impl Route {
             self.now(),
         );
         match action {
-            GateAction::Hold | GateAction::Reject => {
-                state.held = true;
-                state.permitted = false;
-            }
+            GateAction::Hold | GateAction::Reject => self.hold(&mut state),
             GateAction::Reveal => state.permitted = true,
             _ => (),
         }
@@ -442,6 +478,7 @@ impl Route {
         }
         self.progress.generation.store(0, Ordering::Release);
         self.sync(&state);
+        state.offered = None;
         state.outcome = Some(outcome);
         outcome
     }
@@ -546,7 +583,7 @@ impl SessionControl {
             return true;
         }
         if action == GateAction::Hold {
-            state.held = true;
+            route.hold(&mut state);
         }
         route.sync(&state);
         drop(state);
@@ -663,7 +700,8 @@ fn cursor_changes_only_after_the_permitted_generation_is_visible() {
         stream.generation = generation;
         stream.capture_without_cursor = generation == 1;
         let old = route.cursor_capture();
-        route.activated(stream);
+        route.offered(stream.generation);
+        assert!(route.activated(stream));
         assert_eq!(route.cursor_capture(), old);
         let mut state = route.inner.lock().unwrap();
         assert!(state.acknowledge(generation).is_none());
@@ -782,11 +820,13 @@ mod fallback_tests {
         };
         stream.answer.video.width = 1280;
         stream.answer.video.height = 720;
-        r.activated(stream);
+        r.offered(stream.generation);
+        assert!(r.activated(stream));
         assert_eq!(r.finish_hp(NoMessage1, true), Failed(NoMessage1));
         assert!(r.hp());
         assert!(r.active().is_none());
-        r.activated(stream);
+        r.offered(stream.generation);
+        assert!(!r.activated(stream));
         assert!(r.active().is_none());
         assert!(!r.input() && !r.exchange());
     }

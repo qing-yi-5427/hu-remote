@@ -431,6 +431,56 @@ fn transport_reopen_replays_server_ports_and_uses_new_keys_only_once() {
 }
 
 #[test]
+fn restart_consumes_the_old_answer_without_activating_its_media() {
+    for initial in [true, false] {
+        for valid in [true, false] {
+            let mut s = if initial {
+                open(auto())
+            } else {
+                streaming(auto())
+            };
+            let old = if initial {
+                1
+            } else {
+                s.handle(Input::Reoffer, 2);
+                2
+            };
+            s.handle(Input::Hold, 3);
+            assert!(s.handle(Input::Restart, 4).is_empty());
+            assert!(s.handle(Input::Restart, 5).is_empty());
+            let mut ports = [0; 38];
+            ports[1] = 36;
+            ports[3] = 1;
+            ports[10..12].copy_from_slice(&5900u16.to_be_bytes());
+            ports[16..18].copy_from_slice(&5901u16.to_be_bytes());
+            assert!(matches!(
+                s.handle(Input::Answer(&ports), 6).as_slice(),
+                [Action::Ports(_)]
+            ));
+            let answer = test_answer(Some(s.requested_stripes()));
+            let actions = s.handle(Input::Answer(if valid { &answer } else { &[] }), 7);
+            assert!(
+                actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Abandon { generation } if *generation == old))
+            );
+            assert!(!actions.iter().any(|a| matches!(a, Action::Activate(_))));
+            assert!(
+                matches!(actions.last(), Some(Action::Offer { generation, .. }) if *generation == old + 1)
+            );
+            assert_eq!(s.stats().offers, old + 1);
+            assert_eq!(s.stream().map(|s| s.generation), (!initial).then_some(1));
+            assert_eq!(accept(&mut s, 8).generation, old + 1);
+            assert!(s.handle(Input::Presented(old), 9).is_empty());
+            assert!(s.reoffering());
+            s.handle(Input::Presented(old + 1), 10);
+            assert!(!s.reoffering());
+            assert_eq!(s.state(), State::Streaming);
+        }
+    }
+}
+
+#[test]
 fn hidden_time_and_privacy_hold_do_not_consume_presentation_budget() {
     let mut s = open(auto());
     accept(&mut s, 0);

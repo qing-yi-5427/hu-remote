@@ -421,7 +421,7 @@ impl HpSession {
                     *since = self.now;
                 }
             }
-            Input::Restart if self.quiet() => {
+            Input::Restart if self.quiet() || self.state == State::Offering => {
                 self.restart_pending = true;
                 self.maybe_restart();
             }
@@ -598,6 +598,13 @@ impl HpSession {
             self.reject(Failure::BadAnswer);
             return;
         };
+        // Answers carry no local generation tag. Consume the outstanding
+        // answer before sending its successor, without ever activating it.
+        if self.restart_pending {
+            self.abandon();
+            self.maybe_restart();
+            return;
+        }
         let stream = StreamConfig {
             answer,
             ..offer.stream
@@ -621,7 +628,6 @@ impl HpSession {
             },
         ));
         self.actions.push(Action::Activate(stream));
-        self.maybe_restart();
     }
 
     fn maybe_restart(&mut self) {

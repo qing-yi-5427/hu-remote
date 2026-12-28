@@ -181,6 +181,14 @@ impl VirtualGate {
     pub fn reported_virtual(&self) -> Option<bool> {
         self.reported
     }
+    /// A missing first report can still be matched to a held candidate.
+    /// A contradiction invalidates even an offer that has not answered yet.
+    pub(crate) fn accepts_offer(&self) -> bool {
+        !self.closed
+            && self.route != Route::Invalid
+            && (self.login_granted || self.reported != Some(false))
+    }
+
     pub fn requested(&self) -> Option<DisplayRequest> {
         self.requested
     }
@@ -228,12 +236,16 @@ impl VirtualGate {
             (width, height)
         };
         if authenticated {
+            let was_virtual = self.reported == Some(true);
             self.reported = Some(flags & 1 != 0);
             if self.reported == Some(false)
                 && self.required
                 && !self.login_granted
                 && self.high_performance
-                && (self.presented || self.staged.is_some() || !matches!(self.route, Route::Ready))
+                && (was_virtual
+                    || self.presented
+                    || self.staged.is_some()
+                    || !matches!(self.route, Route::Ready))
             {
                 if self.route == Route::Invalid {
                     return GateAction::None;

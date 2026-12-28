@@ -218,6 +218,10 @@ impl HpSession {
             return;
         }
         self.abandon();
+        if self.state == State::Offering && self.restart_pending {
+            self.maybe_restart();
+            return;
+        }
         if self.state == State::Offering {
             if !self.switch_codec(reason) {
                 if !self.can_retry_stripes() {
