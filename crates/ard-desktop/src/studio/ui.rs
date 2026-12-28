@@ -115,10 +115,18 @@ impl Studio {
                     if !v.profile.read_only
                         && let Some(exchange) = &mut self.exchange
                     {
-                        exchange.menu(ui, &v.control, &v.profile);
+                        let _rows = exchange.menu(ui, &v.control, &v.profile);
+                        #[cfg(feature = "qa")]
+                        for (name, row) in
+                            ["upload", "download", "clipboard"].into_iter().zip(&_rows)
+                        {
+                            qa::chrome::target(&mut self.qa, name, row);
+                        }
                         ui.separator();
                     }
-                    self.controls.menu(ui, v);
+                    let _input = self.controls.menu(ui, v);
+                    #[cfg(feature = "qa")]
+                    qa::chrome::target(&mut self.qa, "input", &_input);
                     ui.separator();
                     if ui.button(t("适应窗口 / 原始像素")).clicked() {
                         v.toggle_actual();

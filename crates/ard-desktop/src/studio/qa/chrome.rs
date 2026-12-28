@@ -26,6 +26,29 @@ const HP_DIAGNOSTICS: &[Step] = &[
     Step::End,
 ];
 
+// Exercise menu entries only. The fixture disables both clipboard directions
+// and each dialog is closed with Escape without activating its contents.
+const PANELS: &[Step] = &[
+    Step::Click("tools"),
+    Step::Click("upload"),
+    Step::Capture("upload"),
+    Step::Key(Key::Escape),
+    Step::Click("tools"),
+    Step::Click("download"),
+    Step::Capture("download"),
+    Step::Key(Key::Escape),
+    Step::Click("tools"),
+    Step::Click("clipboard"),
+    Step::Capture("clipboard"),
+    Step::Key(Key::Escape),
+    Step::Click("tools"),
+    Step::Click("input"),
+    Step::Capture("input"),
+    Step::Key(Key::Escape),
+    Step::Capture("panels-closed"),
+    Step::End,
+];
+
 const STEPS: &[Step] = &[
     Step::Capture("toolbar"),
     Step::Click("tools"),
@@ -132,6 +155,7 @@ impl Chrome {
         let tag = desktop.strip_prefix("HuAB_")?;
         let steps = match (std::env::var("HU_QA_CHROME").as_deref(), cfg.session) {
             (Ok("1"), Session::Virtual) => STEPS,
+            (Ok("panels"), Session::Virtual) if !cfg.profile.read_only => PANELS,
             (Ok("monitors"), Session::Share) => MONITORS,
             (Ok("diagnostics"), Session::HighPerformance) => HP_DIAGNOSTICS,
             _ => return None,
@@ -149,7 +173,10 @@ impl Chrome {
     }
 
     pub(super) fn input(&mut self, raw: &mut RawInput) {
-        if matches!(self.steps.first(), Some(Step::Screens(..))) {
+        if matches!(
+            self.steps.first(),
+            Some(Step::Screens(..) | Step::Click("tools"))
+        ) {
             self.targets.clear();
         }
         if self.pending.is_empty() {
@@ -202,8 +229,10 @@ impl Chrome {
                     return;
                 };
                 let pos = rect.center();
-                if matches!(name, "display" | "diagnostics")
-                    && (!visible || !ctx.content_rect().contains(pos))
+                if matches!(
+                    name,
+                    "display" | "diagnostics" | "upload" | "download" | "clipboard" | "input"
+                ) && (!visible || !ctx.content_rect().contains(pos))
                 {
                     let Some((tools, _)) = self.targets.get("tools") else {
                         return;
@@ -219,7 +248,7 @@ impl Chrome {
                         Event::PointerMoved(at),
                         Event::MouseWheel {
                             unit: egui::MouseWheelUnit::Point,
-                            delta: egui::vec2(0., -140.),
+                            delta: egui::vec2(0., if pos.y < at.y { 140. } else { -140. }),
                             modifiers: Modifiers::NONE,
                         },
                     ]);
@@ -263,6 +292,26 @@ impl Chrome {
                 self.up = Some(key(false));
             }
             Step::Capture(label) => {
+                if matches!(
+                    label,
+                    "upload" | "download" | "clipboard" | "input" | "panels-closed"
+                ) {
+                    let exchange = app
+                        .exchange
+                        .as_ref()
+                        .and_then(|panel| panel.current_panel());
+                    let expected =
+                        matches!(label, "upload" | "download" | "clipboard").then_some(label);
+                    if exchange != expected
+                        || app.controls.editing() != (label == "input")
+                        || app.controls.blocking() != app.controls.editing()
+                        || egui::Popup::is_any_open(ctx)
+                        || app.diagnostics.is_some()
+                        || app.display.is_some()
+                    {
+                        return;
+                    }
+                }
                 let image = ctx.input(|i| {
                     i.raw.events.iter().find_map(|e| match e {
                         Event::Screenshot { image, .. } => Some(image.clone()),
@@ -292,7 +341,16 @@ impl Chrome {
                 let h = if label.starts_with("screens-")
                     || matches!(
                         label,
-                        "settings" | "menu" | "menu-end" | "diagnostics" | "reopened"
+                        "settings"
+                            | "menu"
+                            | "menu-end"
+                            | "diagnostics"
+                            | "reopened"
+                            | "upload"
+                            | "download"
+                            | "clipboard"
+                            | "input"
+                            | "panels-closed"
                     ) {
                     shot.height()
                 } else {
@@ -313,6 +371,8 @@ impl Chrome {
                 self.report
                     .push(json!({"name":label,"ok":ok,"size":shot.size,
                     "popup":egui::Popup::is_any_open(ctx),"display":app.display.is_some(),
+                    "exchange":app.exchange.as_ref().and_then(|panel| panel.current_panel()),
+                    "input":app.controls.editing(), "input_blocked":app.controls.blocking(),
                     "diagnostics":app.diagnostics.is_some(),"avatar":app.diagnostics.as_ref().is_some_and(|panel| panel.has_icon()),
                     "mini":app.mode.mini,"full":app.mode.fullscreen,"pin":app.bar_pinned,
                     "monitors":app.monitors.iter().map(|d|d.id).collect::<Vec<_>>(),

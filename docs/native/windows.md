@@ -332,3 +332,11 @@ cargo test --offline --locked -p ard-desktop --no-default-features --features qa
 测试从 640 × 480 物理像素内容区开始，在同一个 egui 窗口内以 25% 步长从 100% 切换到 400%，覆盖中文和英文。五组测试含 9 种状态，每种语言和倍率检查外框、操作按钮边界、启用状态与按下及松开事件。无效尺寸不得触发“应用”。长文件名、导出失败、折叠标题和手势输入错误均有回归用例。
 
 这是离屏交互测试。诊断和文件用例给真实面板提供模拟正文，密码用例只验证两枚按钮的命中结果。系统 DPI 切换、文件对话框、Windows Hello 和跨物理显示器的可见性仍需另测。
+
+另用 QA 可执行文件从工具菜单实际打开上传、下载、剪贴板和输入设置，再按 Esc 关闭。该路径要求本地测试账户、私有桌面和已关闭的双向剪贴板。它不点击选择文件、发送、接收、保存和验证身份等操作。检查使用 Pillow，比较完整的面板状态、返回后的窗口、图片尺寸和除去标题栏的内容。
+
+```powershell
+python -B qa/native/test_panel_report.py
+python -B qa/native/windows_ab.py --build native --exe target/release/hu-remote.exe --mode virtual --chrome 640 480 --panels --seconds 11 --theme light --language zh-CN --output target/panels-zh
+python -B qa/native/windows_ab.py --build native --exe target/release/hu-remote.exe --mode virtual --chrome 640 480 --panels --seconds 11 --theme dark --language en --output target/panels-en
+```

@@ -53,6 +53,11 @@ impl Controls {
         };
     }
 
+    #[cfg(feature = "qa")]
+    pub(super) fn editing(&self) -> bool {
+        self.draft.is_some()
+    }
+
     pub fn blocking(&self) -> bool {
         self.draft.is_some() || self.confirm || self.verify.is_some()
     }
@@ -78,7 +83,7 @@ impl Controls {
         }
     }
 
-    pub fn menu(&mut self, ui: &mut Ui, viewer: &mut Viewer) {
+    pub fn menu(&mut self, ui: &mut Ui, viewer: &mut Viewer) -> egui::Response {
         if self.may_control {
             let mut view = viewer.profile.read_only;
             if theme::menu_check(ui, &mut view, t("仅查看")).changed() {
@@ -104,12 +109,14 @@ impl Controls {
             }
             theme::menu_check(ui, &mut viewer.profile.reverse_scroll, t("反向滚动"));
         }
-        if ui.button(t("输入与后台")).clicked() {
+        let input = ui.button(t("输入与后台"));
+        if input.clicked() {
             if let Some(saved) = viewer.input.studio() {
                 self.draft = Some(saved.clone().into());
             }
             ui.close();
         }
+        input
     }
 }
 

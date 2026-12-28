@@ -41,19 +41,31 @@ impl Exchange {
         );
     }
 
-    pub fn menu(&mut self, ui: &mut Ui, c: &SessionControl, p: &Profile) {
+    #[cfg(feature = "qa")]
+    pub(in crate::studio) fn current_panel(&self) -> Option<&'static str> {
+        Some(match self.page? {
+            Page::Upload => "upload",
+            Page::Download => "download",
+            Page::Clipboard => "clipboard",
+        })
+    }
+
+    pub fn menu(&mut self, ui: &mut Ui, c: &SessionControl, p: &Profile) -> [egui::Response; 3] {
         self.setup(ui.ctx(), c, p);
         let enabled = self.writable && !self.blocking() && !self.cancelling;
-        for (caption, kind) in [
+        [
             ("发送文件", Page::Upload),
             ("接收文件", Page::Download),
             ("图片和文本剪贴板", Page::Clipboard),
-        ] {
-            if ui.add_enabled(enabled, Button::new(t(caption))).clicked() {
+        ]
+        .map(|(caption, kind)| {
+            let button = ui.add_enabled(enabled, Button::new(t(caption)));
+            if button.clicked() {
                 self.open(kind, p);
                 ui.close();
             }
-        }
+            button
+        })
     }
 
     fn modal(

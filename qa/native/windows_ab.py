@@ -353,6 +353,9 @@ def main():
         help="Drive native Studio menus in a disposable synthetic virtual session",
     )
     ap.add_argument(
+        "--panels", action="store_true", help="open input and transfer panels with --chrome"
+    )
+    ap.add_argument(
         "--monitors",
         choices=("auto", "menu"),
         help="Compare screen hot-plug behavior or drive the native monitor menu in a shared loopback",
@@ -403,6 +406,8 @@ def main():
         ap.error(
             "--monitors needs --mode share on loopback. Menu QA needs the native build and >=9 s"
         )
+    if args.panels and not args.chrome:
+        ap.error("--panels requires --chrome WIDTH HEIGHT")
     if args.chrome and (
         args.host
         or args.account
@@ -538,7 +543,7 @@ def main():
         )
         env.pop("HU_QA_CHROME", None)
         if args.chrome:
-            env["HU_QA_CHROME"] = "1"
+            env["HU_QA_CHROME"] = "panels" if args.panels else "1"
         elif args.monitors == "menu":
             env["HU_QA_CHROME"] = "monitors"
         elif args.diagnostics:
@@ -579,7 +584,11 @@ def main():
         from monitor_fixture import problems
 
         errors.extend(problems(args.monitors, state["sessions"], out))
-    if args.chrome:
+    if args.panels:
+        from panel_report import inspect_panels
+
+        errors.extend(inspect_panels(out, args.chrome))
+    elif args.chrome:
         report = out / "window.json"
         ui = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else {}
         chrome = ui.get("chrome") or {}
@@ -614,7 +623,7 @@ def main():
                 errors.append("window geometry")
             if min(s["drag"] for s in samples.values()) < 24:
                 errors.append("insufficient caption drag area")
-    if args.diagnostics or args.chrome:
+    if args.diagnostics or (args.chrome and not args.panels):
         from diagnostics_report import inspect_report
 
         errors.extend(inspect_report(out, args.mode))
@@ -666,6 +675,7 @@ def main():
         requested_codec=requested_codec,
         backends=backends,
         chrome=args.chrome,
+        panels=args.panels,
         diagnostics=args.diagnostics,
         monitors=args.monitors,
         clicks=args.clicks,
