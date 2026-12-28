@@ -68,6 +68,13 @@ impl Backend {
         }
     }
 
+    pub fn pointer(&mut self, next: Option<&crate::native_video::LocalPointer>) -> Result<()> {
+        match self {
+            Self::Nvdec(gpu) => gpu.pointer(next),
+            Self::Avc(gpu) => gpu.pointer(next),
+        }
+    }
+
     pub fn wait<T>(&mut self, wait: impl FnOnce() -> T) -> T {
         match self {
             Self::Nvdec(gpu) => gpu.wait(wait),

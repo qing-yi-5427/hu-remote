@@ -1,3 +1,4 @@
+mod cursor;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,6 +55,7 @@ pub struct Viewer {
     texture: Option<DesktopTexture>,
     cursor: Option<CursorImage>,
     cursor_icon: egui::CursorIcon,
+    system_shape: cursor::System,
     pub(crate) input: RemoteInput,
     zoom: Option<f32>,
     clipboard: Clipboard,
@@ -69,6 +71,7 @@ pub struct Viewer {
 }
 
 struct CursorImage {
+    bitmap: Option<Arc<macdesk_studio::native_video::PointerImage>>,
     texture: Option<TextureHandle>,
     hotspot: Vec2,
 }
@@ -142,6 +145,7 @@ impl Viewer {
             texture: None,
             cursor: None,
             cursor_icon: egui::CursorIcon::Default,
+            system_shape: cursor::System::default(),
             input: RemoteInput::new(hwnd),
             zoom: None,
             actual_size: false,
@@ -661,38 +665,6 @@ impl Viewer {
                     return;
                 }
                 let blocked = blocked || panning;
-                let synthetic = self.input.ui_pointer(&screen);
-                let hovered = synthetic
-                    .or(pointer)
-                    .filter(|&pos| !blocked && !self.profile.read_only && screen.contains(pos));
-                let server_visible = self.cursor.as_ref().is_none_or(|c| c.texture.is_some());
-                if let Some(pos) = hovered {
-                    if let Some(player) = &self.player {
-                        // The hardware layer is above Glow. Use the OS cursor
-                        // here and the RFB shape for the ordinary texture path.
-                        let hidden = player.status.lock().unwrap().cursor_hidden;
-                        let hide = self
-                            .control
-                            .cursor_capture()
-                            .hide_local(server_visible, hidden);
-                        ctx.set_cursor_icon(if hide || synthetic.is_some() {
-                            egui::CursorIcon::None
-                        } else {
-                            self.cursor_icon
-                        });
-                    } else if let Some(cursor) = &self.cursor {
-                        ctx.set_cursor_icon(egui::CursorIcon::None);
-                        if let Some(texture) = &cursor.texture {
-                            let cursor_rect = Rect::from_min_size(
-                                pos - cursor.hotspot * scale,
-                                texture.size_vec2() * scale,
-                            );
-                            painter.image(texture.id(), cursor_rect, uv, Color32::WHITE);
-                        }
-                    } else {
-                        ctx.set_cursor_icon(self.cursor_icon);
-                    }
-                }
                 self.input.process(
                     ctx,
                     &self.control,
@@ -709,13 +681,53 @@ impl Viewer {
                     },
                     &mut self.clipboard,
                 );
+                // Position the cursor after consuming this input batch. In
+                // relative and trackpad modes the OS pointer is elsewhere.
+                let focused = ctx.input(|i| i.focused);
+                let synthetic = self.input.ui_pointer(&screen).filter(|_| focused);
+                let hovered = synthetic
+                    .or(pointer)
+                    .filter(|&pos| !blocked && !self.profile.read_only && screen.contains(pos));
+                let server_visible = self.cursor.as_ref().is_none_or(|c| c.texture.is_some());
+                let mut overlay = None;
+                if let Some(pos) = hovered {
+                    let hidden = self.player.as_ref().is_some_and(|player| {
+                        let detected = player.status.lock().unwrap().cursor_hidden;
+                        self.control
+                            .cursor_capture()
+                            .hide_local(server_visible, detected)
+                    });
+                    let shape = if let Some(cursor) = &self.cursor {
+                        Some((cursor, scale))
+                    } else if synthetic.is_some() {
+                        let cursor = self.system_shape.get(ctx, self.cursor_icon);
+                        Some((cursor, Vec2::splat(1. / pixels_per_point)))
+                    } else {
+                        None
+                    };
+                    if hidden || !server_visible {
+                        ctx.set_cursor_icon(egui::CursorIcon::None);
+                    } else if let Some((cursor, scale)) = shape {
+                        ctx.set_cursor_icon(egui::CursorIcon::None);
+                        if self.player.is_some() {
+                            overlay = cursor.overlay(pos, scale, pixels_per_point);
+                        } else if let (Some(texture), Some(bounds)) =
+                            (cursor.texture.as_ref(), cursor.bounds(pos, scale))
+                        {
+                            painter.image(texture.id(), bounds, uv, Color32::WHITE);
+                        }
+                    } else {
+                        ctx.set_cursor_icon(self.cursor_icon);
+                    }
+                }
                 if let Some(player) = &self.player {
-                    let readable = server_visible && hovered.is_some() && ctx.input(|i| i.focused);
-                    player.playback.pointer(if readable {
+                    let readable = server_visible && hovered.is_some() && focused;
+                    let sample = if readable {
                         self.input.local_pointer()
                     } else {
                         None
-                    });
+                    };
+                    player.playback.pointer_with_image(sample, overlay);
                 }
                 if let Some(scale) = self.input.take_zoom() {
                     self.zoom = Some(scale);
@@ -1161,6 +1173,11 @@ fn cursor_texture(ctx: &egui::Context, cursor: Cursor) -> CursorImage {
         ))
     };
     CursorImage {
+        bitmap: macdesk_studio::native_video::PointerImage::from_bgra(
+            cursor.width,
+            cursor.height,
+            cursor.bgra,
+        ),
         texture,
         hotspot: vec2(f32::from(cursor.hotspot_x), f32::from(cursor.hotspot_y)),
     }

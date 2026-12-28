@@ -139,7 +139,7 @@ def fixture(work, name, width, rows, stripes, desktop_height, frames, p3,
             out.write(unit)
 
 
-def private_run(binary, work, args):
+def private_run(binary, work, args, *, test=TEST):
     desktop = "HuAvcTest_" + uuid.uuid4().hex
     private = win32service.CreateDesktop(desktop, 0, 0x1ff, None)
     try:
@@ -150,7 +150,7 @@ def private_run(binary, work, args):
                    HU_QA_AVC_HEVC="1" if args.hevc else "0",
                    HU_QA_AVC_APPLE="1" if args.apple else "0",
                    HU_QA_AVC_ORDERED="1" if args.ordered else "0")
-        argv = [binary, "--exact", TEST, "--ignored", "--nocapture", "--test-threads=1"]
+        argv = [binary, "--exact", test, "--ignored", "--nocapture", "--test-threads=1"]
         with path.open("wb") as output, open(os.devnull, "rb") as empty:
             start = win32process.STARTUPINFO()
             start.lpDesktop = desktop

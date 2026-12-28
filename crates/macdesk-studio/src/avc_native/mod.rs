@@ -270,6 +270,13 @@ impl AvcDecoder {
     pub fn place(&mut self, position: Option<&Position>) -> Report<bool> {
         self.flow.target.place(position)
     }
+    pub(crate) fn pointer(
+        &mut self,
+        next: Option<&crate::native_video::LocalPointer>,
+    ) -> Report<()> {
+        self.flow.target.pointer(next)
+    }
+
     pub fn sample(&mut self, x: u16, y: u16) {
         self.flow.target.sample(x, y);
     }
@@ -279,4 +286,4 @@ impl AvcDecoder {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

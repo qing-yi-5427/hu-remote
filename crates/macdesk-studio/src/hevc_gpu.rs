@@ -32,6 +32,8 @@ pub(crate) mod avc;
 
 #[path = "hevc_gpu_color.rs"]
 mod display_color;
+#[path = "pointer_gpu.rs"]
+mod pointer;
 
 #[path = "hevc_gpu_trace.rs"]
 mod trace;
@@ -1088,6 +1090,7 @@ pub(super) struct Presenter {
     active: [Option<Frame>; MAX_STRIPES],
     staged: BTreeMap<i64, Frame>,
     cursor: CursorReadback,
+    pointer: pointer::Overlay,
 }
 
 impl Presenter {
@@ -1185,6 +1188,7 @@ impl Presenter {
             active: [None; MAX_STRIPES],
             staged: BTreeMap::new(),
             cursor: CursorReadback::default(),
+            pointer: pointer::Overlay::default(),
         })
     }
 

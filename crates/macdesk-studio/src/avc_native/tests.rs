@@ -33,10 +33,10 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-struct Window(*mut c_void);
+pub(crate) struct Window(pub(crate) *mut c_void);
 
 impl Window {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let expected = env::var("HU_QA_AVC_DESKTOP").expect("use qa/native/avc/run.py");
         assert!(expected.starts_with("HuAvcTest_"));
         let mut name = [0u16; 128];

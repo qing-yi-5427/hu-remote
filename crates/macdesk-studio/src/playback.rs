@@ -3,7 +3,7 @@
 //! Android. The window never sees a video buffer or calls into CUDA.
 
 mod backend;
-use crate::native_video::{BATCH, GpuDecoder, Layer, Output, Position, VideoSurface};
+use crate::native_video::{BATCH, GpuDecoder, Layer, LocalPointer, Output, Position, VideoSurface};
 use ard_core::{
     MediaDelivery, SessionControl, VideoOptions,
     hp_control::{Config, DisplayRequest},
@@ -52,6 +52,7 @@ struct Pending {
     dirty: bool,
     input: Option<Instant>,
     pointer: Option<(u16, u16, bool)>,
+    overlay: Option<LocalPointer>,
     moved: bool,
     position: Option<Position>,
     pictures: VecDeque<VideoPicture>,
@@ -221,9 +222,18 @@ impl Playback {
     /// Coalesce UI motion without queuing GPU work on every mouse packet.
     /// None also invalidates a previous decision upon focus/authority loss.
     pub fn pointer(&self, next: Option<(u16, u16, bool)>) {
+        self.pointer_with_image(next, None);
+    }
+
+    pub fn pointer_with_image(
+        &self,
+        next: Option<(u16, u16, bool)>,
+        overlay: Option<LocalPointer>,
+    ) {
         let mut pending = self.input.0.pending.lock().unwrap();
-        if pending.pointer != next {
+        if pending.pointer != next || pending.overlay != overlay {
             pending.pointer = next;
+            pending.overlay = overlay;
             pending.moved = true;
             drop(pending);
             self.input.0.wake.notify_one();
@@ -511,6 +521,7 @@ fn run(
         let input = pending.input.take();
         pending.moved = false;
         let pointer = pending.pointer;
+        let overlay = pending.overlay.clone();
         while batch.len() < BATCH {
             let Some(picture) = pending.pictures.pop_front() else {
                 break;
@@ -562,6 +573,13 @@ fn run(
                 started.elapsed().as_millis() as u64,
                 &observe,
             );
+            let local = overlay.as_ref().filter(|_| {
+                active.attached
+                    && active.waiting_for.is_none()
+                    && control.accepts_input()
+                    && !Capture::from(&active.config).hide_local(true, active.cursor.hidden())
+            });
+            active.gpu.pointer(local)?;
             Ok(())
         })();
         if let Err(detail) = result {

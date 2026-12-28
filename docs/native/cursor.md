@@ -30,3 +30,15 @@ node qa/native/hp_cursor/compare.mjs
 旧版关联测试通过 95 项，Rust 核心通过 7 项，呈现代交接通过 1 项。差分脚本调用原版 ARD 补丁、CursorOverlay 和 NativeHevc 的 GPU 控制消息，使用内存 WebSocket、合成亮度图和虚拟时钟。480 种策略组合、10 个场景、1,964 个定时输入、271 次复制、272 次读取及 18 次显隐变化逐项一致。复现了光标离开后又返回原位置时漏取旧读回的差异，修复后会按约定完成读回并丢弃旧结果。
 
 上述结果无法证明实际 Windows GPU 映射延迟、跨分区 NVDEC 数据、Mac 应用绘制指针、Android 呈现或不同 DPI 下的热点对齐。实机项目需独立验收。原测试与 MPL-2.0 许可保留。回滚时先还原上层平台和差分，再逆序还原 `b455eb4`、`09d7481`。
+
+## Windows 合成
+
+控制模式沿用系统指针。收到 ARD 位图，或触控板和相对鼠标需要在独立位置显示指针时，原生渲染器把带热点的透明位图放在视频上方。直通像素按客户端物理坐标缩放并转换为预乘 BGRA。每个视频裁剪区内只挂一个附加视觉对象，光标共用一张小交换链和同一矩阵，移动不触发视频重绘。相对指针通过系统资源在内存 DIB 中生成形状，不读取桌面。单色反相 I 形指针通过白色笔画和黑色外缘保持可见，无法逐像素反相显示在独立 DComp 层后方的解码内容。
+
+```powershell
+cargo test --locked -p ard-desktop --no-default-features --features qa --bin hu-remote viewer::cursor::
+cargo test --locked -p macdesk-studio --no-default-features --lib pointer
+python -X utf8 -B qa/native/pointer.py
+```
+
+实际设备 D3D11 测试由独立桌面启动器创建窗口。验证一次原始位图提交、重复位置不提交、四个裁剪区域共用图像、128 次位置更新不增加位图和视频的 Present 次数、隐藏和更换图像、窗口拆除。12 个系统形状、半透明和反相描边另作单元检查。没有采集系统屏幕，未验证物理显示器的光学结果。

@@ -8,6 +8,10 @@ use ard_core::hp_media::{StreamConfig, VideoCodec, VideoPicture};
 
 use super::{Decoder, GpuTarget, NATIVE_DECODE_BATCH, NativeFormat, PictureOutput, Report, gpu};
 
+#[path = "pointer.rs"]
+mod pointer;
+pub use pointer::{LocalPointer, PointerImage};
+
 pub const BATCH: usize = NATIVE_DECODE_BATCH;
 
 fn format(codec: VideoCodec) -> NativeFormat {
@@ -263,6 +267,15 @@ impl GpuDecoder {
             .as_mut()
             .expect("GPU decoder")
             .place(placement, &mut flow.gpu_perf)
+    }
+
+    pub(crate) fn pointer(&mut self, next: Option<&LocalPointer>) -> Report<()> {
+        self.decoder
+            .flow
+            .gpu
+            .as_mut()
+            .expect("GPU decoder")
+            .pointer(next)
     }
 
     pub fn sample(&mut self, x: u16, y: u16) {

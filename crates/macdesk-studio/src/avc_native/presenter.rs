@@ -82,6 +82,13 @@ impl NativePresenter {
         self.target.commit(rows, stripes, &mut self.perf)
     }
 
+    pub(crate) fn pointer(
+        &mut self,
+        next: Option<&crate::native_video::LocalPointer>,
+    ) -> Report<()> {
+        self.target.pointer(next)
+    }
+
     pub(crate) fn sample(&mut self, x: u16, y: u16) {
         self.target.copy_cursor(x, y);
     }
