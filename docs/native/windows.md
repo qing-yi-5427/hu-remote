@@ -225,10 +225,17 @@ python -B qa/native/hp_lifecycle.py --build package --exe $exe --output .work/pr
 也可以执行完整的便携包回归。专用脚本在运行前后都校验整个交付目录，逐项确认程序和解码库身份，并把固定的 36 项场景写到交付目录之外。7 项地址与身份、7 项访客、8 项断开和重连、6 项启动恢复沿用上文测试端。另 8 项覆盖原屏显示器变更、标准虚拟屏、1080p 单条带、4K AVC、4K HEVC、关闭 NVDEC 后的两种编码、加密后另发虚拟屏请求。媒体均为静音合成回环。访客控制仅核对模式，不注入输入。
 
 ```powershell
-python -X utf8 -B qa/native/preview_suite.py --delivery dist/native/preview-x64 --output .work/preview-01 --expect-nvdec
+python -X utf8 -B qa/native/preview_suite.py --delivery dist/native/preview-x64 --output .work/preview-02 --expect-paths
 ```
 
-该套件需要带 HEVC 兼容库的交付包。`--expect-nvdec` 仅用于已确认两种码流均可硬解的本机。未指定时仍检查手动禁用 NVDEC 的路径。每个场景单独保存运行证据，`summary.json` 列出完整进程树样本和外层验证状态。普通构建没有提交计时。媒体输入帧数、ACK、模块加载都不等同于实际解码输出或可见帧数。脚本不会使用用户账户或安装应用。
+该套件需要带 HEVC 兼容库的交付包。每个场景单独保存运行证据，`summary.json` 列出完整进程树样本和外层验证状态。普通构建没有提交计时。媒体输入帧数、ACK、模块加载都不等同于实际解码输出或可见帧数。脚本不会使用用户账户或安装应用。
+
+[第一版交付回归](windows-preview-01.json)使用提交 `83b3c3b`，压缩包和便携目录在运行前后都通过独立验证。使用 `--expect-nvdec` 得到 34/36，1,106 次完整进程树模块采样均未见 Web 运行时。保留两项失败。
+
+1. 单条带 H.264 的 16 次进程采样都没有 NVDEC。该流由 `playback/backend.rs` 分配给 Windows 原生 AVC 路径。每次采样都有该进程的 VideoDecode 活动，平均 3.37%。这批样本未检查具体的系统解码 DLL，无法单独认定后端。
+2. `windows_ab.py` 只允许原生 QA 程序启动延迟确认的虚拟屏，导致打包程序测试在参数解析阶段退出。更正后仍只允许合成回环重新测试，同一包单独通过。共发送 480 帧，收到 1,920 条视频确认，音频 800 包。加密后请求虚拟屏，收到显示确认前未放行，反馈拒收零条。单项复测没有替换原始结果。
+
+`--expect-nvdec` 仍要求每条启用驱动的 HP 流都加载 NVDEC，包括单条带。在本机另用 `--expect-paths` 核对与实际选路相符的六种 HP 输入。单条带 AVC 和手动禁用 NVDEC 的四带 AVC 要求加载微软 H.264 解码模块，且不加载 NVDEC。启用驱动的四带 AVC 和 HEVC 要求 NVDEC。上述硬件路径都要求播放中每一笔客户端进程采样有视频解码活动。禁用 NVDEC 的 HEVC 兼容路径要求无该模块且视频解码引擎计数为零。观察区间为第 2 至 7.5 秒，至少 6 个完整样本覆盖 3 秒，每次都核对 AAC 动态库。主机总体或其他进程的活动无法计入。模块和 GPU 计数仍不能证明每个画面或声道的实际输出。
 
 ### 高性能会话的解码器选择
 
