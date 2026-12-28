@@ -82,8 +82,8 @@ mod android {
             if n != AUDIO_SAMPLES as i32 {
                 return false;
             }
-            for (pair, sample) in output.chunks_exact_mut(2).zip(samples) {
-                pair.copy_from_slice(&pcm16(sample));
+            for (pair, sample) in output.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+                *pair = pcm16(sample);
             }
             true
         }
