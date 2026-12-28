@@ -1,11 +1,11 @@
 """Validate the self-contained Android preview and replaceable FFmpeg source package."""
 
-from argparse import ArgumentParser
 import hashlib
-from pathlib import Path
 import struct
 import tarfile
-from zipfile import ZipFile, ZIP_STORED
+from argparse import ArgumentParser
+from pathlib import Path
+from zipfile import ZIP_STORED, ZipFile
 
 import build_aac as aac
 import notices

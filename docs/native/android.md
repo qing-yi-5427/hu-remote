@@ -207,7 +207,7 @@ python -B android/tests/lan_observe.py --disposable-emulator emulator-5588 --fix
 
 ### 启用 x86_64 汇编并保留源码重建能力
 
-Windows 端 Android 编译现在复用已校验的 NASM 3.02 便携归档。在本地临时目录解包，实际编译必须得到 `HAVE_X86ASM 1`。离线构建可向 `android/build-native.ps1` 同时传入 `-MakePackage`、`-NasmPackage`。后者可指定 `target/hp_media/nasm/nasm-3.02-win64.zip`，仅 x86_64 编译使用。源码伴随件纳入 `native_build.py`，验证工具会逐个核对源归档、适配层、编译脚本及声明。三种 ABI 的预览 APK 已通过 DEX、资产、离线声明、源包和 16 KiB 对齐检查。
+Windows 端 Android 编译现在复用已校验的 NASM 3.02 便携归档。在本地临时目录解包，实际编译必须得到 `HAVE_X86ASM 1`。离线构建可向 `android/build-native.ps1` 同时传入 `-MakePackage`、`-NasmPackage`。后者可指定 `android/.qa/nasm-3.02-win64.zip`，仅 x86_64 编译使用。源码伴随件纳入 `native_build.py`，验证工具会逐个核对源归档、适配层、编译脚本及声明。三种 ABI 的预览 APK 已通过 DEX、资产、离线声明、源包和 16 KiB 对齐检查。
 
 同一 x86_64 模拟器、同一四带 8 位 4:4:4 合成源的第二轮离屏测试结果如下。两次均在 5.1 秒左右结束供帧，排空后提交数等于送入数，每带颜色和单像素色度检查均通过。没有测量硬件显示扫描或局域网延迟。单次前后对照没有排除整机负载波动。
 

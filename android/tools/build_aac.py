@@ -6,7 +6,6 @@ adapter and the exact inputs are copied into a source-only companion zip.
 import argparse
 import hashlib
 import os
-from pathlib import Path
 import platform
 import shutil
 import subprocess
@@ -15,6 +14,7 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -101,12 +101,8 @@ def toolchain(work, tools, package, offline, x86, nasm):
             # Reuse the same pinned, portable NASM as the Windows codec build.
             # Only this process gets a nasm.exe in the temporary tools folder.
             from native_build import windows_nasm_environment
-            if nasm is None:
-                cache = ROOT / "target/hp_media/nasm/nasm-3.02-win64.zip"
-                if cache.is_file():
-                    nasm = cache
-                elif offline:
-                    raise SystemExit("Pass --nasm-package for an offline x86_64 build on Windows")
+            if nasm is None and offline:
+                raise SystemExit("Pass --nasm-package for an offline x86_64 build on Windows")
             config = windows_nasm_environment(env, work / "nasm", nasm)
             shutil.copyfile(config["NASM"], work / "usr/bin/nasm.exe")
         parts.extend([str(work / "usr/bin"), str(usr)])
