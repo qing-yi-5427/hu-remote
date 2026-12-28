@@ -348,6 +348,7 @@ class Session:
                 offered = 1103 in encodings or (self.preselected and requested and hp_encodings)
                 check(not (self.preselected and requested) or offered, "encryption-not-offered")
             elif tag == 29:
+                self.virtual_request(message)
                 self.stats["virtualRequest"] = True
                 if self.preselected:
                     self.stats["virtual"] = True
@@ -386,10 +387,14 @@ class Session:
     def control_mode(self, mode):
         self.stats["control"] = mode
 
+    def virtual_request(self, message):
+        """Optional observation of the initial 0x1d on either login path."""
+
     def encrypted_virtual_request(self):
         message = client_message(self.read)
         check(message[0] == 29 and len(message) >= 12 and message[4:6] == b"\0\1",
               "missing-encrypted-virtual-request")
+        self.virtual_request(message)
         self.stats.update(virtualRequest=True, virtual=True, encryptedVirtual=1)
 
     def frame(self):
