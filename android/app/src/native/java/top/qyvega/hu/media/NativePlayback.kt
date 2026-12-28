@@ -31,6 +31,7 @@ internal class NativePlayback(
     private val audioOutput: (() -> PcmOutput)? = null,
     private val cadence: Boolean = false,
     private val parallel: Boolean = false,
+    private val planeSlots: Boolean = false,
 ) : Closeable {
     private val ui = Handler(Looper.getMainLooper())
     @Volatile private var active: Generation? = null
@@ -97,6 +98,7 @@ internal class NativePlayback(
             SessionNative.fill(handle, epoch, id, token, buffer, completedAudio)
         override fun fill(token: Int, input: ByteBuffer) = fetch(token, input)
         override val activeCadence get() = cadence
+        override val planeSlots get() = this@NativePlayback.planeSlots
         override fun canSpread(now: Long) = cadence && now - lastInput >= 500_000_000L
         override fun queueHevc(token: Int, size: Int) =
             SessionNative.queueHevc(handle, epoch, id, token, size, null)
@@ -133,6 +135,7 @@ internal class NativePlayback(
                         stats.put("hardware", n(1) == 1).put("lowLatency", n(2) == 1)
                             .put("decoder", if (n(8) == 1) "FFmpeg · HEVC 4:4:4" else "MediaCodec")
                             .put("planarHevc", n(8) == 1).put("parallelHevc", n(9) == 1)
+                            .put("planeSlots", n(10) == 1)
                             .put("rendererConfirmed", true)
                             .put("renderer", when {
                                 n(3) == 1 -> "OpenGL ES · TextureView"

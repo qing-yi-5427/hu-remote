@@ -5,7 +5,7 @@
 
 mod pipeline;
 
-use super::library::Library;
+use super::{library::Library, texture_slots::TextureSlots};
 use crate::{jni_result, native::gl::*};
 use jni::{
     JNIEnv,
@@ -77,7 +77,7 @@ struct Decoder {
     instance: NonNull<c_void>,
     width: i32,
     height: i32,
-    allocated: (i32, i32),
+    allocated: TextureSlots,
 }
 
 impl Decoder {
@@ -99,7 +99,7 @@ impl Decoder {
             instance,
             width,
             height,
-            allocated: (0, 0),
+            allocated: TextureSlots::default(),
         })
     }
 
@@ -149,7 +149,8 @@ impl Planes {
     }
 
     /// The checked frame must remain live for this entire GLES call.
-    unsafe fn upload(&self, names: &[i32; 4], allocated: &mut (i32, i32)) -> Result<(), ()> {
+    unsafe fn upload(&self, names: &[i32; 4], slots: &mut TextureSlots) -> Result<(), ()> {
+        let allocated = slots.size([names[0], names[1], names[2]])?;
         let (w, h) = (self.width, self.height);
         let allocate = *allocated != (w, h);
         let stride = names[3] != 0;

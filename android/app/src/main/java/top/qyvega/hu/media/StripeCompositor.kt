@@ -24,7 +24,10 @@ internal class StripeCompositor(
     private val height: Int,
     private val stripes: Int,
 ) : Closeable {
-    private class Slot(val texture: Int, var width: Int = 0, var height: Int = 0)
+    private class Slot(val texture: Int, val channels: IntArray? = null) {
+        var width = 0
+        var height = 0
+    }
 
     private val pending = HashMap<Int, Slot>()
     private val shown = arrayOfNulls<Slot>(stripes)
@@ -45,7 +48,19 @@ internal class StripeCompositor(
     private var source: SurfaceTexture? = null
     private var framebuffer = 0
     // Texture names + row-length flag in, size and CICP tags out.
-    val planes = IntArray(10)
+    // The usual path converts one YUV set to a cached RGBA texture per
+    // stripe. The alternative keeps one YUV set per slot and converts at
+    // presentation, avoiding the intermediate RGBA allocation and pass.
+    private val sharedPlanes = IntArray(10)
+    private var retainPlanes = false
+    private var preparing: Slot? = null
+    val planes: IntArray
+        get() {
+            if (!retainPlanes) return sharedPlanes
+            check(canStage)
+            val slot = preparing ?: (free.pollFirst() ?: createPlaneSlot()).also { preparing = it }
+            return checkNotNull(slot.channels)
+        }
     private var planar: PlanarColor? = null
     private var external = 0
     private var capture = 0
@@ -60,7 +75,12 @@ internal class StripeCompositor(
     var wideOutput = false
         private set
 
-    fun open(window: Surface, p3: Boolean, wide: Boolean, handler: Handler, usePlanes: Boolean = false, onFrame: () -> Unit) {
+    fun open(
+        window: Surface, p3: Boolean, wide: Boolean, handler: Handler,
+        usePlanes: Boolean = false, keepPlanes: Boolean = false, onFrame: () -> Unit,
+    ) {
+        require(!keepPlanes || usePlanes)
+        retainPlanes = keepPlanes
         val candidate = EGL.eglGetDisplay(EGL.EGL_DEFAULT_DISPLAY)
         check(candidate != EGL.EGL_NO_DISPLAY && EGL.eglInitialize(candidate, null, 0, null, 0))
         display = candidate
@@ -93,18 +113,27 @@ internal class StripeCompositor(
         val ids = IntArray(1)
         GL.glGetIntegerv(GL.GL_MAX_TEXTURE_SIZE, ids, 0)
         check(ids[0] >= width && ids[0] >= height / stripes)
-        GL.glGenFramebuffers(1, ids, 0)
-        framebuffer = ids[0]
-        compose = program(PLACE, PAINT)
-        crop = GL.glGetUniformLocation(compose, "crop")
+        if (!retainPlanes) {
+            GL.glGenFramebuffers(1, ids, 0)
+            framebuffer = ids[0]
+            compose = program(PLACE, PAINT)
+            crop = GL.glGetUniformLocation(compose, "crop")
+        }
         if (usePlanes) {
             capture = program(PlanarColor.VERTEX, PlanarColor.FRAGMENT)
             use(capture)
             planar = PlanarColor(capture, wideOutput)
-            for (i in 0..2) planes[i] = texture(GL.GL_TEXTURE_2D)
-            planes[3] = if (GL.glGetString(GL.GL_VERSION).startsWith("OpenGL ES 3.") ||
+            sharedPlanes[3] = if (GL.glGetString(GL.GL_VERSION).startsWith("OpenGL ES 3.") ||
                 "GL_EXT_unpack_subimage" in GL.glGetString(GL.GL_EXTENSIONS).split(' ')) 1 else 0
-            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, framebuffer)
+            val conversionCrop = GL.glGetUniformLocation(capture, "crop")
+            if (retainPlanes) {
+                compose = capture
+                crop = conversionCrop
+            } else {
+                GL.glUniform2f(conversionCrop, 1f, 1f)
+                for (i in 0..2) sharedPlanes[i] = texture(GL.GL_TEXTURE_2D)
+                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, framebuffer)
+            }
             check(GL.glGetError() == GL.GL_NO_ERROR)
             return
         }
@@ -152,12 +181,30 @@ internal class StripeCompositor(
         GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
     }
 
+    private fun createPlaneSlot(): Slot {
+        val channels = IntArray(10)
+        for (i in 0..2) channels[i] = texture(GL.GL_TEXTURE_2D)
+        channels[3] = sharedPlanes[3]
+        return Slot(0, channels)
+    }
+
     fun stagePlanar(token: Int) {
-        beginStage(token, planes[4], planes[5]) {}
+        if (retainPlanes) {
+            // Neither an omitted frame nor an empty poll consumes the
+            // reserved slot. A successful upload transfers ownership here.
+            val slot = checkNotNull(preparing)
+            val image = checkNotNull(slot.channels)
+            slot.width = image[4]
+            slot.height = image[5]
+            check(pending.put(token, slot) == null)
+            preparing = null
+            return
+        }
+        beginStage(token, sharedPlanes[4], sharedPlanes[5]) {}
         // Allocating an RGBA staging target may have rebound unit zero.
         // U and V remain on units one and two from the native uploader.
-        GL.glBindTexture(GL.GL_TEXTURE_2D, planes[0])
-        checkNotNull(planar).configure(planes)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, sharedPlanes[0])
+        checkNotNull(planar).configure(sharedPlanes)
         GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
     }
 
@@ -206,7 +253,17 @@ internal class StripeCompositor(
             val slot = shown[index]!!
             val top = index * rowHeight
             val rows = min(rowHeight, height - top)
-            GL.glBindTexture(GL.GL_TEXTURE_2D, slot.texture)
+            val channels = slot.channels
+            if (channels == null) {
+                GL.glBindTexture(GL.GL_TEXTURE_2D, slot.texture)
+            } else {
+                for (i in 0..2) {
+                    GL.glActiveTexture(GL.GL_TEXTURE0 + i)
+                    GL.glBindTexture(GL.GL_TEXTURE_2D, channels[i])
+                }
+                GL.glActiveTexture(GL.GL_TEXTURE0)
+                checkNotNull(planar).configure(channels)
+            }
             GL.glViewport(0, height - top - rows, width, rows)
             // Keep the first rows of the last band and crop codec padding at
             // the bottom. 2160p, for instance, uses four 544-row rasters.
@@ -241,7 +298,7 @@ internal class StripeCompositor(
     }
 
     override fun close() {
-        // This producer and its texture are ours. AvcDecoder owns the output wrapper.
+        // This producer and its texture are ours. VideoDecoder tracks the output wrapper.
         MediaLifetime.release { input?.release() }
         input = null
         MediaLifetime.release { source?.setOnFrameAvailableListener(null) }

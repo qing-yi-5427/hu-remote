@@ -3,7 +3,7 @@
 //! object or raw address names a frame. Every handle lives on one side
 //! of the bounded channel and has exactly one owner.
 
-use super::{Api, CURRENT, Close, Decoder, Detach, Planes, jni_result};
+use super::{Api, CURRENT, Close, Decoder, Detach, Planes, TextureSlots, jni_result};
 use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JByteBuffer, JIntArray, JObject},
@@ -100,7 +100,7 @@ struct Pipeline {
     stop: Arc<AtomicBool>,
     outstanding: usize,
     active: Option<Frame>,
-    allocated: (i32, i32),
+    allocated: TextureSlots,
 }
 
 impl Pipeline {
@@ -154,7 +154,7 @@ impl Pipeline {
             stop,
             outstanding: 0,
             active: None,
-            allocated: (0, 0),
+            allocated: TextureSlots::default(),
         };
         started.recv_timeout(Duration::from_secs(5)).ok()?;
         Some(pipeline)

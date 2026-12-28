@@ -80,10 +80,11 @@ internal class PlanarColor(program: Int, private val wide: Boolean) {
 
         const val VERTEX = """
             attribute vec2 position;
+            uniform vec2 crop;
             varying vec2 uv;
             void main() {
                 gl_Position = vec4(position, 0., 1.);
-                uv = vec2(.5) + position * vec2(.5, -.5);
+                uv = (vec2(.5) + position * vec2(.5, -.5)) * crop;
             }
         """
         const val FRAGMENT = """

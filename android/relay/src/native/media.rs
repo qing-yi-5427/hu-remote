@@ -9,6 +9,8 @@ mod hevc;
 #[cfg(target_os = "android")]
 mod library;
 pub(super) mod quality;
+#[cfg(any(target_os = "android", test))]
+mod texture_slots;
 
 use super::{connection, jni_result};
 use ard_core::{

@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * Keep the high-rate callbacks typed and off the Activity thread. */
 internal interface VideoFeed {
     val activeCadence: Boolean get() = false
+    val planeSlots: Boolean get() = false
     fun canSpread(now: Long): Boolean = false
     fun engine(): VideoEngine = VideoEngine()
     // Sessions move the compressed Vec within Rust. Only the offline
@@ -120,6 +121,7 @@ internal class VideoDecoder(
             guarded(3) {
                 val engine = feed?.engine()
                 planar = engine?.planar
+                val keepPlanes = planar != null && feed?.planeSlots == true
                 val p3 = flags and 2 != 0 || planar != null
                 val wide = flags and 1 != 0
                 // Full pictures keep the decoder's color-tagged Surface
@@ -128,7 +130,7 @@ internal class VideoDecoder(
                 if (stripes > 1) {
                     val renderer = StripeCompositor(width, height, stripes)
                     compositor = renderer
-                    renderer.open(surface, p3, wide, worker, planar != null) { guarded(4) { capture() } }
+                    renderer.open(surface, p3, wide, worker, planar != null, keepPlanes) { guarded(4) { capture() } }
                 }
                 if (planar != null) {
                     check(stripes == 4 && rendered == null && flags and 16 != 0)
@@ -141,7 +143,8 @@ internal class VideoDecoder(
                             }
                         }
                     })
-                    reply("1 0 0 1 $output 0 1 0 1 " + if (pipelined) "1" else "0")
+                    val pipeline = if (pipelined) 1 else 0
+                    reply("1 0 0 1 $output 0 1 0 1 $pipeline " + if (keepPlanes) "1" else "0")
                     feed()
                     return@guarded
                 }
@@ -239,8 +242,8 @@ internal class VideoDecoder(
         val renderer = checkNotNull(compositor)
         val decoder = checkNotNull(planar)
         val source = checkNotNull(feed)
-        val image = renderer.planes
         while (planarPending.isNotEmpty() && !closed.get()) {
+            val image = renderer.planes
             val token = decoder.poll(image)
             if (token < 0) return
             queued.addAndGet(-planarPending.removeFirst())
