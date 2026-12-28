@@ -57,6 +57,14 @@ impl Backend {
         }
     }
 
+    #[cfg(feature = "qa")]
+    pub fn mark_references(&mut self, range: std::ops::Range<u64>) -> bool {
+        match self {
+            Self::Nvdec(gpu) => gpu.mark_references(range),
+            Self::Direct(gpu) => gpu.mark_references(range),
+        }
+    }
+
     pub fn decode(&mut self, pictures: &[VideoPicture]) -> Result<()> {
         match self {
             Self::Nvdec(gpu) => gpu.decode(pictures),

@@ -3,6 +3,8 @@
 //! Android. The window never sees a video buffer or calls into CUDA.
 
 mod backend;
+#[cfg(feature = "qa")]
+mod pressure;
 use crate::native_video::{BATCH, GpuDecoder, Layer, LocalPointer, Output, Position, VideoSurface};
 use ard_core::{
     MediaDelivery, SessionControl, VideoOptions,
@@ -58,6 +60,29 @@ struct Pending {
     pictures: VecDeque<VideoPicture>,
     bytes: usize,
     overflow: Option<u64>,
+    #[cfg(feature = "qa")]
+    pressure: pressure::Arrivals,
+}
+
+impl Pending {
+    fn take_batch(&mut self, batch: &mut Vec<VideoPicture>) {
+        while batch.len() < BATCH {
+            let Some(picture) = self.pictures.pop_front() else {
+                break;
+            };
+            self.bytes -= picture.data.len();
+            #[cfg(feature = "qa")]
+            self.pressure.pop();
+            batch.push(picture);
+        }
+    }
+
+    fn clear_pictures(&mut self) {
+        self.pictures.clear();
+        self.bytes = 0;
+        #[cfg(feature = "qa")]
+        self.pressure.clear();
+    }
 }
 
 #[derive(Default)]
@@ -115,19 +140,19 @@ impl VideoInput {
                 .back()
                 .is_some_and(|p| p.generation != picture.generation)
             {
-                pending.pictures.clear();
-                pending.bytes = 0;
+                pending.clear_pictures();
             }
             if pending.pictures.len() >= MAX_INPUT || picture.data.len() > MAX_BYTES - pending.bytes
             {
                 // Never skip an arbitrary inter-coded picture then continue
                 // decoding a corrupted chain. Ask for a fresh generation.
                 pending.overflow = Some(picture.generation);
-                pending.pictures.clear();
-                pending.bytes = 0;
+                pending.clear_pictures();
             } else {
                 pending.bytes += picture.data.len();
                 pending.pictures.push_back(picture);
+                #[cfg(feature = "qa")]
+                pending.pressure.push();
             }
             drop(pending);
             queue.wake.notify_one();
@@ -262,8 +287,7 @@ impl Playback {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inbox.stop = true;
-        inbox.pictures.clear();
-        inbox.bytes = 0;
+        inbox.clear_pictures();
         drop(inbox);
         self.input.0.wake.notify_one();
     }
@@ -522,13 +546,18 @@ fn run(
         pending.moved = false;
         let pointer = pending.pointer;
         let overlay = pending.overlay.clone();
-        while batch.len() < BATCH {
-            let Some(picture) = pending.pictures.pop_front() else {
-                break;
-            };
-            pending.bytes -= picture.data.len();
-            batch.push(picture);
+        #[cfg(feature = "qa")]
+        if !dirty
+            && overflow.is_none()
+            && let Some(active) = &mut stream
+            && active.attached
+            && active.waiting_for.is_none()
+        {
+            pending
+                .pressure
+                .consider(&pending.pictures, &mut active.queue, &mut active.gpu);
         }
+        pending.take_batch(&mut batch);
         let waiting = pending.pictures.len();
         drop(pending);
         let Some(config) = control.video_config() else {

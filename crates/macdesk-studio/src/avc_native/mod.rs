@@ -65,6 +65,13 @@ impl Flow {
     fn emit(&mut self, token: i64, width: u16, height: u16) {
         self.pending.remove(&token);
         self.started = true;
+        #[cfg(feature = "qa")]
+        if self.target.reference_only(token) {
+            self.ready.push_back(Output::Reference {
+                don: (token - 1) as u64,
+            });
+            return;
+        }
         self.ready.push_back(Output::Frame {
             don: (token - 1) as u64,
             width: width.into(),
@@ -169,6 +176,16 @@ impl AvcDecoder {
             startup: Vec::new(),
             warp,
         }
+    }
+
+    #[cfg(all(test, feature = "qa"))]
+    pub(crate) fn staged_pixels(&self, token: i64) -> Vec<u8> {
+        self.flow.target.staged_pixels(token)
+    }
+
+    #[cfg(feature = "qa")]
+    pub(crate) fn mark_references(&mut self, range: std::ops::Range<u64>) -> bool {
+        self.flow.started && self.flow.target.mark_references(range)
     }
 
     pub fn backend(&self) -> &'static str {

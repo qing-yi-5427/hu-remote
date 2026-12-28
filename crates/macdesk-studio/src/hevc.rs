@@ -511,6 +511,15 @@ impl Flow {
             color,
             output,
         } = picture;
+        #[cfg(feature = "qa")]
+        let output = if let Some(target) = self.gpu.as_ref()
+            && target.reference_only(info.timestamp)
+        {
+            target.validate_layer(info.timestamp, geometry.width, geometry.height, color)?;
+            PictureOutput::ReferenceOnly
+        } else {
+            output
+        };
         if output == PictureOutput::ReferenceOnly {
             // A concealed reference can corrupt later pictures. Map to
             // synchronize its decode and check the status, then omit bytes.

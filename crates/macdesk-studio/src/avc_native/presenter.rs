@@ -77,6 +77,18 @@ impl NativePresenter {
         )
     }
 
+    #[cfg(feature = "qa")]
+    pub(crate) fn mark_references(&mut self, range: std::ops::Range<u64>) -> bool {
+        self.target.mark_references(range)
+    }
+
+    #[cfg(feature = "qa")]
+    pub(crate) fn reference_only(&self, token: i64) -> bool {
+        let reference = self.target.reference_only(token);
+        debug_assert!(!reference || !self.target.staged.contains_key(&token));
+        reference
+    }
+
     pub(crate) fn release(&mut self, token: i64) {
         self.target.release(token);
     }
@@ -185,6 +197,10 @@ impl NativePresenter {
                 return Err("invalid OpenH264 strides");
             }
         }
+        #[cfg(feature = "qa")]
+        if t.reference_only(token) {
+            return Ok(());
+        }
         // SAFETY: Row and plane extents were checked above. UpdateSubresource
         // completes the input copy before returning to the OpenH264 caller.
         unsafe {
@@ -250,6 +266,10 @@ impl NativePresenter {
             {
                 return Err("invalid HEVC plane");
             }
+            #[cfg(feature = "qa")]
+            if t.reference_only(token) {
+                continue;
+            }
             let area = D3D11_BOX {
                 left: 0,
                 top: i as u32 * h,
@@ -270,6 +290,10 @@ impl NativePresenter {
                     0,
                 );
             }
+        }
+        #[cfg(feature = "qa")]
+        if t.reference_only(token) {
+            return Ok(());
         }
         t.color = Some(color);
         t.staged.insert(token, frame);
@@ -305,6 +329,10 @@ impl NativePresenter {
             || desc.SampleDesc.Count != 1
         {
             return Err("unexpected AVC decoder surface");
+        }
+        #[cfg(feature = "qa")]
+        if t.reference_only(token) {
+            return Ok(());
         }
         let pack = match self.conversion.as_mut() {
             Some(existing) => existing,

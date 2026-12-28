@@ -172,6 +172,15 @@ impl GpuDecoder {
         }
     }
 
+    #[cfg(feature = "qa")]
+    pub(crate) fn mark_references(&mut self, range: std::ops::Range<u64>) -> bool {
+        self.decoder
+            .flow
+            .gpu
+            .as_mut()
+            .is_some_and(|target| target.mark_references(range))
+    }
+
     /// Parse at most one batch already waiting on the worker. No time is
     /// spent waiting for another stripe, and no encoded packet is copied.
     pub fn decode(&mut self, pictures: &[VideoPicture]) -> Report<()> {

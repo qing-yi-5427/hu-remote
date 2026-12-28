@@ -1101,6 +1101,8 @@ pub(super) struct Presenter {
     stride: Option<u16>,
     active: [Option<Frame>; MAX_STRIPES],
     staged: BTreeMap<i64, Frame>,
+    #[cfg(feature = "qa")]
+    references: std::ops::Range<u64>,
     cursor: CursorReadback,
     pointer: pointer::Overlay,
 }
@@ -1195,6 +1197,8 @@ impl Presenter {
             stride: None,
             active: [None; MAX_STRIPES],
             staged: BTreeMap::new(),
+            #[cfg(feature = "qa")]
+            references: 0..0,
             cursor: CursorReadback::default(),
             pointer: pointer::Overlay::default(),
         })
@@ -1338,13 +1342,35 @@ impl Presenter {
         Ok(())
     }
 
-    fn reserve_layer(
-        &mut self,
+    #[cfg(feature = "qa")]
+    pub(super) fn mark_references(&mut self, range: std::ops::Range<u64>) -> bool {
+        if !self.window.native
+            || !self.regions_visible
+            || self.color.is_none()
+            || self.stride.is_none()
+            || self.active[..self.stripes].iter().any(Option::is_none)
+            || range.is_empty()
+            || range.start < self.references.end
+            || range.end >= i64::MAX as u64
+        {
+            return false;
+        }
+        self.references = range;
+        true
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn reference_only(&self, token: i64) -> bool {
+        token > 0 && self.references.contains(&(token as u64 - 1))
+    }
+
+    pub(super) fn validate_layer(
+        &self,
         token: i64,
         width: u16,
         height: u16,
         color: [u8; 4],
-    ) -> Report<Frame> {
+    ) -> Report<usize> {
         display_color::presentation_tags(
             color,
             self.color,
@@ -1354,10 +1380,21 @@ impl Presenter {
         if width < self.width || rows == 0 || self.staged.contains_key(&token) {
             return Err("invalid native video stripe");
         }
-        let atlas = &self.atlas;
-        if rows > atlas.rows {
+        if rows > self.atlas.rows {
             return Err("invalid native video surface layout");
         }
+        Ok(rows)
+    }
+
+    fn reserve_layer(
+        &mut self,
+        token: i64,
+        width: u16,
+        height: u16,
+        color: [u8; 4],
+    ) -> Report<Frame> {
+        let rows = self.validate_layer(token, width, height, color)?;
+        let atlas = &self.atlas;
         let used = self
             .staged
             .values()
