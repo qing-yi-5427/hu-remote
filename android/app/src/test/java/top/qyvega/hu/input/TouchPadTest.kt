@@ -22,6 +22,68 @@ class TouchPadTest {
         for (i in 1..n) pad.begin(Contacts(100,i,10f,30f,100f), options)
     }
 
+    @Test fun backCancellationNeverMovesClicksOrDragsTheDesktop() {
+        for (relative in listOf(false, true)) for (side in TouchPad.BackEdge.entries) {
+            val x = if (side == TouchPad.BackEdge.LEFT) 2f else 998f
+            val inward = if (side == TouchPad.BackEdge.LEFT) 1f else -1f
+            pad.begin(Contacts(100,1,x,80f), options.copy(trackpad=relative), side)
+            pad.move(Contacts(112,1,x + inward * 8f,81f))
+            pad.move(Contacts(138,1,x + inward * 24f,83f))
+            pad.move(Contacts(168,1,x + inward * 58f,87f))
+            pad.cancel()
+            pad.lift(200,0)
+        }
+        assertTrue(moves.isEmpty() && buttons.isEmpty())
+        assertTrue(wheel.isEmpty() && gestures.isEmpty() && zoom.isEmpty())
+    }
+
+    @Test fun realEdgeTapAndShortDragStillReachTheDesktop() {
+        val direct = options.copy(trackpad=false)
+        pad.begin(Contacts(100,1,2f,50f), direct, TouchPad.BackEdge.LEFT)
+        pad.move(Contacts(115,1,4f,50f))
+        pad.lift(129,0)
+        pad.begin(Contacts(500,1,2f,50f), direct, TouchPad.BackEdge.LEFT)
+        pad.move(Contacts(522,1,14f,50f))
+        pad.move(Contacts(541,1,48f,52f))
+        assertEquals(listOf(1,0),buttons)
+        pad.lift(559,0)
+        assertEquals(listOf(1,0,1,0),buttons)
+        assertEquals(listOf(Triple(2f,50f,false),Triple(2f,50f,false),Triple(48f,52f,false)),moves)
+    }
+
+    @Test fun verticalAndOutwardMotionStayImmediateAtTheEdge() {
+        pad.begin(Contacts(100,1,2f,60f), options, TouchPad.BackEdge.LEFT)
+        pad.move(Contacts(110,1,4f,76f))
+        assertEquals(Triple(2f,16f,true),moves.single())
+        pad.lift(140,0)
+        pad.begin(Contacts(170,1,980f,60f), options, TouchPad.BackEdge.RIGHT)
+        pad.move(Contacts(183,1,991f,60f))
+        assertEquals(Triple(11f,0f,true),moves.last())
+        assertTrue(buttons.isEmpty())
+    }
+
+    @Test fun unclaimedEdgeMotionKeepsItsDeltaWithoutWaitingForLift() {
+        pad.begin(Contacts(100,1,998f,90f), options, TouchPad.BackEdge.RIGHT)
+        pad.move(Contacts(130,1,980f,90f))
+        pad.move(Contacts(150,1,946f,90f))
+        assertTrue(moves.isEmpty())
+        pad.move(Contacts(280,1,902f,90f))
+        assertEquals(listOf(Triple(-52f,0f,true),Triple(-44f,0f,true)),moves)
+        pad.lift(305,0)
+        assertTrue(buttons.isEmpty())
+    }
+
+    @Test fun secondFingerTakesOverAnUndecidedEdgeSwipe() {
+        pad.begin(Contacts(100,1,2f,30f), options, TouchPad.BackEdge.LEFT)
+        pad.move(Contacts(116,1,14f,31f))
+        pad.begin(Contacts(130,2,52f,30f,80f), options)
+        pad.move(Contacts(145,2,52f,48f,80f))
+        pad.lift(157,1)
+        pad.lift(171,0)
+        assertEquals(1,wheel.size)
+        assertTrue(moves.isEmpty() && buttons.isEmpty())
+    }
+
     @Test fun simpleTapAndLongPressAreLeftAndRightClicks() {
         begin()
         pad.move(Contacts(120,1,12f,33f))

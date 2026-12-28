@@ -30,7 +30,11 @@ internal class TouchPad(
     private val longPress: Long = 480,
     private val doubleTap: Long = 300,
 ) {
+    enum class BackEdge { LEFT, RIGHT }
+
     private enum class Mode { PENDING, POINTER, DRAG, SCROLL, PINCH, CANCELLED }
+    private var edge: BackEdge? = null
+    private var heldMove: Contacts? = null
     private var mode = Mode.PENDING
     private var start: Contacts? = null
     private var last: Contacts? = null
@@ -40,8 +44,10 @@ internal class TouchPad(
     private var lifted = false
     private val scroll = ScrollMomentum(target)
 
-    fun begin(p: Contacts, settings: InputOptions) {
+    fun begin(p: Contacts, settings: InputOptions, backEdge: BackEdge? = null) {
         stopInertia()
+        edge = if (p.count == 1) backEdge else null
+        heldMove = null
         if (p.count == 1) {
             if (mode == Mode.DRAG) target.button(0)
             lifted = false
@@ -65,6 +71,34 @@ internal class TouchPad(
     }
 
     fun move(p: Contacts) {
+        val side = edge
+        if (side != null) {
+            val down = start ?: return
+            val dx = if (side == BackEdge.LEFT) p.x - down.x else down.x - p.x
+            val dy = abs(p.y - down.y)
+            // Android can deliver several MOVE events before it claims a Back
+            // swipe with CANCEL. Do not move the Mac pointer or start a drag
+            // during that decision. A real tap or drag must still reach the Mac.
+            if (p.count == 1 && p.time - down.time < minOf(160L, longPress)) {
+                if (hypot(dx, dy) < slop) return
+                if (dx >= dy) {
+                    heldMove = p
+                    return
+                }
+            }
+            releaseEdge()
+        }
+        applyMotion(p)
+    }
+
+    private fun releaseEdge() {
+        edge = null
+        val move = heldMove
+        heldMove = null
+        if (move != null) applyMotion(move)
+    }
+
+    private fun applyMotion(p: Contacts) {
         val first = start ?: return
         val from = last ?: return
         if (lifted || first.count != p.count || mode == Mode.CANCELLED) return
@@ -101,6 +135,7 @@ internal class TouchPad(
     }
 
     fun lift(time: Long, remaining: Int): Boolean {
+        if (remaining == 0 && edge != null) releaseEdge()
         val first = start ?: return false
         val end = last ?: return false
         lifted = true
@@ -144,6 +179,8 @@ internal class TouchPad(
     fun stopInertia() = scroll.stop()
 
     fun cancel() {
+        edge = null
+        heldMove = null
         if (mode == Mode.DRAG) target.button(0)
         mode = Mode.CANCELLED
         start = null

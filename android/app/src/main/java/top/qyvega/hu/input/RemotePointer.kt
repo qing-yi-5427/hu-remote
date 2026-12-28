@@ -8,6 +8,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.MotionEvent.*
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -284,6 +285,22 @@ internal class RemotePointer(
         view.shortcut(if (code == KeyEvent.KEYCODE_BACK) "Cmd+[" else "Cmd+]")
     }
 
+    private val offset = IntArray(2)
+
+    private fun backEdge(e: MotionEvent): TouchPad.BackEdge? {
+        if (!e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) return null
+        val insets = view.rootWindowInsets?.getInsetsIgnoringVisibility(WindowInsets.Type.systemGestures())
+            ?: return null
+        if (insets.left == 0 && insets.right == 0) return null
+        view.getLocationInWindow(offset)
+        val x = e.x + offset[0]
+        return when {
+            insets.left > 0 && x < insets.left -> TouchPad.BackEdge.LEFT
+            insets.right > 0 && x >= view.rootView.width - insets.right -> TouchPad.BackEdge.RIGHT
+            else -> null
+        }
+    }
+
     private fun touch(e: MotionEvent): Boolean {
         fun contacts(): Contacts {
             val n = e.pointerCount
@@ -297,7 +314,8 @@ internal class RemotePointer(
             return Contacts(e.eventTime, n, x / n / density, y / n / density, span)
         }
         when (e.actionMasked) {
-            ACTION_DOWN, ACTION_POINTER_DOWN -> pad.begin(contacts(), options)
+            ACTION_DOWN -> pad.begin(contacts(), options, backEdge(e))
+            ACTION_POINTER_DOWN -> pad.begin(contacts(), options)
             ACTION_MOVE -> pad.move(contacts())
             ACTION_UP, ACTION_POINTER_UP -> {
                 if (pad.lift(e.eventTime, e.pointerCount - 1)) schedule()

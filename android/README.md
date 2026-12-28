@@ -2,9 +2,9 @@
 
 「互」支持外接键盘、鼠标和键盘盖触控板。首次使用建议先做[触控板自测](#键盘触控板和鼠标)，确认 Android 能传给应用的触点数。手机、折叠屏和分屏窗口会按实际可用宽度调整导航、设备列表、表单和会话工具栏。界面支持浅色、深色和跟随系统，提供八种语言。
 
-Android 和 Windows 本次版本均为 v0.3.3。需要 Android 11 或以上和支持受限来源消息的 Android System WebView。[实测表现与已知限制](tests/acceptance.md)
+Android 和 Windows 本次版本均为 v0.3.4。需要 Android 11 或以上和支持受限来源消息的 Android System WebView。[实测表现与已知限制](tests/acceptance.md)
 
-新安装选择 [hu-android-0.3.3.apk](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.3/hu-android-0.3.3.apk)。预览升级包仅供本地测试。已安装预览版的设备可用同一预览签名原位升级，保留已有配置。正式版可以与预览版并存，两者的包名、签名和应用数据独立。首次使用正式版时需要重新配置连接。
+新安装选择 [hu-android-0.3.4.apk](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.4/hu-android-0.3.4.apk)。预览升级包仅供本地测试。已安装预览版的设备可用同一预览签名原位升级，保留已有配置。正式版可以与预览版并存，两者的包名、签名和应用数据独立。首次使用正式版时需要重新配置连接。
 
 ## 第一次连接
 
@@ -33,7 +33,7 @@ Android 和 Windows 本次版本均为 v0.3.3。需要 Android 11 或以上和�
 2. 返回设置，确认「会话中自动接管触控板」已开启。Android 11 至 16 新安装时需要手动开启，Android 17 起默认开启。自动接管要求系统将设备识别为触控板。
 3. 连接后，从顶部小横条向下拉、轻点横条或触发一次 Android 返回，即可展开工具栏。未自动接管时，可以点「锁定鼠标」手动尝试。如果系统只报告鼠标事件，锁定后也可能收不到多指手势。
 
-工具栏闲置约 4 秒后贴边收起，也可以点左侧向上箭头。要移动入口，左右拖动小横条或箭头。打开「更多」才会显示详细菜单。**工具栏展开时，再返回一次或点右侧红色退出按钮会立即断开**。如果正在用软键盘或查看弹窗，返回先关闭它。
+工具栏闲置约 4 秒后贴边收起，也可以点左侧向上箭头。要移动入口，左右拖动小横条或箭头。Android 使用手势导航时，互会短暂等待系统判断从左右边缘向内滑动的动作是否属于返回手势。这个判断只作用于触摸屏。打开「更多」才会显示详细菜单。**工具栏展开时，再返回一次或点右侧红色退出按钮会立即断开**。如果正在用软键盘或查看弹窗，返回先关闭它。
 
 小米 Pad 9 Pro Max 键盘盖在本次测试中最多报告三个同时触点。建议关闭「三指拖移，四指切换桌面」，保留默认的三指滑动。开启后，三指移动用于按住鼠标左键拖移，上下左右的滑动手势都需要四个触点。
 
@@ -107,11 +107,11 @@ cargo install cargo-ndk --locked
 
 | 构建 | 应用 ID | 说明 |
 | --- | --- | --- |
-| 默认 Preview | `top.qyvega.hu.preview` | 不可调试，使用本机调试签名。输出 `android/hu-android-0.3.3-preview.apk` 和 SHA-256 文件。 |
+| 默认 Preview | `top.qyvega.hu.preview` | 不可调试，使用本机调试签名。输出 `android/hu-android-0.3.4-preview.apk` 和 SHA-256 文件。 |
 | `-AndroidVariant Debug -TabletMedia` | `top.qyvega.hu.debug` | 包含离线测试入口和本地生成的媒体样本，同时编译 AndroidTest。 |
-| `-AndroidVariant Release` | `top.qyvega.hu` | 使用独立正式密钥，输出 `android/hu-android-0.3.3.apk` 和 SHA-256 文件。 |
+| `-AndroidVariant Release` | `top.qyvega.hu` | 使用独立正式密钥，输出 `android/hu-android-0.3.4.apk` 和 SHA-256 文件。 |
 
-两端以根目录 `Cargo.toml` 的 `workspace.package.version` 为准。Android 的 `versionCode` 等于主版本号 × 1,000,000 ＋ 次版本号 × 1,000 ＋ 修订号，v0.3.3 对应 3003。次版本和修订号各占三位。应用只接受同一渠道中版本更高、摘要及签名均匹配的更新。
+两端以根目录 `Cargo.toml` 的 `workspace.package.version` 为准。Android 的 `versionCode` 等于主版本号 × 1,000,000 ＋ 次版本号 × 1,000 ＋ 修订号，v0.3.4 对应 3004。次版本和修订号各占三位。应用只接受同一渠道中版本更高、摘要及签名均匹配的更新。
 
 在已配置的 Windows 发布账户上执行 `./build.ps1 Both -Offline -Test -Archives -AndroidVariant Release`。脚本在仓库外读取本地密钥库，用当前 Windows 账户解开口令，并核对签名证书指纹。也可由发布环境提供 `HU_SIGN_FILE`（密钥库绝对路径）、`HU_SIGN_ALIAS`、`HU_SIGN_PASSWORD` 和可选的 `HU_KEY_PASSWORD`。未配置密钥时构建会停止。请勿将签名材料提交到仓库或附在安装包中。
 

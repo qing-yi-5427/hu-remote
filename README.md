@@ -2,9 +2,9 @@
 
 用 Windows 电脑、Android 平板或手机远程操作 Mac。Mac 端只需打开系统自带的「屏幕共享」。
 
-**[下载 Windows x64](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.3/hu-remote.exe)　·　[下载 Android 11+](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.3/hu-android-0.3.3.apk)**
+**[下载 Windows x64](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.4/hu-remote.exe)　·　[下载 Android 11+](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.4/hu-android-0.3.4.apk)**
 
-[v0.3.3 更新记录](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.3.3) · [SHA-256 校验值](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.3/SHA256SUMS.txt) · [官网与演示](https://huremote.qyvega.top/) · [English](https://huremote.qyvega.top/en/)
+[v0.3.4 更新记录](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.3.4) · [SHA-256 校验值](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.4/SHA256SUMS.txt) · [官网与演示](https://huremote.qyvega.top/) · [English](https://huremote.qyvega.top/en/)
 
 ## 第一次连接
 

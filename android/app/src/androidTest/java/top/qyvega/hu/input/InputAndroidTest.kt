@@ -126,6 +126,10 @@ class InputAndroidTest {
                         65513,65515,65307,-65307,-65515,-65513,122,-122)
                         .joinToString(",","[","]"),js("window.keys.splice(0)"),
                 )
+                js("window.moves=[]")
+                scenario.onActivity { checkSystemBackCancellation() }
+                assertEquals("[]", js("window.buttons.splice(0)"))
+                assertEquals("[]", js("window.moves.splice(0)"))
                 scenario.onActivity { checkPointer() }
                 assertEquals("[4,0,1,0]",js("window.buttons.splice(0)"))
                 assertEquals("[[11.25,-22.5]]",js("window.wheels.splice(0)"))
@@ -389,6 +393,36 @@ class InputAndroidTest {
         view.onToolbarConsumed = {}
         view.setKeyboard(false)
         view.inputOptions = InputOptions()
+    }
+
+    private fun checkSystemBackCancellation() {
+        val bars = requireNotNull(view.rootWindowInsets).getInsetsIgnoringVisibility(android.view.WindowInsets.Type.systemGestures())
+        val pos = IntArray(2)
+        view.getLocationInWindow(pos)
+        val previous = view.inputOptions
+        try {
+            for (relative in listOf(false, true)) {
+                view.inputOptions = previous.copy(trackpad=relative)
+                for (left in listOf(true, false)) {
+                    // Three-button devices have no side gesture areas.
+                    val inset = if (left) bars.left - pos[0] else bars.right - (view.rootView.width - pos[0] - view.width)
+                    if (inset <= 0) continue
+                    val down = SystemClock.uptimeMillis()
+                    fun point(action: Int, ms: Long, step: Float) {
+                        val x = if (left) step else view.width - step
+                        val event = MotionEvent.obtain(down, down + ms, action, x, view.height / 2f, 0)
+                        event.source = InputDevice.SOURCE_TOUCHSCREEN
+                        try { assertTrue(view.onTouchEvent(event)) } finally { event.recycle() }
+                    }
+                    point(MotionEvent.ACTION_DOWN, 0, .5f)
+                    point(MotionEvent.ACTION_MOVE, 25, view.width * .08f)
+                    point(MotionEvent.ACTION_MOVE, 51, view.width * .15f)
+                    point(MotionEvent.ACTION_CANCEL, 54, view.width * .16f)
+                }
+            }
+        } finally {
+            view.inputOptions = previous
+        }
     }
 
     private fun checkPointer() {
