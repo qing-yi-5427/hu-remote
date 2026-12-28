@@ -9,7 +9,11 @@
 #include <libavutil/buffer.h>
 #include <libavutil/mem.h>
 
+#if defined(_WIN32)
+#define API __declspec(dllexport)
+#else
 #define API __attribute__((visibility("default")))
+#endif
 enum { MAX_UNIT = 16 * 1024 * 1024 };
 
 typedef struct HuHevc {
