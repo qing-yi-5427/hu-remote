@@ -120,6 +120,40 @@ fn concurrent_shutdown_does_not_reopen_a_retained_session() {
 }
 
 #[test]
+#[ignore = "run qa/native/audio/run.py to compare spectral fixtures against the v0.3.5 decoder"]
+fn native_decoder_matches_legacy_spectral_pulses() {
+    let path = std::env::current_exe()
+        .unwrap()
+        .with_file_name("spectral.bin");
+    let bytes = std::fs::read(path).unwrap();
+    let mut data = bytes.strip_prefix(b"HUE1").unwrap();
+    let mut decoder = Decoder::open().unwrap();
+    let mut pcm = [[f32::NAN; 2]; AUDIO_SAMPLES];
+    let mut nonzero = 0usize;
+    for index in 0..80 {
+        let (&length, rest) = data.split_first().unwrap();
+        let (unit, rest) = rest.split_at(usize::from(length));
+        let (reference, rest) = rest.split_at(AUDIO_SAMPLES * 8);
+        data = rest;
+        assert!(decoder.decode(unit, &mut pcm));
+        for (i, (actual, expected)) in pcm
+            .as_flattened()
+            .iter()
+            .zip(reference.as_chunks::<4>().0)
+            .enumerate()
+        {
+            let expected = f32::from_le_bytes(*expected);
+            assert!(expected.is_finite());
+            assert_eq!(*actual, expected, "AAC frame {index}, scalar sample {i}");
+            nonzero += usize::from(*actual != 0.0);
+        }
+    }
+    assert!(data.is_empty());
+    assert!(nonzero > 16 * AUDIO_SAMPLES);
+    eprintln!("ELD spectral pulses, 80 frames, {nonzero} non-zero samples");
+}
+
+#[test]
 #[ignore = "run qa/native/audio/run.py to stage the native DLL"]
 fn native_decoder_recovers_and_matches_legacy_silence() {
     let mut d = Decoder::open().unwrap();

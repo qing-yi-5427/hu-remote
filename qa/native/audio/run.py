@@ -1,4 +1,4 @@
-"""Run staged Hu Windows audio QA with silent input and mute always enabled."""
+"""Run Windows audio QA. Only muted silent media reaches the device."""
 import argparse
 import json
 import os
@@ -47,6 +47,8 @@ def main():
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--no-default-features", action="store_true")
     parser.add_argument("--features")
+    parser.add_argument("--decoder-only", action="store_true",
+                        help="compare both PCM fixtures offline, without opening an endpoint")
     args = parser.parse_args()
     if not args.dll.is_file():
         parser.error(f"missing DLL at {args.dll}")
@@ -59,14 +61,19 @@ def main():
         cwd = work / "cwd"
         cwd.mkdir()
         shutil.copyfile(args.dll, cwd / NAME)
+        subprocess.run(["node", HERE / "spectral.mjs", work / "spectral.bin"], cwd=ROOT, check=True)
         head = [exe, "--nocapture", "--test-threads=1"]
         listing = subprocess.check_output([exe, "--list"], cwd=cwd).decode()
-        if listing.count(PREFIX) < 6 or PREFIX + "device::tests::" not in listing:
+        decoders = PREFIX + "tests::native_decoder_"
+        if listing.count(decoders) != 2 or PREFIX + "device::tests::" not in listing:
             raise SystemExit("native audio tests missing from binary")
         # A DLL only in the current directory must not be used.
         subprocess.run([*head, "--ignored", "--exact", PREFIX + "tests::does_not_search_current_working_directory"],
                        cwd=cwd, check=True)
         shutil.copyfile(args.dll, work / NAME)
+        if args.decoder_only:
+            subprocess.run([*head, "--ignored", decoders], cwd=cwd, check=True)
+            return
         filters = ["--skip", "does_not_search_current_working_directory"]
         if os.environ.get("HU_QA_AUDIO_DEFER") != "1":
             filters.extend(["--skip", "muted_wasapi_late_packet_then_expiry"])
