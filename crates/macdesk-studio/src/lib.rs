@@ -699,7 +699,14 @@ fn run(
                         }
                     }
                 }
-                "mini" if window.fullscreen().is_none() => {
+                "mini" if window.fullscreen().is_some() => {
+                    // F11 can reach Tao before the WebView sees deskFullscreen.
+                    // Acknowledge the actual state so its optimistic mini request
+                    // cannot leave remote resizing suspended after fullscreen.
+                    let size = mini.as_ref().map_or_else(|| window.inner_size(), |saved| saved.size);
+                    notify_mini_state(&view, mini.is_some(), size.to_logical(window.scale_factor()));
+                }
+                "mini" => {
                     if mini.take().is_some() {
                         window.set_always_on_top(false);
                         windows.restore_from_mini(&window, fixed_window);

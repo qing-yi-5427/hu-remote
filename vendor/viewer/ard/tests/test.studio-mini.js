@@ -9,7 +9,7 @@ const html = readFileSync(new URL('../../ard.html', import.meta.url), 'utf8');
 const script = html.slice(html.indexOf('let ardMiniDisplay'), html.indexOf('// ardHpAudio:'));
 const normal = { normalWidth: 1102, normalHeight: 664 };
 
-function fixture(t, { fixed = false, remote = false } = {}) {
+function fixture(t, { fixed = false, remote = false, pendingMini = false } = {}) {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const tick = ms => t.mock.timers.tick(ms);
     const events = {}, requests = [], classes = new Set();
@@ -49,15 +49,45 @@ function fixture(t, { fixed = false, remote = false } = {}) {
         Object.assign(window, { innerWidth: width, innerHeight: height });
         events.resize();
     };
-    events.deskministate({ detail: { active: true } });
+    const state = (active, dimensions) => events.deskministate({ detail: { active, ...dimensions } });
+    state(true); // The button freezes remote resizing before posting the IPC.
+    if (!pendingMini) {
+        resize(480, 330);
+        tick(300);
+        deepStrictEqual(requests, []);
+    }
+    const click = () => events.deskminirestore();
+    const reply = (dimensions = normal) => state(false, dimensions);
+    const exit = () => { click(); reply(); };
+    return { click, reply, exit, state, resize, tick, requests, classes, rfb };
+}
+
+test('F11 overtaking mini entry unfreezes remote resizing on the host rejection', t => {
+    const { reply, resize, tick, requests, classes } = fixture(t, { pendingMini: true });
+    resize(2560, 1440, true);
+    tick(300);
+    strictEqual(classes.has('deskMini'), true);
+    deepStrictEqual(requests, []);
+    reply({ normalWidth: 2560, normalHeight: 1440 });
+    tick(250);
+    strictEqual(classes.has('deskMini'), false);
+    deepStrictEqual(requests, [[3840, 2160]]);
+    resize(1280, 838);
+    tick(250);
+    deepStrictEqual(requests, [[3840, 2160], [2560, 1600]]);
+});
+
+test('F11 overtaking mini exit keeps the real mini window and its frozen Mac display', t => {
+    const { click, state, resize, tick, requests, classes } = fixture(t);
+    click();
+    resize(2560, 1440, true);
+    state(true, normal);
+    tick(300);
     resize(480, 330);
     tick(300);
+    strictEqual(classes.has('deskMini'), true);
     deepStrictEqual(requests, []);
-    const click = () => events.deskminirestore();
-    const reply = (dimensions = normal) => events.deskministate({ detail: { active: false, ...dimensions } });
-    const exit = () => { click(); reply(); };
-    return { click, reply, exit, resize, tick, requests, classes, rfb };
-}
+});
 
 for (const delay of [20, 100, 550]) {
     test('follow fullscreen ' + delay + ' ms after restoring mini without requesting the mini size', t => {
