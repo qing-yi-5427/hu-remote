@@ -21,6 +21,8 @@ struct Mailbox {
     closing: AtomicBool,
     requested: AtomicU32,
     applied: AtomicU32,
+    #[cfg(test)]
+    rate_bits: AtomicU32,
     changed: AtomicU32,
     failed: AtomicBool,
     reset_failed: AtomicBool,
@@ -54,7 +56,12 @@ impl BorrowedService {
             let rate = (f64::from(AUDIO_RATE) + f64::from(millihz) / 1000.) as f32;
             // SAFETY: Dedicated ordinary-priority MTA worker, bounded
             // application-stream rates, client initialized for rate control.
-            unsafe { service.SetSampleRate(rate) }
+            let result = unsafe { service.SetSampleRate(rate) };
+            #[cfg(test)]
+            if result.is_ok() {
+                mail.rate_bits.store(rate.to_bits(), Ordering::Release);
+            }
+            result
         };
         if set(0).is_err() || ready.send(()).is_err() {
             return;
@@ -124,6 +131,11 @@ impl Control {
 
     pub(super) fn applied_millihz(&self) -> u32 {
         self.mail.applied.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn applied_bits(&self) -> u32 {
+        self.mail.rate_bits.load(Ordering::Acquire)
     }
 
     pub(super) fn changes(&self) -> u32 {

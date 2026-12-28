@@ -65,7 +65,7 @@ def explain(report):
     }
 
 
-def analyze(log):
+def plain_controls(log):
     plain = count_rows(log, (
         r"probe_ppm=None requested=48000 nominal=480 size=(\d+) min_pad=(\d+) "
         r"events=(\d+) periods=(\d+) nonstandard=(\d+) frames=(\d+)"
@@ -75,6 +75,11 @@ def analyze(log):
             or unusual or samples != periods * PERIOD
             for size, pad, events, periods, unusual, samples in plain):
         raise ValueError("missing nominal endpoint controls")
+    return plain
+
+
+def analyze(log):
+    plain = plain_controls(log)
     stages = count_rows(log, (
         r"live_step=(\d+) applied_millihz=(\d+) samples=(\d+) nominal=(\d+) extra=(-?\d+)"
     ))

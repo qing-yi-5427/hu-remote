@@ -386,6 +386,26 @@ python -B qa/native/audio/phase_audit.py $testLog
 
 本轮未通过整体调速验收。常规运行保持原速，后续真实网络长测只启用计时和两秒最低余量，关闭 `HU_QA_AUDIO_DRIFT`。对纯观测长测可运行 `python -B qa/native/audio/low_water.py .work/studio-N/continuity-0.json --quarter`。输出是对未执行请求的估算，不能作为主动调速验收。
 
+### 单次启用和撤回的隔离试验
+
+实验用 48,000 + 13/16 Hz，约 +16.927083 ppm，理论音高变化约 0.029 音分。该频率能以单精度精确表示。原有辅助线程的邮箱仍用整数毫赫兹，812 这一编码转换为单精度后实际传入 `48_000.8125`。只在测试构建记录调用成功的参数位模式。核算使用该参数而非邮箱数字，取样每 10 ms 的额外需求恰好为 13/1,600 对。若仅把频率比或其倒数另取单精度，持续一小时的理论偏差均不到 0.16 对。不能据此推断混音器实际精度。
+
+`muted_single_hold` 仅在 QA 测试程序中存在，默认忽略。独立静音流开头和末尾各按原速运行 48 秒。中间只改变两次速率，先启用再撤回。另在两端各打开一次普通、不带调速标志的共享流，确认 400 个稳定周期内恰好消费 192,000 对。默认持有 12 个 24 秒区间，总计约 392 秒。环境变量 `HU_QA_CLOCK_HOLD_WINDOWS` 可显式指定 2 至 150 个区间。
+
+```powershell
+# 在临时 QA 子进程中执行，另存合并日志。保留 Rust 测试与 Python 核算两个退出状态。
+$env:HU_QA_CLOCK_PROBE = "1"
+$env:HU_QA_CLOCK_FIXED = "1"
+cargo test --offline --locked --no-default-features --features qa -p ard-desktop --bin hu-remote native_audio::device::clock_probe::fixed_probe::muted_single_hold -- --exact --ignored --test-threads=1 --nocapture *> target/fixed-rate.log
+$trialExit = $LASTEXITCODE
+python -B qa/native/audio/fixed_rate.py target/fixed-rate.log
+if ($LASTEXITCODE -ne 0 -or $trialExit -ne 0) { throw "Fixed-rate trial failed" }
+```
+
+全部设备取样在内存中记录，停止并重置专用流后才把连续相同的读取前余量和实际释放量按重复次数输出。每 53 次延后一次写入，仍要求留足 48 对设备余量。保持每 24 秒累计偏差不超过一对的检查，同时单列最坏逐次读取偏差。任意一次实际取样的累计偏差超过一对，也不能作为完整试验通过。独立脚本核查每次取样、补写、累计余额、时钟连续性、参数回执及撤回后的状态。首次 513 对取样的预取假设和逐次偏差均单独报告。缺行、混入多次试验或账目不符时拒绝下结论。
+
+目前只通过合成取样记录的 Python 核对测试。新 Rust 试验仍待构建及独立设备窗口复测。即使静音端点实测通过，仍需单独评估转换时的频响、失真、时延和真实网络同步。应用仍按原速运行。
+
 ## 非静音离线差分
 
 `qa/native/audio/spectral.mjs` 自行编码单个正负频谱系数。选择 48 kHz、每声道 480 个采样的第 0、3、18、34 个因子带，分别生成左声道、右声道、同相和反相输入。每个单元后接四个静音单元，检查窗口拖尾、声道隔离、相位和静音复原。旧版生成的原始访问单元和双声道 Float32 样本只写入测试的临时目录。Rust 通过正常 DLL 接口解码相同的单元，逐个比较左右声道。测试保持数值严格相等，无幅度容差。

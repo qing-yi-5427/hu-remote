@@ -10,6 +10,9 @@ use windows::{
 const PROBE: GUID = GUID::from_u128(0x936eab03_4e9d_4bbb_b79c_2af59154297e);
 const TICKS: u32 = 400;
 
+#[path = "fixed_probe.rs"]
+mod fixed_probe;
+
 #[test]
 #[ignore = "explicit HU_QA_CLOCK_PROBE=1 only, uses silent dedicated shared-mode streams"]
 fn muted_rate_and_clock() {
