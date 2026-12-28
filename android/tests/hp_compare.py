@@ -1,0 +1,284 @@
+"""Alternate v0.3.5 and native Android HP sessions on a dedicated offline AVD.
+
+A and B receive the same generated H.264 access units and AAC-ELD silence.
+A's frozen test APK always requests a 1920x1080 desktop. Issue that same
+request from B. The local server can answer with a larger video raster,
+which both clients must actually decode. This isolates media playback. A
+real Mac's 4K negotiation is a separate test. Nothing is installed here.
+"""
+
+import argparse
+import hashlib
+import io
+import json
+import math
+import re
+from contextlib import ExitStack, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+if __package__:
+    from . import standard_compare as standard
+    from . import tablet
+else:
+    import standard_compare as standard
+    import tablet
+
+ANDROID = Path(__file__).resolve().parents[1]
+LIMITS = {"minCommitHz": 58, "minSurfaceHz": 55, "maxSurfaceOver50ms": 0, "requireContinuity": True}
+CLIENT_REQUEST = "1920x1080"
+APKS = ("debug/app-debug.apk", "androidTest/debug/app-debug-androidTest.apk")
+RESOURCES = ("mainCpuPct", "totalPssKiB", "hostCpuPct", "hostGpuPct", "hostUsedVRAMMiB")
+SURFACE = ("fps", "medianMs", "p95Ms", "p99Ms", "over50ms")
+APPLICATION = ("commitsHz", "referenceOnlyDelta", "underrunsDelta", "audioFramesHz")
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def fixture(size):
+    if size not in ("1920x1080", "3840x2160"):
+        raise ValueError("Unsupported HP fixture size")
+    suffix = "" if size == CLIENT_REQUEST else "-" + size
+    return ANDROID / "app/build/generated/mediaFixtures" / f"media-full{suffix}.bin"
+
+
+def environment(args):
+    client = standard.Emulator(args.serial)
+    app = tablet.Tablet(args.serial)
+    if app.run("emu", "avd", "name").splitlines()[0] != "HuNativeQA" or app.run("reverse", "--list"):
+        raise ValueError("Expected an isolated HuNativeQA emulator without existing test tunnels")
+    abi = client.shell("getprop", "ro.product.cpu.abi")
+    version = re.search(r"Current WebView package.*?,\s*([\d.]+)", client.shell("dumpsys", "webviewupdate"))
+    if not version or abi not in ("x86_64", "arm64-v8a", "armeabi-v7a"):
+        raise ValueError("Cannot confirm the Android environment")
+    hashes = {}
+    for variant, root in (("A", args.legacy), ("B", args.native)):
+        package = tablet.Tablet(args.serial, variant == "B").package
+        actual = [client.digest(package), client.digest(package + ".test")]
+        if actual != [digest(root / name) for name in APKS]:
+            raise ValueError(f"{variant} application or test APK changed")
+        hashes[variant] = {"app": actual[0], "test": actual[1]}
+    if any(hashes["A"][key] == hashes["B"][key] for key in ("app", "test")):
+        raise ValueError("Expected two different application and test APKs")
+    return {
+        "api": int(client.shell("getprop", "ro.build.version.sdk")),
+        "viewport": re.findall(r"\d+x\d+", client.shell("wm", "size"))[-1],
+        "density": int(re.findall(r"\d+", client.shell("wm", "density"))[-1]),
+        "abi": abi,
+        "legacyWebView": version[1],
+        "apkSha256": hashes,
+        "mediaSha256": digest(fixture(args.size)),
+        "senderSha256": digest(tablet.HERE / "hp_fixture.py"),
+    }
+
+
+def measure(args, variant):
+    app = tablet.Tablet(args.serial, variant == "B")
+    app.observe_process = True
+    with TemporaryDirectory() as work, ExitStack() as cleanup:
+        log = tablet.MediaLog(
+            Path(work) / "trial.json",
+            limits=LIMITS,
+            windows=args.windows,
+            fresh_cycles=1,
+            size=args.size,
+            stripes=1,
+        )
+        server = tablet.fixture(cleanup, "hp", log)
+        app.map(cleanup, 15910, server["port"])
+        app.map(cleanup, 15911, server["bridge"])
+        # The frozen legacy instrument does not implement huHpSize.
+        # Match that control request, then verify both answers independently.
+        log.size = CLIENT_REQUEST
+        app.run("shell", "am", "force-stop", app.package)
+        failed = False
+        try:
+            with redirect_stdout(io.StringIO()):
+                app.media(log, 1, measure_surface=True, measure_udp=True)
+        except RuntimeError:
+            # Preserve failed and partial diagnostics. Only an expected
+            # instrumentation/performance failure can continue to the pair.
+            failed = True
+            if not log.path.is_file():
+                raise
+        finally:
+            app.run("shell", "am", "force-stop", app.package)
+        result = json.loads(log.path.read_bytes())
+        if failed == (result.get("passed") is True):
+            raise RuntimeError("Unexpected HP instrumentation status")
+        return result
+
+
+def number(value):
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+
+def assess(report, size, windows, refresh):
+    """A failed threshold invalidates the run. Do not pool away a bad window."""
+    flags = []
+    if not report.get("complete") or report.get("functionalPassed") is not True:
+        flags.append("functional")
+    sessions = report.get("sessions", [])
+    if len(sessions) != 1:
+        return [*flags, "session-count"]
+    session = sessions[0]
+    source, app = session["fixture"], session["android"]
+    if (
+        session.get("auditFailures")
+        or tablet.audit_failures(app, source, windows)
+        or report.get("freshProcess") is not True
+        or report.get("requestedCycles") != 1
+    ):
+        flags.append("audit")
+    if (
+        report.get("performanceLimits") != LIMITS
+        or report.get("performancePassed") is not True
+        or report.get("passed") is not True
+        or tablet.performance_failures(sessions, LIMITS, report.get("vmUdpRcvbufErrorsDelta"))
+    ):
+        flags.append("performance")
+    geometry = (*map(int, size.split("x")), 1)
+    if any(
+        (row.get("width"), row.get("height"), row.get("stripes")) != geometry
+        for row in [source, *app.get("windows", [])]
+    ):
+        flags.append("raster")
+    if source.get("requestedStripes") != [1]:
+        flags.append("offer")
+    if any(
+        not number(source.get(key)) or source[key] >= 25000 for key in ("peakFrameSendGapUs", "peakAudioSendGapUs")
+    ):
+        flags.append("source-jitter")
+    if any(app.get("resources", {}).get(key) != 0 for key in ("codecErrors", "trackErrors", "finalUnderruns")):
+        flags.append("decoder-or-audio")
+    for window in app.get("windows", []):
+        surface = window.get("surface", {})
+        if not number(surface.get("refreshHz")) or abs(surface["refreshHz"] - refresh) > 0.6:
+            flags.append("refresh")
+        if window.get("renderer") != "SurfaceView" or surface.get("layer") != "surfaceview-blast":
+            flags.append("producer")
+        if window.get("underrunsDelta") != 0:
+            flags.append("audio-underruns")
+        if any(not number(surface.get(k)) for k in SURFACE) or any(not number(window.get(k)) for k in APPLICATION):
+            flags.append("missing-window-metric")
+    resources = report.get("resourceRuns", [])
+    if len(resources) != 1:
+        flags.append("resources")
+    else:
+        sample = resources[0]
+        metrics = sample.get("measures", {})
+        if sample.get("partial") is not False or any(
+            not number(metrics.get(key, {}).get("median"))
+            or not number(metrics[key].get("max"))
+            or not number(metrics[key].get("n"))
+            or metrics[key]["n"] < 2
+            for key in RESOURCES
+        ):
+            flags.append("resources")
+        peak = metrics.get("hostCpuPct", {}).get("max")
+        if not number(peak) or peak > 40:
+            flags.append("host-cpu")
+    return sorted(set(flags))
+
+
+def differences(a, b, keys):
+    return {key: round(b[key] - a[key], 3) for key in keys if number(a.get(key)) and number(b.get(key))}
+
+
+def paired(rows):
+    """Report signed B-minus-A deltas only for complete, comparable pairs."""
+    pairs = []
+    for index in range(0, len(rows) - 1, 2):
+        a, b = sorted(rows[index : index + 2], key=lambda row: row["variant"])
+        if a["variant"] != "A" or b["variant"] != "B":
+            raise ValueError("Unpaired HP trials")
+        flags = sorted(set(a["flags"] + b["flags"]))
+        item = {"firstRun": index + 1, "flags": flags}
+        pairs.append(item)
+        if flags:
+            continue
+        windows = []
+        metrics = []
+        for row in (a, b):
+            sample = row["report"]
+            windows.append(sample["sessions"][0]["android"]["windows"])
+            measures = sample["resourceRuns"][0]["measures"]
+            metrics.append({k: measures[k]["median"] for k in RESOURCES})
+        if abs(metrics[0]["hostCpuPct"] - metrics[1]["hostCpuPct"]) > 5:
+            flags.append("load-imbalance")
+            continue
+        item["resources"] = differences(*metrics, RESOURCES)
+        item["windows"] = [
+            {
+                "surface": differences(x["surface"], y["surface"], SURFACE),
+                "application": differences(x, y, APPLICATION),
+            }
+            for x, y in zip(*windows, strict=True)
+        ]
+    return pairs
+
+
+def run(args):
+    baseline = environment(args)
+    order = standard.schedule(args.seed, args.pairs)
+    report = {
+        "environment": baseline,
+        "order": order,
+        "seed": args.seed,
+        "requested": CLIENT_REQUEST,
+        "fixture": args.size,
+        "refreshHz": args.refresh,
+        "windows": args.windows,
+        "rows": [],
+        "pairsBminusA": [],
+        "complete": False,
+        "allPairsComparable": False,
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("x", encoding="utf-8") as file:
+
+        def write():
+            file.seek(0)
+            file.write(json.dumps(report, allow_nan=False, indent=2) + "\n")
+            file.truncate()
+            file.flush()
+
+        write()
+        for variant in order:
+            if environment(args) != baseline:
+                raise ValueError("HP environment changed")
+            result = measure(args, variant)
+            flags = assess(result, args.size, args.windows, args.refresh)
+            report["rows"].append({"variant": variant, "flags": flags, "report": result})
+            write()
+            print(variant, "flags", flags, flush=True)
+            if environment(args) != baseline:
+                raise ValueError("HP environment changed or a tunnel was not released")
+            report["pairsBminusA"] = paired(report["rows"])
+            write()
+        report["complete"] = True
+        report["allPairsComparable"] = all(not row["flags"] for row in report["pairsBminusA"])
+        write()
+    return report["allPairsComparable"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--disposable-emulator", required=True, dest="serial")
+    parser.add_argument("--legacy", type=Path, default=ANDROID / ".qa/baseline/android/app/build/outputs/apk")
+    parser.add_argument("--native", type=Path, default=ANDROID / "app/build/native/outputs/apk")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--refresh", type=int, required=True, choices=standard.RATES)
+    parser.add_argument("--seed", type=int, default=1226)
+    parser.add_argument("--pairs", type=int, choices=range(1, 5), default=2)
+    parser.add_argument("--windows", type=int, choices=range(2, 13), default=2)
+    parser.add_argument("--size", choices=(CLIENT_REQUEST, "3840x2160"), default=CLIENT_REQUEST)
+    if not run(parser.parse_args()):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
