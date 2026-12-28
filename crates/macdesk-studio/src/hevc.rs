@@ -142,24 +142,42 @@ struct Context {
 }
 
 impl Context {
-    fn open(kind: NativeFormat) -> Option<(Self, CUVIDDECODECAPS)> {
+    fn open(kind: NativeFormat, trace: &mut gpu::ColdTrace) -> Option<(Self, CUVIDDECODECAPS)> {
         static DRIVER: OnceLock<Option<Driver>> = OnceLock::new();
-        let driver = DRIVER.get_or_init(Driver::load).as_ref()?;
+        let loaded = DRIVER.get_or_init(Driver::load);
+        trace.point("cuda-driver-table");
+        let driver = loaded.as_ref()?;
         let mut count = 0;
         // SAFETY: The owned blocking thread calls driver init first and
         // retains the chosen CUDA context as current until it is destroyed.
         unsafe {
-            check((driver.init)(0), "CUDA initialization").ok()?;
-            check((driver.device_count)(&mut count), "CUDA device count").ok()?;
+            let init = (driver.init)(0);
+            trace.point("cuda-init");
+            check(init, "CUDA initialization").ok()?;
+            let enumerated = (driver.device_count)(&mut count);
+            trace.point("cuda-device-count");
+            check(enumerated, "CUDA device count").ok()?;
             for number in 0..count {
+                // Retain the first attempt separately. Remaining adapters
+                // share one duration, without recording any device identity.
+                if number == 1 {
+                    trace.point("cuda-next-adapters");
+                }
                 let mut device = 0;
-                if (driver.device)(&mut device, number) != CUresult::CUDA_SUCCESS {
+                let found = (driver.device)(&mut device, number);
+                if number == 0 {
+                    trace.point("cuda-first-device");
+                }
+                if found != CUresult::CUDA_SUCCESS {
                     continue;
                 }
                 let mut handle = ptr::null_mut();
-                if (driver.create_context)(&mut handle, CU_CTX_SCHED_BLOCKING_SYNC, device)
-                    != CUresult::CUDA_SUCCESS
-                {
+                let created =
+                    (driver.create_context)(&mut handle, CU_CTX_SCHED_BLOCKING_SYNC, device);
+                if number == 0 {
+                    trace.point("cuda-first-context");
+                }
+                if created != CUresult::CUDA_SUCCESS {
                     continue;
                 }
                 let context = Self {
@@ -171,7 +189,11 @@ impl Context {
                 let mut caps: CUVIDDECODECAPS = std::mem::zeroed();
                 caps.eCodecType = kind.codec();
                 caps.eChromaFormat = kind.chroma();
-                if (driver.caps)(&mut caps) == CUresult::CUDA_SUCCESS && supports_4k(&caps, kind) {
+                let queried = (driver.caps)(&mut caps);
+                if number == 0 {
+                    trace.point("cuda-first-caps");
+                }
+                if queried == CUresult::CUDA_SUCCESS && supports_4k(&caps, kind) {
                     return Some((context, caps));
                 }
             }
@@ -738,7 +760,7 @@ impl Decoder {
         let native = gpu.is_some();
         let mut cold_gpu = gpu::ColdTrace::new(native);
         cold_gpu.point("socket-worker");
-        let (context, caps) = Context::open(kind)?;
+        let (context, caps) = Context::open(kind, &mut cold_gpu)?;
         cold_gpu.point("cuda-context");
         let gpu = gpu
             .map(|target| {

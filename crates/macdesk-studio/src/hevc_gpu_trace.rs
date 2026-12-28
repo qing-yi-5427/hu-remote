@@ -13,6 +13,7 @@ struct Output {
     path: PathBuf,
     start: Instant,
     events: Vec<(&'static str, f64)>,
+    hot: u8,
 }
 
 impl ColdTrace {
@@ -26,7 +27,8 @@ impl ColdTrace {
                 .map(|path| Output {
                     path: path.into(),
                     start: Instant::now(),
-                    events: Vec::new(),
+                    events: Vec::with_capacity(40),
+                    hot: 0,
                 }),
         }
     }
@@ -34,9 +36,26 @@ impl ColdTrace {
     pub(crate) fn point(&mut self, phase: &'static str) {
         let _ = phase;
         #[cfg(feature = "qa")]
-        if let Some(output) = &mut self.output
-            && !output.events.iter().any(|&(prior, _)| prior == phase)
-        {
+        if let Some(output) = &mut self.output {
+            // Repeated parser and display callbacks must not rescan every
+            // cold driver milestone. Preserve insertion order and the
+            // existing [label, elapsed_ms] file format on both builds.
+            let bit = match phase {
+                "first-submit" => 1,
+                "first-sequence" => 2,
+                "decoder-surfaces" => 4,
+                "first-decode" => 8,
+                "first-display" => 16,
+                "first-stage" => 32,
+                "first-reply" => 64,
+                _ => 0,
+            };
+            if output.hot & bit != 0
+                || (bit == 0 && output.events.iter().any(|&(prior, _)| prior == phase))
+            {
+                return;
+            }
+            output.hot |= bit;
             output
                 .events
                 .push((phase, output.start.elapsed().as_secs_f64() * 1000.0));
@@ -317,6 +336,38 @@ fn append_line(path: PathBuf, value: &impl serde::Serialize) {
 #[cfg(all(test, feature = "qa"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_trace_records_each_milestone_only_on_its_first_occurrence() {
+        let mut trace = ColdTrace {
+            output: Some(Output {
+                path: PathBuf::new(),
+                start: Instant::now(),
+                events: Vec::new(),
+                hot: 0,
+            }),
+        };
+        let phases = [
+            "socket-worker",
+            "cuda-first-context",
+            "parser",
+            "first-submit",
+            "first-sequence",
+            "decoder-surfaces",
+            "first-decode",
+            "first-display",
+            "first-stage",
+            "first-reply",
+        ];
+        for _ in 0..32 {
+            for phase in phases {
+                trace.point(phase);
+            }
+        }
+        let events = trace.output.take().unwrap().events;
+        assert_eq!(events.iter().map(|v| v.0).collect::<Vec<_>>(), phases);
+        assert!(events.windows(2).all(|p| p[0].1 <= p[1].1));
+    }
 
     #[test]
     fn samples_one_call_per_block_and_covers_all_stripe_offsets() {

@@ -45,7 +45,7 @@ impl NativePresenter {
             stripes: video.stripes,
             wide,
         };
-        let target = Presenter::with_device(binding, &mut ColdTrace::new(false), None, || {
+        let target = Presenter::with_device(binding, &mut ColdTrace::new(false), None, |_| {
             // SAFETY: The D3D11 device owns this immediate context and remains
             // on the generation's video worker.
             let context = unsafe { device.GetImmediateContext() }.map_err(|_| "AVC context")?;

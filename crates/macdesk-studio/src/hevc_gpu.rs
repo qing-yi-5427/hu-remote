@@ -65,6 +65,7 @@ impl Interop {
     fn open(
         driver: &Driver,
         device: CUdevice,
+        trace: &mut ColdTrace,
     ) -> Report<(Self, ID3D11Device, ID3D11DeviceContext)> {
         let cuda = &driver._cuda;
         // SAFETY: These are SDK Driver API exports in the existing trusted
@@ -92,7 +93,9 @@ impl Interop {
                     b"cuD3D11GetDevice",
                 )
                 .map_err(|_| "CUDA adapter match unavailable")?;
+            trace.point("interop-exports");
             let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|_| "DXGI factory")?;
+            trace.point("dxgi-factory");
             for index in 0..32 {
                 let Ok(adapter) = factory.EnumAdapters1(index) else {
                     break;
@@ -103,8 +106,9 @@ impl Interop {
                 {
                     continue;
                 }
+                trace.point("dxgi-adapter-match");
                 let (mut graphics, mut context) = (None, None);
-                D3D11CreateDevice(
+                let created = D3D11CreateDevice(
                     &adapter,
                     D3D_DRIVER_TYPE_UNKNOWN,
                     Default::default(),
@@ -114,8 +118,9 @@ impl Interop {
                     Some(&mut graphics),
                     None,
                     Some(&mut context),
-                )
-                .map_err(|_| "D3D11 device")?;
+                );
+                trace.point("d3d11-create-device");
+                created.map_err(|_| "D3D11 device")?;
                 return Ok((
                     api,
                     graphics.ok_or("missing D3D11 device")?,
@@ -1114,8 +1119,8 @@ impl Presenter {
         target: GpuTarget,
         trace: &mut ColdTrace,
     ) -> Report<Self> {
-        Self::with_device(target, trace, Some(driver), || {
-            let (api, device, context) = Interop::open(driver, ordinal)?;
+        Self::with_device(target, trace, Some(driver), |trace| {
+            let (api, device, context) = Interop::open(driver, ordinal, trace)?;
             Ok((Some(api), device, context))
         })
     }
@@ -1126,7 +1131,9 @@ impl Presenter {
         target: GpuTarget,
         trace: &mut ColdTrace,
         driver: Option<&Driver>,
-        open: impl FnOnce() -> Report<(Option<Interop>, ID3D11Device, ID3D11DeviceContext)>,
+        open: impl FnOnce(
+            &mut ColdTrace,
+        ) -> Report<(Option<Interop>, ID3D11Device, ID3D11DeviceContext)>,
     ) -> Report<Self> {
         let GpuTarget {
             kind,
@@ -1151,10 +1158,16 @@ impl Presenter {
         trace.point("display-color");
         let (generation, visuals) = window.reserve()?;
         trace.point("dcomp-target");
-        let (api, device, context) = open()?;
+        let (api, device, context) = open(trace)?;
         trace.point("d3d-device");
-        let (chain, target, constants) =
-            init_graphics(&device, &context, width, height, wide_white.is_some())?;
+        let (chain, target, constants) = init_graphics(
+            &device,
+            &context,
+            width,
+            height,
+            wide_white.is_some(),
+            trace,
+        )?;
         trace.point("swap-chain-shader");
         // Allocate encoder-aligned rows from the negotiated extent before
         // advertising ready. A short edge stripe can still arrive first.
@@ -1683,6 +1696,7 @@ fn init_graphics(
     width: u16,
     height: u16,
     wide: bool,
+    trace: &mut ColdTrace,
 ) -> Report<(IDXGISwapChain1, ID3D11RenderTargetView, ID3D11Buffer)> {
     // SAFETY: The swap chain is attached only as a DirectComposition
     // bitmap, with one render context and fixed media dimensions.
@@ -1692,6 +1706,7 @@ fn init_graphics(
         let factory: IDXGIFactory2 = adapter
             .GetParent()
             .map_err(|_| "DXGI native video factory")?;
+        trace.point("swap-factory");
         let chain = factory
             .CreateSwapChainForComposition(
                 device,
@@ -1715,11 +1730,13 @@ fn init_graphics(
                 None::<&IDXGIOutput>,
             )
             .map_err(|_| "DXGI native video swap chain")?;
+        trace.point("swap-chain");
         let target = output_view(device, &chain, wide)?;
+        trace.point("swap-output");
         Ok((
             chain,
             target,
-            install_shader(device, context, width, height)?,
+            install_shader(device, context, width, height, trace)?,
         ))
     }
 }
@@ -1770,6 +1787,7 @@ fn install_shader(
     context: &ID3D11DeviceContext,
     width: u16,
     height: u16,
+    trace: &mut ColdTrace,
 ) -> Report<ID3D11Buffer> {
     let (mut constants, mut vertex, mut pixel) = (None, None, None);
     // SAFETY: The owned context and initialized descriptors have the same D3D device.
@@ -1786,8 +1804,11 @@ fn install_shader(
                 Some(&mut constants),
             )
             .map_err(|_| "native video shader constants")?;
+        trace.point("shader-buffer");
         let vs = compile(s!("vertex"), s!("vs_5_0"))?;
+        trace.point("shader-vertex");
         let ps = compile(s!("color"), s!("ps_5_0"))?;
+        trace.point("shader-pixel");
         device
             .CreateVertexShader(blob_bytes(&vs), None, Some(&mut vertex))
             .map_err(|_| "native video vertex shader")?;
@@ -2336,7 +2357,8 @@ mod tests {
                     Some(&mut staging),
                 )
                 .unwrap();
-            let buffer = install_shader(&device, &context, 4, 1).unwrap();
+            let buffer =
+                install_shader(&device, &context, 4, 1, &mut ColdTrace::new(false)).unwrap();
             let constants = [
                 1,
                 1,

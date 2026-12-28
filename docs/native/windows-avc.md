@@ -220,6 +220,19 @@ python -B qa/native/avc/pressure.py --release --mode hevc-cpu --hevc --dll targe
 
 可在用户已发起连接且编码选择已确定后，测量是否能重叠更多准备工作。须保持相同的 CUDA 和 DXGI 适配器、工作线程上下文所有权、首帧授权、断开撤销及现有等待上限。对发送尾段应分开记录当时已提交数量与连接保持期间稍后提交的数量。没有放宽队列或故障阈值，也不把延后到达或退出时缺失的源画面计为按时展示。
 
+### 冷启动阶段计时
+
+```powershell
+python -B qa/native/avc/startup.py .work/codec-1/auto/gpu.jsonl .work/codec-1/explicit/gpu.jsonl .work/codec-1/avc-to-hevc-disabled/gpu.jsonl
+python -B -m unittest discover -s qa/native/avc
+```
+
+沿用原 QA 计时开关 `PERCHDESK_QA_HEVC_TIMINGS` 及数组格式。脚本分别报告开始事件至解析器就绪、首次送包、首次图层就绪的时刻，以及相邻标记的间隔。早期记录缺少细分阶段时只计算已有的大段耗时。失败轮的后续时间保留为空，没有启动记录的活跃解码统计单独保留。多代重试时不跨记录配对。
+
+在新构建中，CUDA 上下文阶段分解为驱动表加载、驱动初始化、设备枚举、首个设备、首个上下文和能力查询。若首个适配器不可用，其余尝试合并，不记录设备标识。D3D 阶段分为 CUDA 互操作符号、DXGI 工厂、适配器匹配及 D3D11 创建设备。交换链与着色器分开记录，还可查看创建渲染视图、常量缓冲和编译顶点及像素着色器各自的时间。各标签只记录首次到达，收包后反复发生的阶段不再扫描完整的启动事件列表。现有 `qa/native/reference.py` 继续共用计时写入器和相同的 Present 后观察点。没有向旧版插入新的驱动探测调用。
+
+按旧日志重新计算，`auto` 的三个连续阶段分别为 CUDA 797.960 ms、D3D 679.710 ms、交换链及着色器 179.277 ms。`explicit` 相应为 111.922、89.672、46.912 ms。旧日志不能断言其中某个 GPU API 独占整段延时。
+
 ## 许可证
 
 现有 `tools/generate_license_catalog.py` 纳入 openh264-sys2 随附的上游 LICENSE。按 [OpenH264 源码许可](https://github.com/cisco/openh264/blob/master/LICENSE) 保留 BSD 两条款及通知。当前回退从源码构建，请在任何分发前另核实适用的专利许可。不能据此声称适用 [Cisco 官方二进制的许可费安排](https://www.openh264.org/faq.html)。离线参考数据使用 FFmpeg 命令行、libx264 和 libx265，这些工具不进入应用。运行时可选 `--hevc` 构建及普通 AAC 构建均以独立的 LGPL 2.1 或更高版本 DLL 提供。双解码版本在不同路径的两次构建中得到相同的 2,260,480 字节 PE，SHA-256 为 `6022a365bd65b7dbe7ad2f35e289a855a893c8295deffdd121019f4148327d79`。构建时校验视频汇编符号，并保留 AAC 使用的浮点 C 路径，详见[非静音差分](windows-audio.md)。`hu-avcodec-aac-source` 随附 FFmpeg 9.0 源归档、完整变更补丁、两个构建脚本、两个 C 适配器、两份通知及许可证。保持同目录替换 DLL 的能力，实际分发前仍需审核适用的编码专利与许可。
