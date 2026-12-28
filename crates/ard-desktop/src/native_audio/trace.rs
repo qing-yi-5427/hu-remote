@@ -2,13 +2,20 @@
 //! from the audio worker without blocking it. No audio, video,
 //! peer identity, absolute NTP, sequence number or RTP timestamp is retained.
 
+#[path = "continuity.rs"]
+mod continuity;
+
 use super::{AudioDiagnostics, AudioFrame, Playback, deferral::WaitStats, device::Wake};
 use ard_core::hp_media::{ControlTiming, MediaStamp};
 use std::{
     fs::{File, OpenOptions},
     io::{BufWriter, Write},
-    path::PathBuf,
-    sync::mpsc::{SyncSender, sync_channel},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, sync_channel},
+    },
     thread::{self, JoinHandle},
     time::Instant,
 };
@@ -16,6 +23,7 @@ use std::{
 const CAPACITY: usize = 16_384;
 const BATCH: usize = 32;
 
+#[derive(Clone, Copy, Default)]
 struct Row {
     kind: char,
     at: u64,
@@ -43,7 +51,7 @@ struct Row {
 pub(super) struct Trace {
     tx: Option<SyncSender<Vec<Row>>>,
     writer: Option<JoinHandle<()>>,
-    count: usize,
+    complete: Arc<AtomicBool>,
     rows: Vec<Row>,
     origin: Instant,
     revision: u64,
@@ -57,6 +65,13 @@ impl Trace {
         }
         let root = PathBuf::from(std::env::var_os("HU_QA_NATIVE_OUTPUT")?);
         let (number, output) = (0..8).find_map(|n| {
+            if ["control", "incidents"]
+                .iter()
+                .any(|name| root.join(format!("{name}-{n}.csv")).exists())
+                || root.join(format!("continuity-{n}.json")).exists()
+            {
+                return None;
+            }
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -65,10 +80,12 @@ impl Trace {
                 .map(|file| (n, file))
         })?;
         let (tx, rx) = sync_channel::<Vec<Row>>(16);
+        let complete = Arc::new(AtomicBool::new(true));
+        let intact = complete.clone();
         let writer = thread::Builder::new()
             .name("hu-audio-qa".to_owned())
             .spawn(move || {
-                if write_rows(output, rx).is_err() {
+                if write_rows(output, rx, &root, number, &intact).is_err() {
                     eprintln!("Audio timing log could not be saved");
                 }
                 if let Some(timing) = control
@@ -81,7 +98,7 @@ impl Trace {
         Some(Self {
             tx: Some(tx),
             writer: Some(writer),
-            count: 0,
+            complete,
             rows: Vec::with_capacity(BATCH),
             origin: Instant::now(),
             revision: 0,
@@ -118,7 +135,7 @@ impl Trace {
     }
 
     pub fn packet(&mut self, frame: &AudioFrame, playback: &Playback) {
-        if self.count >= CAPACITY {
+        if self.tx.is_none() {
             return;
         }
         let at = Instant::now();
@@ -134,7 +151,7 @@ impl Trace {
     }
 
     pub fn shown(&mut self, stamp: MediaStamp, at: Instant, stats: &AudioDiagnostics) {
-        if self.count >= CAPACITY {
+        if self.tx.is_none() {
             return;
         }
         let mut r = self.row('V', at, stamp.media_at, stats);
@@ -147,7 +164,7 @@ impl Trace {
     }
 
     pub fn render(&mut self, wake: Wake, at: Instant, stats: &AudioDiagnostics) {
-        if self.count >= CAPACITY {
+        if self.tx.is_none() {
             return;
         }
         let kind = match wake {
@@ -165,12 +182,12 @@ impl Trace {
 
     fn push(&mut self, r: Row) {
         self.rows.push(r);
-        self.count += 1;
         if self.rows.len() == BATCH {
             let batch = std::mem::replace(&mut self.rows, Vec::with_capacity(BATCH));
             if self.tx.as_ref().unwrap().try_send(batch).is_err() {
                 // Preserve a complete prefix if the diagnostic disk is slow.
-                self.count = CAPACITY;
+                self.complete.store(false, Ordering::Release);
+                self.tx = None;
             }
         }
     }
@@ -185,74 +202,150 @@ fn write_control(path: PathBuf, timing: ControlTiming) -> std::io::Result<()> {
     file.flush()
 }
 
-fn write_rows(output: File, batches: impl IntoIterator<Item = Vec<Row>>) -> std::io::Result<()> {
-    let mut file = BufWriter::new(output);
-    writeln!(
+const HEADER: &str = "kind,at_us,reference_us,revision,packets,max_gap_us,variation_us,lost,sr,queued,reserve,underflows,played,rendered,padding,buffer,position,clock_us,skew_us,waits,rescued,expired,empty,over_budget,max_wait_us,prepare_us,decoder_us,activate_us,initialize_us,start_us,mmcss";
+
+fn write_row(file: &mut impl Write, r: &Row) -> std::io::Result<()> {
+    write!(
         file,
-        "kind,at_us,reference_us,revision,packets,max_gap_us,variation_us,lost,sr,queued,reserve,underflows,played,rendered,padding,buffer,position,clock_us,skew_us,waits,rescued,expired,empty,over_budget,max_wait_us,prepare_us,decoder_us,activate_us,initialize_us,start_us,mmcss"
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+        r.kind,
+        r.at,
+        r.reference,
+        r.revision,
+        r.packets,
+        r.max_gap,
+        r.variation,
+        r.lost,
+        u8::from(r.correlated),
+        r.queued,
+        r.reserve,
+        r.underflows,
+        r.played,
+        r.rendered,
+        r.padding,
+        r.buffer,
+        r.position,
+        r.clock
     )?;
+    if let Some(skew) = r.skew {
+        write!(file, "{skew}")?;
+    }
+    let w = r.wait;
+    write!(
+        file,
+        ",{},{},{},{},{},{}",
+        w.attempts, w.rescued, w.expired, w.empty, w.over_budget, w.max_wait_us
+    )?;
+    if let Some(s) = r.startup {
+        writeln!(
+            file,
+            ",{},{},{},{},{},{}",
+            s.prepare_us,
+            s.decoder_us,
+            s.activate_us,
+            s.initialize_us,
+            s.start_us,
+            u8::from(s.mmcss)
+        )?;
+    } else {
+        writeln!(file, ",,,,,,")?;
+    }
+    Ok(())
+}
+
+fn write_rows(
+    output: File,
+    batches: impl IntoIterator<Item = Vec<Row>>,
+    root: &Path,
+    number: u32,
+    complete: &AtomicBool,
+) -> std::io::Result<()> {
+    let mut file = BufWriter::new(output);
+    writeln!(file, "{HEADER}")?;
+    let mut incidents = BufWriter::new(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(root.join(format!("incidents-{number}.csv")))?,
+    );
+    let mut journal = continuity::Journal::default();
+    continuity::Journal::header(&mut incidents)?;
+    let mut prefix = 0;
     for rows in batches {
-        for r in rows {
-            write!(
-                file,
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
-                r.kind,
-                r.at,
-                r.reference,
-                r.revision,
-                r.packets,
-                r.max_gap,
-                r.variation,
-                r.lost,
-                u8::from(r.correlated),
-                r.queued,
-                r.reserve,
-                r.underflows,
-                r.played,
-                r.rendered,
-                r.padding,
-                r.buffer,
-                r.position,
-                r.clock
-            )?;
-            if let Some(skew) = r.skew {
-                write!(file, "{skew}")?;
+        for row in rows {
+            if prefix < CAPACITY {
+                write_row(&mut file, &row)?;
+                prefix += 1;
             }
-            let w = r.wait;
-            write!(
-                file,
-                ",{},{},{},{},{},{}",
-                w.attempts, w.rescued, w.expired, w.empty, w.over_budget, w.max_wait_us
-            )?;
-            if let Some(s) = r.startup {
-                writeln!(
-                    file,
-                    ",{},{},{},{},{},{}",
-                    s.prepare_us,
-                    s.decoder_us,
-                    s.activate_us,
-                    s.initialize_us,
-                    s.start_us,
-                    u8::from(s.mmcss)
-                )?;
-            } else {
-                writeln!(file, ",,,,,,")?;
-            }
+            journal.observe(row, &mut incidents)?;
         }
         file.flush()?;
+        incidents.flush()?;
     }
-    file.flush()
+    file.flush()?;
+    incidents.flush()?;
+    journal.finish(
+        &root.join(format!("continuity-{number}.json")),
+        complete.load(Ordering::Acquire),
+    )
 }
 
 impl Drop for Trace {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take()
             && !self.rows.is_empty()
+            && tx.try_send(std::mem::take(&mut self.rows)).is_err()
         {
-            let _ = tx.try_send(std::mem::take(&mut self.rows));
+            self.complete.store(false, Ordering::Release);
         }
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_journal_keeps_an_exact_prefix_and_marks_a_slow_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let file = File::create(dir.join("audio-0.csv")).unwrap();
+        let count = CAPACITY + 1_024;
+        let batches = (0..count / BATCH).map(|batch| {
+            (0..BATCH)
+                .map(|index| {
+                    let i = batch * BATCH + index;
+                    let n = i as u64;
+                    Row {
+                        kind: if i.is_multiple_of(2) { 'A' } else { 'R' },
+                        at: n * 5_000,
+                        reference: n as i64 * 5_000,
+                        buffer: 1056,
+                        padding: 576,
+                        underflows: u64::from(i >= CAPACITY + 513),
+                        ..Default::default()
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        write_rows(file, batches, dir, 0, &AtomicBool::new(false)).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("continuity-0.json")).unwrap()).unwrap();
+        assert_eq!(summary["complete"], false);
+        assert_eq!(summary["rows"], count);
+        assert_eq!(summary["prefix_rows"], CAPACITY);
+        assert_eq!(summary["underflows"], 1);
+        assert_eq!(summary["windows"], 1);
+        let prefix = std::fs::read_to_string(dir.join("audio-0.csv")).unwrap();
+        let detail = std::fs::read_to_string(dir.join("incidents-0.csv")).unwrap();
+        assert_eq!(prefix.lines().count(), CAPACITY + 1);
+        assert_eq!(detail.lines().count(), 1 + 128 + 1 + 128);
+        for text in [&prefix, &detail] {
+            let fields = text.lines().next().unwrap().split(',').count();
+            assert!(text.lines().all(|row| row.split(',').count() == fields));
         }
     }
 }

@@ -40,7 +40,7 @@ python tools/build_native_audio.py --output target/release --make-package C:\cac
 
 ### 可重放的计时记录
 
-仅 QA 构建可在已有私有桌面测试进程的环境中设置 `HU_QA_AUDIO_TIMING=1` 和已有本地目录 `HU_QA_NATIVE_OUTPUT`。启动时只新建 `audio-0.csv` 至 `audio-7.csv` 内的空闲文件，并在退出时另写同编号的 `control-N.csv`。每个工作线程最多记录 16,384 个事件，诊断写盘线程每 32 个事件异步写一次。若磁盘停滞则保留完整前缀，音频回调不会等待写盘。A 记录已获准的音频输入，V 记录窗口已提交画面的时刻，R 记录设备读取。统计中没有媒体内容、绝对 NTP、地址、RTP 时间戳或账户信息。门开启前仅在认证通过的同一代 RTP 上累计到包间隔与传输时间变化范围，不向解码器交付内容。
+仅 QA 构建可在已有私有桌面测试进程的环境中设置 `HU_QA_AUDIO_TIMING=1` 和已有本地目录 `HU_QA_NATIVE_OUTPUT`。启动时只新建 `audio-0.csv` 至 `audio-7.csv` 内的空闲文件，并在退出时另写同编号的 `control-N.csv`。主 CSV 最多记录开头 16,384 个事件，音频线程每 32 个事件向独立写盘线程提交一批，超过前缀的部分只保留全程计数和稀疏异常窗口。若磁盘停滞则保留完整前缀并标记截断，音频回调不会等待写盘。A 记录已获准的音频输入，V 记录窗口已提交画面的时刻，R 记录设备读取。统计中没有媒体内容、绝对 NTP、地址、RTP 时间戳或账户信息。门开启前仅在认证通过的同一代 RTP 上累计到包间隔与传输时间变化范围，不向解码器交付内容。
 
 ```powershell
 python -B qa/native/audio/timing.py --legacy path/to/baseline/audio-0.csv
@@ -117,6 +117,26 @@ python -B -m unittest discover -s qa/native/audio -v
 由 `timing.py --adaptive` 中 `startup`、`dispatch_us` 和 `clock_step_us` 复核。到工作线程的延迟取自获准音频单元的首包接收时刻至工作线程开始处理，包含重排和初次初始化期间的等待。时钟步长来自同代相邻 R 事件观察到的 [IAudioClock::GetPosition](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition) QPC 时间差。D、T 补写不会被当作新设备周期。这个间隔无法推导单次解码 CPU 耗时、音频硬件对外发声时刻或绝对网络延迟。
 
 静音设备脚本增补了端点使用中重置、定时器待触发时关闭、超时缺包，以及实际打开端点后向统一故障处理注入 `AUDCLNT_E_DEVICE_INVALIDATED`，等冷却结束再获取默认设备。启用补写时通过 12 项和 DLL 搜索隔离检查，关闭补写和 MMCSS 后通过 11 项和隔离检查。故障注入没有更改任何真实端点，仍需物理拔线和系统默认设备切换验证。
+
+## 长测与异常定位
+
+第 62 轮约 193 秒的实机记录在 91.366 秒软件队列为 0，随后恢复到 2,880。92.818–94.270 秒之间出现一次软件欠载，储备由 2,880 升到 4,800。两次快照间收到 145 个单元，队列增加 1,440 对样本，静音设备提交量增加 70,080 对样本。监测到的无 PCM 时隙增量为 (70,080 − 145 × 480 + 1,440) ÷ 48 = 40 ms。没有解码错误或丢包。快照无法确定当时网络、调度或端点是否发生停顿，也不能判定物理声卡可闻缺口。
+
+第 63 轮启用保持唤醒，首段时序记录在 66.991 秒达到上限。前缀内 6,377 个获准单元，间隔 P99 为 74.701 ms，最大 79.776 ms。60 ms 起播，首包到播放头推算 102.906 ms，112 次补写全部成功，最长 9.264 ms，无软件欠载、设备空队列或新增无 PCM 时隙。相同到包与消费模型在 219.959 ms 会发生一次软件欠载。两者首写时间均为 59.950 ms。有效声画差中位 −93.405 ms。这是旧记录器的前缀结果，完整会话需另看全程计数。
+
+为保留后期异常上下文，后续 QA 构建的 `HU_QA_AUDIO_TIMING=1` 额外生成以下文件。正常构建不包含记录器。
+
+- `continuity-N.json` 在收尾时写入从首行到末行的累计数，包括实际授权单元、素材缺失、设备事件、最大间隔、补写、软件欠载、零余量观测数以及起播后的无 PCM 时隙。静音时只要有 PCM，仍计为正常消费。切代和重新打开设备时预填不算播放中断。缺少该文件或 `complete=false` 时只能按局部证据分析。零余量观测不能单独证明设备已发出故障声音。
+- `incidents-N.csv` 的原因位 1、2、4、8 分别表示软件欠载、补写结束时样本不足、首次进入零余量、补写等待达到 19 ms。每个窗口保存此前最多 128 条、触发条目与此后最多 128 条，连续触发不延长窗口。上限 32 个窗口、8,224 行数据，超出上限只累计 `omitted_triggers`。片段只作时序核对，不能跨空档重放。
+- `audio-N.csv` 仍是可逐样本重放的连续前缀。单次掉包或抖动的观察时间请结合异常窗口和全程计数。一次零队列采样不足以判断程序是否已经向设备写入不连续信号。
+
+```powershell
+python -B qa/native/audio/continuity.py path/to/continuity-0.json
+python -B qa/native/audio/timing.py --adaptive path/to/audio-0.csv
+cargo test --offline --locked --no-default-features --features qa -p ard-desktop --bin hu-remote native_audio::trace::
+```
+
+2026-12-29 香港时间，离线 4 项 Rust 诊断测试通过。覆盖主记录上限以后的欠载、切代前后时钟、写盘受阻以及连续 100,000 个触发事件下的硬上限。Python 共 12 项音频计时测试通过。以上限制测试未使用实际设备。
 
 ## 复测与边界
 
