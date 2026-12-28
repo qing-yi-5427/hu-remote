@@ -690,3 +690,16 @@ python -B -m unittest android.tests.test_process_metrics android.tests.test_nati
 ```
 
 离线 14 项通过，包含缺失读数、时钟异常、同 PID 重启、跨进程采样、脱敏及配对拒绝。实测样本待下一轮补充。
+
+## 阶段十九，访客批准边界
+
+新增独立访客用例 `native_guest.py`，复用 Windows 的 `guest_fixture.Guest`、相同显示名、批准方式和七种结果。测试只在显式指定的离线模拟器中运行，独立映射 15928（应用）和 15929（测试同步），不输入账户或密码。正常套件也集成这一个测试方法。需用本阶段源码重建的原生调试及测试包，q34 的两件旧包仍对应 43 项。
+
+* 测试先扣住服务欢迎消息，检查状态为正在连接且未开放输入。收到请求后等待 Android 验证“等待 Mac 允许”，然后才回复结果。无权限的方案不应提交请求。
+* 覆盖允许观察、允许控制、申请控制但本地只读、批准后对端断开、拒绝、仅支持观察时申请控制、等待时取消。检验每次控制状态，访客不能用运行时开关把权限升级。只有控制场景的合成 F8 应送达，对端逐边检查。自动同步关闭，不应有剪贴板、文件、虚拟屏或指针操作。
+* 保留请求类型、匿名状态、按键计数及最终判定。主动断开、拒绝、取消均须检查连接关闭与意外重拨。离线顺序与报告测试 41 项通过。设备端结果另行记录。
+
+```powershell
+python -B -m unittest android.tests.test_native_guest android.tests.test_tablet
+python -B android/tests/native_guest.py --disposable-emulator emulator-5588 --report android/.qa/guest.json
+```

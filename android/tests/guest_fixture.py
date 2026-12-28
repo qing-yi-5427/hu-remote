@@ -10,7 +10,11 @@ import select
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import dh
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from mac_fixture import BANNER, Session, check, u16, u32
+
+if __package__:
+    from .mac_fixture import BANNER, Session, check, u16, u32
+else:
+    from mac_fixture import BANNER, Session, check, u16, u32
 
 # Standard public parameters exported by OpenSSL:
 # openssl genpkey -genparam -algorithm DH -pkeyopt group:ffdhe2048
