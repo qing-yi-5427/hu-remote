@@ -199,7 +199,10 @@ internal class Viewer(
                     exchange?.hidden()
                     updateInput()
                 }
-            }, { if (current && attempt == epoch) s.audioInterrupted(this) })
+            }, { if (current && attempt == epoch) s.audioInterrupted(this) }).also {
+                // First presentation precedes connected(). Inherit mute even across a redial gap.
+                it.mute(s.playbackMuted)
+            }
         }
         val credentials = s.accountPassword(this)
         val events = Listener(attempt, if (mode == "highperf") HpAttempt(profile.codec == "hevc") else null)

@@ -39,7 +39,8 @@ internal class RemoteSession(
     @Volatile private var ended=false
     private var captureTipShown=false
     private var authenticated=false
-    private var muted=false
+    private val audio=SessionAudio { command("audio",JSONObject().put("muted",it)) }
+    internal val playbackMuted get() = audio.playbackMuted
     private var displays=JSONArray()
     private var authFailed=false
     private var hostError=false
@@ -316,7 +317,7 @@ internal class RemoteSession(
         buildDock()
         buildShelf()
         frame.requestApplyInsets()
-        command("audio",JSONObject().put("muted",muted))
+        audio.sync()
         handler.removeCallbacks(diagnostics)
         handler.post(diagnostics)
         runCatching { SessionService.start(a,this) }.onFailure { a.notice(t("后台连接不可用")) }
@@ -345,7 +346,7 @@ internal class RemoteSession(
                 tool("file","文件传输") { exchange.files() }
             }
         }
-        tool(if (muted) "mute" else "audio",if (muted) "恢复声音" else "静音") { mute() }
+        tool(if (audio.muted) "mute" else "audio",if (audio.muted) "恢复声音" else "静音") { mute() }
         tool("more","更多") { menu() }
         tool("power","断开连接",color("FF958D")) { end() }
     }
@@ -493,7 +494,7 @@ internal class RemoteSession(
                 })
             }
             if (displays.length()>1) option("mac",t("切换显示器")) { displays() }
-            option(if (muted) "mute" else "audio",t(if(muted) "恢复声音" else "静音")) { mute() }
+            option(if (audio.muted) "mute" else "audio",t(if(audio.muted) "恢复声音" else "静音")) { mute() }
             option("pip",t("画中画")) { afterFocus { pip() } }
             option("chart",t("会话诊断")) { diagnostics() }
             option("power",t("断开连接"),danger=true) { end() }
@@ -501,12 +502,11 @@ internal class RemoteSession(
     }
 
     fun audioInterrupted(source: Viewer) {
-        if (!ended && viewer===source && !muted) mute()
+        if (!ended && viewer===source && !audio.muted) mute()
     }
 
     private fun mute() {
-        muted=!muted
-        command("audio",JSONObject().put("muted",muted))
+        audio.muted=!audio.muted
         buildDock()
     }
 
@@ -621,9 +621,9 @@ internal class RemoteSession(
         viewer?.visibility(true)
         syncWifi()
         web?.inputForeground=a.canInteract
+        audio.resume(ready)
         if (ready) {
             web?.requestFocus()
-            command("audio",JSONObject().put("muted",muted))
             exchange.onFocus()
         }
     }
@@ -642,7 +642,7 @@ internal class RemoteSession(
         val minutes=a.prefs.value("timeout","10").toIntOrNull() ?: 10
         if (minutes<0) { end(); return }
         if (minutes>0) handler.postDelayed(backgroundEnd,minutes*60000L)
-        if (!a.prefs.flag("backgroundAudio",true)) command("audio",JSONObject().put("muted",true))
+        audio.background(a.prefs.flag("backgroundAudio",true))
     }
 
     fun back() {
