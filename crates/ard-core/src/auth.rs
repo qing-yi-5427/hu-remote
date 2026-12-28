@@ -17,6 +17,8 @@ use crate::{Authentication, DisplayMode, Error};
 
 pub(crate) struct Handshake {
     pub(crate) native: bool,
+    pub(crate) bitmap: [u8; 16],
+    pub(crate) virtual_granted: bool,
     pub(crate) key: Option<Zeroizing<[u8; 16]>>,
     pub(crate) name: String,
     pub(crate) width: u16,
@@ -194,6 +196,7 @@ pub(crate) fn handshake(
     auth: &Authentication,
     display: DisplayMode,
     identity: Option<&crate::identity::HostIdentity>,
+    allow_media_route: bool,
 ) -> Result<Handshake, Error> {
     let banner = reader.array::<12>()?;
     if !banner.starts_with(b"RFB 003.")
@@ -208,8 +211,9 @@ pub(crate) fn handshake(
     if minor < 3 {
         return Err(Error::Protocol("屏幕共享服务的 RFB 版本不受支持。"));
     }
-    let native = minor == 889 && matches!(auth, Authentication::MacAccount { .. });
-    if matches!(auth, Authentication::MacAccount { .. }) && !native {
+    let wants_native = !matches!(auth, Authentication::VncPassword(_));
+    let native = minor == 889 && wants_native;
+    if wants_native && !native {
         return Err(Error::Protocol(
             "Mac 未提供支持全程加密的原生屏幕共享协议。",
         ));
@@ -256,6 +260,16 @@ pub(crate) fn handshake(
         Authentication::MacAccount { .. } => {
             return Err(Error::Authentication("Mac 未提供受支持的账户登录方式。"));
         }
+        Authentication::Consent { name, observe } => {
+            let scheme = if *observe { 31 } else { 32 };
+            if !offered.contains(&scheme) {
+                return Err(Error::Authentication("Mac 不接受此次屏幕共享请求。"));
+            }
+            writer.write_all(&[scheme])?;
+            // Apple 31/32 use the same challenge and encrypted 64-byte
+            // fields as 30, but the user must approve the request on the Mac.
+            Some(ard_dh(reader, writer, name.trim(), "")?)
+        }
         Authentication::VncPassword(password) if offered.contains(&2) => {
             if version >= 7 {
                 writer.write_all(&[2])?;
@@ -268,6 +282,9 @@ pub(crate) fn handshake(
         }
     };
     if reader.u32()? != 0 {
+        if matches!(auth, Authentication::Consent { .. }) {
+            return Err(Error::Authentication("Mac 未批准这次屏幕共享请求。"));
+        }
         return Err(Error::Authentication("Mac 未接受该账户或密码。"));
     }
     writer.write_all(&[if native { 0xc1 } else { 1 }])?;
@@ -276,11 +293,17 @@ pub(crate) fn handshake(
     reader.skip(16)?;
     let description = reader.text()?;
     let extended = native && description.len() >= 22 && description[0] == 0;
+    let mut bitmap = [0u8; 16];
+    let mut virtual_granted = false;
     let title = if extended {
+        bitmap.copy_from_slice(&description[6..22]);
         let flags = u32::from_be_bytes(description[2..6].try_into().unwrap());
         if flags & 4 != 0 {
             choose_session(reader, writer, display)?;
-        } else if display == DisplayMode::Virtual {
+            virtual_granted = display == DisplayMode::Virtual;
+        } else if display == DisplayMode::Virtual
+            && !(allow_media_route && crate::hp_control::offers_high_performance(&bitmap))
+        {
             return Err(Error::Protocol("Mac 未提供独立的虚拟显示会话。"));
         }
         description[22..]
@@ -295,6 +318,8 @@ pub(crate) fn handshake(
     };
     Ok(Handshake {
         native,
+        bitmap,
+        virtual_granted,
         key,
         name: String::from_utf8_lossy(title).into_owned(),
         width,

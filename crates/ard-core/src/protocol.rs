@@ -8,7 +8,10 @@ use aes::cipher::{Block, BlockDecrypt, KeyInit};
 use flate2::{Compression, write::ZlibEncoder};
 use zeroize::Zeroizing;
 
+use crate::StudioEvent;
+use crate::display::{DisplayInfo, select_message};
 use crate::frame::{Codecs, Inflate, Pixels, add_damage};
+use crate::gestures;
 use crate::session::Shared;
 use crate::wire::{Inbound, MAX_TEXT, Outbound, ReadWire, Tunnel, invalid};
 use crate::{Cursor, Error, Event, FrameQuality, Rect};
@@ -92,8 +95,15 @@ pub(crate) fn setup(
             set_encodings(APPLE_ENCODINGS)
         };
         send(writer, &viewer)?;
-        send(writer, &[0x0a, 0, 0, 1])?;
-        send(writer, &[0x0d, 1, 0, 0, 0, 0, 0, 0])?;
+        let control = !shared.advanced.view_only.load(Ordering::Acquire);
+        send(writer, &[0x0a, 0, 0, u8::from(control)])?;
+        if let Some((w, h, scale)) = shared.advanced.virtual_size {
+            let request = crate::hp_control::DisplayRequest::new(w, h, scale);
+            let message = crate::hp_control::virtual_display_message(Some(request))
+                .map_err(|_| invalid("虚拟屏幕尺寸无效。"))?;
+            send(writer, &message)?;
+        }
+        send(writer, &select_message(None))?;
         send(writer, &clipboard_sync(false))?;
         send(writer, &encodings)?;
         send(writer, &PIXEL_FORMAT)?;
@@ -108,6 +118,22 @@ pub(crate) fn setup(
 
 pub(crate) enum Input {
     ViewportChanged,
+    SelectDisplay(Option<u32>),
+    ViewOnly(bool),
+    Wheel {
+        x: u16,
+        y: u16,
+        dx: f32,
+        dy: f32,
+        geometry: u32,
+    },
+    Magnify {
+        x: u16,
+        y: u16,
+        phase: u8,
+        ratio: f64,
+        geometry: u32,
+    },
     Pointer {
         x: u16,
         y: u16,
@@ -140,6 +166,8 @@ pub(crate) struct PointerState {
     position: (u16, u16),
     buttons: u8,
     released_on_resize: u8,
+    magnify: Option<(u16, u16)>,
+    pressed: Vec<u32>,
 }
 
 impl Input {
@@ -150,7 +178,83 @@ impl Input {
         state: &mut PointerState,
     ) -> Result<(), Error> {
         let (width, height, viewport) = shared.geometry();
+        if matches!(
+            self,
+            Self::ViewportChanged | Self::SelectDisplay(_) | Self::ViewOnly(true)
+        ) && let Some((x, y)) = state.magnify.take()
+        {
+            send(writer, &gestures::magnify(x, y, 8, 1.0))?;
+        }
         match self {
+            Self::Wheel {
+                x,
+                y,
+                dx,
+                dy,
+                geometry,
+            } => {
+                if geometry == viewport && width != 0 && height != 0 {
+                    send(
+                        writer,
+                        &gestures::wheel(x.min(width - 1), y.min(height - 1), dx, dy),
+                    )?;
+                }
+            }
+            Self::Magnify {
+                x,
+                y,
+                phase,
+                ratio,
+                geometry,
+            } => {
+                if geometry == viewport && width != 0 && height != 0 && state.buttons == 0 {
+                    if phase == 1 {
+                        if let Some((x, y)) = state.magnify.take() {
+                            send(writer, &gestures::magnify(x, y, 8, 1.0))?;
+                        }
+                        state.magnify = Some((x.min(width - 1), y.min(height - 1)));
+                    }
+                    if let Some((x, y)) = state.magnify {
+                        let bytes = gestures::magnify(x, y, phase, ratio);
+                        if !bytes.is_empty() {
+                            send(writer, &bytes)?;
+                        }
+                        if matches!(phase, 4 | 8) {
+                            state.magnify = None;
+                        }
+                    }
+                }
+            }
+            Self::SelectDisplay(id) => {
+                let mut selection = shared.advanced.selection.lock().unwrap();
+                if selection.select(id) {
+                    let displays = selection.displays.clone();
+                    drop(selection);
+                    if state.buttons != 0 {
+                        send(writer, &pointer(state.position.0, state.position.1, 0))?;
+                        state.released_on_resize |= std::mem::take(&mut state.buttons);
+                    }
+                    send(writer, &select_message(id))?;
+                    shared.send_event(Event::Studio(StudioEvent::Displays {
+                        displays,
+                        selected: id,
+                    }));
+                }
+            }
+            Self::ViewOnly(enabled) => {
+                if enabled {
+                    for key in state.pressed.drain(..).rev() {
+                        send(writer, &key_event(key, false))?;
+                    }
+                    if state.buttons != 0 {
+                        send(writer, &pointer(state.position.0, state.position.1, 0))?;
+                        state.released_on_resize |= std::mem::take(&mut state.buttons);
+                    }
+                    shared.clipboard_sync.store(false, Ordering::Release);
+                    send(writer, &clipboard_sync(false))?;
+                }
+                send(writer, &[0x0a, 0, 0, u8::from(!enabled)])?;
+            }
             Self::ViewportChanged if state.buttons != 0 && width > 0 && height > 0 => {
                 let (x, y) = state.position;
                 send(writer, &pointer(x.min(width - 1), y.min(height - 1), 0))?;
@@ -183,6 +287,16 @@ impl Input {
                 )?;
             }
             Self::Key { keysym, pressed } => {
+                if shared.advanced.enabled {
+                    if pressed && !state.pressed.contains(&keysym) {
+                        if state.pressed.len() >= 512 {
+                            return Err(Error::Input("按下的按键过多。"));
+                        }
+                        state.pressed.push(keysym);
+                    } else if !pressed {
+                        state.pressed.retain(|key| *key != keysym);
+                    }
+                }
                 send(writer, &key_event(keysym, pressed))?;
             }
             Self::TypeText(text) => {
@@ -538,11 +652,22 @@ impl Protocol {
     ) -> io::Result<bool> {
         let size = reader.u16()? as usize;
         let content = reader.read_bytes(size, u16::MAX as usize)?;
-        if size < 20 {
-            return Err(invalid("Mac 显示器信息不完整。"));
+        let info = DisplayInfo::parse(&content)?;
+        let (raw_width, raw_height) = (info.width, info.height);
+        if shared.advanced.enabled && !info.displays.is_empty() {
+            let mut selection = shared.advanced.selection.lock().unwrap();
+            let changed = selection.update(info.displays);
+            let selected = selection.selected;
+            let displays = selection.displays.clone();
+            drop(selection);
+            if changed && shared.advanced.display == crate::DisplayMode::Shared {
+                shared
+                    .queue(Input::SelectDisplay(selected))
+                    .map_err(io::Error::other)?;
+            } else {
+                shared.send_event(Event::Studio(StudioEvent::Displays { displays, selected }));
+            }
         }
-        let raw_width = u16::from_be_bytes([content[6], content[7]]);
-        let raw_height = u16::from_be_bytes([content[8], content[9]]);
         let (width, height) = if width > 0 && height > 0 {
             (width, height)
         } else {

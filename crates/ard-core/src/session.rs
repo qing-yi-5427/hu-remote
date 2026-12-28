@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+use crate::advanced::{AdvancedOptions, AdvancedState};
 use crate::auth::handshake;
 use crate::events::{Admission, EventQueue, EventReceiver, RecvError};
 use crate::frame::{Pixels, add_damage};
@@ -183,6 +184,67 @@ impl SessionControl {
             .enqueue(Input::Clipboard(Zeroizing::new(text.to_owned())), automatic)
     }
 
+    pub fn supports_magnify(&self) -> bool {
+        self.shared.native && self.shared.advanced.supports(23)
+    }
+
+    pub fn magnify(&self, x: u16, y: u16, phase: u8, ratio: f64) -> Result<(), Error> {
+        if !self.supports_magnify()
+            || !matches!(phase, 1 | 2 | 4 | 8)
+            || !ratio.is_finite()
+            || ratio <= 0.0
+        {
+            return Err(Error::Input("无效或不支持的捏合手势。"));
+        }
+        self.shared.queue(Input::Magnify {
+            x,
+            y,
+            phase,
+            ratio,
+            geometry: self.shared.input_geometry.load(Ordering::Acquire),
+        })
+    }
+
+    /// Deltas in Mac scroll pixels after applying the platform direction preference.
+    pub fn scroll_pixels(&self, x: u16, y: u16, dx: f32, dy: f32) -> Result<(), Error> {
+        if !self.shared.native
+            || !dx.is_finite()
+            || !dy.is_finite()
+            || dx.abs() > 1_474_515.0
+            || dy.abs() > 1_474_515.0
+        {
+            return Err(Error::Input("无效或不支持的滚动手势。"));
+        }
+        self.shared.queue(Input::Wheel {
+            x,
+            y,
+            dx,
+            dy,
+            geometry: self.shared.input_geometry.load(Ordering::Acquire),
+        })
+    }
+
+    pub fn select_display(&self, id: Option<u32>) -> Result<(), Error> {
+        let ext = &self.shared.advanced;
+        if !ext.enabled || !self.shared.native || ext.display == DisplayMode::Virtual {
+            return Err(Error::Input("该会话不支持切换显示器。"));
+        }
+        let selection = ext.selection.lock().unwrap();
+        if id.is_some_and(|id| !selection.displays.iter().any(|d| d.id == id)) {
+            return Err(Error::Input("此显示器已断开。"));
+        }
+        drop(selection);
+        self.shared.queue(Input::SelectDisplay(id))
+    }
+
+    pub fn set_view_only(&self, enabled: bool) -> Result<(), Error> {
+        let ext = &self.shared.advanced;
+        if !self.shared.native || !ext.enabled || (!enabled && ext.observe_only) {
+            return Err(Error::Input("此会话不允许切换控制权限。"));
+        }
+        self.shared.queue(Input::ViewOnly(enabled))
+    }
+
     pub fn request_clipboard(&self) -> Result<(), Error> {
         if !self.shared.native {
             return Err(Error::Input("VNC 模式会在远端发送文本时自动接收。"));
@@ -233,6 +295,7 @@ impl SessionControl {
 
 pub(crate) struct Shared {
     pub(crate) native: bool,
+    pub(crate) advanced: AdvancedState,
     pub(crate) clipboard_id: AtomicU32,
     pub(crate) clipboard_sync: AtomicBool,
     pub(crate) clipboard_caller_requests: AtomicBool,
@@ -467,13 +530,20 @@ impl Shared {
         }
     }
 
-    fn queue(&self, input: Input) -> Result<(), Error> {
+    pub(crate) fn queue(&self, input: Input) -> Result<(), Error> {
         self.enqueue(input, false)
     }
     fn enqueue(&self, input: Input, automatic: bool) -> Result<(), Error> {
         let mut pending = self.pending.lock().unwrap();
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::Closed);
+        }
+        match &input {
+            Input::ViewOnly(enabled) => self.advanced.view_only.store(*enabled, Ordering::Release),
+            Input::Refresh
+            | Input::SelectDisplay(_)
+            | Input::ClipboardSync { enabled: false, .. } => (),
+            _ => self.advanced.writable()?,
         }
         let motion = if let Input::Pointer {
             buttons, geometry, ..
@@ -517,17 +587,19 @@ impl Shared {
                 >= 4;
         if pending.queue.len() == INPUT_LIMIT
             && !motion
-            && let Some(index) = pending
-                .queue
-                .iter()
-                .position(|item| item.motion || matches!(item.input, Input::Scroll { .. }))
+            && let Some(index) = pending.queue.iter().position(|item| {
+                item.motion || matches!(item.input, Input::Scroll { .. } | Input::Wheel { .. })
+            })
         {
             pending.queue.remove(index);
         }
         if new_clipboard && (clipboard_full || pending.queue.len() == INPUT_LIMIT) {
             return Err(Error::QueueFull);
         }
-        if pending.queue.len() == INPUT_LIMIT && !motion && !matches!(input, Input::Scroll { .. }) {
+        if pending.queue.len() == INPUT_LIMIT
+            && !motion
+            && !matches!(input, Input::Scroll { .. } | Input::Wheel { .. })
+        {
             drop(pending);
             self.stop(Some(Error::QueueFull));
             return Err(Error::QueueFull);
@@ -688,7 +760,47 @@ pub fn connect_with_dialer_by_peer(
 ) -> Result<Session, Error> {
     validate(&options, display)?;
     cancellation.check()?;
-    let result = open_session(options, cancellation, display, quality, dial);
+    let result = open_session(options, cancellation, display, quality, dial, None);
+    cancellation.check()?;
+    result
+}
+
+/// The built-in resolver and fallback rules for a direct link.
+pub fn connect_advanced_direct(
+    options: ConnectionOptions,
+    cancellation: &ConnectCancellation,
+    display: DisplayMode,
+    quality: impl FnOnce(IpAddr) -> FrameQuality,
+    advanced: AdvancedOptions,
+) -> Result<Session, Error> {
+    connect_advanced(options, cancellation, display, quality, open, advanced)
+}
+
+/// As with connect_with_dialer_by_peer, the dialer only supplies a connected
+/// socket. Selection, authentication and encrypted traffic stay in this core.
+pub fn connect_advanced(
+    options: ConnectionOptions,
+    cancellation: &ConnectCancellation,
+    display: DisplayMode,
+    quality: impl FnOnce(IpAddr) -> FrameQuality,
+    dial: impl FnOnce(&str, u16, Instant, &ConnectCancellation) -> Result<TcpStream, Error>,
+    advanced: AdvancedOptions,
+) -> Result<Session, Error> {
+    validate(&options, display)?;
+    if let Some((w, h, s)) = advanced.virtual_size
+        && (display != DisplayMode::Virtual || w == 0 || h == 0 || !matches!(s, 1 | 2))
+    {
+        return Err(Error::Input("虚拟屏幕尺寸无效。"));
+    }
+    cancellation.check()?;
+    let result = open_session(
+        options,
+        cancellation,
+        display,
+        quality,
+        dial,
+        Some(advanced),
+    );
     cancellation.check()?;
     result
 }
@@ -709,6 +821,15 @@ fn validate(options: &ConnectionOptions, display: DisplayMode) -> Result<(), Err
                 return Err(Error::Input(
                     "Mac 用户名和密码各需 1 到 63 个 UTF-8 字节，且不能包含空字符。",
                 ));
+            }
+        }
+        Authentication::Consent { name, .. } => {
+            if display != DisplayMode::Shared
+                || name.trim().is_empty()
+                || name.trim().len() > 63
+                || name.chars().any(|c| c.is_ascii_control())
+            {
+                return Err(Error::Input("共享请求需要原屏和有效的请求者名称。"));
             }
         }
         Authentication::VncPassword(password) => {
@@ -735,7 +856,10 @@ fn open_session(
     display: DisplayMode,
     quality: impl FnOnce(IpAddr) -> FrameQuality,
     dial: impl FnOnce(&str, u16, Instant, &ConnectCancellation) -> Result<TcpStream, Error>,
+    advanced: Option<AdvancedOptions>,
 ) -> Result<Session, Error> {
+    let consent = matches!(options.auth, Authentication::Consent { .. });
+    let observe = matches!(options.auth, Authentication::Consent { observe: true, .. });
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let socket = dial(options.host.trim(), options.port, deadline, cancellation)?;
     let registration = cancellation.attach(socket.try_clone()?)?;
@@ -751,7 +875,11 @@ fn open_session(
             64 * 1024,
             ReadDeadline {
                 socket: socket.try_clone()?,
-                end: Some(deadline),
+                end: Some(if consent {
+                    Instant::now() + Duration::from_secs(90)
+                } else {
+                    deadline
+                }),
                 received_bytes: Arc::clone(&received_bytes),
             },
         ),
@@ -767,11 +895,14 @@ fn open_session(
         &options.auth,
         display,
         options.identity.as_ref(),
+        false,
     )?;
+    debug_assert!(display != DisplayMode::Virtual || init.virtual_granted);
     drop(options);
     let native = init.native;
     let (events, receiver) = EventQueue::channel();
     let shared = Arc::new(Shared {
+        advanced: AdvancedState::new(advanced, display, init.bitmap, observe),
         native,
         clipboard_id: AtomicU32::new(0),
         clipboard_sync: AtomicBool::new(false),
@@ -863,6 +994,7 @@ mod tests {
                 .into();
             let shared = Arc::new(Shared {
                 native: true,
+                advanced: AdvancedState::default(),
                 clipboard_id: AtomicU32::new(0),
                 clipboard_sync: AtomicBool::new(false),
                 clipboard_caller_requests: AtomicBool::new(false),
@@ -923,6 +1055,134 @@ mod tests {
                 Err(mpsc::TryRecvError::Empty)
             ));
             assert!(self.shared.frame.lock().unwrap().latest.is_none());
+        }
+    }
+
+    fn advanced_rfb(view_only: bool) -> (MemoryRfb, SessionControl) {
+        let mut rfb = MemoryRfb::new();
+        let mut bitmap = [0u8; 16];
+        bitmap[2] = 1;
+        Arc::get_mut(&mut rfb.shared).unwrap().advanced = AdvancedState::new(
+            Some(AdvancedOptions {
+                view_only,
+                ..Default::default()
+            }),
+            DisplayMode::Shared,
+            bitmap,
+            false,
+        );
+        rfb.shared
+            .input_geometry
+            .store(rfb.shared.geometry().2, Ordering::Release);
+        let control = SessionControl {
+            shared: rfb.shared.clone(),
+            _lifetime: Arc::new(ControlLifetime(Arc::downgrade(&rfb.shared))),
+        };
+        (rfb, control)
+    }
+
+    #[test]
+    fn view_only_is_a_session_boundary_and_cannot_be_promoted() {
+        let (rfb, control) = advanced_rfb(true);
+        assert!(control.set_view_only(false).is_err());
+        assert!(control.clipboard("ignored").is_err());
+        assert!(control.key(120, true).is_err());
+        assert!(control.pointer(1, 0, 1).is_err());
+        assert!(control.scroll_pixels(0, 0, 0.1, -1.0).is_err());
+        assert!(control.magnify(0, 0, 1, 1.2).is_err());
+        assert!(control.request_clipboard().is_err());
+        assert!(rfb.shared.pending.lock().unwrap().queue.is_empty());
+    }
+
+    #[test]
+    fn view_only_transition_finishes_keyboard_and_magnification_in_wire_order() {
+        let (rfb, control) = advanced_rfb(false);
+        assert!(control.supports_magnify());
+        assert!(control.magnify(1, 0, 0, 1.0).is_err());
+        assert!(control.scroll_pixels(1, 0, f32::INFINITY, 1.0).is_err());
+        control.key(120, true).unwrap();
+        control.magnify(1, 0, 1, 1.25).unwrap();
+        control.set_view_only(true).unwrap();
+        assert!(control.key(122, true).is_err());
+        control.set_view_only(false).unwrap();
+        control.key(121, true).unwrap();
+        let mut pointer = PointerState::default();
+        let mut geometry = rfb.shared.geometry().2;
+        for _ in 0..5 {
+            let input = rfb.shared.receive_input(&mut geometry).unwrap();
+            input
+                .send(&rfb.outbound, &rfb.shared, &mut pointer)
+                .unwrap();
+        }
+        let mut expected = vec![4, 1, 0, 0, 0, 0, 0, 120];
+        expected.extend(crate::gestures::magnify(1, 0, 1, 1.25));
+        expected.extend(crate::gestures::magnify(1, 0, 8, 1.));
+        expected.extend([
+            4, 0, 0, 0, 0, 0, 0, 120, 21, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 10, 0, 0, 1, 4, 1, 0,
+            0, 0, 0, 0, 121,
+        ]);
+        assert_eq!(rfb.outbound.lock().unwrap().inner, expected);
+    }
+
+    #[test]
+    fn display_selection_rejects_missing_ids_and_uses_the_combined_pseudo_id() {
+        let (mut rfb, control) = advanced_rfb(false);
+        assert!(control.select_display(Some(5)).is_err());
+        let mut report = vec![
+            0, 76, 0, 5, 0, 2, 0, 1, 0, 2, 0, 1, 0, 0, 0, 5, 0, 0, 0, 4, 0, 1,
+        ];
+        report.resize(78, 0);
+        report[41] = 5;
+        rfb.receive(&[(1105, [0, 0, 2, 1], &report)]).unwrap();
+        assert!(
+            matches!(rfb.events.try_recv(), Ok(Event::Studio(crate::StudioEvent::Displays{ref displays,..})) if displays[0].id==5)
+        );
+        control.select_display(Some(5)).unwrap();
+        control.select_display(None).unwrap();
+        let mut pointer = PointerState::default();
+        let mut geometry = rfb.shared.geometry().2;
+        for _ in 0..2 {
+            let input = rfb.shared.receive_input(&mut geometry).unwrap();
+            input
+                .send(&rfb.outbound, &rfb.shared, &mut pointer)
+                .unwrap();
+        }
+        assert!(
+            rfb.outbound
+                .lock()
+                .unwrap()
+                .inner
+                .ends_with(&[13, 0, 0, 0, 0, 0, 0, 5, 13, 1, 0, 0, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn consent_rejects_invalid_labels_and_virtual_login_before_dial() {
+        for (name, display) in [
+            (" ", DisplayMode::Shared),
+            ("bad\nname", DisplayMode::Shared),
+            ("Guest", DisplayMode::Virtual),
+        ] {
+            let opts = ConnectionOptions {
+                host: "127.0.0.1".into(),
+                port: 5900,
+                identity: None,
+                auth: Authentication::Consent {
+                    name: name.into(),
+                    observe: true,
+                },
+            };
+            assert!(matches!(
+                connect_advanced(
+                    opts,
+                    &ConnectCancellation::default(),
+                    display,
+                    |_| FrameQuality::FullColor,
+                    |_, _, _, _| panic!("invalid request dialed"),
+                    AdvancedOptions::default()
+                ),
+                Err(Error::Input(_))
+            ));
         }
     }
 
