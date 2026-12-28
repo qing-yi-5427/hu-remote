@@ -20,6 +20,8 @@
 !/tools/build_native_audio.py
 !/tools/build_native_audio/
 !/tools/generate_license_catalog.py
+!/tools/native_licenses.py
+!/tools/package_native.py
 !/qa/
 /qa/*
 !/qa/keep_awake_ssh_loopback.py

@@ -124,3 +124,19 @@ python -B qa/native/windows_ab.py --build native --mode virtual --seconds 8 --ch
 ```
 
 150% 缩放，窗口内 4 组各 8 秒。标题栏最小可拖动宽度依次为 112.5、115.7、235.8、239.0 DIP。640×480 小窗的快捷入口收进菜单，滚动两次到显示设置。大窗无需滚动。按 Esc 关闭设置后点两次置顶小窗，F11 进入全屏、F10 固定并取消、F11 退出。四组均还原窗口和内容区，合成同伴均未收到按键、指针、文件或剪贴板操作。前一轮英文测试的滚轮落点停在嵌套菜单入口，未进入设置。复测把落点放到菜单主体内，便于复现。菜单上滚动条常显，未选中框单独描边。这里没有覆盖系统级键盘钩子、物理拖拽或跨屏移动。
+
+### 独立 x64 原生预览和源码重建
+
+便携版与正式构建脚本分开。先安装 Python 3.12 或更新版、Git for Windows、MSVC x64 C++ 工具与 Windows SDK、Rust 的 x86_64-pc-windows-msvc 工具链。系统的 `tar.exe` 需要能读 zstd 归档，见 `tools/build_native_audio.py`。下面的打包命令默认获取缺少的锁定依赖、GNU Make 和 NASM。首次构建前的离线清单检查需要先准备 Cargo 缓存。
+
+```powershell
+python -m pip install pefile==2024.8.26
+cargo fetch --locked --target x86_64-pc-windows-msvc
+python -B tools/native_licenses.py --check
+python -B tools/package_native.py --output-dir dist/native/preview-x64 --hevc
+python -B tools/package_native.py --verify dist/native/preview-x64
+```
+
+只需要 AAC 库时省略 `--hevc`。离线构建使用 `--offline --make-package $make --nasm-package $nasm`，两个路径分别为 `make-4.4.1-3-x86_64.pkg.tar.zst` 和 `nasm-3.02-win64.zip`。归档摘要由构建脚本校验。程序采用无默认特性的 release 配置，不启用 QA。脚本只写本地新目录，保留已存在的输出。更新源、安装、签名及发布均不在打包范围。
+
+`Windows-x64` 与 `Hu-Remote-native-Windows-x64.zip` 逐项核对。可替换解码库的完整源代码同包附带，`Hu-Remote-native-source.zip` 包含本次构建源码、所有标有 MPL 的派生文件和用于迁移对照的旧版代码。原生运行目录没有 JS、HTML、WASM 或额外浏览器运行时。源码归档从 Git 跟踪清单读取，解压后从 `native-source-files.txt` 重建，构建过程中源文件有变动即停止出包。另检验 x64 PE 普通导入和延迟导入、解码库导出、依赖图和嵌入标记。这些静态检查与实际进程树检查分开记录。
