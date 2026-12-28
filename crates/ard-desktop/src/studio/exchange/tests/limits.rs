@@ -208,6 +208,6 @@ fn measured() {
     c.set_view_only(false).unwrap();
     barrier(&session);
     c.disconnect();
-    println!("SAVE_NS={}", saving.as_nanos());
+    println!("\nSAVE_NS={}", saving.as_nanos());
     println!("FILE_NS={}", elapsed.as_nanos());
 }

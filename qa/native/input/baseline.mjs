@@ -35,6 +35,7 @@ Object.assign(globalThis, {
     cancelAnimationFrame() {}, MutationObserver:class { observe() {} disconnect() {} },
 });
 const {default:RFB} = await import('../../../vendor/viewer/noVNC/core/rfb.js');
+const {getKeysym} = await import('../../../vendor/viewer/noVNC/core/input/util.js');
 const {default:Display} = await import('../../../vendor/viewer/noVNC/core/display.js');
 const {default:Websock} = await import('../../../vendor/viewer/noVNC/core/websock.js');
 const {default:RawDecoder} = await import('../../../vendor/viewer/noVNC/core/decoders/raw.js');
@@ -249,6 +250,11 @@ async function testScene(scene) {
             rfb._handleWheel({deltaX:a,deltaY:b,deltaMode:c,clientX:d,clientY:e,stopPropagation() {},preventDefault() {}});
         } else if (kind === 'altgr') {
             rfb._keyboard.onkeyevent(0xfe03, 'AltRight', a, null, caps);
+        } else if (kind === 'location') {
+            const location = a.startsWith('Numpad') ? 3 : 0;
+            const keysym = getKeysym({code:a, key:b, location});
+            assert.ok(Number.isInteger(keysym), a);
+            rfb._keyboard.onkeyevent(keysym, a, d, null, caps);
         } else if (kind === 'key') {
             if (a === 'CapsLock' && d && !e) caps = !caps;
             rfb._keyboard.onkeyevent(c, a, d, null, caps);

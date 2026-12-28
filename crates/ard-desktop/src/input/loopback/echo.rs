@@ -303,7 +303,7 @@ fn measured() {
     }
     session.control.disconnect();
     println!(
-        "ECHO_NS={}",
+        "\nECHO_NS={}",
         serde_json::json!({"markerNs":marker_ns,"readNs":read_ns,"pauseNs":pause_ns})
     );
 }

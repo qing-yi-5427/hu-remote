@@ -278,6 +278,45 @@ impl Scenario {
                 self.mods = capture.simulate(second, down, second == 18, false, self.now);
                 return Vec::new();
             }
+            "location" => {
+                // Independently project the trace to egui-winit's logical
+                // and physical keys. No JS keysym enters the native side.
+                let code = row[1].as_str().unwrap();
+                let label = row[2].as_str().unwrap();
+                let pressed = flag(4);
+                let flags = ((n(5) as isize) << 16) | (isize::from(flag(6)) << 24);
+                self.mods =
+                    state
+                        .keys
+                        .capture
+                        .simulate_flags(n(3) as u16, pressed, flags, self.now);
+                let physical = match code.strip_prefix("Numpad") {
+                    Some(digit) if digit.len() == 1 => Key::from_name(digit),
+                    Some("Enter") => Some(Key::Enter),
+                    Some("Add") => Some(Key::Plus),
+                    Some("Subtract") => Some(Key::Minus),
+                    Some("Divide") => Some(Key::Slash),
+                    Some(_) => None,
+                    None => Key::from_name(label),
+                };
+                let mut events = Vec::with_capacity(2);
+                if let Some(key) = Key::from_name(label).or(physical) {
+                    events.push(Event::Key {
+                        key,
+                        physical_key: physical,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers {
+                            mac_cmd: false,
+                            ..self.mods
+                        },
+                    });
+                }
+                if pressed && label.len() == 1 && !self.mods.ctrl {
+                    events.push(Event::Text(label.to_owned()));
+                }
+                return events;
+            }
             "arrow" | "key" => {
                 let code = row[1].as_str().unwrap();
                 let (pressed, repeat) = if kind == "key" {
@@ -370,7 +409,9 @@ impl Scenario {
             timings.push(started.elapsed().as_nanos() as u64);
         }
         assert!(
-            self.input.pressed.is_empty() && self.input.buttons == 0,
+            self.input.pressed.is_empty()
+                && self.input.studio.as_ref().unwrap().keys.is_empty()
+                && self.input.buttons == 0,
             "{}",
             scene.name
         );
@@ -388,7 +429,7 @@ fn encrypted() {
     for scene in &trace.scenes {
         Scenario::new(scene, trace.size).run(&session, scene, &mut timings);
     }
-    println!("INPUT_NS={timings:?}");
+    println!("\nINPUT_NS={timings:?}");
     assert_eq!(session.control.rfb_active(), !trace.hp);
     assert!(session.control.accepts_input());
     session.control.disconnect();

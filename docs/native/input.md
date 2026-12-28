@@ -61,10 +61,16 @@ python -B qa/native/input/loopback.py rfb virtual
 python -B android/tests/media-fixtures.py
 python -B android/tests/media-fixtures.py --uhd
 python -B qa/native/input/loopback.py hp 4k
-python -B qa/native/input/loopback.py --release --rounds 8 hp media 4k rfb virtual
+python -B qa/native/input/loopback.py --original-sample --release --rounds 8 hp media 4k rfb virtual
 ```
 
 参数 `--rounds` 使相邻各轮交替运行 JS→Rust 和 Rust→JS。计时从每个输入步骤开始到收到该步骤的顺序屏障应答为止，去掉纯等待和未发消息步骤，包含模拟对端的剪贴板编码、加解密和返回处理。P50、P95、P99 以最近秩计算，单位为毫秒。此数值衡量本机合成往返，无法代表 Mac 收到事件、屏幕响应或音画延迟。
+
+### 2026-12-29 小键盘加密回归
+
+默认增加一组 136 步的按键位置回放。浏览器端用 `code`、`key`、`location` 进入 noVNC 的 DOM 映射。Rust 端只用 Win32 元数据和 egui 逻辑及物理键，不接收 JS 计算出的键值。两排同一个数字同时按住时按原始顺序松开，Ctrl 与小键盘乘号则互换松开顺序。
+
+标准 RFB 单线程调试构建共 24 场景、578 步，逐条核对 402 条键盘、156 条指针与 38 条手势消息，摘要前 16 位为 `219e2f51f5f5058f`。检查无残留按键、鼠标按钮或超界坐标。以 `--original-sample` 重跑先前的 442 步，摘要仍为 `a34e46faa79c08a8`。这次只验证功能。新增场景尚未在 HP、真实键盘或 Mac 实机确认，不能沿用下表时间数据。
 
 ### 2026-12-28 实测
 

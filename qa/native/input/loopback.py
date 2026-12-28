@@ -29,7 +29,75 @@ UHD = (3840, 2160)
 LOCAL = "127.0.0.1"
 
 
-def cases(size):
+def keypad_rows():
+    # The browser uses key/code/location through DOMKeyTable. The Rust
+    # projection uses independent Windows VK, scan and E0 flags plus egui
+    # events. No expected keysym is included in this trace.
+    def tap(code, key, vk, scan=0, extended=False):
+        return [
+            ["location", code, key, vk, down, scan, extended] for down in (True, False)
+        ]
+
+    rows = []
+    for n in range(10):
+        main = tap("Digit" + str(n), str(n), 0x30 + n, 0x02 + (n - 1) % 10)
+        pad = tap("Numpad" + str(n), str(n), 0x60 + n)
+        # Holding both rows checks that a shared logical Key is not
+        # treated as a repeat and does not overwrite the release slot.
+        rows += [main[0], pad[0], main[1], pad[1]]
+    for key, vk, scan, physical in [
+        ("Home", 0x24, 0x47, "7"),
+        ("ArrowUp", 0x26, 0x48, "8"),
+        ("PageUp", 0x21, 0x49, "9"),
+        ("ArrowLeft", 0x25, 0x4B, "4"),
+        ("ArrowRight", 0x27, 0x4D, "6"),
+        ("End", 0x23, 0x4F, "1"),
+        ("ArrowDown", 0x28, 0x50, "2"),
+        ("PageDown", 0x22, 0x51, "3"),
+        ("Insert", 0x2D, 0x52, "0"),
+        ("Delete", 0x2E, 0x53, "Decimal"),
+    ]:
+        rows += tap("Numpad" + physical, key, vk, scan)
+        rows += tap(key, key, vk, scan, True)
+    rows += tap("Enter", "Enter", 13, 0x1C)
+    rows += tap("NumpadEnter", "Enter", 13, 0x1C, True)
+    rows += tap("Numpad5", "Clear", 12, 0x4C)
+    for op, key, vk in [
+        ("Multiply", "*", 0x6A),
+        ("Add", "+", 0x6B),
+        ("Comma", ",", 0x6C),
+        ("Subtract", "-", 0x6D),
+        ("Decimal", ".", 0x6E),
+        ("Decimal", ",", 0x6E),
+        ("Divide", "/", 0x6F),
+        ("Equal", "=", 0x92),
+    ]:
+        rows += tap("Numpad" + op, key, vk, 0, op == "Divide")
+    for key, vk in [
+        ("Select", 0x29),
+        ("Execute", 0x2B),
+        ("BrowserBack", 0xA6),
+        ("BrowserForward", 0xA7),
+        ("BrowserRefresh", 0xA8),
+        ("BrowserStop", 0xA9),
+        ("BrowserSearch", 0xAA),
+        ("BrowserFavorites", 0xAB),
+        ("BrowserHome", 0xAC),
+        ("LaunchMail", 0xB4),
+        ("LaunchMediaPlayer", 0xB5),
+        ("LaunchApplication1", 0xB6),
+        ("LaunchApplication2", 0xB7),
+    ]:
+        rows += tap(key, key, vk, 0, True)
+    ctrl = [["key", "ControlLeft", 17, 0, d] for d in (True, False)]
+    star = tap("NumpadMultiply", "*", 0x6A)
+    rows += [ctrl[0], star[0], ctrl[1], star[1]]
+    rows += [ctrl[0], star[0], star[1], ctrl[1]]
+    assert len(rows) == 136
+    return rows
+
+
+def cases(size, original_sample=False):
     w, h = size
     result = []
 
@@ -133,6 +201,9 @@ def cases(size):
         scale=0.5,
         dpi=2,
     )
+
+    if not original_sample:
+        scene("keypad", keypad_rows())
 
     # A physical key row specifies its browser code, Windows VK, symbol
     # visible to noVNC, direction and optional repeated-down flag. Both
@@ -418,7 +489,7 @@ def run(client, size, trace, steps, key, binary, mode):
     assert stats["virtual"] == (mode != "rfb"), stats
     assert stats["outOfBounds"] == stats["buttons"] == stats["held"] == 0, stats
     assert (stats["keys"], stats["pointers"] - len(frames[0]), stats["gestures"]) == (
-        266,
+        266 + (136 if any(name == "keypad" for name, _, _ in steps) else 0),
         156,
         38,
     ), stats
@@ -461,10 +532,10 @@ def percentiles(samples):
     }
 
 
-def compare(mode, rounds, release, binary):
+def compare(mode, rounds, release, binary, original_sample=False):
     size = {"rfb": SIZE, "virtual": SIZE, "hp": HD, "media": HD, "4k": UHD}[mode]
     virtual = mode != "rfb"
-    scenes = cases(size)
+    scenes = cases(size, original_sample)
     steps = [
         (scene["name"], i, step)
         for scene in scenes
@@ -544,6 +615,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--rounds", type=int, default=1, help="repeat each pair, alternating AB and BA"
     )
+    parser.add_argument(
+        "--original-sample",
+        action="store_true",
+        help="repeat the original 442-step timing corpus without the new keypad cases",
+    )
     args = parser.parse_args()
     if not 1 <= args.rounds <= 100:
         parser.error("expected 1–100 rounds")
@@ -553,7 +629,7 @@ if __name__ == "__main__":
     test_binary = rust_test(args.release)
     checksum = digest(test_binary)
     for mode in modes:
-        compare(mode, args.rounds, args.release, test_binary)
+        compare(mode, args.rounds, args.release, test_binary, args.original_sample)
         assert digest(test_binary) == checksum, (
             "Rust test binary changed during measurement"
         )
