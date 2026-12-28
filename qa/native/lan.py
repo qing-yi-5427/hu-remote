@@ -14,7 +14,6 @@ import json
 import math
 import msvcrt
 import os
-import shutil
 import socket
 import statistics
 import subprocess
@@ -24,6 +23,7 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
+import host_pin
 import pywintypes
 import win32event
 import win32pdh as pdh
@@ -215,27 +215,27 @@ def main():
     parser.add_argument("--wire-only", action="store_true")
     parser.add_argument("--seconds", type=int, default=15)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--discovery-ip",
+        type=host_pin.discovery_ip,
+        help="previously verified .local LAN candidate",
+    )
     args = parser.parse_args()
+    host_pin.check_hint(parser, args.host, args.discovery_ip)
     if not 1 <= args.seconds <= 86400 or not 0 < args.port <= 65535:
         parser.error("duration or port outside limits")
     args.output.mkdir(parents=True, exist_ok=False)
     out = args.output.resolve()
     name = "observe" if args.wire_only or args.mode in ("standard", "original") else "gpu_observe"
     exe = ROOT / "target" / "release" / "examples" / (name + ".exe")
-    key = args.host.rstrip(".").lower() + "\n" + str(args.port)
-    rel = Path("PerchDesk/trusted-hosts") / hashlib.sha256(key.encode()).hexdigest()
-    src = Path(os.environ["LOCALAPPDATA"]) / rel
-    if not src.is_file():
-        parser.error("missing pre-existing host pin")
     with tempfile.TemporaryDirectory(prefix="hu-lan-") as tmp:
-        (Path(tmp) / rel).parent.mkdir(parents=True)
-        shutil.copyfile(src, Path(tmp) / rel)
+        host_pin.stage(tmp, args.host, args.port)
         argv = [
             str(exe),
             args.host,
             str(args.seconds),
             str(args.port),
-            resolve(args.host),
+            args.discovery_ip or resolve(args.host),
             args.mode,
         ]
         env = dict(os.environ, LOCALAPPDATA=tmp, PERCHDESK_QA_HEVC_TIMINGS=str(out / "gpu.jsonl"))

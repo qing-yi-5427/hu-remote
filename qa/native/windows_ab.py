@@ -10,7 +10,6 @@ import itertools
 import json
 import os
 import select
-import shutil
 import socket
 import struct
 import sys
@@ -21,6 +20,7 @@ import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
+import host_pin
 import preview
 from lan import ROOT, resolve, summarize
 from process_tree import run
@@ -36,10 +36,7 @@ def write(path, value):
 @contextmanager
 def peer(args, out, temp):
     if args.host:
-        key = args.host.rstrip(".").lower() + "\n" + str(args.port)
-        rel = Path("PerchDesk/trusted-hosts") / hashlib.sha256(key.encode()).hexdigest()
-        (Path(temp) / rel).parent.mkdir(parents=True)
-        shutil.copyfile(Path(os.environ["LOCALAPPDATA"]) / rel, Path(temp) / rel)
+        host_pin.stage(temp, args.host, args.port)
         username, password = args.account.read_text(encoding="utf-8-sig").splitlines()[:2]
         yield args.host, args.port, username, password, None
         return
@@ -304,7 +301,13 @@ def main():
     ap.add_argument("--language", choices=["zh-CN", "en"], default="zh-CN")
     ap.add_argument("--theme", choices=["light", "dark", "system"], default="system")
     ap.add_argument("--no-nvdec", action="store_true")
+    ap.add_argument(
+        "--discovery-ip",
+        type=host_pin.discovery_ip,
+        help="previously verified .local LAN candidate",
+    )
     args = ap.parse_args()
+    host_pin.check_hint(ap, args.host, args.discovery_ip)
     if args.build == "package" and (not args.exe or args.host or args.account):
         ap.error("--build package requires --exe and the silent loopback peer")
     if args.monitors and (
@@ -416,7 +419,7 @@ def main():
             argv.extend(["--codec", initial_codec, "--native-gpu", "0" if args.no_nvdec else "1"])
         if args.host:
             try:
-                argv.extend(["--discovery-ip", resolve(host)])
+                argv.extend(["--discovery-ip", args.discovery_ip or resolve(host)])
             except OSError:
                 pass
         env = dict(
@@ -525,6 +528,7 @@ def main():
         mode=args.mode,
         seconds=args.seconds,
         source="LAN" if args.host else "loopback",
+        discovery_hint_provided=args.discovery_ip is not None,
         requested_size=args.size if hp else None,
         hevc_vui=state.get("hevc_vui") if state else None,
         requested_motion_hz=args.hz if not hp and not args.host else None,

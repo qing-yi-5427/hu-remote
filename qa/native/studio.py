@@ -4,10 +4,10 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import tempfile
 from pathlib import Path
 
+import host_pin
 from lan import ROOT, resolve, summarize
 from process_tree import run
 
@@ -39,7 +39,13 @@ def main():
     parser.add_argument("--account-form", action="store_true")
     parser.add_argument("--form-end", action="store_true")
     parser.add_argument("--exe", type=Path, default=ROOT / "target/release/hu-remote.exe")
+    parser.add_argument(
+        "--discovery-ip",
+        type=host_pin.discovery_ip,
+        help="previously verified .local LAN candidate",
+    )
     args = parser.parse_args()
+    host_pin.check_hint(parser, args.host, args.discovery_ip)
     if not 2 <= args.seconds <= 86400:
         parser.error("duration outside limits")
     out = args.output.resolve()
@@ -47,6 +53,8 @@ def main():
     exe = args.exe.resolve(strict=True)
     form = args.mode == "form"
     hp = args.mode in ("h264", "hevc", "auto")
+    if form and args.discovery_ip:
+        parser.error("--discovery-ip requires a live session")
     if args.keep_awake and not (hp or args.mode == "virtual"):
         parser.error("--keep-awake requires a virtual display session")
     argv = [
@@ -74,21 +82,9 @@ def main():
         else:
             if args.account is None or not args.host:
                 parser.error("live sessions need --host and --account")
-            key = args.host.rstrip(".").lower() + "\n" + str(args.port)
-            rel = Path("PerchDesk/trusted-hosts") / hashlib.sha256(key.encode()).hexdigest()
-            (Path(temp) / rel).parent.mkdir(parents=True)
-            shutil.copyfile(Path(os.environ["LOCALAPPDATA"]) / rel, Path(temp) / rel)
+            host_pin.stage(temp, args.host, args.port)
             if args.keep_awake:
-                ssh_key = args.host.rstrip(".").lower() + "\n22"
-                trust = (
-                    Path("PerchDesk/trusted-ssh-hosts")
-                    / hashlib.sha256(ssh_key.encode()).hexdigest()
-                )
-                source = Path(os.environ["LOCALAPPDATA"]) / trust
-                if not source.is_file() or source.stat().st_size != 32:
-                    parser.error("--keep-awake requires an existing SSH host pin")
-                (Path(temp) / trust).parent.mkdir(parents=True)
-                shutil.copyfile(source, Path(temp) / trust)
+                host_pin.stage(temp, args.host, 22, ssh=True)
                 argv.extend(["--keep-awake", "1"])
             username, password = args.account.read_text(encoding="utf-8-sig").splitlines()[:2]
             cred = json.dumps({"username": username, "password": password}).encode()
@@ -105,7 +101,7 @@ def main():
                 "1",
             ]
             try:
-                argv.extend(["--discovery-ip", resolve(args.host)])
+                argv.extend(["--discovery-ip", args.discovery_ip or resolve(args.host)])
             except OSError:
                 pass  # Production .local resolver can still discover the ARD endpoint.
             if hp:
@@ -194,6 +190,7 @@ def main():
     info = {
         "mode": args.mode,
         "keep_awake": args.keep_awake,
+        "discovery_hint_provided": args.discovery_ip is not None,
         "process": child,
         "seconds": args.seconds,
         "density": args.density,
