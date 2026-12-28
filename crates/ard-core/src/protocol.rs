@@ -145,6 +145,10 @@ pub(crate) fn setup(
         let route = shared.advanced.route.as_ref();
         let hp = route.is_some_and(|r| r.hp());
         let encodings = apple_encodings(quality, shared.advanced.enabled, hp);
+        if shared.advanced.enabled {
+            shared.advanced.info.lock().unwrap().quality =
+                Some(if hp { FrameQuality::Adaptive } else { quality });
+        }
         send(writer, &viewer)?;
         let control = !shared.advanced.view_only.load(Ordering::Acquire)
             && !route.is_some_and(|r| r.needs_observe());
@@ -755,14 +759,13 @@ impl Protocol {
                     refresh |= self.resize(width, height, shared)?;
                 }
                 1102 if shared.native => {
-                    let (username, avatar_png) = crate::metadata::user(reader)?;
+                    let (username, avatar) = crate::metadata::user(reader)?;
                     if shared.advanced.enabled
                         && reader.tunnel.is_some()
                         && shared.advanced.exchange_allowed()
                     {
                         let mut info = shared.advanced.info.lock().unwrap();
-                        info.username = username;
-                        info.avatar_png = avatar_png;
+                        info.set_user(username, avatar);
                     }
                 }
                 1103 if shared.native => {
@@ -825,6 +828,9 @@ impl Protocol {
             outbound.tunnel = Some(Tunnel::new(&key, *iv));
             reader.tunnel = Some(Tunnel::new(&key, *iv));
             drop(outbound);
+            if shared.advanced.enabled {
+                shared.advanced.info.lock().unwrap().encrypted = true;
+            }
             if let Some(route) = &shared.advanced.route {
                 route.encrypted();
                 // A request during setup can cause both virtual reports to

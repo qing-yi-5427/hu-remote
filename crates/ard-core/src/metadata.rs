@@ -21,6 +21,14 @@ pub struct RemoteInfo {
     /// At most 32 KiB, signature checked. Bound dimensions and decoded
     /// pixel buffers separately at the platform's image decoder.
     pub avatar_png: Option<Arc<[u8]>>,
+    /// Some older senders use a square 32-bit bitmap instead of a PNG.
+    /// The two source representations never coexist for the same user.
+    pub avatar_raw: Option<Arc<[u8]>>,
+    /// ARD desktop encoding preference sent during setup, independent of
+    /// the negotiated high-performance codec.
+    pub quality: Option<crate::FrameQuality>,
+    /// True only once both directions have switched to the ARD tunnel.
+    pub encrypted: bool,
     pub device_version: Option<u16>,
     pub input: Option<InputSource>,
     pub cursor: Option<(u16, u16)>,
@@ -31,6 +39,22 @@ pub struct InputSource {
     pub sources: u16,
     pub flags: u32,
     pub name: String,
+}
+
+impl RemoteInfo {
+    pub(crate) fn set_user(&mut self, name: String, avatar: Option<Arc<[u8]>>) {
+        self.username = name;
+        (self.avatar_png, self.avatar_raw) = match avatar {
+            Some(data) if data.starts_with(b"\x89PNG\r\n\x1a\n") => (Some(data), None),
+            Some(data) if raw_avatar(&data) => (None, Some(data)),
+            _ => (None, None),
+        };
+    }
+}
+
+fn raw_avatar(data: &[u8]) -> bool {
+    let side = (data.len() / 4).isqrt();
+    side > 0 && side * side * 4 == data.len() && !data.starts_with(b"\x89PNG")
 }
 
 impl SessionControl {
@@ -68,7 +92,7 @@ pub(crate) fn user(reader: &mut impl Read) -> io::Result<(String, Option<Arc<[u8
             .read_to_end(&mut png)
             .is_ok()
         && png.len() <= AVATAR_PNG
-        && png.starts_with(b"\x89PNG\r\n\x1a\n")
+        && (png.starts_with(b"\x89PNG\r\n\x1a\n") || raw_avatar(&png))
     {
         Some(Arc::from(png))
     } else {
@@ -163,6 +187,31 @@ mod tests {
             user(&mut h.as_slice()).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+
+    #[test]
+    fn raw_avatar_only_accepts_square_pixels_and_replaces_other_formats() {
+        let mut info = RemoteInfo::default();
+        let mut packed = ZlibEncoder::new(Vec::new(), Compression::fast());
+        packed.write_all(&[1, 3, 5, 255].repeat(16)).unwrap();
+        let packed = packed.finish().unwrap();
+        let mut body = vec![0, 1, b'B'];
+        body.extend((packed.len() as u32).to_be_bytes());
+        body.extend([0; 4]);
+        body.extend(packed);
+        let (name, data) = user(&mut body.as_slice()).unwrap();
+        info.set_user(name, data);
+        assert!(info.avatar_png.is_none());
+        assert_eq!(info.avatar_raw.as_deref().unwrap().len(), 64);
+        info.set_user(
+            "next".into(),
+            Some(Arc::from(b"\x89PNG\r\n\x1a\n".as_slice())),
+        );
+        assert!(info.avatar_raw.is_none() && info.avatar_png.is_some());
+        for bytes in [vec![], vec![1; 15], vec![1; 20], b"\x89PNG".to_vec()] {
+            info.set_user("final".into(), Some(Arc::from(bytes)));
+            assert!(info.avatar_raw.is_none() && info.avatar_png.is_none());
+        }
     }
 
     #[test]
