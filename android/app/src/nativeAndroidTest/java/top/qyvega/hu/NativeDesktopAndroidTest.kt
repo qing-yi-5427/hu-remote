@@ -10,6 +10,7 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Before
@@ -125,6 +126,74 @@ class NativeDesktopAndroidTest {
             var connected = false
             onActivity { connected = it.dialogs.isEmpty() && it.hasWindowFocus() && it.session?.ready == true }
             connected
+        }
+    }
+
+    private fun MainActivity.option(label: String): View? {
+        val root = dialogs.last { it.isShowing }.window?.decorView ?: return null
+        val matches = arrayListOf<View>()
+        root.findViewsWithText(matches, label, View.FIND_VIEWS_WITH_TEXT)
+        var option = matches.singleOrNull() ?: return null
+        while (!option.isClickable) option = option.parent as? View ?: return null
+        return option
+    }
+
+    private fun MainActivity.displayOptions(single: Boolean = false) {
+        checkNotNull(session).showTools()
+        val views = arrayListOf<View>()
+        val more = t("更多")
+        root.findViewsWithText(views, more, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+        assertTrue(views.single { it.isShown && it.contentDescription == more }.performClick())
+        val button = option(t("切换显示器"))
+        if (single) {
+            assertNull(button)
+            dialogs.last { it.isShowing }.dismiss()
+        } else {
+            assertTrue(checkNotNull(button).performClick())
+        }
+    }
+
+    @Test fun encryptedMonitorSelectionFollowsLayoutAndRejectsStaleRows() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("huStartupFixture") == "true")
+        useDesktop(peer.copy(port = 15919)) { surface ->
+            fun acknowledged(step: Int) = await("monitor selection step " + step) {
+                near(surface.rgb(.5f, .5f), 25 + 50 * step, 100, 230 - 45 * step)
+            }
+            fun menu(single: Boolean = false) {
+                await("focus after display menu") {
+                    var focused = false
+                    onActivity { focused = it.hasWindowFocus() && it.dialogs.isEmpty() }
+                    focused
+                }
+                onActivity { it.displayOptions(single) }
+            }
+
+            // Main is first on the wire and second in framebuffer order.
+            acknowledged(1)
+            menu()
+            onActivity { a ->
+                assertNotNull(a.option("2   ·   384 × 600"))
+                assertNotNull(a.option("3   ·   264 × 600"))
+                assertTrue(checkNotNull(a.option("1   ·   312 × 600")).performClick())
+            }
+            acknowledged(2) // selected physical peer follows renumbering
+            menu()
+            onActivity { a ->
+                // Keep this menu open while the old left display disappears.
+                checkNotNull(a.session).command("display", JSONObject().put("index", 2))
+            }
+            acknowledged(3)
+            onActivity { a ->
+                assertTrue(checkNotNull(a.option("1   ·   312 × 600")).performClick())
+            }
+            menu()
+            onActivity { a ->
+                assertNotNull(a.option("1   ·   560 × 600"))
+                assertNotNull(a.option("2   ·   400 × 600"))
+                assertTrue(checkNotNull(a.option(a.t("全部显示器"))).performClick())
+            }
+            acknowledged(4)
+            menu(single = true)
         }
     }
 

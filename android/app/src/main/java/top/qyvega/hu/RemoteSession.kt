@@ -536,11 +536,21 @@ internal class RemoteSession(
     }
 
     private fun displays() {
+        val owner=viewer
+        val offered=displays
+        fun select(index: Int) {
+            if (!ready || viewer !== owner) return
+            val item=offered.optJSONObject(maxOf(0,index)) ?: return
+            val request=JSONObject().put("index",index)
+            if (item.has("epoch")) request.put("epoch",item.getInt("epoch"))
+            if (index >= 0 && item.has("id")) request.put("id",item.getLong("id"))
+            command("display",request)
+        }
         panel(t("切换显示器")) {
-            option("mac",t("全部显示器")) { command("display",JSONObject().put("index",-1)) }
-            for (i in 0 until displays.length()) {
-                val v=displays.getJSONObject(i)
-                option("mac","${i+1}   ·   ${v.optInt("w")} × ${v.optInt("h")}") { command("display",JSONObject().put("index",i)) }
+            option("mac",t("全部显示器")) { select(-1) }
+            for (i in 0 until offered.length()) {
+                val v=offered.getJSONObject(i)
+                option("mac","${i+1}   ·   ${v.optInt("w")} × ${v.optInt("h")}") { select(i) }
             }
         }
     }

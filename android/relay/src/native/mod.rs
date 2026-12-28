@@ -226,7 +226,7 @@ impl Route {
             AdvancedOptions {
                 view_only: options.read_only || options.auth == "observe",
                 resume_as_viewer: options.observing,
-                prefer_main: false,
+                prefer_main: true,
                 virtual_size: options.virtual_size,
                 video,
                 ..Default::default()
@@ -384,9 +384,18 @@ fn pump(
         };
         match event {
             Event::Studio(StudioEvent::Displays { displays, selected }) => {
-                let data: Vec<_> = displays.iter().map(|display|
-                    serde_json::json!({ "id":display.id, "w":display.width, "h":display.height })
-                ).collect();
+                // Preserve the Android menu limit. The shared display model
+                // orders entries and selects the unique main display.
+                let data: Vec<_> = displays
+                    .iter()
+                    .take(32)
+                    .map(|display| {
+                        serde_json::json!({
+                            "id":display.id, "w":display.width, "h":display.height,
+                            "main":display.main, "epoch":epoch,
+                        })
+                    })
+                    .collect();
                 let json = serde_json::to_string(&data).map_err(|_| ())?;
                 notify(
                     env,

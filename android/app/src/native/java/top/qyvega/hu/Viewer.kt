@@ -367,8 +367,16 @@ internal class Viewer(
         if (!current) return
         when (name) {
             "display" -> {
+                // Keep the id that the user saw. If a display was unplugged
+                // while the menu was open, never target its index replacement.
+                if (data.optInt("epoch", epoch) != epoch) return
                 val index = data.optInt("index", -2)
-                val id = if (index == -1) -1L else displays.optJSONObject(index)?.optLong("id") ?: return
+                val id = when {
+                    index == -1 -> -1L
+                    index !in 0 until 32 -> return
+                    data.has("id") -> data.optLong("id", -2L).takeIf { it >= 0L } ?: return
+                    else -> displays.optJSONObject(index)?.optLong("id") ?: return
+                }
                 SessionNative.selectDisplay(handle, epoch, id)
             }
             "observe" -> {

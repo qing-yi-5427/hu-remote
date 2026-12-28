@@ -17,9 +17,11 @@ from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 if __package__:
+    from . import display_fixture as displays
     from . import mac_fixture as mac
     from .tablet import Tablet
 else:
+    import display_fixture as displays
     import mac_fixture as mac
     from tablet import Tablet
 
@@ -110,6 +112,57 @@ class Silent(mac.Session):
         }
 
 
+class Monitors(mac.Session):
+    """The client advances each step by selecting a real menu row.
+
+    A full-screen color code marks each acknowledged state. An unexpected
+    selection fails the test even if the Android menu looked correct.
+    """
+
+    sequence = (31, 50, 150, 142, 242, None)
+
+    def __init__(self, peer, key):
+        super().__init__(peer, key, lambda: None)
+        self.selections = []
+
+    def frame(self):
+        mac.check(not self.stats["virtual"], "unexpected-virtual")
+        self.send(displays.layout() + displays.legacy())
+        self.paint(0)
+
+    def paint(self, index):
+        color = (25 + 50 * index, 100, 230 - 45 * index)
+        self.send(mac.update(mac.raw(0, 0, *mac.SIZE, color, self.pixel_format)))
+
+    def dispatch(self, message):
+        if message[0] != 13:
+            return
+        selected = displays.selected(message)
+        index = len(self.selections)
+        mac.check(index < len(self.sequence) and selected == self.sequence[index], "stale-display")
+        self.selections.append(selected)
+        if index == 0:
+            self.paint(1)
+        elif index == 1:
+            self.send(displays.layout(1, current=50, standalone=True))
+        elif index == 2:
+            self.paint(2)
+        elif index == 3:
+            self.send(displays.layout(2, current=142) + displays.legacy())
+        elif index == 4:
+            self.paint(3)
+        else:
+            self.send(displays.layout(3))
+            self.paint(4)
+
+    def record(self, _gap):
+        return {
+            "encrypted": self.stats["encrypted"],
+            "error": "error" in self.stats,
+            "selections": self.selections,
+        }
+
+
 def failures(samples):
     problems = []
     for case in CASES.values():
@@ -139,23 +192,33 @@ def failures(samples):
                 deadline = 5000 if case in CONSOLE else 10000
                 if not deadline - 100 <= row["durationMs"] < deadline + 4000:
                     problems.append(case + "/timeout")
+    if "monitors" in samples:
+        rows = samples["monitors"]
+        if (
+            len(rows) != 1
+            or rows[0]["error"]
+            or not rows[0]["encrypted"]
+            or rows[0]["selections"] != list(Monitors.sequence)
+        ):
+            problems.append("monitors/selection")
     return problems
 
 
 @contextmanager
 def fixture(tablet, report=None):
-    """One serial server for the six JUnit cases. No reusable trust material."""
+    """One serial server for HP startup and monitor selection. No reusable trust material."""
     if not tablet.native:
         raise ValueError("These cases require the isolated native emulator APK")
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    samples = {case: [] for case in CASES.values()}
+    routes = {**CASES, 15919: "monitors"}
+    samples = {case: [] for case in routes.values()}
     finished = {}
     stopped = threading.Event()
     active = []  # at most one client, shutdown interrupts a stalled login
     lock = threading.Lock()
     with ExitStack() as stack:
         selector = stack.enter_context(selectors.DefaultSelector())
-        for guest, case in CASES.items():
+        for guest, case in routes.items():
             sock = stack.enter_context(socket.socket())
             sock.bind(("127.0.0.1", 0))
             sock.listen(2)
@@ -175,7 +238,7 @@ def fixture(tablet, report=None):
                             now = time.monotonic()
                             gap = round((now - finished[case]) * 1000) if case in finished else None
                             peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                            session = Silent(peer, key, case)
+                            session = Monitors(peer, key) if case == "monitors" else Silent(peer, key, case)
                             session.run()
                             samples[case].append(session.record(gap))
                             finished[case] = time.monotonic()
@@ -222,8 +285,19 @@ def main():
     tablet = Tablet(args.disposable_emulator, native=True)
     with fixture(tablet, args.report):
         tablet.test(
-            ["-e", "huStartupFixture", "true", "-e", "class", "top.qyvega.hu.NativeStartupAndroidTest"],
-            len(CASES),
+            [
+                "-e",
+                "huStartupFixture",
+                "true",
+                "-e",
+                "huMacFixture",
+                "true",
+                "-e",
+                "class",
+                ("top.qyvega.hu.NativeStartupAndroidTest,"
+                "top.qyvega.hu.NativeDesktopAndroidTest#encryptedMonitorSelectionFollowsLayoutAndRejectsStaleRows"),
+            ],
+            len(CASES) + 1,
             timeout=120,
         )
 

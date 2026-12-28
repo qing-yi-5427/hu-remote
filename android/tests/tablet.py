@@ -691,7 +691,7 @@ class Tablet:
                     if full:
                         # RawSurfaceAndroidTest uses @SdkSuppress(minSdkVersion = 34).
                         if self.native:
-                            expected = 42
+                            expected = 43
                         else:
                             expected = 30 if int(self.run("shell", "getprop", "ro.build.version.sdk")) >= 34 else 26
                     self.test(args, expected, max(240, (32 + 7 * (log.windows - 1)) * cycles + 15))

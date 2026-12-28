@@ -225,7 +225,7 @@ class MediaTest(unittest.TestCase):
             app.test = Mock()
             app.run = Mock(return_value=json.dumps(dict(runNumber=2, cycle=1)))
             app.media(Mock(windows=1, processes=None, size=None), 1, full=True)
-            self.assertEqual(app.test.call_args.args[1], 42)
+            self.assertEqual(app.test.call_args.args[1], 43)
             self.assertIn("huStartupFixture", app.test.call_args.args[0])
 
     def test_udp_counter_uses_exact_header_and_unsigned_integer(self):
