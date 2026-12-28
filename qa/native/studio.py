@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 import host_pin
+import preview
 from lan import ROOT, resolve, summarize
 from process_tree import run
 
@@ -128,6 +129,7 @@ def main():
         def returned_to_manual(events, _elapsed):
             return not form and any(name == "MANUAL" for name, _ in events)
 
+        probe = preview.probe(exe, env)
         child, rows = run(
             argv, env, cred, args.seconds + 22, out / "process.log", returned_to_manual
         )
@@ -189,6 +191,7 @@ def main():
         errors.append("WebView runtime module present")
     info = {
         "mode": args.mode,
+        "probe": probe,
         "keep_awake": args.keep_awake,
         "discovery_hint_provided": args.discovery_ip is not None,
         "process": child,

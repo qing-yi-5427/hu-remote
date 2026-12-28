@@ -1,6 +1,6 @@
 import unittest
 
-from soak import audio_windows, changes, windows
+from soak import arrival_analysis, audio_windows, changes, windows
 
 
 class Soak(unittest.TestCase):
@@ -28,6 +28,40 @@ class Soak(unittest.TestCase):
             changes(data, "audio", ["underflows"]),
             [{"t_ms": 2, "underflows": 2}, {"t_ms": 4, "underflows": 0}],
         )
+
+    def test_arrival_intersection_keeps_the_latest_sample_of_each_generation(self):
+        def sample(gen, count, arrival, notice, both):
+            return {
+                "video": {
+                    "gen": gen,
+                    "commits": count + 1,
+                    "arrival_timing": {
+                        "observations": count,
+                        "arrival_reversals": 0,
+                        "first_packet_gaps_over_50_ms": arrival,
+                        "notice_gaps_over_50_ms": notice,
+                        "both_over_50_ms": both,
+                        "first_packet_to_notice_us": {"p95_upper": 5400},
+                    },
+                }
+            }
+
+        first = sample(1, 20, 3, 2, 2)
+        last = sample(1, 30, 4, 5, 3)
+        reset = sample(2, 4, 0, 0, 0)
+        result, issues = arrival_analysis([{}, first, last, reset])
+        self.assertFalse(issues)
+        one, two = result
+        self.assertEqual(
+            [one[k] for k in ("both_over_50_ms", "arrival_only", "notice_only", "neither")],
+            [3, 1, 2, 23],
+        )
+        self.assertEqual(one["fraction_of_long_notices_with_long_arrival"], 0.6)
+        self.assertIsNone(two["fraction_of_long_notices_with_long_arrival"])
+        self.assertTrue(arrival_analysis([last, first])[1])
+        self.assertTrue(arrival_analysis([sample(1, 5, 3, 3, 1)])[1])
+        self.assertTrue(arrival_analysis([sample(1, 5, 0, 1, 1)])[1])
+        self.assertEqual(arrival_analysis([{"video": {"gen": 1}}]), ([], []))
 
     def test_audio_bins_separate_missing_correlations_and_exclude_cleanup(self):
         frames = [

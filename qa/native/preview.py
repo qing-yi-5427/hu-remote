@@ -12,6 +12,34 @@ EXE = "hu-remote.exe"
 DLL = "hu-avcodec-aac.dll"
 
 
+def probe(exe, env):
+    """Record requested QA switches, never dump other environment values."""
+    sibling = exe.with_name(DLL)
+    codec = None
+    if sibling.is_file():
+        with sibling.open("rb") as f:
+            codec = hashlib.file_digest(f, "sha256").hexdigest()
+    settings = {}
+    for name in (
+        "AUDIO_TIMING",
+        "AUDIO_WATER",
+        "AUDIO_DRIFT",
+        "AUDIO_PREPARE",
+        "AUDIO_MMCSS",
+        "AUDIO_DEFER",
+        "VIDEO_CATCH_UP",
+        "FORCE_SDR",
+    ):
+        value = env.get("HU_QA_" + name)
+        if value is not None:
+            settings[name] = value if value in ("0", "1") else "other"
+    return {
+        "adjacent_decoder_sha256": codec,
+        "qa_environment": settings,
+        "disable_nvdec_set": "HU_REMOTE_DISABLE_NVDEC" in env,
+    }
+
+
 def identity(exe: Path) -> dict:
     directory = exe.parent
     info = json.loads((directory / "build-info.json").read_bytes())

@@ -50,6 +50,27 @@ class PreviewTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 preview.identity(self.exe)
 
+    def test_qa_run_records_only_switches_and_module_checksum(self):
+        opts = preview.probe(
+            self.exe,
+            {
+                "HU_QA_AUDIO_WATER": "1",
+                "HU_QA_VIDEO_CATCH_UP": "0",
+                "HU_QA_FORCE_SDR": "unexpected value",
+                "HU_QA_NATIVE_OUTPUT": "private",
+                "HU_REMOTE_DISABLE_NVDEC": "hidden",
+                "HOME": "private",
+            },
+        )
+        self.assertEqual(
+            opts["qa_environment"],
+            {"AUDIO_WATER": "1", "VIDEO_CATCH_UP": "0", "FORCE_SDR": "other"},
+        )
+        self.assertEqual(opts["adjacent_decoder_sha256"], self.meta["files"][preview.DLL]["sha256"])
+        self.assertTrue(opts["disable_nvdec_set"])
+        self.assertNotIn("private", str(opts))
+        self.assertNotIn("hidden", str(opts))
+
     def test_transient_probe_is_recorded_and_never_implies_a_full_sample(self):
         summary, errors = preview.observations([{}, self.row, self.row], self.root, hp=True)
         self.assertFalse(errors)

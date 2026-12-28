@@ -46,7 +46,7 @@ AUDIO = (
     "concealed",
     "unavailable",
 )
-VIDEO = ("late", "superseded", "retired")
+VIDEO = ("late", "superseded", "retired", "catch_ups")
 NETWORK = ("malformed", "assembly_malformed", "skipped", "discarded", "audio_late", "audio_lost")
 
 
@@ -149,6 +149,51 @@ def audio_windows(samples, seconds):
     return buckets
 
 
+def arrival_analysis(frames):
+    """Count matched long gaps without merging across decoder generations."""
+    totals = {}
+    prior = {}
+    issues = []
+    for frame in frames:
+        video = frame.get("video") or {}
+        sample = video.get("arrival_timing")
+        if sample is None:
+            continue
+        gen = video["gen"]
+        count = sample["observations"]
+        n = max(0, count - 1)
+        before = sample["first_packet_gaps_over_50_ms"]
+        after = sample["notice_gaps_over_50_ms"]
+        both = sample["both_over_50_ms"]
+        reversed_arrivals = sample["arrival_reversals"]
+        counters = count, before, after, both, reversed_arrivals
+        if (
+            any(type(i) is not int or i < 0 for i in counters)
+            or both > min(before, after)
+            or before + after - both > n
+            or before + reversed_arrivals > n
+            or count > video["commits"]
+            or any(old > current for old, current in zip(prior.get(gen, ()), counters))
+        ):
+            if "inconsistent arrival counters" not in issues:
+                issues.append("inconsistent arrival counters")
+            continue
+        prior[gen] = counters
+        totals[gen] = {
+            "generation": gen,
+            "observations": count,
+            "commits_at_sample": video["commits"],
+            "arrival_reversals": reversed_arrivals,
+            "both_over_50_ms": both,
+            "arrival_only": before - both,
+            "notice_only": after - both,
+            "neither": n - (before + after - both),
+            "fraction_of_long_notices_with_long_arrival": round(both / after, 6) if after else None,
+            "first_packet_to_notice_us": sample["first_packet_to_notice_us"],
+        }
+    return list(totals.values()), issues
+
+
 def summarize(path):
     data, window, samples = (
         json.loads((path / name).read_bytes())
@@ -189,7 +234,11 @@ def summarize(path):
         for s in frames
         if s.get("audio", {}).get("skew_us") is not None
     ]
+    arrivals, problems = arrival_analysis(frames)
+    errors.extend(problems)
     return {
+        **({"arrival_analysis": arrivals} if arrivals else {}),
+        **({"probe": data["probe"]} if "probe" in data else {}),
         "sha256": data["sha256"],
         "codec": data["mode"],
         "density": data["density"],
