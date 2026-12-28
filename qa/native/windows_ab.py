@@ -107,10 +107,7 @@ def peer(args, out, temp):
             if self.preselected:
                 # No Session Select, so the client must observe until it
                 # receives an encrypted virtual DisplayInfo2 on this route.
-                check(not self.stats.get("virtualRequest"), "virtual-before-tunnel")
-                message = client_message(self.read)
-                check(message[0] == 29, "missing-encrypted-virtual-request")
-                self.stats.update(virtualRequest=True, virtual=True, encryptedVirtual=1)
+                check(self.stats.get("encryptedVirtual") == 1, "missing-encrypted-virtual-request")
 
         def frame(self):
             if not self.preselected:
