@@ -323,11 +323,8 @@ fn upload_header(id: u32, folder: &str, name: &str, len: u64, seconds: u64) -> V
     bytes
 }
 
-struct Upload {
-    data: Vec<u8>,
-    pos: usize,
-    finished: bool,
-}
+mod upload;
+use upload::Upload;
 
 #[derive(Default)]
 struct Download {
@@ -344,8 +341,16 @@ enum Direction {
     Download(Download),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Sent {
+    Nothing,
+    Request,
+    UploadComplete,
+}
+
 pub(crate) struct Job {
     pub id: u32,
+    sent: Sent,
     name: String,
     first: Option<Vec<u8>>,
     deadline: Instant,
@@ -371,28 +376,59 @@ impl Job {
         data: Vec<u8>,
         seconds: u64,
     ) -> Result<Self, Error> {
+        Self::new_upload(name, folder, Upload::memory(data), seconds)
+    }
+
+    pub fn upload_reader(
+        name: String,
+        folder: String,
+        size: u64,
+        seconds: u64,
+        reader: impl io::Read + Send + 'static,
+    ) -> Result<Self, Error> {
+        if size > MAX_FILE as u64 {
+            return Err(Error::Input(BAD_FILE));
+        }
+        Self::new_upload(
+            name,
+            folder,
+            Upload::reader(size as usize, Box::new(reader)),
+            seconds,
+        )
+    }
+
+    pub fn activate(&mut self, wake: impl Fn() + Send + 'static) -> io::Result<()> {
+        if let Direction::Upload(up) = &mut self.direction {
+            up.activate(self.id, wake)?;
+        }
+        Ok(())
+    }
+
+    fn new_upload(
+        name: String,
+        folder: String,
+        source: Upload,
+        seconds: u64,
+    ) -> Result<Self, Error> {
         leaf(&name).map_err(Error::Input)?;
         check_path(&folder)?;
-        if data.len() > MAX_FILE {
+        if source.size() > MAX_FILE {
             return Err(Error::Input(BAD_FILE));
         }
         let id = id()?;
         Ok(Self {
             id,
+            sent: Sent::Nothing,
             first: Some(upload_header(
                 id,
                 &folder,
                 &name,
-                data.len() as u64,
+                source.size() as u64,
                 seconds,
             )),
             name,
             deadline: Instant::now() + TIMEOUT,
-            direction: Direction::Upload(Upload {
-                data,
-                pos: 0,
-                finished: false,
-            }),
+            direction: Direction::Upload(source),
         })
     }
 
@@ -404,11 +440,26 @@ impl Job {
         let id = id()?;
         Ok(Self {
             id,
+            sent: Sent::Nothing,
             name,
             first: Some(begin(id, &path, false)),
             deadline: Instant::now() + TIMEOUT,
             direction: Direction::Download(Download::default()),
         })
+    }
+
+    // Only a successful writer owns these transitions. Preparing or
+    // dequeuing a record does not make an early acknowledgement valid.
+    pub fn did_send(&mut self) {
+        self.sent = if matches!(&self.direction,Direction::Upload(up) if up.finished()) {
+            Sent::UploadComplete
+        } else {
+            Sent::Request
+        };
+    }
+
+    pub fn remote_cancel(&self) -> Option<Vec<u8>> {
+        (self.sent != Sent::Nothing).then(|| self.cancel())
     }
 
     pub fn cancel(&self) -> Vec<u8> {
@@ -425,27 +476,12 @@ impl Job {
             self.deadline = now + TIMEOUT;
             return Step::Send(header, None);
         }
-        if let Direction::Upload(up) = &mut self.direction
-            && !up.finished
-        {
-            self.deadline = now + TIMEOUT;
-            if up.pos == up.data.len() {
-                up.finished = true;
-                up.data = Vec::new();
-                return Step::Send(message(104, self.id, 0), None);
+        if let Direction::Upload(up) = &mut self.direction {
+            let step = up.next(self.id, self.deadline - now);
+            if matches!(step, Step::Send(..)) {
+                self.deadline = now + TIMEOUT;
             }
-            let n = (up.data.len() - up.pos).min(32768);
-            let mut packet = message(102, self.id, 4 + n);
-            packet[14..18].copy_from_slice(&(n as u32).to_be_bytes());
-            packet[18..].copy_from_slice(&up.data[up.pos..up.pos + n]);
-            up.pos += n;
-            return Step::Send(
-                packet,
-                Some(StudioEvent::TransferProgress {
-                    done: up.pos as u64,
-                    total: up.data.len() as u64,
-                }),
-            );
+            return step;
         }
         Step::Wait(self.deadline - now)
     }
@@ -459,11 +495,14 @@ impl Job {
         if record.u32().map_err(|_| MALFORMED)? != self.id {
             return Ok(None);
         }
+        if self.sent == Sent::Nothing {
+            return Ok(None);
+        }
         if version != 1 || self.first.is_some() {
             return Err(MALFORMED);
         }
         match &mut self.direction {
-            Direction::Upload(up) => {
+            Direction::Upload(_) => {
                 if command != 200 {
                     return Ok(None);
                 }
@@ -471,7 +510,7 @@ impl Job {
                 if status != 0 {
                     return Err("Mac 没有保存文件。");
                 }
-                if !up.finished {
+                if self.sent != Sent::UploadComplete {
                     return Err("Mac 提前结束了上传。");
                 }
                 let len = if record.is_empty() {
@@ -720,6 +759,7 @@ mod tests {
                     .unwrap();
                     let mut hash = Sha256::new();
                     while let Step::Send(mut bytes, _) = job.next(Instant::now()) {
+                        job.did_send();
                         let mut at = 0;
                         while at < bytes.len() {
                             bytes[at + 10..at + 14].copy_from_slice(&ID.to_be_bytes());
@@ -836,12 +876,24 @@ mod tests {
         );
         let mut job = Job::upload("x".into(), "/".into(), vec![0; 16], 1).unwrap();
         assert!(matches!(job.next(Instant::now()), Step::Send(..)));
+        assert!(job.remote_cancel().is_none());
+        job.did_send();
         let other = message(200, job.id.wrapping_add(1), 4);
         assert!(matches!(job.receive(&other[6..]), Ok(None)));
         let own = message(200, job.id, 4);
         assert!(job.receive(&own[6..]).is_err());
         assert!(matches!(job.next(Instant::now() + TIMEOUT), Step::Fail(_)));
         assert_eq!(job.cancel(), message(5, job.id, 0));
+        assert!(matches!(job.next(Instant::now()), Step::Send(..)));
+        job.did_send();
+        assert!(matches!(job.next(Instant::now()), Step::Send(..)));
+        // The 104 packet exists, but hasn't been sent yet.
+        assert!(job.receive(&own[6..]).is_err());
+        job.did_send();
+        assert!(matches!(
+            job.receive(&own[6..]),
+            Ok(Some(StudioEvent::Uploaded(_)))
+        ));
     }
 
     #[test]

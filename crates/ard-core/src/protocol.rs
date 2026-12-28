@@ -268,6 +268,7 @@ impl Input {
                         | Self::ClipboardSync { .. }
                         | Self::Refresh
                         | Self::ViewportChanged
+                        | Self::FileChunk(..)
                         | Self::CancelTransfer(_)
                         | Self::TimeoutTransfer(..)
                         | Self::TimeoutImage
@@ -477,10 +478,16 @@ impl Input {
                 send(writer, &data)?;
             }
             Self::FileChunk(id, bytes, progress) => {
-                let job = shared.advanced.transfer.lock().unwrap();
-                if job.as_ref().is_some_and(|job| job.id == id) {
+                // The HP gate can close between dequeue and write. Silently
+                // dropping a queued slice would leave an incomplete transfer.
+                if shared.advanced.writable().is_err() {
+                    return Self::CancelTransfer(id).send(writer, shared, state);
+                }
+                let mut active = shared.advanced.transfer.lock().unwrap();
+                if let Some(job) = active.as_mut().filter(|job| job.id == id) {
                     send(writer, &bytes)?;
-                    drop(job);
+                    job.did_send();
+                    drop(active);
                     if let Some(progress) = progress {
                         shared.send_event(Event::Studio(*progress));
                     }
@@ -491,10 +498,12 @@ impl Input {
                 if let Some(job) = active.as_ref()
                     && job.id == id
                 {
-                    let message = job.cancel();
+                    let message = job.remote_cancel();
                     *active = None;
                     drop(active);
-                    send(writer, &message)?;
+                    if let Some(message) = message {
+                        send(writer, &message)?;
+                    }
                     let reason = match self {
                         Self::TimeoutTransfer(_, reason) => reason,
                         _ => "传输已取消。",

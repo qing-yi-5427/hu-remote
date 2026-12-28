@@ -102,6 +102,12 @@ impl Drop for ControlLifetime {
 }
 
 impl SessionControl {
+    /// The connected TCP peer, not a host identity. With an SSH tunnel
+    /// this is the local forwarding endpoint, not the remote Mac.
+    pub fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.shared.socket.peer_addr()
+    }
+
     /// Transport counters since the TCP connection opened.
     pub fn stats(&self) -> SessionStats {
         SessionStats {
@@ -313,6 +319,25 @@ impl SessionControl {
         self.shared.start_transfer(
             30,
             crate::exchange::Job::upload(name, folder, data, modified_seconds)?,
+        )
+    }
+
+    /// Upload one bounded, privately owned reader. Only an admitted job
+    /// starts reading, on an independent worker with 4 x 32 KiB prefetch.
+    /// A short source, an extra byte or a read error cancels the file
+    /// before the completion record. Use finite readers that can reach EOF.
+    pub fn upload_reader(
+        &self,
+        name: String,
+        folder: String,
+        size: u64,
+        modified_seconds: u64,
+        reader: impl Read + Send + 'static,
+    ) -> Result<(), Error> {
+        self.shared.require_exchange()?;
+        self.shared.start_transfer(
+            30,
+            crate::exchange::Job::upload_reader(name, folder, size, modified_seconds, reader)?,
         )
     }
 
@@ -649,7 +674,11 @@ impl Shared {
         self.advanced.writable()
     }
 
-    fn start_transfer(&self, command: u8, request: crate::exchange::Job) -> Result<(), Error> {
+    fn start_transfer(
+        self: &Arc<Self>,
+        command: u8,
+        mut request: crate::exchange::Job,
+    ) -> Result<(), Error> {
         if ![command, 32, 34].iter().all(|&n| self.advanced.supports(n)) {
             return Err(Error::Input("这台 Mac 未提供所选的原生文件传输能力。"));
         }
@@ -664,6 +693,15 @@ impl Shared {
         if active.is_some() {
             return Err(Error::Input("请等当前文件传输完成。"));
         }
+        let session = Arc::downgrade(self);
+        request.activate(move || {
+            if let Some(shared) = session.upgrade() {
+                // Pair with the condition check in receive_input. The worker
+                // never holds the transfer lock while acquiring pending.
+                let _pending = shared.pending.lock().unwrap();
+                shared.ready.notify_one();
+            }
+        })?;
         *active = Some(request);
         self.ready.notify_one();
         Ok(())
@@ -688,7 +726,12 @@ impl Shared {
                 }
                 self.advanced.view_only.store(*enabled, Ordering::Release)
             }
-            Input::Refresh | Input::SelectDisplay(_) | Input::ClipboardSync { .. } => (),
+            // An active transfer can always be stopped. The writer only
+            // cancels the matching job id, even across a route transition.
+            Input::Refresh
+            | Input::SelectDisplay(_)
+            | Input::ClipboardSync { .. }
+            | Input::CancelTransfer(_) => (),
             _ => self.advanced.writable()?,
         }
         let motion = if let Input::Pointer {
@@ -790,6 +833,9 @@ impl Shared {
             if self.advanced.enabled {
                 let mut active = self.advanced.transfer.lock().unwrap();
                 if let Some(job) = active.as_mut() {
+                    if self.advanced.writable().is_err() {
+                        return Some(Input::CancelTransfer(job.id));
+                    }
                     use crate::exchange::Step;
                     match job.next(now) {
                         Step::Send(data, progress) => {
@@ -828,6 +874,9 @@ impl Shared {
             route.close();
         }
         let _ = self.socket.shutdown(Shutdown::Both);
+        // Drop the receiver even while SessionControl handles are alive.
+        // A producer blocked on back pressure must not outlive disconnect.
+        drop(self.advanced.transfer.lock().unwrap().take());
         self.events.close(match reason {
             Some(Error::RemoteEnded) => Event::RemoteEnded,
             other => Event::Disconnected(other.unwrap_or(Error::Closed).to_string()),
@@ -1562,6 +1611,197 @@ mod tests {
         assert!(control.magnify(0, 0, 1, 1.2).is_err());
         assert!(control.request_clipboard().is_err());
         assert!(rfb.shared.pending.lock().unwrap().queue.is_empty());
+    }
+
+    fn file_rfb(view_only: bool) -> (MemoryRfb, SessionControl) {
+        let mut rfb = MemoryRfb::new();
+        let mut bitmap = [0u8; 16];
+        for tag in [14, 30, 32, 34] {
+            bitmap[tag / 8] |= 0x80 >> (tag % 8);
+        }
+        Arc::get_mut(&mut rfb.shared).unwrap().advanced = AdvancedState::new(
+            Some(AdvancedOptions {
+                view_only,
+                ..Default::default()
+            }),
+            DisplayMode::Shared,
+            bitmap,
+            false,
+        );
+        let control = SessionControl {
+            shared: rfb.shared.clone(),
+            _lifetime: Arc::new(ControlLifetime(Arc::downgrade(&rfb.shared))),
+        };
+        (rfb, control)
+    }
+
+    #[test]
+    fn upload_reader_respects_admission_backpressure_and_drops_on_disconnect() {
+        struct Reads(mpsc::Sender<usize>);
+        impl Read for Reads {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.send(buf.len()).unwrap();
+                buf.fill(43);
+                Ok(buf.len())
+            }
+        }
+        let launch = |control: &SessionControl, size: u64| {
+            let (tx, rx) = mpsc::channel();
+            let result = control.upload_reader(
+                "private.bin".into(),
+                "/Users/fixture".into(),
+                size,
+                0,
+                Reads(tx),
+            );
+            (result, rx)
+        };
+        let max = crate::exchange::MAX_FILE as u64;
+        let (_observer, readonly) = file_rfb(true);
+        let (_ordinary, unsupported) = advanced_rfb(false);
+        let (rfb, control) = file_rfb(false);
+        for (c, n) in [(&readonly, max), (&unsupported, max), (&control, max + 1)] {
+            let (result, rx) = launch(c, n);
+            assert!(result.is_err());
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+        }
+        let (result, rx) = launch(&control, max);
+        result.unwrap();
+        let (other, unused) = launch(&control, max);
+        assert!(other.is_err());
+        assert!(matches!(
+            unused.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(control.set_view_only(true).is_err());
+        // Four queued chunks and exactly one in the producer. No wire
+        // packet is consumed in this test, so the producer now sleeps.
+        for _ in 0..5 {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), 32768);
+        }
+        control.disconnect();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(3)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(rfb.shared.advanced.transfer.lock().unwrap().is_none());
+        assert!(launch(&control, 42).0.is_err());
+    }
+
+    #[test]
+    fn upload_cancellation_before_write_is_local_and_never_affects_the_next_job() {
+        let (rfb, control) = file_rfb(false);
+        let mut geometry = rfb.shared.geometry().2;
+        let mut pointer = PointerState::default();
+        let next = || {
+            rfb.shared
+                .advanced
+                .transfer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .id
+        };
+        control
+            .upload_reader("x".into(), "/".into(), 1, 42, io::Cursor::new([42]))
+            .unwrap();
+        let old = next();
+        control.cancel_transfer().unwrap();
+        rfb.shared
+            .receive_input(&mut geometry)
+            .unwrap()
+            .send(&rfb.outbound, &rfb.shared, &mut pointer)
+            .unwrap();
+        assert!(rfb.shared.advanced.transfer.lock().unwrap().is_none());
+        assert!(rfb.outbound.lock().unwrap().inner.is_empty());
+        assert!(matches!(
+            rfb.events.try_recv(),
+            Ok(Event::Studio(crate::StudioEvent::TransferError(_)))
+        ));
+        control.download_file("/next.bin".into()).unwrap();
+        // A stale packet or cancel carrying an unrelated id cannot transmit.
+        let current = next();
+        let stale = if old == current { old ^ 1 } else { old };
+        for input in [
+            Input::CancelTransfer(stale),
+            Input::FileChunk(stale, vec![1], None),
+        ] {
+            input
+                .send(&rfb.outbound, &rfb.shared, &mut pointer)
+                .unwrap();
+        }
+        assert_eq!(next(), current);
+        assert!(rfb.outbound.lock().unwrap().inner.is_empty());
+        rfb.shared
+            .receive_input(&mut geometry)
+            .unwrap()
+            .send(&rfb.outbound, &rfb.shared, &mut pointer)
+            .unwrap();
+        let before = rfb.outbound.lock().unwrap().inner.len();
+        // Simulate a permission transition before cancellation.
+        rfb.shared.advanced.view_only.store(true, Ordering::Release);
+        control.cancel_transfer().unwrap();
+        rfb.shared
+            .receive_input(&mut geometry)
+            .unwrap()
+            .send(&rfb.outbound, &rfb.shared, &mut pointer)
+            .unwrap();
+        let output = rfb.outbound.lock().unwrap();
+        assert_eq!(
+            &output.inner[before..before + 10],
+            &[34, 0, 0, 0, 0, 8, 0, 1, 0, 5]
+        );
+        assert_eq!(&output.inner[before + 10..], &current.to_be_bytes());
+        assert!(rfb.shared.advanced.transfer.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn upload_chunk_dequeued_before_hp_gate_closes_sends_only_job_scoped_cancel() {
+        use crate::{
+            hp_control::VideoCodec,
+            video::{Route, VideoOptions},
+        };
+        let mut rfb = MemoryRfb::new();
+        let mut pointer = PointerState::default();
+        let mut job =
+            crate::exchange::Job::upload("file.bin".into(), "/".into(), vec![43; 65536], 0)
+                .unwrap();
+        let id = job.id;
+        let first = job.next(Instant::now());
+        let chunk = job.next(Instant::now());
+        let cancel = job.cancel();
+        *rfb.shared.advanced.transfer.lock().unwrap() = Some(job);
+        let send = |rfb: &MemoryRfb, step, p: &mut PointerState| {
+            let crate::exchange::Step::Send(bytes, _) = step else {
+                panic!("missing packet")
+            };
+            Input::FileChunk(id, bytes, None)
+                .send(&rfb.outbound, &rfb.shared, p)
+                .unwrap();
+        };
+        send(&rfb, first, &mut pointer);
+        assert!(!rfb.outbound.lock().unwrap().inner.is_empty());
+        rfb.outbound.lock().unwrap().inner.clear();
+        Arc::get_mut(&mut rfb.shared).unwrap().advanced.route = Some(
+            Route::new(
+                false,
+                Some(VideoOptions::new(VideoCodec::H264, Arc::new(|_| {}))),
+                None,
+            )
+            .unwrap(),
+        );
+        assert!(!rfb.shared.advanced.exchange_allowed());
+        send(&rfb, chunk, &mut pointer);
+        assert_eq!(rfb.outbound.lock().unwrap().inner, cancel);
+        assert!(rfb.shared.advanced.transfer.lock().unwrap().is_none());
+        assert!(matches!(
+            rfb.events.try_recv(),
+            Ok(Event::Studio(crate::StudioEvent::TransferError(_)))
+        ));
     }
 
     #[test]
