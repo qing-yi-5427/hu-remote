@@ -1255,6 +1255,9 @@ fn open_session(
         &mut writer.inner,
         &options.auth,
         options.identity.as_ref(),
+        advanced
+            .as_ref()
+            .and_then(|options| options.on_login_submitted),
     )?;
     let mut advanced = advanced;
     let mut display = display;

@@ -95,6 +95,7 @@ fn ard_rsa(
     username: &str,
     password: &str,
     identity: Option<&crate::identity::HostIdentity>,
+    submitted: Option<fn()>,
 ) -> Result<Zeroizing<[u8; 16]>, Error> {
     writer.write_all(&[33, 0, 0, 0, 10, 1, 0, b'R', b'S', b'A', b'1', 0, 0, 0, 0])?;
     let len = reader.u32()? as usize;
@@ -132,6 +133,9 @@ fn ard_rsa(
     blob.extend_from_slice(&(sealed_key.len() as u16).to_le_bytes());
     blob.extend_from_slice(&sealed_key);
     writer.write_all(&blob)?;
+    if let Some(sent) = submitted {
+        sent();
+    }
     let size = reader.u32()? as usize;
     if size > 8192 {
         return Err(invalid("Mac RSA 登录应答无效。").into());
@@ -174,6 +178,7 @@ fn changed_or_unavailable_login_identity_stops_before_credentials() {
             "fixture",
             "demo",
             Some(pin),
+            Some(|| panic!("identity refusal must precede login progress")),
         );
         assert!(matches!(result, Err(Error::Authentication(reason)) if reason == expected));
         assert_eq!(
@@ -303,6 +308,7 @@ pub(crate) fn handshake(
     writer: &mut impl Write,
     auth: &Authentication,
     identity: Option<&crate::identity::HostIdentity>,
+    mut submitted: Option<fn()>,
 ) -> Result<Handshake, Error> {
     let banner = reader.array::<12>()?;
     if !banner.starts_with(b"RFB 003.")
@@ -354,7 +360,14 @@ pub(crate) fn handshake(
     };
     let key = match auth {
         Authentication::MacAccount { username, password } if offered.contains(&33) => {
-            Some(ard_rsa(reader, writer, username, password, identity)?)
+            Some(ard_rsa(
+                reader,
+                writer,
+                username,
+                password,
+                identity,
+                submitted.take(),
+            )?)
         }
         Authentication::MacAccount { username, password } if offered.contains(&30) => {
             if identity.is_some() {
@@ -387,6 +400,9 @@ pub(crate) fn handshake(
             return Err(Error::Authentication("Mac 未启用 VNC 专用密码登录。"));
         }
     };
+    if let Some(sent) = submitted {
+        sent();
+    }
     if reader.u32()? != 0 {
         if matches!(auth, Authentication::Consent { .. }) {
             return Err(Error::Authentication("Mac 未批准这次屏幕共享请求。"));

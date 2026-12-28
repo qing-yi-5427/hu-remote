@@ -302,8 +302,11 @@ impl Studio {
             virtual_size: req.map(|r| (r.width, r.height, r.scale)),
             video,
             choose_display: self.selection.handler(&self.config, ctx),
+            on_login_submitted: self
+                .config
+                .report
+                .then_some(|| config::signal(true, "LOGIN")),
         });
-        self.config.signal("LOGIN");
         self.state = State::Idle;
         self.session_profile = Some(plan.profile.clone());
         self.last_request = req;
