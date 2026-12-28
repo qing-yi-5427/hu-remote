@@ -17,7 +17,10 @@ def signed(letter):
 class Signatures(TestCase):
     def test_single_verified_digest_only(self):
         self.assertEqual(signatures.signer(signed(b"F").stdout), b"f" * 64)
-        for invalid in (b"", signed(b"x").stdout, signed(b"3").stdout * 2,
+        v2 = signed(b"9").stdout.replace(b"Signer #1", b"V2 Signer:")
+        self.assertEqual(signatures.signer(v2), b"9" * 64)
+        self.assertEqual(signatures.signer(v2 + v2.replace(b"V2", b"V3")), b"9" * 64)
+        for invalid in (b"", v2 * 2, v2 + v2.replace(b"V2", b"V3").replace(b"9", b"a"), signed(b"x").stdout, signed(b"3").stdout * 2,
                         signed(b"4").stdout.replace(b"#1", b"#2")):
             with self.assertRaises(ValueError):
                 signatures.signer(invalid)

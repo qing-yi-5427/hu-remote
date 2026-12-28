@@ -11,10 +11,18 @@ from pathlib import Path
 def signer(output):
     # apksigner prints additional public fields and possibly build paths.
     # Never echo or save them. Only compare the verified certificate digest.
-    rows = re.findall(rb"(?m)^Signer #(\d+) certificate SHA-256 digest: ([0-9a-fA-F]{64})\r?$", output)
-    if len(rows) != 1 or rows[0][0] != b"1":
+    # Build Tools 37 labels this row "V2 Signer:" instead of "Signer #1".
+    rows = re.findall(
+        rb"(?m)^(Signer #\d+|V[1234](?:\.1)? Signer:) certificate SHA-256 digest: ([0-9a-fA-F]{64})\r?$",
+        output,
+    )
+    digests = {digest.lower() for _, digest in rows}
+    schemes = {scheme for scheme, _ in rows}
+    numbered = any(s.startswith(b"Signer #") for s in schemes)
+    if (len(digests) != 1 or len(schemes) != len(rows)
+            or (numbered and schemes != {b"Signer #1"})):
         raise ValueError("Expected a single verified QA signer")
-    return rows[0][1].lower()
+    return digests.pop()
 
 
 def apksigner(sdk):
