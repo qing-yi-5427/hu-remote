@@ -1,15 +1,17 @@
 """Drive only the resize state machine. No sockets, keys or codecs are opened."""
 
 import hashlib
+import json
 import struct
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if __package__:
-    from . import native_resize, resize_fixture as resize
+    from . import native_resize, resize_fixture as resize, resize_summary
 else:
     import native_resize
     import resize_fixture as resize
+    import resize_summary
 
 
 def request(size=resize.TARGET):
@@ -82,6 +84,27 @@ class ResizeFixtureTest(unittest.TestCase):
         self.assertEqual(peer.stats["finalFrames"], 10)
         return resize.result(peer.stats)
 
+    def test_redacted_run_rejects_silent_omissions_and_unknown_failure_text(self):
+        sample = dict(self.proceed(self.first()), viewportWidth=2160, viewportHeight=1440,
+                      arbitrary="private")
+        report = dict(sample=sample, complete=True, emulator=True, passed=True, failures=[])
+        def emit():
+            return resize_summary.row(json.dumps(report).encode(), 1)
+
+        self.assertNotIn("private", str(emit()))
+        sample.update(rejectedFeedback=1, rejectedAudioFeedback=1)
+        with self.assertRaises(ValueError):
+            emit()
+        report.update(failures=["feedback"], passed=False)
+        self.assertEqual(emit()["issues"], "feedback")
+        sample.update(rejectedPriorFeedback=2)
+        with self.assertRaises(ValueError):
+            emit()
+        sample.update(rejectedPriorFeedback=1)
+        report["failures"].append("private")
+        with self.assertRaises(ValueError):
+            emit()
+
     def test_pending_keyboard_unchanged_answer_and_retry(self):
         row = self.proceed(self.first())
         self.assertEqual(resize.failures(row), [])
@@ -134,6 +157,37 @@ class ResizeFixtureTest(unittest.TestCase):
         self.assertEqual((row["viewportWidth"], row["viewportHeight"]), (2160, 1440))
         with self.assertRaises(resize.hp.ProtocolError):
             peer.virtual_request(request((2160, 1440)))
+
+    def test_only_one_preanswer_poll_with_verified_packets_and_no_silent_drops(self):
+        peer = self.peer
+        peer._prior = (lambda payload: payload == b"sound", lambda payload: payload == b"picture")
+        peer.before_answer()  # The default never polls for the previous worker.
+        peer.link = Mock()
+        peer.link.feedback.return_value = [(0, b"sound"), (1, b"picture"), (0, b"picture")]
+        peer.stats["drainBeforeAnswer"] = True
+        peer.before_answer()
+        peer.link.feedback.assert_called_once_with()
+        row = resize.result(peer.stats)
+        self.assertEqual(row["queuedVideoFeedback"], 1)
+        self.assertEqual(row["queuedAudioFeedback"], 1)
+        self.assertEqual(row["rejectedBeforeAnswer"], 1)
+        self.assertEqual(row["rejectedFeedback"], 1)
+        self.assertEqual(row["videoFeedback"], 2)
+        self.assertEqual(row["audioFeedback"], 1)
+        self.assertIn("feedback", resize.failures(row))
+
+    def test_attribution_preserves_the_rejection_and_requires_the_same_channel(self):
+        peer = self.peer
+        peer._prior = (lambda payload: payload == b"audio", lambda payload: payload == b"video")
+        for channel, packet, before in ((0, b"audio", True), (1, b"video", False),
+                                        (1, b"audio", True), (0, b"unknown", True)):
+            peer.stats["rejectedFeedback"] += 1
+            peer.rejected_feedback(channel, packet, before)
+        row = resize.result(peer.stats)
+        self.assertEqual(row["rejectedPriorFeedback"], 2)
+        self.assertEqual(row["rejectedPriorBeforeMedia"], 1)
+        self.assertEqual(row["rejectedFeedback"], 4)
+        self.assertIn("feedback", resize.failures(row))
 
     def test_saved_original_introduction_before_extracting_display_info(self):
         # Same dimensions and ports as a byte comparison with fcec700.

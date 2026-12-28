@@ -40,6 +40,9 @@ def result(stats):
     keys = (
         "authenticated", "encrypted", "virtualRequest", "offers", "closed", "workerStopped",
         "workerStopTimeouts", "videoFeedback", "audioFeedback", "rejectedFeedback", "frames",
+        "rejectedBeforeRestartMedia", "rejectedAudioFeedback", "rejectedVideoFeedback",
+        "rejectedPriorFeedback", "rejectedPriorBeforeMedia", "drainBeforeAnswer",
+        "queuedAudioFeedback", "queuedVideoFeedback", "rejectedBeforeAnswer",
         "keyDown", "keyUp", "held", "otherKeys", "pendingPointers", "gestures", "outOfBounds",
         "dragDown", "dragUp", "heldMs", "clickDown", "clickUp", "buttons", "otherButtons",
         "requireDrag", "requireClick", "centerClick", "requestCount", "f8WhilePending", "retryAnswered",
@@ -59,7 +62,7 @@ def failures(stats):
         problems.append("resize-order")
     if any(row.get(k, 0) <= 0 for k in ("initialFrames", "unchangedFrames", "finalFrames", "audioFeedback", "videoFeedback")):
         problems.append("media")
-    if row.get("rejectedFeedback") != 0:
+    if row.get("rejectedFeedback") != 0 or row.get("rejectedBeforeAnswer", 0) != 0:
         problems.append("feedback")
     if (row.get("f8WhilePending") is not True or row.get("keyDown") != 1 or row.get("keyUp") != 1
             or row.get("held") != 0 or row.get("otherKeys") != 0):
@@ -83,7 +86,8 @@ def failures(stats):
 
 
 class ResizePeer(hp.HighPerformance):
-    def __init__(self, client, key, report, link, media, *, require_drag=False, require_click=False):
+    def __init__(self, client, key, report, link, media, *, require_drag=False, require_click=False,
+                 drain_before_answer=False):
         super().__init__(client, key, report, link, INITIAL, {1: media[INITIAL]}, 35, 1)
         self.target_stream = media[TARGET]
         self.pending = threading.Event()
@@ -91,12 +95,43 @@ class ResizePeer(hp.HighPerformance):
         self.clicked = threading.Event()
         self.first_offer = None
         self.pressed_at = 0
+        self._prior = ()
         self.stats.update(
+            rejectedPriorFeedback=0, rejectedPriorBeforeMedia=0, drainBeforeAnswer=drain_before_answer,
+            queuedAudioFeedback=0, queuedVideoFeedback=0, rejectedBeforeAnswer=0,
             requireDrag=require_drag, requireClick=require_click, requestCount=0,
             f8WhilePending=False, otherKeys=0, pendingPointers=0, otherButtons=0,
             dragDown=0, dragUp=0, heldMs=0, clickDown=0, clickUp=0, centerClick=False,
             initialFrames=0, unchangedFrames=0, finalFrames=0, retryAnswered=False,
         )
+
+    def feed(self, channels, stripes, base):
+        try:
+            super().feed(channels, stripes, base)
+        finally:
+            # Each worker fully stops before its successor starts. Retain
+            # only the previous synthetic offer's local validators until
+            # the next worker exits. No packets are queued or replayed.
+            self._prior = tuple(channel.valid_feedback for channel in channels) if self.stats["offers"] < 3 else ()
+
+    def before_answer(self):
+        if not self._prior or not self.stats["drainBeforeAnswer"]:
+            return
+        # The old sender has stopped but its current answer is still in
+        # effect. Service one nonblocking batch up to Link's usual bound,
+        # using the same channel validator. Never wait for late packets.
+        for channel, packet in self.link.feedback():
+            if self._prior[channel](packet):
+                self.stats["queuedVideoFeedback" if channel else "queuedAudioFeedback"] += 1
+            else:
+                self.stats["rejectedBeforeAnswer"] += 1
+                self.stats["rejectedFeedback"] += 1
+                self.stats["rejectedVideoFeedback" if channel else "rejectedAudioFeedback"] += 1
+
+    def rejected_feedback(self, channel, packet, before_media):
+        if self._prior and self._prior[channel](packet):
+            self.stats["rejectedPriorFeedback"] += 1
+            self.stats["rejectedPriorBeforeMedia"] += int(before_media)
 
     def key_event(self, message):
         down = message[1] if message[0] == 4 else message[3]
@@ -170,6 +205,7 @@ class ResizePeer(hp.HighPerformance):
         try:
             super().run()
         finally:
+            self._prior = ()
             self.first_offer = None
             if self.stats["retryAnswered"]:
                 self.stats["finalFrames"] = self.stats["frames"] - self.stats["offerEvents"][2]["frames"]

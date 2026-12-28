@@ -48,7 +48,7 @@ def failures(row):
 
 
 @contextmanager
-def fixture(device, report=None):
+def fixture(device, report=None, *, drain_before_answer=True):
     if not device.native:
         raise ValueError("This diagnostic needs the native QA build")
     media = resize.streams()
@@ -97,7 +97,8 @@ def fixture(device, report=None):
                     try:
                         with take(screen) as client:
                             peer = WindowPeer(client, key, lambda: None, link, media,
-                                              require_drag=True, require_click=True)
+                                              require_drag=True, require_click=True,
+                                              drain_before_answer=drain_before_answer)
                             peer.run()
                     finally:
                         link.close()
@@ -136,12 +137,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disposable-emulator", required=True)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--legacy-feedback-cutoff", action="store_true",
+                        help="Skip checking the pending feedback queue immediately before each new answer")
     args = parser.parse_args()
     if args.report.exists():
         raise FileExistsError("An unused report path is required")
     args.report.parent.mkdir(exist_ok=True, parents=True)
     device = tablet.Tablet(args.disposable_emulator, native=True)
-    with fixture(device, args.report):
+    with fixture(device, args.report, drain_before_answer=not args.legacy_feedback_cutoff):
         device.test(["-e", "huResizeFixture", "true", "-e", "class", TEST], 1, timeout=80)
 
 

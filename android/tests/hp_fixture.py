@@ -453,6 +453,7 @@ class HighPerformance(Session):
             requested=requested, stripes=accepted, startsMedia=accepted <= requested,
             **{k: self.stats[k] for k in ("frames", "videoPackets", "audioPackets", "videoFeedback",
                                           "audioFeedback", "rejectedFeedback")}))
+        self.before_answer()
         self.send(answer(self.size, accepted, base))
         if accepted > requested:
             # A Mac requiring four stripes cannot honour a one-stream offer.
@@ -465,6 +466,12 @@ class HighPerformance(Session):
         self.stop.clear()
         self.worker = threading.Thread(target=self.feed, args=(channels, accepted, base), daemon=True)
         self.worker.start()
+
+    def before_answer(self):
+        """An optional resize peer can service an old queue before answering."""
+
+    def rejected_feedback(self, channel, packet, before_media):
+        """Diagnostic hook only. A rejected packet is never processed as feedback."""
 
     def feed(self, channels, stripes, base):
         try:
@@ -492,12 +499,14 @@ class HighPerformance(Session):
                         elif ch == 1 and packet[:4] == b"\x80\xcc\0\x07":
                             self.stats["rateReports"] += 1
                     else:
-                        # Arrival channel and local send progress only. Never
-                        # trust, save or retry an unverified packet.
+                        # Count every rejection first. Neither diagnostic
+                        # attribution nor a subsequent offer can undo it.
                         self.stats["rejectedFeedback"] += 1
                         self.stats["rejectedVideoFeedback" if ch else "rejectedAudioFeedback"] += 1
-                        if base and not a and not v:
+                        before_media = bool(base and not a and not v)
+                        if before_media:
                             self.stats["rejectedBeforeRestartMedia"] += 1
+                        self.rejected_feedback(ch, packet, before_media)
                 if self.pause_ms and v == 180:
                     # Shift both deadlines together without bursting a backlog.
                     delay = self.pause_step()
