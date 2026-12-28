@@ -739,7 +739,11 @@ impl RemoteInput {
                         continue;
                     }
                     if symbol == CAPS && !s.config.caps_lock_passthrough {
-                        if solo && self.pressed.is_empty() && s.keys.is_empty() {
+                        if solo
+                            && self.pressed.is_empty()
+                            && s.keys.is_empty()
+                            && s.waiting_paste_key.is_none()
+                        {
                             studio::send_chord(&[CONTROL, 32], send);
                         }
                         s.keys.consumed_caps = true;

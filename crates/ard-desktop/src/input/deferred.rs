@@ -21,10 +21,12 @@ const V: u32 = b'v' as u32;
 pub(super) struct Origin {
     pub modifiers: MacModifiers,
     pub held: Option<(Key, u32)>,
+    pub physical: bool,
 }
 
 enum Action {
-    Paste { held: bool },
+    Paste { held: bool, physical: bool },
+    ReleasePaste,
     Key(u32, bool),
     Text(Zeroizing<String>),
     Copied(Instant),
@@ -47,6 +49,7 @@ impl Pending {
             until: now + TIMEOUT,
             actions: vec![Action::Paste {
                 held: origin.held.is_some(),
+                physical: origin.physical,
             }],
             text_bytes: 0,
             guard: None,
@@ -74,23 +77,55 @@ impl Pending {
         true
     }
 
+    fn queue_clipboard(&mut self, action: ClipboardAction) -> bool {
+        match action {
+            ClipboardAction::BeforePaste(origin) => {
+                self.actions.push(Action::Paste {
+                    held: origin.held.is_some(),
+                    physical: origin.physical,
+                });
+                false
+            }
+            ClipboardAction::ReleasePaste => {
+                self.actions.push(Action::ReleasePaste);
+                true
+            }
+            ClipboardAction::AfterCopy => {
+                self.actions.push(Action::Copied(Instant::now()));
+                true
+            }
+        }
+    }
+
+    /// True means a physical V is now down on the remote and the local
+    /// key has not yet been released.
     fn replay(
         self,
         paste: bool,
         mut output: impl FnMut(Output<'_>) -> bool,
         mut on_copy: impl FnMut(u32, Instant),
-    ) {
+    ) -> bool {
         let mut ok = true;
+        let mut owes_v = false;
         for action in self.actions {
             match action {
-                Action::Paste { held } if paste && ok => {
+                Action::Paste { held, physical } if paste && ok => {
                     ok = output(Output::Key(V, true));
                     // A successful earlier physical keydown owns its release.
-                    if !held {
+                    if !held && physical {
+                        owes_v |= ok;
+                    } else if !held {
                         ok &= output(Output::Key(V, false));
                     }
                 }
+                Action::ReleasePaste if owes_v => {
+                    ok &= output(Output::Key(V, false));
+                    owes_v = false;
+                }
                 Action::Key(symbol, down) if ok || !down => {
+                    if symbol == V && !down {
+                        owes_v = false;
+                    }
                     ok &= output(Output::Key(symbol, down));
                 }
                 Action::Text(text) if ok => ok = output(Output::Text(&text)),
@@ -98,10 +133,38 @@ impl Pending {
                 _ => {}
             }
         }
+        owes_v
     }
 }
 
 impl RemoteInput {
+    pub(super) fn release_waiting_paste(&mut self, sync: &mut impl FnMut(ClipboardAction) -> bool) {
+        if self
+            .studio
+            .as_mut()
+            .and_then(|s| s.waiting_paste_key.take())
+            .is_some()
+        {
+            sync(ClipboardAction::ReleasePaste);
+        }
+    }
+
+    /// Called only after a successful delayed down that did not yet have a
+    /// corresponding up in the queue. Blur and IME can now release it too.
+    pub(super) fn promote_paste(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
+        if let Some(key) = self
+            .studio
+            .as_mut()
+            .and_then(|s| s.waiting_paste_key.take())
+        {
+            if !self.pressed.values().any(|symbol| *symbol == V) {
+                self.pressed.insert(key, V);
+            }
+        } else {
+            send(Output::Key(V, false));
+        }
+    }
+
     /// During the wait the event interpreter tracks future keys, but only
     /// the origin chord has actually reached the Mac. Release exactly that
     /// chord on blur, session teardown or a transition into view-only mode.
@@ -128,12 +191,15 @@ pub(super) struct Route<'a> {
 }
 
 impl Route<'_> {
-    pub fn poll(&mut self, cancel: bool) {
-        let Some(wait) = &self.pending else { return };
+    /// True transfers ownership of a delivered, still-held physical V
+    /// back to RemoteInput, before any events from this frame run.
+    pub fn poll(&mut self, cancel: bool) -> bool {
+        let Some(wait) = &self.pending else {
+            return false;
+        };
         if !wait.current() {
             // A same-sequence retry may already own the next completion.
-            self.flush(false, false);
-            return;
+            return self.flush(false, false);
         }
         let now = Instant::now();
         let state = self
@@ -143,19 +209,23 @@ impl Route<'_> {
             PasteState::Inactive => {
                 self.lost = true;
                 self.clipboard.cancel_image_paste();
+                false
             }
             _ if cancel || now >= wait.until => self.flush(false, true),
             PasteState::Ready => self.flush(true, false),
             PasteState::Failed => self.flush(false, false),
-            PasteState::Waiting => self.ctx.request_repaint_after(wait.until - now),
+            PasteState::Waiting => {
+                self.ctx.request_repaint_after(wait.until - now);
+                false
+            }
         }
     }
 
-    fn flush(&mut self, paste: bool, announce: bool) {
+    fn flush(&mut self, paste: bool, announce: bool) -> bool {
         if !self.clipboard.accepts_local_keys(self.control) {
             self.lost = true;
             self.clipboard.cancel_image_paste();
-            return;
+            return false;
         }
         if let Some(mut wait) = self.pending.take() {
             let current = wait.current();
@@ -178,7 +248,9 @@ impl Route<'_> {
                     self.clipboard
                         .copied_if_current(ctx, control, sequence, started);
                 },
-            );
+            )
+        } else {
+            false
         }
     }
 
@@ -207,20 +279,10 @@ impl Route<'_> {
         if let Some(wait) = &mut self.pending {
             if wait.current()
                 && wait.room(Instant::now())
-                && self.clipboard.image_pending(self.control) == Some(wait.sequence)
+                && (action == ClipboardAction::ReleasePaste
+                    || self.clipboard.image_pending(self.control) == Some(wait.sequence))
             {
-                match action {
-                    ClipboardAction::BeforePaste(origin) => {
-                        wait.actions.push(Action::Paste {
-                            held: origin.held.is_some(),
-                        });
-                        return false;
-                    }
-                    ClipboardAction::AfterCopy => {
-                        wait.actions.push(Action::Copied(Instant::now()));
-                        return true;
-                    }
-                }
+                return wait.queue_clipboard(action);
             }
             self.flush(false, true);
             if self.lost {
@@ -228,6 +290,7 @@ impl Route<'_> {
             }
         }
         match action {
+            ClipboardAction::ReleasePaste => false,
             ClipboardAction::BeforePaste(origin) => {
                 if self.clipboard.paste(self.control) {
                     return true;
@@ -265,6 +328,7 @@ pub(crate) fn queued_image_fixture(
                 ..Default::default()
             },
             held: None,
+            physical: false,
         },
         now,
     );
@@ -277,14 +341,103 @@ pub(crate) fn queued_image_fixture(
         assert!(wait.push(&event, now));
     }
     control.clipboard_image_prepared(image).unwrap();
-    wait.replay(
+    assert!(!wait.replay(
         true,
         |event| {
             assert!(event.send(control));
             true
         },
         |_, _| unreachable!(),
+    ));
+    // Reuse the same prepared image. Only the image availability signal
+    // is synthetic here; exercise the real shortcut and queue interpreters.
+    for late in [false, true] {
+        queued_physical_fixture(control, late);
+    }
+}
+
+#[cfg(test)]
+fn queued_physical_fixture(control: &SessionControl, late: bool) {
+    use super::{Event, Modifiers, clipboard_keys, studio_tests::Harness};
+    use std::cell::RefCell;
+    let mut h = Harness::default();
+    h.options.sync_clipboard = true;
+    let capture = &mut h.input.studio.as_mut().unwrap().keys.capture;
+    capture.simulate(17, true, false, false, 0);
+    capture.simulate(86, true, false, false, 1);
+    capture.simulate(17, false, false, false, 2);
+    let key = |key, pressed| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let mut first = vec![];
+    if !late {
+        capture.simulate(86, false, false, false, 3);
+        first.push(key(Key::V, false));
+    }
+    capture.simulate(66, true, false, false, 4);
+    capture.simulate(66, false, false, false, 5);
+    first.extend([key(Key::B, true), key(Key::B, false)]);
+    let mut shortcuts = clipboard_keys::Frame::default();
+    shortcuts.push(Key::V, Modifiers::CTRL);
+    let pending = RefCell::new(None::<Pending>);
+    let mut send = |event: Output<'_>| {
+        assert!(event.send(control));
+        true
+    };
+    h.input.process_events(
+        (&first, (Modifiers::NONE, None)),
+        shortcuts,
+        &h.screen,
+        &h.options,
+        &mut |event| {
+            if let Some(wait) = pending.borrow_mut().as_mut() {
+                assert!(wait.push(&event, Instant::now()));
+                true
+            } else {
+                send(event)
+            }
+        },
+        &mut |action| {
+            let mut slot = pending.borrow_mut();
+            if let Some(wait) = slot.as_mut() {
+                return wait.queue_clipboard(action);
+            }
+            let ClipboardAction::BeforePaste(origin) = action else {
+                panic!("expected image paste")
+            };
+            assert!(origin.physical);
+            *slot = Some(Pending::new(12, origin, Instant::now()));
+            false
+        },
     );
+    let owed = pending
+        .into_inner()
+        .unwrap()
+        .replay(true, &mut send, |_, _| unreachable!());
+    assert_eq!(owed, late);
+    if late {
+        h.input.promote_paste(&mut send);
+        h.input
+            .studio
+            .as_mut()
+            .unwrap()
+            .keys
+            .capture
+            .simulate(86, false, false, false, 6);
+        h.input.process_events(
+            (&[key(Key::V, false)], (Modifiers::NONE, None)),
+            Default::default(),
+            &h.screen,
+            &h.options,
+            &mut send,
+            &mut |_| panic!("duplicate paste"),
+        );
+    }
+    assert!(h.input.pressed.is_empty() && h.input.mods == MacModifiers::default());
 }
 
 /// Stage a synthetic image without reading the clipboard. The future
@@ -300,9 +453,11 @@ pub(super) fn pending_fixture(input: &mut RemoteInput, clipboard: &mut Clipboard
                 ..Default::default()
             },
             held: None,
+            physical: true,
         },
         now,
     );
+    input.studio.as_mut().unwrap().waiting_paste_key = Some(Key::Paste);
     wait.guard = Some(clipboard.image_guard(12).unwrap());
     for output in [
         Output::Key(super::COMMAND, false),
@@ -317,6 +472,27 @@ pub(super) fn pending_fixture(input: &mut RemoteInput, clipboard: &mut Clipboard
 
 #[cfg(test)]
 pub(super) fn vector(success: bool, right: bool, hold: bool, letter: u32) -> Vec<(u32, bool)> {
+    key_vector(success, right, hold, letter, None)
+}
+
+#[cfg(test)]
+pub(super) fn physical_vector(
+    success: bool,
+    right: bool,
+    after_image: bool,
+    letter: u32,
+) -> Vec<(u32, bool)> {
+    key_vector(success, right, false, letter, Some(after_image))
+}
+
+#[cfg(test)]
+fn key_vector(
+    success: bool,
+    right: bool,
+    hold: bool,
+    letter: u32,
+    physical: Option<bool>,
+) -> Vec<(u32, bool)> {
     let now = Instant::now();
     let mut result = Vec::new();
     let mut input = RemoteInput {
@@ -335,6 +511,7 @@ pub(super) fn vector(success: bool, right: bool, hold: bool, letter: u32) -> Vec
         result.push((k, down));
         true
     };
+    input.set_studio(super::StudioControls::default());
     input.modifiers(&mut record, command);
     let mut pending = None;
     input.press(
@@ -347,14 +524,20 @@ pub(super) fn vector(success: bool, right: bool, hold: bool, letter: u32) -> Vec
             false
         },
         true,
-        None,
+        physical.map(|_| Key::Paste),
         V,
     );
     let mut pending = pending.unwrap();
-    let mut wait = |event: Output<'_>| pending.push(&event, now);
     if !hold {
-        input.modifiers(&mut wait, MacModifiers::default());
+        input.modifiers(
+            &mut |event| pending.push(&event, now),
+            MacModifiers::default(),
+        );
     }
+    if physical == Some(false) {
+        input.release_waiting_paste(&mut |action| pending.queue_clipboard(action));
+    }
+    let mut wait = |event: Output<'_>| pending.push(&event, now);
     input.press(
         &mut wait,
         &mut |_| panic!("not a clipboard key"),
@@ -366,17 +549,25 @@ pub(super) fn vector(success: bool, right: bool, hold: bool, letter: u32) -> Vec
         input.modifiers(&mut wait, MacModifiers::default());
     }
     assert_eq!(result, [(super::COMMAND + u32::from(right), true)]);
-    pending.replay(
-        success,
-        |event| {
-            let Output::Key(k, down) = event else {
-                panic!("unexpected text")
-            };
-            result.push((k, down));
-            true
-        },
-        |_, _| panic!("unexpected copy"),
-    );
+    let mut record = |event: Output<'_>| {
+        let Output::Key(k, down) = event else {
+            panic!("unexpected text")
+        };
+        result.push((k, down));
+        true
+    };
+    let owed = pending.replay(success, &mut record, |_, _| panic!("unexpected copy"));
+    assert_eq!(owed, success && physical == Some(true));
+    if owed {
+        input.promote_paste(&mut record);
+    }
+    if physical == Some(true) {
+        input.release_waiting_paste(&mut |_| false);
+        if let Some(symbol) = input.pressed.remove(&Key::Paste) {
+            record(Output::Key(symbol, false));
+        }
+    }
+    assert!(input.pressed.is_empty() && input.studio.as_ref().unwrap().waiting_paste_key.is_none());
     result
 }
 
@@ -392,6 +583,7 @@ mod tests {
                 ..Default::default()
             },
             held: None,
+            physical: false,
         }
     }
 
@@ -488,6 +680,50 @@ mod tests {
             assert!(pending.push(&Output::Key(32, true), now));
         }
         assert!(!pending.push(&Output::Key(32, true), now));
+    }
+
+    #[test]
+    fn delayed_physical_repeat_owns_only_a_successfully_enqueued_down() {
+        let now = Instant::now();
+        for release in [false, true] {
+            for ready in [false, true] {
+                for accepted in [false, true] {
+                    let mut source = origin();
+                    source.physical = true;
+                    let mut wait = Pending::new(33, source, now);
+                    assert!(!wait.queue_clipboard(ClipboardAction::BeforePaste(source)));
+                    assert!(wait.push(&Output::Key(COMMAND, false), now));
+                    if release {
+                        assert!(wait.queue_clipboard(ClipboardAction::ReleasePaste));
+                    }
+                    let mut sent = Vec::new();
+                    let owed = wait.replay(
+                        ready,
+                        |event| {
+                            let Output::Key(sym, down) = event else {
+                                panic!("expected key")
+                            };
+                            sent.push((sym, down));
+                            !down || accepted
+                        },
+                        |_, _| unreachable!(),
+                    );
+                    let mut expected = Vec::new();
+                    if ready {
+                        expected.push((V, true));
+                        if accepted {
+                            expected.push((V, true));
+                        }
+                    }
+                    expected.push((COMMAND, false));
+                    if ready && accepted && release {
+                        expected.push((V, false));
+                    }
+                    assert_eq!(sent, expected);
+                    assert_eq!(owed, ready && accepted && !release);
+                }
+            }
+        }
     }
 
     #[test]

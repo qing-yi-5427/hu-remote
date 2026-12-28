@@ -9,10 +9,10 @@ use egui::{MouseWheelUnit as Unit, pos2, vec2};
 #[path = "shortcut_tests.rs"]
 mod shortcut_tests;
 
-struct Harness {
-    input: RemoteInput,
-    screen: Screen,
-    options: InputOptions,
+pub(super) struct Harness {
+    pub(super) input: RemoteInput,
+    pub(super) screen: Screen,
+    pub(super) options: InputOptions,
     hover: Pos2,
 }
 
@@ -163,6 +163,7 @@ pub(crate) fn interrupted_image_fixture(c: &SessionControl, mut barrier: impl Fn
         }
         assert!(images.pending_paste().is_none());
         assert!(h.input.deferred.is_none());
+        assert!(h.state().waiting_paste_key.is_none());
         assert!(h.input.pressed.is_empty());
         assert_eq!(h.input.mods, MacModifiers::default());
         assert!(!h.input.captured);
@@ -985,6 +986,16 @@ fn js_v035() {
                 r[2],
                 "{line}"
             ),
+            "delayedKeys" => assert_eq!(
+                json!(deferred::physical_vector(
+                    r[1].as_bool().unwrap(),
+                    r[2].as_bool().unwrap(),
+                    r[3].as_bool().unwrap(),
+                    r[4].as_u64().unwrap() as u32
+                )),
+                r[5],
+                "{line}"
+            ),
             "paste" => assert_eq!(
                 json!(deferred::vector(
                     r[1].as_bool().unwrap(),
@@ -1149,6 +1160,7 @@ fn js_v035() {
     }
     assert!(counts["frame"] >= 90 && counts["wheel"] >= 768 && counts["native"] == 84);
     assert_eq!(counts["paste"], 16);
+    assert_eq!(counts["delayedKeys"], 16);
     assert_eq!(counts["location"], 64);
     assert_eq!(counts["clipChord"], 36);
     assert_eq!(counts["hiddenPaste"], 48);

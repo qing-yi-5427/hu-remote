@@ -47,15 +47,36 @@ class ExchangePeer(Session):
         super().pointer(message)
 
     def key_event(self, message):
-        expected = [(0xFFEB, 1), (118, 1), (118, 0), (0xFFEB, 0), (98, 1), (98, 0)]
+        cmd, v, b = 0xFFEB, 118, 98
+        expected = [
+            # UI tap, physical release before completion, release after completion.
+            (cmd, 1),
+            (v, 1),
+            (v, 0),
+            (cmd, 0),
+            (b, 1),
+            (b, 0),
+            (cmd, 1),
+            (v, 1),
+            (cmd, 0),
+            (v, 0),
+            (b, 1),
+            (b, 0),
+            (cmd, 1),
+            (v, 1),
+            (cmd, 0),
+            (b, 1),
+            (b, 0),
+            (v, 0),
+        ]
         index = self.stats["keys"]
         if index < len(expected):
             check(
                 (number(message[4:8]), message[1]) == expected[index], "paste-key-order"
             )
-        # Finder occupies keys 6..11. Interrupted image pastes may release
+        # Finder occupies keys 18..23. Interrupted image pastes may release
         # only the Command key that was down when image work started.
-        if index >= 12:
+        if index >= len(expected) + 6:
             check(
                 (number(message[4:8]), message[1]) == (0xFFEB, 1 - index % 2),
                 "interrupted-paste",
@@ -120,7 +141,7 @@ def main():
     ), stats
     assert stats["imagePaste"] and stats["finderCopies"] == 1, stats
     assert stats["cancelRequested"] and stats["cancelled"], stats
-    assert stats["keys"] == 26 and stats["held"] == 0, stats
+    assert stats["keys"] == 38 and stats["held"] == 0, stats
     assert stats["pointers"] == 4 and stats["buttons"] == 0, stats
     assert stats["horizontal"] == stats["vertical"] == 1, stats
     assert stats["pinch"]["closed"] == 1, stats

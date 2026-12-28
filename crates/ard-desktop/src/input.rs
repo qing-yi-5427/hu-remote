@@ -99,6 +99,8 @@ impl Output<'_> {
 #[derive(Debug, PartialEq, Eq)]
 enum ClipboardAction {
     BeforePaste(deferred::Origin),
+    // Queue bookkeeping only. Never requests a clipboard read.
+    ReleasePaste,
     AfterCopy,
 }
 
@@ -319,7 +321,9 @@ impl RemoteInput {
                 pending: self.deferred.take(),
                 lost: false,
             };
-            route.poll(composing);
+            if route.poll(composing) {
+                self.promote_paste(send);
+            }
             if !route.lost {
                 let callbacks = std::cell::RefCell::new(route);
                 self.process_events(
@@ -344,8 +348,8 @@ impl RemoteInput {
         self.finish_studio(ctx, screen, control);
     }
 
-    // An ordinary keydown owns its key until release. egui has already
-    // consumed the down event for clipboard shortcuts, so those use a tap.
+    // A confirmed down owns its release. When egui folded a command and
+    // the native input frame has no matching key, use a tap instead.
     fn press(
         &mut self,
         send: &mut impl FnMut(Output<'_>) -> bool,
@@ -360,16 +364,24 @@ impl RemoteInput {
         let command = sync_clipboard
             && self.mods.command_only()
             && self.studio.as_ref().is_none_or(|s| {
-                s.keys.is_empty() && self.pressed.len() == usize::from(held.is_some())
+                s.keys.is_empty()
+                    && s.waiting_paste_key.is_none_or(|key| identity == Some(key))
+                    && self.pressed.len() == usize::from(held.is_some())
             });
-        if command
-            && symbol == u32::from(b'v')
-            && !sync(ClipboardAction::BeforePaste(deferred::Origin {
+        if command && symbol == u32::from(b'v') {
+            let immediate = sync(ClipboardAction::BeforePaste(deferred::Origin {
                 modifiers: self.mods,
                 held,
-            }))
-        {
-            return;
+                physical: identity.is_some(),
+            }));
+            if held.is_none()
+                && let Some(s) = self.studio.as_mut()
+            {
+                s.waiting_paste_key = if immediate { None } else { identity };
+            }
+            if !immediate {
+                return;
+            }
         }
         if let Some(identity) = identity
             && let Some(previous) = self.pressed.insert(identity, symbol)
@@ -764,6 +776,7 @@ impl RemoteInput {
                             self.press(send, sync, false, None, u32::from(b'v'));
                         }
                         if *key == Key::V {
+                            self.release_waiting_paste(sync);
                             self.paste_pending_release = false;
                         }
                     }
@@ -784,6 +797,7 @@ impl RemoteInput {
                                 s.keys.composing = true;
                                 s.keys.release_held(send);
                                 s.pending_paste = None;
+                                s.waiting_paste_key = None;
                                 self.paste_pending_release = false;
                                 shortcuts = Default::default();
                                 for symbol in std::mem::take(&mut self.pressed).into_values() {
@@ -1349,6 +1363,7 @@ mod keyboard_tests {
                 output.borrow_mut().push(match event {
                     ClipboardAction::BeforePaste(_) => Paste,
                     ClipboardAction::AfterCopy => Copied,
+                    ClipboardAction::ReleasePaste => panic!("no Studio paste here"),
                 });
                 clipboard.unwrap()
             },

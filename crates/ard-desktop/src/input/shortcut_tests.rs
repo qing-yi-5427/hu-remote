@@ -53,6 +53,9 @@ pub(super) fn compare(kind: &str, r: &Value, line: &str) {
                         reads.push(match action {
                             ClipboardAction::BeforePaste(_) => "read",
                             ClipboardAction::AfterCopy => "copy",
+                            ClipboardAction::ReleasePaste => {
+                                panic!("all reads accepted immediately")
+                            }
                         });
                         true
                     },
@@ -166,6 +169,7 @@ pub(super) fn compare(kind: &str, r: &Value, line: &str) {
                     requests.push(match action {
                         ClipboardAction::BeforePaste(_) => "read",
                         ClipboardAction::AfterCopy => "copy",
+                        ClipboardAction::ReleasePaste => panic!("all reads accepted immediately"),
                     });
                     true
                 },
@@ -223,6 +227,9 @@ fn denied_pastes_are_not_recreated_as_remote_only_v_on_release() {
             };
             let mut requests = 0;
             let mut sync = |action| {
+                if action == ClipboardAction::ReleasePaste {
+                    return false;
+                }
                 assert!(matches!(action, ClipboardAction::BeforePaste(_)));
                 requests += 1;
                 false

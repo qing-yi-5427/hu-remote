@@ -177,7 +177,8 @@ for (const modifierFirst of [false,true]) for (const split of [false,true]) {
 const originalFetch=globalThis.fetch;
 const png=Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c636000000002000148afa4710000000049454e44ae426082','hex');
 try {
-    for(const ok of [false,true])for(const right of [false,true])for(const hold of [false,true])for(const letter of [97,98]){
+    for(const ok of [false,true])for(const right of [false,true])for(const hold of [false,true])for(const letter of [97,98])
+    for(const order of hold?['tap']:['tap','ctrl-first','after-image']){
         const keys=[],reads=[],images=[];
         const completed=Promise.withResolvers();
         globalThis.fetch=async (path,{headers})=>{
@@ -204,8 +205,10 @@ try {
         const key=rfb._keyboard.onkeyevent;
         const ctrl=down=>key(right?0xffe4:0xffe3,right?'ControlRight':'ControlLeft',down);
         ctrl(true);
-        key(118,'KeyV',true); key(118,'KeyV',false);
+        key(118,'KeyV',true);
+        if(order==='tap')key(118,'KeyV',false);
         if(!hold)ctrl(false);
+        if(order==='ctrl-first')key(118,'KeyV',false);
         const code=letter===97?'KeyA':'KeyB';
         key(letter,code,true); key(letter,code,false);
         if(hold)ctrl(false);
@@ -216,7 +219,13 @@ try {
         const watchdog=setTimeout(()=>completed.reject(Error('missing queued key')),2000);
         try {await completed.promise;} finally {clearTimeout(watchdog);}
         assert.deepEqual(images,ok?[[31,1]]:[]);
-        row('paste',ok,right,hold,letter,keys);
+        if(order==='after-image'){
+            await new Promise(resolve=>setImmediate(resolve));
+            key(118,'KeyV',false);
+            await new Promise(resolve=>setImmediate(resolve));
+        }
+        if(order==='tap')row('paste',ok,right,hold,letter,keys);
+        else row('delayedKeys',ok,right,order==='after-image',letter,keys);
         window.dispatchEvent(new Event('pagehide'));
     }
 } finally {

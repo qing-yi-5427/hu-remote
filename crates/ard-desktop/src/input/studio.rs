@@ -29,6 +29,9 @@ pub(super) struct Studio {
     // Image-only Ctrl+V has no egui keydown or Paste. Keep its modifier
     // snapshot until V is released, never the clipboard contents.
     pub pending_paste: Option<super::Modifiers>,
+    // A physical V may be released while its image is still preparing.
+    // This slot never owns a remote key until the queued down succeeds.
+    pub waiting_paste_key: Option<super::Key>,
 }
 
 struct Pinch {
@@ -88,6 +91,7 @@ impl Studio {
         self.virtual_active = false;
         self.enter = None;
         self.pending_paste = None;
+        self.waiting_paste_key = None;
         self.touch = Default::default();
         self.keys.release(send);
         self.end_pinch(true, send);
