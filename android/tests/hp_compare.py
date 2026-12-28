@@ -23,10 +23,11 @@ from tempfile import TemporaryDirectory
 
 if __package__:
     from . import standard_compare as standard
-    from . import tablet
+    from . import tablet, udp_readback
 else:
     import standard_compare as standard
     import tablet
+    import udp_readback
 
 ANDROID = Path(__file__).resolve().parents[1]
 
@@ -104,6 +105,7 @@ def measure(args, variant, *, audio_start_ms=None):
     panel = getattr(args, "native_panel_trial", False)
     app = tablet.Tablet(args.serial, panel or variant == "B")
     app.observe_process = True
+    app.udp_readback = getattr(args, "socket_counters", False)
     with TemporaryDirectory() as work, ExitStack() as cleanup:
         log = tablet.MediaLog(
             Path(work) / "trial.json",
@@ -179,7 +181,7 @@ def rate_failures(windows, refresh, vote):
     return []
 
 
-def assess(report, size, windows, refresh, video_burst_us=0, source_hz=None, *, vote=None):
+def assess(report, size, windows, refresh, video_burst_us=0, source_hz=None, *, vote=None, sockets=False):
     """A failed threshold invalidates the run. Do not pool away a bad window."""
     # Before the fixture clock was exported the only supported cadence was 60 Hz.
     hz = 60 if source_hz is None else source_hz
@@ -254,6 +256,10 @@ def assess(report, size, windows, refresh, video_burst_us=0, source_hz=None, *, 
         flags.append("resources")
     else:
         sample = resources[0]
+        if sockets:
+            flags.extend(udp_readback.issues(sample.get("socketCounters", {})))
+        elif "socketCounters" in sample:
+            flags.append("unexpected-udp-readback")
         metrics = sample.get("measures", {})
         if sample.get("partial") is not False or any(
             not number(metrics.get(key, {}).get("median"))
@@ -318,6 +324,7 @@ def run(args):
     order = standard.schedule(args.seed, args.pairs)
     report = {
         "scope": scope,
+        "socketReadback": getattr(args, "socket_counters", False),
         "environment": baseline,
         "order": order,
         "seed": args.seed,
@@ -347,7 +354,7 @@ def run(args):
                 raise ValueError("HP environment changed")
             result = measure(args, variant)
             flags = assess(result, args.size, args.windows, args.refresh, report["videoBurstUs"], hz,
-                           vote=panel_vote(scope, variant))
+                           vote=panel_vote(scope, variant), sockets=report["socketReadback"])
             report["rows"].append({"variant": variant, "flags": flags, "report": result})
             write()
             print(variant, "flags", flags, flush=True)
@@ -368,6 +375,8 @@ def main():
     parser.add_argument("--native", type=Path, default=ANDROID / "app/build/native/outputs/apk")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--refresh", type=int, required=True, choices=standard.RATES)
+    parser.add_argument("--socket-counters", action="store_true",
+                        help="Diagnostic only. Sample owned audio/video receive queues and kernel drops")
     parser.add_argument("--native-panel-trial", action="store_true",
                         help="Diagnostic only. Same native APK, B requests the active panel rate")
     parser.add_argument("--source-hz", type=int, choices=standard.RATES, default=60,

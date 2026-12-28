@@ -71,7 +71,7 @@ def aggregate(points):
 
 
 class ProcessSampler:
-    def __init__(self, serial, package):
+    def __init__(self, serial, package, *, udp_readback=False):
         self.dev = standard.Emulator(serial)
         self.package = package
         self.stop = threading.Event()
@@ -80,6 +80,13 @@ class ProcessSampler:
         self.attempts = 0
         self.failed = []
         self.gpu = True
+        self.udp = None
+        if udp_readback:
+            if __package__:
+                from .udp_readback import SocketCounters
+            else:
+                from udp_readback import SocketCounters
+            self.udp = SocketCounters()
 
     def __enter__(self):
         self.thread.start()
@@ -102,6 +109,7 @@ class ProcessSampler:
             "lastFailedAttempt": failed[-1][0] if failed else None,
             "readFailures": dict(Counter(stage for _, stage in failed)),
             "measures": aggregate(points),
+            **({"socketCounters": self.udp.report()} if self.udp else {}),
         }
 
     def _application(self, previous, hz, row):
@@ -154,6 +162,8 @@ class ProcessSampler:
         while not self.stop.wait(1.5):
             row = {}
             previous = self._application(previous, hz, row)
+            if previous and self.udp:
+                self.udp.sample(self.dev, self.package)
             end = host()
             if start and end and 0 <= end[0] - start[0] <= end[1] - start[1] and end[1] > start[1]:
                 row["hostCpuPct"] = round(100 * (1 - (end[0] - start[0]) / (end[1] - start[1])), 3)

@@ -605,6 +605,7 @@ class Tablet:
     native = False
     software_audio = False
     observe_process = False
+    udp_readback = False
 
     def __init__(self, serial, native=False):
         self.native = native
@@ -748,7 +749,7 @@ class Tablet:
                 from .process_metrics import ProcessSampler
             else:
                 from process_metrics import ProcessSampler
-            resources = ProcessSampler(self.adb[-1], self.package)
+            resources = ProcessSampler(self.adb[-1], self.package, udp_readback=self.udp_readback)
         monitor = nullcontext()
         if measure_surface:
             if __package__:

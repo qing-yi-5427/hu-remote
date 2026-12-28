@@ -81,6 +81,8 @@ def rows(raw, batch=1):
     )
     env = summary["environment"]
     scope = summary.get("scope")
+    sockets = summary.get("socketReadback", False)
+    schema.check(type(sockets) is bool and (not sockets or scope), "unlabelled socket probe")
     if "scope" in summary:
         schema.check(scope in (hp.LEGACY_NATIVE, hp.PANEL_TRIAL) and "sourceHz" in summary,
                      "invalid test scope")
@@ -103,12 +105,13 @@ def rows(raw, batch=1):
     }
     if scope:
         meta["scope"] = scope
+        meta["socketReadback"] = int(sockets)
     if "sourceHz" in summary:
         meta["sourceHz"] = hz
     for kind, row in zip(order, summary["rows"], strict=True):
         schema.check(kind == row["variant"], "trial order mismatch")
         expected = hp.assess(row["report"], size, windows, refresh, burst, summary.get("sourceHz"),
-                             vote=hp.panel_vote(scope, kind))
+                             vote=hp.panel_vote(scope, kind), sockets=sockets)
         schema.check(expected == row["flags"], "changed trial flags")
     pairs = hp.paired(summary["rows"])
     schema.check(pairs == summary["pairsBminusA"], "changed paired results")
@@ -139,6 +142,10 @@ def rows(raw, batch=1):
             "comparable": int(not pairs[pair]["flags"]),
             "vmUdpRcvbufErrorsDelta": schema.metric(report, "vmUdpRcvbufErrorsDelta"),
         }
+        if sockets:
+            counters = (report.get("resourceRuns") or [{}])[0].get("socketCounters", {})
+            for key in hp.udp_readback.FIELDS:
+                common["socket_" + key] = schema.metric(counters, key)
         if "sourceHz" in summary:
             for key in ("videoHz", "videoClockHz"):
                 common["source_" + key] = schema.metric(source, key)
