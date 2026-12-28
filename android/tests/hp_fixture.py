@@ -30,7 +30,7 @@ import zlib
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from mac_fixture import PIXEL_FORMAT, ProtocolError, Session, check, number, u16, u32, update
+from mac_fixture import PIXEL_FORMAT, ProtocolError, Session, check, number, u32, update
 
 LOCAL = "127.0.0.1"
 VIDEO = 0x290101
@@ -198,6 +198,37 @@ class Sender:
             packet[-10:], hmac.digest(self.reports, packet[:-10], "sha1")[:10])
 
 
+class ClockedSender(Sender):
+    """Opt-in 48/24 kHz source with authenticated SRTCP Sender Reports.
+
+    Use one synthetic NTP epoch for both sources. No wall clock, microphone
+    or system audio is read. Each new negotiation has fresh media keys.
+    """
+    EPOCH = 3_900_000_000
+
+    def __init__(self, material):
+        super().__init__(material)
+        outgoing = material[46:]
+        self.control_key = derive(outgoing, 3, 32)
+        self.control_auth = derive(outgoing, 4, 20)
+        self.control_salt = number(derive(outgoing, 5, 14)) << 16
+        self.octets = {}
+        self.report_index = 0
+
+    def packet(self, ssrc, timestamp, pt, data, extension=b""):
+        self.octets[ssrc] = self.octets.get(ssrc, 0) + len(data)
+        return super().packet(ssrc, timestamp, pt, data, extension)
+
+    def sender_report(self, ssrc, seconds, rate):
+        self.report_index += 1
+        header = struct.pack(">BBHI", 0x80, 200, 6, ssrc)
+        fields = struct.pack(">5I", self.EPOCH + seconds, 0, seconds * rate,
+                             self.seq.get(ssrc, 0), self.octets.get(ssrc, 0))
+        iv = self.control_salt ^ (ssrc << 64) ^ (self.report_index << 16)
+        body = header + aes_ctr(self.control_key, iv, fields) + u32(0x80000000 | self.report_index)
+        return body + hmac.digest(self.control_auth, body, "sha1")[:10]
+
+
 def payloads(nals, don):
     for nal in nals:
         if len(nal) <= 1200:
@@ -299,12 +330,17 @@ class Link:
 class HighPerformance(Session):
     high_performance = True
     payload_type = 123
+    sender_reports = False
     pack = staticmethod(payloads)
 
-    def __init__(self, client, key, report, link, size, streams, seconds, stripes, pause_ms=0, *, hevc=False):
+    def __init__(self, client, key, report, link, size, streams, seconds, stripes, pause_ms=0, *,
+                 hevc=False, sender_reports=False):
         super().__init__(client, key, report)
         self.size, self.streams, self.link, self.seconds = size, streams, link, seconds
         self.stripes = stripes
+        self.sender_reports = sender_reports
+        if sender_reports:
+            self.stats.update(audioSenderReports=0, videoSenderReports=0)
         if hevc:
             self.payload_type = 100
             self.pack = hevc_payloads
@@ -382,7 +418,8 @@ class HighPerformance(Session):
             # The client rejects this answer and generates fresh media keys.
             self.stats["phase"] = "waiting-four-stripes"
             return
-        channels = [Sender(audio), Sender(video)]
+        sender = ClockedSender if self.sender_reports else Sender
+        channels = [sender(audio), sender(video)]
         self.stats.update(stripes=accepted, phase="media")
         self.stop.clear()
         self.worker = threading.Thread(target=self.feed, args=(channels, accepted, base), daemon=True)
@@ -391,6 +428,9 @@ class HighPerformance(Session):
     def feed(self, channels, stripes, base):
         try:
             stream = self.streams[stripes]
+            # Preserve the historical fixture's 90 kHz RTP clock unless the
+            # caller asks to exercise the Mac's SR-correlated 24 kHz clock.
+            video_step = 400 if self.sender_reports else 1500
             origin = time.monotonic() + .12
             a, v = 0, 0
             last_audio = last_frame = None
@@ -420,16 +460,23 @@ class HighPerformance(Session):
                     self.stats["phase"] = "media-complete"
                     break
                 if elapsed >= a / 100:
+                    if self.sender_reports and a % 100 == 0:
+                        self.link.send(0, [channels[0].sender_report(AUDIO + base, a // 100, 48000)])
+                        self.stats["audioSenderReports"] += 1
                     self.link.send(0, [channels[0].packet(AUDIO+base, a*480, 96, SILENCE)])
                     last_audio = self.sent_at("peakAudioSendGapUs", last_audio)
                     a += 1
                     self.stats["audioPackets"] += 1
                 if elapsed >= v / 60:
                     for stripe in range(stripes):
+                        if self.sender_reports and v % 60 == 0:
+                            sr = channels[1].sender_report(VIDEO + base + stripe, v // 60, 24000)
+                            self.link.send(1, [sr])
+                            self.stats["videoSenderReports"] += 1
                         don = v * stripes + stripe
                         parts = list(self.pack(stream[don % len(stream)], don & 65535))
                         ext = struct.pack(">HHHH", 0x9311, 1, len(parts), v & 65535)
-                        packets = [channels[1].packet(VIDEO+base+stripe, v*1500,
+                        packets = [channels[1].packet(VIDEO+base+stripe, v*video_step,
                                                        self.payload_type | (128 if i == len(parts)-1 else 0), part, ext)
                                    for i, part in enumerate(parts)]
                         self.link.send(1, packets)
@@ -526,7 +573,8 @@ def serve(options):
                         with client:
                             client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                             session = HighPerformance(client, key, report, link, size, streams,
-                                                      options.seconds, options.stripes, options.pause_ms)
+                                                      options.seconds, options.stripes, options.pause_ms,
+                                                      sender_reports=options.sender_reports)
                             session.stats["session"] = len(results["sessions"]) + 1
                             if options.numbered:
                                 session.stats["numbered"] = True
@@ -556,6 +604,8 @@ def main():
     parser.add_argument("--size", choices=("1920x1080", "2728x1818", "3408x2272", "3840x2160"),
                         default="1920x1080")
     parser.add_argument("--stripes", type=int, choices=(1, 4), help="Require this H.264 stream count")
+    parser.add_argument("--sender-reports", action="store_true",
+                        help="Use correlated 48/24 kHz media clocks and SRTCP Sender Reports")
     parser.add_argument("--numbered", action="store_true", help="Use the numbered 1080p single stream")
     parser.add_argument("--pause-ms", type=int, default=0, metavar="0|50..5000",
                         help="Pause once after 180 pictures per session. The default is uninterrupted.")
