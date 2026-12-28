@@ -195,7 +195,16 @@ impl Dialog {
         let Some(viewer) = &mut app.viewer else {
             return true;
         };
+        let previous = (
+            app.config.profile.virtual_resolution,
+            app.config.profile.fixed_window,
+        );
         if apply && self.size.apply(&mut app.config) {
+            let profile = &app.config.profile;
+            if previous != (profile.virtual_resolution, profile.fixed_window) {
+                app.follow
+                    .select(app.config.request(ctx, content), profile.virtual_resolution);
+            }
             if !app.config.profile.ssh && (!self.keep_awake || viewer.control.can_keep_awake()) {
                 app.config.profile.keep_awake = self.keep_awake;
             }

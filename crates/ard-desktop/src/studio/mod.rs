@@ -7,6 +7,7 @@ mod controls;
 mod diagnostics;
 mod display;
 pub(crate) mod exchange;
+mod follow;
 mod form;
 #[cfg(test)]
 mod launch_tests;
@@ -74,8 +75,7 @@ struct Studio {
     layout: layout::Layout,
     mini: Option<window::Snapshot>,
     full: Option<window::Snapshot>,
-    last_request: Option<DisplayRequest>,
-    requested_at: Option<(DisplayRequest, Instant)>,
+    follow: follow::Follow,
     resizing: bool,
     minimized: bool,
     state: State,
@@ -198,8 +198,7 @@ impl Studio {
             layout,
             mini: None,
             full: None,
-            last_request: None,
-            requested_at: None,
+            follow: follow::Follow::default(),
             resizing: false,
             minimized: false,
             state: State::Idle,
@@ -306,8 +305,8 @@ impl Studio {
         });
         self.state = State::Idle;
         self.session_profile = Some(plan.profile.clone());
-        self.last_request = req;
-        self.requested_at = None;
+        self.follow
+            .start(req, self.config.profile.virtual_resolution);
         self.task = Some(connection::start(&plan, ctx).map_err(|e| e.to_string())?);
         self.message = t("正在连接 Mac…").into();
         Ok(())
@@ -418,7 +417,15 @@ impl Studio {
                 }
                 self.state = state;
             }
-            Event::Studio(StudioEvent::Resizing(active)) => self.resizing = active,
+            Event::Studio(StudioEvent::Resizing(active)) => {
+                self.resizing = active;
+                self.follow.suspend();
+                if !active && let Some(request) = viewer.control.hp_requested_display() {
+                    // VirtualGate restores the previous request on an unchanged
+                    // first answer. Re-evaluate the *current* window against it.
+                    self.follow.accepted(request);
+                }
+            }
             Event::Studio(
                 StudioEvent::VideoHeld | StudioEvent::VideoReady(_) | StudioEvent::Video(_),
             ) => {
@@ -617,41 +624,42 @@ impl Studio {
 
     fn resize(&mut self, ctx: &egui::Context) {
         let Some(viewer) = &self.viewer else { return };
-        if self.mode.mini
+        let hp = viewer.player.is_some();
+        if !self.config.is_virtual()
+            || self.mode.mini
             || self.minimized
             || self.resizing
+            || hp && self.state != State::Streaming
             || !viewer.has_frame()
             || ctx.input(|i| i.pointer.any_down())
         {
+            self.follow.suspend();
             return;
         }
-        let Some(req) = self.config.request(ctx, self.content(ctx)) else {
-            return;
+        let size = self.content(ctx);
+        let view = follow::Window {
+            client: ctx.content_rect().size().into(),
+            fullscreen: self.mode.fullscreen,
+            hp,
         };
-        if !req.changed_from(self.last_request, 2).unwrap_or(false) {
-            self.requested_at = None;
-            return;
-        }
-        let now = Instant::now();
-        let delay = Duration::from_millis(200);
-        if self.requested_at.is_none_or(|(r, _)| r != req) {
-            self.requested_at = Some((req, now + delay));
-            ctx.request_repaint_after(delay);
-            return;
-        }
-        let (_, at) = self.requested_at.unwrap();
-        if now < at {
-            ctx.request_repaint_after(at - now);
-            return;
-        }
-        if viewer
-            .control
-            .resize_virtual(req.width, req.height, req.scale)
-            .is_ok()
+        match self
+            .follow
+            .poll(Instant::now(), view, || self.config.request(ctx, size))
         {
-            self.last_request = Some(req);
+            follow::Step::Idle => (),
+            follow::Step::Wait(delay) => ctx.request_repaint_after(delay),
+            follow::Step::Send(request) => {
+                if viewer.control.resize_display(request).is_ok() {
+                    if hp {
+                        // The writer may still be busy or see a held button.
+                        // Only its route events acknowledge the HP request.
+                        ctx.request_repaint_after(follow::DEBOUNCE);
+                    } else {
+                        self.follow.accepted(request);
+                    }
+                }
+            }
         }
-        self.requested_at = None;
     }
 }
 

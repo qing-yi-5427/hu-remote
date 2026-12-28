@@ -37,6 +37,8 @@ impl Studio {
             return;
         }
         self.mode.mini = !self.mode.mini;
+        self.follow
+            .mini(self.mode.mini, ctx.content_rect().size().into());
         if self.mode.mini {
             let restore = self.placement.snapshot(ctx, self.hwnd, false);
             restore.unmaximize(ctx, self.hwnd);

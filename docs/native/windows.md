@@ -292,3 +292,20 @@ python -B qa/native/windows_ab.py --build native --exe $nativeQaExe --mode virtu
 python -B qa/native/windows_ab.py --build native --exe $nativeQaExe --mode hevc --sender-reports --diagnostics --seconds 10 --theme dark --output .work/diagnostics-hevc
 python -B qa/native/windows_ab.py --build native --exe $nativeQaExe --mode h264 --sender-reports --diagnostics --seconds 10 --language en --theme light --output .work/diagnostics-avc
 ```
+
+### 动态虚拟屏与按键顺序
+
+Windows 高性能会话在用户停止拖动 250 毫秒后比较 ARD 实际发送的模式。通常至少相差 24 个 Mac 点才请求改变。原生像素匹配模式比较对齐、限幅后的像素，显示倍率变化仍单独判断。标准虚拟屏沿用 200 毫秒和 2 点的设置。自定义尺寸及固定 4K 在连接时确定目标，在会话内明确应用新设置时重新确定。跨显示器、迷你预览和还原本身不应把临时尺寸传给 Mac。
+
+控制消息进入队列并不代表已经发出。高性能路径由写入线程确认实际请求，正在拖动或重协商时保留最新窗口目标。若首次重协商被拒或返回的仍是原画面，协议层恢复上次请求，客户端用当前窗口重算。相同模式再次失败后不会无限重发。新尺寸已经准备但画面仍不可见时，指针保持锁定。
+
+键盘可在已确认的虚拟会话改尺寸时继续工作，滚轮和捏合在入队和发送时都检查尺寸状态。此期间按住的鼠标组合须全部松开后才允许新点击。来自原版 `_sendMouse`、`_handleWheel` 和 `sendKey` 的 147 组参考输入包含三种新点击及各七种起始和追加按键组合。Rust 对入队和写入两种先后关系分别检查。
+
+```powershell
+node --test --test-concurrency=1 vendor/viewer/ard/tests/test.studio-mini.js vendor/viewer/ard/tests/test.hp-virtual-display.js vendor/viewer/ard/tests/test.virtual-gate.js
+node qa/native/wire-reference.mjs
+cargo test -p ard-core --lib session::tests::resize
+cargo test -p ard-desktop --no-default-features --bin hu-remote studio::follow
+```
+
+在 v0.3.5 独立源码树上首条命令对应的三个文件合计 101 项通过。独立编译窗口跟随与显示模式模块通过 9 项。完整客户端、真实窗口和换屏协商按单独的运行记录判定。

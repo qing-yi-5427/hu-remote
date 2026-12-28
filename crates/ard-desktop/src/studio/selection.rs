@@ -147,7 +147,8 @@ impl Studio {
             .send(choice)
             .map_err(|_| t("连接已取消。"))?;
         self.session_profile = Some(profile);
-        self.last_request = request;
+        self.follow
+            .start(request, self.config.profile.virtual_resolution);
         self.message = t("正在连接 Mac…").into();
         Ok(())
     }
