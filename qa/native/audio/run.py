@@ -74,7 +74,7 @@ def main():
         if args.decoder_only:
             subprocess.run([*head, "--ignored", decoders], cwd=cwd, check=True)
             return
-        filters = ["--skip", "does_not_search_current_working_directory"]
+        filters = ["--skip", "does_not_search_current_working_directory", "--skip", "clock_probe::"]
         if os.environ.get("HU_QA_AUDIO_DEFER") != "1":
             filters.extend(["--skip", "muted_wasapi_late_packet_then_expiry"])
         elif "muted_wasapi_late_packet_then_expiry" not in listing:

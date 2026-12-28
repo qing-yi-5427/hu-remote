@@ -162,19 +162,27 @@ pub(super) struct Device {
     _audio_thread: Option<super::preparation::AudioThread>,
 }
 
+#[cfg(all(test, feature = "qa"))]
+#[path = "clock_probe.rs"]
+mod clock_probe;
+
+fn wave_format() -> WAVEFORMATEX {
+    WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
+        nChannels: AUDIO_CHANNELS as u16,
+        nSamplesPerSec: AUDIO_RATE,
+        nAvgBytesPerSec: AUDIO_RATE * size_of::<Stereo>() as u32,
+        nBlockAlign: size_of::<Stereo>() as u16,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    }
+}
+
 impl Device {
     pub fn open(#[cfg(feature = "qa")] startup: &mut super::preparation::Startup) -> Result<Self> {
         #[cfg(feature = "qa")]
         let activation = Instant::now();
-        let format = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
-            nChannels: AUDIO_CHANNELS as u16,
-            nSamplesPerSec: AUDIO_RATE,
-            nAvgBytesPerSec: AUDIO_RATE * size_of::<Stereo>() as u32,
-            nBlockAlign: size_of::<Stereo>() as u16,
-            wBitsPerSample: 32,
-            cbSize: 0,
-        };
+        let format = wave_format();
         let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
