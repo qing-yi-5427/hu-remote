@@ -114,7 +114,16 @@ impl SessionControl {
     }
 
     pub fn take_frame(&self) -> Option<Frame> {
+        if !self.rfb_active() {
+            return None;
+        }
         self.shared.take_frame()
+    }
+
+    /// Check again when consuming FrameReady. Messages can remain in a
+    /// platform queue after a transport or window has changed ownership.
+    pub fn rfb_active(&self) -> bool {
+        self.shared.advanced.rfb_allowed()
     }
 
     /// Return the unmodified frame to the same session after uploading its damaged regions.

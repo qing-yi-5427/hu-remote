@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct AdvancedOptions {
     /// An initially view-only connection cannot be promoted by remote traffic.
     pub view_only: bool,
@@ -99,7 +99,9 @@ impl AdvancedState {
         self.route.as_ref().is_none_or(|r| r.exchange())
     }
     pub fn rfb_allowed(&self) -> bool {
-        self.route.as_ref().is_none_or(|r| r.pixels())
+        // A granted virtual login may send framebuffer rectangles during
+        // HP negotiation. Only the controlled fallback selects those pixels.
+        self.route.as_ref().is_none_or(|r| !r.hp() && r.pixels())
     }
     pub fn writable(&self) -> Result<(), Error> {
         if !self.exchange_allowed() {
@@ -110,5 +112,30 @@ impl AdvancedState {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{VideoOptions, hp_control::VideoCodec, video::Route};
+    use std::sync::Arc;
+
+    #[test]
+    fn granted_rfb_cannot_retire_hp_before_a_controlled_fallback() {
+        let video = VideoOptions::new(VideoCodec::Hevc, Arc::new(|_| {}));
+        let state = AdvancedState {
+            enabled: true,
+            route: Some(Route::new(true, Some(video), None).unwrap()),
+            ..Default::default()
+        };
+        let route = state.route.as_ref().unwrap();
+        assert!(!state.rfb_allowed());
+        route.encrypted();
+        assert!(!state.rfb_allowed());
+        assert!(route.select_rfb());
+        assert!(state.rfb_allowed());
+        route.close();
+        assert!(!state.rfb_allowed());
     }
 }
