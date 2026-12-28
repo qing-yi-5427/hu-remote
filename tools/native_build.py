@@ -97,7 +97,7 @@ def windows_nasm_environment(
     return {**env, "NASM": str(binary)}
 
 
-def _coff_symbols(path: Path) -> set[bytes]:
+def coff_symbols(path: Path) -> set[bytes]:
     """Defined symbols from the first linker member of an MSVC library."""
     data = path.read_bytes()
     if data[:8] != b"!<arch>\n" or data[8:24].strip() != b"/" or data[66:68] != b"`\n":
@@ -120,7 +120,7 @@ def verify_windows_openh264(out_dir: Path, *, enabled: bool = True) -> None:
         ("decoder", {b"WelsBlockZero16x16_sse2", b"WelsDecoderI4x4LumaPredH_sse2"}),
     ):
         path = out_dir / f"openh264_{name}.lib"
-        defined = _coff_symbols(path)
+        defined = coff_symbols(path)
         if not enabled:
             if defined & required:
                 raise RuntimeError(f"OpenH264 baseline contains assembly in {path}")

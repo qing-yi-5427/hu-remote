@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Build Hu's replaceable AAC-ELD DLL from source with MSVC and Git for Windows."""
+"""Build the replaceable AAC-ELD DLL and optional HEVC 4:4:4 adapter."""
 from __future__ import annotations
 
 import argparse
@@ -82,9 +82,20 @@ def toolchain(work: Path, package: Path):
     return bash, env
 
 
-def libraries(work: Path, package: Path, jobs: int):
+def libraries(work: Path, package: Path, jobs: int, *, hevc=False, nasm=None):
     src = work / "ffmpeg-9.0"
     bash, env = toolchain(work, package)
+    flags = FLAGS
+    if hevc:
+        from native_build import windows_nasm_environment
+
+        # FFmpeg invokes nasm by name. This bin directory is private to
+        # the build and already contains the verified MSYS2 Make tool.
+        asm = windows_nasm_environment({}, work / "nasm", nasm)
+        shutil.copyfile(asm["NASM"], work / "usr/bin/nasm.exe")
+        env["PATH"] = str(work / "usr/bin") + os.pathsep + env["PATH"]
+        flags = [arg for arg in FLAGS if arg != "--disable-x86asm"]
+        flags += ["--enable-decoder=hevc", "--enable-x86asm"]
     def run(*args):
         subprocess.run([bash, "--noprofile", "--norc", *args], cwd=src, env=env, check=True)
     # The Chinese-only MSVC toolset prints "Microsoft (R)" after the
@@ -101,22 +112,44 @@ def libraries(work: Path, package: Path, jobs: int):
     # Retain filenames and exact assertion line numbers without leaking the
     # operator's temporary directory into the distributed DLL.
     changes = {"configure": original}
-    for name in ("libavcodec/bytestream.h", "libavcodec/aacsbr_template.c"):
+    diagnostics = ["libavcodec/bytestream.h", "libavcodec/aacsbr_template.c"]
+    if hevc:
+        diagnostics.append("libavcodec/aom_film_grain_template.c")
+    for name in diagnostics:
         source = src / name
         changes[name] = source.read_bytes()
         prefix = f'/* Hu Remote 2026-12-28: relative diagnostics. */\n#line 1 "{name}"\n'
         source.write_bytes(prefix.encode() + changes[name])
+    if hevc:
+        # Keep AAC-ELD's floating-point transform and mixing identical to the
+        # original no-assembly DLL. Its x86 transform can select FMA under
+        # NASM, which changes individual PCM samples. HEVC retains SIMD.
+        preserve_audio_transforms(src, changes)
     with (work / "ffmpeg-changes.diff").open("wb") as out:
         for name, before in changes.items():
             out.writelines(difflib.diff_bytes(
                 difflib.unified_diff, before.splitlines(True), (src / name).read_bytes().splitlines(True),
                 f"a/{name}".encode(), f"b/{name}".encode()))
-    run("./configure", *FLAGS)
+    run("./configure", *flags)
     run("-c", f"make -r -j{jobs} libavcodec/avcodec.lib libavutil/avutil.lib")
     return src, env
 
 
-def link(src: Path, env: dict[str, str]):
+def preserve_audio_transforms(src: Path, changes: dict[str, bytes]):
+    for name, check in (
+        ("libavutil/tx.c", b"#if HAVE_X86ASM"),
+        ("libavutil/float_dsp.c", b"#elif ARCH_X86 && HAVE_X86ASM"),
+    ):
+        path = src / name
+        original = path.read_bytes()
+        if original.count(check) != 1:
+            raise ValueError(f"Expected one x86 float dispatch site in {name}")
+        changes[name] = original
+        relative = check.split()[0] + b" 0 /* Hu Remote 2026-12-28: retain AAC float C path. */"
+        path.write_bytes(original.replace(check, relative))
+
+
+def link(src: Path, env: dict[str, str], *, hevc=False):
     config = (src / "config.h").read_bytes()
     for token in (b'#define FFMPEG_LICENSE "LGPL version 2.1 or later"',
                   b"#define CONFIG_GPL 0", b"#define CONFIG_NONFREE 0",
@@ -125,24 +158,42 @@ def link(src: Path, env: dict[str, str]):
             raise ValueError(f"Unexpected FFmpeg build, missing {token}")
     components = (src / "config_components.h").read_text(encoding="utf-8")
     enabled = [line.split()[1] for line in components.splitlines() if line.endswith("_DECODER 1")]
-    if enabled != ["CONFIG_AAC_DECODER"]:
+    expected = ["CONFIG_AAC_DECODER"]
+    if hevc:
+        expected.append("CONFIG_HEVC_DECODER")
+        from native_build import coff_symbols
+
+        symbols = coff_symbols(src / "libavcodec/avcodec.lib")
+        required = {b"ff_hevc_add_residual_8_8_sse2", b"ff_hevc_put_bi_pel_pixels16_8_sse4"}
+        if b"#define HAVE_X86ASM 1" not in config or not required <= symbols:
+            raise ValueError("Missing x86 HEVC SIMD routines")
+    if sorted(enabled) != expected:
         raise ValueError(f"Unexpected FFmpeg decoders: {enabled}")
     cl = Path(env["VCTOOLSINSTALLDIR"]) / "bin/Hostx64/x64/cl.exe"
     shutil.copyfile(SUPPORT / "decoder.c", src / "decoder.c")
+    files = ["decoder.c"]
+    if hevc:
+        adapter = SUPPORT / "hevc.c"
+        if not adapter.is_file():
+            adapter = ROOT / "android/tools/hevc.c"
+        shutil.copyfile(adapter, src / "hevc.c")
+        files.append("hevc.c")
     subprocess.run([
         cl, "/nologo", "/utf-8", "/std:c17", "/LD", "/MT", "/O2", "/Gy", "/Brepro",
-        "/I.", "/Icompat/stdbit", "/Icompat/atomics/win32", "decoder.c",
+        "/I.", "/Icompat/stdbit", "/Icompat/atomics/win32", *files,
         "libavcodec/avcodec.lib", "libavutil/avutil.lib", "ole32.lib", "user32.lib",
         "bcrypt.lib", "/link", f"/OUT:{NAME}", "/INCREMENTAL:NO", "/Brepro",
         "/OPT:REF", "/OPT:ICF", "/DYNAMICBASE", "/NXCOMPAT"
     ], cwd=src, env=env, check=True)
     library = src / NAME
-    if str(src.parent).encode() in library.read_bytes():
-        raise ValueError("Native decoder embeds an absolute build path")
+    data = library.read_bytes()
+    for directory in {str(src.parent), src.parent.as_posix()}:
+        if any(directory.encode(encoding) in data for encoding in ("utf-8", "utf-16le")):
+            raise ValueError("Native decoder embeds an absolute build path")
     return library
 
 
-def package_sources(output: Path, archive: Path, src: Path):
+def package_sources(output: Path, archive: Path, src: Path, *, hevc=False):
     sources = output / "hu-avcodec-aac-source"
     files = {
         archive: ARCHIVE,
@@ -153,6 +204,12 @@ def package_sources(output: Path, archive: Path, src: Path):
         SUPPORT / "decoder.c": "build_native_audio/decoder.c",
         Path(__file__): "build_native_audio.py",
     }
+    if hevc:
+        files.update({
+            src / "hevc.c": "build_native_audio/hevc.c",
+            SUPPORT / "NOTICE-HEVC.txt": "build_native_audio/NOTICE-HEVC.txt",
+            HERE / "native_build.py": "native_build.py",
+        })
     for source, relative in files.items():
         target = sources / relative
         target.parent.mkdir(exist_ok=True, parents=True)
@@ -180,9 +237,9 @@ def build(args):
                 package.write_bytes(response.read(2 << 20))
         with tarfile.open(archive, "r:xz") as tar:
             tar.extractall(work, filter="data")
-        src, env = libraries(work, package, args.jobs)
-        library = link(src, env)
-        package_sources(output, archive, src)
+        src, env = libraries(work, package, args.jobs, hevc=args.hevc, nasm=args.nasm_package)
+        library = link(src, env, hevc=args.hevc)
+        package_sources(output, archive, src, hevc=args.hevc)
         target = output / NAME
         shutil.copyfile(library, target)
         with target.open("rb") as stream:
@@ -197,8 +254,14 @@ if __name__ == "__main__":
                         help=f"local copy of {MAKE_PACKAGE} for offline builds")
     parser.add_argument("--source", type=Path,
                         help="explicit replacement source tar.xz with an ffmpeg-9.0/ root")
+    parser.add_argument("--hevc", action="store_true",
+                        help="also enable the optional native 8-bit HEVC 4:4:4 compatibility decoder")
+    parser.add_argument("--nasm-package", type=Path,
+                        help="local NASM 3.02 win64 archive for an offline HEVC build")
     parser.add_argument("-j", "--jobs", type=int, default=4)
     options = parser.parse_args()
     if not 1 <= options.jobs <= 64:
         parser.error("jobs must be in [1, 64]")
+    if options.nasm_package and not options.hevc:
+        parser.error("--nasm-package requires --hevc")
     build(options)
