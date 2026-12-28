@@ -130,7 +130,7 @@ internal class NativeExchange(
         }
         if (read.purpose == Purpose.FINDER) {
             val paths = text.split('\n').map { it.removeSuffix("\r") }.filter(String::isNotEmpty).distinct()
-            if (paths.size !in 1..16 || paths.any { !safePath(it) }) return
+            if (paths.size !in 1..MAX_RECEIVED_FILES || paths.any { !safePath(it) }) return
             finder = false
             fire("selection", JSONObject().put("paths", JSONArray(paths)))
             return
@@ -202,7 +202,6 @@ internal class NativeExchange(
     private var batch: Batch? = null
     private var finder = false
     private var finderSerial = 0
-    private var lastProgress = 0L
     private fun safePath(path: String) = path.startsWith('/') && path.length <= 1279 &&
         path.none(Char::isISOControl) && path.split('/').none { it == ".." || it == "." } &&
         safeFileName(path.substringAfterLast('/'))
@@ -221,7 +220,8 @@ internal class NativeExchange(
         }
         val send = data.optJSONArray("files")
         val items = send ?: data.optJSONArray("paths") ?: return fire("transferError")
-        if (items.length() !in 1..16) return fire("transferError")
+        val limit = if (send == null) MAX_RECEIVED_FILES else MAX_PICKED_FILES
+        if (items.length() !in 1..limit) return fire("transferError")
         val order = SessionNative.invalidate(handle, epoch, false)
         val job = Batch(items, if (send != null) data.optString("folder") else null, order)
         batch = job
@@ -235,7 +235,6 @@ internal class NativeExchange(
             fire("transferred", JSONObject().put("received", job.folder == null))
             return
         }
-        lastProgress = 0L
         if (job.folder == null) {
             val path = job.items.optString(job.index)
             if (!safePath(path)) return cancel("transferError")
@@ -263,12 +262,13 @@ internal class NativeExchange(
         }
     }
 
-    fun progress(value: Long) {
-        val job = batch ?: return
+    private fun ticketOf(bytes: ByteArray?) = bytes?.takeIf { it.size == 8 }
+        ?.let { java.nio.ByteBuffer.wrap(it).long }
+
+    fun progress(value: Long, ticket: ByteArray?) {
+        val job = batch?.takeIf { it.ticket == ticketOf(ticket) } ?: return
         val done = value ushr 32
         val total = value and 0xffffffffL
-        if (done < total && now() - lastProgress < 100) return
-        lastProgress = now()
         fire("progress", JSONObject().put("n", done).put("total", total)
             .put("index", job.index).put("count", job.items.length()))
     }
@@ -288,8 +288,7 @@ internal class NativeExchange(
 
     fun incoming(image: Boolean, meta: Long, label: String, ticket: ByteArray?) {
         val token = (meta ushr 32).toInt()
-        if (!image && (ticket == null || ticket.size != 8 ||
-                java.nio.ByteBuffer.wrap(ticket).long != batch?.ticket)) {
+        if (!image && (batch == null || ticketOf(ticket) != batch?.ticket)) {
             SessionNative.destination(handle, epoch, token, null)
             return
         }

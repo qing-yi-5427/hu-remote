@@ -11,7 +11,8 @@ use std::{
     fs::File,
     io::{self, Read, Seek, Write},
     path::Path,
-    sync::{atomic::AtomicI32, mpsc},
+    sync::{Condvar, MutexGuard, atomic::AtomicI32, mpsc},
+    time::Instant,
 };
 
 const MAX_IMAGE: usize = 8 * 1024 * 1024;
@@ -27,6 +28,17 @@ struct Blob {
 struct Transfer {
     ticket: jlong,
     download: Option<DownloadReceipt<File>>,
+    last_progress: Option<Instant>,
+}
+
+impl Transfer {
+    fn new(ticket: jlong, download: Option<DownloadReceipt<File>>) -> Self {
+        Self {
+            ticket,
+            download,
+            last_progress: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -38,6 +50,7 @@ pub(super) struct Transfers {
     // Lock only across native admission and token changes. Never wait
     // for the provider, the session worker or an Android callback here.
     job: Mutex<Option<Transfer>>,
+    retired: Condvar,
 }
 
 impl Transfers {
@@ -50,11 +63,44 @@ impl Transfers {
     }
 
     fn invalidate(&self, image: bool) -> jlong {
+        // Pair file invalidation with admission. A worker that has already
+        // passed the ticket check must publish its job before cancel runs.
+        let _slot = (!image).then(|| self.job.lock().unwrap());
         let ticket = self.tickets[image as usize].fetch_add(1, Ordering::AcqRel) + 1;
         if !image {
-            self.finish(false);
+            // Uploaded and TransferError carry no token. Keep their owner
+            // installed until the pump consumes the terminal event.
+            self.retired.notify_all();
         }
         ticket
+    }
+
+    /// File workers only. Releasing the lock during the wait allows the
+    /// event pump and UI cancellation to proceed while the old job retires.
+    fn reserve(&self, ticket: jlong) -> Option<MutexGuard<'_, Option<Transfer>>> {
+        let (slot, _) = self
+            .retired
+            .wait_timeout_while(self.job.lock().unwrap(), Duration::from_secs(2), |slot| {
+                self.ticket(false) == ticket
+                    && slot.as_ref().is_some_and(|job| job.ticket != ticket)
+            })
+            .unwrap();
+        (self.ticket(false) == ticket && slot.is_none()).then_some(slot)
+    }
+
+    pub(super) fn progress(&self, now: Instant, done: u64, total: u64) -> Option<jlong> {
+        let mut slot = self.job.lock().unwrap();
+        let job = slot.as_mut()?;
+        if self.ticket(false) != job.ticket
+            || (done < total
+                && job
+                    .last_progress
+                    .is_some_and(|t| now.duration_since(t) < Duration::from_millis(100)))
+        {
+            return None;
+        }
+        job.last_progress = Some(now);
+        Some(job.ticket)
     }
 
     pub(super) fn finish(&self, upload_only: bool) -> Option<jlong> {
@@ -63,6 +109,7 @@ impl Transfers {
             return None;
         }
         let job = slot.take()?;
+        self.retired.notify_all();
         (self.ticket(false) == job.ticket).then_some(job.ticket)
     }
 
@@ -75,20 +122,16 @@ impl Transfers {
         size: u64,
         source: impl Read + Send + 'static,
     ) -> bool {
-        let mut job = self.job.lock().unwrap();
-        if job.is_some() || self.ticket(false) != ticket {
+        let Some(mut job) = self.reserve(ticket) else {
             return false;
-        }
+        };
         if control
             .upload_reader(name, folder, size, modified_now(), source)
             .is_err()
         {
             return false;
         }
-        *job = Some(Transfer {
-            ticket,
-            download: None,
-        });
+        *job = Some(Transfer::new(ticket, None));
         true
     }
 
@@ -158,6 +201,7 @@ impl Transfers {
             {
                 return Ok(()); // A cancelled operation must not consume its successor.
             }
+            self.retired.notify_all();
             slot.take().unwrap()
         };
         if job.ticket != self.ticket(false) {
@@ -265,17 +309,16 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_download(
         };
         // Serialize installation of the receipt with DownloadReady and
         // cancellation. Even an empty file can finish immediately.
-        let mut slot = c.exchange.job.lock().unwrap();
-        if slot.is_some() || c.exchange.ticket(false) != ticket || !c.writable() {
+        let Some(mut slot) = c.exchange.reserve(ticket) else {
+            return Ok(0);
+        };
+        if !c.writable() {
             return Ok(0);
         }
         let Ok(receipt) = c.control.download_writer(path, file) else {
             return Ok(0);
         };
-        *slot = Some(Transfer {
-            ticket,
-            download: Some(receipt),
-        });
+        *slot = Some(Transfer::new(ticket, Some(receipt)));
         Ok(1)
     })
 }
@@ -598,18 +641,49 @@ mod tests {
     fn invalidate_stops_an_old_completion_from_affecting_the_next_batch() {
         let exchange = Transfers::default();
         let first = exchange.invalidate(false);
-        *exchange.job.lock().unwrap() = Some(Transfer {
-            ticket: first,
-            download: None,
-        });
+        *exchange.reserve(first).unwrap() = Some(Transfer::new(first, None));
         let current = exchange.invalidate(false);
         assert_ne!(current, first);
+        assert!(exchange.reserve(first).is_none());
+        assert_eq!(exchange.job.lock().unwrap().as_ref().unwrap().ticket, first);
+        assert_eq!(exchange.progress(Instant::now(), 1, 2), None);
         assert_eq!(exchange.finish(true), None);
-        *exchange.job.lock().unwrap() = Some(Transfer {
-            ticket: current,
-            download: None,
-        });
+        *exchange.reserve(current).unwrap() = Some(Transfer::new(current, None));
+        assert!(exchange.reserve(current).is_none());
         assert_eq!(exchange.finish(true), Some(current));
         assert_eq!(exchange.finish(false), None);
+    }
+
+    #[test]
+    fn replacement_waits_for_the_previous_error_and_rate_limits_progress_before_jni() {
+        let exchange = Transfers::default();
+        let first = exchange.invalidate(false);
+        *exchange.reserve(first).unwrap() = Some(Transfer::new(first, None));
+        let current = exchange.invalidate(false);
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| {
+                let mut slot = exchange.reserve(current).unwrap();
+                *slot = Some(Transfer::new(current, None));
+            });
+            // Discard the untagged terminal error of the cancelled job.
+            assert_eq!(exchange.finish(false), None);
+            next.join().unwrap();
+        });
+        let at = Instant::now();
+        assert_eq!(exchange.progress(at, 1, 4), Some(current));
+        assert_eq!(
+            exchange.progress(at + Duration::from_millis(99), 2, 4),
+            None
+        );
+        assert_eq!(
+            exchange.progress(at + Duration::from_millis(100), 3, 4),
+            Some(current)
+        );
+        assert_eq!(
+            exchange.progress(at + Duration::from_millis(101), 4, 4),
+            Some(current)
+        );
+        assert_eq!(exchange.finish(false), Some(current));
+        assert_eq!(exchange.progress(at, 4, 4), None);
     }
 }

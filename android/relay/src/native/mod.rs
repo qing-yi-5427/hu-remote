@@ -435,14 +435,19 @@ fn pump(
                 conn.exchange.publish(env, listener, true, mime, data)?;
             }
             Event::Studio(StudioEvent::TransferProgress { done, total }) => {
-                notify(
-                    env,
-                    listener,
-                    10,
-                    ((done as i64) << 32) | (total as i64),
-                    None,
-                    None,
-                )?;
+                if let Some(ticket) = conn
+                    .exchange
+                    .progress(std::time::Instant::now(), done, total)
+                {
+                    notify(
+                        env,
+                        listener,
+                        10,
+                        ((done as i64) << 32) | (total as i64),
+                        None,
+                        Some(&ticket.to_be_bytes()),
+                    )?;
+                }
             }
             Event::Studio(StudioEvent::Uploaded(_)) => {
                 if let Some(ticket) = conn.exchange.finish(true) {

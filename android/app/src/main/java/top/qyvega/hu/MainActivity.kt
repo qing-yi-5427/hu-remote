@@ -357,7 +357,7 @@ class MainActivity : Activity() {
         val clip = data?.clipData
         val uris = if (resultCode != RESULT_OK) emptyList()
             else if (clip == null) listOfNotNull(data?.data)
-            else (0 until minOf(clip.itemCount,32)).mapNotNull { clip.getItemAt(it).uri }
+            else (0 until minOf(clip.itemCount,MAX_PICKED_FILES)).mapNotNull { clip.getItemAt(it).uri }
         call?.invoke(uris.filter { it.scheme == "content" && it.authority != "$packageName.share" })
     }
 

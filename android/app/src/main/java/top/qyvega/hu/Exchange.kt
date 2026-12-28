@@ -30,8 +30,11 @@ internal class Download(context: Context, name: String, type: String) : Closeabl
         catch (e: Exception) { resolver.delete(uri,null,null); throw e }
     private var saved = false
 
-    fun commit() {
+    fun commit(allowed: () -> Boolean = { true }) {
         output.close()
+        // Closing a provider stream may block. Recheck just before the
+        // MediaStore update that makes these bytes visible to other apps.
+        check(allowed())
         check(resolver.update(uri,ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING,0) },null,null)==1)
         saved = true
     }
@@ -71,7 +74,8 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     private var remaining = 0
     private var imageFormat = ""
     private var manual = false
-    @Volatile private var expected = ArrayDeque<String>()
+    private var transfer: FileBatch? = null
+    private var writing: FileBatch? = null
     private var progress: Panel? = null
     private var status: TextView? = null
     private var dragPermission: DragAndDropPermissions? = null
@@ -309,7 +313,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
             DragEvent.ACTION_DRAG_STARTED -> e.clipDescription!=null
             DragEvent.ACTION_DROP -> {
                 val items=e.clipData
-                val uris=(0 until minOf(32,items.itemCount)).mapNotNull { items.getItemAt(it).uri }
+                val uris=(0 until minOf(MAX_PICKED_FILES,items.itemCount)).mapNotNull { items.getItemAt(it).uri }
                     .filter { it.scheme=="content" && it.authority!=a.packageName+".share" }
                 if (uris.isEmpty()) false else {
                     dragPermission = a.requestDragAndDropPermissions(e)
@@ -355,39 +359,46 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
 
     internal fun send(uris: List<Uri>,folder: String) {
         if (!trusted() || uris.isEmpty() || transferring) { if (!transferring) releaseDrag(); return }
-        begin()
-        val ticket=progress
+        val ticket=begin()
         a.io.execute {
+            // Do not publish partially queried or already cancelled URIs
+            // into the inbox used by the active session.
+            val prepared=mutableMapOf<String,Pair<Uri,Int>>()
             val items=runCatching {
                 val files=JSONArray()
                 for (uri in uris) {
+                    check(ticket.active)
                     resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE),null,null,null)?.use {
                         require(it.moveToFirst())
                         val name=it.getString(0)
                         val size=if (it.isNull(1)) -1L else it.getLong(1)
                         require(size in -1..MAX_FILE.toLong() && safeFileName(name))
                         val token=UUID.randomUUID().toString()
-                        incoming[token]=uri to MAX_FILE
+                        prepared[token]=uri to MAX_FILE
                         files.put(JSONObject().put("name",name).put("size",size).put("token",token))
                     } ?: error("file")
                 }
                 files
             }.getOrNull()
             a.runOnUiThread {
-                if (ticket!==progress || !trusted()) return@runOnUiThread
+                if (ticket!==transfer || !trusted()) return@runOnUiThread
                 if (items==null) complete(t("无法打开文件"))
-                else s.command("transfer",JSONObject().put("files",items).put("folder",folder))
+                else {
+                    incoming.putAll(prepared)
+                    s.command("transfer",JSONObject().put("files",items).put("folder",folder))
+                }
             }
         }
     }
 
     internal fun receive(paths: List<String>) {
-        if (!trusted() || transferring || paths.isEmpty() || paths.size>16) return
-        expected=ArrayDeque(paths.map { it.substringAfterLast('/') })
-        begin()
+        if (!trusted() || transferring || paths.isEmpty() || paths.size>MAX_RECEIVED_FILES) return
+        begin(paths)
         s.command("transfer",JSONObject().put("paths",JSONArray(paths)))
     }
-    private fun begin() {
+    private fun begin(paths: List<String> = emptyList()): FileBatch {
+        val ticket = FileBatch(paths)
+        transfer = ticket
         progress=panel(t("文件传输")) {
             status=text(t("正在准备")).apply { pad(8) }
             body.add(status!!)
@@ -398,8 +409,10 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                 if (progress===panel) cancel()
             }
         }
+        return ticket
     }
     private fun cancel() {
+        transfer?.cancel()
         s.command("cancel")
         complete(null)
     }
@@ -408,7 +421,8 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         dragPermission=null
     }
     private fun complete(message: String?) {
-        expected=ArrayDeque()
+        transfer?.cancel()
+        transfer=null
         val old=progress
         progress=null
         old?.close()
@@ -421,7 +435,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         runCatching { output?.close() }
         target?.close()
         image?.delete()
-        output=null; remaining=0; target=null; image=null
+        output=null; remaining=0; target=null; image=null; writing=null
     }
     private fun ack(id: Int, writer: () -> Unit) {
         if (!active) return
@@ -493,12 +507,14 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                 val size=data.optInt("size",-1)
                 val name=data.optString("name")
                 val seq=clipSequence
-                val permitted=if(kind=="file") progress!=null else focused()
+                val batch = transfer
+                val permitted=if(kind=="file") batch!=null else focused()
                 ack(id) {
                     require(permitted && output==null)
                     if (kind=="file") {
                         require(size in 0..MAX_FILE && safeFileName(name) &&
-                            java.text.Normalizer.normalize(expected.removeFirst(),java.text.Normalizer.Form.NFC)==java.text.Normalizer.normalize(name,java.text.Normalizer.Form.NFC))
+                            batch?.accept(name)==true)
+                        writing=batch
                         target=Download(a,name,"application/octet-stream")
                         output=target!!.output
                     } else {
@@ -531,8 +547,8 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                     }
                     image=null
                 } else {
-                    check(active)
-                    target!!.commit()
+                    val owner = checkNotNull(writing)
+                    target!!.commit { active && owner.active }
                 }
                 discard()
             }
@@ -541,7 +557,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                 if (progress==null) return
                 complete(null)
                 val items=data.getJSONArray("paths")
-                val paths=(0 until minOf(16,items.length())).map { items.getString(it) }
+                val paths=(0 until minOf(MAX_RECEIVED_FILES,items.length())).map { items.getString(it) }
                 ask(t("接收文件"),paths.joinToString("\n"),t("接收")) { receive(paths) }
             }
             "progress" -> {

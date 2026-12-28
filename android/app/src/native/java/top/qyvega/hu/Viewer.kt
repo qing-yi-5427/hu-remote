@@ -299,7 +299,7 @@ internal class Viewer(
                 s.event("displays", JSONObject().put("items", displays))
             }
             9, 12 -> exchange?.incoming(kind == 9, number, text.orEmpty(), bytes)
-            10 -> exchange?.progress(number)
+            10 -> exchange?.progress(number, bytes)
             11 -> exchange?.uploaded(number)
             13 -> exchange?.transferError(number)
             14 -> exchange?.reply(null, true)
