@@ -1,0 +1,199 @@
+use super::*;
+use ard_core::hp_media::AUDIO_RATE;
+use std::path::Path;
+
+/// The 48 kHz stereo silent AAC-ELD access unit from android/tests/hp_fixture.py.
+const SILENCE: [u8; 4] = [0, 0x68, 0x34, 0];
+
+fn stamp(time: Instant, index: u32) -> MediaStamp {
+    MediaStamp {
+        media_at: time + Duration::from_millis(u64::from(index) * 10),
+        sender_ntp: Some((10 << 32) + ((u64::from(index) << 32) / 100)),
+    }
+}
+
+fn silent(time: Instant, generation: u64, index: u32) -> AudioFrame {
+    AudioFrame {
+        generation,
+        seq: index as u16,
+        timestamp: index * AUDIO_SAMPLES as u32,
+        data: SILENCE.to_vec(),
+        lost: 0,
+        first_at: Instant::now(),
+        stamp: stamp(time, index),
+    }
+}
+
+#[test]
+fn volume_is_local_and_muted_data_is_consumed() {
+    assert_eq!(gain(f32::NAN), 0.0);
+    assert_eq!(gain(-0.5), 0.0);
+    assert_eq!(gain(2.0), 1.0);
+    let mut playback = Playout::default();
+    for _ in 0..6 {
+        playback.write(&[[0.5, -0.25]; AUDIO_SAMPLES], None);
+    }
+    let mut data = [[1.0; 2]; AUDIO_SAMPLES];
+    assert!(!playback.read(&mut data, 0.0, 0));
+    assert_eq!(data, [[0.0; 2]; AUDIO_SAMPLES]);
+    assert!(playback.read(&mut data, 0.25, 480));
+    assert_eq!(data, [[0.125, -0.0625]; AUDIO_SAMPLES]);
+    let mut stats = AudioDiagnostics::default();
+    playback.stats(Instant::now(), &mut stats);
+    assert_eq!(stats.queued_samples, 4 * AUDIO_SAMPLES);
+    assert_eq!(stats.played_samples, 2 * AUDIO_SAMPLES as u64);
+    playback.reset();
+    assert!(!playback.read(&mut data, 1.0, 0));
+    assert_eq!(data, [[0.0; 2]; AUDIO_SAMPLES]);
+}
+
+#[test]
+fn correlate_only_presented_audio_and_split_sample_boundaries() {
+    let mut p = Playout::default();
+    let now = Instant::now();
+    let mut stats = AudioDiagnostics::default();
+    let shown = now + Duration::from_millis(68);
+    for i in 0..7 {
+        p.write(&[[0.0; 2]; AUDIO_SAMPLES], Some(stamp(now, i)));
+    }
+    p.shown(stamp(now, 0), shown);
+    let mut data = [[0.0; 2]; 240];
+    assert!(p.read(&mut data, 1.0, 480));
+    assert!(p.read(&mut data, 1.0, 720));
+    p.played(479, now + Duration::from_millis(60));
+    p.stats(shown, &mut stats);
+    assert!(stats.av_skew_us.is_none());
+    p.played(960, now + Duration::from_millis(70));
+    p.stats(now + Duration::from_millis(71), &mut stats);
+    assert!(matches!(stats.av_skew_us, Some(8_000..=8_001)));
+    p.stats(now + Duration::from_secs(2), &mut stats);
+    assert!(stats.av_skew_us.is_none());
+    p.reset();
+    p.conceal(50);
+    p.stats(now, &mut stats);
+    assert!(stats.dropped_samples > 0);
+    assert!(stats.queued_samples <= AUDIO_RATE as usize / 4);
+    assert!(stats.av_skew_us.is_none());
+}
+
+#[test]
+fn settings_and_generation_changes_do_not_open_an_idle_device() {
+    let now = Instant::now();
+    let audio = WindowsAudio::new(true, 0.4).unwrap();
+    fn shareable<T: Send + Sync>(_: &T) {}
+    shareable(&audio);
+    audio.shown(17, stamp(now, 3), now);
+    assert!(!audio.submit(silent(now, 16, 2)));
+    assert_eq!(audio.stats().rejected, 1);
+    audio.set_volume(0.3);
+    assert_eq!(audio.stats().volume, 0.3);
+    audio.set_muted(false);
+    assert!(!audio.stats().muted);
+    audio.set_muted(true);
+    assert!(audio.stats().muted);
+    assert_eq!(audio.stats().generation, Some(17));
+    audio.reset();
+    assert!(audio.stats().generation.is_none());
+    assert!(!audio.stats().active);
+    assert_eq!(audio.stats().device_starts, 0);
+}
+
+#[test]
+#[ignore = "run qa/native/audio/run.py to stage the native DLL"]
+fn native_decoder_recovers_and_matches_legacy_silence() {
+    let mut d = Decoder::open().unwrap();
+    let mut pcm = [[123.5, -1.0]; AUDIO_SAMPLES];
+    assert!(!d.decode(&[], &mut pcm));
+    assert!(!d.decode(&vec![0; 65536], &mut pcm));
+    for _ in 0..10 {
+        assert!(d.decode(&SILENCE, &mut pcm));
+        assert_eq!(pcm, [[0.0; 2]; AUDIO_SAMPLES]);
+    }
+    let junk: Vec<_> = (0..300).map(|i| (i * 37 + 11) as u8).collect();
+    assert!(!d.decode(&junk, &mut pcm));
+    for _ in 0..2 {
+        assert!(d.decode(&SILENCE, &mut pcm));
+        assert_eq!(pcm, [[0.0; 2]; AUDIO_SAMPLES]);
+    }
+
+    let mut samples = Vec::with_capacity(4096);
+    for i in 0..4352 {
+        let t = Instant::now();
+        let success = d.decode(&SILENCE, &mut pcm);
+        let elapsed = t.elapsed().as_nanos();
+        assert!(success);
+        assert_eq!(pcm, [[0.0; 2]; AUDIO_SAMPLES]);
+        if i >= 256 {
+            samples.push(elapsed);
+        }
+    }
+    samples.sort_unstable();
+    let p = |q: usize| samples[(samples.len() * q).div_ceil(100) - 1] as f64 / 1000.0;
+    eprintln!(
+        "Native DLL 4096 silent frames p50={:.2} p95={:.2} p99={:.2} us",
+        p(50),
+        p(95),
+        p(99)
+    );
+}
+
+#[test]
+#[ignore = "requires Windows render endpoint, uses silent media with mute enabled"]
+fn muted_wasapi_output_reset_and_clock() {
+    let audio = WindowsAudio::new(true, 1.0).unwrap();
+    let time = Instant::now();
+    for i in 0..150 {
+        let mut frame = silent(time, 30, i);
+        if i == 25 {
+            frame.lost = 2;
+        }
+        assert!(audio.submit(frame));
+        if i % 2 == 0 {
+            audio.shown(30, stamp(time, i), Instant::now());
+        }
+        if i == 100 {
+            audio.set_volume(0.25);
+        }
+        let next = time + Duration::from_millis(u64::from(i + 1) * 10);
+        thread::sleep(next.saturating_duration_since(Instant::now()));
+    }
+    let first = audio.stats();
+    eprintln!("Muted WASAPI {first:?}");
+    assert!(first.active);
+    assert!(first.muted);
+    assert_eq!(first.volume, 0.25);
+    assert!(first.decoded >= 145 && first.concealed == 2);
+    assert!(first.device_position_samples > 0);
+    assert!(first.played_samples > 48_000);
+    assert_eq!(first.silent_samples, first.rendered_samples);
+    assert_eq!(first.errors + first.queue_drops + first.decode_errors, 0);
+    assert!(first.av_skew_us.is_some());
+    audio.reset();
+    let next = Instant::now();
+    for i in 0..40 {
+        assert!(audio.submit(silent(next, 31, i)));
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!audio.submit(silent(next, 30, 41)));
+    let second = audio.stats();
+    eprintln!("Muted WASAPI after replacement {second:?}");
+    assert_eq!(second.generation, Some(31));
+    assert_eq!(second.device_starts, 2);
+    assert_eq!(second.rejected, 1);
+    assert!(second.av_skew_us.is_none());
+    assert_eq!(second.silent_samples, second.rendered_samples);
+    assert_eq!(second.errors, 0);
+    audio.reset();
+    assert!(!audio.stats().active);
+    assert_eq!(audio.stats().queued_samples, 0);
+    let stop = Instant::now();
+    drop(audio);
+    assert!(stop.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+#[ignore = "run separately with qa/native/audio/run.py, without sidecar DLL"]
+fn does_not_search_current_working_directory() {
+    assert!(Path::new(decoder::LIBRARY_NAME).is_file());
+    assert!(matches!(Decoder::open(), Err(AudioError::Library)));
+}

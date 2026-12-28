@@ -1,0 +1,74 @@
+"""Run staged Hu Windows audio QA with silent input and mute always enabled."""
+import argparse
+import json
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+NAME = "hu-avcodec-aac.dll"
+PREFIX = "native_audio::tests::"
+
+
+def test_binary(args):
+    command = [
+        "cargo", "test", "--locked", "-p", "ard-desktop", "--bin", "hu-remote",
+        "--no-run", "--message-format=json",
+    ]
+    if args.no_default_features:
+        command.append("--no-default-features")
+    if args.release:
+        command.append("--release")
+    if args.target_dir:
+        command.extend(["--target-dir", str(args.target_dir.resolve())])
+    if args.features:
+        command.extend(["--features", args.features])
+    binary = None
+    with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE) as process:
+        for line in process.stdout:
+            message = json.loads(line)
+            if message["reason"] == "compiler-message" and message["message"]["level"] == "error":
+                print(message["message"]["rendered"])
+            if (message["reason"] == "compiler-artifact" and
+                    message["target"]["name"] == "hu-remote" and message.get("executable")):
+                binary = Path(message["executable"])
+    if process.returncode or binary is None:
+        raise SystemExit("ard-desktop test binary could not be built")
+    return binary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dll", type=Path, required=True, help="DLL built with tools/build_native_audio.py")
+    parser.add_argument("--target-dir", type=Path)
+    parser.add_argument("--release", action="store_true")
+    parser.add_argument("--no-default-features", action="store_true")
+    parser.add_argument("--features")
+    args = parser.parse_args()
+    if not args.dll.is_file():
+        parser.error(f"missing DLL at {args.dll}")
+    subprocess.run(["node", HERE / "reference.mjs"], cwd=ROOT, check=True)
+    binary = test_binary(args)
+    with tempfile.TemporaryDirectory(prefix="hu-audio-test-") as temp:
+        work = Path(temp)
+        exe = work / "test.exe"
+        shutil.copyfile(binary, exe)
+        cwd = work / "cwd"
+        cwd.mkdir()
+        shutil.copyfile(args.dll, cwd / NAME)
+        head = [exe, "--nocapture", "--test-threads=1"]
+        listing = subprocess.check_output([exe, "--list"], cwd=cwd).decode()
+        if listing.count(PREFIX) < 6:
+            raise SystemExit("native audio tests missing from binary")
+        # A DLL only in the current directory must not be used.
+        subprocess.run([*head, "--ignored", "--exact", PREFIX + "does_not_search_current_working_directory"],
+                       cwd=cwd, check=True)
+        shutil.copyfile(args.dll, work / NAME)
+        subprocess.run([*head, "--include-ignored", "--skip",
+                        "does_not_search_current_working_directory", PREFIX], cwd=cwd, check=True)
+
+
+if __name__ == "__main__":
+    main()

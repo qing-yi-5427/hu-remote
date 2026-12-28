@@ -1,0 +1,40 @@
+# Windows 原生 AAC-ELD 与 WASAPI
+
+## 选择依据
+
+本机用 [Microsoft AAC Decoder](https://learn.microsoft.com/en-us/windows/win32/medfound/aac-decoder) 的两种裸帧输入格式实测。正对照为 FFmpeg 生成的 AAC-LC 静音，ARD 样本取自 `android/tests/hp_fixture.py`。两种格式均解出 48 kHz、双声道、32 位、1024 对样本的 LC 数据，ELD 的两次 SetInputType 均返回 `0xC00D36B4`。因此 Windows 侧使用独立的 AAC-ELD 解码库，不依赖 WebAssembly、脚本或浏览器。Mac 和 Android 无需安装 DLL。
+
+## 构建及随包内容
+
+环境为 Windows x64、Python 3.12 以上、Git for Windows、Visual Studio 2022 C++ x64 Build Tools、Windows SDK。构建机可使用已有的 [MSYS2 GNU Make](https://packages.msys2.org/packages/make?repo=msys&variant=x86_64) 包，默认从官方仓库拉取 4.4.1-3 并验证固定 SHA-256。Make 只参与构建，不随程序分发。
+
+```powershell
+python qa/native/audio/probe.py
+python tools/build_native_audio.py --output target/release
+# 离线方式
+python tools/build_native_audio.py --output target/release --make-package C:\cache\make-4.4.1-3-x86_64.pkg.tar.zst
+```
+
+输出目录须保留两项。
+
+- `hu-avcodec-aac.dll` 是可替换的 LGPL-2.1-or-later 动态库。适配器和 FFmpeg 在同一 DLL 内。Rust 仅按版本化 C ABI 调用，不链接 FFmpeg 静态库。加载使用实际 exe 所在目录的绝对路径，解析依赖限制在 DLL 目录与 System32。缺库或 ABI 不匹配会进入诊断状态，视频仍可继续。
+- `hu-avcodec-aac-source/` 含原样的 FFmpeg 9.0 源码包、LGPL 和 FFmpeg 组件说明、构建脚本、适配器完整源码、修改补丁和替换步骤。修改只涉及本地化 MSVC 识别与断言路径。启用唯一解码器 AAC，关闭非自由和 GPL 组件、自动依赖、网络、程序及额外媒体库。构建脚本校验生成配置。用户可在此目录运行 `python build_native_audio.py --output rebuilt`，替换 DLL，无需重编译主程序。保留修改、调试、逆向调试替换库的许可，并在产品许可页保留来源和对应源码位置。分发前复核 [FFmpeg 许可说明](https://www.ffmpeg.org/legal.html)。
+
+2026-12-28 在 MSVC 19.44、SDK 10.0.26100.0 上两次独立构建，其中一次仅使用输出源码目录。结果均为 1,148,928 字节，SHA-256 为 `f771d56d13ed1d0df7ac55ae8d5e2a008c9aa429001206075e483c435de94966`。dumpbin 显示依赖仅为 KERNEL32 和 bcrypt，导出仅有三个 v1 函数。不同编译器和 SDK 版本可能产生不同文件。运行时不固定 DLL 摘要。
+
+## 接线与时钟
+
+`WindowsAudio::new(muted, volume)` 为每个会话创建独立工作线程。收到第一帧才加载解码器并打开默认渲染设备。回调 submit 只交付帧，不等待设备。队列容量 25 帧，超限丢弃最旧待处理帧并计数。断线 reset 或收到更新的代次会清空旧输入、重建解码器及 PCM 储备，停止并重置旧端点。设备丢失后下一次音频输入触发重试，最短间隔 500 ms。空闲 2 秒释放设备。
+
+硬件输出使用 [WASAPI 共享模式事件驱动](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)，48 kHz 立体声浮点，端点按需转换。音量只影响应用内 PCM。静音仍按播放速率消费数据，并提交 SILENT。实际显示后传入 `shown(generation, stamp, shown_at)`。[IAudioClock](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition) 到达对应样本后才估计声画时间差，正值表示视频更晚。缺任一路真实 SR 时不显示同步估计，硬件队列时间不能代替扬声器和屏幕的物理测量。
+
+## 复测与边界
+
+```powershell
+python qa/native/audio/run.py --dll target/release/hu-avcodec-aac.dll --features qa
+python qa/native/audio/run.py --dll target/release/hu-avcodec-aac.dll --features qa --no-default-features
+```
+
+脚本使用 Node 运行 v0.3.5 旧解码器，再启动隔离临时目录中的桌面测试。预期的无效 AAC 测试包会在旧库中打印 Invalid data。测试不播放外部媒体，打开真实音频设备时只使用静音输入和静音输出。2026-12-28 在本机的默认特性加 QA 构建中通过 6 项检查，包括 DLL 搜索范围、静音样本、坏帧恢复、增益、丢包填充、设备时钟、切代及旧回调拒绝。190 帧全部解码，2 个缺失帧以静音填补，87,840 对样本全部按 SILENT 提交，无欠载、设备错误或队列丢弃。随后以禁用默认特性的纯原生目标加 QA 重跑这 6 项，190 帧全部解码，87,360 对样本全部静音提交，计数同样无欠载、设备错误或队列丢弃。
+
+同一静音帧逐帧解码，预热 256 次后取 4,096 次。计时包含各自解码器调用边界，不含设备和网络。Node 24.14.0 旧 WASM 的 P50/P95/P99 分别为 6.70/12.60/30.30 μs，MSVC 优化 DLL 经 Rust 测试程序的结果为 3.50/3.60/3.60 μs。静音帧无法代表复杂信号的解码开销或音质。测试时间戳为合成值，不能充当 Mac 实机音画同步结果。非静音监听、长时间运行、默认端点热切换、真实网络和 Mac 到设备的端到端延迟仍需独立验收。

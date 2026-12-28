@@ -1,0 +1,382 @@
+//! Native HP sound. One worker per active session owns the decoder, PCM
+//! reserve and WASAPI apartment. Packet callbacks never call FFmpeg or COM.
+
+mod decoder;
+mod device;
+mod playout;
+
+use std::{
+    collections::VecDeque,
+    io,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use ard_core::hp_media::{AUDIO_SAMPLES, AudioFrame, MediaStamp};
+
+use decoder::Decoder;
+use device::{Apartment, Device, Signal, Wake};
+use playout::{Playout, gain};
+
+type Stereo = [f32; 2];
+const MAX_FRAMES: usize = 25;
+const RETRY: Duration = Duration::from_millis(500);
+const SILENCE_LIMIT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioError {
+    Library,
+    Abi,
+    Decoder,
+    Device(i32),
+    DeviceTimeout,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct AudioDiagnostics {
+    pub generation: Option<u64>,
+    pub received: u64,
+    pub rejected: u64,
+    pub queue_drops: u64,
+    pub decoded: u64,
+    pub decode_errors: u64,
+    pub concealed: u64,
+    pub unavailable: u64,
+    pub underflows: u64,
+    pub dropped_samples: u64,
+    pub queued_samples: usize,
+    pub reserve_samples: usize,
+    pub played_samples: u64,
+    pub rendered_samples: u64,
+    pub silent_samples: u64,
+    pub device_buffer_samples: u32,
+    pub device_padding_samples: u32,
+    pub device_position_samples: u64,
+    pub device_starts: u64,
+    pub errors: u64,
+    pub last_error: Option<AudioError>,
+    pub active: bool,
+    pub muted: bool,
+    pub volume: f32,
+    /// Positive when the picture trails the sound. Requires SRs on both streams.
+    pub av_skew_us: Option<i64>,
+}
+
+struct Inbox {
+    generation: Option<u64>,
+    input: VecDeque<AudioFrame>,
+    shown: Option<(MediaStamp, Instant)>,
+    received: u64,
+    rejected: u64,
+    dropped: u64,
+    stats: AudioDiagnostics,
+}
+
+impl Default for Inbox {
+    fn default() -> Self {
+        Self {
+            generation: None,
+            input: VecDeque::with_capacity(MAX_FRAMES),
+            shown: None,
+            received: 0,
+            rejected: 0,
+            dropped: 0,
+            stats: AudioDiagnostics::default(),
+        }
+    }
+}
+
+struct Shared {
+    inbox: Mutex<Inbox>,
+    revision: AtomicU64,
+    closing: AtomicBool,
+    muted: AtomicBool,
+    volume: AtomicU32,
+    wake: Signal,
+}
+
+impl Shared {
+    fn change(&self, inbox: &mut Inbox, generation: Option<u64>) {
+        inbox.generation = generation;
+        inbox.input.clear();
+        inbox.shown = None;
+        inbox.stats.active = false;
+        inbox.stats.av_skew_us = None;
+        inbox.stats.queued_samples = 0;
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    fn level(&self) -> f32 {
+        if self.muted.load(Ordering::Acquire) {
+            0.0
+        } else {
+            f32::from_bits(self.volume.load(Ordering::Acquire))
+        }
+    }
+
+    fn current(&self, revision: u64) -> bool {
+        !self.closing.load(Ordering::Acquire) && self.revision.load(Ordering::Acquire) == revision
+    }
+}
+
+pub struct WindowsAudio {
+    shared: Arc<Shared>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WindowsAudio {
+    /// Loading and endpoint activation are deferred until the first media unit.
+    pub fn new(muted: bool, volume: f32) -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            inbox: Mutex::new(Inbox::default()),
+            revision: AtomicU64::new(0),
+            closing: AtomicBool::new(false),
+            muted: AtomicBool::new(muted),
+            volume: AtomicU32::new(gain(volume).to_bits()),
+            wake: Signal::new().map_err(io::Error::other)?,
+        });
+        let audio = shared.clone();
+        let join = thread::Builder::new()
+            .name("hu-audio".into())
+            .spawn(move || {
+                if let Err(err) = run(&audio) {
+                    let mut inbox = audio.inbox.lock().unwrap();
+                    inbox.stats.errors += 1;
+                    inbox.stats.last_error = Some(err);
+                    inbox.stats.active = false;
+                    audio.closing.store(true, Ordering::Release);
+                }
+            })?;
+        Ok(Self {
+            shared,
+            join: Some(join),
+        })
+    }
+
+    pub fn submit(&self, frame: AudioFrame) -> bool {
+        if self.shared.closing.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        if frame.generation == 0 || inbox.generation.is_some_and(|g| g > frame.generation) {
+            inbox.rejected += 1;
+            return false;
+        }
+        if inbox.generation != Some(frame.generation) {
+            self.shared.change(&mut inbox, Some(frame.generation));
+        }
+        if inbox.input.len() == MAX_FRAMES {
+            inbox.input.pop_front();
+            inbox.dropped += 1;
+        }
+        let notify = inbox.input.is_empty();
+        inbox.received += 1;
+        inbox.input.push_back(frame);
+        drop(inbox);
+        if notify {
+            self.shared.wake.set();
+        }
+        true
+    }
+
+    pub fn shown(&self, generation: u64, stamp: MediaStamp, at: Instant) {
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        if generation == 0 || inbox.generation.is_some_and(|g| g > generation) {
+            return;
+        }
+        if inbox.generation != Some(generation) {
+            self.shared.change(&mut inbox, Some(generation));
+            self.shared.wake.set();
+        }
+        inbox.shown = Some((stamp, at));
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        self.shared
+            .volume
+            .store(gain(volume).to_bits(), Ordering::Release);
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.shared.muted.store(muted, Ordering::Release);
+    }
+
+    /// Disconnect, abandon a display, or hold during renegotiation. Pending
+    /// old media is never played after a generation change has been processed.
+    pub fn reset(&self) {
+        self.shared
+            .change(&mut self.shared.inbox.lock().unwrap(), None);
+        self.shared.wake.set();
+    }
+
+    pub fn stats(&self) -> AudioDiagnostics {
+        let inbox = self.shared.inbox.lock().unwrap();
+        AudioDiagnostics {
+            generation: inbox.generation,
+            received: inbox.received,
+            rejected: inbox.rejected,
+            queue_drops: inbox.dropped,
+            muted: self.shared.muted.load(Ordering::Acquire),
+            volume: f32::from_bits(self.shared.volume.load(Ordering::Acquire)),
+            ..inbox.stats
+        }
+    }
+}
+
+impl Drop for WindowsAudio {
+    fn drop(&mut self) {
+        self.shared.closing.store(true, Ordering::Release);
+        self.shared.wake.set();
+        if let Some(join) = self.join.take() {
+            // A faulty endpoint driver must not keep the viewer alive.
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while !join.is_finished() && Instant::now() < deadline {
+                thread::park_timeout(Duration::from_millis(1));
+            }
+            if join.is_finished() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+struct Playback {
+    decoder: Option<Decoder>,
+    device: Option<Device>,
+    pcm: Playout,
+    stats: AudioDiagnostics,
+    retry: Instant,
+    last_input: Instant,
+}
+
+impl Playback {
+    fn reset(&mut self) {
+        self.device = None;
+        self.decoder = None;
+        self.pcm.reset();
+        self.stats.active = false;
+        self.stats.device_buffer_samples = 0;
+        self.stats.device_padding_samples = 0;
+        self.stats.device_position_samples = 0;
+        self.retry = Instant::now();
+    }
+
+    fn fail(&mut self, err: AudioError) {
+        self.reset();
+        self.stats.errors += 1;
+        self.stats.last_error = Some(err);
+        self.retry += RETRY;
+    }
+
+    fn input(&mut self, frame: AudioFrame) {
+        self.last_input = Instant::now();
+        if self.last_input < self.retry {
+            self.stats.unavailable += 1;
+            return;
+        }
+        if self.decoder.is_none() {
+            match Decoder::open() {
+                Ok(decoder) => self.decoder = Some(decoder),
+                Err(err) => {
+                    self.fail(err);
+                    self.stats.unavailable += 1;
+                    return;
+                }
+            }
+        }
+        let missing = frame.conceal_samples() / AUDIO_SAMPLES;
+        self.pcm.conceal(missing);
+        self.stats.concealed += missing as u64;
+        let mut pcm = [[0.0; 2]; AUDIO_SAMPLES];
+        if self.decoder.as_mut().unwrap().decode(&frame.data, &mut pcm) {
+            self.pcm.write(&pcm, Some(frame.stamp));
+            self.stats.decoded += 1;
+        } else {
+            self.stats.decode_errors += 1;
+        }
+        if self.device.is_none() {
+            match Device::open() {
+                Ok(device) => {
+                    self.device = Some(device);
+                    self.stats.device_starts += 1;
+                    self.stats.active = true;
+                    self.stats.last_error = None;
+                }
+                Err(error) => self.fail(error.into()),
+            }
+        }
+    }
+}
+
+fn run(shared: &Shared) -> Result<(), AudioError> {
+    let _com = Apartment::enter()?;
+    let mut playback = Playback {
+        decoder: None,
+        device: None,
+        pcm: Playout::default(),
+        stats: AudioDiagnostics::default(),
+        retry: Instant::now(),
+        last_input: Instant::now(),
+    };
+    let mut batch = VecDeque::with_capacity(MAX_FRAMES);
+    let mut revision = 0;
+    while !shared.closing.load(Ordering::Acquire) {
+        let timeout = if playback.device.is_some() {
+            500
+        } else {
+            u32::MAX
+        };
+        let wake = shared.wake.wait(playback.device.as_ref(), timeout)?;
+        if shared.closing.load(Ordering::Acquire) {
+            break;
+        }
+        let (next, shown) = {
+            let mut inbox = shared.inbox.lock().unwrap();
+            std::mem::swap(&mut batch, &mut inbox.input);
+            (shared.revision.load(Ordering::Acquire), inbox.shown.take())
+        };
+        if next != revision {
+            revision = next;
+            playback.reset();
+        }
+        if let Some((stamp, at)) = shown {
+            playback.pcm.shown(stamp, at);
+        }
+        for frame in batch.drain(..) {
+            if !shared.current(revision) {
+                break;
+            }
+            playback.input(frame);
+        }
+        if !shared.current(revision) {
+            continue;
+        }
+        let now = Instant::now();
+        if let Some(device) = &mut playback.device {
+            if now.duration_since(playback.last_input) > SILENCE_LIMIT {
+                playback.reset();
+            } else if matches!(wake, Wake::Render) {
+                if let Err(e) =
+                    device.render(&mut playback.pcm, shared.level(), &mut playback.stats)
+                {
+                    playback.fail(e.into());
+                }
+            } else if now.duration_since(device.last_event) > Duration::from_secs(1) {
+                playback.fail(AudioError::DeviceTimeout);
+            }
+        }
+        playback.pcm.stats(now, &mut playback.stats);
+        let mut inbox = shared.inbox.lock().unwrap();
+        if shared.current(revision) {
+            inbox.stats = playback.stats;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
