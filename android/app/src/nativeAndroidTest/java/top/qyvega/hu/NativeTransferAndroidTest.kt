@@ -8,6 +8,7 @@ import org.junit.Before
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.net.InetAddress
@@ -77,8 +78,26 @@ class NativeTransferAndroidTest {
         fun send(size: Int, input: InputStream): Boolean {
             val ticket = SessionNative.invalidate(id,1,false)
             return input.use {
-                SessionNative.source(id,1,false,ticket,"native.dat","/Users/fixture/Downloads",size.toLong(),it)
+                val stage = if (size < 0) SessionNative.stage(context) else null
+                SessionNative.source(id,1,false,ticket,"native.dat","/Users/fixture/Downloads",size.toLong(),it,stage)
+                    .also { if (stage != null) assertFalse(File(stage).exists()) }
             }
+        }
+        fun receive(contents: ByteArray) {
+            val path = "/Users/fixture/Downloads/native.dat"
+            val stage = SessionNative.stage(context)
+            val ticket = SessionNative.invalidate(id,1,false)
+            assertFalse(SessionNative.download(id,1,ticket - 1,path,stage))
+            assertFalse(File(stage).exists())
+            assertTrue(SessionNative.download(id,1,ticket,path,stage))
+            assertFalse(File(stage).exists())
+            val file = events.take(12)
+            val output = ByteArrayOutputStream()
+            assertEquals(contents.size,file.toInt())
+            val token = (file ushr 32).toInt()
+            assertTrue(SessionNative.destination(id,1,token,output))
+            assertFalse(SessionNative.destination(id,1,token,output))
+            assertArrayEquals(contents,output.toByteArray())
         }
         try {
             val worker = pool.submit<Int> {
@@ -97,12 +116,24 @@ class NativeTransferAndroidTest {
             assertTrue(send(contents.size,partial))
             assertTrue(reads.get() > 64)
             events.take(11)
-            assertTrue(SessionNative.download(id,1,"/Users/fixture/Downloads/native.dat"))
-            val file = events.take(12)
-            val output = ByteArrayOutputStream()
-            assertEquals(contents.size,file.toInt())
-            assertTrue(SessionNative.destination(id,1,(file ushr 32).toInt(),output))
-            assertArrayEquals(contents,output.toByteArray())
+            receive(contents)
+            for (bytes in listOf(contents, ByteArray(0))) {
+                assertTrue(send(-1,ByteArrayInputStream(bytes)))
+                events.take(11)
+                receive(bytes)
+            }
+            assertTrue(send(0,ByteArrayInputStream(ByteArray(0))))
+            events.take(11)
+            receive(ByteArray(0))
+            val existing = File.createTempFile("hu-guard-", ".tmp", context.cacheDir)
+            try {
+                existing.writeText("keep")
+                val ticket = SessionNative.invalidate(id,1,false)
+                assertFalse(SessionNative.download(id,1,ticket,"/tmp/remote",existing.absolutePath))
+                assertEquals("keep",existing.readText())
+            } finally {
+                assertTrue(existing.delete())
+            }
 
             for (length in listOf(13,15)) {
                 assertFalse(send(14,ByteArrayInputStream(ByteArray(length))))

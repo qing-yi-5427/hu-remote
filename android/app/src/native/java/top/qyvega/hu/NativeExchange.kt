@@ -169,7 +169,7 @@ internal class NativeExchange(
         a.io.execute {
             val ok = runCatching {
                 exchange.openInbox(token)?.use {
-                    SessionNative.source(handle, epoch, true, ticket, "", "", -1, it)
+                    SessionNative.source(handle, epoch, true, ticket, "", "", -1, it, null)
                 } == true
             }.getOrDefault(false)
             ui.post {
@@ -238,7 +238,13 @@ internal class NativeExchange(
         lastProgress = 0L
         if (job.folder == null) {
             val path = job.items.optString(job.index)
-            if (!safePath(path) || !SessionNative.download(handle, epoch, path)) cancel("transferError")
+            if (!safePath(path)) return cancel("transferError")
+            a.io.execute {
+                val started = runCatching {
+                    SessionNative.download(handle, epoch, job.ticket, path, SessionNative.stage(a))
+                }.getOrDefault(false)
+                if (!started) ui.post { if (batch === job) cancel("transferError") }
+            }
             return
         }
         val item = job.items.optJSONObject(job.index) ?: return cancel("transferError")
@@ -249,7 +255,8 @@ internal class NativeExchange(
         a.io.execute {
             val ok = runCatching {
                 exchange.openInbox(token)?.use {
-                    SessionNative.source(handle, epoch, false, job.ticket, name, job.folder, size, it)
+                    val stage = if (size < 0) SessionNative.stage(a) else null
+                    SessionNative.source(handle, epoch, false, job.ticket, name, job.folder, size, it, stage)
                 } == true
             }.getOrDefault(false)
             if (!ok) ui.post { if (batch === job) cancel("transferError") }
@@ -266,21 +273,26 @@ internal class NativeExchange(
             .put("index", job.index).put("count", job.items.length()))
     }
 
-    fun uploaded() {
-        val job = batch ?: return
+    fun uploaded(ticket: Long) {
+        val job = batch?.takeIf { it.ticket == ticket } ?: return
         if (job.folder != null) step(job.apply { index++ })
     }
 
-    fun transferError() {
-        if (batch != null || finder) cancel("transferError")
+    fun transferError(ticket: Long) {
+        if (batch?.ticket == ticket) cancel("transferError")
     }
 
     private data class Pending(val id: Int, val token: Int, val size: Int, val job: Batch?, var phase: Int = 0)
     private var write: Pending? = null
     private var serial = 0
 
-    fun incoming(image: Boolean, meta: Long, label: String) {
+    fun incoming(image: Boolean, meta: Long, label: String, ticket: ByteArray?) {
         val token = (meta ushr 32).toInt()
+        if (!image && (ticket == null || ticket.size != 8 ||
+                java.nio.ByteBuffer.wrap(ticket).long != batch?.ticket)) {
+            SessionNative.destination(handle, epoch, token, null)
+            return
+        }
         val size = meta.toInt()
         val read = if (image) answer() else null
         val job = if (image) null else batch

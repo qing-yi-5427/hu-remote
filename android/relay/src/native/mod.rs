@@ -382,13 +382,22 @@ fn pump(
                     None,
                 )?;
             }
-            Event::Studio(StudioEvent::Uploaded(_)) => notify(env, listener, 11, 0, None, None)?,
-            Event::Studio(StudioEvent::DownloadReady { .. }) => {}
+            Event::Studio(StudioEvent::Uploaded(_)) => {
+                if let Some(ticket) = conn.exchange.finish(true) {
+                    notify(env, listener, 11, ticket, None, None)?;
+                }
+            }
+            Event::Studio(StudioEvent::DownloadReady { name, token, size }) => {
+                conn.exchange
+                    .downloaded(env, listener, &name, token, size)?;
+            }
             Event::Studio(StudioEvent::Downloaded { name, data }) => {
                 conn.exchange.publish(env, listener, false, &name, data)?;
             }
             Event::Studio(StudioEvent::TransferError(_)) => {
-                notify(env, listener, 13, 0, None, None)?
+                if let Some(ticket) = conn.exchange.finish(false) {
+                    notify(env, listener, 13, ticket, None, None)?;
+                }
             }
             Event::Studio(StudioEvent::Video(config)) => {
                 if let Some(m) = &conn.media {

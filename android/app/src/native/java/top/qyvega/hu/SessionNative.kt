@@ -38,10 +38,14 @@ internal object SessionNative {
     external fun magnify(handle: Long, epoch: Int, x: Int, y: Int, phase: Int, ratio: Double): Boolean
     external fun sync(handle: Long, epoch: Int, enabled: Boolean): Boolean
     external fun requestText(handle: Long, epoch: Int): Boolean
+    /** Only the app supplies staging names. Rust opens exclusively and
+     * unlinks before writing a byte. Never use any component from the peer. */
+    fun stage(context: android.content.Context): String = context.cacheDir
+        .resolve("hu-stage-" + java.util.UUID.randomUUID()).absolutePath
     external fun source(handle: Long, epoch: Int, image: Boolean, ticket: Long, name: String,
-                        folder: String, expected: Long, input: java.io.InputStream): Boolean
+                        folder: String, expected: Long, input: java.io.InputStream, stage: String?): Boolean
     external fun invalidate(handle: Long, epoch: Int, image: Boolean): Long
     external fun destination(handle: Long, epoch: Int, token: Int, output: java.io.OutputStream?): Boolean
-    external fun download(handle: Long, epoch: Int, path: String): Boolean
+    external fun download(handle: Long, epoch: Int, ticket: Long, path: String, stage: String): Boolean
     external fun clipboard(handle: Long, epoch: Int, text: String, automatic: Boolean): Boolean
 }

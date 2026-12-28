@@ -260,3 +260,9 @@ python -B android/tests/lan_observe.py --disposable-emulator emulator-5588 --fix
 两轮分别采到宿主 CPU 峰值 42.54% 和 55.92%，GPU 峰值 16% 和 23%，显存总占用峰值 4596 和 4099 MiB。宿主负载较高、编码及合成工作量不同，不能视为新旧 A/B。可见窗口未稳定达到目标，尤其 HEVC 提交与可见呈现相差较大，必须继续检查图层节奏。
 
 其他失败也保留。4K HEVC 合成回环中，服务端累计发出 224 帧，收端收到 36243 个视频包，四次协商，未完成采样。一次长开 AVD 的 1080p 自动 AVC 演练中，5 秒仅提交 17 帧，音频队列丢弃 195 帧，宿主 CPU 峰值达 96.73%。其余几次短窗口也出现积压。一次冷启动后缓解，尚不能判明是宿主争用、模拟器退化或应用资源泄漏。4K HEVC 持续解码、应用重复连接与长时稳定性均无通过结论。
+
+## 阶段十一，按块下载与未知长度上传
+
+`SessionControl::download_writer` 可将已验证的数据叉送入临时文件，Android 现在按连接代次、操作批次和核心的 `DownloadToken` 三重匹配后取回句柄。零字节文件有独立的完成事件。临时路径在应用私有缓存下随机产生，不使用远端路径片段。Rust 独占新建文件并在写入前立即移除路径，已有文件会使操作失败。下载成功后，在 Android 内容写入线程复核临时文件实际长度并回到开头。复用单个 JNI 字节数组和一个 128 KiB Rust 缓冲写入原有受控保存流程。传输失败、取消、断线和进程退出都会关闭匿名文件的句柄。未知长度上传在同一类临时文件中核对实际总数，按同一 128 MiB 上限使用分块上传。图片准备结束后再次核对剪贴板代次。已知长度上传和普通图片不增加磁盘中转。
+
+共享下载器的预写队列上限为 16 MiB，临时文件和最终目标在保存期间仍各占一份磁盘空间。原有文件名、路径、批次和字节检查不变。Windows 主机上执行 `cargo test --offline --locked --manifest-path android/relay/Cargo.toml --no-default-features` 通过 20 项。追加 `cargo clippy --offline --locked --manifest-path android/relay/Cargo.toml --no-default-features --tests --no-deps -- -D warnings` 无警告。主机测试检查原有文件保护、零长度、跨块读取、短文件、输出失败、废弃批次和仅可取回一次。应用仪器用例已加入相应的已知与未知长度加密往返，下一轮 Android 构建后验证。

@@ -1,10 +1,16 @@
 //! Untrusted names are validated again by the Android content adapter.
 //! Only one image and one file may cross the app boundary concurrently.
 //! Java streams are never called while a session or mailbox lock is held.
+mod payload;
+
 use super::*;
+use ard_core::{DownloadReceipt, DownloadToken};
 use jni::{JavaVM, objects::GlobalRef};
+use payload::{Payload, private_stage};
 use std::{
-    io::{self, Read},
+    fs::File,
+    io::{self, Read, Seek, Write},
+    path::Path,
     sync::{atomic::AtomicI32, mpsc},
 };
 
@@ -14,8 +20,13 @@ const CHUNK: usize = 128 * 1024;
 
 struct Blob {
     token: jint,
-    data: Vec<u8>,
+    data: Payload,
     ticket: jlong,
+}
+
+struct Transfer {
+    ticket: jlong,
+    download: Option<DownloadReceipt<File>>,
 }
 
 #[derive(Default)]
@@ -24,6 +35,9 @@ pub(super) struct Transfers {
     // The first slot is for files and the second one for clipboard images.
     tickets: [AtomicI64; 2],
     storage: [Mutex<Option<Blob>>; 2],
+    // Lock only across native admission and token changes. Never wait
+    // for the provider, the session worker or an Android callback here.
+    job: Mutex<Option<Transfer>>,
 }
 
 impl Transfers {
@@ -36,15 +50,54 @@ impl Transfers {
     }
 
     fn invalidate(&self, image: bool) -> jlong {
-        self.tickets[image as usize].fetch_add(1, Ordering::AcqRel) + 1
+        let ticket = self.tickets[image as usize].fetch_add(1, Ordering::AcqRel) + 1;
+        if !image {
+            self.finish(false);
+        }
+        ticket
     }
 
-    fn store(&self, image: bool, data: Vec<u8>) -> Option<jint> {
-        if data.len() > Self::limit(image) || (image && data.is_empty()) {
+    pub(super) fn finish(&self, upload_only: bool) -> Option<jlong> {
+        let mut slot = self.job.lock().unwrap();
+        if upload_only && slot.as_ref()?.download.is_some() {
+            return None;
+        }
+        let job = slot.take()?;
+        (self.ticket(false) == job.ticket).then_some(job.ticket)
+    }
+
+    fn upload(
+        &self,
+        control: &SessionControl,
+        ticket: jlong,
+        name: String,
+        folder: String,
+        size: u64,
+        source: impl Read + Send + 'static,
+    ) -> bool {
+        let mut job = self.job.lock().unwrap();
+        if job.is_some() || self.ticket(false) != ticket {
+            return false;
+        }
+        if control
+            .upload_reader(name, folder, size, modified_now(), source)
+            .is_err()
+        {
+            return false;
+        }
+        *job = Some(Transfer {
+            ticket,
+            download: None,
+        });
+        true
+    }
+
+    fn store(&self, image: bool, data: Payload, ticket: jlong) -> Option<jint> {
+        if data.len() > Self::limit(image) || (image && data.len() == 0) {
             return None;
         }
         let mut slot = self.storage[image as usize].lock().unwrap();
-        if slot.is_some() {
+        if slot.is_some() || self.ticket(image) != ticket {
             return None;
         }
         let token = self
@@ -55,7 +108,7 @@ impl Transfers {
         *slot = Some(Blob {
             token,
             data,
-            ticket: self.ticket(image),
+            ticket,
         });
         Some(token)
     }
@@ -78,17 +131,86 @@ impl Transfers {
         label: &str,
         data: Vec<u8>,
     ) -> Result<(), ()> {
-        let size = data.len() as i64;
-        let Some(token) = self.store(image, data) else {
-            return notify(env, listener, if image { 14 } else { 13 }, 0, None, None);
+        self.deliver(
+            env,
+            listener,
+            image,
+            label,
+            Payload::Memory(data),
+            self.ticket(image),
+        )
+    }
+
+    pub(super) fn downloaded(
+        &self,
+        env: &mut JNIEnv,
+        listener: &JObject,
+        label: &str,
+        token: DownloadToken,
+        size: u64,
+    ) -> Result<(), ()> {
+        let job = {
+            let mut slot = self.job.lock().unwrap();
+            if slot
+                .as_ref()
+                .and_then(|job| job.download.as_ref())
+                .is_none_or(|receipt| receipt.token() != token)
+            {
+                return Ok(()); // A cancelled operation must not consume its successor.
+            }
+            slot.take().unwrap()
         };
+        if job.ticket != self.ticket(false) {
+            return Ok(());
+        }
+        let Some(file) = job
+            .download
+            .and_then(|receipt| receipt.take(token))
+            .filter(|_| size <= MAX_FILE as u64)
+        else {
+            return notify(env, listener, 13, job.ticket, None, None);
+        };
+        self.deliver(
+            env,
+            listener,
+            false,
+            label,
+            Payload::Staged(file, size as usize),
+            job.ticket,
+        )
+    }
+
+    fn deliver(
+        &self,
+        env: &mut JNIEnv,
+        listener: &JObject,
+        image: bool,
+        label: &str,
+        data: Payload,
+        ticket: jlong,
+    ) -> Result<(), ()> {
+        let size = data.len() as i64;
+        let Some(token) = self.store(image, data, ticket) else {
+            if self.ticket(image) != ticket {
+                return Ok(());
+            }
+            return notify(
+                env,
+                listener,
+                if image { 14 } else { 13 },
+                ticket,
+                None,
+                None,
+            );
+        };
+        let batch = ticket.to_be_bytes();
         notify(
             env,
             listener,
             if image { 9 } else { 12 },
             i64::from(token) << 32 | size,
             Some(label),
-            None,
+            (!image).then_some(&batch[..]),
         )
     }
 }
@@ -119,13 +241,35 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_download(
     _: JObject,
     id: jlong,
     epoch: jint,
+    ticket: jlong,
     path: JString,
+    stage: JString,
 ) -> jboolean {
     jni_result(env, "Invalid transfer", |env| {
         let Some(c) = connection(id, epoch) else {
             return Ok(0);
         };
-        Ok((c.writable() && c.control.download_file(read(env, &path)?).is_ok()).into())
+        if !c.writable() || ticket <= 0 || c.exchange.ticket(false) != ticket {
+            return Ok(0);
+        }
+        let path = read(env, &path)?;
+        let Ok(file) = private_stage(Path::new(&read(env, &stage)?)) else {
+            return Ok(0);
+        };
+        // Serialize installation of the receipt with DownloadReady and
+        // cancellation. Even an empty file can finish immediately.
+        let mut slot = c.exchange.job.lock().unwrap();
+        if slot.is_some() || c.exchange.ticket(false) != ticket || !c.writable() {
+            return Ok(0);
+        }
+        let Ok(receipt) = c.control.download_writer(path, file) else {
+            return Ok(0);
+        };
+        *slot = Some(Transfer {
+            ticket,
+            download: Some(receipt),
+        });
+        Ok(1)
     })
 }
 
@@ -230,6 +374,7 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_source(
     folder: JString,
     expected: jlong,
     input: JObject,
+    stage: JString,
 ) -> jboolean {
     jni_result(env, "Unable to read selection", |env| {
         let Some(c) = connection(id, epoch) else {
@@ -259,16 +404,14 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_source(
                 eof: false,
                 done,
             };
-            if c.control
-                .upload_reader(
-                    read(env, &name)?,
-                    read(env, &folder)?,
-                    expected as u64,
-                    modified_now(),
-                    source,
-                )
-                .is_err()
-            {
+            if !c.exchange.upload(
+                &c.control,
+                ticket,
+                read(env, &name)?,
+                read(env, &folder)?,
+                expected as u64,
+                source,
+            ) {
                 return Ok(0);
             }
             // The caller is Kotlin's I/O pool and closes InputStream in use{}.
@@ -284,11 +427,20 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_source(
         }
         // Pasteboard images and providers without a known size must be
         // complete before their protocol header can declare the byte count.
-        let mut temp = Zeroizing::new(vec![0i8; CHUNK]);
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(usize::try_from(expected).unwrap_or(CHUNK))
-            .map_err(|_| ())?;
+        let mut temp = Zeroizing::new(vec![0u8; CHUNK]);
+        let mut bytes = Zeroizing::new(Vec::new());
+        let mut staged = if image {
+            bytes
+                .try_reserve_exact(usize::try_from(expected).unwrap_or(CHUNK))
+                .map_err(|_| ())?;
+            None
+        } else {
+            let Ok(file) = private_stage(Path::new(&read(env, &stage)?)) else {
+                return Ok(0);
+            };
+            Some(file)
+        };
+        let mut total = 0;
         loop {
             if !valid() {
                 return Ok(0);
@@ -300,28 +452,48 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_source(
             if n == -1 {
                 break;
             }
-            if !(1..=CHUNK as i32).contains(&n) || bytes.len() + n as usize > limit {
+            if !(1..=CHUNK as i32).contains(&n) || total + n as usize > limit {
                 return Ok(0);
             }
+            total += n as usize;
             let part = &mut temp[..n as usize];
-            env.get_byte_array_region(&array, 0, part).map_err(|_| ())?;
-            bytes.try_reserve(part.len()).map_err(|_| ())?;
-            bytes.extend(part.iter().map(|b| *b as u8));
+            // SAFETY: i8 and u8 have the same layout, and part is exclusive.
+            let signed = unsafe {
+                std::slice::from_raw_parts_mut(part.as_mut_ptr().cast::<i8>(), part.len())
+            };
+            env.get_byte_array_region(&array, 0, signed)
+                .map_err(|_| ())?;
+            if let Some(file) = staged.as_mut() {
+                if file.write_all(part).is_err() {
+                    return Ok(0);
+                }
+            } else {
+                bytes.try_reserve(part.len()).map_err(|_| ())?;
+                bytes.extend_from_slice(part);
+            }
         }
-        if !valid() || (expected >= 0 && bytes.len() != expected as usize) {
+        if !valid() || (expected >= 0 && total != expected as usize) {
             return Ok(0);
         }
-        let result = if image {
-            c.control.clipboard_image(bytes)
-        } else {
-            c.control.upload_file(
+        let result = if let Some(mut file) = staged {
+            if file.rewind().is_err() {
+                return Ok(0);
+            }
+            c.exchange.upload(
+                &c.control,
+                ticket,
                 read(env, &name)?,
                 read(env, &folder)?,
-                bytes,
-                modified_now(),
+                total as u64,
+                file,
             )
+        } else {
+            let Ok(prepared) = ard_core::PreparedClipboardImage::prepare(&bytes) else {
+                return Ok(0);
+            };
+            valid() && c.control.clipboard_image_prepared(prepared).is_ok()
         };
-        Ok(result.is_ok().into())
+        Ok(result.into())
     })
 }
 
@@ -349,27 +521,35 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_destination(
                 && c.exchange.ticket(image) == blob.ticket
                 && connection(id, epoch).is_some()
         };
-        for bytes in blob.data.chunks(CHUNK) {
-            if !valid() {
-                return Ok(0);
-            }
-            env.with_local_frame(3, |env| -> jni::errors::Result<()> {
-                let part = env.byte_array_from_slice(bytes)?;
-                env.call_method(
-                    &output,
-                    "write",
-                    "([BII)V",
-                    &[
-                        JValue::Object(&part),
-                        JValue::Int(0),
-                        JValue::Int(bytes.len() as i32),
-                    ],
-                )?;
-                Ok(())
-            })
-            .map_err(|_| ())?;
+        if !valid() {
+            return Ok(0);
         }
-        Ok(valid().into())
+        let array = env
+            .new_byte_array(CHUNK.min(blob.data.len()) as i32)
+            .map_err(|_| ())?;
+        let copied = blob.data.copy(|bytes| {
+            if !valid() {
+                return false;
+            }
+            // SAFETY: signed and unsigned bytes are layout-compatible and
+            // the immutable slice is live through the synchronous JNI copy.
+            let signed =
+                unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<i8>(), bytes.len()) };
+            env.set_byte_array_region(&array, 0, signed).is_ok()
+                && env
+                    .call_method(
+                        &output,
+                        "write",
+                        "([BII)V",
+                        &[
+                            JValue::Object(&array),
+                            JValue::Int(0),
+                            JValue::Int(bytes.len() as i32),
+                        ],
+                    )
+                    .is_ok()
+        });
+        Ok((copied && valid()).into())
     })
 }
 
@@ -379,9 +559,11 @@ mod tests {
     #[test]
     fn bounded_one_shot_payloads_are_scoped_per_operation() {
         let transfers = Transfers::default();
-        let image = transfers.store(true, vec![1, 2, 3]).unwrap();
-        assert!(transfers.store(true, vec![4]).is_none());
-        let file = transfers.store(false, vec![]).unwrap();
+        let image = transfers
+            .store(true, Payload::Memory(vec![1, 2, 3]), 0)
+            .unwrap();
+        assert!(transfers.store(true, Payload::Memory(vec![4]), 0).is_none());
+        let file = transfers.store(false, Payload::Memory(vec![]), 0).unwrap();
         assert_ne!(image, file);
         assert!(transfers.take(file + 1).is_none());
         transfers.invalidate(false);
@@ -390,9 +572,37 @@ mod tests {
         assert_ne!(old.ticket, transfers.ticket(false));
         let (_, untouched) = transfers.take(image).unwrap();
         assert_eq!(untouched.ticket, transfers.ticket(true));
-        assert_eq!(untouched.data, [1, 2, 3]);
+        assert!(matches!(untouched.data, Payload::Memory(data) if data == [1, 2, 3]));
         assert!(transfers.take(image).is_none());
-        assert!(transfers.store(true, vec![]).is_none());
-        assert!(transfers.store(true, vec![0; MAX_IMAGE + 1]).is_none());
+        assert!(
+            transfers
+                .store(false, Payload::Memory(vec![0]), 0)
+                .is_none()
+        );
+        assert!(transfers.store(true, Payload::Memory(vec![]), 0).is_none());
+        assert!(
+            transfers
+                .store(true, Payload::Memory(vec![0; MAX_IMAGE + 1]), 0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn invalidate_stops_an_old_completion_from_affecting_the_next_batch() {
+        let exchange = Transfers::default();
+        let first = exchange.invalidate(false);
+        *exchange.job.lock().unwrap() = Some(Transfer {
+            ticket: first,
+            download: None,
+        });
+        let current = exchange.invalidate(false);
+        assert_ne!(current, first);
+        assert_eq!(exchange.finish(true), None);
+        *exchange.job.lock().unwrap() = Some(Transfer {
+            ticket: current,
+            download: None,
+        });
+        assert_eq!(exchange.finish(true), Some(current));
+        assert_eq!(exchange.finish(false), None);
     }
 }

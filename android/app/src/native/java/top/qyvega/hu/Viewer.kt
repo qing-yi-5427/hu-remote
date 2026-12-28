@@ -261,10 +261,10 @@ internal class Viewer(
                 displays = JSONArray(text ?: "[]")
                 s.event("displays", JSONObject().put("items", displays))
             }
-            9, 12 -> exchange?.incoming(kind == 9, number, text.orEmpty())
+            9, 12 -> exchange?.incoming(kind == 9, number, text.orEmpty(), bytes)
             10 -> exchange?.progress(number)
-            11 -> exchange?.uploaded()
-            13 -> exchange?.transferError()
+            11 -> exchange?.uploaded(number)
+            13 -> exchange?.transferError(number)
             14 -> exchange?.reply(null, true)
             16 -> {
                 hpStartupTimeout = number == 6L
