@@ -18,6 +18,7 @@ from xml.etree import ElementTree
 HERE = Path(__file__).resolve().parent
 DEBUG_PACKAGE = "top.qyvega.hu.debug"
 NATIVE_PACKAGE = "top.qyvega.hu.nativeqa.debug"
+NATIVE_TESTS = 46
 RUNNER = DEBUG_PACKAGE + ".test/androidx.test.runner.AndroidJUnitRunner"
 SWITCHES = ("huMacFixture", "huSyntheticClipboard", "huSshFixture", "huUi", "huMedia",
             "huHpFixture", "huWindow", "huDiscoveryUi", "huPip")
@@ -704,7 +705,8 @@ class Tablet:
             # Instrumentation output may contain arbitrary assertion text.
             print(f"Passed {codes.count(0)} of {expected}, non-successes {sum(c < 0 for c in codes)}", file=sys.stderr)
             raise RuntimeError("Android suite failed or skipped a case")
-        print(f"{expected} passed, no skips, {time.monotonic() - start:.1f}s", flush=True)
+        seconds = round(time.monotonic() - start, 1)
+        print(f"{expected} passed, no skips, {seconds:.1f}s", flush=True)
         if key_metrics:
             rows = re.findall(r"^INSTRUMENTATION_STATUS: huKeyV1=([0-9/,]{1,4096})\r?$", result, re.M)
             if len(rows) != 1:
@@ -715,6 +717,7 @@ class Tablet:
             if len(rows) != 1:
                 raise RuntimeError("Missing or ambiguous exchange measurements")
             return rows[0]
+        return dict(tests=expected, failures=0, skipped=0, seconds=seconds)
 
     def vm_udp_errors(self):
         try:
@@ -770,10 +773,10 @@ class Tablet:
                     if full:
                         # RawSurfaceAndroidTest uses @SdkSuppress(minSdkVersion = 34).
                         if self.native:
-                            expected = 46
+                            expected = NATIVE_TESTS
                         else:
                             expected = 30 if int(self.run("shell", "getprop", "ro.build.version.sdk")) >= 34 else 26
-                    self.test(args, expected, max(240, (32 + 7 * (log.windows - 1)) * cycles + 15))
+                    outcome = self.test(args, expected, max(240, (32 + 7 * (log.windows - 1)) * cycles + 15))
                 finally:
                     if measure_udp:
                         after = self.vm_udp_errors()
@@ -799,9 +802,10 @@ class Tablet:
                 if not failed:
                     raise
                 print("Media diagnostics unavailable", file=sys.stderr)
+        return outcome
 
 
-def main():
+def main(argv=None, *, native_reports=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", action="store_true", help="Run the isolated Rust + Kotlin debug APK")
     parser.add_argument("--force-software-audio", action="store_true", help="Exercise the replaceable AAC fallback")
@@ -841,7 +845,9 @@ def main():
     parser.add_argument("--require-reoffer", action="store_true",
                         help="Require recovery. For pauses of 3000 ms or more, verify 3 s elapsed before the first new offer")
     parser.add_argument("--report", type=Path, help="Write only allowlisted media counters to a JSON file")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    reports = native_reports or {}
+    outcome = None
     if args.sender_reports and not (args.native and args.media_only):
         parser.error("--sender-reports requires --native --media-only")
     if args.require_output_timestamps and (not args.sender_reports or args.media_stripes == 4):
@@ -909,18 +915,19 @@ def main():
                     from native_guest import fixture as guest_fixture
                     from native_resize import fixture as resize_fixture
                     from native_startup import fixture as startup_fixture
-                stack.enter_context(batch_fixture(tablet))
-                stack.enter_context(startup_fixture(tablet))
-                stack.enter_context(guest_fixture(tablet))
-                stack.enter_context(resize_fixture(tablet))
+                stack.enter_context(batch_fixture(tablet, reports.get("batch")))
+                stack.enter_context(startup_fixture(tablet, reports.get("startup")))
+                stack.enter_context(guest_fixture(tablet, reports.get("guest")))
+                stack.enter_context(resize_fixture(tablet, reports.get("resize")))
             with tablet.software_keyboard():
-                tablet.media(log, 1, full=True)
+                outcome = tablet.media(log, 1, full=True)
         if args.fresh_process:
             for _ in range(cycles):
                 tablet.run("shell", "am", "force-stop", NATIVE_PACKAGE if args.native else DEBUG_PACKAGE)
                 tablet.media(log, 1, measure_surface=args.measure_surface, measure_udp=args.measure_udp)
         elif args.repeat_media or args.media_only:
             tablet.media(log, cycles, measure_surface=args.measure_surface, measure_udp=args.measure_udp)
+    return outcome
 
 
 if __name__ == "__main__":

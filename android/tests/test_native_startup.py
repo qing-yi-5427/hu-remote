@@ -4,7 +4,10 @@ import unittest
 from io import BytesIO
 from unittest.mock import Mock
 
-import native_startup as startup
+if __package__:
+    from . import native_startup as startup
+else:
+    import native_startup as startup
 
 
 def verified():

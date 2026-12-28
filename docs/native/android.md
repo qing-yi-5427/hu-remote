@@ -787,3 +787,14 @@ python -B android/tests/native_batch.py --disposable-emulator emulator-5588 --co
 ```
 
 普通主套件另覆盖阻塞提供程序尚未返回时撤销、立即上传下一批、核对独立进度及终态票据、下载并逐字节回读。纯内存协议校验已重放正确的 32 项和第 18 项末字节被改动的负例。实际 APK 结果另记。
+
+#### 固定应用与测试包的完整回归
+
+`native_validate.py` 在原有 `tablet.py --native` 全套之前和之后核对专用模拟器、断网状态、测试端口映射、应用及测试 APK 的已安装摘要。另核对本机构建的预览包、FFmpeg 源码伴随包、离屏探针、观察器和 Kotlin JUnit 结果在测试中保持不变。只有调试应用和测试 APK 参与这一轮 UI 运行。建议紧接同一份源码的完整构建，使用新的本地输出路径。
+
+```powershell
+./android/build-native.ps1 -Offline -ReuseAac -IncludeTests -IncludeProbe -IncludeObserver
+python -B android/tests/native_validate.py --disposable-emulator emulator-5588 --report android/.qa/avd-suite.json --summary android/.qa/avd-validation.json
+```
+
+首次构建省略 `-ReuseAac`，并按上文准备专用模拟器与安装两件调试包。验收器不会安装或卸载应用。原有对端校验以外，摘要会复核访客批准、协商超时、显示器选择、窗口重配、32 项上传、音视频资源释放及时间分位数。摘要仅保留固定字段和有界场景名，原始诊断文件留在本地。通过标志仅表示该次功能套件完整结束。
