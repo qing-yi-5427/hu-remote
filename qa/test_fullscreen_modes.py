@@ -16,17 +16,20 @@ def trace(dpi=144, primary=False, maximized=False):
     hd = dict(bounds=[other, 0, other + 1920, 1080], primary=not primary,
               pixels=[1920, 1080], hz=60, dpi=96)
     for n, display in enumerate((target, hd)):
+        display["work"] = display["bounds"].copy()
         display["signals"] = [dict(
             adapter="a", targetId=n, sourceAdapter="a", sourceId=n,
             sourcePixels=display["pixels"].copy(), pixels=display["pixels"].copy(),
             hz=[display["hz"] * 1000, 1000], pathHz=[display["hz"], 1],
             rotation=1, scan=1, scaling=1, boost=False, available=True)]
-    bounds = [x, y, x + 3840, y + 2090] if maximized else [x + 250, y + 180, x + 1950, y + 1200]
-    before = dict(displays={"4K": target, "HD": hd}, window=dict(
-        display="4K", bounds=bounds, maximized=maximized, dpi=dpi))
+    normal = [x + 250, y + 180, x + 1950, y + 1200]
+    bounds = [x, y, x + 3840, y + 2090] if maximized else normal.copy()
+    before = dict(displays={"4K": target, "HD": hd}, normalWorkspace=normal, window=dict(
+        hwnd=45, pid=70, display="4K", bounds=bounds, client=[bounds[2] - bounds[0], bounds[3] - bounds[1]],
+        maximized=maximized, minimized=False, dpi=dpi))
     during = copy.deepcopy(before)
-    during["window"].update(bounds=target["bounds"].copy(), maximized=False)
-    return [before, during, copy.deepcopy(before)]
+    during["window"].update(bounds=target["bounds"].copy(), client=[3840, 2160], maximized=False)
+    return [before, during, copy.deepcopy(before), copy.deepcopy(before)]
 
 
 class FullscreenModes(unittest.TestCase):
@@ -46,12 +49,72 @@ class FullscreenModes(unittest.TestCase):
 
     def test_maximized_visible_bounds_alone_cannot_certify_the_restore_target(self):
         samples = trace(maximized=True)
-        samples[0]["normalWorkspace"] = [-3200, -510, -1750, 430]
         samples[-1]["normalWorkspace"] = [120, 65, 1570, 1005]
         self.assertIn("unmaximize", verdict(samples)[0])
         self.assertEqual(display_verdict(samples), [])
         samples[-1]["normalWorkspace"] = samples[0]["normalWorkspace"]
         self.assertEqual(verdict(samples), [])
+
+    def test_each_maximized_restore_checks_the_normal_target_even_if_the_last_one_is_correct(self):
+        before, full, after, stable = trace(maximized=True)
+        rebased = dict(after, normalWorkspace=[120, 65, 1570, 1005])
+        rows = [before, full, rebased, rebased, full, after, stable]
+        self.assertIn("unmaximize", verdict(rows, cycles=2)[0])
+        self.assertTrue(verdict(rows, cycles=1))
+        self.assertEqual(display_verdict(rows), [])
+        # A pending SetWindowPlacement may finish on the next sample.
+        self.assertEqual(verdict([before, full, rebased, after, stable]), [])
+
+    def test_unchanged_old_screen_placement_still_needs_a_manual_unmaximize(self):
+        rows = trace(primary=True, maximized=True)
+        for s in rows:
+            s["normalWorkspace"] = [3990, 200, 5470, 1050]
+        self.assertIn("unmaximize", verdict(rows)[0])
+        for s in rows:
+            # A left-hand taskbar shifts the workspace into this monitor.
+            s["displays"]["4K"]["work"][0] = 100
+            s["normalWorkspace"] = [-1260, 200, -10, 1050]
+        self.assertEqual(verdict(rows), [])
+        del rows[0]["displays"]["4K"]["work"]
+        self.assertIn("inconclusive", verdict(rows)[0])
+
+    def test_a_single_matching_frame_is_not_a_settled_restore(self):
+        before, full, after, stable = trace(maximized=True)
+        normal = trace()[0]
+        self.assertTrue(verdict([before, full, after]))
+        for wrong in ([after], [after, normal, normal], [after, stable, normal, normal]):
+            rows = [before, full, *wrong, full, after, stable]
+            self.assertIn("settle", verdict(rows, cycles=2)[0])
+            self.assertTrue(verdict(rows, cycles=1))
+        self.assertTrue(verdict([before, full, after, stable, normal, after]))
+
+    def test_allow_brief_transition_before_the_next_fullscreen_but_never_a_mode_change(self):
+        before, full, after, stable = trace(maximized=True)
+        transition = trace()[0]
+        rows = [before, full, transition, after, stable, transition, full, after, stable]
+        self.assertEqual(verdict(rows, cycles=2), [])
+        transition["displays"]["HD"]["signals"][0]["hz"] = [50, 1]
+        self.assertIn("active signal", verdict(rows, cycles=2)[0])
+
+    def test_missing_window_data_and_identity_changes_never_pass(self):
+        for field in trace()[0]["window"]:
+            with self.subTest(field=field):
+                rows = trace()
+                for row in rows:
+                    del row["window"][field]
+                self.assertIn("inconclusive", verdict(rows)[0])
+        for field in ("hwnd", "pid"):
+            rows = trace()
+            rows[1]["window"][field] += 1
+            self.assertIn("owner", verdict(rows)[0])
+        rows = trace(maximized=True)
+        for row in rows:
+            del row["normalWorkspace"]
+        self.assertIn("inconclusive", verdict(rows)[0])
+        for bad in (None, [0, 0], [300, 0], [300, -1]):
+            rows = trace()
+            rows[1]["window"]["client"] = bad
+            self.assertIn("inconclusive", verdict(rows)[0])
 
     def test_other_monitor_and_window_only(self):
         samples = trace()
@@ -116,18 +179,38 @@ class FullscreenModes(unittest.TestCase):
             del s["displays"]["HD"]["signals"]
         self.assertIn("inconclusive", verdict(samples)[0])
 
+    def test_missing_path_metadata_or_bad_display_records_never_pass(self):
+        for field in trace()[0]["displays"]["HD"]["signals"][0]:
+            with self.subTest(field=field):
+                rows = trace()
+                for s in rows:
+                    del s["displays"]["HD"]["signals"][0][field]
+                self.assertIn("inconclusive", verdict(rows)[0])
+        for invalid in (None, {}, {"displays": None}, {"displays": [1]}, {"displays": {"4K": None}}):
+            rows = trace()
+            rows.insert(2, invalid)
+            self.assertIn("inconclusive", verdict(rows)[0])
+
     def test_capture_failures_and_gaps_never_pass(self):
         self.assertTrue(verdict([]))
         samples = trace()
         samples.insert(1, dict(error="QueryDisplayConfig failed"))
         self.assertIn("inconclusive", verdict(samples)[0])
         samples = trace()
-        for s, elapsed in zip(samples, [0, 10, 50]):
+        for s, elapsed in zip(samples, [0, 10, 50, 60]):
             s["elapsedMs"] = elapsed
+            s["readMs"] = 1
         self.assertEqual(verdict(samples, max_gap_ms=50), [])
         self.assertIn("gap", verdict(samples, max_gap_ms=20)[0])
         samples[1]["readMs"] = 200
         self.assertIn("gap", verdict(samples, max_gap_ms=50)[0])
+        for field in ("readMs", "elapsedMs"):
+            for value in (None, -1, float("nan"), float("inf")):
+                bad = [dict(s, readMs=1) for s in samples]
+                bad[0][field] = value
+                self.assertIn("gap", display_verdict(bad, max_gap_ms=50)[0])
+            del bad[0][field]
+            self.assertIn("gap", display_verdict(bad, max_gap_ms=50)[0])
 
     @patch("fullscreen_modes.time.sleep")
     @patch("fullscreen_modes.time.monotonic")
@@ -147,10 +230,10 @@ class FullscreenModes(unittest.TestCase):
         self.assertEqual(rows[0]["displays"], rows[2]["displays"])
 
     def test_output_only_mode_and_repeated_cycles(self):
-        before, full, after = trace()
-        samples = [before, full, full, after]
+        before, full, after, stable = trace()
+        samples = [before, full, full, after, stable]
         self.assertTrue(verdict(samples, cycles=2))
-        self.assertEqual(verdict(samples + [full, after], cycles=2), [])
+        self.assertEqual(verdict(samples + [full, after, stable], cycles=2), [])
         samples[1]["window"]["display"] = "HD"
         self.assertEqual(display_verdict(samples), [])
         self.assertTrue(verdict(samples))

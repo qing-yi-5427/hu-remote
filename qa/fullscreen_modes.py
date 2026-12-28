@@ -2,6 +2,7 @@
 import argparse
 import ctypes as c
 import json
+import math
 import sys
 import time
 from datetime import datetime, timezone
@@ -270,15 +271,23 @@ def mac_reader():
     return read
 
 
+def _displays(sample):
+    displays = sample.get("displays") if isinstance(sample, dict) else None
+    return displays if isinstance(displays, dict) else {}
+
+
 def _quality(samples, max_gap_ms):
     failures = []
-    if len(samples) < 2 or any(s.get("error") or not s.get("displays") for s in samples):
+    if len(samples) < 2 or any(not _displays(s) or s.get("error") for s in samples):
         failures.append("inconclusive: missing or failed display sample")
     if max_gap_ms is not None:
         previous = None
         for sample in samples:
-            now = sample.get("elapsedMs")
-            if (now is None or sample.get("readMs", 0) > max_gap_ms or
+            if not isinstance(sample, dict):
+                continue
+            now, duration = sample.get("elapsedMs"), sample.get("readMs")
+            if (any(type(t) not in (int, float) or not math.isfinite(t) or t < 0
+                    for t in (now, duration)) or duration > max_gap_ms or
                     (previous is not None and not 0 < now - previous <= max_gap_ms)):
                 failures.append("inconclusive: invalid or excessive sampling gap")
                 break
@@ -286,12 +295,26 @@ def _quality(samples, max_gap_ms):
     return failures
 
 
+def _positive_pair(pair):
+    return (isinstance(pair, (list, tuple)) and len(pair) == 2 and
+            all(type(value) is int and value > 0 for value in pair))
+
+
+def _rect(bounds):
+    return (isinstance(bounds, (list, tuple)) and len(bounds) == 4 and
+            all(type(value) is int for value in bounds) and
+            bounds[2] > bounds[0] and bounds[3] > bounds[1])
+
+
 def _signal_key(signal):
     # Keep both raw fractions in the trace, but compare rates numerically.
     for field in ("pixels", "sourcePixels", "hz", "pathHz"):
-        if len(signal[field]) != 2 or min(signal[field]) <= 0:
+        if not _positive_pair(signal[field]):
             raise ValueError("invalid signal dimensions or rate")
-    if not signal["available"] or signal["targetId"] is None or not signal["adapter"]:
+    if (signal["available"] is not True or not signal["adapter"] or not signal["sourceAdapter"]
+            or type(signal["boost"]) is not bool
+            or any(type(signal[k]) is not int or signal[k] < 0
+                   for k in ("sourceId", "targetId", "rotation", "scan", "scaling"))):
         raise ValueError("unavailable output")
     return {**signal, "hz": Fraction(*signal["hz"]), "pathHz": Fraction(*signal["pathHz"])}
 
@@ -301,13 +324,16 @@ def display_verdict(samples, *, max_gap_ms=None):
     failures = _quality(samples, max_gap_ms)
     baseline = None
     for sample in samples:
-        if not sample.get("displays"):
+        displays = _displays(sample)
+        if not displays:
             continue
         modes, signals = {}, {}
-        for name, d in sample["displays"].items():
+        for name, d in displays.items():
             try:
                 modes[name] = [d[k] for k in ("bounds", "primary", "pixels", "hz", "dpi")]
-                if len(d["pixels"]) != 2 or min(d["pixels"]) <= 0 or d["dpi"] <= 0 or d["hz"] <= 1:
+                if (not _positive_pair(d["pixels"]) or not _rect(d["bounds"]) or type(d["primary"]) is not bool
+                        or type(d["dpi"]) is not int or d["dpi"] <= 0
+                        or type(d["hz"]) is not int or d["hz"] <= 1):
                     raise ValueError("unknown desktop mode")
                 signals[name] = [_signal_key(s) for s in d["signals"]]
                 if not signals[name]:
@@ -327,42 +353,81 @@ def display_verdict(samples, *, max_gap_ms=None):
     return list(dict.fromkeys(failures))
 
 
+def _window_recorded(sample):
+    window = sample.get("window") if isinstance(sample, dict) else None
+    return (isinstance(window, dict) and _rect(window.get("bounds")) and _positive_pair(window.get("client"))
+            and _rect(sample.get("normalWorkspace")) and isinstance(window.get("display"), str)
+            and isinstance(_displays(sample).get(window["display"]), dict)
+            and all(type(window.get(k)) is int and window[k] > 0 for k in ("hwnd", "pid", "dpi"))
+            and all(type(window.get(k)) is bool for k in ("maximized", "minimized")))
+
+
 def verdict(samples, *, cycles=1, max_gap_ms=None):
     """Require a distinct fullscreen entry and full restoration for each requested cycle."""
     failures = display_verdict(samples, max_gap_ms=max_gap_ms)
-    if not samples or any(not s.get("window") for s in samples):
-        return failures + ["inconclusive: missing window sample"]
+    if not samples or not all(_window_recorded(s) for s in samples):
+        return failures + ["inconclusive: missing or invalid window, client or normal placement sample"]
     window = samples[0]["window"]
     display = window["display"]
+    if any(s["window"][k] != window[k] for s in samples for k in ("hwnd", "pid")):
+        failures.append("inconclusive: window handle or owner changed")
     if any(s["window"]["display"] != display for s in samples):
         failures.append("window changed monitor")
     if any(s["window"].get("minimized") for s in samples):
         failures.append("window minimized during capture")
     if samples[-1]["window"] != window:
         failures.append("window bounds, DPI or maximization did not restore")
-    if window.get("maximized") and samples[0].get("normalWorkspace") != samples[-1].get("normalWorkspace"):
-        # An intentional rebase after moving a maximized window is possible.
-        # Validate it with an actual unmaximize, not a raw coordinate guess.
-        failures.append("inconclusive: saved normal bounds changed, unmaximize to check monitor and size")
-    monitor = samples[0].get("displays", {}).get(display, {})
+    monitor = samples[0]["displays"][display]
     full = monitor.get("bounds")
-    if not full or (window["bounds"] == full and not window["maximized"]):
+    if not _rect(full) or (window["bounds"] == full and not window["maximized"]):
         return failures + ["inconclusive: no distinct fullscreen entry on the original monitor"]
+    # Win+Shift+Arrow can leave an unchanged normal rectangle entirely on
+    # a previous screen. Account for a taskbar on the left or top first.
+    work = monitor.get("work")
+    if window["maximized"] and not _rect(work):
+        failures.append("inconclusive: missing work area for maximized window")
+    elif window["maximized"]:
+        x, y, r, b = samples[0]["normalWorkspace"]
+        dx, dy = work[0] - full[0], work[1] - full[1]
+        if r + dx <= full[0] or b + dy <= full[1] or x + dx >= full[2] or y + dy >= full[3]:
+            failures.append("inconclusive: saved normal bounds on another screen, unmaximize to check monitor and size")
     size = [full[2] - full[0], full[3] - full[1]]
-    entered, completed = False, 0
-    for sample in samples:
+    completed = 0
+    start = None
+
+    def check_exit(start, end):
+        nonlocal completed
+        # A maximized window can briefly show its normal frame on the way
+        # into the next fullscreen. Do not count that as another cycle, or
+        # accept a single correct frame followed by a wrong settled window.
+        if end < len(samples) and samples[end - 1]["window"] != window:
+            end -= 1
+            if end == start:
+                return
+        tail = samples[max(start, end - 2):end]
+        if window["maximized"] and any(
+                s["window"] == window and s["normalWorkspace"] != samples[0]["normalWorkspace"] for s in tail):
+            # Moving a maximized HWND across screens can legitimately rebase
+            # the saved workspace. Its visible bounds alone cannot certify it.
+            failures.append("inconclusive: saved normal bounds changed, unmaximize to check monitor and size")
+        elif len(tail) < 2 or any(s["window"] != window for s in tail):
+            failures.append("inconclusive: window did not settle at its original bounds for two samples")
+        else:
+            completed += 1
+
+    for index, sample in enumerate(samples):
         current = sample["window"]
-        if current == window:
-            if entered:
-                completed += 1
-                entered = False
-        elif (current["display"] == display and current["bounds"] == full and
-              current["dpi"] == monitor.get("dpi") and current.get("client", size) == size and
-              (window["bounds"] != full or not current["maximized"])):
-            entered = True
+        if (current != window and current["display"] == display and current["bounds"] == full and
+                current["dpi"] == monitor.get("dpi") and current["client"] == size and
+                (window["bounds"] != full or not current["maximized"])):
+            if start is not None and start < index:
+                check_exit(start, index)
+            start = index + 1
+    if start is not None:
+        check_exit(start, len(samples))
     if cycles < 1 or completed < cycles:
         failures.append(f"inconclusive: observed {completed} of {cycles} requested fullscreen cycles")
-    return failures
+    return list(dict.fromkeys(failures))
 
 
 def capture(read, seconds, interval_ms):
@@ -419,7 +484,10 @@ def main():
         if failures:
             sys.exit("\n".join(failures))
         scope = "outputs only" if args.displays_only else "outputs and window restore"
-        print(f"PASS: sampled Windows {scope}. Mac not assessed.")
+        count = len(samples[0]["displays"])
+        print(f"PASS: sampled Windows {scope} ({count} desktop sources). Mac not assessed.")
+        if count < 2:
+            print("Only one desktop source captured. Extended dual-screen operation not verified.")
     else:
         failures = _quality(samples, gap)
         if failures:
