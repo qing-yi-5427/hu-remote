@@ -21,7 +21,10 @@ ROOT = HERE.parents[1]
 BUILD = HERE.parent / "app/build/native"
 OUTPUT = BUILD / "outputs"
 INPUTS = (
-    "Cargo.toml", "crates/ard-core", "android/app/src", "android/relay",
+    # The separately assembled AndroidTest instrumentation is never part of
+    # the preview. It has its own SHA-256 in the native validation result.
+    "Cargo.toml", "crates/ard-core", "android/app/src", ":(exclude)android/app/src/nativeAndroidTest",
+    "android/relay",
     "android/app/build.gradle", "android/build.gradle", "android/build-native.ps1",
     "android/build-relay.ps1", "android/tools/hevc.c", "android/tools/build_aac.py", "tools/native_build.py",
 )
