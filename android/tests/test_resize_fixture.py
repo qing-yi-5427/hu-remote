@@ -188,6 +188,7 @@ class ResizeFixtureTest(unittest.TestCase):
             resize_summary.row(json.dumps(report).encode(), 1, timing=True)
         for change in [dict(passed=True), dict(eligible=True), dict(observedChecksPassed=False),
                        dict(quietUs=[40000]), dict(quietUs=[39999, 40500]),
+                       dict(timing=dict(handover=trace, androidUs=list(range(9)), reason="private")),
                        dict(timing=dict(handover=trace, androidUs=list(range(8)))),
                        dict(timing=dict(handover=trace, androidUs=[0, 3, 2, 4, 5, 6, 7, 8, 9]))]:
             with self.assertRaises(ValueError):

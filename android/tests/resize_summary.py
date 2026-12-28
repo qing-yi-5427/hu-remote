@@ -64,6 +64,9 @@ ANDROID_STEPS = ("Open", "First", "Drag", "Release", "Pending", "F8", "Unchanged
 
 
 def diagnostics(report, *, quiet):
+    reason = report["timing"].get("reason")
+    check(reason in {None, "resize-order", "resize-geometry", "resize-during-drag", "unexpected-reoffer",
+                     "resize-record", "resize-scale", "media-state", "media-worker-timeout", "other"})
     timeline = report["timing"].get("androidUs")
     check(isinstance(timeline, list) and len(timeline) <= len(ANDROID_STEPS)
           and all(type(t) is int and 0 <= t < 10**9 for t in timeline)
@@ -72,6 +75,7 @@ def diagnostics(report, *, quiet):
         check(len(timeline) == len(ANDROID_STEPS))
     result = {f"android{name}Us": timeline[i] if i < len(timeline) else None
               for i, name in enumerate(ANDROID_STEPS)}
+    result["reason"] = reason
     if quiet:
         pauses = report["quietUs"]
         check(isinstance(pauses, list) and len(pauses) <= 2
