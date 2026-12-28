@@ -102,8 +102,8 @@ class CopyPeer(mac.Session):
 
 
 def environment(args):
-    if args.legacy and args.late_key:
-        raise ValueError("The frozen test does not implement delayed dispatch after expiry")
+    if args.legacy and (args.late_key or args.queued_reply):
+        raise ValueError("The frozen test does not implement queued replies or late dispatch")
     tablet = hp.tablet.Tablet(args.serial, native=not args.legacy)
     target = hp.standard.Emulator(args.serial)
     if tablet.run("emu", "avd", "name").splitlines()[0] != "HuNativeQA" or tablet.run("reverse", "--list"):
@@ -120,7 +120,7 @@ def run(args, record):
     device, digests = environment(args)
     record.update(
         synthetic=True, native=not args.legacy, rounds=args.rounds,
-        delayed=args.late_key, notify=args.notify, digests=digests,
+        delayed=args.late_key, notify=args.notify, queued=args.queued_reply, digests=digests,
     )
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     sessions = []
@@ -147,6 +147,7 @@ def run(args, record):
         try:
             device.test([
                 "-e", "huMacFixture", "true", "-e", "huSyntheticClipboard", "true",
+                "-e", "huCopyQueued", str(args.queued_reply).lower(),
                 "-e", "huCopyRounds", str(args.rounds), "-e", "huCopyLate", str(args.late_key).lower(),
                 "-e", "class", TEST,
             ], 1, timeout=65 * args.rounds)
@@ -179,6 +180,7 @@ def main():
     parser.add_argument("--legacy", action="store_true")
     parser.add_argument("--rounds", type=int, choices=range(1, 31), default=1, metavar="1..30")
     parser.add_argument("--late-key", action="store_true", help="Delay refocused dispatch after reply expiry")
+    parser.add_argument("--queued-reply", action="store_true", help="Resolve an earlier reply immediately after each local write")
     parser.add_argument("--notify", action="store_true", help="Also signal a pasteboard change on refocused Cmd+C")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()

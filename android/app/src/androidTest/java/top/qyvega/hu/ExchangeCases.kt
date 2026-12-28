@@ -170,7 +170,15 @@ abstract class ExchangeCases {
                 }
                 scenario.onActivity { clip.addPrimaryClipChangedListener(listener) }
                 try {
-                    scenario.onActivity { clip.setPrimaryClip(ClipData.newPlainText("fixture","Hu·copy-seed")) }
+                    scenario.onActivity {
+                        clip.setPrimaryClip(ClipData.newPlainText("fixture","Hu·copy-seed"))
+                        if (args.getString("huCopyQueued") == "true") {
+                            // The local clip is already in ClipboardService. A remote reply
+                            // can be ahead of OnPrimaryClipChanged in our main-thread queue.
+                            it.session!!.exchange.message("text",org.json.JSONObject().put("text","old"))
+                            assertEquals("Hu·copy-seed",clip.primaryClip?.getItemAt(0)?.text?.toString())
+                        }
+                    }
                     assertTrue("clipboard seed not observed",observed.await(3,TimeUnit.SECONDS))
                 } finally {
                     scenario.onActivity { clip.removePrimaryClipChangedListener(listener) }

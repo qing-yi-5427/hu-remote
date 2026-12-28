@@ -116,7 +116,7 @@ internal class NativeExchange(
             Purpose.COPY -> registration != 0L && exchange.syncing
             Purpose.FINDER -> finder
             Purpose.MANUAL -> active
-            Purpose.AUTO -> automatic
+            Purpose.AUTO -> automatic && exchange.automaticWriteAllowed()
         }
     }
 

@@ -233,6 +233,18 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         }
     }
 
+    // A newly written local clip is visible to ClipboardManager before
+    // Android queues our listener. An earlier Mac auto reply can already
+    // be on the UI thread. Never publish over that unprocessed local clip.
+    internal fun automaticWriteAllowed(): Boolean {
+        if (!focused() || !syncing || localCopyPending) return false
+        return runCatching {
+            val current = dataClass
+            if (current == null) !clip.hasPrimaryClip()
+            else current.label?.toString() == marker || current.timestamp == stamp
+        }.getOrDefault(false)
+    }
+
     private fun publish(data: ClipData, explicit: Boolean) {
         if (!focused() || (!explicit && !syncing)) return
         runCatching {
@@ -471,7 +483,8 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                     // An earlier automatic reply may already be queued on the
                     // bridge when the user presses Copy. It cannot supersede it.
                     val explicit=data.optBoolean("manual")
-                    if (!explicit && pendingCopy.active(SystemClock.elapsedRealtime())) return
+                    if (!explicit && (pendingCopy.active(SystemClock.elapsedRealtime()) ||
+                            !automaticWriteAllowed())) return
                     pendingCopy.cancel()
                     publish(ClipData.newPlainText(marker,txt),explicit)
                 }
@@ -512,8 +525,9 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                     val explicit=manual
                     val seq=imageSequence
                     a.runOnUiThread {
-                        if (seq==clipSequence && focused()) publish(ClipData.newUri(resolver,marker,uri),explicit)
-                        else file.delete()
+                        if (seq==clipSequence && focused() && (explicit || automaticWriteAllowed())) {
+                            publish(ClipData.newUri(resolver,marker,uri),explicit)
+                        } else file.delete()
                     }
                     image=null
                 } else {
