@@ -57,7 +57,7 @@ def replay(rows, initial=2880, match=False, adaptive=False):
     playing = False
     target = initial
     played = rendered = errors = discarded = 0
-    first = first_packet = started_at = None
+    first = first_packet = started_at = first_missing = None
     revision = None
     for r in rows:
         if r["revision"] != revision:
@@ -74,7 +74,7 @@ def replay(rows, initial=2880, match=False, adaptive=False):
                 if queue > 12_000:
                     discarded += queue - target
                     queue = target
-        if r["kind"] != "R":
+        if r["kind"] not in ("R", "D", "T"):
             continue
         count = r["rendered"] - rendered
         rendered = r["rendered"]
@@ -85,6 +85,7 @@ def replay(rows, initial=2880, match=False, adaptive=False):
             playing = playing or queue >= target
             if playing and queue < n:
                 errors += 1
+                first_missing = first_missing or r
                 target = min(target + 960, 4800)
                 playing = False
             if playing:
@@ -97,8 +98,39 @@ def replay(rows, initial=2880, match=False, adaptive=False):
             raise ValueError(f"Playback diverged at {r['at_us']} us, "
                              f"expected queue={queue} played={played} underruns={errors}")
     return {"underflows": errors, "dropped": discarded,
-            "initial_ms": started_at,
+            "initial_ms": started_at, "played": played, "queued": queue,
+            "first_underflow_us": (first_missing["at_us"] - first_packet["reference_us"]
+                                    if first_missing else None),
             "first_submit_us": first["at_us"] - first_packet["reference_us"] if first else None}
+
+
+def immediate_pulls(rows):
+    """Restore the device pulls hidden by a deferred release.
+
+    Count frames removed by the engine since the previous observation.
+    Padding is observed before this release. The next baseline reading
+    would have filled all space immediately, including the skipped pulls.
+    """
+    result = []
+    previous = revision = None
+    written = requested = 0
+    for row in rows:
+        if row["kind"] not in ("R", "D", "T"):
+            result.append(row)
+            continue
+        before = row["padding"]
+        size = row["buffer"]
+        if row["revision"] != revision:
+            revision, previous = row["revision"], size
+        consumed = previous - before
+        released = row["rendered"] - written
+        written = row["rendered"]
+        if consumed < 0 or released < 0 or before + released > size:
+            raise ValueError("invalid endpoint padding, reset or release order")
+        previous = before + released
+        requested += consumed
+        result.append(dict(row, rendered=requested))
+    return result
 
 
 def first_stream_clock(renders):
@@ -128,7 +160,8 @@ def first_stream_clock(renders):
 def estimate(rows):
     audio = [r for r in rows if r["kind"] == "A"]
     video = [r for r in rows if r["kind"] == "V"]
-    renders = [r for r in rows if r["kind"] == "R"]
+    events = [r for r in rows if r["kind"] == "R"]
+    renders = [r for r in rows if r["kind"] in ("R", "D", "T")]
     if not audio or not renders:
         raise ValueError("No authorized audio or render observations")
     played = next((r for r in renders if r["played"]), None)
@@ -138,7 +171,7 @@ def estimate(rows):
     gaps = [b["reference_us"] - a["reference_us"] for a, b in itertools.pairwise(audio)
             if a["revision"] == b["revision"]]
     data = {
-        "arrivals": len(audio), "renders": len(renders),
+        "arrivals": len(audio), "renders": len(renders), "device_events": len(events),
         "first_audio_minus_video_us": first - video[0]["at_us"] if video else None,
         "before_gate_packets": max(0, audio[0]["packets"] - 1),
         "first_submit_after_arrival_us": played["at_us"] - first if played else None,
@@ -148,13 +181,20 @@ def estimate(rows):
         "gap_us": summary(gaps),
         "dispatch_us": summary([r["at_us"] - r["reference_us"] for r in audio]),
         "device_padding": summary([r["padding"] for r in renders]),
-        "clock_step_us": summary([b["clock_us"] - a["clock_us"] for a, b in itertools.pairwise(renders)
+        "zero_padding_events": sum(r["padding"] == 0 for r in renders),
+        "clock_step_us": summary([b["clock_us"] - a["clock_us"] for a, b in itertools.pairwise(events)
                                   if a["revision"] == b["revision"]]),
         "skew_us": summary([r["skew_us"] for r in renders if r["skew_us"] is not None]),
         "underflows_us": [b["at_us"] - first for a, b in itertools.pairwise(renders)
                           if a["underflows"] < b["underflows"]],
         "reserve_ms": sorted({r["reserve"] // 48 for r in renders}),
     }
+    if "waits" in renders[-1]:
+        data["endpoint_wait"] = {k: renders[-1][k] for k in
+                                 ("waits", "rescued", "expired", "empty", "over_budget", "max_wait_us")}
+    data["queued_us"] = summary([round(r["queued"] * 1_000_000 / 48_000) for r in events])
+    data["correlated_video"] = sum(r["sr"] for r in video)
+    data["video_commits"] = len(video)
     return data
 
 
@@ -174,6 +214,8 @@ if __name__ == "__main__":
             sidecar = path.with_name(path.name.replace("audio-", "control-", 1))
             if sidecar.exists():
                 info["handshake_rtt"] = control(read(sidecar))
-        info["replay_at_ms"] = {n: replay(rows, n * 48, args.legacy and n == 60) for n in (60, 80, 100)}
-        info["predicted_adaptive"] = replay(rows, match=args.adaptive, adaptive=True)
+        baseline = immediate_pulls(rows)
+        info["replay_at_ms"] = {n: replay(baseline, n * 48, args.legacy and n == 60) for n in (60, 80, 100)}
+        info["adaptive_immediate"] = replay(baseline, adaptive=True)
+        info["adaptive_recorded"] = replay(rows, match=args.adaptive, adaptive=True)
         print(path.name, json.dumps(info, ensure_ascii=False, indent=2))

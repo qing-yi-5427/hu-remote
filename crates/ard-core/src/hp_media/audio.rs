@@ -222,6 +222,10 @@ impl PcmRing {
     pub fn queued(&self) -> usize {
         self.len
     }
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
     pub fn target(&self) -> usize {
         self.target
     }

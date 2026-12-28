@@ -216,6 +216,51 @@ fn muted_wasapi_output_reset_and_clock() {
     assert!(stop.elapsed() < Duration::from_millis(500));
 }
 
+#[cfg(feature = "qa")]
+#[test]
+#[ignore = "requires HU_QA_AUDIO_DEFER and a 10 ms Windows endpoint, always muted"]
+fn muted_wasapi_late_packet_then_expiry() {
+    let audio = WindowsAudio::new(true, 0.0).unwrap();
+    let time = Instant::now();
+    let until = |predicate: fn(AudioDiagnostics) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let stats = audio.stats();
+            if predicate(stats) {
+                break stats;
+            }
+            assert!(Instant::now() < deadline, "missing timing event {stats:?}");
+            thread::sleep(Duration::from_micros(250));
+        }
+    };
+    for i in 0..14 {
+        assert!(audio.submit(silent(time, 1, i)));
+    }
+    let held = until(|s| s.wait.attempts != 0);
+    assert_eq!(held.underflows, 0);
+    // Wait for a further full mixer pull before the first burst. There
+    // must still be unused endpoint headroom when the write succeeds.
+    let next = until(|s| s.device_padding_samples < 480);
+    assert!(next.device_padding_samples > 0);
+    for i in 14..28 {
+        assert!(audio.submit(silent(time, 1, i)));
+    }
+    let recovered = until(|s| s.wait.rescued > 0 || s.underflows > 0);
+    assert_eq!((recovered.wait.rescued, recovered.underflows), (1, 0));
+    let expired = until(|s| s.underflows != 0);
+    eprintln!("Muted WASAPI late and missing bursts {expired:?}");
+    assert_eq!(expired.wait.attempts, 2);
+    assert_eq!(expired.wait.expired, 1);
+    assert_eq!(expired.wait.empty + expired.wait.over_budget, 0);
+    assert_eq!(
+        expired.errors + expired.queue_drops + expired.decode_errors,
+        0
+    );
+    assert_eq!(expired.played_samples, 28 * 480);
+    assert_eq!(expired.silent_samples, expired.rendered_samples);
+    audio.shutdown();
+}
+
 #[test]
 #[ignore = "run separately with qa/native/audio/run.py, without sidecar DLL"]
 fn does_not_search_current_working_directory() {

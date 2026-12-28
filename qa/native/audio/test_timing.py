@@ -1,7 +1,7 @@
 import unittest
 
 from jitter import schedule
-from timing import control, first_stream_clock, replay, reserve
+from timing import control, first_stream_clock, immediate_pulls, replay, reserve
 
 
 class PullTiming(unittest.TestCase):
@@ -44,6 +44,16 @@ class PullTiming(unittest.TestCase):
     def test_reserve_has_no_other_steps(self):
         self.assertEqual([reserve(n) // 48 for n in [0, 50_000, 50_001, 70_000, 70_001, 500_000]],
                          [60, 60, 80, 80, 100, 100])
+
+    def test_deferred_writes_do_not_hide_baseline_pulls(self):
+        rows = [{"kind": k, "padding": pad, "rendered": n, "revision": 1, "buffer": 1056}
+                for k, pad, n in [("R", 576, 480), ("R", 576, 480), ("R", 96, 480),
+                                  ("D", 96, 1440), ("R", 576, 1920)]]
+        self.assertEqual([r["rendered"] for r in immediate_pulls(rows)],
+                         [480, 960, 1440, 1440, 1920])
+        rows[3]["rendered"] = 1920
+        with self.assertRaises(ValueError):
+            immediate_pulls(rows)
 
     def test_device_uses_written_sample_sequence(self):
         rows = [{"revision": 1, "at_us": i * 10000, "padding": 576, "position": pos,

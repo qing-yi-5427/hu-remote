@@ -1,0 +1,235 @@
+//! QA-only measurement of late arrivals that can still be placed in an
+//! already running shared WASAPI stream. No endpoint or system clock changes.
+//! A short read that reaches its deadline goes through normal underrun handling.
+
+use std::{
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::HANDLE,
+    Media::Audio::IAudioClient,
+    System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+        TIMER_ALL_ACCESS,
+    },
+};
+
+use super::{AUDIO_SAMPLES, device::Wake};
+
+const PERIOD: u32 = AUDIO_SAMPLES as u32;
+const MIN_SPARE: u32 = 48;
+const MAX_WAIT: Duration = Duration::from_micros(16_500);
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WaitStats {
+    pub attempts: u64,
+    pub rescued: u64,
+    pub expired: u64,
+    pub empty: u64,
+    pub over_budget: u64,
+    pub max_wait_us: u64,
+}
+
+pub(super) struct Deferral {
+    timer: OwnedHandle,
+    state: State,
+}
+
+pub(super) struct Read {
+    pub wake: Wake,
+    pub now: Instant,
+    pub padding: u32,
+    pub available: u32,
+    pub short: bool,
+}
+
+impl Deferral {
+    pub fn open(client: &IAudioClient, size: u32) -> Option<Self> {
+        if std::env::var("HU_QA_AUDIO_DEFER").as_deref() != Ok("1") || size < PERIOD * 2 + MIN_SPARE
+        {
+            return None;
+        }
+        // SAFETY: Query the configured shared engine. This opt-in path is
+        // limited to endpoints with an observed ten-millisecond cadence.
+        let mut period = 0;
+        unsafe { client.GetDevicePeriod(Some(&mut period), None) }.ok()?;
+        if period != 100_000 {
+            return None;
+        }
+        // SAFETY: A private unnamed one-shot timer with no callback. A
+        // system without high resolution timers retains normal rendering.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok()?;
+        Some(Self {
+            timer: unsafe { OwnedHandle::from_raw_handle(handle.0) },
+            state: State::default(),
+        })
+    }
+
+    pub fn timer(&self) -> Option<HANDLE> {
+        self.state.began.map(|_| HANDLE(self.timer.as_raw_handle()))
+    }
+
+    pub fn hold(&mut self, read: Read, stats: &mut WaitStats) -> bool {
+        let handle = HANDLE(self.timer.as_raw_handle());
+        self.state.hold(read, stats, |limit| {
+            let delay = limit.saturating_duration_since(Instant::now());
+            let due = -(delay.as_nanos() as i64 / 100);
+            // SAFETY: handle remains open. A negative delay arms a relative
+            // timer, without APC, periodic wakeups or resuming the computer.
+            due < 0 && unsafe { SetWaitableTimer(handle, &due, 0, None, None, false) }.is_ok()
+        })
+    }
+}
+
+#[derive(Default)]
+struct State {
+    regular: u32,
+    last: Option<Instant>,
+    began: Option<Instant>,
+}
+
+impl State {
+    fn hold(
+        &mut self,
+        read: Read,
+        stats: &mut WaitStats,
+        arm: impl FnOnce(Instant) -> bool,
+    ) -> bool {
+        let Read {
+            wake,
+            now,
+            padding,
+            available,
+            short,
+        } = read;
+        let event = matches!(wake, Wake::Render);
+        let regular = event
+            && self.last.replace(now).is_some_and(|last| {
+                (9_000..=11_000).contains(&now.saturating_duration_since(last).as_micros())
+            });
+        if event {
+            self.regular = if regular && available == PERIOD {
+                self.regular.saturating_add(1)
+            } else {
+                0
+            };
+        }
+        if let Some(start) = self.began {
+            let waited = now.saturating_duration_since(start);
+            // The first skipped write leaves at least one full mixer pull.
+            // For the second event require the exact expected pull, fresh
+            // timing and positive padding. Never skip a third event.
+            if short
+                && padding >= MIN_SPARE
+                && waited < MAX_WAIT
+                && (matches!(wake, Wake::Control) || (regular && available == PERIOD * 2))
+            {
+                return true;
+            }
+            self.began = None;
+            stats.max_wait_us = stats.max_wait_us.max(waited.as_micros() as u64);
+            stats.empty += u64::from(padding == 0);
+            stats.over_budget += u64::from(waited >= Duration::from_millis(19));
+            if short {
+                stats.expired += 1;
+            } else if padding != 0 {
+                stats.rescued += 1;
+            }
+            return false;
+        }
+        if short
+            && event
+            && self.regular >= 4
+            && padding >= PERIOD + MIN_SPARE
+            && arm(now + MAX_WAIT)
+        {
+            self.began = Some(now);
+            stats.attempts += 1;
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn regular_state(now: Instant) -> State {
+        State {
+            regular: 3,
+            last: Some(now - Duration::from_millis(10)),
+            began: None,
+        }
+    }
+
+    fn read(now: Instant, tick: u32, wake: Wake) -> Read {
+        Read {
+            now,
+            wake,
+            available: tick * PERIOD,
+            padding: 1056 - tick * PERIOD,
+            short: true,
+        }
+    }
+
+    #[test]
+    fn next_mixer_tick_and_packet_keep_one_deadline() {
+        let t = Instant::now();
+        let mut state = regular_state(t);
+        let mut stats = WaitStats::default();
+        assert!(
+            state.hold(read(t, 1, Wake::Render), &mut stats, |limit| limit
+                == t + MAX_WAIT)
+        );
+        let tick = t + Duration::from_millis(10);
+        assert!(state.hold(read(tick, 2, Wake::Render), &mut stats, |_| panic!()));
+        let mut arrived = read(t + Duration::from_millis(14), 2, Wake::Control);
+        arrived.short = false;
+        assert!(!state.hold(arrived, &mut stats, |_| panic!()));
+        assert_eq!((stats.attempts, stats.rescued, stats.expired), (1, 1, 0));
+        assert_eq!(stats.max_wait_us, 14_000);
+        assert!(state.began.is_none());
+    }
+
+    #[test]
+    fn timer_failure_missing_packets_and_unstable_cadence_do_not_mask_underruns() {
+        let t = Instant::now();
+        let mut stats = WaitStats::default();
+        let mut state = regular_state(t);
+        assert!(!state.hold(read(t, 1, Wake::Render), &mut stats, |_| false));
+        let mut state = regular_state(t);
+        assert!(state.hold(read(t, 1, Wake::Render), &mut stats, |_| true));
+        assert!(!state.hold(
+            read(t + MAX_WAIT, 2, Wake::Deadline),
+            &mut stats,
+            |_| panic!()
+        ));
+        assert_eq!((stats.attempts, stats.rescued, stats.expired), (1, 0, 1));
+        let mut state = regular_state(t);
+        assert!(!state.hold(
+            read(t + MAX_WAIT, 1, Wake::Render),
+            &mut stats,
+            |_| panic!()
+        ));
+        let mut state = regular_state(t);
+        let mut low = read(t, 1, Wake::Render);
+        low.padding = PERIOD - 1;
+        assert!(!state.hold(low, &mut stats, |_| panic!()));
+        let mut state = regular_state(t);
+        assert!(state.hold(read(t, 1, Wake::Render), &mut stats, |_| true));
+        let mut dry = read(t + Duration::from_millis(21), 2, Wake::Render);
+        dry.padding = 0;
+        assert!(!state.hold(dry, &mut stats, |_| panic!()));
+        assert_eq!((stats.empty, stats.over_budget, stats.expired), (1, 1, 2));
+    }
+}

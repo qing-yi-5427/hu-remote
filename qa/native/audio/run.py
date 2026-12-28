@@ -1,6 +1,7 @@
 """Run staged Hu Windows audio QA with silent input and mute always enabled."""
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -66,8 +67,12 @@ def main():
         subprocess.run([*head, "--ignored", "--exact", PREFIX + "tests::does_not_search_current_working_directory"],
                        cwd=cwd, check=True)
         shutil.copyfile(args.dll, work / NAME)
-        subprocess.run([*head, "--include-ignored", "--skip",
-                        "does_not_search_current_working_directory", PREFIX], cwd=cwd, check=True)
+        filters = ["--skip", "does_not_search_current_working_directory"]
+        if os.environ.get("HU_QA_AUDIO_DEFER") != "1":
+            filters.extend(["--skip", "muted_wasapi_late_packet_then_expiry"])
+        elif "muted_wasapi_late_packet_then_expiry" not in listing:
+            raise SystemExit("HU_QA_AUDIO_DEFER requires --features qa")
+        subprocess.run([*head, "--include-ignored", *filters, PREFIX], cwd=cwd, check=True)
 
 
 if __name__ == "__main__":

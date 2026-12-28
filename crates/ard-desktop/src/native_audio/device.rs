@@ -35,7 +35,10 @@ use super::{AudioDiagnostics, AudioError, Stereo, playout::Playout};
 
 pub(super) struct Signal(OwnedHandle);
 
+#[derive(Clone, Copy)]
 pub(super) enum Wake {
+    #[cfg(feature = "qa")]
+    Deadline,
     Control,
     Render,
     Timeout,
@@ -58,16 +61,24 @@ impl Signal {
     }
 
     pub fn wait(&self, output: Option<&Device>, millis: u32) -> Result<Wake> {
+        #[cfg(feature = "qa")]
+        let timer = output.and_then(Device::deadline);
         let events = [
             self.handle(),
             output.map_or_else(HANDLE::default, |d| d.ready.handle()),
+            #[cfg(feature = "qa")]
+            timer.unwrap_or_default(),
         ];
         let count = if output.is_some() { 2 } else { 1 };
+        #[cfg(feature = "qa")]
+        let count = count + usize::from(timer.is_some());
         // SAFETY: No event can be closed while borrowed by this method.
         match unsafe { WaitForMultipleObjects(&events[..count], false, millis) } {
             WAIT_OBJECT_0 => Ok(Wake::Control),
             WAIT_TIMEOUT => Ok(Wake::Timeout),
             WAIT_FAILED => Err(Error::from_thread()),
+            #[cfg(feature = "qa")]
+            other if other.0 == WAIT_OBJECT_0.0 + 2 => Ok(Wake::Deadline),
             _ => Ok(Wake::Render),
         }
     }
@@ -152,6 +163,8 @@ pub(super) struct Device {
     pub last_event: Instant,
     #[cfg(feature = "qa")]
     initial_qpc: Option<u64>,
+    #[cfg(feature = "qa")]
+    deferral: Option<super::deferral::Deferral>,
 }
 
 impl Device {
@@ -195,6 +208,8 @@ impl Device {
             render.ReleaseBuffer(size, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
             client.Start()?;
             Ok(Self {
+                #[cfg(feature = "qa")]
+                deferral: super::deferral::Deferral::open(&client, size),
                 render,
                 clock,
                 client,
@@ -209,8 +224,14 @@ impl Device {
         }
     }
 
+    #[cfg(feature = "qa")]
+    pub fn deadline(&self) -> Option<HANDLE> {
+        self.deferral.as_ref()?.timer()
+    }
+
     pub fn render(
         &mut self,
+        #[cfg(feature = "qa")] wake: Wake,
         pcm: &mut Playout,
         gain: f32,
         stats: &mut AudioDiagnostics,
@@ -218,7 +239,14 @@ impl Device {
         // SAFETY: This method exclusively owns the three interfaces. The driver
         // returns a writable stereo f32 buffer until its matching ReleaseBuffer.
         unsafe {
-            self.last_event = Instant::now();
+            let now = Instant::now();
+            #[cfg(feature = "qa")]
+            let event = matches!(wake, Wake::Render);
+            #[cfg(not(feature = "qa"))]
+            let event = true;
+            if event {
+                self.last_event = now;
+            }
             let mut pos = 0;
             let mut qpc = 0;
             self.clock.GetPosition(&mut pos, Some(&mut qpc))?;
@@ -237,6 +265,21 @@ impl Device {
             stats.device_buffer_samples = self.size;
             stats.device_padding_samples = padding;
             stats.device_position_samples = position;
+            #[cfg(feature = "qa")]
+            if let Some(strategy) = &mut self.deferral
+                && strategy.hold(
+                    super::deferral::Read {
+                        wake,
+                        now,
+                        padding,
+                        available,
+                        short: pcm.short(available as usize),
+                    },
+                    &mut stats.wait,
+                )
+            {
+                return Ok(());
+            }
             while available != 0 {
                 let count = available.min(AUDIO_SAMPLES as u32);
                 let dest = self.render.GetBuffer(count)?;

@@ -108,6 +108,11 @@ impl Playout {
         }
     }
 
+    #[cfg(feature = "qa")]
+    pub fn short(&self, requested: usize) -> bool {
+        self.ring.is_playing() && self.ring.queued() < requested
+    }
+
     /// Output is always consumed at device speed, including when muted.
     /// Return false to submit AUDCLNT_BUFFERFLAGS_SILENT.
     pub fn read(&mut self, output: &mut [Stereo], volume: f32, position: u64) -> bool {

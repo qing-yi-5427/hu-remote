@@ -2,7 +2,7 @@
 //! from the audio worker without blocking it. No audio, video,
 //! peer identity, absolute NTP, sequence number or RTP timestamp is retained.
 
-use super::{AudioDiagnostics, AudioFrame, Playback};
+use super::{AudioDiagnostics, AudioFrame, Playback, deferral::WaitStats, device::Wake};
 use ard_core::hp_media::{ControlTiming, MediaStamp};
 use std::{
     fs::{File, OpenOptions},
@@ -36,6 +36,7 @@ struct Row {
     position: u64,
     clock: u64,
     skew: Option<i64>,
+    wait: WaitStats,
 }
 
 pub(super) struct Trace {
@@ -108,6 +109,7 @@ impl Trace {
             position: stats.device_position_samples,
             clock: stats.device_elapsed_us,
             skew: stats.av_skew_us,
+            wait: stats.wait,
         }
     }
 
@@ -140,11 +142,16 @@ impl Trace {
         self.revision = revision;
     }
 
-    pub fn render(&mut self, at: Instant, stats: &AudioDiagnostics) {
+    pub fn render(&mut self, wake: Wake, at: Instant, stats: &AudioDiagnostics) {
         if self.count >= CAPACITY {
             return;
         }
-        self.push(self.row('R', at, at, stats));
+        let kind = match wake {
+            Wake::Control => 'D',
+            Wake::Deadline | Wake::Timeout => 'T',
+            Wake::Render => 'R',
+        };
+        self.push(self.row(kind, at, at, stats));
     }
 
     fn push(&mut self, r: Row) {
@@ -173,7 +180,7 @@ fn write_rows(output: File, batches: impl IntoIterator<Item = Vec<Row>>) -> std:
     let mut file = BufWriter::new(output);
     writeln!(
         file,
-        "kind,at_us,reference_us,revision,packets,max_gap_us,variation_us,lost,sr,queued,reserve,underflows,played,rendered,padding,buffer,position,clock_us,skew_us"
+        "kind,at_us,reference_us,revision,packets,max_gap_us,variation_us,lost,sr,queued,reserve,underflows,played,rendered,padding,buffer,position,clock_us,skew_us,waits,rescued,expired,empty,over_budget,max_wait_us"
     )?;
     for rows in batches {
         for r in rows {
@@ -202,7 +209,12 @@ fn write_rows(output: File, batches: impl IntoIterator<Item = Vec<Row>>) -> std:
             if let Some(skew) = r.skew {
                 write!(file, "{skew}")?;
             }
-            writeln!(file)?;
+            let w = r.wait;
+            writeln!(
+                file,
+                ",{},{},{},{},{},{}",
+                w.attempts, w.rescued, w.expired, w.empty, w.over_budget, w.max_wait_us
+            )?;
         }
         file.flush()?;
     }

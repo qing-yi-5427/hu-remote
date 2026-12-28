@@ -2,6 +2,8 @@
 //! reserve and WASAPI apartment. Packet callbacks never call FFmpeg or COM.
 
 mod decoder;
+#[cfg(feature = "qa")]
+mod deferral;
 mod device;
 mod playout;
 #[cfg(feature = "qa")]
@@ -62,6 +64,8 @@ pub struct AudioDiagnostics {
     pub device_position_samples: u64,
     #[cfg(feature = "qa")]
     pub device_elapsed_us: u64,
+    #[cfg(feature = "qa")]
+    pub wait: deferral::WaitStats,
     pub device_starts: u64,
     pub errors: u64,
     pub last_error: Option<AudioError>,
@@ -428,13 +432,24 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
             continue;
         }
         let now = Instant::now();
+        let render = matches!(wake, Wake::Render);
+        #[cfg(feature = "qa")]
+        let render = render
+            || playback
+                .device
+                .as_ref()
+                .is_some_and(|d| d.deadline().is_some());
         if let Some(device) = &mut playback.device {
             if now.duration_since(playback.last_input) > SILENCE_LIMIT {
                 playback.reset();
-            } else if matches!(wake, Wake::Render) {
-                if let Err(e) =
-                    device.render(&mut playback.pcm, shared.level(), &mut playback.stats)
-                {
+            } else if render {
+                if let Err(e) = device.render(
+                    #[cfg(feature = "qa")]
+                    wake,
+                    &mut playback.pcm,
+                    shared.level(),
+                    &mut playback.stats,
+                ) {
                     playback.fail(e.into());
                 }
             } else if now.duration_since(device.last_event) > Duration::from_secs(1) {
@@ -443,10 +458,8 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
         }
         playback.pcm.stats(now, &mut playback.stats);
         #[cfg(feature = "qa")]
-        if matches!(wake, Wake::Render)
-            && let Some(t) = &mut trace
-        {
-            t.render(now, &playback.stats);
+        if render && let Some(t) = &mut trace {
+            t.render(wake, now, &playback.stats);
         }
         let mut inbox = shared.inbox.lock().unwrap();
         if shared.current(revision) {
