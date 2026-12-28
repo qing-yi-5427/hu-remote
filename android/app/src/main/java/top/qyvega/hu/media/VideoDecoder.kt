@@ -18,6 +18,8 @@ import java.util.concurrent.atomic.AtomicInteger
 /** Compressed input goes straight from Rust to the codec's direct buffer.
  * Keep the high-rate callbacks typed and off the Activity thread. */
 internal interface VideoFeed {
+    val activeCadence: Boolean get() = false
+    fun canSpread(now: Long): Boolean = false
     fun engine(): VideoEngine = VideoEngine()
     fun fill(token: Int, input: ByteBuffer): Int
     fun decoded(token: Int, width: Int, height: Int)
@@ -55,6 +57,8 @@ internal class VideoDecoder(
     private val units = ArrayDeque<AccessUnit>()
     private val direct = HashMap<Int, SurfacePacer.Slot>()
     private val pace = if (rendered != null && stripes == 1) SurfacePacer() else null
+    val spreadCount get() = pace?.spreadCount ?: 0
+    val spreadMaxUs get() = pace?.spreadMaxUs ?: 0
     private var pulses: Choreographer? = null
     private val wake = Runnable { guarded(11) { drainSurface() } }
     private val pulse = Choreographer.FrameCallback { frameTime ->
@@ -395,7 +399,8 @@ internal class VideoDecoder(
                 return
             }
             val slot = queue.take()
-            val released = presentSlot(slot.index, queue.presentationHint(slot))
+            val spread = !paused && feed?.canSpread(now) == true
+            val released = presentSlot(slot.index, queue.presentationHint(slot, now, spread))
             if (!paused && !closed.get()) {
                 requestPulse(queue)
                 queue.released(released)

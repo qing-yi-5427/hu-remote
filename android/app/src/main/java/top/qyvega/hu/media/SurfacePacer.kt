@@ -161,11 +161,30 @@ internal class SurfacePacer {
 
     fun take(): Slot = pending.removeFirst()
 
+    @Volatile var spreadCount = 0
+        private set
+    @Volatile var spreadMaxUs = 0
+        private set
+
     // Let SurfaceView place steady pictures on the timeline without
     // blocking the codec thread. Use the same age limits as waitNs, so
     // the hint cannot add another budget after a slow decode or commit.
-    fun presentationHint(slot: Slot): Long {
-        if (recovering(slot) || slot.predictedNs == 0L || lastRelease == 0L || pending.isNotEmpty() ||
+    fun presentationHint(slot: Slot, now: Long = slot.committedNs, spread: Boolean = false): Long {
+        if (recovering(slot) || lastRelease == 0L) return 0L
+        // An old cluster has already consumed its input deadline. Release
+        // it immediately and only hint a display time to the compositor.
+        // Never extend a queue wait or accumulate more than one refresh.
+        if (spread && awaitingRefresh && now - slot.submittedNs in TRIPLE_AGE until GAP_MAX &&
+            now - slot.committedNs in 0L until NORMAL_LIMIT && pending.size < 2) {
+            val spacing = minOf(period, MAX_SPREAD)
+            val target = minOf(lastRelease + spacing, now + spacing)
+            if (target > now) {
+                spreadCount++
+                spreadMaxUs = maxOf(spreadMaxUs, ((target - now) / 1000).toInt())
+                return target
+            }
+        }
+        if (slot.predictedNs == 0L || pending.isNotEmpty() ||
             slot.submittedNs <= pairedUntil || slot.submittedNs <= groupedUntil) return 0L
         return minOf(
             slot.predictedNs + 10 * MS,
@@ -238,6 +257,7 @@ internal class SurfacePacer {
         const val STEADY_OFFSET = 3 * MS
         const val NORMAL_LIMIT = 12 * MS
         const val NORMAL_AGE = 22 * MS
+        const val MAX_SPREAD = 8_333_333L
         const val GAP_MIN = 80 * MS
         const val GAP_MAX = 200 * MS
         const val RECOVERY_GROUP = 23 * MS

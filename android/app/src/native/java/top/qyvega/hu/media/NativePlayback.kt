@@ -29,6 +29,7 @@ internal class NativePlayback(
     private val onHidden: () -> Unit,
     private val interrupted: () -> Unit,
     private val audioOutput: (() -> PcmOutput)? = null,
+    private val cadence: Boolean = false,
 ) : Closeable {
     private val ui = Handler(Looper.getMainLooper())
     @Volatile private var active: Generation? = null
@@ -42,6 +43,9 @@ internal class NativePlayback(
     private var audioErrors = 0
     private var stage = 0
     private var decoderErrors = 0
+    @Volatile private var lastInput = 0L
+
+    fun input() { lastInput = System.nanoTime() }
 
     private inner class Generation(
         val id: Long,
@@ -91,6 +95,8 @@ internal class NativePlayback(
         private fun fetch(token: Int, buffer: ByteBuffer?, completedAudio: Int = 0): Int =
             SessionNative.fill(handle, epoch, id, token, buffer, completedAudio)
         override fun fill(token: Int, input: ByteBuffer) = fetch(token, input)
+        override val activeCadence get() = cadence
+        override fun canSpread(now: Long) = cadence && now - lastInput >= 500_000_000L
         override fun engine() = NativeVideo.engine(flags and 16 != 0, width, height, stripes)
 
         private fun reply(kind: Int, token: Int = 0, a: Int = 0, b: Int = 0) {
@@ -141,6 +147,7 @@ internal class NativePlayback(
                     stats.put("updates",n(1)).put("surfaceP95Ms",n(2)/1000.0)
                         .put("surfaceHz",n(3)/10.0)
                     if (parts.size >= 6) stats.put("surfaceLong",n(4)).put("surfaceIntervals",n(5))
+                    if (parts.size >= 8) stats.put("spreadCount",n(6)).put("spreadMaxUs",n(7))
                 }
             }
         }
@@ -212,6 +219,7 @@ internal class NativePlayback(
                 .put("audioBackend",playback?.backend).put("audioQueueDrops",playback?.dropped)
                 .put("audioRestarts",playback?.restarts).put("audioFailure",playback?.lastCodecFailure)
                 .put("decoderErrors",decoderErrors).put("generationAgeMs",now-started)
+                .put("activeCadence",cadence)
             if (reported > 0) record.put("relaySample",sample).put("relayRequestedAt",reported)
                 .put("relayAgeMs",now-reported)
             return record

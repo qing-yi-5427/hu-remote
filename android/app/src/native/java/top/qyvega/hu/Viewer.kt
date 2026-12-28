@@ -389,13 +389,21 @@ internal class Viewer(
 
     val writable get() = SessionNative.writable(handle, epoch)
 
-    override fun keys(edges: IntArray) = SessionNative.keys(handle, epoch, edges)
-    override fun pointer(x: Int, y: Int, buttons: Int) { SessionNative.pointer(handle, epoch, x, y, buttons) }
+    override fun keys(edges: IntArray): Boolean {
+        playback?.input()
+        return SessionNative.keys(handle, epoch, edges)
+    }
+    override fun pointer(x: Int, y: Int, buttons: Int) {
+        playback?.input()
+        SessionNative.pointer(handle, epoch, x, y, buttons)
+    }
     override fun scroll(x: Int, y: Int, dx: Float, dy: Float) {
+        playback?.input()
         // Natural scrolling is enabled in the Android viewer.
         SessionNative.scroll(handle, epoch, x, y, if (dx == 0f) 0f else -dx, if (dy == 0f) 0f else -dy)
     }
     override fun magnify(x: Int, y: Int, phase: Int, ratio: Double) {
+        playback?.input()
         if (web.nativeMagnifyAvailable) SessionNative.magnify(handle, epoch, x, y, phase, ratio)
     }
     override fun copy(id: Long, accepted: Boolean) { exchange?.beginCopy(id, accepted) }

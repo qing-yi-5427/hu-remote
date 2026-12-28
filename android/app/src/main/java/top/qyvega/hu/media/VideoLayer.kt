@@ -38,6 +38,8 @@ internal class VideoLayer(
     private val direct = flags and 8 == 0 && Build.VERSION.SDK_INT >= 34 && stripes == 1 &&
         (parent.childCount == 0 || replacing != null)
     private val texture: View = if (direct) SurfaceView(parent.context) else TextureView(parent.context)
+    private val nativeTexture = !direct && feed?.activeCadence == true
+    private val native = feed != null
     // A fully transparent view may not acquire a SurfaceTexture. Keep an
     // opaque cover until the encrypted virtual-display gate approves reveal.
     private val cover = View(parent.context)
@@ -71,7 +73,16 @@ internal class VideoLayer(
             texture.setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT)
             texture.holder.setFixedSize(width, height)
             texture.holder.addCallback(this)
-        } else (texture as TextureView).surfaceTextureListener = this
+        } else {
+            // A texture is sampled by the app window on its frame cadence.
+            // A vote on the producer alone never reaches that window on
+            // devices assigning an idle 30 Hz cadence to its View hierarchy.
+            if (nativeTexture && Build.VERSION.SDK_INT >= 35) {
+                texture.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
+                frame.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
+            }
+            (texture as TextureView).surfaceTextureListener = this
+        }
         texture.pivotX = 0f
         texture.pivotY = 0f
         frame.addView(texture, FrameLayout.LayoutParams(width, height))
@@ -92,7 +103,9 @@ internal class VideoLayer(
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
         val producer = Surface(surface)
-        runCatching { producer.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
+        val active = if (nativeTexture) texture.display?.mode?.refreshRate else null
+        val rate = active?.takeIf { it in 60f..240f } ?: 60f
+        runCatching { producer.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
         decoder.start(producer)
     }
 
@@ -131,7 +144,8 @@ internal class VideoLayer(
                 // frame-by-frame logging on a normal connection.
                 " ${times.count { it > 50_000 }} ${times.size}"
             }
-            reply("6 $updates $p95 $hz$detail")
+            val pacing = if (native && !measure) " ${decoder.spreadCount} ${decoder.spreadMaxUs}" else ""
+            reply("6 $updates $p95 $hz$detail$pacing")
         }
         reveal()
     }
