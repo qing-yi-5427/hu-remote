@@ -87,6 +87,17 @@ class Comparison(TestCase):
                 report["sessions"][0]["android"]["windows"][index]["surface"][metric] = value
                 self.assertIn("performance", flags(report))
 
+    def test_diagnostic_bursts_require_actual_groups_and_do_not_pass_as_stock(self):
+        report = trial()
+        source = report["sessions"][0]["fixture"]
+        source.update(videoBurstUs=8000, videoBurstGroups=3000, frames=500)
+        self.assertIn("source-burst", flags(report))
+        self.assertEqual(hp.assess(report, "3840x2160", 2, 120, 8000), [])
+        source["videoBurstGroups"] = 500
+        self.assertIn("source-burst", hp.assess(report, "3840x2160", 2, 120, 8000))
+        del source["videoBurstGroups"]
+        self.assertIn("source-burst", hp.assess(report, "3840x2160", 2, 120, 8000))
+
     def test_dirty_host_or_missing_resource_cannot_pass(self):
         report = trial()
         report["performanceLimits"]["minSurfaceHz"] = 40

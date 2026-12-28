@@ -86,6 +86,7 @@ def measure(args, variant):
             fresh_cycles=1,
             size=args.size,
             stripes=1,
+            video_burst_us=getattr(args, "video_burst_us", 0),
         )
         server = tablet.fixture(cleanup, "hp", log)
         app.map(cleanup, 15910, server["port"])
@@ -116,7 +117,7 @@ def number(value):
     return type(value) in (float, int) and math.isfinite(value) and value >= 0
 
 
-def assess(report, size, windows, refresh):
+def assess(report, size, windows, refresh, video_burst_us=0):
     """A failed threshold invalidates the run. Do not pool away a bad window."""
     flags = []
     if not report.get("complete") or report.get("functionalPassed") is not True:
@@ -146,6 +147,15 @@ def assess(report, size, windows, refresh):
         for row in [source, *app.get("windows", [])]
     ):
         flags.append("raster")
+    if (
+        source.get("videoBurstUs", 0) != video_burst_us
+        or video_burst_us and (
+            not number(source.get("videoBurstGroups"))
+            or not number(source.get("frames"))
+            or source["videoBurstGroups"] <= source["frames"]
+        )
+    ):
+        flags.append("source-burst")
     if source.get("requestedStripes") != [1]:
         flags.append("offer")
     if any(
@@ -232,6 +242,7 @@ def run(args):
         "fixture": args.size,
         "refreshHz": args.refresh,
         "windows": args.windows,
+        "videoBurstUs": getattr(args, "video_burst_us", 0),
         "rows": [],
         "pairsBminusA": [],
         "complete": False,
@@ -251,7 +262,7 @@ def run(args):
             if environment(args) != baseline:
                 raise ValueError("HP environment changed")
             result = measure(args, variant)
-            flags = assess(result, args.size, args.windows, args.refresh)
+            flags = assess(result, args.size, args.windows, args.refresh, report["videoBurstUs"])
             report["rows"].append({"variant": variant, "flags": flags, "report": result})
             write()
             print(variant, "flags", flags, flush=True)
@@ -272,6 +283,8 @@ def main():
     parser.add_argument("--native", type=Path, default=ANDROID / "app/build/native/outputs/apk")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--refresh", type=int, required=True, choices=standard.RATES)
+    parser.add_argument("--video-burst-us", type=int, choices=range(12001), default=0, metavar="0..12000",
+                        help="Diagnostic single-stream group pacing before each original frame deadline")
     parser.add_argument("--seed", type=int, default=1226)
     parser.add_argument("--pairs", type=int, choices=range(1, 5), default=2)
     parser.add_argument("--windows", type=int, choices=range(2, 13), default=2)

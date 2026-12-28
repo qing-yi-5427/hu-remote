@@ -15,6 +15,7 @@ No external addresses, real media, account files or screen capture.
 """
 
 import argparse
+import collections
 import hmac
 import json
 from pathlib import Path
@@ -330,20 +331,44 @@ class Link:
 VIDEO_RATES = (30, 60, 90, 120, 144)
 
 
+def video_batches(packets, deadline, budget_us):
+    """Evenly distribute consecutive groups, preserving the final packet deadline.
+
+    This optional diagnostic is limited to the single-stream Android bridge.
+    Keep all bytes and order. Small pictures that fit one burst are unchanged.
+    """
+    check(packets and 0 < budget_us <= 12_000, "invalid-video-batches")
+    count = min(12, (len(packets) + 15) // 16)
+    return collections.deque(
+        (
+            deadline - (count - 1 - index) * budget_us / max(1, count - 1) / 1_000_000,
+            packets[index * len(packets) // count : (index + 1) * len(packets) // count],
+        )
+        for index in range(count)
+    )
+
+
 class HighPerformance(Session):
     high_performance = True
     payload_type = 123
     sender_reports = False
     video_hz = 60
+    video_burst_us = 0
     pack = staticmethod(payloads)
 
     def __init__(self, client, key, report, link, size, streams, seconds, stripes, pause_ms=0, *,
-                 hevc=False, sender_reports=False, video_hz=60):
+                 hevc=False, sender_reports=False, video_hz=60, video_burst_us=0):
         super().__init__(client, key, report)
         self.size, self.streams, self.link, self.seconds = size, streams, link, seconds
         self.stripes = stripes
         check(type(video_hz) is int and video_hz in VIDEO_RATES, "unsupported-video-rate")
         self.video_hz = video_hz
+        check(type(video_burst_us) is int and (video_burst_us == 0 or
+              (stripes == 1 and 0 < video_burst_us <= 12_000 and video_burst_us * video_hz < 1_000_000)),
+              "unsupported-video-burst")
+        self.video_burst_us = video_burst_us
+        if video_burst_us:
+            self.stats.update(videoBurstUs=video_burst_us, videoBurstGroups=0)
         self.sender_reports = sender_reports
         self.stats.update(videoHz=video_hz, videoClockHz=24000 if sender_reports else 90000)
         if sender_reports:
@@ -444,6 +469,11 @@ class HighPerformance(Session):
             origin = time.monotonic() + .12
             a, v = 0, 0
             last_audio = last_frame = None
+            # An opt-in, single-stream diagnostic only. Emit the last packet
+            # at the old deadline, and check audio and feedback between groups.
+            lead = self.video_burst_us / 1_000_000
+            video_due = -lead
+            pending = None
             while not self.stop.is_set():
                 for ch, packet in self.link.feedback():
                     if channels[ch].valid_feedback(packet):
@@ -477,28 +507,46 @@ class HighPerformance(Session):
                     last_audio = self.sent_at("peakAudioSendGapUs", last_audio)
                     a += 1
                     self.stats["audioPackets"] += 1
-                if elapsed >= v / rate:
-                    for stripe in range(stripes):
-                        if self.sender_reports and v % rate == 0:
-                            sr = channels[1].sender_report(VIDEO + base + stripe, v // rate, clock)
-                            self.link.send(1, [sr])
-                            self.stats["videoSenderReports"] += 1
-                        don = v * stripes + stripe
-                        parts = list(self.pack(stream[don % len(stream)], don & 65535))
-                        ext = struct.pack(">HHHH", 0x9311, 1, len(parts), v & 65535)
-                        packets = [channels[1].packet(VIDEO+base+stripe, v * clock // rate,
-                                                       self.payload_type | (128 if i == len(parts)-1 else 0), part, ext)
-                                   for i, part in enumerate(parts)]
-                        self.link.send(1, packets)
-                        if stripe + 1 == stripes:
+                if elapsed >= video_due:
+                    if not pending:
+                        for stripe in range(stripes):
+                            if self.sender_reports and v % rate == 0:
+                                sr = channels[1].sender_report(VIDEO + base + stripe, v // rate, clock)
+                                self.link.send(1, [sr])
+                                self.stats["videoSenderReports"] += 1
+                            don = v * stripes + stripe
+                            parts = list(self.pack(stream[don % len(stream)], don & 65535))
+                            ext = struct.pack(">HHHH", 0x9311, 1, len(parts), v & 65535)
+                            packets = [channels[1].packet(VIDEO+base+stripe, v * clock // rate,
+                                                           self.payload_type | (128 if i == len(parts)-1 else 0), part, ext)
+                                       for i, part in enumerate(parts)]
+                            if lead:
+                                pending = video_batches(packets, v / rate, self.video_burst_us)
+                                break
+                            self.link.send(1, packets)
+                            if stripe + 1 == stripes:
+                                last_frame = self.sent_at("peakFrameSendGapUs", last_frame)
+                            self.stats["videoPackets"] += len(packets)
+                            self.stats["videoBytes"] += sum(map(len, packets))
+                    if pending and elapsed >= pending[0][0]:
+                        _, group = pending.popleft()
+                        self.link.send(1, group)
+                        if not pending:
                             last_frame = self.sent_at("peakFrameSendGapUs", last_frame)
-                        self.stats["videoPackets"] += len(packets)
-                        self.stats["videoBytes"] += sum(map(len, packets))
-                    v += 1
-                    self.stats["frames"] += 1
-                    if v % rate == 0:
-                        self.report()
-                due = origin + min(a/100, v/rate)
+                        self.stats["videoPackets"] += len(group)
+                        self.stats["videoBytes"] += sum(map(len, group))
+                        self.stats["videoBurstGroups"] += 1
+                    if pending:
+                        video_due = pending[0][0]
+                    else:
+                        v += 1
+                        video_due = v / rate
+                        if video_due < self.seconds:
+                            video_due -= lead
+                        self.stats["frames"] += 1
+                        if v % rate == 0:
+                            self.report()
+                due = origin + min(a / 100, video_due)
                 # On Windows a timed Event.wait can turn a 60 Hz fixture into
                 # pairs of frames ~31 ms apart. Bound stop latency to one
                 # audio interval while using the same timer as the RAW peer.
@@ -584,7 +632,8 @@ def serve(options):
                             client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                             session = HighPerformance(client, key, report, link, size, streams,
                                                       options.seconds, options.stripes, options.pause_ms,
-                                                      sender_reports=options.sender_reports, video_hz=options.hz)
+                                                      sender_reports=options.sender_reports, video_hz=options.hz,
+                                                      video_burst_us=options.video_burst_us)
                             session.stats["session"] = len(results["sessions"]) + 1
                             if options.numbered:
                                 session.stats["numbered"] = True
@@ -616,6 +665,8 @@ def main():
     parser.add_argument("--stripes", type=int, choices=(1, 4), help="Require this H.264 stream count")
     parser.add_argument("--hz", type=int, choices=VIDEO_RATES, default=60,
                         help="Encoded picture rate on the loopback transport")
+    parser.add_argument("--video-burst-us", type=int, default=0,
+                        help="Split large single-stream pictures across this interval before their deadline")
     parser.add_argument("--sender-reports", action="store_true",
                         help="Use correlated 48/24 kHz media clocks and SRTCP Sender Reports")
     parser.add_argument("--numbered", action="store_true", help="Use the numbered 1080p single stream")
@@ -626,6 +677,9 @@ def main():
         if args.size != "1920x1080" or args.stripes == 4:
             parser.error("--numbered requires --size 1920x1080 and --stripes 1")
         args.stripes = 1
+    if args.video_burst_us and (args.direct or args.stripes != 1 or
+            not 0 < args.video_burst_us <= 12_000 or args.video_burst_us * args.hz >= 1_000_000):
+        parser.error("--video-burst-us requires --stripes 1, bridge mode and 1..12000 below one frame")
     if args.pause_ms and not 50 <= args.pause_ms <= 5000:
         parser.error("--pause-ms expects 0 or a value from 50 to 5000")
     try:

@@ -38,7 +38,7 @@ WINDOW = [
     "dropped",
     "decoderErrors",
 ]
-SOURCE = ["width", "height", "stripes", "peakFrameSendGapUs", "peakAudioSendGapUs"]
+SOURCE = ["width", "height", "stripes", "peakFrameSendGapUs", "peakAudioSendGapUs", "videoBurstUs", "videoBurstGroups"]
 
 
 def digest(value):
@@ -63,8 +63,11 @@ def rows(raw, batch=1):
     windows = summary["windows"]
     size = schema.category(summary, "fixture", ("1920x1080", "3840x2160"))
     refresh = summary["refreshHz"]
+    burst = summary.get("videoBurstUs", 0)
     schema.check(
-        type(refresh) is int
+        type(burst) is int
+        and 0 <= burst <= 12000
+        and type(refresh) is int
         and refresh in hp.standard.RATES
         and type(windows) is int
         and 2 <= windows <= 12
@@ -77,13 +80,14 @@ def rows(raw, batch=1):
         "raster": size,
         "requested": hp.CLIENT_REQUEST,
         "targetHz": refresh,
+        "requestedBurstUs": burst,
         "mediaSha256": digest(env["mediaSha256"]),
         "senderSha256": digest(env["senderSha256"]),
         "reportSha256": hashlib.sha256(raw).hexdigest(),
     }
     for kind, row in zip(order, summary["rows"], strict=True):
         schema.check(kind == row["variant"], "trial order mismatch")
-        expected = hp.assess(row["report"], size, windows, refresh)
+        expected = hp.assess(row["report"], size, windows, refresh, burst)
         schema.check(expected == row["flags"], "changed trial flags")
     pairs = hp.paired(summary["rows"])
     schema.check(pairs == summary["pairsBminusA"], "changed paired results")
