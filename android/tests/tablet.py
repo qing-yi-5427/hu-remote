@@ -48,6 +48,7 @@ POINT = RELAY + GAPS + """elapsedPollMs hpGeneration sinkGeneration audioGenerat
 MEDIA = POINT + GAP_DELTAS + [key + "Delta" for key in RELAY] + list(MINIMUM) + """cycle window elapsedMs settledMs
     initialUnderruns underrunsDelta maxPollGapMs sampleStartMs picturesHz decodedHz commitsHz updatesHz
     submittedDelta referenceOnlyDelta catchUpsDelta supersededOutputsDelta
+    modeMilliHz appMilliHz rateReads rateChanges surfaceVoteMilliHz surfaceVoteCount surfaceVoteErrors
     audioFramesHz audioUnderruns audioConcealed audioQueueMs audioWorkerMs audioDroppedSamples
     audioBaseMs audioTargetMs audioStartFrames audioExpandedMs pcmSamples pcmExcluded
     pcmQueueP50Ms pcmQueueP95Ms pcmQueueP99Ms pcmDeviceP50Ms pcmDeviceP95Ms pcmDeviceP99Ms
@@ -134,7 +135,7 @@ def fixture_counts(source):
 def android_counts(source, point=False):
     flags = ("streaming", "reoffering", "deltaValid") if point else (
         "streaming", "reoffering", "encrypted", "virtual", "nativeSrtp", "audioRunning", "audioCorrecting",
-        "hardware", "audioHardware", "lowLatency", "displayPriority",
+        "hardware", "audioHardware", "lowLatency", "displayPriority", "panelVote",
         "sampleValid", "released")
     result = counters(source, POINT if point else MEDIA, flags + ("rendererConfirmed", "sampleVisible"))
     if source.get("rendererConfirmed") is True and source.get("renderer") in RENDERERS:
@@ -415,7 +416,8 @@ class MediaLog:
     """Pair by fixture connection order and instrumentation cycle, never by a nearest timestamp."""
     def __init__(self, path=None, pause_ms=0, require_reoffer=False, limits=None, windows=1, fresh_cycles=0,
                  size=None, stripes=None, sender_reports=False, require_timestamps=False, video_burst_us=0,
-                 audio_start_ms=None, video_hz=60):
+                 audio_start_ms=None, video_hz=60, panel_vote=False):
+        self.panel_vote = panel_vote
         self.video_hz = video_hz
         self.audio_start_ms = audio_start_ms
         self.video_burst_us = video_burst_us
@@ -723,6 +725,10 @@ class Tablet:
         args = ["-e", "huHpRun", str(run)]
         if log.audio_start_ms is not None:
             args.extend(("-e", "huHpStartMs", str(log.audio_start_ms)))
+        if getattr(log, "panel_vote", False) is True:
+            if not self.native:
+                raise ValueError("The direct panel experiment requires native playback")
+            args.extend(("-e", "huHpPanelVote", "true"))
         if self.software_audio:
             args.extend(("-e", "huHpSoftware", "true"))
         if log.size:

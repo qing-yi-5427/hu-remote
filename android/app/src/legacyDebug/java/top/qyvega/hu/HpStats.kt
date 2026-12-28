@@ -1,7 +1,7 @@
 package top.qyvega.hu
 
-internal fun configureTestAudio(software: Boolean, startMs: Int = 100) {
-    require(!software && startMs == 100)
+internal fun configureTestPlayback(software: Boolean, startMs: Int = 100, panelVote: Boolean = false) {
+    require(!software && startMs == 100 && !panelVote)
 }
 
 internal fun readHpStats(session: RemoteSession, tail: Boolean, reply: (String) -> Unit) {

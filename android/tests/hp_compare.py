@@ -7,6 +7,8 @@ which both clients must actually decode. This isolates media playback. A
 real Mac's 4K negotiation is a separate test. Nothing is installed here.
 --source-hz sets the cadence of the same encoded pictures. --refresh is
 the independent panel rate checked from SurfaceFlinger in every window.
+--native-panel-trial keeps the native APK fixed on both sides and only
+changes B's Surface and View rate hints. It is not a release comparison.
 """
 
 import argparse
@@ -42,6 +44,10 @@ APKS = ("debug/app-debug.apk", "androidTest/debug/app-debug-androidTest.apk")
 RESOURCES = ("mainCpuPct", "totalPssKiB", "hostCpuPct", "hostGpuPct", "hostUsedVRAMMiB")
 SURFACE = ("fps", "medianMs", "p95Ms", "p99Ms", "over50ms")
 APPLICATION = ("commitsHz", "referenceOnlyDelta", "underrunsDelta", "audioFramesHz")
+LEGACY_NATIVE = "legacy-native"
+PANEL_TRIAL = "native-panel-vote"
+RATE_METRICS = ("modeMilliHz", "appMilliHz", "surfaceVoteMilliHz", "surfaceVoteCount", "surfaceVoteErrors",
+                "rateReads", "rateChanges")
 
 
 def digest(path):
@@ -62,24 +68,30 @@ def environment(args):
     if app.run("emu", "avd", "name").splitlines()[0] != "HuNativeQA" or app.run("reverse", "--list"):
         raise ValueError("Expected an isolated HuNativeQA emulator without existing test tunnels")
     abi = client.shell("getprop", "ro.product.cpu.abi")
-    version = re.search(r"Current WebView package.*?,\s*([\d.]+)", client.shell("dumpsys", "webviewupdate"))
-    if not version or abi not in ("x86_64", "arm64-v8a", "armeabi-v7a"):
+    panel = getattr(args, "native_panel_trial", False)
+    version = None if panel else re.search(
+        r"Current WebView package.*?,\s*([\d.]+)", client.shell("dumpsys", "webviewupdate")
+    )
+    if (not panel and not version) or abi not in ("x86_64", "arm64-v8a", "armeabi-v7a"):
         raise ValueError("Cannot confirm the Android environment")
+    api = int(client.shell("getprop", "ro.build.version.sdk"))
+    if panel and api < 35:
+        raise ValueError("Panel trial needs Android 15 or later")
     hashes = {}
-    for variant, root in (("A", args.legacy), ("B", args.native)):
-        package = tablet.Tablet(args.serial, variant == "B").package
+    for variant, root in (("A", args.native if panel else args.legacy), ("B", args.native)):
+        package = tablet.Tablet(args.serial, panel or variant == "B").package
         actual = [client.digest(package), client.digest(package + ".test")]
         if actual != [digest(root / name) for name in APKS]:
             raise ValueError(f"{variant} application or test APK changed")
         hashes[variant] = {"app": actual[0], "test": actual[1]}
-    if any(hashes["A"][key] == hashes["B"][key] for key in ("app", "test")):
-        raise ValueError("Expected two different application and test APKs")
+    if any((hashes["A"][key] == hashes["B"][key]) != panel for key in ("app", "test")):
+        raise ValueError("The application and test hashes do not match this type of trial")
     return {
-        "api": int(client.shell("getprop", "ro.build.version.sdk")),
+        "api": api,
         "viewport": re.findall(r"\d+x\d+", client.shell("wm", "size"))[-1],
         "density": int(re.findall(r"\d+", client.shell("wm", "density"))[-1]),
         "abi": abi,
-        "legacyWebView": version[1],
+        "legacyWebView": version[1] if version else None,
         "apkSha256": hashes,
         "mediaSha256": digest(fixture(args.size)),
         "senderSha256": digest(tablet.HERE / "hp_fixture.py"),
@@ -89,13 +101,15 @@ def environment(args):
 def measure(args, variant, *, audio_start_ms=None):
     if audio_start_ms is not None and (variant != "B" or audio_start_ms not in tablet.AUDIO_START_MS):
         raise ValueError("Native playback experiment only")
-    app = tablet.Tablet(args.serial, variant == "B")
+    panel = getattr(args, "native_panel_trial", False)
+    app = tablet.Tablet(args.serial, panel or variant == "B")
     app.observe_process = True
     with TemporaryDirectory() as work, ExitStack() as cleanup:
         log = tablet.MediaLog(
             Path(work) / "trial.json",
             limits=limits_for(getattr(args, "source_hz", 60)),
             video_hz=getattr(args, "source_hz", 60),
+            panel_vote=panel and variant == "B",
             windows=args.windows,
             fresh_cycles=1,
             size=args.size,
@@ -134,7 +148,38 @@ def number(value):
     return type(value) in (float, int) and math.isfinite(value) and value >= 0
 
 
-def assess(report, size, windows, refresh, video_burst_us=0, source_hz=None):
+def panel_vote(scope, variant):
+    if scope == PANEL_TRIAL:
+        return variant == "B"
+    if scope == LEGACY_NATIVE and variant == "B":
+        return False
+    return None
+
+
+def rate_failures(windows, refresh, vote):
+    """Read back direct-layer hints independently of the measured presentation rate."""
+    previous = 0
+    for window in windows:
+        if vote is None:
+            if window.get("panelVote") is True:
+                return ["unexpected-panel-vote"]
+            continue
+        if window.get("panelVote") is not vote or any(type(window.get(k)) is not int for k in RATE_METRICS):
+            return ["rate-readback"]
+        expected = refresh * 1_000 if vote else 60_000
+        if (
+            window["surfaceVoteCount"] != 1 or window["surfaceVoteErrors"] or window["rateChanges"]
+            or abs(window["surfaceVoteMilliHz"] - expected) > 600
+            or abs(window["modeMilliHz"] - refresh * 1_000) > 600
+            or not 0 < window["appMilliHz"] <= window["modeMilliHz"] + 600
+            or window["rateReads"] <= previous
+        ):
+            return ["rate-config"]
+        previous = window["rateReads"]
+    return []
+
+
+def assess(report, size, windows, refresh, video_burst_us=0, source_hz=None, *, vote=None):
     """A failed threshold invalidates the run. Do not pool away a bad window."""
     # Before the fixture clock was exported the only supported cadence was 60 Hz.
     hz = 60 if source_hz is None else source_hz
@@ -193,6 +238,7 @@ def assess(report, size, windows, refresh, video_burst_us=0, source_hz=None):
         flags.append("source-jitter")
     if any(app.get("resources", {}).get(key) != 0 for key in ("codecErrors", "trackErrors", "finalUnderruns")):
         flags.append("decoder-or-audio")
+    flags.extend(rate_failures(app.get("windows", []), refresh, vote))
     for window in app.get("windows", []):
         surface = window.get("surface", {})
         if not number(surface.get("refreshHz")) or abs(surface["refreshHz"] - refresh) > 0.6:
@@ -265,9 +311,13 @@ def run(args):
     limits_for(hz)
     if hz > args.refresh or getattr(args, "video_burst_us", 0) * hz >= 1_000_000:
         raise ValueError("The source rate must fit the display and the packet groups must fit one frame")
+    scope = PANEL_TRIAL if getattr(args, "native_panel_trial", False) else LEGACY_NATIVE
+    if scope == PANEL_TRIAL and args.refresh <= 60:
+        raise ValueError("The panel experiment needs a display mode above 60 Hz")
     baseline = environment(args)
     order = standard.schedule(args.seed, args.pairs)
     report = {
+        "scope": scope,
         "environment": baseline,
         "order": order,
         "seed": args.seed,
@@ -296,7 +346,8 @@ def run(args):
             if environment(args) != baseline:
                 raise ValueError("HP environment changed")
             result = measure(args, variant)
-            flags = assess(result, args.size, args.windows, args.refresh, report["videoBurstUs"], hz)
+            flags = assess(result, args.size, args.windows, args.refresh, report["videoBurstUs"], hz,
+                           vote=panel_vote(scope, variant))
             report["rows"].append({"variant": variant, "flags": flags, "report": result})
             write()
             print(variant, "flags", flags, flush=True)
@@ -317,6 +368,8 @@ def main():
     parser.add_argument("--native", type=Path, default=ANDROID / "app/build/native/outputs/apk")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--refresh", type=int, required=True, choices=standard.RATES)
+    parser.add_argument("--native-panel-trial", action="store_true",
+                        help="Diagnostic only. Same native APK, B requests the active panel rate")
     parser.add_argument("--source-hz", type=int, choices=standard.RATES, default=60,
                         help="Replay the same encoded pictures at this rate, up to --refresh")
     parser.add_argument("--video-burst-us", type=int, choices=range(12001), default=0, metavar="0..12000",

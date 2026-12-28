@@ -34,6 +34,10 @@ internal class NativePlayback(
     private val parallel: Boolean = false,
     private val planeSlots: Boolean = false,
 ) : Closeable {
+    companion object {
+        @Volatile internal var testPanelVote = false
+    }
+
     private val ui = Handler(Looper.getMainLooper())
     @Volatile private var active: Generation? = null
     private var previous: Generation? = null
@@ -62,7 +66,7 @@ internal class NativePlayback(
         // Only QA's direct single-picture decoder and real AudioTrack can
         // supply both output timestamps. No extra callbacks on release builds.
         override val outputTiming = if (BuildConfig.DEBUG && stripes == 1 && audioOutput == null) {
-            OutputTiming { kind, token, ns -> reply(kind, token, (ns ushr 32).toInt(), ns.toInt()) }
+            OutputTiming(testPanelVote) { kind, token, ns -> reply(kind, token, (ns ushr 32).toInt(), ns.toInt()) }
         } else null
         private val placement = AtomicBoolean()
         private val received = AtomicInteger()
@@ -283,6 +287,12 @@ internal class NativePlayback(
                 .put("audioRestarts",playback?.restarts).put("audioFailure",playback?.lastCodecFailure)
                 .put("decoderErrors",decoderErrors).put("generationAgeMs",now-started)
                 .put("activeCadence",cadence)
+            outputTiming?.rates?.let { rates ->
+                record.put("panelVote",rates.panelVote).put("surfaceVoteMilliHz",rates.requested)
+                    .put("surfaceVoteCount",rates.voteCount).put("surfaceVoteErrors",rates.voteErrors)
+                    .put("modeMilliHz",rates.mode).put("appMilliHz",rates.app)
+                    .put("rateReads",rates.reads).put("rateChanges",rates.changes)
+            }
             if (reported > 0) record.put("relaySample",sample).put("relayRequestedAt",reported)
                 .put("relayAgeMs",now-reported)
             return record

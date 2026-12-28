@@ -30,7 +30,7 @@ def sample():
             "mediaSha256": "f" * 64,
             "senderSha256": "e" * 64,
             "apkSha256": {
-                label: {"app": label.lower() * 64, "test": "1" * 64} for label in "AB"
+                label: {"app": label.lower() * 64, "test": ("1" if label == "A" else "2") * 64} for label in "AB"
             },
         },
         "pairsBminusA": summary.hp.paired(rows),
@@ -59,6 +59,26 @@ class HpSummary(unittest.TestCase):
             with self.assertRaises(summary.schema.probe.ProbeError):
                 read(dict(record, sourceHz=hz))
         record["videoBurstUs"] = 11112
+        with self.assertRaises(summary.schema.probe.ProbeError):
+            read(record)
+
+    def test_single_apk_panel_experiment_cannot_be_exported_as_a_release_pair(self):
+        record = sample()
+        record.update(scope=summary.hp.PANEL_TRIAL, sourceHz=60)
+        record["environment"]["api"] = 35
+        apks = record["environment"]["apkSha256"]
+        apks["A"] = apks["B"]
+        for row in record["rows"]:
+            row["report"] = test_hp_compare.rated_trial(row["variant"] == "B")
+        record["pairsBminusA"] = summary.hp.paired(record["rows"])
+        windows = read(record)
+        self.assertEqual({p["scope"] for p in windows}, {"native-panel-vote"})
+        self.assertEqual({p["android_surfaceVoteMilliHz"] for p in windows}, {60_000, 120_000})
+        self.assertEqual({p["android_panelVote"] for p in windows}, {0, 1})
+        for scope in (None, "unknown", summary.hp.LEGACY_NATIVE):
+            with self.assertRaises(summary.schema.probe.ProbeError):
+                read(dict(record, scope=scope))
+        del record["scope"]
         with self.assertRaises(summary.schema.probe.ProbeError):
             read(record)
 

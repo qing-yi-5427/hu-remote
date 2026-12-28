@@ -38,6 +38,7 @@ internal class VideoLayer(
     private val direct = flags and 8 == 0 && Build.VERSION.SDK_INT >= 34 && stripes == 1 &&
         (parent.childCount == 0 || replacing != null)
     private val texture: View = if (direct) SurfaceView(parent.context) else TextureView(parent.context)
+    private val rates = if (direct) feed?.outputTiming?.rates else null
     private val nativeTexture = !direct && feed?.activeCadence == true
     private val native = feed != null
     // A fully transparent view may not acquire a SurfaceTexture. Keep an
@@ -70,6 +71,10 @@ internal class VideoLayer(
         if (replacing != null) decoder.pause(true)
         frame.setBackgroundColor(Color.BLACK)
         if (texture is SurfaceView && Build.VERSION.SDK_INT >= 34) {
+            if (rates?.panelVote == true && Build.VERSION.SDK_INT >= 35) {
+                texture.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
+                frame.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
+            }
             texture.setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT)
             texture.holder.setFixedSize(width, height)
             texture.holder.addCallback(this)
@@ -93,7 +98,13 @@ internal class VideoLayer(
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        runCatching { holder.surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
+        if (rates == null) {
+            runCatching { holder.surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
+        } else {
+            rates.vote(texture.display?.mode?.refreshRate) {
+                holder.surface.setFrameRate(it, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            }
+        }
         decoder.start(holder.surface)
     }
 
@@ -116,7 +127,10 @@ internal class VideoLayer(
     }
 
     private fun updateDisplayRate() {
-        val rate = texture.display?.refreshRate?.takeIf { it in 60f..240f } ?: 60f
+        val display = texture.display
+        val assigned = display?.refreshRate
+        rates?.read(display?.mode?.refreshRate, assigned)
+        val rate = assigned?.takeIf { it in 60f..240f } ?: 60f
         if (rate == refreshHz) return
         refreshHz = rate
         decoder.visible(rate)

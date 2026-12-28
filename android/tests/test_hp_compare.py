@@ -72,11 +72,42 @@ def fast_trial(hz):
     return report
 
 
+def rated_trial(vote):
+    report = trial()
+    for index, window in enumerate(report["sessions"][0]["android"]["windows"], 1):
+        window.update(panelVote=vote, surfaceVoteCount=1, surfaceVoteErrors=0, appMilliHz=60_000,
+                      modeMilliHz=120_000, surfaceVoteMilliHz=120_000 if vote else 60_000,
+                      rateReads=index * 5, rateChanges=0)
+    return report
+
+
 def flags(report):
     return hp.assess(report, "3840x2160", 2, 120)
 
 
 class Comparison(TestCase):
+    def test_direct_layer_vote_is_separate_from_grant_and_actual_presentation(self):
+        for vote in (False, True):
+            report = rated_trial(vote)
+            self.assertEqual(hp.assess(report, "3840x2160", 2, 120, vote=vote), [])
+            self.assertIn("rate-readback", hp.assess(report, "3840x2160", 2, 120, vote=not vote))
+            points = report["sessions"][0]["android"]["windows"]
+            for key, value in (
+                ("surfaceVoteCount", 2), ("surfaceVoteErrors", 1), ("rateChanges", 1), ("appMilliHz", 0),
+                ("modeMilliHz", 60_000), ("surfaceVoteMilliHz", 90_000), ("rateReads", 5)
+            ):
+                self.assertEqual(hp.rate_failures([points[0], dict(points[1], **{key: value})], 120, vote),
+                                 ["rate-config"])
+            points[-1]["surface"]["fps"] = 43
+            self.assertIn("performance", hp.assess(report, "3840x2160", 2, 120, vote=vote))
+        self.assertIn("unexpected-panel-vote", flags(rated_trial(True)))
+        self.assertEqual(hp.panel_vote(hp.LEGACY_NATIVE, "A"), None)
+        self.assertIs(hp.panel_vote(hp.LEGACY_NATIVE, "B"), False)
+        self.assertIs(hp.panel_vote(hp.PANEL_TRIAL, "A"), False)
+        self.assertIs(hp.panel_vote(hp.PANEL_TRIAL, "B"), True)
+        with self.assertRaises(ValueError):
+            hp.run(SimpleNamespace(refresh=60, native_panel_trial=True))
+
     def test_high_rate_keeps_every_gate_and_rejects_60_hz_aliasing(self):
         for hz in (90, 120, 144):
             def reasons():
@@ -188,7 +219,7 @@ class Comparison(TestCase):
             args = SimpleNamespace(
                 output=Path(folder) / "run.json", seed=1226, pairs=1, size="3840x2160", windows=2, refresh=120
             )
-            failed = trial()
+            failed = rated_trial(False)
             failed["passed"] = False
             with (
                 patch.object(hp, "environment", side_effect=({"digest": 1}, {"digest": 1}, {"digest": 2})),

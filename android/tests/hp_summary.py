@@ -80,6 +80,17 @@ def rows(raw, batch=1):
         "invalid trial conditions",
     )
     env = summary["environment"]
+    scope = summary.get("scope")
+    if "scope" in summary:
+        schema.check(scope in (hp.LEGACY_NATIVE, hp.PANEL_TRIAL) and "sourceHz" in summary,
+                     "invalid test scope")
+        if scope == hp.PANEL_TRIAL:
+            schema.check(refresh > 60 and type(env.get("api")) is int and env["api"] >= 35,
+                         "panel experiment requires Android 15 and a high refresh panel")
+    for key in ("app", "test"):
+        apk = env["apkSha256"]
+        schema.check((apk["A"][key] == apk["B"][key]) == (scope == hp.PANEL_TRIAL),
+                     "APK identities conflict with the test scope")
     meta = {
         "batch": batch,
         "raster": size,
@@ -90,11 +101,14 @@ def rows(raw, batch=1):
         "senderSha256": digest(env["senderSha256"]),
         "reportSha256": hashlib.sha256(raw).hexdigest(),
     }
+    if scope:
+        meta["scope"] = scope
     if "sourceHz" in summary:
         meta["sourceHz"] = hz
     for kind, row in zip(order, summary["rows"], strict=True):
         schema.check(kind == row["variant"], "trial order mismatch")
-        expected = hp.assess(row["report"], size, windows, refresh, burst, summary.get("sourceHz"))
+        expected = hp.assess(row["report"], size, windows, refresh, burst, summary.get("sourceHz"),
+                             vote=hp.panel_vote(scope, kind))
         schema.check(expected == row["flags"], "changed trial flags")
     pairs = hp.paired(summary["rows"])
     schema.check(pairs == summary["pairsBminusA"], "changed paired results")
@@ -137,6 +151,10 @@ def rows(raw, batch=1):
             point = points[index] if index < len(points) else {}
             surface = point.get("surface", {})
             result = dict(common, window=index + 1, observed=int(bool(point)))
+            if scope:
+                result["android_panelVote"] = schema.flag(point, "panelVote", optional=True)
+                for key in hp.RATE_METRICS:
+                    result["android_" + key] = schema.metric(point, key)
             for key in WINDOW:
                 result["android_" + key] = schema.metric(point, key)
             for key in schema.SURFACE:
