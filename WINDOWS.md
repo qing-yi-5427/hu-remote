@@ -43,6 +43,7 @@
 - 原屏需要反转滚轮时，在「窗口」菜单勾选「反转鼠标滚动方向」，横向和纵向滚动会一起反转。也可以在连接前打开「高级设置 → 键鼠与剪贴板」勾选。每个已保存的连接会单独记住滚动方向。
 - 拖动普通窗口的四边或四角即可调整大小。原屏、「自定义画面尺寸」和「固定 4K 桌面」会保持 Mac 分辨率，按比例缩放画面。按 F11 进入全屏，再按一次恢复先前的窗口状态。两端宽高比不同时，画面两侧或上下会留边。原屏按 1∶1 显示且超出窗口时，按住 Alt 拖动可以平移画面。若把 Alt 映射成 ⌘ 或 ⌃，改用 Ctrl+Alt 拖动，以便将 Alt 加点击传给 Mac。
 - 互会按 Mac 记住显示器、位置、大小和最大化状态。原屏和随窗口变化的虚拟屏共用这份布局。「自定义画面尺寸」单独记位置，新连接从指定尺寸打开。全屏、置顶小窗和最小化不会覆盖普通窗口的位置。
+- 多屏使用时，先把窗口移到想用的显示器再按 F11。若退出全屏后画面变糊，请在 Windows「设置 → 系统 → 屏幕 → 高级显示」选中对应显示器，对比切换前后的桌面模式、活动信号模式和刷新率。Mac 虚拟屏的分辨率会随显示方式变化，可按[双屏回归步骤](qa/fullscreen_modes.md)分开记录。
 - 高性能虚拟屏中，如果 Mac 应用在画面里又画了一枚跟随鼠标的指针，互会在识别后暂时隐藏本机光标，重复指针消失后自动恢复。首次识别时可把鼠标移到两个不同位置，各停一下。若仍看到双指针，可在「工具 → 显示与音频设置 → 左侧齿轮 → 高级」中取消勾选「显示本机光标（高性能模式）」。
 - 会话中暂停自动同步后，自动重连会保留暂停状态。全屏时按 F10 显示工具栏。
 - 在「高级设置 → 键鼠与剪贴板 → 修饰键映射」中选择 Ctrl、Win、Alt 对应的 Mac 按键。六种排列都让三个按键各司其职，保存配置后按连接记忆。默认 Ctrl → ⌘ Command、Win → ⌃ Control、Alt → ⌥ Option。原来让 Ctrl 和 Win 都发送 ⌘ 的配置会自动改用这个默认值。习惯在终端按 Ctrl+C 中断命令时，可选 Ctrl → ⌃、Win → ⌥、Alt → ⌘，此时复制用 Alt+C。
@@ -66,6 +67,7 @@ cargo build --locked -p ard-desktop --features qa
 uv run --with pillow python -B qa/native_loopback.py
 uv run --with paramiko python -B qa/keep_awake_ssh_loopback.py
 python -B qa/update_loopback.py
+python -B qa/test_fullscreen_modes.py
 python -B tools/generate_license_catalog.py --check
 python -B tools/package.py
 ```
