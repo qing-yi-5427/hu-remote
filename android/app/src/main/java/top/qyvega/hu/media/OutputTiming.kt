@@ -3,7 +3,7 @@ package top.qyvega.hu.media
 /** Optional direct-layer QA timing. The audio side is owned by the
  * AudioTrack worker, the video callback by the main looper. A sample is
  * never inferred from decoder completion or from a queued audio write. */
-internal class OutputTiming(panelVote: Boolean = false, private val deliver: (Int, Int, Long) -> Unit) {
+internal class OutputTiming(panelVote: Boolean, private val deliver: (Int, Int, Long) -> Unit) {
     val rates = DirectRates(panelVote)
     @Volatile var enabled = false
     private val starts = LongArray(64)

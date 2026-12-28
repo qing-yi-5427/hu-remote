@@ -7,7 +7,7 @@ import org.junit.Test
 class OutputTimingTest {
     private data class Event(val kind: Int, val token: Int, val at: Long)
     private val events = mutableListOf<Event>()
-    private val timing = OutputTiming { kind, token, at -> events.add(Event(kind, token, at)) }
+    private val timing = OutputTiming(panelVote = false) { kind, token, at -> events.add(Event(kind, token, at)) }
     private val frame = ByteArray(PcmClock.HEADER + PcmClock.BYTES)
     private val now = 4_000_000_000L
 

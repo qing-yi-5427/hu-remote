@@ -4,7 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudioIntervalsTest {
-    private val timing = OutputTiming { _, _, _ -> }.apply { enabled = true }
+    private val timing = OutputTiming(panelVote = false) { _, _, _ -> }.apply { enabled = true }
     private val packet = ByteArray(PcmClock.HEADER + PcmClock.BYTES)
 
     @Test fun lowMicrosecondWordWrapAndFramePositionBothContribute() {

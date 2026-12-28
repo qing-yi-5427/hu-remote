@@ -41,7 +41,7 @@ class TrackTimingTest {
     }
 
     @Test fun capacityAndModeChangesSurviveUntilThePlaybackGenerationEnds() {
-        val timing = OutputTiming { _, _, _ -> }.apply { enabled = true }
+        val timing = OutputTiming(panelVote = false) { _, _, _ -> }.apply { enabled = true }
         val first = TrackTiming.Settings(48_000, 1, 9600, 4800, 2880)
         timing.track.configured(first)
         timing.track.configured(null)
