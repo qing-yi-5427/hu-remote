@@ -15,7 +15,7 @@ gradle.beforeProject { app ->
             android.defaultConfig.manifestPlaceholders.huDebugPackage = 'top.qyvega.hu.nativeqa.upgrade.debug'
             def jni = nativeBuild ? 'build/native/generated/nativeJni' : 'build/generated/relayJni'
             android.sourceSets.main.jniLibs.setSrcDirs([new File(app.projectDir, jni)])
-            android.sourceSets.androidTest.java.setSrcDirs([new File(root, 'src')])
+            android.sourceSets.androidTest.java.setSrcDirs([new File(root, 'src'), new File(root.parentFile, 'batch')])
             android.sourceSets.androidTest.assets.setSrcDirs([])
             android.sourceSets.androidTest.manifest.srcFile(new File(root, 'AndroidManifest.xml'))
         }

@@ -86,6 +86,7 @@ android {
                 androidTest.manifest.srcFile 'src/observe/AndroidManifest.xml'
             } else {
                 androidTest.assets.srcDir layout.buildDirectory.dir('generated/testMedia')
+                androidTest.java.srcDir '../tests/batch'
             }
         } else {
             main.assets.srcDir layout.buildDirectory.dir('generated/viewer')

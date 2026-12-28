@@ -156,6 +156,13 @@ def file_message(command, job, body=b""):
     return struct.pack(">BBIHHI", 34, 0, 8 + len(body), 1, command, job) + body
 
 
+def picked_item(index, name, data):
+    """The dedicated ordered batch has deterministic synthetic names and bytes."""
+    return (0 <= index < 32 and len(data) == 4096 + index
+            and name == f"part-{index}.dat".encode("ascii")
+            and data == (bytes(range(256)) * 17)[index:4096 + 2 * index])
+
+
 def download(job, name, data):
     summary = struct.pack(">6QI", 0, len(data), len(data), 1, 1, 0, 0)
     item = bytearray(104)
@@ -468,6 +475,8 @@ class Session:
                 self.send(packet)
             self.stats["downloads"].append({"bytes": len(data), "echoed": echoed})
         elif cmd == 2:
+            if not self.stats["uploads"]:
+                self.picked_start = time.perf_counter_ns()
             self.upload = dict(job=job, data=bytearray())
         elif cmd == 5:
             self.upload = None
@@ -493,7 +502,13 @@ class Session:
                 self.last_file = self.upload["name"], data
                 self.upload = None
                 self.send(file_message(200, job, bytes(4)))
-                self.stats["uploads"].append({"bytes": len(data), "matchesFixture": data == FILE})
+                uploads = self.stats["uploads"]
+                item = {"bytes": len(data), "matchesFixture": data == FILE}
+                if picked_item(len(uploads), self.last_file[0], data):
+                    item["matchesBatch"] = True
+                uploads.append(item)
+                if len(uploads) == 32 and all(row.get("matchesBatch") for row in uploads):
+                    self.stats["batchUs"] = (time.perf_counter_ns() - self.picked_start) // 1000
             else:
                 raise ProtocolError("unknown-file-operation")
 
