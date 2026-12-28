@@ -240,6 +240,10 @@ impl Probe {
                         "device":a.device_starts,"skew_us":a.av_skew_us,"errors":a.errors,
                         "decode_errors":a.decode_errors,"concealed":a.concealed,"unavailable":a.unavailable,
                         "queue":a.queued_samples,"reserve":a.reserve_samples,"dropped":a.dropped_samples});
+                    if let Some(estimate) = a.estimated_video_skew_us {
+                        sample["audio"]["estimated_video_skew_us"] = json!(estimate);
+                        sample["audio"]["estimate_generation"] = json!(a.generation);
+                    }
                     if let Some(n) = s.network.as_ref() {
                         sample["network"] = json!({"packets":n.packets,"rejected":n.rejected,"malformed":n.malformed,
                             "skipped":n.assembly.skipped,"bytes":n.bytes,
@@ -262,10 +266,16 @@ impl Probe {
                                 "repeats":clocks.repeats,"changed_repeats":clocks.changed_repeats,
                                 "too_old":clocks.too_old, "pairs":pairs
                             });
+                            if let Some(e) = clocks.estimate {
+                                sample["network"]["stripe_clocks"]["estimate"] = json!({
+                                    "units":e.units,"consistent_intervals":e.consistent_intervals,
+                                    "suspect_intervals":e.suspect_intervals,"contradicted":e.contradicted
+                                });
+                            }
                         }
                     }
                     if let Some(last) = s.last {
-                        let video = last.stream.answer.video;
+                        let video = last.stream;
                         sample["video"] = json!({"gen":last.stream.generation,"backend":last.backend,"codec":format!("{:?}",last.stream.codec),
                             "pixels":[video.width,video.height],"stripes":video.stripes,
                             "submitted":last.queue.submitted,"decoded":last.queue.decoded,

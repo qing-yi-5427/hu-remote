@@ -29,6 +29,7 @@ def probe(exe, env):
         "AUDIO_DEFER",
         "VIDEO_CATCH_UP",
         "STRIPE_CLOCKS",
+        "STRIPE_ESTIMATE",
         "FORCE_SDR",
     ):
         value = env.get("HU_QA_" + name)

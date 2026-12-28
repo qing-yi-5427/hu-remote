@@ -52,8 +52,8 @@ impl Fixture {
             timestamp: 0,
             first_at: self.now,
             stamp: MediaStamp {
-                media_at: self.now,
                 sender_ntp,
+                ..MediaStamp::arrival(self.now)
             },
             assembly: self.gate.clone(),
         };

@@ -1,6 +1,13 @@
 import unittest
 
-from soak import arrival_analysis, audio_windows, changes, stripe_clock_analysis, windows
+from soak import (
+    arrival_analysis,
+    audio_windows,
+    changes,
+    stripe_clock_analysis,
+    stripe_estimates,
+    windows,
+)
 
 
 class Soak(unittest.TestCase):
@@ -77,6 +84,96 @@ class Soak(unittest.TestCase):
         invalid = frame(1)
         invalid["network"]["media_units"][2] += 1
         self.assertTrue(check([invalid])[1])
+
+    @staticmethod
+    def estimate(n=7, gen=1):
+        from itertools import combinations
+
+        return {
+            "video": {"gen": gen, "commits": n},
+            "audio": {"estimated_video_skew_us": -42123, "estimate_generation": gen},
+            "network": {
+                "media_units": [n] * 5,
+                "correlated_units": [n, n, 0, 0, 0],
+                "sender_reports": [2, 2, 0, 0, 0],
+                "stripe_clocks": {
+                    "generation": gen,
+                    "changed_repeats": 0,
+                    "too_old": 0,
+                    "pairs": [
+                        {"one_mapped": n if a == 0 else 0, "equal_rtp": n, "overlap": n}
+                        for a, _ in combinations(range(4), 2)
+                    ],
+                    "estimate": {
+                        "units": [0, n - 4, 0, 0],
+                        "consistent_intervals": 1,
+                        "suspect_intervals": 0,
+                        "contradicted": False,
+                    },
+                },
+            },
+        }
+
+    def test_direct_and_projected_skew_remain_separate_across_generations(self):
+        self.assertEqual(stripe_estimates([{"audio": {"skew_us": 10}}]), (None, []))
+        baseline = self.estimate(4)
+        baseline["audio"] = {"skew_us": -1000}
+        samples = [baseline, self.estimate(6), self.estimate(5, gen=2)]
+        result, problems = stripe_estimates(samples, expected=True)
+        self.assertEqual(problems, [])
+        self.assertEqual(result["direct_snapshots"], 1)
+        self.assertEqual(result["estimated_snapshots"], 2)
+        self.assertEqual(result["estimated_only_ms"]["p50"], -42.123)
+        self.assertEqual(result["estimated_only_abs_ms"]["p50"], 42.123)
+        self.assertFalse(result["discarded"])
+        self.assertTrue(stripe_estimates(samples)[1])
+        self.assertTrue(stripe_estimates(samples, expected=True, clocks_valid=False)[1])
+        self.assertTrue(stripe_estimates([self.estimate(4)], expected=True)[1])
+
+    def test_contradictions_withdraw_previous_estimates_without_deleting_direct_samples(self):
+        for change in ("different_tick", "too_old", "repeat", "contradicted", "wrong_source"):
+            row = self.estimate()
+            data = row["network"]["stripe_clocks"]
+            match change:
+                case "different_tick":
+                    data["pairs"][2]["equal_rtp"] -= 1
+                case "too_old":
+                    data["too_old"] = 1
+                case "repeat":
+                    data["changed_repeats"] = 1
+                case "contradicted":
+                    data["estimate"]["contradicted"] = True
+                case "wrong_source":
+                    data["estimate"]["units"][0] = 1
+            row["audio"] = {"skew_us": -30}
+            result, errors = stripe_estimates([self.estimate(), row], expected=True)
+            self.assertTrue(errors, change)
+            self.assertTrue(result["discarded"])
+            self.assertIsNone(result["estimated_only_ms"])
+            self.assertEqual(result["direct_snapshots"], 1)
+            self.assertEqual(result["estimated_snapshots"], 1)
+
+    def test_projection_checks_counter_bounds_direction_and_generation(self):
+        for key, value in [
+            ("estimate_generation", 2),
+            ("skew_us", 5),
+            ("estimated_video_skew_us", True),
+        ]:
+            row = self.estimate()
+            row["audio"][key] = value
+            self.assertTrue(stripe_estimates([row], expected=True)[1])
+        for key, value in [
+            ("units", [0, 9, 0, 0]),
+            ("units", [0]),
+            ("consistent_intervals", 3),
+            ("suspect_intervals", -1),
+            ("consistent_intervals", 0),
+        ]:
+            row = self.estimate()
+            row["network"]["stripe_clocks"]["estimate"][key] = value
+            self.assertTrue(stripe_estimates([row], expected=True)[1])
+        self.assertTrue(stripe_estimates([self.estimate(), self.estimate(6)], expected=True)[1])
+        self.assertTrue(stripe_estimates([{"network": {"unrelated": 1}}], expected=True)[1])
 
     def test_underflows_then_counter_reset_are_both_reported(self):
         data = [{"t": i, "audio": {"underflows": n}} for i, n in enumerate([0, 0, 2, 2, 0])]

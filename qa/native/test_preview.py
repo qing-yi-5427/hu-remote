@@ -56,6 +56,7 @@ class PreviewTest(unittest.TestCase):
             {
                 "HU_QA_AUDIO_WATER": "1",
                 "HU_QA_STRIPE_CLOCKS": "1",
+                "HU_QA_STRIPE_ESTIMATE": "1",
                 "HU_QA_VIDEO_CATCH_UP": "0",
                 "HU_QA_FORCE_SDR": "unexpected value",
                 "HU_QA_NATIVE_OUTPUT": "private",
@@ -65,7 +66,13 @@ class PreviewTest(unittest.TestCase):
         )
         self.assertEqual(
             opts["qa_environment"],
-            {"AUDIO_WATER": "1", "STRIPE_CLOCKS": "1", "VIDEO_CATCH_UP": "0", "FORCE_SDR": "other"},
+            {
+                "AUDIO_WATER": "1",
+                "STRIPE_CLOCKS": "1",
+                "STRIPE_ESTIMATE": "1",
+                "VIDEO_CATCH_UP": "0",
+                "FORCE_SDR": "other",
+            },
         )
         self.assertEqual(opts["adjacent_decoder_sha256"], self.meta["files"][preview.DLL]["sha256"])
         self.assertTrue(opts["disable_nvdec_set"])

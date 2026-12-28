@@ -10,7 +10,9 @@ use ard_core::{
     MediaDelivery, SessionControl, VideoOptions,
     hp_control::{Config, DisplayRequest},
     hp_cursor::{Capture, CursorOverlay},
-    hp_media::{CaptureQueue, CaptureStats, MediaEvent, MediaStamp, StreamConfig, VideoPicture},
+    hp_media::{
+        CaptureQueue, CaptureStats, MediaEvent, MediaStamp, StreamConfig, VideoCodec, VideoPicture,
+    },
 };
 use backend::Backend;
 use std::{
@@ -24,9 +26,33 @@ use std::{
 const MAX_INPUT: usize = 128;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
+/// Only the negotiated picture details are needed at the presentation
+/// boundary. SSRCs, feedback settings and transport state stay on the worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentedStream {
+    pub generation: u64,
+    pub codec: VideoCodec,
+    pub width: u16,
+    pub height: u16,
+    pub stripes: u8,
+}
+
+impl From<StreamConfig> for PresentedStream {
+    fn from(config: StreamConfig) -> Self {
+        let video = config.answer.video;
+        Self {
+            generation: config.generation,
+            codec: config.codec,
+            width: video.width,
+            height: video.height,
+            stripes: video.stripes,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Presented {
-    pub stream: StreamConfig,
+    pub stream: PresentedStream,
     pub backend: &'static str,
     pub source: i64,
     pub first_at: Instant,
@@ -484,7 +510,7 @@ impl Stream {
                 return Err("out-of-order GPU commit");
             }
             self.prepared = Some(Presented {
-                stream: self.config,
+                stream: self.config.into(),
                 backend: self.gpu.name(),
                 source: frame.source,
                 first_at: frame.first_at,

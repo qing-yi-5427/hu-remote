@@ -77,6 +77,8 @@ pub struct AudioDiagnostics {
     pub volume: f32,
     /// Positive when the picture trails the sound. Requires SRs on both streams.
     pub av_skew_us: Option<i64>,
+    #[cfg(feature = "qa")]
+    pub estimated_video_skew_us: Option<i64>,
 }
 
 struct Inbox {
@@ -120,6 +122,10 @@ impl Shared {
         inbox.shown = None;
         inbox.stats.active = false;
         inbox.stats.av_skew_us = None;
+        #[cfg(feature = "qa")]
+        {
+            inbox.stats.estimated_video_skew_us = None;
+        }
         inbox.stats.queued_samples = 0;
         self.revision.fetch_add(1, Ordering::Release);
     }

@@ -192,7 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     failed = true;
                 }
                 Notice::Presented(p) => {
-                    let v = p.stream.answer.video;
+                    let v = p.stream;
                     if frames == 0 {
                         println!(
                             "first_commit_ms={:.2} codec={:?} width={} height={} stripes={}",

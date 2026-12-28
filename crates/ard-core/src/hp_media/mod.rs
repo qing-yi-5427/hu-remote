@@ -32,7 +32,7 @@ pub use color::{AvcColor, AvcGeometry, AvcMetadata, VideoColor};
 pub use control_timing::{ControlTiming, RttSample};
 pub use stream::{MediaEvent, MediaStats};
 #[cfg(feature = "qa")]
-pub use stripe_clocks::{StripeClockStats, StripePair};
+pub use stripe_clocks::{EstimateStats, StripeClockStats, StripePair};
 pub use timing::{AvSync, MediaStamp};
 pub use transport::MediaSession;
 pub use video::{AssemblyGate, AssemblyStats, VideoPicture};

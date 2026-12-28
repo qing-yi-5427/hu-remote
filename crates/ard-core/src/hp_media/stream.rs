@@ -102,8 +102,15 @@ impl Stream {
             rate: VideoRateFeedback::default(),
             timeline: Timeline::default(),
             #[cfg(feature = "qa")]
-            stripe_clocks: (std::env::var("HU_QA_STRIPE_CLOCKS").as_deref() == Ok("1"))
-                .then(|| Box::new(super::stripe_clocks::StripeClocks::new())),
+            stripe_clocks: (std::env::var("HU_QA_STRIPE_CLOCKS").as_deref() == Ok("1")).then(
+                || {
+                    let mut clocks = Box::new(super::stripe_clocks::StripeClocks::new());
+                    if std::env::var("HU_QA_STRIPE_ESTIMATE").as_deref() == Ok("1") {
+                        clocks.enable_estimates();
+                    }
+                    clocks
+                },
+            ),
             origin: now,
             next_rate: now + RATE_INTERVAL,
             next_report: now + REPORT_INTERVAL,
@@ -160,8 +167,16 @@ impl Stream {
             seq.sender_report((ntp >> 16) as u32, ms);
             if size >= 20 {
                 let stamp = u32::from_be_bytes(body[16..20].try_into().unwrap());
-                if self.timeline.sender_report(source, ntp, stamp, now) {
-                    self.stats.sender_reports[source] += 1;
+                let accepted = self.timeline.sender_report(source, ntp, stamp, now);
+                self.stats.sender_reports[source] += u64::from(accepted);
+                #[cfg(feature = "qa")]
+                if let Some(clocks) = &mut self.stripe_clocks {
+                    clocks.report(source, accepted, ntp, stamp, now);
+                }
+            } else {
+                #[cfg(feature = "qa")]
+                if let Some(clocks) = &mut self.stripe_clocks {
+                    clocks.report(source, false, ntp, 0, now);
                 }
             }
         }
@@ -242,14 +257,19 @@ impl Stream {
             self.stats.media_units[source] += 1;
             self.stats.correlated_units[source] += u64::from(picture.stamp.sender_ntp.is_some());
             #[cfg(feature = "qa")]
-            if let Some(clocks) = &mut self.stripe_clocks {
-                clocks.record(
-                    picture.frame,
-                    picture.stripe,
-                    picture.timestamp,
-                    picture.stamp.sender_ntp.is_some(),
-                );
-            }
+            let picture = {
+                let mut picture = picture;
+                if let Some(clocks) = &mut self.stripe_clocks {
+                    picture.stamp.estimated_video_ntp = clocks.observe(
+                        picture.frame,
+                        picture.stripe,
+                        picture.timestamp,
+                        picture.stamp.sender_ntp.is_some(),
+                        now,
+                    );
+                }
+                picture
+            };
             deliver(MediaEvent::Video(picture));
         }
         if let Some(stall) = self.video.stall.take() {
@@ -299,7 +319,7 @@ impl Stream {
             self.stats.retries = tr.retries;
             #[cfg(feature = "qa")]
             if let Some(clocks) = &self.stripe_clocks {
-                self.stats.stripe_clocks = Some(clocks.stats);
+                self.stats.stripe_clocks = Some(clocks.snapshot());
             }
             deliver(MediaEvent::Stats(Box::new(self.stats)));
         }

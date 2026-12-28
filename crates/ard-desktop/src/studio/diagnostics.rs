@@ -200,11 +200,10 @@ impl Panel {
             ui.strong(title);
             let status = player.status.lock().unwrap();
             if let Some(p) = status.last {
-                let cfg = p.stream;
-                let video = cfg.answer.video;
+                let video = p.stream;
                 ui.label(format!(
                     "{:?} · {} · {} × {} · {} {}",
-                    cfg.codec,
+                    video.codec,
                     p.backend,
                     video.width,
                     video.height,

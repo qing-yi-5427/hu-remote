@@ -107,3 +107,13 @@ cargo test --locked --offline -p ard-core --lib hp_media::differential::legacy_p
 - `one_mapped` 和 `both_mapped` 按已收到真实 SR 的来源区分。同帧时间戳一致只能说明这些配对样本的相对偏移为零。没有 SR 的条带仍然不能计入直接关联的声画同步覆盖率。
 
 运行 `python -B qa/native/soak.py .work/session --output .work/session-report.json` 校验每代样本单调性、完整单元收支和六对计数。开关已请求但没有数据时报告失败。单测 `hp_media::stripe_clocks` 覆盖乱序、重复、RTP 及采集号回绕、旧帧和代际隔离。
+
+### 单条带发送时钟的观测边界
+
+每个 SSRC 仍只接受自己的有效 RTCP SR。标准 `sender_ntp`、`correlated_units`、`correlated_commits`、`skew_us` 和音频连续性记录不使用跨条带推算。Windows 的逐图通知只传本轮标识、编码和画面规格，避免把反馈配置及收发 SSRC 带到界面，保留每次通知不超过 256 字节的编译检查。
+
+测试构建可启用 `HU_QA_STRIPE_CLOCKS=1`。接收端以同一轮协商内展开的 16 位画面号配对，只取每条带的首个完整单元，在最近 64 个画面内比较六组相对偏移。输出只含计数和最大差值，不含绝对时钟、流地址或画面。单开此选项没有任何推算。
+
+另加 `HU_QA_STRIPE_ESTIMATE=1` 才会记录独立的估算。该实验检验其它条带与条带 0 共享 24 kHz 视频时钟的假设。两次参考 SR 的发送时间需相隔 0.5 至 2 秒，RTP 增量与之相差至多 48 个时钟单位。目标条带须从未给出自己的 SR，并在至少 4 个不同时间点有相同画面号、相同 RTP 时刻的重叠，跨度至少 250 ms。距最近重叠超过 1 秒或距参考 SR 超过 2 秒时，不再给出估算。每次重新协商都清空依据。
+
+通过 `qa/native/studio.py` 录制，再调用 `qa/native/soak.py`。只有当前实际提交的条带没有直接映射时，独立字段 `estimated_video_skew_us` 才可能有值。分析工具单列窗口快照中直接、估算的数量及后者的有符号和绝对偏差。若出现同画面时钟不等、重复单元时钟冲突、超出观测环、协商代次不符、计数矛盾或证据不完整，整次测试不输出估算分位数。单元计数和界面快照分母不同。该推算不能用于定时播放、填补直接覆盖率或给出物理声画同步结论。

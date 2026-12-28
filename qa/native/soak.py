@@ -251,6 +251,95 @@ def stripe_clock_analysis(frames, *, expected=False):
     return list(latest.values()), sorted(issues)
 
 
+def stripe_estimates(frames, *, expected=False, clocks_valid=True):
+    """Keep estimates isolated from SR-based skew. Reject a contradicted run as a whole."""
+    problems = set()
+    diagnostics = {}
+    samples = []
+    direct = 0
+    active = 0
+    observed = set()
+    for row in frames:
+        network = row.get("network") or {}
+        data = network.get("stripe_clocks") or {}
+        sample = data.get("estimate")
+        if sample is None:
+            if expected and network:
+                problems.add("missing stripe estimate totals")
+        else:
+            try:
+                gen = data["generation"]
+                units = sample["units"]
+                good = sample["consistent_intervals"]
+                bad = sample["suspect_intervals"]
+                signals = network["sender_reports"][1]
+                own = network["correlated_units"][1:]
+                total = network["media_units"][1:]
+                counts = (*units, good, bad, signals, *own, *total)
+                if (
+                    type(gen) is not int
+                    or len(units) != 4
+                    or len(own) != 4
+                    or len(total) != 4
+                    or units[0] != 0
+                    or any(type(v) is not int or v < 0 for v in counts)
+                    or any(n + d > t for n, d, t in zip(units, own, total, strict=True))
+                    or good > max(0, signals - 1)
+                    or (not good and any(units))
+                    or any(
+                        n and data["pairs"][i]["one_mapped"] < 4 for i, n in enumerate(units[1:])
+                    )
+                    or any(a > b for a, b in zip(diagnostics.get(gen, ()), counts))
+                ):
+                    raise ValueError
+                if (
+                    sample["contradicted"] is not False
+                    or data["changed_repeats"]
+                    or data["too_old"]
+                    or any(p["equal_rtp"] != p["overlap"] for p in data["pairs"])
+                ):
+                    problems.add("contradictory stripe evidence")
+                diagnostics[gen] = counts
+            except (IndexError, TypeError, KeyError, ValueError):
+                problems.add("inconsistent stripe estimate totals")
+        audio = row.get("audio") or {}
+        video = row.get("video") or {}
+        live = bool(video.get("commits"))
+        active += live
+        direct += live and audio.get("skew_us") is not None
+        estimate = audio.get("estimated_video_skew_us")
+        if estimate is None:
+            continue
+        gen = audio.get("estimate_generation")
+        if (
+            not live
+            or type(estimate) is not int
+            or type(gen) is not int
+            or audio.get("skew_us") is not None
+            or gen != video.get("gen")
+        ):
+            problems.add("ambiguous stripe estimate sample")
+            continue
+        samples.append(estimate / 1000)
+        observed.add(gen)
+    if not expected and not diagnostics and not samples and not problems:
+        return None, []
+    if not expected:
+        problems.add("unrequested stripe estimation")
+    if not diagnostics or not clocks_valid:
+        problems.add("unverified stripe clock history")
+    if any(not any(diagnostics.get(gen, ())[:4]) for gen in observed):
+        problems.add("no matching estimated units")
+    return {
+        "active_snapshots": active,
+        "direct_snapshots": direct,
+        "estimated_snapshots": len(samples),
+        "discarded": bool(problems),
+        "estimated_only_ms": None if problems else describe(samples),
+        "estimated_only_abs_ms": None if problems else describe(abs(v) for v in samples),
+    }, sorted(problems)
+
+
 def summarize(path):
     data, window, samples = (
         json.loads((path / name).read_bytes())
@@ -296,7 +385,18 @@ def summarize(path):
     qa = (data.get("probe") or {}).get("qa_environment", {})
     pairs, problems = stripe_clock_analysis(frames, expected=qa.get("STRIPE_CLOCKS") == "1")
     errors.extend(problems)
+    estimates, problems = stripe_estimates(
+        frames, expected=qa.get("STRIPE_ESTIMATE") == "1", clocks_valid=not problems
+    )
+    errors.extend(problems)
+    last_frame = frames[-1] if frames else None
+    if last_frame and estimates and estimates["discarded"] and last_frame.get("audio"):
+        audio = dict(last_frame["audio"])
+        audio.pop("estimated_video_skew_us", None)
+        audio.pop("estimate_generation", None)
+        last_frame = dict(last_frame, audio=audio)
     return {
+        **({"stripe_estimates": estimates} if estimates else {}),
         **({"stripe_clock_analysis": pairs} if pairs else {}),
         **({"arrival_analysis": arrivals} if arrivals else {}),
         **({"probe": data["probe"]} if "probe" in data else {}),
@@ -308,7 +408,7 @@ def summarize(path):
         "first_ready_ms": window["first_ready_ms"],
         "presentation": times,
         "session_samples": len(frames),
-        "last": frames[-1] if frames else None,
+        "last": last_frame,
         "keep_awake": data.get("keep_awake", False),
         "lease_samples": dict(Counter(s.get("awake", "unknown") for s in frames)),
         "audio_changes": changes(frames, "audio", AUDIO),

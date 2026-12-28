@@ -7,8 +7,8 @@ const SILENCE: [u8; 4] = [0, 0x68, 0x34, 0];
 
 fn stamp(time: Instant, index: u32) -> MediaStamp {
     MediaStamp {
-        media_at: time + Duration::from_millis(u64::from(index) * 10),
         sender_ntp: Some((10 << 32) + ((u64::from(index) << 32) / 100)),
+        ..MediaStamp::arrival(time + Duration::from_millis(u64::from(index) * 10))
     }
 }
 
@@ -67,6 +67,19 @@ fn correlate_only_presented_audio_and_split_sample_boundaries() {
     p.played(960, now + Duration::from_millis(70));
     p.stats(now + Duration::from_millis(71), &mut stats);
     assert!(matches!(stats.av_skew_us, Some(8_000..=8_001)));
+    #[cfg(feature = "qa")]
+    {
+        assert!(stats.estimated_video_skew_us.is_none());
+        let mut projection = stamp(now, 0);
+        projection.estimated_video_ntp = projection.sender_ntp.take();
+        p.shown(projection, shown);
+        p.stats(now + Duration::from_millis(71), &mut stats);
+        assert!(stats.av_skew_us.is_none());
+        assert!(matches!(stats.estimated_video_skew_us, Some(8_000..=8_001)));
+        p.stats(now + Duration::from_secs(2), &mut stats);
+        assert!(stats.estimated_video_skew_us.is_none());
+        p.shown(stamp(now, 0), shown);
+    }
     p.stats(now + Duration::from_secs(2), &mut stats);
     assert!(stats.av_skew_us.is_none());
     p.reset();

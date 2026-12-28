@@ -165,9 +165,13 @@ impl Playout {
         stats.played_samples = self.ring.stats.played;
         stats.queued_samples = self.ring.queued();
         stats.reserve_samples = self.ring.target();
-        stats.av_skew_us = self
+        let recent = self
             .last_heard
-            .filter(|&at| now.saturating_duration_since(at) <= Duration::from_secs(1))
-            .and_then(|_| self.sync.skew_micros());
+            .filter(|&at| now.saturating_duration_since(at) <= Duration::from_secs(1));
+        stats.av_skew_us = recent.and_then(|_| self.sync.skew_micros());
+        #[cfg(feature = "qa")]
+        {
+            stats.estimated_video_skew_us = recent.and_then(|_| self.sync.estimated_skew_micros());
+        }
     }
 }
