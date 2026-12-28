@@ -185,8 +185,11 @@ impl Plan {
     }
 
     pub fn ask(profile: &Profile, name: &str, observe: bool) -> Result<Self, String> {
+        if name.chars().any(|c| c.is_ascii_control()) {
+            return Err(t("请填写请求者名称，最多 63 个 UTF-8 字节，不含控制字符。").to_owned());
+        }
         let name = name.trim();
-        if name.is_empty() || name.len() > 63 || name.contains('\0') || profile.virtual_display {
+        if name.is_empty() || name.len() > 63 || profile.virtual_display {
             return Err(t("请输入 1 至 63 字节的姓名").to_owned());
         }
         Self::prepare(profile, "", Some((name.to_owned(), observe)))
@@ -554,6 +557,21 @@ fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_label_checks_the_original_input_before_trimming() {
+        let profile = Profile {
+            host: "127.0.0.1".into(),
+            ..Default::default()
+        };
+        for bad in ["", " ", "\rGuest", "Guest\n", "名\t字", "Guest\0", "\u{7f}"] {
+            assert!(Plan::ask(&profile, bad, true).is_err());
+        }
+        assert!(Plan::ask(&profile, &"界".repeat(22), false).is_err());
+        let good = Plan::ask(&profile, &format!("  {} ", "界".repeat(21)), true).unwrap();
+        assert_eq!(good.consent, Some(("界".repeat(21), true)));
+        assert!(good.password.is_empty());
+    }
 
     #[test]
     fn older_saved_profile_keeps_its_dns_name_and_requires_exact_discovery_endpoint() {

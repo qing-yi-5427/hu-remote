@@ -1257,7 +1257,7 @@ fn open_session(
         options.identity.as_ref(),
         advanced
             .as_ref()
-            .and_then(|options| options.on_login_submitted),
+            .and_then(|options| options.on_login_submitted.as_deref()),
     )?;
     let mut advanced = advanced;
     let mut display = display;

@@ -302,10 +302,7 @@ impl Studio {
             virtual_size: req.map(|r| (r.width, r.height, r.scale)),
             video,
             choose_display: self.selection.handler(&self.config, ctx),
-            on_login_submitted: self
-                .config
-                .report
-                .then_some(|| config::signal(true, "LOGIN")),
+            on_login_submitted: self.selection.submitted(&self.config, ctx),
         });
         self.state = State::Idle;
         self.session_profile = Some(plan.profile.clone());
@@ -466,7 +463,12 @@ impl Studio {
                 }
                 Update::Connected(info, control) => {
                     self.form = form::Form::default();
-                    self.config.signal("AUTHENTICATED");
+                    if self.config.login == Login::Account {
+                        self.config.signal("AUTHENTICATED");
+                    } else {
+                        // Guest approval says nothing about account credentials.
+                        self.config.signal("APPROVED");
+                    }
                     // HP can be authenticated for several seconds before the
                     // first picture. Its retry budget starts at Streaming.
                     self.ready_since = self.pending.is_none().then(Instant::now);

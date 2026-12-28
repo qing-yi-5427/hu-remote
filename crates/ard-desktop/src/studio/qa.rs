@@ -18,6 +18,7 @@ pub(super) struct Probe {
     answer: Option<(config::Session, Option<profiles::VideoCodec>)>,
     answered: Vec<&'static str>,
     pub(super) quiet: bool,
+    pub(super) approval_label: bool,
     first: Option<Duration>,
     first_route: Option<&'static str>,
     connected: Option<Duration>,
@@ -58,6 +59,7 @@ impl Probe {
             duration: Duration::from_secs(duration.clamp(2, 86400)),
             chrome: chrome::Chrome::new(config),
             shot,
+            approval_label: false,
             form_end: shot && std::env::var_os("HU_QA_FORM_END").is_some(),
             account_form: shot && std::env::var_os("HU_QA_ACCOUNT_FORM").is_some(),
             answer: if config.profile.host == "127.0.0.1"
@@ -280,6 +282,7 @@ impl Probe {
                 "chrome": self.chrome.as_ref().map(chrome::Chrome::report),
                 "connected_ms":self.connected.map(|t|t.as_millis()),"first_ready_ms":self.first.map(|t|t.as_millis()),
                 "first_route":self.first_route,"ended":app.viewer.is_none(),"retries":app.failures,
+                "approval_label":self.approval_label,
                 "display_answers":self.answered, "endings": self.endings});
             if let Some(stream) = self.samples.take() {
                 let _ = stream.finish(&self.root, result);

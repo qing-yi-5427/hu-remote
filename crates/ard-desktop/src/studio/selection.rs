@@ -7,6 +7,7 @@ use eframe::egui::Context;
 use std::{
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     time::Duration,
@@ -32,10 +33,40 @@ impl Question {
 #[derive(Default)]
 pub(super) struct Selection {
     waiting: Option<Receiver<Question>>,
+    approval: Option<Arc<AtomicBool>>,
     pub question: Option<Question>,
 }
 
 impl Selection {
+    pub fn submitted(
+        &mut self,
+        cfg: &Config,
+        ctx: &Context,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.approval = None;
+        if cfg.login == Login::Account {
+            return cfg
+                .report
+                .then(|| Arc::new(|| config::signal(true, "LOGIN")) as _);
+        }
+        // A late callback must only affect the request that owns this flag.
+        let pending = Arc::new(AtomicBool::new(false));
+        self.approval = Some(pending.clone());
+        let ctx = ctx.clone();
+        let report = cfg.report;
+        Some(Arc::new(move || {
+            pending.store(true, Ordering::Release);
+            config::signal(report, "CONSENT");
+            ctx.request_repaint();
+        }))
+    }
+
+    pub fn awaiting_approval(&self) -> bool {
+        self.approval
+            .as_ref()
+            .is_some_and(|p| p.load(Ordering::Acquire))
+    }
+
     pub fn handler(&mut self, config: &Config, ctx: &Context) -> Option<DisplayChooser> {
         if config.login != Login::Account {
             return None;
@@ -173,6 +204,22 @@ mod tests {
         assert_eq!(question.session, Session::Share);
         drop(question);
         assert!(matches!(task.join().unwrap(), Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn awaiting_approval_is_scoped_to_a_single_submitted_guest_request() {
+        let mut selection = Selection::default();
+        let ctx = Context::default();
+        let guest = config("--consent observe --requester Tester");
+        let previous = selection.submitted(&guest, &ctx).unwrap();
+        let active = selection.submitted(&guest, &ctx).unwrap();
+        previous();
+        assert!(!selection.awaiting_approval());
+        active();
+        assert!(selection.awaiting_approval());
+        assert!(selection.submitted(&config(""), &ctx).is_none());
+        active();
+        assert!(!selection.awaiting_approval());
     }
 
     #[test]

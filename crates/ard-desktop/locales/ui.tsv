@@ -457,6 +457,11 @@ Windows 文件	Windows file
 请先选择一个文件。	Choose a file first.
 请对方允许控制	Ask to control
 请对方允许观看	Ask to observe
+等待 Mac 前的人点按允许…	Waiting for the person at the Mac to approve…
+请填写请求者名称，最多 63 个 UTF-8 字节，不含控制字符。	Enter a name of up to 63 UTF-8 bytes with no control characters.
+Mac 不接受此次屏幕共享请求。	This Mac does not accept this screen sharing request.
+Mac 未批准这次屏幕共享请求。	The Mac did not approve the screen sharing request.
+共享请求需要原屏和有效的请求者名称。	Screen sharing requests need the current display and a valid requester name.
 请等当前操作完成。	Wait for the current operation to finish.
 请输入 1 至 63 字节的姓名	Enter a name of 1 to 63 bytes.
 请输入 640 × 480 至 16384 × 16384 像素的内容区尺寸。	Enter a content size from 640 × 480 to 16384 × 16384 pixels.

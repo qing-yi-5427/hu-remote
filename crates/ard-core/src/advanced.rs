@@ -45,7 +45,7 @@ pub struct AdvancedOptions {
     pub choose_display: Option<DisplayChooser>,
     /// Local progress only. Called once after a login response is written,
     /// never when dialing or rejecting a changed host identity.
-    pub on_login_submitted: Option<fn()>,
+    pub on_login_submitted: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub enum StudioEvent {

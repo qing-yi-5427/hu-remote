@@ -95,7 +95,7 @@ fn ard_rsa(
     username: &str,
     password: &str,
     identity: Option<&crate::identity::HostIdentity>,
-    submitted: Option<fn()>,
+    submitted: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<Zeroizing<[u8; 16]>, Error> {
     writer.write_all(&[33, 0, 0, 0, 10, 1, 0, b'R', b'S', b'A', b'1', 0, 0, 0, 0])?;
     let len = reader.u32()? as usize;
@@ -178,7 +178,7 @@ fn changed_or_unavailable_login_identity_stops_before_credentials() {
             "fixture",
             "demo",
             Some(pin),
-            Some(|| panic!("identity refusal must precede login progress")),
+            Some(&|| panic!("identity refusal must precede login progress")),
         );
         assert!(matches!(result, Err(Error::Authentication(reason)) if reason == expected));
         assert_eq!(
@@ -308,7 +308,7 @@ pub(crate) fn handshake(
     writer: &mut impl Write,
     auth: &Authentication,
     identity: Option<&crate::identity::HostIdentity>,
-    mut submitted: Option<fn()>,
+    mut submitted: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<Handshake, Error> {
     let banner = reader.array::<12>()?;
     if !banner.starts_with(b"RFB 003.")

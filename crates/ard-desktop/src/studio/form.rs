@@ -238,13 +238,15 @@ fn enter(ui: &Ui, response: &Response) -> bool {
 fn footer(ui: &mut Ui, left: (&str, Action), right: (&str, Action), ready: bool) -> Action {
     ui.add_space(10.);
     let mut action = Action::Idle;
-    let layout = if ui.available_width() < 245. {
-        Layout::top_down(Align::Min)
-    } else {
-        Layout::left_to_right(Align::Center)
-    };
-    ui.with_layout(layout, |ui| {
-        if theme::button(ui, t(left.0), false).clicked() {
+    let stacked = ui.available_width() < 245.;
+    let secondary = |ui: &mut Ui| theme::button(ui, t(left.0), false).clicked();
+    if stacked && secondary(ui) {
+        action = left.1;
+    }
+    // A left-to-right layout with no height constraint centers the buttons
+    // in *all* remaining space, stretching even the short sign-in card.
+    ui.horizontal(|ui| {
+        if !stacked && secondary(ui) {
             action = left.1;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -453,7 +455,13 @@ impl Studio {
         if page == Page::Progress {
             ui.horizontal(|ui| {
                 ui.spinner();
-                let label = if self.message.is_empty() {
+                let label = if self.selection.awaiting_approval() {
+                    #[cfg(feature = "qa")]
+                    if let Some(qa) = &mut self.qa {
+                        qa.approval_label = true;
+                    }
+                    t("等待 Mac 前的人点按允许…")
+                } else if self.message.is_empty() {
                     t("正在连接 Mac…")
                 } else {
                     &self.message
@@ -693,6 +701,43 @@ mod tests {
             },
         );
         action
+    }
+
+    #[test]
+    fn footer_uses_one_or_two_button_rows_at_any_window_height() {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let measure = |width, height| {
+            let mut bounds = Rect::NOTHING;
+            let info = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height))),
+                ..Default::default()
+            };
+            let _ = ctx.run(info, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let mut child = ui.new_child(egui::UiBuilder::new());
+                        style(&mut child);
+                        footer(
+                            &mut child,
+                            ("返回", Action::Back),
+                            ("连接", Action::Login),
+                            true,
+                        );
+                        bounds = child.min_rect();
+                    });
+            });
+            assert!(bounds.width() <= width + 1.);
+            bounds.height()
+        };
+        for (width, range) in [(220., 76.0..100.0), (312., 40.0..60.0)] {
+            let compact = measure(width, 180.);
+            assert!(range.contains(&compact), "{width}: {compact}");
+            for height in [680., 1320.] {
+                assert!((measure(width, height) - compact).abs() < 1.);
+            }
+        }
     }
 
     #[test]
