@@ -1,0 +1,227 @@
+"""Report native 4K LAN stability from QA clock, process-tree and session counters.
+
+No screenshots, hosts or credentials are included. A sparse Mac stream has no
+ground-truth frame count. Never translate elapsed time into a drop estimate.
+"""
+
+import argparse
+import itertools
+import json
+import statistics
+import struct
+from collections import Counter
+from pathlib import Path
+
+from lan_present import presentation
+from submissions import quantiles
+
+PERIOD_NS = 60_000_000_000
+MEMORY = (
+    "working_set_mib",
+    "private_mib",
+    "vram_mib",
+    "shared_mib",
+    "handles",
+    "gdi_objects",
+    "user_objects",
+)
+METRICS = (
+    *MEMORY,
+    "cpu_cores",
+    "gpu_3D_pct",
+    "gpu_VideoDecode_pct",
+    "gpu_Copy_pct",
+    "host_cpu_pct",
+    "background_gpu_3D_pct",
+    "host_vram_mib",
+)
+AUDIO = (
+    "underflows",
+    "device",
+    "rejected",
+    "dropped",
+    "queue_drops",
+    "errors",
+    "decode_errors",
+    "concealed",
+    "unavailable",
+)
+VIDEO = ("late", "superseded")
+
+
+def describe(data):
+    values = list(data)
+    if not values:
+        return None
+    return {**quantiles(values), "mean": round(statistics.fmean(values), 5)}
+
+
+def windows(samples, first_ns, last_ns):
+    """Use only counters measured entirely during presentation.
+
+    The time of the previous counter sample is a start bound, not an
+    instantaneous measurement. Do not silently replace missing GPU data by zero.
+    """
+    if last_ns < first_ns:
+        raise ValueError("invalid submission span")
+    rows = []
+    for prev, row in itertools.pairwise(samples):
+        if row["sampled_ns"] <= prev["sampled_ns"]:
+            raise ValueError("non-monotonic resource samples")
+        if first_ns <= prev["sampled_ns"] and row["sampled_ns"] <= last_ns:
+            rows.append(row)
+    metrics = {k: describe(s[k] for s in rows if k in s) for k in METRICS}
+    bins = []
+    for start in range(first_ns, last_ns, PERIOD_NS):
+        end = min(start + PERIOD_NS, last_ns)
+        part = [s for s in rows if start <= s["sampled_ns"] < end]
+        medians = {}
+        for key in MEMORY:
+            values = [s[key] for s in part if key in s]
+            if values:
+                medians[key] = round(statistics.median(values), 4)
+        bins.append(
+            {
+                "at_s": (start - first_ns) // 1_000_000_000,
+                "span_s": round((end - start) / 1e9, 3),
+                "n": len(part),
+                "medians": medians,
+            }
+        )
+    # Keep the cold-start and partial buckets visible but exclude them from
+    # the trend. Never infer an absence of leaks from a short or flat run.
+    full = [b for b in bins[1:] if b["span_s"] == 60 and b["n"]]
+    change = {}
+    if len(full) >= 2:
+        for key in MEMORY:
+            if key in full[0]["medians"] and key in full[-1]["medians"]:
+                change[key] = round(full[-1]["medians"][key] - full[0]["medians"][key], 4)
+    return {
+        "samples": len(rows),
+        "metrics": metrics,
+        "minutes": bins,
+        "change_full_minutes": change,
+        "change_start_s": [b["at_s"] for b in [full[0], full[-1]]] if len(full) >= 2 else None,
+    }
+
+
+def changes(samples, section, keys):
+    changes = []
+    previous = {}
+    for sample in samples:
+        current = sample.get(section)
+        if current is None:
+            continue
+        diff = {k: current[k] for k in keys if k in current and previous.get(k, 0) != current[k]}
+        if diff:
+            changes.append({"t_ms": sample["t"], **diff})
+        previous = current
+    return changes
+
+
+def audio_windows(samples, seconds):
+    """Three minute bins of active 48 kHz stereo PCM and signed SR skew.
+
+    Filter by local observation time. A missing clock correlation is unknown,
+    never a zero or a reason to discard the entire queue measurement.
+    """
+    buckets = []
+    for start in range(0, seconds, 180):
+        end = min(start + 180, seconds)
+        rows = [
+            s["audio"]
+            for s in samples
+            if start * 1000 <= s["t"] < end * 1000 and s.get("audio", {}).get("decoded")
+        ]
+        buckets.append(
+            {
+                "start_s": start,
+                "end_s": end,
+                "audio_samples": len(rows),
+                "queue_ms": describe(r["queue"] / 48 for r in rows if "queue" in r),
+                "reserve_ms": describe(r["reserve"] / 48 for r in rows if "reserve" in r),
+                "av_clock_ms": describe(
+                    r["skew_us"] / 1000 for r in rows if r.get("skew_us") is not None
+                ),
+            }
+        )
+    return buckets
+
+
+def summarize(path):
+    data, window, samples = (
+        json.loads((path / name).read_bytes())
+        for name in ("result.json", "window.json", "resources.json")
+    )
+    proc = data["process"]
+    clock = proc["qpc_hz"]
+    rows = list(struct.iter_unpack("<5q", (path / "present.bin").read_bytes()))
+    times = presentation(rows, clock, proc["started_ns"])
+    frames = window["samples"]
+    errors = list(data["errors"])
+    active = {}
+    if not rows or not frames:
+        errors.append("no session measurements")
+    else:
+        first, last = (row[0] * 1_000_000_000 // clock for row in (rows[0], rows[-1]))
+        times["span_s"] = round((last - first) / 1e9, 4)
+        times["last_submit_s"] = round((last - proc["started_ns"]) / 1e9, 4)
+        active = windows(samples, first, last)
+        if not active["samples"]:
+            errors.append("no resource counters during DXGI submission span")
+    if window["elapsed_ms"] < data["seconds"] * 1000 or proc["requested"]:
+        errors.append("measurement ended early")
+    if window["ended"] or window.get("endings") or window["retries"]:
+        errors.append("session terminated")
+    if any(s.get("failure") for s in frames):
+        errors.append("player failure")
+    if any(s.get("network", {}).get(k) for k in ["malformed", "skipped"] for s in frames):
+        errors.append("media parser or assembler")
+    if any(any(s.get("network", {}).get("rejected", [])) for s in frames):
+        errors.append("media rejected")
+    if any(s.get("audio", {}).get(k) for k in AUDIO if k != "device" for s in frames):
+        errors.append("audio continuity")
+    if any(s.get("video", {}).get(k) for k in VIDEO for s in frames):
+        errors.append("video queue")
+    skew = [
+        s["audio"]["skew_us"] / 1000
+        for s in frames
+        if s.get("audio", {}).get("skew_us") is not None
+    ]
+    return {
+        "sha256": data["sha256"],
+        "codec": data["mode"],
+        "density": data["density"],
+        "requested_s": data["seconds"],
+        "process_events": proc["events"],
+        "first_ready_ms": window["first_ready_ms"],
+        "presentation": times,
+        "session_samples": len(frames),
+        "last": frames[-1] if frames else None,
+        "keep_awake": data.get("keep_awake", False),
+        "lease_samples": dict(Counter(s.get("awake", "unknown") for s in frames)),
+        "audio_changes": changes(frames, "audio", AUDIO),
+        "video_changes": changes(frames, "video", VIDEO),
+        "av_clock_ms": describe(skew),
+        "audio_windows": audio_windows(frames, data["seconds"]),
+        "resources": active,
+        "errors": list(dict.fromkeys(errors)),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path, nargs="+")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    reports = [summarize(path) for path in args.path]
+    args.output.write_text(
+        json.dumps(reports, indent=2, ensure_ascii=False) + "\n", encoding="utf8"
+    )
+    for item in reports:
+        print(item["sha256"][:12], item["presentation"]["submissions"], item["errors"])
+    return int(any(item["errors"] for item in reports))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
