@@ -47,6 +47,13 @@ pub struct MediaStats {
     pub malformed: u64,
     pub foreign_ssrc: u64,
     pub rtcp: u64,
+    /// Per-source totals. Index 0 is audio, indices 1..=4 are video stripes.
+    /// Only nonzero, plausible sender reports with RTP time count.
+    pub sender_reports: [u64; 5],
+    /// Complete units delivered before the platform presentation gate.
+    pub media_units: [u64; 5],
+    /// Subset mapped using a sender report from that very source.
+    pub correlated_units: [u64; 5],
     pub assembly: AssemblyStats,
     pub audio: AudioStats,
     pub audio_network: Option<NetworkStats>,
@@ -146,7 +153,9 @@ impl Stream {
             seq.sender_report((ntp >> 16) as u32, ms);
             if size >= 20 {
                 let stamp = u32::from_be_bytes(body[16..20].try_into().unwrap());
-                self.timeline.sender_report(source, ntp, stamp, now);
+                if self.timeline.sender_report(source, ntp, stamp, now) {
+                    self.stats.sender_reports[source] += 1;
+                }
             }
         }
     }
@@ -190,6 +199,8 @@ impl Stream {
             self.audio_seq.update(rtp.seq, rtp.timestamp, ms);
             self.audio.push(&rtp, now, stamp);
             for frame in self.audio.ready.drain(..) {
+                self.stats.media_units[0] += 1;
+                self.stats.correlated_units[0] += u64::from(frame.stamp.sender_ntp.is_some());
                 deliver(MediaEvent::Audio(frame));
             }
             return Ok(());
@@ -220,6 +231,9 @@ impl Stream {
                     &picture_ack(self.config.video_ssrc, picture.don as u16),
                 )?;
             }
+            let source = usize::from(picture.stripe) + 1;
+            self.stats.media_units[source] += 1;
+            self.stats.correlated_units[source] += u64::from(picture.stamp.sender_ntp.is_some());
             deliver(MediaEvent::Video(picture));
         }
         if let Some(stall) = self.video.stall.take() {
@@ -293,5 +307,44 @@ impl Stream {
             tr.feedback(id, 1, &report)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_coverage_requires_an_accepted_mapping_per_source() {
+        let mut config = StreamConfig::default();
+        config.answer.audio_ssrc = 7;
+        config.answer.video.ssrc = u32::MAX;
+        config.answer.video.stripes = 4;
+        let now = Instant::now();
+        let mut stream = Stream::new(config, now);
+        let mut packet = [0u8; 28];
+        packet[..4].copy_from_slice(&[0x80, 200, 0, 6]);
+        let mut send = |channel, ssrc: u32, seconds: u32| {
+            packet[4..8].copy_from_slice(&ssrc.to_be_bytes());
+            packet[8..12].copy_from_slice(&seconds.to_be_bytes());
+            packet[16..20].copy_from_slice(&123u32.to_be_bytes());
+            stream.report_in(channel, &packet, now);
+        };
+        send(1, 7, 100); // An audio SSRC on the video channel is foreign.
+        send(1, 0, 0); // Absent NTP.
+        send(0, 7, 100);
+        send(1, 0, 100); // The second stripe after SSRC wrap.
+        send(1, 1, 200); // Clock discontinuity.
+        send(1, 2, 101);
+        assert_eq!(stream.stats.sender_reports, [1, 0, 1, 0, 1]);
+        for (source, seconds) in [Some(100u64), None, Some(100), None, Some(101)]
+            .into_iter()
+            .enumerate()
+        {
+            let stamp = stream.timeline.stamp(source, 123, now);
+            assert_eq!(stamp.sender_ntp, seconds.map(|s| s << 32));
+        }
+        assert_eq!(stream.stats.media_units, [0; 5]);
+        assert_eq!(stream.stats.correlated_units, [0; 5]);
     }
 }

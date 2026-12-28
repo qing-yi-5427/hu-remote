@@ -239,6 +239,11 @@ fn worker_preserves_feedback_order_and_wakes_after_idle() {
                 assert_eq!(stats.packets, [1, 2]);
                 assert_eq!(stats.rejected, [0, 1]);
                 assert_eq!(stats.assembly.pictures, 1);
+                // An authenticated fragment waiting behind a missing DON is
+                // not a delivered unit and cannot supply an output timestamp.
+                assert_eq!(stats.media_units, [1, 1, 0, 0, 0]);
+                assert_eq!(stats.correlated_units, [0; 5]);
+                assert_eq!(stats.sender_reports, [0; 5]);
                 assert_eq!(stats.video_network[0].unwrap().received, 2);
                 assert_eq!(stats.audio_network.unwrap().received, 1);
                 assert!(stats.feedback_sent >= 5);

@@ -57,6 +57,8 @@ pub struct Capture<T> {
     pub complete: bool,
     pub stripes: Vec<(u8, T)>,
     pub first_at: Instant,
+    /// First submitted stripe in screen order with its own sender-report
+    /// mapping, or the first submitted stripe if none is correlated.
     pub stamp: MediaStamp,
 }
 
@@ -69,6 +71,10 @@ pub struct CaptureStats {
     pub superseded: u64,
     pub presented: u64,
     pub commits: u64,
+    /// Committed captures carrying a timestamp from a submitted stripe's SR.
+    pub correlated_commits: u64,
+    /// Same denominator under the original first-decoder-output selection.
+    pub first_correlated_commits: u64,
     pub catch_ups: u64,
     pub input_waits: u64,
     pub adaptive_waits: u64,
@@ -85,6 +91,7 @@ struct Meta {
 
 struct Output<T> {
     don: u64,
+    stamp: MediaStamp,
     frame: T,
     height: u32,
 }
@@ -93,7 +100,7 @@ struct Group<T> {
     frames: [Option<Output<T>>; 4],
     mask: u8,
     first_at: Instant,
-    stamp: MediaStamp,
+    first_correlated: bool,
     start: Instant,
     spread_ms: f64,
     wait: Wait,
@@ -103,6 +110,8 @@ struct Ack {
     source: i64,
     mask: u8,
     complete: bool,
+    correlated: bool,
+    first_correlated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -495,7 +504,7 @@ impl<T> CaptureQueue<T> {
             frames: std::array::from_fn(|_| None),
             mask: 0,
             first_at,
-            stamp,
+            first_correlated: stamp.sender_ntp.is_some(),
             start: now,
             spread_ms: 0.0,
             wait: self.timing.wait(
@@ -514,7 +523,12 @@ impl<T> CaptureQueue<T> {
             self.timing.guard(now);
         }
         if group.frames[i]
-            .replace(Output { don, frame, height })
+            .replace(Output {
+                don,
+                stamp,
+                frame,
+                height,
+            })
             .is_none()
         {
             self.decoded_count += 1;
@@ -705,6 +719,18 @@ impl<T> CaptureQueue<T> {
         self.timing.last_mask = g.mask;
         self.timing.spread_ms = (self.timing.spread_ms * 0.93).max(g.spread_ms.min(LATE_MS));
         let mut stripes = Vec::with_capacity(g.mask.count_ones() as usize);
+        // A capture can span independent SSRCs. The first decoded output
+        // may have no sender report, or may already have been replaced.
+        // Choose by stripe index only, never by observed latency. Use the
+        // selected stripe's own (RTP, NTP) projection without extrapolating
+        // from another source or a prior capture.
+        let stamp = g
+            .frames
+            .iter()
+            .flatten()
+            .find(|out| out.stamp.sender_ntp.is_some())
+            .or_else(|| g.frames.iter().flatten().next())?
+            .stamp;
         for (i, out) in g.frames.into_iter().enumerate() {
             if let Some(output) = out {
                 self.shown[i] = Some((source, output.don));
@@ -717,6 +743,8 @@ impl<T> CaptureQueue<T> {
             source,
             mask: g.mask,
             complete,
+            correlated: stamp.sender_ntp.is_some(),
+            first_correlated: g.first_correlated,
         });
         self.stats.presented += 1;
         Some(Capture {
@@ -726,7 +754,7 @@ impl<T> CaptureQueue<T> {
             complete,
             stripes,
             first_at: g.first_at,
-            stamp: g.stamp,
+            stamp,
         })
     }
 
@@ -771,6 +799,8 @@ impl<T> CaptureQueue<T> {
             }
         }
         self.stats.commits += 1;
+        self.stats.correlated_commits += u64::from(ack.correlated);
+        self.stats.first_correlated_commits += u64::from(ack.first_correlated);
         true
     }
 

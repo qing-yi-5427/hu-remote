@@ -79,3 +79,11 @@ cargo test --locked -p macdesk-studio --lib -- --test-threads=1
 调用 `reference_only(now, android)` 只读地计算可以省略显示的 DON。所有输入仍按顺序送入解码器。只有平台收到非空省略请求后，才用同一时间和实际接受的 DON 调用 `commit_reference_only(now, android, &omitted)`。在收到该目标或更新画面的 FIFO 提交确认前，`catching_up()` 返回 true，禁止继续把目标向后移动，也禁止批次优化略过它。更早的图层会被释放，参考帧完成时仍需 `retire(don)`。旧输出晚到时按过时图层计数，不能重新绘制。该保护对应基线 `video-sink.js` 的 `_catchUpSource` 和 `_minimumSource`。
 
 `cargo test -p ard-core hp_media::capture_tests -- --include-ignored --test-threads=1` 覆盖 640 条持续到达的条带与 10 次有界追帧、捕获号回绕、延迟 ACK、部分接受及旧组释放，并与原 JS 定时参考做差分。
+
+## 经过真实发送报告关联的声画观测
+
+每次收到有效的 RTCP SR 时，将该来源的 48 kHz 音频或 24 kHz 视频时间投影到同一 NTP 时间轴。缺少 SR、时间基准不合理或发生时钟突变时，不能用到达时间替代发送时间估算同步误差。视频只使用本次实际提交的条带。相同来源的多次解码保留最终可见的 DON。按屏幕从上到下选取第一个具备该来源真实 SR 映射的条带，不依赖解码回调顺序或测得的延迟。没有映射时保留 `None`，不复用前一次刷新留在屏幕上的其他条带。
+
+- `MediaStats.sender_reports`、`media_units`、`correlated_units` 为五个来源各自的累计数。第 0 项是音频，第 1 至 4 项是视频，从上到下。分别表示可建立映射的发送报告数、送往平台的完整单元数、其中具有真实映射的单元数。分片、门控后的设备消费量及视频提交次数不属于此口径。
+- `CaptureStats.correlated_commits` 为携带映射的实际确认次数。`first_correlated_commits` 同时模拟原来按最初解码输出选择的方法，两者均以 `commits` 为分母。更新前的旧日志没有这两项，不能追补估算。关联覆盖率与音画时差分别报告。
+- 单元测试覆盖多条带乱序回调，最新 DON 替换已有图层，当前条带无 SR 且屏幕仍显示其他条带，以及 SR 的 SSRC 回绕、断点和通道不匹配。测试不涉及真实声卡或屏幕。

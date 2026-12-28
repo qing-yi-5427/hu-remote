@@ -54,16 +54,16 @@ fn plausible(at: Instant, now: Instant) -> bool {
 }
 
 impl Timeline {
-    pub fn sender_report(&mut self, stream: usize, ntp: u64, timestamp: u32, now: Instant) {
+    pub fn sender_report(&mut self, stream: usize, ntp: u64, timestamp: u32, now: Instant) -> bool {
         if ntp == 0 {
-            return;
+            return false;
         }
         let (base, at) = *self.origin.get_or_insert((ntp, now));
         let offset_ns = ntp_ns(ntp.wrapping_sub(base) as i64);
         let Some(media_at) = shift(at, offset_ns).filter(|&time| plausible(time, now)) else {
             // A discontinuous SR must never schedule playback far in the future.
             // Keep the previous anchor until the sender's time is plausible.
-            return;
+            return false;
         };
         self.anchors[stream] = Some(Anchor {
             timestamp,
@@ -72,6 +72,7 @@ impl Timeline {
                 sender_ntp: Some(ntp),
             },
         });
+        true
     }
 
     pub fn stamp(&mut self, stream: usize, timestamp: u32, now: Instant) -> MediaStamp {

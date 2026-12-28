@@ -36,6 +36,10 @@ impl Fixture {
     }
 
     fn submit(&mut self, don: u64, frame: u16, stripe: u8) {
+        self.submit_stamp(don, frame, stripe, None);
+    }
+
+    fn submit_stamp(&mut self, don: u64, frame: u16, stripe: u8, sender_ntp: Option<u64>) {
         let p = VideoPicture {
             generation: self.config.generation,
             don,
@@ -47,7 +51,10 @@ impl Fixture {
             data: Vec::new(),
             timestamp: 0,
             first_at: self.now,
-            stamp: MediaStamp::arrival(self.now),
+            stamp: MediaStamp {
+                media_at: self.now,
+                sender_ntp,
+            },
             assembly: self.gate.clone(),
         };
         self.queue.submit(&p).unwrap();
@@ -80,6 +87,73 @@ impl Fixture {
         }
         assert_eq!(self.last[2], 15);
         assert!(self.queue.acknowledge(self.last[1] as i64, self.now));
+    }
+}
+
+#[test]
+fn correlation_follows_current_stripes_in_screen_order_not_callback_or_clock_order() {
+    for codec in [VideoCodec::Hevc, VideoCodec::H264] {
+        for order in [[0, 1, 2, 3], [3, 2, 0, 1], [2, 1, 3, 0]] {
+            let mut f = Fixture::new(codec);
+            for (stripe, ntp) in [None, Some(777), Some(999), Some(1)]
+                .into_iter()
+                .enumerate()
+            {
+                f.submit_stamp(stripe as u64, 1, stripe as u8, ntp);
+                f.now += Duration::from_micros(1);
+            }
+            for don in order {
+                f.decode(don);
+            }
+            let capture = f.queue.poll(f.now).unwrap();
+            assert_eq!(capture.stamp.sender_ntp, Some(777));
+            assert_eq!(capture.stamp.media_at, f.zero + Duration::from_micros(1));
+            assert_eq!(capture.first_at, f.zero);
+            assert!(!f.queue.acknowledge(capture.source + 1, f.now));
+            assert_eq!(f.queue.stats.correlated_commits, 0);
+            assert!(f.queue.acknowledge(capture.source, f.now));
+            assert_eq!(f.queue.stats.correlated_commits, 1);
+            assert_eq!(
+                f.queue.stats.first_correlated_commits,
+                u64::from(order[0] != 0)
+            );
+            // A static, already visible stripe cannot stamp a later update.
+            f.submit(4, 2, 3);
+            f.decode(4);
+            f.now += Duration::from_millis(121);
+            let later = f.queue.poll(f.now).unwrap();
+            assert_eq!(later.stripes, [(3, 4)]);
+            assert!(later.stamp.sender_ntp.is_none());
+            assert!(f.queue.acknowledge(later.source, f.now));
+            assert_eq!(f.queue.stats.commits, 2);
+            assert_eq!(f.queue.stats.correlated_commits, 1);
+        }
+    }
+}
+
+#[test]
+fn replacement_cannot_keep_a_timestamp_from_a_discarded_output() {
+    for latest in [None, Some(55)] {
+        let mut f = Fixture::new(VideoCodec::Hevc);
+        f.submit_stamp(0, 7, 0, Some(33));
+        f.decode(0);
+        f.now += Duration::from_millis(1);
+        f.submit_stamp(1, 7, 0, latest);
+        f.decode(1);
+        for i in 1..=3 {
+            f.submit(i + 1, 7, i as u8);
+            f.decode(i + 1);
+        }
+        let current = f.queue.poll(f.now).unwrap();
+        assert_eq!(current.stripes, [(0, 1), (1, 2), (2, 3), (3, 4)]);
+        assert_eq!(current.stamp.sender_ntp, latest);
+        assert_eq!(current.stamp.media_at, f.now);
+        assert!(f.queue.acknowledge(current.source, f.now));
+        assert_eq!(f.queue.stats.first_correlated_commits, 1);
+        assert_eq!(
+            f.queue.stats.correlated_commits,
+            u64::from(latest.is_some())
+        );
     }
 }
 
