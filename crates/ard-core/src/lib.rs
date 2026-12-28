@@ -11,6 +11,7 @@ mod legacy_pixels;
 mod metadata;
 pub use metadata::{InputSource, RemoteInfo};
 pub mod hp_control;
+pub mod hp_cursor;
 pub mod hp_media;
 pub mod identity;
 mod protocol;
