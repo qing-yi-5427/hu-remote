@@ -42,7 +42,7 @@ const REMOTE_LEASE: &str = r#"exec /bin/sh -c '
 '"#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Failure {
+pub enum Failure {
     Connection,
     HostKey,
     Authentication,
@@ -50,17 +50,17 @@ pub(crate) enum Failure {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Status {
+pub enum Status {
     Active,
     Failed(Failure),
 }
 
-pub(crate) struct KeepAwake {
+pub struct KeepAwake {
     stop: Sender<()>,
 }
 
 impl KeepAwake {
-    pub(crate) fn start(
+    pub fn start(
         host: &str,
         port: u16,
         username: &str,

@@ -2,7 +2,7 @@ use std::io::{self, Cursor, Write};
 use std::sync::OnceLock;
 
 use arboard::{Clipboard, ImageData};
-use axum::http::StatusCode;
+use http::StatusCode;
 use clipboard_win::{
     Clipboard as WindowsClipboard,
     formats::{CF_BITMAP, CF_DIB, CF_DIBV5},

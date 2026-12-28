@@ -2638,6 +2638,7 @@ dependencies = [
  "clipboard-win",
  "futures-util",
  "hmac",
+ "http",
  "image",
  "libloading 0.9.1",
  "mime_guess",
