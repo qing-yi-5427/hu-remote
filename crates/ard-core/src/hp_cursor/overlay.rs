@@ -208,10 +208,6 @@ impl CursorOverlay {
         reader: &mut impl Readback,
     ) {
         let check = copy.check;
-        if self.point != Some(check.point) {
-            self.schedule(now, SETTLE);
-            return;
-        }
         let out = if copy.old {
             &mut self.cleared
         } else {
@@ -224,6 +220,12 @@ impl CursorOverlay {
             copy.retry = false;
             self.pending = Some(copy);
             self.deadline = Some(now.saturating_add(RETRY_MAP).min(copy.expires));
+            return;
+        }
+        // Complete the outstanding staging copy even if input moved. Its
+        // result must never be applied to a later visit to the same point.
+        if self.point != Some(check.point) {
+            self.schedule(now, SETTLE);
             return;
         }
         let valid = ready && out.len() == SAMPLES;
