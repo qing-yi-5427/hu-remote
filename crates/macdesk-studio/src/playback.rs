@@ -30,6 +30,7 @@ pub struct Presented {
 }
 
 pub enum Notice {
+    Waiting(&'static str),
     Presented(Presented),
     Failed {
         generation: u64,
@@ -170,6 +171,7 @@ struct Stream {
     queue: CaptureQueue<Layer>,
     gpu: GpuDecoder,
     attached: bool,
+    waiting_for: Option<&'static str>,
     prepared: Option<Presented>,
 }
 
@@ -182,6 +184,7 @@ impl Stream {
             queue,
             gpu,
             attached: false,
+            waiting_for: None,
             prepared: None,
         })
     }
@@ -224,6 +227,14 @@ impl Stream {
         let generation = self.config.generation;
         let permitted = position.is_some() && control.before_present(generation);
         if !permitted {
+            let reason = if position.is_none() {
+                "window"
+            } else {
+                "virtual-display"
+            };
+            if self.waiting_for.replace(reason) != Some(reason) {
+                observe(Notice::Waiting(reason));
+            }
             if self.attached {
                 self.gpu.place(None)?;
                 self.attached = false;
@@ -232,12 +243,16 @@ impl Stream {
         }
         if !self.attached || dirty {
             self.attached = self.gpu.place(position)?;
+            if !self.attached && self.waiting_for.replace("composition") != Some("composition") {
+                observe(Notice::Waiting("composition"));
+            }
         }
         if self.attached
             && let Some(mut present) = self.prepared.take()
         {
             present.shown_at = Instant::now();
             if control.presented(generation) {
+                self.waiting_for = None;
                 observe(Notice::Presented(present));
             } else {
                 // A hold / replacement can arrive during the driver call.

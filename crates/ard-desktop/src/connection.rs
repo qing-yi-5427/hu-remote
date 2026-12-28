@@ -175,15 +175,33 @@ pub struct Plan {
     fallback: Option<Endpoint>,
     pub password: Zeroizing<String>,
     pub discovery_hint: Option<IpAddr>,
+    pub advanced: Option<ard_core::AdvancedOptions>,
+    consent: Option<(String, bool)>,
 }
 
 impl Plan {
     pub fn new(profile: &Profile, password: &str) -> Result<Self, String> {
+        Self::prepare(profile, password, None)
+    }
+
+    pub fn ask(profile: &Profile, name: &str, observe: bool) -> Result<Self, String> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 63 || name.contains('\0') || profile.virtual_display {
+            return Err(t("请输入 1 至 63 字节的姓名").to_owned());
+        }
+        Self::prepare(profile, "", Some((name.to_owned(), observe)))
+    }
+
+    fn prepare(
+        profile: &Profile,
+        password: &str,
+        consent: Option<(String, bool)>,
+    ) -> Result<Self, String> {
         let Route { main, fallback, .. } = validate(profile)?;
-        if profile.auth == Auth::Mac && profile.username.trim().is_empty() {
+        if consent.is_none() && profile.auth == Auth::Mac && profile.username.trim().is_empty() {
             return Err(t("请输入 Mac 账户名称。").into());
         }
-        if password.is_empty() {
+        if consent.is_none() && password.is_empty() {
             return Err(t("请输入连接密码。").into());
         }
         Ok(Self {
@@ -192,10 +210,18 @@ impl Plan {
             fallback,
             password: Zeroizing::new(password.to_owned()),
             discovery_hint: None,
+            advanced: None,
+            consent,
         })
     }
 
     fn authentication(&self) -> Authentication {
+        if let Some((name, observe)) = &self.consent {
+            return Authentication::Consent {
+                name: name.clone(),
+                observe: *observe,
+            };
+        }
         match self.profile.auth {
             Auth::Mac => Authentication::MacAccount {
                 username: self.profile.username.trim().to_owned(),
@@ -248,6 +274,8 @@ pub fn start(plan: &Plan, ctx: &egui::Context) -> std::io::Result<Task> {
         fallback: plan.fallback.clone(),
         password: plan.password.clone(),
         discovery_hint: plan.discovery_hint,
+        advanced: plan.advanced.clone(),
+        consent: plan.consent.clone(),
     };
     let context = ctx.clone();
     std::thread::Builder::new()
@@ -457,23 +485,29 @@ fn open(
     let quality = |peer| {
         if apple_mode && (force_reduced || ard_links::prefers_reduced_color(peer)) {
             FrameQuality::ReducedColor
+        } else if plan.advanced.is_some() {
+            FrameQuality::Adaptive
         } else {
             FrameQuality::FullColor
         }
     };
-    let session = if local_name {
-        ard_core::connect_with_dialer_by_peer(
-            options,
-            cancel,
-            display,
-            quality,
-            |host, port, end, cancel| {
-                ard_links::connect_local(host, port, discovered, end, || cancel.is_cancelled())
-                    .map_err(ard_core::Error::Address)
-            },
-        )
-    } else {
-        ard_core::connect_with_quality_by_peer(options, cancel, display, quality)
+    let local = |host: &str, port, end, cancel: &ConnectCancellation| {
+        ard_links::connect_local(host, port, discovered, end, || cancel.is_cancelled())
+            .map_err(ard_core::Error::Address)
+    };
+    // Use the same endpoint policy, SSH ownership, cancellation and saved
+    // host pin for the main viewer and the independent Studio process.
+    let session = match (local_name, plan.advanced.clone()) {
+        (true, Some(ext)) => {
+            ard_core::connect_advanced(options, cancel, display, quality, local, ext)
+        }
+        (false, Some(ext)) => {
+            ard_core::connect_advanced_direct(options, cancel, display, quality, ext)
+        }
+        (true, None) => {
+            ard_core::connect_with_dialer_by_peer(options, cancel, display, quality, local)
+        }
+        (false, None) => ard_core::connect_with_quality_by_peer(options, cancel, display, quality),
     };
     session
         .map(|session| (session, tunnel))

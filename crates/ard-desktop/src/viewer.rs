@@ -28,6 +28,9 @@ pub enum Action {
 
 pub struct Viewer {
     pub control: SessionControl,
+    pub(crate) player: Option<crate::studio::media::Player>,
+    pub(crate) studio: bool,
+    pub(crate) video_position: Option<macdesk_studio::native_video::Position>,
     info: DesktopInfo,
     profile: Profile,
     label: String,
@@ -110,6 +113,9 @@ impl Viewer {
         Self {
             info,
             control,
+            player: None,
+            studio: false,
+            video_position: None,
             clipboard: Clipboard::new(hwnd)
                 .directions(profile.clipboard_to_mac, profile.clipboard_to_windows),
             profile,
@@ -132,6 +138,7 @@ impl Viewer {
 
     pub fn stop(&mut self) {
         self.input.release(&self.control);
+        self.player.take();
         self.control.disconnect();
     }
 
@@ -237,6 +244,10 @@ impl Viewer {
 
     pub fn has_frame(&self) -> bool {
         self.texture.is_some()
+            || self
+                .player
+                .as_ref()
+                .is_some_and(|player| player.status.lock().unwrap().last.is_some())
     }
     pub fn set_clipboard(&mut self, active: bool) {
         self.profile.clipboard = active;
@@ -246,7 +257,7 @@ impl Viewer {
     }
 
     pub fn can_type(&self) -> bool {
-        !self.profile.read_only && self.texture.is_some()
+        !self.profile.read_only && self.has_frame()
     }
 
     #[cfg(feature = "qa")]
@@ -265,6 +276,19 @@ impl Viewer {
 
     pub fn ui(&mut self, ctx: &egui::Context, mode: Mode, modal_open: bool) -> Option<Action> {
         let mut action = None;
+        self.video_position = None;
+        if self.player.is_some() && self.control.rfb_active() {
+            self.player.take();
+        }
+        if self.player.is_some()
+            && let Some(c) = self.control.video_config()
+        {
+            let v = c.answer.video;
+            if (self.info.width, self.info.height) != (v.width, v.height) {
+                (self.info.width, self.info.height) = (v.width, v.height);
+                self.pan = Pan::default();
+            }
+        }
         let frame = self.next_frame();
         let pointer = ctx.input(|input| input.pointer.hover_pos());
         if mode.fullscreen
@@ -283,10 +307,11 @@ impl Viewer {
             action = Some(Action::Fullscreen);
         }
         let mut fullscreen_extent = None;
-        if !mode.fullscreen
-            || self
-                .full_toolbar
-                .visible(ctx, self.text_entry || modal_open)
+        if !self.studio
+            && (!mode.fullscreen
+                || self
+                    .full_toolbar
+                    .visible(ctx, self.text_entry || modal_open))
         {
             fullscreen_extent = mode.fullscreen.then(|| ctx.content_rect());
             self.full_toolbar.bounds = Some(self.toolbar(ctx, mode, &mut action));
@@ -328,7 +353,7 @@ impl Viewer {
         action
     }
 
-    fn diagnostics(&self, ui: &mut egui::Ui) {
+    pub(crate) fn diagnostics(&self, ui: &mut egui::Ui) {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         let stats = self.control.stats();
         let now = Instant::now();
@@ -524,7 +549,7 @@ impl Viewer {
             .show(ctx, |ui| {
                 let (rect, _) =
                     ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-                if self.texture.is_none() && frame.is_none() {
+                if self.player.is_none() && self.texture.is_none() && frame.is_none() {
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -578,15 +603,47 @@ impl Viewer {
                     frame,
                     desktop_filter(self.actual_size, scale.min_elem() * pixels_per_point),
                 );
-                let Some(texture) = &self.texture else { return };
-                let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
                 let painter = ui.painter().with_clip_rect(screen.clip);
-                painter.image(texture.handle.id(), screen.image, uv, Color32::WHITE);
+                let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+                if let Some(player) = &self.player {
+                    self.video_position = crate::studio::media::position(&screen, pixels_per_point);
+                    if !self.has_frame() {
+                        painter.text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            t("正在等待 Mac 画面…"),
+                            egui::FontId::proportional(16.0),
+                            Color32::WHITE,
+                        );
+                        return;
+                    }
+                    if !blocked && !self.profile.read_only && ctx.input(|i| !i.events.is_empty()) {
+                        player.playback.note_input();
+                    }
+                } else if let Some(texture) = &self.texture {
+                    painter.image(texture.handle.id(), screen.image, uv, Color32::WHITE);
+                } else {
+                    return;
+                }
                 let blocked = blocked || panning;
                 if let Some(pos) = pointer
                     .filter(|&pos| !blocked && !self.profile.read_only && screen.contains(pos))
                 {
-                    if let Some(cursor) = &self.cursor {
+                    if self.player.is_some() {
+                        // The hardware layer is above Glow. Use the OS cursor
+                        // here and the RFB shape for the ordinary texture path.
+                        ctx.set_cursor_icon(
+                            if self
+                                .control
+                                .video_config()
+                                .is_some_and(|c| c.capture_without_cursor)
+                            {
+                                self.cursor_icon
+                            } else {
+                                egui::CursorIcon::None
+                            },
+                        );
+                    } else if let Some(cursor) = &self.cursor {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
                         if let Some(texture) = &cursor.texture {
                             let cursor_rect = Rect::from_min_size(
@@ -618,7 +675,7 @@ impl Viewer {
             });
     }
 
-    fn clipboard_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, label: &str) {
+    pub(crate) fn clipboard_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, label: &str) {
         theme::command_menu(ui, Glyph::Clipboard, label, |ui| {
             if ui
                 .checkbox(&mut self.profile.clipboard, t("同步文本"))
@@ -670,7 +727,12 @@ impl Viewer {
         .on_hover_text(t("剪贴板"));
     }
 
-    fn keys_menu(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>, label: &str) {
+    pub(crate) fn keys_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        action: &mut Option<Action>,
+        label: &str,
+    ) {
         theme::command_menu(ui, Glyph::Keyboard, label, |ui| {
             if ui.button(t("输入文字…")).clicked() {
                 self.text_entry = true;

@@ -1,0 +1,215 @@
+use crate::{native_audio::WindowsAudio, profiles::VideoCodec as Preference};
+use ard_core::{
+    SessionControl, VideoOptions,
+    hp_media::{MediaEvent, MediaStats, VideoCodec},
+};
+use eframe::egui;
+use macdesk_studio::{
+    native_video::VideoSurface,
+    playback::{Notice, Playback, Presented, VideoInput},
+};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+pub struct Status {
+    pub last: Option<Presented>,
+    pub network: Option<Box<MediaStats>>,
+    pub failed: Option<&'static str>,
+    pub waiting_for: Option<&'static str>,
+    times: VecDeque<Instant>,
+}
+
+impl Status {
+    pub fn quantiles(&self) -> Option<[f64; 3]> {
+        let mut times = self.times.iter().copied();
+        let mut prev = times.next()?;
+        let mut gaps = Vec::with_capacity(self.times.len());
+        for time in times {
+            gaps.push(time.saturating_duration_since(prev).as_secs_f64() * 1000.);
+            prev = time;
+        }
+        if gaps.is_empty() {
+            return None;
+        }
+        gaps.sort_unstable_by(f64::total_cmp);
+        Some([50, 95, 99].map(|n| gaps[(gaps.len() * n).div_ceil(100) - 1]))
+    }
+}
+
+pub struct Pending {
+    input: VideoInput,
+    audio: Arc<WindowsAudio>,
+    status: Arc<Mutex<Status>>,
+}
+
+pub struct Player {
+    pub playback: Playback,
+    pub audio: Arc<WindowsAudio>,
+    pub status: Arc<Mutex<Status>>,
+}
+
+impl Pending {
+    pub fn prepare(
+        preference: Preference,
+        hevc: bool,
+        read_only: bool,
+        local_cursor: bool,
+        muted: bool,
+        volume: f32,
+    ) -> Result<(Self, VideoOptions), String> {
+        let codec = match preference {
+            Preference::Auto if hevc => VideoCodec::Hevc,
+            Preference::Hevc => VideoCodec::Hevc,
+            _ => VideoCodec::H264,
+        };
+        let input = VideoInput::default();
+        let status: Arc<Mutex<Status>> = Arc::default();
+        let audio = Arc::new(WindowsAudio::new(muted, volume).map_err(|e| e.to_string())?);
+        let output = audio.clone();
+        let events = status.clone();
+        let delivery = input.delivery(Arc::new(move |event| match event {
+            MediaEvent::Audio(frame) => {
+                output.submit(frame);
+            }
+            MediaEvent::Stats(stats) => events.lock().unwrap().network = Some(stats),
+            _ => (),
+        }));
+        let mut video = VideoOptions::new(codec, delivery);
+        video.auto_hevc_fallback = preference == Preference::Auto && hevc;
+        video.local_cursor = local_cursor && !read_only;
+        Ok((
+            Self {
+                input,
+                audio,
+                status,
+            },
+            video,
+        ))
+    }
+
+    pub fn start(
+        self,
+        ctx: &egui::Context,
+        control: SessionControl,
+        surface: VideoSurface,
+        wide: bool,
+    ) -> Result<Player, String> {
+        let ctx = ctx.clone();
+        let events = self.status.clone();
+        let output = self.audio.clone();
+        let observer = Arc::new(move |event| {
+            let mut state = events.lock().unwrap();
+            match event {
+                Notice::Waiting(reason) => state.waiting_for = Some(reason),
+                Notice::Presented(shown) => {
+                    state.waiting_for = None;
+                    let fresh = state
+                        .last
+                        .is_none_or(|last| last.stream.generation != shown.stream.generation);
+                    output.shown(shown.stream.generation, shown.stamp, shown.shown_at);
+                    if fresh {
+                        state.times.clear();
+                    }
+                    while state.times.len() >= 4096
+                        || state.times.front().is_some_and(|&t| {
+                            shown.shown_at.saturating_duration_since(t) > Duration::from_secs(10)
+                        })
+                    {
+                        state.times.pop_front();
+                    }
+                    state.times.push_back(shown.shown_at);
+                    state.last = Some(shown);
+                    state.failed = None;
+                    if !fresh {
+                        return;
+                    }
+                }
+                Notice::Failed { detail, .. } => {
+                    output.reset();
+                    state.failed = Some(detail);
+                    state.last = None;
+                }
+            }
+            drop(state);
+            // The D3D chain presents independently. Wake egui only for
+            // transitions, never once per decoded stripe or packet.
+            ctx.request_repaint();
+        });
+        let playback = self
+            .input
+            .start(control, surface, wide, observer)
+            .map_err(|e| e.to_string())?;
+        Ok(Player {
+            playback,
+            audio: self.audio,
+            status: self.status,
+        })
+    }
+}
+
+use macdesk_studio::native_video::Position;
+
+fn pixels(rect: egui::Rect, scale: f32) -> Option<[i32; 4]> {
+    if !rect.is_finite() || !rect.is_positive() {
+        return None;
+    }
+    let [l, t, r, b] =
+        [rect.left(), rect.top(), rect.right(), rect.bottom()].map(|n| (n * scale).round() as i32);
+    (r > l && b > t && (r - l) <= 32768 && (b - t) <= 32768).then_some([l, t, r - l, b - t])
+}
+
+pub fn position(screen: &crate::input::Screen, scale: f32) -> Option<Position> {
+    Some(Position {
+        image: pixels(screen.image, scale)?,
+        clip: pixels(screen.clip, scale)?,
+        exclusions: Vec::new(),
+        rounded_menu: None,
+    })
+}
+
+/// DirectComposition draws above the OpenGL surface. Exclude the exact popup
+/// areas on the same frame, including tooltips and the native text dialog.
+pub fn composite(
+    ctx: &egui::Context,
+    player: &Player,
+    mut view: Option<Position>,
+    extra: &[egui::Rect],
+) {
+    if ctx.input(|i| i.viewport().minimized == Some(true)) {
+        player.playback.position(None);
+        return;
+    }
+    if let Some(pos) = &mut view {
+        let scale = ctx.pixels_per_point();
+        let mut regions = ctx.memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|id| {
+                    matches!(
+                        id.order,
+                        egui::Order::Foreground | egui::Order::Middle | egui::Order::Tooltip
+                    )
+                })
+                .filter_map(|id| m.area_rect(id.id))
+                .collect::<Vec<_>>()
+        });
+        regions.extend_from_slice(extra);
+        let mut list = regions
+            .into_iter()
+            .filter_map(|r| pixels(r.expand(1.), scale))
+            .collect::<Vec<_>>();
+        list.sort_unstable();
+        list.dedup();
+        if list.len() > 8 {
+            view = None;
+        } else {
+            pos.exclusions = list;
+        }
+    }
+    player.playback.position(view);
+}

@@ -1,0 +1,606 @@
+//! Native implementation of the independent Studio process. The parent keeps
+//! owning saved credentials and cancel/ack handling, exactly as in the launcher.
+mod config;
+pub(crate) mod media;
+#[cfg(feature = "qa")]
+mod qa;
+mod ui;
+
+use crate::{
+    connection::{self, Task, Update},
+    i18n::{self, t},
+    licenses,
+    profiles::{self, Profile, VirtualResolution},
+    theme,
+    viewer::{Action, Mode, Viewer},
+    window,
+};
+use ard_core::{
+    AdvancedOptions, Event, RemoteDisplay, StudioEvent,
+    hp_control::{DisplayRequest, State},
+};
+use ard_links::{appearance, window_size::MachineKey};
+use config::{Config, Login};
+use eframe::egui::{self, Vec2, ViewportCommand, vec2};
+use macdesk_studio::{
+    keep_awake::{KeepAwake, Status as AwakeStatus},
+    native_video::{self, VideoSurface},
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{
+    io,
+    process::Command,
+    sync::mpsc::{self, Receiver},
+    time::{Duration, Instant},
+};
+
+const BAR: f32 = 38.;
+const MIN: Vec2 = vec2(440., 320.);
+
+struct Studio {
+    #[cfg(feature = "qa")]
+    qa: Option<qa::Probe>,
+    config: Config,
+    hwnd: isize,
+    icon: egui::TextureHandle,
+    task: Option<Task>,
+    pending: Option<media::Pending>,
+    session_profile: Option<Profile>,
+    viewer: Option<Viewer>,
+    surface: Option<VideoSurface>,
+    message: String,
+    connected: Option<Instant>,
+    retry_at: Option<Instant>,
+    failures: usize,
+    last_disconnect: Option<Instant>,
+    mode: Mode,
+    placement: window::Placement,
+    mini: Option<window::Snapshot>,
+    full: Option<window::Snapshot>,
+    last_request: Option<DisplayRequest>,
+    requested_at: Option<(DisplayRequest, Instant)>,
+    resizing: bool,
+    minimized: bool,
+    state: State,
+    monitors: Vec<RemoteDisplay>,
+    selected: Option<u32>,
+    awake: Option<KeepAwake>,
+    awake_status: Option<Receiver<AwakeStatus>>,
+    keep_active: bool,
+    muted: bool,
+    volume: f32,
+    local_cursor: bool,
+    licenses: Option<licenses::Page>,
+    show_password: bool,
+    probe: Option<Receiver<bool>>,
+    hevc: bool,
+    first_update: bool,
+    bar_pinned: bool,
+    _appearance: Option<appearance::Watch>,
+}
+
+pub fn run(args: impl Iterator<Item = String>) -> eframe::Result {
+    let config = Config::parse(args, io::stdin().lock()).map_err(|message| {
+        eframe::Error::AppCreation(Box::new(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            message,
+        )))
+    })?;
+    let path = profiles::path().ok();
+    i18n::load(path.as_deref());
+    if let Some(language) = config
+        .language
+        .as_deref()
+        .and_then(i18n::Language::from_tag)
+    {
+        i18n::apply(language);
+    }
+    let icon = std::sync::Arc::new(theme::icon());
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("PerchDesk")
+            .with_decorations(false)
+            .with_inner_size(vec2(1120., 746.))
+            .with_min_inner_size(MIN)
+            .with_drag_and_drop(true)
+            .with_icon(icon.clone()),
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        t("互 · 高级共享"),
+        options,
+        Box::new(move |cc| Ok(Box::new(Studio::new(cc, config, &icon)))),
+    )
+}
+
+/// The driver can fail inside its own DLL. Isolate capability detection
+/// from both the credentials process and the real decoder.
+fn probe(ctx: &egui::Context) -> Option<Receiver<bool>> {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe().ok()?;
+    let (send, receive) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::Builder::new()
+        .name("hu-video-capabilities".into())
+        .spawn(move || {
+            let ready = (|| -> io::Result<bool> {
+                let mut child = Command::new(exe)
+                    .arg("--hu-probe-hevc")
+                    .creation_flags(0x08000000)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()?;
+                let deadline = Instant::now() + Duration::from_secs(6);
+                loop {
+                    if let Some(status) = child.try_wait()? {
+                        return Ok(status.success());
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            })()
+            .unwrap_or(false);
+            let _ = send.send(ready);
+            ctx.request_repaint();
+        })
+        .ok()?;
+    Some(receive)
+}
+
+impl Studio {
+    fn new(cc: &eframe::CreationContext<'_>, config: Config, icon: &egui::IconData) -> Self {
+        let ctx = &cc.egui_ctx;
+        theme::install(ctx);
+        let hwnd = cc
+            .window_handle()
+            .ok()
+            .and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let appearance = profiles::path().ok().and_then(|p| {
+            let path = p.with_file_name(appearance::FILE);
+            if let Ok(pref) = appearance::load(&path) {
+                theme::set_appearance(ctx, pref);
+            }
+            let ctx = ctx.clone();
+            appearance::watch(path, move |a| theme::set_appearance(&ctx, a)).ok()
+        });
+        theme::set_taskbar_icon(hwnd);
+        window::set_resize_border(hwnd, true);
+        let mut placement = window::Placement::default();
+        let machine = config
+            .profile
+            .port
+            .parse()
+            .ok()
+            .and_then(|port| MachineKey::new(&config.profile.host, port));
+        let fixed = config.is_virtual()
+            && config.profile.virtual_resolution == VirtualResolution::FixedWindow;
+        placement.enter_original(
+            if fixed {
+                machine.map(|m| m.fixed())
+            } else {
+                machine
+            },
+            hwnd,
+            MIN,
+        );
+        let probe = if config.direct_gpu
+            && !config.profile.ssh
+            && config.profile.video_codec == profiles::VideoCodec::Auto
+        {
+            probe(ctx)
+        } else {
+            None
+        };
+        config.signal(&format!("WINDOW:{hwnd}"));
+        #[cfg(feature = "qa")]
+        let qa = qa::Probe::new(&config);
+        #[cfg(feature = "qa")]
+        let muted = qa.as_ref().is_some_and(|q| q.quiet);
+        #[cfg(not(feature = "qa"))]
+        let muted = false;
+        Self {
+            #[cfg(feature = "qa")]
+            qa,
+            config,
+            hwnd,
+            icon: ctx.load_texture(
+                "Hu Studio",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                ),
+                egui::TextureOptions::LINEAR,
+            ),
+            task: None,
+            pending: None,
+            session_profile: None,
+            viewer: None,
+            surface: None,
+            message: String::new(),
+            connected: None,
+            retry_at: None,
+            failures: 0,
+            last_disconnect: None,
+            mode: Mode::default(),
+            placement,
+            mini: None,
+            full: None,
+            last_request: None,
+            requested_at: None,
+            resizing: false,
+            minimized: false,
+            state: State::Idle,
+            monitors: vec![],
+            selected: None,
+            awake: None,
+            awake_status: None,
+            keep_active: false,
+            muted,
+            volume: 1.,
+            local_cursor: true,
+            licenses: None,
+            show_password: false,
+            probe,
+            hevc: false,
+            first_update: true,
+            bar_pinned: false,
+            _appearance: appearance,
+        }
+    }
+
+    fn content(&self, ctx: &egui::Context) -> Vec2 {
+        let size = ctx.content_rect().size();
+        vec2(
+            size.x,
+            (size.y - if self.mode.fullscreen { 0. } else { BAR }).max(1.),
+        )
+    }
+
+    fn start(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        self.retry_at = None;
+        if self.config.hp() && self.probe.is_some() {
+            self.config.autostart = true;
+            return Ok(());
+        }
+        self.show_password = false;
+        let mut plan = self.config.plan()?;
+        let req = self.config.request(ctx, self.content(ctx));
+        if self.config.is_virtual() && req.is_none() {
+            return Err(t("虚拟屏幕尺寸无效。").into());
+        }
+        let video = if self.config.hp() {
+            if self.surface.is_none() {
+                self.surface = Some(VideoSurface::new(self.hwnd)?);
+            }
+            let (pending, video) = media::Pending::prepare(
+                self.config.profile.video_codec,
+                self.hevc,
+                plan.profile.read_only,
+                self.local_cursor,
+                self.muted,
+                self.volume,
+            )?;
+            self.pending = Some(pending);
+            Some(video)
+        } else {
+            None
+        };
+        plan.advanced = Some(AdvancedOptions {
+            view_only: plan.profile.read_only,
+            prefer_main: false,
+            virtual_size: req.map(|r| (r.width, r.height, r.scale)),
+            video,
+        });
+        self.config.signal("LOGIN");
+        self.state = State::Idle;
+        self.session_profile = Some(plan.profile.clone());
+        self.last_request = req;
+        self.requested_at = None;
+        self.task = Some(connection::start(&plan, ctx).map_err(|e| e.to_string())?);
+        self.message = t("正在连接 Mac…").into();
+        Ok(())
+    }
+
+    fn detach(&mut self) {
+        self.awake.take();
+        self.awake_status = None;
+        self.keep_active = false;
+        if let Some(mut viewer) = self.viewer.take() {
+            viewer.stop();
+        }
+        self.pending = None;
+        self.task = None;
+        self.connected = None;
+        self.monitors.clear();
+        self.selected = None;
+        self.resizing = false;
+        self.retry_at = None;
+    }
+
+    fn end(&mut self, ctx: &egui::Context, message: String, established: bool, retryable: bool) {
+        let stable = self
+            .connected
+            .is_some_and(|start| start.elapsed() >= Duration::from_secs(60));
+        if stable {
+            self.failures = 0;
+        }
+        let looped = established
+            && self.failures > 0
+            && self
+                .last_disconnect
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        self.last_disconnect = Some(Instant::now());
+        self.detach();
+        self.message = message;
+        if self.config.profile.reconnect
+            && self.config.login == Login::Account
+            && retryable
+            && !looped
+            && self.failures < 10
+            && (established || self.failures > 0)
+        {
+            let delay = reconnect_delay(self.failures, self.config.is_virtual());
+            self.failures += 1;
+            self.retry_at = Some(Instant::now() + delay);
+            ctx.request_repaint_after(delay);
+        } else {
+            self.config.signal("MANUAL");
+        }
+        ctx.request_repaint();
+    }
+
+    fn session_event(&mut self, ctx: &egui::Context, event: Event) {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        match event {
+            Event::Studio(StudioEvent::Displays { displays, selected }) => {
+                self.monitors = displays;
+                self.selected = selected;
+            }
+            Event::Studio(StudioEvent::VideoState(state)) => self.state = state,
+            Event::Studio(StudioEvent::Resizing(active)) => self.resizing = active,
+            Event::Studio(
+                StudioEvent::VideoHeld | StudioEvent::VideoReady(_) | StudioEvent::Video(_),
+            ) => {
+                if let Some(player) = &viewer.player {
+                    player.playback.refresh();
+                }
+            }
+            event => viewer.event(ctx, event),
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(probe) = &self.probe
+            && let Ok(value) = probe.try_recv()
+        {
+            self.hevc = value;
+            self.probe = None;
+        }
+        if self.config.autostart && (!self.config.hp() || self.probe.is_none())
+            || self.retry_at.is_some_and(|at| Instant::now() >= at)
+        {
+            self.config.autostart = false;
+            if let Err(error) = self.start(ctx) {
+                self.end(ctx, error, false, false);
+            }
+        }
+        for count in 1..=connection::UPDATE_CAPACITY {
+            let Some(update) = self
+                .task
+                .as_ref()
+                .and_then(|task| task.updates.try_recv().ok())
+            else {
+                break;
+            };
+            if count == connection::UPDATE_CAPACITY {
+                ctx.request_repaint();
+            }
+            match update {
+                Update::Attempting(label) => {
+                    self.message = format!("{} {label}", t("正在连接 Mac…"))
+                }
+                Update::Connected(info, control) => {
+                    self.config.signal("AUTHENTICATED");
+                    self.connected = Some(Instant::now());
+                    self.message.clear();
+                    let mut viewer = Viewer::new(
+                        info,
+                        control,
+                        self.session_profile.clone().unwrap(),
+                        self.hwnd,
+                    );
+                    viewer.studio = true;
+                    if let Some(pending) = self.pending.take() {
+                        match pending.start(
+                            ctx,
+                            viewer.control.clone(),
+                            self.surface.clone().unwrap(),
+                            false,
+                        ) {
+                            Ok(player) => viewer.player = Some(player),
+                            Err(error) => {
+                                viewer.stop();
+                                self.end(ctx, error, false, false);
+                                return;
+                            }
+                        }
+                    }
+                    self.viewer = Some(viewer);
+                }
+                Update::Event(event) => self.session_event(ctx, event),
+                Update::Clipboard(reply) => {
+                    if let Some(v) = &mut self.viewer {
+                        v.receive_clipboard(ctx, reply)
+                    }
+                }
+                Update::Ended {
+                    reason,
+                    established,
+                    retryable,
+                } => {
+                    self.end(ctx, reason, established, retryable);
+                    return;
+                }
+            }
+        }
+        self.maintain(ctx);
+    }
+
+    fn maintain(&mut self, ctx: &egui::Context) {
+        let Some(viewer) = &self.viewer else { return };
+        let c = &viewer.control;
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if minimized != self.minimized {
+            self.minimized = minimized;
+            let _ = c.video_visible(!minimized);
+            if minimized && let Some(p) = &viewer.player {
+                p.audio.reset();
+            }
+        }
+        let allowed =
+            self.config.profile.keep_awake && !self.config.profile.ssh && c.can_keep_awake();
+        if !allowed {
+            self.awake.take();
+            self.keep_active = false;
+        } else if self.awake.is_none() {
+            let (send, rx) = mpsc::channel();
+            let ctx = ctx.clone();
+            let profile = &self.config.profile;
+            let username = self
+                .config
+                .awake_user
+                .as_deref()
+                .unwrap_or(&profile.username);
+            let password = (username == profile.username).then_some(self.config.password.as_str());
+            match KeepAwake::start(&profile.host, 22, username, password, move |status| {
+                let _ = send.send(status);
+                ctx.request_repaint();
+            }) {
+                Ok(lease) => {
+                    self.awake = Some(lease);
+                    self.awake_status = Some(rx);
+                }
+                Err(error) => {
+                    self.config.profile.keep_awake = false;
+                    self.message = error.to_string();
+                }
+            }
+        }
+        if let Some(rx) = &self.awake_status
+            && let Ok(status) = rx.try_recv()
+        {
+            self.keep_active = status == AwakeStatus::Active;
+            if let AwakeStatus::Failed(_) = status
+                && let Some(viewer) = &mut self.viewer
+            {
+                viewer.show_notice(ctx, t("未能保持 Mac 唤醒"));
+            }
+        }
+    }
+
+    fn resize(&mut self, ctx: &egui::Context) {
+        let Some(viewer) = &self.viewer else { return };
+        if self.mode.mini
+            || self.minimized
+            || self.resizing
+            || !viewer.has_frame()
+            || ctx.input(|i| i.pointer.any_down())
+        {
+            return;
+        }
+        let Some(req) = self.config.request(ctx, self.content(ctx)) else {
+            return;
+        };
+        if !req.changed_from(self.last_request, 2).unwrap_or(false) {
+            self.requested_at = None;
+            return;
+        }
+        let now = Instant::now();
+        let delay = Duration::from_millis(200);
+        if self.requested_at.is_none_or(|(r, _)| r != req) {
+            self.requested_at = Some((req, now + delay));
+            ctx.request_repaint_after(delay);
+            return;
+        }
+        let (_, at) = self.requested_at.unwrap();
+        if now < at {
+            ctx.request_repaint_after(at - now);
+            return;
+        }
+        if viewer
+            .control
+            .resize_virtual(req.width, req.height, req.scale)
+            .is_ok()
+        {
+            self.last_request = Some(req);
+        }
+        self.requested_at = None;
+    }
+}
+
+fn reconnect_delay(failures: usize, virtual_display: bool) -> Duration {
+    let ms = [500, 1000, 2000, 5000, 10000][failures.min(4)];
+    Duration::from_millis(if virtual_display { ms.max(6000) } else { ms })
+}
+
+#[test]
+fn virtual_retries_leave_time_for_window_server_to_retire_the_display() {
+    for i in 0..10 {
+        assert_eq!(
+            reconnect_delay(i, true).as_millis(),
+            if i < 4 { 6000 } else { 10000 }
+        );
+    }
+    assert_eq!(reconnect_delay(0, false), Duration::from_millis(500));
+}
+
+impl eframe::App for Studio {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if self.first_update {
+            self.first_update = false;
+            if !self.config.autostart {
+                self.config.signal("MANUAL");
+            }
+        }
+        self.placement
+            .observe(ctx, self.hwnd, self.mode.mini || self.mode.fullscreen, MIN);
+        self.poll(ctx);
+        self.resize(ctx);
+        self.ui(ctx);
+        #[cfg(feature = "qa")]
+        if let Some(mut qa) = self.qa.take() {
+            qa.tick(self, ctx);
+            self.qa = Some(qa);
+        }
+    }
+}
+
+impl Drop for Studio {
+    fn drop(&mut self) {
+        self.detach();
+        if let Some(surface) = self.surface.take() {
+            surface.revoke();
+        }
+        self.placement
+            .leave_original(self.hwnd, self.mode.mini || self.mode.fullscreen);
+    }
+}
+
+pub fn probe_hevc() -> ! {
+    let available =
+        std::thread::spawn(|| native_video::supported(ard_core::hp_control::VideoCodec::Hevc))
+            .join()
+            .unwrap_or(false);
+    std::process::exit(i32::from(!available))
+}

@@ -63,8 +63,12 @@ pub fn load(profile_path: Option<&Path>) {
     CURRENT.store(language as u8, Ordering::Relaxed);
 }
 
-pub fn select(profile_path: Option<&Path>, language: Language) -> io::Result<()> {
+pub(crate) fn apply(language: Language) {
     CURRENT.store(language as u8, Ordering::Relaxed);
+}
+
+pub fn select(profile_path: Option<&Path>, language: Language) -> io::Result<()> {
+    apply(language);
     let profile_path = profile_path.ok_or(io::ErrorKind::NotFound)?;
     crate::profiles::store(
         &profile_path.with_file_name("language.json"),

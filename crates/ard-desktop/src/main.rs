@@ -6,8 +6,10 @@ mod home;
 mod i18n;
 mod input;
 mod licenses;
+mod native_audio;
 mod profile_save;
 mod profiles;
+mod studio;
 mod studio_launch;
 use profile_save::PendingProfileSave;
 #[cfg(test)]
@@ -1405,8 +1407,19 @@ fn poll_background<T>(receiver: &Receiver<Result<T, String>>) -> Option<Result<T
 
 fn main() -> eframe::Result {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--studio") {
+    let first = args.next();
+    if first.as_deref() == Some("--hu-probe-hevc") {
+        studio::probe_hevc();
+    }
+    if first.as_deref() == Some("--native-studio") {
+        return studio::run(args);
+    }
+    if first.as_deref() == Some("--studio") {
+        #[cfg(feature = "legacy")]
         macdesk_studio::run_cli(args);
+        #[cfg(not(feature = "legacy"))]
+        return studio::run(args);
+        #[cfg(feature = "legacy")]
         return Ok(());
     }
     let initial_size = vec2(1000.0, 650.0);

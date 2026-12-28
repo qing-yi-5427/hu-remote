@@ -1,0 +1,139 @@
+//! Opt-in native tests. Only save UI pixels for a disconnected dummy form.
+use super::*;
+use serde_json::json;
+use std::path::PathBuf;
+
+pub(super) struct Probe {
+    root: PathBuf,
+    started: Instant,
+    duration: Duration,
+    shot: bool,
+    pub(super) quiet: bool,
+    first: Option<Duration>,
+    connected: Option<Duration>,
+    captured: bool,
+    samples: Vec<serde_json::Value>,
+    next: Instant,
+}
+
+impl Probe {
+    pub(super) fn new(config: &Config) -> Option<Self> {
+        let root = PathBuf::from(std::env::var_os("HU_QA_NATIVE_OUTPUT")?);
+        if !root.is_dir() {
+            return None;
+        }
+        let duration = std::env::var("HU_QA_NATIVE_SECONDS")
+            .ok()?
+            .parse::<u64>()
+            .ok()?;
+        let now = Instant::now();
+        let shot = config.profile.host == "qa.invalid"
+            && !config.autostart
+            && config.profile.username.is_empty()
+            && config.password.is_empty()
+            && config.requester.is_empty();
+        Some(Self {
+            root,
+            started: now,
+            duration: Duration::from_secs(duration.clamp(2, 86400)),
+            shot,
+            first: None,
+            quiet: true,
+            connected: None,
+            captured: false,
+            samples: vec![],
+            next: now,
+        })
+    }
+
+    pub(super) fn tick(&mut self, app: &Studio, ctx: &egui::Context) {
+        let elapsed = self.started.elapsed();
+        if self.shot
+            && !self.captured
+            && app.viewer.is_none()
+            && app.task.is_none()
+            && elapsed > Duration::from_millis(450)
+        {
+            let image = ctx.input(|i| {
+                i.raw.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(shot) = image {
+                let rgba = shot
+                    .pixels
+                    .iter()
+                    .flat_map(|p| p.to_srgba_unmultiplied())
+                    .collect::<Vec<_>>();
+                self.captured = image::save_buffer(
+                    self.root.join("form.png"),
+                    &rgba,
+                    shot.width() as u32,
+                    shot.height() as u32,
+                    image::ColorType::Rgba8,
+                )
+                .is_ok();
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::new("hu-qa")));
+            }
+        }
+        let now = Instant::now();
+        let done = elapsed >= self.duration;
+        if let Some(v) = app.viewer.as_ref() {
+            self.connected.get_or_insert(elapsed);
+            if v.has_frame() {
+                self.first.get_or_insert(elapsed);
+            }
+            if now >= self.next || done {
+                self.next = now + Duration::from_millis(1000);
+                let mut sample = json!({"t":elapsed.as_millis(),"state":format!("{:?}",app.state),
+                    "rfb":v.control.rfb_active(),"size":v.control.display_size(),"frame":v.has_frame(),
+                    "monitors":app.monitors.len(),"resizing":app.resizing,"minimized":app.minimized,
+                    "wire_bytes":v.control.stats().received_bytes,"updates":v.control.stats().decoded_updates});
+                if let Some(p) = v.player.as_ref() {
+                    let a = p.audio.stats();
+                    let s = p.status.lock().unwrap();
+                    sample["waiting"] = json!(s.waiting_for);
+                    sample["audio"] = json!({"received":a.received,"decoded":a.decoded,"silent":a.silent_samples,
+                        "underflows":a.underflows,"rejected":a.rejected,"queue_drops":a.queue_drops,
+                        "device":a.device_starts,"skew_us":a.av_skew_us,"errors":a.errors,
+                        "decode_errors":a.decode_errors,"concealed":a.concealed,"unavailable":a.unavailable,
+                        "queue":a.queued_samples,"reserve":a.reserve_samples,"dropped":a.dropped_samples});
+                    if let Some(n) = s.network.as_ref() {
+                        sample["network"] = json!({"packets":n.packets,"rejected":n.rejected,"malformed":n.malformed,
+                            "skipped":n.assembly.skipped,"bytes":n.bytes});
+                    }
+                    if let Some(last) = s.last {
+                        let video = last.stream.answer.video;
+                        sample["video"] = json!({"gen":last.stream.generation,"codec":format!("{:?}",last.stream.codec),
+                            "pixels":[video.width,video.height],"stripes":video.stripes,
+                            "submitted":last.queue.submitted,"decoded":last.queue.decoded,
+                            "late":last.queue.late,"superseded":last.queue.superseded,
+                            "commits":last.queue.commits,"quantiles_ms":s.quantiles()});
+                    }
+                    if let Some(e) = s.failed {
+                        sample["failure"] = json!(e);
+                    }
+                }
+                self.samples.push(sample);
+            }
+        }
+        if done {
+            let result = json!({"ui_capture":self.captured,"elapsed_ms":elapsed.as_millis(),
+                "connected_ms":self.connected.map(|t|t.as_millis()),"first_ready_ms":self.first.map(|t|t.as_millis()),
+                "ended":app.viewer.is_none(),"retries":app.failures,
+                "samples":self.samples});
+            let _ = std::fs::write(
+                self.root.join("window.json"),
+                serde_json::to_vec_pretty(&result).unwrap(),
+            );
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        ctx.request_repaint_after(if self.first.is_none() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(500)
+        });
+    }
+}
