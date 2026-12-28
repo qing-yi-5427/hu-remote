@@ -11,6 +11,9 @@ use std::sync::{
 pub struct AdvancedOptions {
     /// An initially view-only connection cannot be promoted by remote traffic.
     pub view_only: bool,
+    /// A controller who locally disabled input reconnects as a viewer from
+    /// the first wire record. Only local UI can resume permitted control.
+    pub resume_as_viewer: bool,
     pub prefer_main: bool,
     /// Width and height in Mac points, followed by backing scale (1 or 2).
     pub virtual_size: Option<(u32, u32, u8)>,
@@ -82,7 +85,7 @@ impl AdvancedState {
             bitmap,
             observe_only,
             display,
-            view_only: AtomicBool::new(observe_only),
+            view_only: AtomicBool::new(observe_only || options.resume_as_viewer),
             selection: Mutex::new(selection),
             current: AtomicU32::new(u32::MAX),
             virtual_size: options.virtual_size,

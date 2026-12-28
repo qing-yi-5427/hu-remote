@@ -1283,12 +1283,17 @@ mod tests {
     }
 
     fn advanced_rfb(view_only: bool) -> (MemoryRfb, SessionControl) {
+        resume_rfb(view_only, false)
+    }
+
+    fn resume_rfb(view_only: bool, resume_as_viewer: bool) -> (MemoryRfb, SessionControl) {
         let mut rfb = MemoryRfb::new();
         let mut bitmap = [0u8; 16];
         bitmap[2] = 1;
         Arc::get_mut(&mut rfb.shared).unwrap().advanced = AdvancedState::new(
             Some(AdvancedOptions {
                 view_only,
+                resume_as_viewer,
                 ..Default::default()
             }),
             DisplayMode::Shared,
@@ -1303,6 +1308,23 @@ mod tests {
             _lifetime: Arc::new(ControlLifetime(Arc::downgrade(&rfb.shared))),
         };
         (rfb, control)
+    }
+
+    #[test]
+    fn reconnect_as_viewer_never_requests_a_transient_control_grant() {
+        for (locked, paused) in [(true, true), (false, true), (true, false), (false, false)] {
+            let (rfb, control) = resume_rfb(locked, paused);
+            setup(&rfb.shared, &rfb.outbound, 2, 1, FrameQuality::FullColor).unwrap();
+            let may_send = !(locked || paused);
+            assert_eq!(
+                &rfb.outbound.lock().unwrap().inner[66..70],
+                &[10, 0, 0, u8::from(may_send)]
+            );
+            assert_eq!(control.accepts_input(), may_send);
+            assert_eq!(control.request_clipboard().is_ok(), may_send);
+            assert_eq!(control.set_view_only(false).is_ok(), !locked);
+            assert_eq!(control.accepts_input(), !locked);
+        }
     }
 
     #[test]

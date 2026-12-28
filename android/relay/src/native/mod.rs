@@ -220,14 +220,12 @@ impl Route {
             },
             AdvancedOptions {
                 view_only: options.read_only || options.auth == "observe",
+                resume_as_viewer: options.observing,
                 prefer_main: false,
                 virtual_size: options.virtual_size,
                 video,
             },
         )?;
-        if options.observing && !options.read_only {
-            session.control.set_view_only(true)?;
-        }
         Ok((session, reduced.get()))
     }
 }

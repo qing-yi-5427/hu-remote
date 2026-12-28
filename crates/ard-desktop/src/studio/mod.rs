@@ -77,6 +77,7 @@ struct Studio {
     muted: bool,
     volume: f32,
     local_cursor: bool,
+    paused_control: bool,
     licenses: Option<licenses::Page>,
     show_password: bool,
     probe: Option<Receiver<bool>>,
@@ -243,6 +244,7 @@ impl Studio {
             muted,
             volume: 1.,
             local_cursor: true,
+            paused_control: false,
             licenses: None,
             show_password: false,
             probe,
@@ -307,6 +309,7 @@ impl Studio {
         };
         plan.advanced = Some(AdvancedOptions {
             view_only: plan.profile.read_only,
+            resume_as_viewer: self.paused_control,
             prefer_main: false,
             virtual_size: req.map(|r| (r.width, r.height, r.scale)),
             video,
@@ -342,6 +345,13 @@ impl Studio {
         }
         debug_assert!(self.viewer.is_none() || self.pending.is_none());
         if let Some(mut viewer) = self.viewer.take() {
+            // The immutable permission came from login. Keep a controller's
+            // local choice distinct across loss and reconnect.
+            if self.session_profile.as_ref().is_some_and(|p| !p.read_only) {
+                self.paused_control = viewer.profile.read_only;
+                self.config.profile.reverse_scroll = viewer.profile.reverse_scroll;
+                self.config.profile.clipboard = viewer.profile.clipboard;
+            }
             self.retiring = viewer.stop();
         } else if let Some(pending) = self.pending.take() {
             self.retiring = Some(pending.retire());
@@ -472,6 +482,7 @@ impl Studio {
                         viewer.profile.read_only,
                         !self.config.password.is_empty(),
                     );
+                    viewer.profile.read_only |= self.paused_control;
                     viewer.password_enabled =
                         self.config.login == Login::Account && !self.config.password.is_empty();
                     viewer
