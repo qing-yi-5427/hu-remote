@@ -129,3 +129,6 @@ pub use display::{
     parse_display_request, virtual_display_message, virtual_displays_message,
 };
 pub use display::{DisplayView, NativeVideoFit};
+
+mod route;
+pub use route::{GateAction, VirtualGate};
