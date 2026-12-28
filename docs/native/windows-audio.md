@@ -24,7 +24,7 @@ python tools/build_native_audio.py --output target/release --make-package C:\cac
 
 ## 接线与时钟
 
-`WindowsAudio::new(muted, volume)` 为每个会话创建独立工作线程。收到第一帧才加载解码器并打开默认渲染设备。回调 submit 只交付帧，不等待设备。队列容量 25 帧，超限丢弃最旧待处理帧并计数。断线 reset 或收到更新的代次会清空旧输入、重建解码器及 PCM 储备，停止并重置旧端点。设备丢失后下一次音频输入触发重试，最短间隔 500 ms。空闲 2 秒释放设备。会话最终退出时显式调用幂等的 `shutdown()`。即使回调仍持有引用，后续输入也会被拒绝，设备与诊断线程开始收尾。故障驱动拖延超过 150 ms 时记录超时并允许窗口退出。
+`WindowsAudio::new(muted, volume)` 为每个会话创建独立工作线程。正常构建收到第一帧才加载解码器并打开默认渲染设备。回调 submit 只交付帧，不等待设备。队列容量 25 帧，超限丢弃最旧待处理帧并计数。断线 reset 或收到更新的代次会清空旧输入、重建解码器及 PCM 储备，停止并重置旧端点。设备丢失后下一次音频输入触发重试，最短间隔 500 ms。空闲 2 秒释放设备。会话最终退出时显式调用幂等的 `shutdown()`。即使回调仍持有引用，后续输入也会被拒绝，设备与诊断线程开始收尾。故障驱动拖延超过 150 ms 时记录超时并允许窗口退出。
 
 硬件输出使用 [WASAPI 共享模式事件驱动](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)，48 kHz 立体声浮点，端点按需转换。音量只影响应用内 PCM。静音仍按播放速率消费数据，并提交 SILENT。实际显示后传入 `shown(generation, stamp, shown_at)`。[IAudioClock](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition) 到达对应样本后才估计声画时间差，正值表示视频更晚。缺任一路真实 SR 时不显示同步估计，硬件队列时间不能代替扬声器和屏幕的物理测量。
 
@@ -34,15 +34,53 @@ python tools/build_native_audio.py --output target/release --make-package C:\cac
 
 本机一次静音测试的端点缓冲为 1056 对样本。已交付两组各 480 对静音后，第一对媒体样本序号为 2016。旧算法以位置 490 加当前缓冲 576 得到 1066，相差 950 对或约 19.8 ms。不同启动相位和设备的差值会变化。旧公式的偏差不能用固定常量修正。这个估计是音频设备时钟与视频提交时钟的差值，声画物理延迟仍需同源标记与独立采集设备验证。
 
+### 起播与欠载
+
+同一代已认证音频中，只有序号连续、RTP 时钟步长为 480、间隔不超过 250 ms 的包才参与传输延迟变化统计。按 100 包分窗以限制振荡器漂移。原有起播档位为 60、80、100 ms，存储上限为 250 ms。6 个连续 AAC 单元的首末到达时刻相差约 50 ms，因此累计变化不超过 50 ms 的链路沿用 60 ms，超过 50 ms 选 80 ms，超过 70 ms 选 100 ms。只有起播前及欠载后重建储备时可以上调。播放期间保持原采样率、样本顺序及帧数。新一代重置。没有提前观察到抖动时不能预知首次突发停顿。
+
 ### 可重放的计时记录
 
-仅 QA 构建可在已有私有桌面测试进程的环境中设置 `HU_QA_AUDIO_TIMING=1` 和已有本地目录 `HU_QA_NATIVE_OUTPUT`。启动时只新建 `audio-0.csv` 至 `audio-7.csv` 内的空闲文件。每个工作线程最多记录 16,384 个事件，诊断写盘线程每 32 个事件异步写一次。若磁盘停滞则保留完整前缀，音频回调不会等待写盘。A 记录已获准的音频输入，V 记录窗口已提交画面的时刻，R 记录设备读取。统计中没有媒体内容、绝对 NTP、地址、RTP 时间戳或账户信息。门开启前仅在认证通过的同一代 RTP 上累计到包间隔与传输时间变化范围，不向解码器交付内容。
+仅 QA 构建可在已有私有桌面测试进程的环境中设置 `HU_QA_AUDIO_TIMING=1` 和已有本地目录 `HU_QA_NATIVE_OUTPUT`。启动时只新建 `audio-0.csv` 至 `audio-7.csv` 内的空闲文件，并在退出时另写同编号的 `control-N.csv`。每个工作线程最多记录 16,384 个事件，诊断写盘线程每 32 个事件异步写一次。若磁盘停滞则保留完整前缀，音频回调不会等待写盘。A 记录已获准的音频输入，V 记录窗口已提交画面的时刻，R 记录设备读取。统计中没有媒体内容、绝对 NTP、地址、RTP 时间戳或账户信息。门开启前仅在认证通过的同一代 RTP 上累计到包间隔与传输时间变化范围，不向解码器交付内容。
 
 ```powershell
-python -B qa/native/audio/timing.py --legacy path/to/audio-0.csv
+python -B qa/native/audio/timing.py --legacy path/to/baseline/audio-0.csv
+python -B qa/native/audio/timing.py --adaptive path/to/candidate/audio-0.csv
+python -B qa/native/audio/jitter.py --blocks 0 72 110 --gates 0 250 500
+python -B -m unittest discover -s qa/native/audio -v
 ```
 
 `--legacy` 逐次要求旧 60 ms 起播、欠载加 20 ms 到 100 ms 的模型与日志中的已提交样本、队列余量和欠载次数完全一致。60、80、100 ms 的重放只改变初始档位，使用同一批到包和设备读取时序。它无法代替物理声卡和网络测试。若仅有 CSV 表头，说明该实例未记录到音频，不能作为通过样本。
+
+`--adaptive` 逐次核对当前接收队列和成功提交量，使用实际每次读取的样本数。D 表示在到包时补写，T 表示定时器到期补写。脚本另用上次写入后的余量减去本次写入前的余量，推算混音器实际取走的样本数，重建立即补满的反事实对照。发生空缓冲时无法还原未被设备取走的全部数据，需将 `zero_padding_events`、`underflows`、队列丢弃、异常和第一笔有效数据到达播放头的时间一并检查。不能仅看软件欠载数。
+
+`control-N.csv` 使用握手期间已有连接的 [SIO_TCP_INFO](https://learn.microsoft.com/en-us/windows/win32/winsock/sio-tcp-info) 和 [TCP_INFO_v0](https://learn.microsoft.com/en-us/windows/win32/api/mstcpip/ns-mstcpip-tcp_info_v0) 查询至多 64 次当前 RTT 估算和最小值。没有额外发包，重复的估算不代表多个独立 RTT。实机多次握手峰值在 3.5–4.3 ms，同一连接仍发生 70 ms 以上音频到达间隔，故不依据这些估算或网卡类型自动加时。
+
+### Windows 音频 QA 开关
+
+下列环境变量仅在受控 QA 进程中设为 `1`。各项默认关闭。命令可以与下面的静音脚本组合。
+
+- `HU_QA_AUDIO_DEFER` 只在 [设备周期](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getdeviceperiod) 为 10 ms、余量超过一个完整周期且实际多次观察到相同周期时生效。若正在播放的 PCM 暂时不够填满空闲区域，则等数据到达时立即补写，或由本地高精度定时器在最早观测相位后的 16.5 ms 唤醒。下一次混音已取走一周期时仍须有正余量。超时、余量异常、计时器不可用或节奏不稳定时走原有读取与欠载处理。记录实际等待上界、超时、余量见底和距预期第二次混音不足 1 ms 的事件。定时目标不保证等同操作系统实际唤醒时间。
+- `HU_QA_AUDIO_MMCSS` 只在活跃音频工作线程使用 Windows [Audio 调度类别](https://learn.microsoft.com/en-us/windows/win32/api/avrt/nf-avrt-avsetmmthreadcharacteristicsw)，停用端点后由[同一线程注销](https://learn.microsoft.com/en-us/windows/win32/api/avrt/nf-avrt-avrevertmmthreadcharacteristics)。注册失败保持原调度。
+- `HU_QA_AUDIO_PREPARE` 在连接准备时保留本地 DLL 和未初始化的 COM 对象。未取得授权前不构造解码器、不初始化或启动音频流。第一次获准输入仍按当时的默认设备重新选择。记录准备、解码器初始化、设备激活、共享流初始化及启动各阶段耗时。
+
+### 2026-12-28 局域网与本机观测
+
+本机静音测试把 28 个单元分两批，第一批 14 个消耗完后再延迟一个设备周期补写第二批 14 个，再持续停发。全部 13,440 对样本按顺序提交。真实端点触发两次等待，第一次补写成功，第二次按期记录欠载。独立目录 DLL 加载检查和 11 项音频测试通过。该测试不涉及远端时钟。
+
+随后列出的八次 4K 实机记录使用第一版 QA 补写策略，尚未启用线程调度与预准备。每轮约 20 秒。时间取自已授权首包到播放头的推算值，声画差为有效 RTCP 关联样本的中位数。各轮网络和冷启动时延不同，不能比较均值后直接判定优劣。
+
+| 批次 | 编码 | 起播档 ms | 首包到播放头 ms | 音画差 ms | 即时填满模型欠载 | 实测软件欠载 | 补写成功 | 空端点 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 39 | HEVC | 60 | 87.2 | −93.9 | 1 | 1 | 关闭 | 0 |
+| 40 | H.264 | 60 | 88.3 | −56.4 | 1 | 1 | 关闭 | 0 |
+| 41 | HEVC | 80 | 49.6 | −103.7 | 0 | 0 | 0 | 1 |
+| 42 | H.264 | 60 | 90.1 | −57.5 | 1 | 1 | 3 | 0 |
+| 43 | HEVC | 60 | 89.5 | −76.9 | 1 | 0 | 37 | 0 |
+| 44 | H.264 | 80 | 152.8 | −100.6 | 0 | 0 | 0 | 0 |
+| 45 | HEVC | 60 | 174.1 | −160.9 | 0 | 0 | 关闭 | 0 |
+| 46 | H.264 | 80 | 155.3 | −102.8 | 0 | 0 | 关闭 | 0 |
+
+第 40 轮开头约 2 秒和本机构造的 GPU 回读用例重合，排除出性能基线。第 41 轮起始多个包集中到达，累计音频量很快达到 80 ms。设备随后一次回调间隔达到 33.355 ms，空缓冲会影响其后播放头估计，不能计作连续性通过。第 42 轮三次补写后仍有一次欠载。第 43 轮 37 次全部补写成功，最长等待 12.874 ms。第 45 轮首包处理积压约 127 ms，仍需按阶段计时复查。尝试在队列未达到储备时设定固定起播时限，在 92 ms 以上的模拟停顿中引入额外欠载，已排除此方案。未把模拟结果视作实机通过。
 
 ## 复测与边界
 
