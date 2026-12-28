@@ -547,13 +547,16 @@ unsafe extern "system" fn observer(
 pub(super) struct SpecialKeys {
     pub capture: Capture,
     pub composing: bool,
+    // Studio counts a locally consumed Caps Lock as held for clipboard
+    // eligibility, but never owes a Caps keyup to the remote host.
+    consumed_caps: bool,
     held: BTreeSet<u32>,
     keypad: BTreeMap<Key, u32>,
 }
 
 impl SpecialKeys {
     pub fn is_empty(&self) -> bool {
-        self.held.is_empty() && self.keypad.is_empty()
+        !self.consumed_caps && self.held.is_empty() && self.keypad.is_empty()
     }
     pub fn press_keypad(&mut self, identity: Key, symbol: u32) -> u32 {
         let mapped = keypad_symbol(symbol).unwrap_or(symbol);
@@ -566,12 +569,14 @@ impl SpecialKeys {
             .or_else(|| (slot == Key::Num5 && self.held.remove(&0xff9d)).then_some(0xff9d))
     }
     pub fn forget_unsent(&mut self) {
+        self.consumed_caps = false;
         self.keypad.clear();
         self.held.clear();
     }
     /// The IME may consume the physical keyup. Keep observing this HWND
     /// so the next shortcut after composition still has left/right identity.
     pub fn release_held(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
+        self.consumed_caps = false;
         for symbol in std::mem::take(&mut self.keypad).into_values() {
             send(Output::Key(symbol, false));
         }
@@ -633,10 +638,13 @@ impl RemoteInput {
                         if solo && self.pressed.is_empty() && s.keys.is_empty() {
                             studio::send_chord(&[CONTROL, 32], send);
                         }
+                        s.keys.consumed_caps = true;
                     } else {
                         s.keys.held.insert(symbol);
                         send(Output::Key(symbol, true));
                     }
+                } else if symbol == CAPS && s.keys.consumed_caps {
+                    s.keys.consumed_caps = false;
                 } else if s.keys.held.remove(&symbol) {
                     send(Output::Key(symbol, false));
                 } else if symbol == 0xff9d

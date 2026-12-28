@@ -991,6 +991,63 @@ fn js_v035() {
                 r[5],
                 "{line}"
             ),
+            "clipChord" => {
+                let mut h = Harness::default();
+                h.options.sync_clipboard = true;
+                h.state().config.caps_lock_passthrough = r[1].as_bool().unwrap();
+                let state = r[2].as_str().unwrap();
+                let right = r[3].as_bool().unwrap();
+                let label = r[4].as_str().unwrap();
+                let letter = Key::from_name(label).unwrap();
+                let vk = u16::from(label.as_bytes()[0]);
+                let capture = &mut h.state().keys.capture;
+                capture.simulate(17, true, right, false, 0);
+                if state != "absent" {
+                    capture.simulate(20, true, false, false, 1);
+                }
+                if state == "released" {
+                    capture.simulate(20, false, false, false, 2);
+                }
+                capture.simulate(vk, true, false, false, 3);
+                capture.simulate(vk, false, false, false, 4);
+                if state == "held" {
+                    capture.simulate(20, false, false, false, 5);
+                }
+                capture.simulate(17, false, right, false, 6);
+                let mut shortcuts = clipboard_keys::Frame::default();
+                shortcuts.push(letter, Modifiers::CTRL);
+                let folded = match letter {
+                    Key::C => Event::Copy,
+                    Key::X => Event::Cut,
+                    _ => Event::Paste(String::new()),
+                };
+                let mut forwarded = Vec::new();
+                let mut requests = Vec::new();
+                h.input.process_events(
+                    (&[folded, key(letter, false)], (Modifiers::NONE, None)),
+                    shortcuts,
+                    &h.screen,
+                    &h.options,
+                    &mut |event| {
+                        if let Output::Key(sym, down) = event
+                            && sym == u32::from(vk + 32)
+                        {
+                            forwarded.push(down);
+                        }
+                        true
+                    },
+                    &mut |action| {
+                        requests.push(match action {
+                            ClipboardAction::BeforePaste(_) => "read",
+                            ClipboardAction::AfterCopy => "copy",
+                        });
+                        true
+                    },
+                );
+                assert_eq!(json!(requests), r[5], "{line}");
+                assert_eq!(json!(forwarded), r[6], "{line}");
+                assert!(h.input.pressed.is_empty() && h.state().keys.is_empty());
+            }
             "location" => {
                 let mut h = Harness::default();
                 let vk = r[1].as_u64().unwrap() as u16;
@@ -1137,6 +1194,7 @@ fn js_v035() {
     assert!(counts["frame"] >= 90 && counts["wheel"] >= 768 && counts["native"] == 84);
     assert_eq!(counts["paste"], 16);
     assert_eq!(counts["location"], 64);
+    assert_eq!(counts["clipChord"], 36);
     println!("v0.3.5 input differential: {counts:?}");
 }
 

@@ -93,6 +93,44 @@ for(const layout of ['cmo','com','mco','moc','ocm','omc'])for(const pass of [fal
     window.dispatchEvent(new Event('pagehide'));
 }
 
+// A remapped Caps Lock is still held in the original Studio handler.
+// It must suppress automatic clipboard operations for this chord.
+for (const pass of [false,true]) for (const state of ['absent','held','released'])
+for (const right of [false,true]) for (const letter of ['C','X','V']) {
+    const requests=[], forwarded=[];
+    globalThis.window=Object.assign(new EventTarget(),{
+        macdeskSettings:{capsLockPassthrough:pass},
+        ipc:{postMessage(raw){
+            const m=JSON.parse(raw.slice('text-clipboard:'.length));
+            if(m.kind==='copy'||m.kind==='read')requests.push(m.kind);
+            if(m.kind==='read')queueMicrotask(()=>window.perchDeskClipboardResult({id:m.id,remote:true}));
+        }},
+    });
+    const code='Key'+letter;
+    const rfb=Object.assign(new EventTarget(),{
+        _rfbAppleARD:true,_ardEncryptionEnabled:true,_rfbConnectionState:'connected',
+        _asyncClipboard:{},_keyboard:{onkeyevent(sym,name,down){
+            if(name===code)forwarded.push(down);
+        }},sendKey(){},requestRemoteClipboard(){},
+    });
+    const clip=installStudioText({current:()=>rfb,sync:()=>true,modifierLayout:'mco',notify(){}});
+    clip.attach(rfb);
+    const key=rfb._keyboard.onkeyevent;
+    const ctrl=down=>key(right?0xffe4:0xffe3,right?'ControlRight':'ControlLeft',down);
+    ctrl(true);
+    if(state!=='absent')key(0xffe5,'CapsLock',true);
+    if(state==='released')key(0xffe5,'CapsLock',false);
+    key(letter.toLowerCase().charCodeAt(0),code,true);
+    key(letter.toLowerCase().charCodeAt(0),code,false);
+    if(state==='held')key(0xffe5,'CapsLock',false);
+    ctrl(false);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(forwarded,[true,false]);
+    assert.deepEqual(requests,state==='held'?[]:[letter==='V'?'read':'copy']);
+    row('clipChord',pass,state,right,letter,requests,forwarded);
+    window.dispatchEvent(new Event('pagehide'));
+}
+
 // Defer the OS reply until the entire keyboard burst has arrived. Exercise
 // the real v0.3.5 JS serialization and PNG sender with an in-memory response.
 const originalFetch=globalThis.fetch;
