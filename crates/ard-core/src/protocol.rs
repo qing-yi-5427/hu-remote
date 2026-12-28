@@ -158,6 +158,12 @@ pub(crate) enum Input {
         caller_requests: bool,
     },
     RequestClipboard,
+    RequestImage,
+    TimeoutImage,
+    ClipboardImage(Zeroizing<Vec<u8>>),
+    FileChunk(u32, Vec<u8>, Option<Box<StudioEvent>>),
+    CancelTransfer(u32),
+    TimeoutTransfer(u32, &'static str),
     Refresh,
 }
 
@@ -353,10 +359,56 @@ impl Input {
                     send(writer, &data)?;
                 }
             }
-            Self::RequestClipboard => send(
-                writer,
-                &clipboard_request(shared.clipboard_id.load(Ordering::Acquire)),
-            )?,
+            Self::RequestClipboard | Self::RequestImage => {
+                if shared.advanced.enabled {
+                    shared
+                        .advanced
+                        .reads
+                        .lock()
+                        .unwrap()
+                        .push(matches!(self, Self::RequestImage))?;
+                }
+                send(
+                    writer,
+                    &clipboard_request(shared.clipboard_id.load(Ordering::Acquire)),
+                )?;
+            }
+            Self::TimeoutImage => {
+                if shared.advanced.reads.lock().unwrap().expire() {
+                    shared.send_event(Event::ClipboardUnavailable);
+                }
+            }
+            Self::ClipboardImage(mut data) => {
+                data[4..8]
+                    .copy_from_slice(&shared.clipboard_id.load(Ordering::Acquire).to_be_bytes());
+                send(writer, &data)?;
+            }
+            Self::FileChunk(id, bytes, progress) => {
+                let job = shared.advanced.transfer.lock().unwrap();
+                if job.as_ref().is_some_and(|job| job.id == id) {
+                    send(writer, &bytes)?;
+                    drop(job);
+                    if let Some(progress) = progress {
+                        shared.send_event(Event::Studio(*progress));
+                    }
+                }
+            }
+            Self::CancelTransfer(id) | Self::TimeoutTransfer(id, _) => {
+                let mut active = shared.advanced.transfer.lock().unwrap();
+                if let Some(job) = active.as_ref()
+                    && job.id == id
+                {
+                    let message = job.cancel();
+                    *active = None;
+                    drop(active);
+                    send(writer, &message)?;
+                    let reason = match self {
+                        Self::TimeoutTransfer(_, reason) => reason,
+                        _ => "传输已取消。",
+                    };
+                    shared.send_event(Event::Studio(StudioEvent::TransferError(reason.to_owned())));
+                }
+            }
             Self::ClipboardSync {
                 enabled,
                 caller_requests,
@@ -523,6 +575,43 @@ impl Protocol {
             4 | 7 if shared.native => (),
             0x14 if shared.native => self.state_change(reader, writer, shared)?,
             0x1f if shared.native => self.receive_clipboard(reader, shared)?,
+            0x22 if shared.native && shared.advanced.enabled && reader.tunnel.is_some() => {
+                reader.skip(1)?;
+                let len = reader.u32()? as usize;
+                if !(8..=MAX_TEXT).contains(&len) {
+                    return Err(invalid("Mac 文件传输消息超过允许的大小。").into());
+                }
+                let mut active = shared.advanced.transfer.lock().unwrap();
+                if active.is_none() {
+                    drop(active);
+                    reader.skip(len)?;
+                    return Ok(());
+                }
+                drop(active);
+                let data = reader.read_bytes(len, MAX_TEXT)?;
+                active = shared.advanced.transfer.lock().unwrap();
+                if let Some(job) = active.as_mut() {
+                    let (event, cancel) = match job.receive(&data) {
+                        Ok(None) => return Ok(()),
+                        Ok(Some(progress @ StudioEvent::TransferProgress { .. })) => {
+                            drop(active);
+                            shared.send_event(Event::Studio(progress));
+                            return Ok(());
+                        }
+                        Ok(Some(done)) => (done, None),
+                        Err(reason) => (
+                            StudioEvent::TransferError(reason.to_owned()),
+                            Some(job.cancel()),
+                        ),
+                    };
+                    *active = None;
+                    drop(active);
+                    if let Some(cancel) = cancel {
+                        send(writer, &cancel)?;
+                    }
+                    shared.send_event(Event::Studio(event));
+                }
+            }
             0x1e | 0x20 | 0x22 if shared.native => skip_transfer(reader, kind)?,
             0x51 if shared.native => {
                 self.display_info2(reader, 0, 0, shared)?;
@@ -745,33 +834,56 @@ impl Protocol {
         if reader.tunnel.is_none() {
             return reader.skip(size);
         }
+        let advanced = shared.advanced.enabled;
+        let image = if advanced {
+            let Some(image) = shared.advanced.reads.lock().unwrap().reply() else {
+                return reader.skip(size);
+            };
+            if shared.advanced.writable().is_err() {
+                return reader.skip(size);
+            }
+            image
+        } else {
+            false
+        };
+        let (plain_limit, packed_limit) = if advanced {
+            (crate::exchange::MAX_PLAIN, crate::exchange::MAX_PACKED)
+        } else {
+            (MAX_PASTEBOARD, MAX_PASTEBOARD)
+        };
         // Screen updates follow the compressed bytes on the same stream.
         // Drain only that payload, through the authenticated reader, without
         // allocating or inflating an oversized pasteboard. Read errors are
         // still fatal because we cannot find the next message after one.
-        let reply = if plain > MAX_PASTEBOARD || size > MAX_PASTEBOARD {
+        let reply = if plain > plain_limit || size > packed_limit {
             reader.skip(size)?;
             Event::ClipboardTooLarge
         } else if size == 0 {
             Event::ClipboardUnavailable
         } else {
-            let payload = Zeroizing::new(reader.read_bytes(size, MAX_PASTEBOARD)?);
+            let payload = Zeroizing::new(reader.read_bytes(size, packed_limit)?);
             let mut inflater = Inflate::new();
             let decoded = inflater.expand(&payload, plain).is_ok();
             let output = Zeroizing::new(inflater.into_output());
             // The payload is fully consumed. A bad pasteboard cannot affect
             // the independent framebuffer decoder or the next message.
-            if decoded
-                && output.len() == plain
-                && let Ok(Some(text)) = parse_pasteboard(&output)
-            {
-                Event::Clipboard(text)
+            if !decoded || output.len() != plain {
+                Event::ClipboardUnavailable
+            } else if !image && let Ok(Some(text)) = parse_pasteboard(&output) {
+                if text.len() > MAX_TEXT && advanced {
+                    Event::ClipboardTooLarge
+                } else {
+                    Event::Clipboard(text)
+                }
+            } else if advanced && let Ok(Some(image)) = crate::exchange::find_image(&output) {
+                Event::Studio(image)
             } else {
                 Event::ClipboardUnavailable
             }
         };
         shared.clipboard_id.store(id, Ordering::Release);
-        if matches!(reply, Event::Clipboard(_))
+        if advanced
+            || matches!(reply, Event::Clipboard(_))
             || shared.clipboard_caller_requests.load(Ordering::Acquire)
         {
             shared.send_event(reply);

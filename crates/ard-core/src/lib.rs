@@ -5,6 +5,7 @@ mod display;
 mod gestures;
 pub use display::RemoteDisplay;
 mod events;
+mod exchange;
 mod frame;
 pub mod hp_control;
 pub mod hp_media;

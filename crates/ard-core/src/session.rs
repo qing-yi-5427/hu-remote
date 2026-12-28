@@ -245,6 +245,52 @@ impl SessionControl {
         self.shared.queue(Input::ViewOnly(enabled))
     }
 
+    pub fn clipboard_image(&self, data: Vec<u8>) -> Result<(), Error> {
+        self.shared.require_exchange()?;
+        let bytes = crate::exchange::image_message(&data)?;
+        self.shared.queue(Input::ClipboardImage(bytes))
+    }
+
+    pub fn request_image(&self) -> Result<(), Error> {
+        self.shared.require_exchange()?;
+        self.shared.queue(Input::RequestImage)
+    }
+
+    pub fn upload_file(
+        &self,
+        name: String,
+        folder: String,
+        data: Vec<u8>,
+        modified_seconds: u64,
+    ) -> Result<(), Error> {
+        self.shared.require_exchange()?;
+        self.shared.start_transfer(
+            30,
+            crate::exchange::Job::upload(name, folder, data, modified_seconds)?,
+        )
+    }
+
+    pub fn download_file(&self, path: String) -> Result<(), Error> {
+        self.shared.require_exchange()?;
+        self.shared
+            .start_transfer(14, crate::exchange::Job::download(path)?)
+    }
+
+    pub fn cancel_transfer(&self) -> Result<(), Error> {
+        let job = self
+            .shared
+            .advanced
+            .transfer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|job| job.id);
+        if let Some(id) = job {
+            self.shared.queue(Input::CancelTransfer(id))?;
+        }
+        Ok(())
+    }
+
     pub fn request_clipboard(&self) -> Result<(), Error> {
         if !self.shared.native {
             return Err(Error::Input("VNC 模式会在远端发送文本时自动接收。"));
@@ -530,6 +576,33 @@ impl Shared {
         }
     }
 
+    fn require_exchange(&self) -> Result<(), Error> {
+        if !self.native || !self.advanced.enabled {
+            return Err(Error::Input("该会话不支持图片或文件传输。"));
+        }
+        self.advanced.writable()
+    }
+
+    fn start_transfer(&self, command: u8, request: crate::exchange::Job) -> Result<(), Error> {
+        if ![command, 32, 34].iter().all(|&n| self.advanced.supports(n)) {
+            return Err(Error::Input("这台 Mac 未提供所选的原生文件传输能力。"));
+        }
+        // Lock in the same order as receive_input, so no notification can
+        // slip between checking for work and sleeping on the condition.
+        let _pending = self.pending.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        self.require_exchange()?;
+        let mut active = self.advanced.transfer.lock().unwrap();
+        if active.is_some() {
+            return Err(Error::Input("请等当前文件传输完成。"));
+        }
+        *active = Some(request);
+        self.ready.notify_one();
+        Ok(())
+    }
+
     pub(crate) fn queue(&self, input: Input) -> Result<(), Error> {
         self.enqueue(input, false)
     }
@@ -539,7 +612,12 @@ impl Shared {
             return Err(Error::Closed);
         }
         match &input {
-            Input::ViewOnly(enabled) => self.advanced.view_only.store(*enabled, Ordering::Release),
+            Input::ViewOnly(enabled) => {
+                if self.advanced.transfer.lock().unwrap().is_some() {
+                    return Err(Error::Input("请先完成或取消文件传输。"));
+                }
+                self.advanced.view_only.store(*enabled, Ordering::Release)
+            }
             Input::Refresh
             | Input::SelectDisplay(_)
             | Input::ClipboardSync { enabled: false, .. } => (),
@@ -577,12 +655,12 @@ impl Shared {
                 return Ok(());
             }
         }
-        let new_clipboard = matches!(&input, Input::Clipboard(_));
+        let new_clipboard = matches!(&input, Input::Clipboard(_) | Input::ClipboardImage(_));
         let clipboard_full = new_clipboard
             && pending
                 .queue
                 .iter()
-                .filter(|item| matches!(item.input, Input::Clipboard(_)))
+                .filter(|item| matches!(item.input, Input::Clipboard(_) | Input::ClipboardImage(_)))
                 .count()
                 >= 4;
         if pending.queue.len() == INPUT_LIMIT
@@ -631,7 +709,33 @@ impl Shared {
             if let Some(input) = pending.queue.pop_front() {
                 return Some(input.input);
             }
-            pending = self.ready.wait(pending).unwrap();
+            let now = Instant::now();
+            let mut wait = None;
+            if self.advanced.enabled {
+                let mut active = self.advanced.transfer.lock().unwrap();
+                if let Some(job) = active.as_mut() {
+                    use crate::exchange::Step;
+                    match job.next(now) {
+                        Step::Send(data, progress) => {
+                            return Some(Input::FileChunk(job.id, data, progress.map(Box::new)));
+                        }
+                        Step::Wait(delay) => wait = Some(delay),
+                        Step::Fail(reason) => return Some(Input::TimeoutTransfer(job.id, reason)),
+                    }
+                }
+                drop(active);
+                if let Some(delay) = self.advanced.reads.lock().unwrap().next_expiry(now) {
+                    if delay.is_zero() {
+                        return Some(Input::TimeoutImage);
+                    }
+                    wait = Some(wait.map_or(delay, |w| w.min(delay)));
+                }
+            }
+            pending = if let Some(delay) = wait {
+                self.ready.wait_timeout(pending, delay).unwrap().0
+            } else {
+                self.ready.wait(pending).unwrap()
+            };
         }
     }
 

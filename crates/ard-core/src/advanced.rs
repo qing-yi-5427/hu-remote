@@ -41,6 +41,8 @@ pub enum StudioEvent {
 #[derive(Default)]
 pub(crate) struct AdvancedState {
     pub enabled: bool,
+    pub transfer: Mutex<Option<crate::exchange::Job>>,
+    pub reads: Mutex<crate::exchange::Reads>,
     pub bitmap: [u8; 16],
     pub observe_only: bool,
     pub view_only: AtomicBool,
@@ -63,6 +65,8 @@ impl AdvancedState {
         let observe_only = options.view_only || observe;
         Self {
             enabled,
+            transfer: Mutex::default(),
+            reads: Mutex::default(),
             bitmap,
             observe_only,
             display,

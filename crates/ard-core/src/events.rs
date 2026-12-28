@@ -1,5 +1,5 @@
-use crate::Event;
 use crate::wire::MAX_TEXT;
+use crate::{Event, StudioEvent};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
@@ -68,10 +68,24 @@ pub(crate) struct EventQueue {
 struct State {
     events: VecDeque<Event>,
     clipboard_bytes: usize,
+    blob_bytes: usize,
     ordinary_count: usize,
     terminal: Option<Event>,
     closed: bool,
     receiver_gone: bool,
+}
+
+fn blob_bytes(event: &Event) -> usize {
+    match event {
+        Event::Studio(
+            StudioEvent::ClipboardImage { data, .. } | StudioEvent::Downloaded { data, .. },
+        ) => data.capacity(),
+        _ => 0,
+    }
+}
+
+fn is_progress(event: &Event) -> bool {
+    matches!(event, Event::Studio(StudioEvent::TransferProgress { .. }))
 }
 
 fn is_cursor(event: &Event) -> bool {
@@ -87,6 +101,7 @@ impl State {
             if let Event::Clipboard(text) = &event {
                 self.clipboard_bytes -= text.capacity();
             }
+            self.blob_bytes -= blob_bytes(&event);
             Ok(event)
         } else if let Some(reason) = self.terminal.take() {
             Ok(reason)
@@ -116,6 +131,26 @@ impl EventQueue {
         if state.closed || state.receiver_gone {
             return Admission::Closed;
         }
+        // Progress from one job cannot exhaust the reliable event budget.
+        // Never merge across the completion boundary of a previous job.
+        if is_progress(&event) {
+            for pending in state.events.iter_mut().rev() {
+                if matches!(
+                    pending,
+                    Event::Studio(
+                        StudioEvent::Uploaded(_)
+                            | StudioEvent::Downloaded { .. }
+                            | StudioEvent::TransferError(_)
+                    )
+                ) {
+                    break;
+                }
+                if is_progress(pending) {
+                    *pending = event;
+                    return Admission::Accepted;
+                }
+            }
+        }
         match event {
             Event::FrameReady if state.events.iter().any(|e| matches!(e, Event::FrameReady)) => {
                 return Admission::Accepted;
@@ -139,13 +174,17 @@ impl EventQueue {
                     Event::Clipboard(text) => text.capacity(),
                     _ => 0,
                 };
+                let blob = blob_bytes(&event);
                 if state.ordinary_count >= EVENT_LIMIT
+                    || blob
+                        > crate::exchange::MAX_FILE + crate::exchange::MAX_PLAIN - state.blob_bytes
                     || bytes > CLIPBOARD_BYTES - state.clipboard_bytes
                 {
                     return Admission::Full;
                 }
                 state.ordinary_count += 1;
                 state.clipboard_bytes += bytes;
+                state.blob_bytes += blob;
             }
         }
         state.events.push_back(event);
