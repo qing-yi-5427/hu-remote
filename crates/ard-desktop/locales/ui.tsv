@@ -523,3 +523,4 @@ Windows 文件	Windows file
 本机没有可用的 HEVC 4:4:4 解码器。请改用“自动选择”或 H.264。	No HEVC 4:4:4 decoder is available on this PC. Select Automatic or H.264.
 正在检查 HEVC 解码支持…	Checking HEVC decoding support…
 重新检查	Check again
+剪贴板文本超过 1 MiB。	Clipboard text exceeds 1 MiB.
