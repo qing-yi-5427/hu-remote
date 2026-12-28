@@ -153,6 +153,14 @@ impl SessionControl {
     }
 
     pub fn pointer(&self, x: u16, y: u16, buttons: u8) -> Result<(), Error> {
+        // Apple pointer input here is six bytes. The high bit announces
+        // a seventh byte in the separate extended-pointer protocol. ARD
+        // never negotiates that extension. Preserve plain VNC button 8.
+        let buttons = if self.shared.native {
+            buttons & 0x7f
+        } else {
+            buttons
+        };
         self.shared.queue(Input::Pointer {
             x,
             y,
@@ -1420,6 +1428,28 @@ mod tests {
         expected.extend([4, 1, 0, 0, 0, 0, 0, 118, 4, 0, 0, 0, 0, 0, 0, 118]);
         assert_eq!(ready.outbound.lock().unwrap().inner, *expected);
         assert_eq!(rfb.shared.pending.lock().unwrap().queue.len(), 1);
+    }
+
+    #[test]
+    fn unnegotiated_ard_side_button_does_not_consume_the_next_message() {
+        let (rfb, control) = advanced_rfb(false);
+        let mut state = PointerState::default();
+        let mut viewport = rfb.shared.geometry().2;
+        for (buttons, actual) in [(128, 0), (129, 1), (130, 4), (132, 2), (128, 0)] {
+            control.pointer(1, 0, buttons).unwrap();
+            control.key(65, true).unwrap();
+            for _ in 0..2 {
+                rfb.shared
+                    .receive_input(&mut viewport)
+                    .unwrap()
+                    .send(&rfb.outbound, &rfb.shared, &mut state)
+                    .unwrap();
+            }
+            assert_eq!(
+                std::mem::take(&mut rfb.outbound.lock().unwrap().inner),
+                [5, actual, 0, 1, 0, 0, 4, 1, 0, 0, 0, 0, 0, 65]
+            );
+        }
     }
 
     #[test]
