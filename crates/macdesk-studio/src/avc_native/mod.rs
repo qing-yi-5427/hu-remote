@@ -20,6 +20,10 @@ use crate::{
 
 type Report<T> = Result<T, &'static str>;
 const MAX_PENDING: usize = 64;
+// A High profile POC 0 stream can use all sixteen reference slots.
+// In-box H.264 can emit its first DXGI output only on submission 17.
+const MAX_STARTUP_PICTURES: usize = 16;
+const MAX_STARTUP_BYTES: usize = 8 << 20;
 
 pub fn supported() -> bool {
     graphics::choose().is_ok() && software::Software::new().is_ok()
@@ -172,16 +176,28 @@ impl AvcDecoder {
             .iter()
             .map(|(_, data)| data.len())
             .sum::<usize>();
-        if result.is_ok() && self.startup.len() < 8 && bytes + pic.data.len() <= (8 << 20) {
+        if result.is_ok()
+            && self.startup.len() < MAX_STARTUP_PICTURES
+            && pic.data.len() <= MAX_STARTUP_BYTES - bytes
+        {
             self.startup.push((token, pic.data.clone()));
             return Ok(());
         }
         #[cfg(any(test, feature = "qa"))]
         eprintln!("AVC fallback before first output: {result:?}");
         let mut sw = software::Software::new()?;
+        // Restore the precise first-picture and reference handling that
+        // software-only startup would have seen, including skip semantics.
+        let mut metadata = std::mem::take(&mut self.flow.pending);
         for (old, bytes) in self.startup.drain(..) {
+            let meta = metadata.remove(&old).ok_or("missing AVC replay metadata")?;
+            self.flow.pending.insert(old, meta);
             sw.submit(old, &bytes, &mut self.flow)?;
         }
+        let meta = metadata
+            .remove(&token)
+            .ok_or("missing AVC input metadata")?;
+        self.flow.pending.insert(token, meta);
         sw.submit(token, &pic.data, &mut self.flow)?;
         self.engine = Engine::Software(sw);
         Ok(())

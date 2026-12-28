@@ -220,7 +220,9 @@ impl Hardware {
             }
             let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
             if let Ok(codec) = transform.cast::<ICodecAPI>() {
-                let enabled = VARIANT::from(true);
+                // The Microsoft H.264 MFT requires VT_UI4 for low latency.
+                // VT_BOOL, valid on other codecs, returns E_INVALIDARG here.
+                let enabled = VARIANT::from(1u32);
                 let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &enabled);
                 let _ = codec.SetValue(&CODECAPI_AVDecVideoAcceleration_H264, &enabled);
             }
