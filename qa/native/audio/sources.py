@@ -94,8 +94,49 @@ def summarize(window):
     }
 
 
-def analyze(path, journal=None):
-    result = summarize(json.loads(path.read_text(encoding="utf-8")))
+def evidence(window, record):
+    """Allowlist only numeric aggregate fields from one muted, continuous run."""
+    from drift import analyze as drift
+
+    s = record["summary"]
+    clocks = s["clocks"]
+    if not clocks["continuous"]:
+        raise ValueError("interrupted audio has no continuous clock evidence")
+    snapshots = drift(window)
+    last = next(r["audio"] for r in reversed(window["samples"])
+                if r.get("audio", {}).get("decoded", 0))
+    if (s["authorized_audio"] * 480 != s["played"] + last["queue"]
+            or s["authorized_audio"] != last["decoded"]
+            or s["rendered"] != last["silent"]
+            or s["rendered"] - s["played"] != snapshots["mute_offset_samples"]):
+        raise ValueError("snapshot and journal do not close the same PCM ledger")
+    counts = (
+        "rows", "prefix_rows", "device_events", "authorized_audio", "starts",
+        "played", "rendered", "underflows", "lost", "interrupted_samples_after_start",
+        "zero_padding_events", "waits", "rescued", "expired", "empty", "over_budget",
+        "max_wait_us", "triggers", "omitted_triggers",
+    )
+    trends = ("input_ppm", "endpoint_ppm", "queue_ppm", "skew_ppm")
+    distributions = ("skew_histogram_step_us", "skew_outside_histogram", "max_abs_skew_us",
+                     "skew_abs_us", "skew_signed_us")
+    snapshot_fields = ("active_samples", "elapsed_s", "mute_offset_samples", "valid_skews",
+                       "decoded_vs_wall_ppm", "submitted_vs_wall_ppm", "queue_ppm", "skew_ppm")
+    return {
+        "session": {
+            **{k: integer(s[k]) for k in counts},
+            "final_queue_pairs": integer(last["queue"]),
+            "csv_covers_full_session": record["prefix_covers_entire_session"],
+        },
+        "aggregate": {k: clocks[k] for k in trends + distributions},
+        "independent_snapshot_fit": {k: snapshots[k] for k in snapshot_fields},
+    }
+
+
+def analyze(path, journal=None, *, include_evidence=False):
+    window = json.loads(path.read_text(encoding="utf-8"))
+    result = summarize(window)
+    if include_evidence and journal is None:
+        raise ValueError("a complete journal is required for evidence")
     if journal is not None:
         from continuity import analyze as validate
 
@@ -113,6 +154,8 @@ def analyze(path, journal=None):
             "video": coverage(n, clocks["mapped_video"]),
             "valid_skew": coverage(n, clocks["valid_video_skews"]),
         }
+        if include_evidence:
+            result.update(evidence(window, record))
     return result
 
 
@@ -120,5 +163,7 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("window", type=Path, help="QA window.json")
     cli.add_argument("--journal", type=Path, help="same run's continuity-N.json")
+    cli.add_argument("--evidence", action="store_true", help="include verified muted PCM totals")
     args = cli.parse_args()
-    print(json.dumps(analyze(args.window, args.journal), indent=2))
+    report = analyze(args.window, args.journal, include_evidence=args.evidence)
+    print(json.dumps(report, indent=2, allow_nan=False))

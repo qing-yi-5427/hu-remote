@@ -257,11 +257,11 @@ foreach ($run in 63,64) {
 
 ### 一小时实测，第 64 轮
 
-2026-12-29 香港时间，Windows 原生 4K 四分区真实局域网会话，静音端点保持正常消费。全程 922,454 行观察汇总，CSV 仅保留前 16,384 行。下面的全程结论用写盘线程的累计统计和独立的窗口快照交叉核对。首段不能替代后续每个周期的原始记录。
+2026-12-29 香港时间，Windows 原生 4K 四分区真实局域网会话，静音端点保持正常消费。全程 922,454 行观察汇总，CSV 仅保留前 16,384 行。[匿名聚合数据](windows-audio-64.json)保留每个来源的覆盖率、全程计数、时钟回归与独立快照回归，不含媒体内容、网络地址或设备标识。下列 `--evidence` 命令从同一轮原始记录生成这些数值，并核对最后一笔 PCM 收支。首段不能替代后续每个周期的原始记录。
 
 ```powershell
 python -B qa/native/audio/continuity.py .work/studio-64/continuity-0.json
-python -B qa/native/audio/sources.py .work/studio-64/window.json --journal .work/studio-64/continuity-0.json
+python -B qa/native/audio/sources.py .work/studio-64/window.json --journal .work/studio-64/continuity-0.json --evidence
 python -B qa/native/audio/drift.py .work/studio-64/window.json
 ```
 

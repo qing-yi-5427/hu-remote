@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sources import analyze, summarize
+from sources import analyze, evidence, summarize
 
 
 def example():
@@ -66,6 +66,30 @@ class Sources(unittest.TestCase):
                     summarize(trace)
         with self.assertRaises(ValueError):
             summarize({**example(), "retries": 1})
+
+    def test_evidence_requires_matching_muted_pcm_and_excludes_extra_fields(self):
+        from collections import defaultdict
+
+        sample = example()
+        sample["samples"][-1]["audio"] = {
+            "decoded": 10, "queue": 480, "silent": 4800, "extra": "excluded",
+        }
+        summary = defaultdict(int, {
+            "clocks": defaultdict(int, {"continuous": True, "extra": "excluded"}),
+            "authorized_audio": 10,
+            "played": 4320,
+            "rendered": 4800,
+            "extra": "excluded",
+        })
+        record = {"summary": summary, "prefix_covers_entire_session": False}
+        snapshots = defaultdict(int, {"mute_offset_samples": 480, "extra": "excluded"})
+        with patch("drift.analyze", return_value=snapshots):
+            report = evidence(sample, record)
+            self.assertEqual(report["session"]["final_queue_pairs"], 480)
+            self.assertNotIn("excluded", str(report))
+            summary["played"] += 1
+            with self.assertRaisesRegex(ValueError, "ledger"):
+                evidence(sample, record)
 
     def test_marker_and_valid_skew_use_own_denominator(self):
         import json
