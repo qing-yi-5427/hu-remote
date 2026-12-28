@@ -178,6 +178,17 @@ pub(crate) fn find_image(mut data: &[u8]) -> io::Result<Option<StudioEvent>> {
     }))
 }
 
+/// An opaque, bounded pasteboard record suitable for construction on a
+/// worker thread. Admission to a particular session still requires a fresh
+/// authorization check. Encoded clipboard data is cleared when dropped.
+pub struct PreparedClipboardImage(pub(crate) Zeroizing<Vec<u8>>);
+
+impl PreparedClipboardImage {
+    pub fn prepare(data: &[u8]) -> Result<Self, Error> {
+        image_message(data).map(Self)
+    }
+}
+
 /// Compress once before admission to the ordered input queue. The session id
 /// is filled by the writer, since a reply may arrive before this write.
 pub(crate) fn image_message(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {

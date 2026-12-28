@@ -275,8 +275,18 @@ impl SessionControl {
 
     pub fn clipboard_image(&self, data: Vec<u8>) -> Result<(), Error> {
         self.shared.require_exchange()?;
-        let bytes = crate::exchange::image_message(&data)?;
-        self.shared.queue(Input::ClipboardImage(bytes))
+        let data = Zeroizing::new(data);
+        self.clipboard_image_prepared(crate::PreparedClipboardImage::prepare(&data)?)
+    }
+
+    /// Defer this call until focus, clipboard generation and the intended
+    /// session have all been rechecked by the native client.
+    pub fn clipboard_image_prepared(
+        &self,
+        image: crate::PreparedClipboardImage,
+    ) -> Result<(), Error> {
+        self.shared.require_exchange()?;
+        self.shared.queue(Input::ClipboardImage(image.0))
     }
 
     pub fn request_image(&self) -> Result<(), Error> {
@@ -1307,6 +1317,39 @@ mod tests {
         assert!(control.magnify(0, 0, 1, 1.2).is_err());
         assert!(control.request_clipboard().is_err());
         assert!(rfb.shared.pending.lock().unwrap().queue.is_empty());
+    }
+
+    #[test]
+    fn image_preparation_keeps_wire_order_and_rechecks_the_live_session() {
+        let payload = b"\x89PNG\r\n\x1a\nsynthetic";
+        let prepare = || crate::PreparedClipboardImage::prepare(payload).unwrap();
+        assert!(crate::PreparedClipboardImage::prepare(b"bad").is_err());
+        let (_readonly, observer) = advanced_rfb(true);
+        assert!(observer.clipboard_image_prepared(prepare()).is_err());
+        let (rfb, control) = advanced_rfb(false);
+        let old = prepare();
+        control.set_view_only(true).unwrap();
+        assert!(control.clipboard_image_prepared(old).is_err());
+        let (ready, sender) = advanced_rfb(false);
+        sender.clipboard_image_prepared(prepare()).unwrap();
+        sender.key(118, true).unwrap();
+        sender.key(118, false).unwrap();
+        ready.shared.clipboard_id.store(42, Ordering::Release);
+        let mut pointer = PointerState::default();
+        let mut geometry = ready.shared.geometry().2;
+        for _ in 0..3 {
+            ready
+                .shared
+                .receive_input(&mut geometry)
+                .unwrap()
+                .send(&ready.outbound, &ready.shared, &mut pointer)
+                .unwrap();
+        }
+        let mut expected = crate::exchange::image_message(payload).unwrap();
+        expected[4..8].copy_from_slice(&42u32.to_be_bytes());
+        expected.extend([4, 1, 0, 0, 0, 0, 0, 118, 4, 0, 0, 0, 0, 0, 0, 118]);
+        assert_eq!(ready.outbound.lock().unwrap().inner, *expected);
+        assert_eq!(rfb.shared.pending.lock().unwrap().queue.len(), 1);
     }
 
     #[test]

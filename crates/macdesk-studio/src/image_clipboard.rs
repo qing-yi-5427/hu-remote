@@ -2,12 +2,12 @@ use std::io::{self, Cursor, Write};
 use std::sync::OnceLock;
 
 use arboard::{Clipboard, ImageData};
-use http::StatusCode;
 use clipboard_win::{
     Clipboard as WindowsClipboard,
     formats::{CF_BITMAP, CF_DIB, CF_DIBV5},
     raw,
 };
+use http::StatusCode;
 use image::{ImageEncoder, ImageReader, Limits, codecs::png::PngEncoder};
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HGLOBAL},
@@ -71,8 +71,22 @@ impl Images {
     }
 
     pub fn write(&mut self, bytes: &[u8], expected: u32) -> Result<(), StatusCode> {
+        self.write_if(bytes, expected, || true).map(drop)
+    }
+
+    /// Recheck the owner after decoding, and again under the clipboard
+    /// lock immediately before publishing. The guard must not access the
+    /// clipboard itself. Return the exact published sequence for echo control.
+    pub fn write_if(
+        &mut self,
+        bytes: &[u8],
+        expected: u32,
+        allowed: impl Fn() -> bool,
+    ) -> Result<u32, StatusCode> {
+        ensure_allowed(&allowed)?;
         require_sequence(expected)?;
         let pixels = decode_bitmap(bytes)?;
+        ensure_allowed(&allowed)?;
         let mut board = Clipboard::new().map_err(clipboard_status)?;
         let unchanged = if image_sequence() == Some(expected) {
             match windows_image(&mut board, expected) {
@@ -96,14 +110,16 @@ impl Images {
         let _clipboard = WindowsClipboard::new_for(self.owner as _)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         require_sequence(expected)?;
+        ensure_allowed(&allowed)?;
         let result = if let Some(prepared) = prepared {
             raw::empty().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             prepared.publish()
         } else {
             Ok(())
         };
-        self.remote = Some(sequence());
-        result
+        let published = sequence();
+        self.remote = Some(published);
+        result.map(|()| published)
     }
 }
 
@@ -177,6 +193,14 @@ impl Drop for ClipboardMemory {
         if !self.0.is_null() {
             unsafe { GlobalFree(self.0) };
         }
+    }
+}
+
+fn ensure_allowed(allowed: &impl Fn() -> bool) -> Result<(), StatusCode> {
+    if allowed() {
+        Ok(())
+    } else {
+        Err(StatusCode::CONFLICT)
     }
 }
 
@@ -384,6 +408,26 @@ impl Write for LimitedPng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revoked_lease_rejects_publication_before_accessing_the_clipboard() {
+        // No HWND, clipboard read, or live write in this test.
+        let mut backend = Images {
+            owner: 0,
+            initial: 0,
+            remote: Some(42),
+        };
+        assert_eq!(
+            backend.write_if(b"invalid", 0, || false),
+            Err(StatusCode::CONFLICT)
+        );
+        assert_eq!(backend.remote, Some(42));
+        let active = std::cell::Cell::new(true);
+        let lease = || active.get();
+        assert!(ensure_allowed(&lease).is_ok());
+        active.set(false);
+        assert_eq!(ensure_allowed(&lease), Err(StatusCode::CONFLICT));
+    }
 
     #[test]
     fn packed_screenshot_keeps_pixels_and_rejects_incomplete_rows() {
