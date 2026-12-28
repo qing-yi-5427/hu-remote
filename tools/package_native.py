@@ -75,9 +75,8 @@ FORBIDDEN_BYTES = (
     b"libav-6.10.9.0-ard-aac.wasm.mjs",
     b"noVNC/core/rfb.js",
     b"<!DOCTYPE html>",
-    b"HU_QA_NATIVE_OUTPUT",
-    b"HU_QA_FORCE_SDR",
-    b"HU_QA_CLOCK_PROBE",
+    b"HU_QA_",
+    b"PERCHDESK_QA_",
 )
 
 
@@ -114,6 +113,15 @@ def source_paths() -> list[str]:
             raise ValueError("Untracked build inputs. Include them in Git before packaging.")
     else:
         names = (ROOT / MANIFEST).read_text(encoding="utf-8").splitlines()
+    paths = source_names(names)
+    for name in paths:
+        file = ROOT.joinpath(*PurePosixPath(name).parts)
+        if not file.is_file() or file.is_symlink() or file.resolve() != file:
+            raise ValueError(f"Expected regular source file {name}")
+    return paths
+
+
+def source_names(names: list[str]) -> list[str]:
     if not SOURCE_FILES.issubset(names) or "tools/package_native.py" not in names:
         raise ValueError("Missing native source inputs")
     seen = set()
@@ -132,9 +140,6 @@ def source_paths() -> list[str]:
             or name.casefold() in seen
         ):
             raise ValueError("Unsafe or unexpected file in the native source set")
-        file = ROOT.joinpath(*path.parts)
-        if not file.is_file() or file.is_symlink() or file.resolve() != file:
-            raise ValueError(f"Expected regular source file {name}")
         seen.add(name.casefold())
     return sorted(names)
 
@@ -166,7 +171,7 @@ def archive(destination: Path, entries: dict[str, bytes | Path]) -> None:
                 raise ValueError(f"Changed content in {name}")
 
 
-def library_files(base: Path, hevc: bool) -> dict[str, Path]:
+def library_names(hevc: bool) -> set[str]:
     names = {
         "COPYING.LGPLv2.1",
         "LICENSE.md",
@@ -180,18 +185,26 @@ def library_files(base: Path, hevc: bool) -> dict[str, Path]:
         names.update(
             {"build_native_audio/NOTICE-HEVC.txt", "build_native_audio/hevc.c", "native_build.py"}
         )
-    files = {name: base / name for name in names}
+    return names
+
+
+def adapters(hevc: bool) -> dict[str, str]:
+    return {
+        name: "android/tools/hevc.c" if name.endswith("/hevc.c") else "tools/" + name
+        for name in library_names(hevc)
+        if name.endswith((".py", ".c", "NOTICE.txt", "NOTICE-HEVC.txt"))
+    }
+
+
+def library_files(base: Path, hevc: bool) -> dict[str, Path]:
+    files = {name: base / name for name in library_names(hevc)}
     if any(not f.is_file() or not f.stat().st_size or f.is_symlink() for f in files.values()):
         raise ValueError("Incomplete library source")
     if digest(files[audio.ARCHIVE]) != audio.SOURCE_HASH:
         raise ValueError("Unexpected library source archive")
-    for name, file in files.items():
-        if name.endswith((".py", ".c", "NOTICE.txt", "NOTICE-HEVC.txt")):
-            source = ROOT / (
-                "android/tools/hevc.c" if name.endswith("/hevc.c") else "tools/" + name
-            )
-            if digest(file) != digest(source):
-                raise ValueError(f"Adapter or build recipe mismatch for {name}")
+    for name, source in adapters(hevc).items():
+        if digest(files[name]) != digest(ROOT / source):
+            raise ValueError(f"Adapter or build recipe mismatch for {name}")
     return files
 
 
@@ -361,9 +374,34 @@ def build(args):
     print(f"Verified local preview in {out}")
 
 
+def source_inventory(src: zipfile.ZipFile, dll: zipfile.ZipFile, hevc: bool):
+    """Check both sets directly from an existing delivery, without a checkout."""
+    if src.namelist().count(MANIFEST) != 1:
+        raise ValueError("Missing or repeated source manifest")
+    listed = source_names(src.read(MANIFEST).decode("utf-8").splitlines())
+    if sorted(src.namelist()) != sorted([*listed, MANIFEST]):
+        raise ValueError("Source entries differ from the rebuild manifest")
+    if sorted(dll.namelist()) != sorted(library_names(hevc)) or any(
+        entry.file_size == 0 for entry in dll.infolist()
+    ):
+        raise ValueError("Incomplete or unexpected decoder source entries")
+    for name, other in adapters(hevc).items():
+        if other not in listed or dll.read(name) != src.read(other):
+            raise ValueError("Unmatched decoder adapter, notice or build recipe")
+
+
 def verify(directory: Path):
     portable = directory / "Windows-x64"
     info = json.loads((portable / "build-info.json").read_text(encoding="utf-8"))
+    if (
+        info["channel"] != "native-development"
+        or info["target"] != licenses.TARGET
+        or info["profile"] != "release"
+        or info["cargo_features"] != []
+        or info["native_aac"] is not True
+        or type(info["hevc_compatibility_dll"]) is not bool
+    ):
+        raise ValueError("Unexpected native build profile")
     sums = (directory / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
     expected = [directory / BIN, directory / SRC, *[portable / n for n in RUNTIME]]
     if sums != [f"{digest(p)}  {p.relative_to(directory).as_posix()}" for p in sorted(expected)]:
@@ -385,21 +423,21 @@ def verify(directory: Path):
     with zipfile.ZipFile(directory / SRC) as src, zipfile.ZipFile(portable / MODULE_SRC) as dll:
         if src.testzip() or dll.testzip():
             raise ValueError("Invalid source package")
+        source_inventory(src, dll, info["hevc_compatibility_dll"])
         if sha(src.read("Cargo.lock")) != info["sha256"]["Cargo.lock"]:
             raise ValueError("Unmatched Cargo.lock")
-        if src.read(NOTICES + "/catalog.json") != (portable / "licenses/catalog.json").read_bytes():
-            raise ValueError("Unmatched license catalog")
+        for relative, name in (
+            ("licenses/catalog.json", NOTICES + "/catalog.json"),
+            ("licenses/overview.json", NOTICES + "/overview.json"),
+            ("licenses/MPL-2.0.txt", "vendor/viewer/LICENSE"),
+            ("README.md", "docs/native/windows-portable.md"),
+        ):
+            if src.read(name) != (portable / relative).read_bytes():
+                raise ValueError(f"Unmatched portable notice {relative}")
+        if digest(portable / "licenses/catalog.json") != info["sha256"]["licenses/catalog.json"]:
+            raise ValueError("Unmatched license catalog hash")
         if sha(dll.read(audio.ARCHIVE)) != audio.SOURCE_HASH or not dll.read("COPYING.LGPLv2.1"):
             raise ValueError("Invalid FFmpeg archive or license")
-        if any(
-            dll.read(p) != src.read("tools/" + p)
-            for p in ("build_native_audio.py", "build_native_audio/decoder.c")
-        ):
-            raise ValueError("Unmatched decoder sources")
-        if info["hevc_compatibility_dll"] and dll.read("build_native_audio/hevc.c") != src.read(
-            "android/tools/hevc.c"
-        ):
-            raise ValueError("Unmatched HEVC adapter")
 
 
 if __name__ == "__main__":

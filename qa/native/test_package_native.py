@@ -67,6 +67,41 @@ class SourceBundle(unittest.TestCase):
             package.archive(first, {})
         self.assertEqual(hashlib.sha256(first.read_bytes()).hexdigest(), package.digest(first))
 
+    def test_source_archive_requires_its_exact_manifest_matching_adapters_and_notices(self):
+        for hevc in (True, False):
+            names = sorted(set(self.required) | set(package.adapters(hevc).values()))
+            src = dict.fromkeys(names, b"source")
+            src[package.MANIFEST] = ("\n".join(names) + "\n").encode()
+            dll = dict.fromkeys(package.library_names(hevc), b"source")
+            self.assertIn("build_native_audio/NOTICE.txt", dll)
+            self.assertEqual(hevc, "build_native_audio/NOTICE-HEVC.txt" in dll)
+            for i, (bundle, library, error) in enumerate(
+                [
+                    (src, dll, None),
+                    ({**src, "docs/unlisted.md": b"x"}, dll, "rebuild manifest"),
+                    (
+                        {**src, package.MANIFEST: src[package.MANIFEST] + b"tools/hidden.pfx\n"},
+                        dll,
+                        "Unsafe",
+                    ),
+                    (src, {**dll, "extra": b"x"}, "decoder source"),
+                    (src, {**dll, "ffmpeg-changes.diff": b""}, "decoder source"),
+                    (src, {**dll, "build_native_audio/NOTICE.txt": b"different"}, "Unmatched"),
+                    (src, {**dll, "build_native_audio.py": b"different"}, "Unmatched"),
+                ]
+            ):
+                with self.subTest(hevc=hevc, i=i):
+                    one = self.root / f"src-{hevc}-{i}.zip"
+                    two = self.root / f"lib-{hevc}-{i}.zip"
+                    package.archive(one, bundle)
+                    package.archive(two, library)
+                    with zipfile.ZipFile(one) as source, zipfile.ZipFile(two) as decoder:
+                        if error:
+                            with self.assertRaisesRegex(ValueError, error):
+                                package.source_inventory(source, decoder, hevc)
+                        else:
+                            package.source_inventory(source, decoder, hevc)
+
     def test_partial_codec_source_cannot_ship(self):
         for flag in (True, False):
             with self.assertRaises(ValueError):
