@@ -118,13 +118,8 @@ class QuarterGuard:
         return self.rate
 
 
-def project(water, *, seconds=None, source_ppm=None, quarter=False):
-    """Use measured watermarks or repeat a clean recorded envelope.
-
-    Synthetic drift adds *whole* AAC units to the next interval only after
-    the source has accrued them. Debit all extra consumption already by the
-    start of the affected interval. This bounds margins conservatively.
-    """
+def envelope(water, seconds, source_ppm):
+    """Use measured watermarks or repeat a clean recorded envelope."""
     check(water)
     if water["overflow_rows"]:
         raise ValueError("incomplete watermark journal")
@@ -150,6 +145,16 @@ def project(water, *, seconds=None, source_ppm=None, quarter=False):
 
     if "drift" in water:
         raise ValueError("rate-controlled demand cannot be used as an untreated source")
+    return scenario, capacity, buckets, millippm
+
+
+def project(water, *, seconds=None, source_ppm=None, quarter=False):
+    """Debit all extra consumption by the start of the affected interval.
+
+    Synthetic drift adds *whole* AAC units to the next interval only after
+    the source has accrued them. This bounds margins conservatively.
+    """
+    scenario, capacity, buckets, millippm = envelope(water, seconds, source_ppm)
     guard = QuarterGuard(capacity) if quarter else Guard(capacity)
     scale = SCALE * (QuarterGuard.units_per_ppm if quarter else 1)
     consumed = paid = active = peak = unsafe = rejected = count = prefetch = 0
