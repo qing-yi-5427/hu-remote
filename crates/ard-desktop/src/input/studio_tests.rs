@@ -1013,6 +1013,7 @@ fn js_v035() {
                 "{line}"
             ),
             "deadKey" => assert_eq!(layout_tests::dead(&r), r[5], "{line}"),
+            "doubleShift" => assert_eq!(layout_tests::double_shift(&r), r[6], "{line}"),
             "hiddenPaste" | "foldedShortcut" | "clipChord" => {
                 shortcut_tests::compare(kind, &r, line)
             }
@@ -1172,6 +1173,7 @@ fn js_v035() {
     assert_eq!(counts["clipChord"], 36);
     assert_eq!(counts["hiddenPaste"], 48);
     assert_eq!(counts["deadKey"], 36);
+    assert_eq!(counts["doubleShift"], 32);
     assert_eq!(counts["foldedShortcut"], 144);
     println!("v0.3.5 input differential: {counts:?}");
 }

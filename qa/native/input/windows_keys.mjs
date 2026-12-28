@@ -70,4 +70,14 @@ function vectors(emit) {
         if (order === 'held') strokes.push(end);
         emit(['deadKey', dead, base, text, order, trace(strokes)]);
     }
+
+    for (const first of [1, 2]) for (const released of [1, 2])
+    for (const both of [false, true]) for (const split of [false, true])
+    for (const stale of [false, true]) {
+        const shift = (side, down) => ['Shift' + (side === 1 ? 'Left' : 'Right'), 'Shift', down, side];
+        const strokes = [shift(first, true), shift(3 - first, true), shift(released, false)];
+        if (both) strokes.push(shift(3 - released, false));
+        strokes.push(shift(released, true), shift(released, false));
+        emit(['doubleShift', first, released, both, split, stale, trace(strokes)]);
+    }
 }

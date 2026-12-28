@@ -39,6 +39,9 @@ pub(super) struct Side {
     left: u8,
     right: u8,
     altgr: bool,
+    // After the Windows double-Shift workaround an egui aggregate
+    // modifier snapshot may still report one physically held key.
+    released_shifts: bool,
     caps: bool,
 }
 
@@ -56,6 +59,7 @@ impl Side {
             left: mask(VK_LSHIFT, VK_LCONTROL, VK_LWIN, VK_LMENU),
             right: mask(VK_RSHIFT, VK_RCONTROL, VK_RWIN, VK_RMENU),
             altgr: false,
+            released_shifts: false,
             // SAFETY: read the initial Caps LED state, not another window's input.
             caps: unsafe { GetKeyState(i32::from(VK_CAPITAL)) & 1 != 0 },
         }
@@ -74,6 +78,9 @@ impl Side {
 
     pub fn mapped(self, layout: ModifierLayout, mut local: Modifiers, win: bool) -> MacModifiers {
         local.mac_cmd |= win;
+        if self.released_shifts {
+            local.shift = false;
+        }
         if self.altgr {
             local.ctrl = false;
             local.alt = false;
@@ -387,6 +394,11 @@ impl Pending {
                     }
                 }
             }
+            let double_shift =
+                bit == SHIFT_BIT && self.current.left & self.current.right & SHIFT_BIT != 0;
+            if bit == SHIFT_BIT && down {
+                self.current.released_shifts = false;
+            }
             let bits = if right {
                 &mut self.current.right
             } else {
@@ -398,6 +410,15 @@ impl Pending {
                 *bits &= !bit;
             }
             self.push(Change::Modifier);
+            if double_shift && !down {
+                // Windows can omit one of two Shift releases. Preserve
+                // the reported key's order, then release the other just
+                // as the original viewer does on Windows.
+                self.current.left &= !SHIFT_BIT;
+                self.current.right &= !SHIFT_BIT;
+                self.current.released_shifts = true;
+                self.push(Change::Modifier);
+            }
             return;
         }
         let symbol = match vk {

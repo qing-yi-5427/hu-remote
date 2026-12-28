@@ -143,3 +143,40 @@ fn held_dead_accent_cannot_authorize_clipboard_sync_or_caps_switch() {
     assert!(h.frame(0.03, &[key(Key::Quote, false)]).is_empty());
     assert!(h.state().keys.is_empty());
 }
+
+pub(super) fn double_shift(r: &Value) -> Value {
+    let mut h = Harness::default();
+    let first = r[1].as_u64().unwrap();
+    let released = r[2].as_u64().unwrap();
+    let both = r[3].as_bool().unwrap();
+    let split = r[4].as_bool().unwrap();
+    let stale = r[5].as_bool().unwrap();
+    let mut out = vec![];
+    let mut stroke = |side: u64, down: bool, frame: bool, aggregate: bool, t| {
+        let scan = if side == 1 { 0x2a } else { 0x36 };
+        h.state()
+            .keys
+            .capture
+            .simulate_flags(VK_SHIFT, down, scan << 16, t);
+        if frame {
+            out.extend(h.frame_with_modifiers(
+                f64::from(t) * 0.001,
+                &[],
+                if aggregate {
+                    Modifiers::SHIFT
+                } else {
+                    Modifiers::NONE
+                },
+            ));
+        }
+    };
+    stroke(first, true, split, true, 0);
+    stroke(3 - first, true, split, true, 10);
+    stroke(released, false, true, stale, 20);
+    if both {
+        stroke(3 - released, false, true, false, 30);
+    }
+    stroke(released, true, true, true, 40);
+    stroke(released, false, true, false, 50);
+    wire(out)
+}
