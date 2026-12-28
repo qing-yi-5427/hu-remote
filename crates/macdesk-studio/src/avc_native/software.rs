@@ -10,12 +10,29 @@ use openh264_sys2::{SBufferInfo, dsFramePending, videoFormatI420};
 use super::{Flow, Report};
 use crate::hevc::gpu::avc::I420;
 
-pub(super) struct Software(Decoder);
+#[cfg(test)]
+#[path = "threaded.rs"]
+mod threaded;
+
+pub(super) enum Software {
+    Single(Decoder),
+    #[cfg(test)]
+    Workers(Box<threaded::Pool>),
+}
 
 impl Software {
     pub fn new() -> Report<Self> {
+        #[cfg(test)]
+        if let Ok(n) = std::env::var("HU_QA_AVC_WORKERS")
+            && n != "0"
+            && std::env::var_os("HU_QA_AVC_DESKTOP").is_some()
+        {
+            return threaded::Pool::open(n.parse().map_err(|_| "invalid worker count")?)
+                .map(Box::new)
+                .map(Self::Workers);
+        }
         Decoder::new()
-            .map(Self)
+            .map(Self::Single)
             .map_err(|_| "OpenH264 initialization")
     }
 
@@ -26,7 +43,7 @@ impl Software {
             .get(&token)
             .is_some_and(|m| m.can_release_first);
         match self.receive(Some((token, bytes)), flow) {
-            Ok(false) if first && low_delay => {
+            Ok(false) if first && low_delay && matches!(self, Self::Single(_)) => {
                 self.receive(None, flow)?;
             }
             Err("OpenH264 decode") if first => {
@@ -48,14 +65,16 @@ impl Software {
     fn receive(&mut self, input: Option<(i64, &[u8])>, flow: &mut Flow) -> Report<bool> {
         let mut planes = [ptr::null_mut(); 3];
         let mut info = SBufferInfo::default();
-        let status = match input {
-            Some((token, bytes)) => {
+        let status = match (self, input) {
+            #[cfg(test)]
+            (Self::Workers(pool), input) => pool.receive(input, &mut planes, &mut info)?,
+            (Self::Single(decoder), Some((token, bytes))) => {
                 info.uiInBsTimeStamp = token as u64;
                 let len = i32::try_from(bytes.len()).map_err(|_| "oversized AVC access unit")?;
                 // SAFETY: OpenH264 owns this initialized context. Input and
                 // output descriptors remain valid until the call returns.
                 unsafe {
-                    self.0.raw_api().decode_frame_no_delay(
+                    decoder.raw_api().decode_frame_no_delay(
                         bytes.as_ptr(),
                         len,
                         planes.as_mut_ptr(),
@@ -63,10 +82,14 @@ impl Software {
                     )
                 }
             }
-            None => {
+            (Self::Single(decoder), None) => {
                 // SAFETY: Only the first implicit-order, low-delay picture
                 // may be flushed before the next input.
-                unsafe { self.0.raw_api().flush_frame(planes.as_mut_ptr(), &mut info) }
+                unsafe {
+                    decoder
+                        .raw_api()
+                        .flush_frame(planes.as_mut_ptr(), &mut info)
+                }
             }
         };
         if status != 0 && !(status == dsFramePending && info.iBufferStatus == 0) {

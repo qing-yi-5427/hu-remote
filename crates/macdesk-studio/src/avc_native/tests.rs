@@ -165,6 +165,7 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
     let (expected, mut data) = file[10..].split_at(if hevc { size } else { size / 2 });
     let apple = env::var("HU_QA_AVC_APPLE").as_deref() == Ok("1");
     let ordered = env::var("HU_QA_AVC_ORDERED").as_deref() == Ok("1");
+    let workers = env::var("HU_QA_AVC_WORKERS").is_ok_and(|value| value != "0");
     let pixels_path = path.with_extension("yuv");
     let mut oracle = pixels_path
         .exists()
@@ -231,7 +232,7 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
             if let TestDecoder::Direct(decoder) = &mut d {
                 let flow = &mut decoder.flow;
                 tail = flow.pending.len();
-                if !apple || ordered && mode == "hardware" {
+                if !workers && (!apple || ordered && mode == "hardware") {
                     assert_eq!(tail, 0, "unexpected pending pictures before EOS");
                 }
                 if tail != 0 {

@@ -146,6 +146,7 @@ def private_run(binary, work, args):
         path = work / "result.log"
         env = dict(os.environ, HU_QA_AVC_DESKTOP=desktop, HU_QA_AVC_PATH=str(work),
                    HU_QA_AVC_MODE=args.mode, HU_QA_AVC_ADAPTER=args.adapter,
+                   HU_QA_AVC_WORKERS=str(getattr(args, "workers", 0)),
                    HU_QA_AVC_HEVC="1" if args.hevc else "0",
                    HU_QA_AVC_APPLE="1" if args.apple else "0",
                    HU_QA_AVC_ORDERED="1" if args.ordered else "0")
@@ -186,6 +187,8 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=["software", "hardware", "auto", "warp", "nvdec"],
                         default="auto")
     parser.add_argument("--frames", type=int, default=24)
+    parser.add_argument("--workers", type=int, choices=[0, 2, 3], default=0,
+                        help="test pre-initialization OpenH264 workers with a finite synthetic clip")
     parser.add_argument("--hevc", action="store_true", help="NVDEC HEVC 4:4:4 synthetic stripes")
     parser.add_argument("--apple", action="store_true", help="generate 16-reference High 5.2 POC0 stripes")
     parser.add_argument("--ordered", action="store_true",
@@ -200,6 +203,8 @@ if __name__ == "__main__":
         parser.error("--apple needs >=5 four-stripe captures and cannot be used with --small")
     if args.ordered and not args.apple:
         parser.error("--ordered requires --apple")
+    if args.workers and (args.mode != "software" or not args.small or not args.all_pixels):
+        parser.error("--workers needs --mode software --small --all-pixels")
     if args.hevc and (args.mode != "nvdec" or args.apple or args.small):
         parser.error("--hevc needs --mode nvdec and cannot be used with --apple or --small")
     if args.all_pixels and args.frames > 24:
