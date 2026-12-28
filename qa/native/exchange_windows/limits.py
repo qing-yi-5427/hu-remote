@@ -31,7 +31,18 @@ from mac_fixture import file_message, number, u32
 MIB = 1 << 20
 MAX = 128 * MIB
 FOLDER = "/Users/fixture/Downloads"
-KINDS = ("multi", "reject", "cancel", "cancel-up", "upload", "raw", "awkward", "packed")
+KINDS = (
+    "multi",
+    "paths",
+    "short-up",
+    "reject",
+    "upload",
+    "raw",
+    "awkward",
+    "packed",
+    "cancel",
+    "cancel-up",
+)
 FAULTS = (
     "short",
     "multi",
@@ -53,6 +64,32 @@ def job(size, name=FILE, result=None):
 
 
 def tasks(mode):
+    if mode == "paths":
+        name = "互" * 85
+        remote = ("/" + ("a" * 255)) * 3 + "/" + "b" * 254 + "/" + name
+        assert len(remote.encode()) == 1279 and len(name.encode()) == 255
+        return [
+            dict(
+                job(37, name),
+                remote=remote,
+                invalid=[
+                    "relative.bin",
+                    "//host/file",
+                    "/x/../file",
+                    "/x/./file",
+                    "/x\\file",
+                    "/name\0.dat",
+                    "/folder/CON.txt",
+                    "/folder/LPT7",
+                    "/folder/end.",
+                    "/folder/file:stream",
+                    "/folder/" + name + "x",
+                    remote.replace("bbbb", "bbbbb", 1),
+                ],
+            )
+        ]
+    if mode == "short-up":
+        return [job(1, "short.bin", "error")]
     if mode == "multi":
         return [
             job(size, result=FILE if not i else f"合成-data ({i}).bin")
@@ -134,9 +171,9 @@ class Files(Session):
         # Normalize connection-specific id, keep all other header fields.
         self.signature.update(message[:10] + bytes(4) + body)
         if cmd in (1, 2):
-            up = self.mode in ("multi", "upload", "cancel-up")
+            up = self.mode in ("multi", "upload", "cancel-up", "short-up")
             check(cmd == (2 if up else 1), "wrong direction")
-            path = (FOLDER if up else FOLDER + "/" + j["name"]).encode()
+            path = j.get("remote", FOLDER if up else FOLDER + "/" + j["name"]).encode()
             check(
                 body == u32(int(not up)) + bytes(2) + u32(len(path)) + path + b"\0",
                 "wrong path",
@@ -151,6 +188,8 @@ class Files(Session):
             )
             if j["result"] == "cancel" and self.mode == "cancel-up":
                 check(0 < self.sent < j["size"], "upload was not cancelled in time")
+            if self.mode == "short-up":
+                check(self.stage == 2 and self.sent == 0, "short read leaked bytes")
             self.cancels += 1
             self.finish()
             # A late reply must not affect the next request.
@@ -370,7 +409,7 @@ def run(client, binary, key, trace, mode, jobs, values):
     assert ns > 0 and min(peak) > 0
     for i, j in enumerate(jobs):
         path = trace.parent / f"{client}-{i}.bin"
-        if mode in ("upload", "multi", "cancel-up") or j["result"] in (
+        if mode in ("upload", "multi", "cancel-up", "short-up") or j["result"] in (
             "error",
             "cancel",
         ):

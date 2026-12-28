@@ -24,7 +24,11 @@ export async function run(rfb,{kind,jobs}) {
             last=done;
             if (cancel) controller.abort();
         }};
-        if (['upload','multi','cancel-up'].includes(kind)) {
+        if (kind==='short-up') {
+            const file=new File([Uint8Array.of(42)],name,{lastModified:1733333333000});
+            file.slice=()=>new Blob([]);
+            await assert.rejects(uploadFile(rfb,file,folder,opts));
+        } else if (['upload','multi','cancel-up'].includes(kind)) {
             // Node keeps the source file on disk, as File.slice in the viewer does.
             const path=join(root,String(index),name);
             const file=await openAsBlob(path);
@@ -37,7 +41,8 @@ export async function run(rfb,{kind,jobs}) {
                 assert.equal(last,size);
             }
         } else {
-            const read=downloadFile(rfb,folder+'/'+name,opts);
+            for (const path of job.invalid || []) await assert.rejects(downloadFile(rfb,path));
+            const read=downloadFile(rfb,job.remote??(folder+'/'+name),opts);
             if (cancel || result==='error') await assert.rejects(read);
             else {
                 const received=await read;

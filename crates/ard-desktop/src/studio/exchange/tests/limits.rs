@@ -19,6 +19,9 @@ struct FileJob {
     name: String,
     size: usize,
     result: String,
+    remote: Option<String>,
+    #[serde(default)]
+    invalid: Vec<String>,
 }
 
 fn next(s: &Session) -> Event {
@@ -100,6 +103,12 @@ fn measured() {
     assert!(work.jobs.iter().all(|job| files::safe_name(&job.name)));
     let session = synthetic_session();
     let c = &session.control;
+    let peer = c.peer_addr().unwrap();
+    assert!(peer.ip().is_loopback());
+    assert_eq!(
+        peer.port().to_string(),
+        std::env::var("HU_EXCHANGE_PEER_PORT").unwrap()
+    );
     let ctx = egui::Context::default();
     let profile = Profile {
         username: "fixture".to_owned(),
@@ -109,7 +118,20 @@ fn measured() {
     exchange.writable = true;
     barrier(&session);
     let started = Instant::now();
-    if matches!(work.kind.as_str(), "multi" | "upload" | "cancel-up") {
+    if work.kind == "short-up" {
+        c.upload_reader(
+            "short.bin".into(),
+            "/Users/fixture/Downloads".into(),
+            1,
+            1733333333,
+            std::io::empty(),
+        )
+        .unwrap();
+        assert!(matches!(
+            next(&session),
+            Event::Studio(StudioEvent::TransferError(_))
+        ));
+    } else if matches!(work.kind.as_str(), "multi" | "upload" | "cancel-up") {
         exchange.open(Page::Upload, &profile);
         for (index, job) in work.jobs.iter().enumerate() {
             let source = root.join(index.to_string()).join(&job.name);
@@ -136,7 +158,13 @@ fn measured() {
     } else {
         for (index, job) in work.jobs.iter().enumerate() {
             exchange.open(Page::Download, &profile);
-            exchange.path = format!("/Users/fixture/Downloads/{}", job.name);
+            for path in &job.invalid {
+                assert!(c.download_file(path.clone()).is_err());
+            }
+            exchange.path = job
+                .remote
+                .clone()
+                .unwrap_or_else(|| format!("/Users/fixture/Downloads/{}", job.name));
             exchange.download(c);
             let cancel = job.result == "cancel";
             assert_eq!(pump(&session, &ctx, &mut exchange, cancel), cancel);

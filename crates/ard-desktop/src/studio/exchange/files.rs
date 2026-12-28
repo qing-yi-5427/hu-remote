@@ -14,12 +14,16 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     num::NonZeroIsize,
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
 };
 
 pub(super) const FILE_LIMIT: usize = 128 << 20;
@@ -109,14 +113,64 @@ pub(super) fn safe_name(name: &str) -> bool {
 pub(super) struct Source {
     pub name: String,
     pub modified: u64,
-    pub data: Vec<u8>,
+    pub size: u64,
+    pub reader: SelectedFile,
+}
+
+/// Keep the approved handle through the final EOF. Reopening the filename
+/// on another thread could read a replacement instead of the selected file.
+pub(super) struct SelectedFile {
+    file: fs::File,
+    size: u64,
+    write_time: u64,
+    sent: u64,
+}
+
+impl Read for SelectedFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.file.read(buf)?;
+        self.sent += n as u64;
+        if self.sent > self.size {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if n == 0 {
+            let current = self.file.metadata()?;
+            if self.sent != self.size
+                || current.len() != self.size
+                || current.last_write_time() != self.write_time
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(n)
+    }
+}
+
+impl Source {
+    // Image encoding needs the complete bounded representation. Generic
+    // file uploads pass the reader to the session without this allocation.
+    pub fn into_bytes(mut self) -> Result<Vec<u8>, &'static str> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(self.size as usize)
+            .map_err(|_| "无法读取所选文件。")?;
+        self.reader
+            .read_to_end(&mut data)
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::InvalidData => "文件已更改，请重新选择。",
+                _ => "无法读取所选文件。",
+            })?;
+        Ok(data)
+    }
 }
 
 fn ordinary(meta: &fs::Metadata) -> bool {
     meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
 }
 
-pub(super) fn read(path: &Path, limit: usize) -> Result<Source, &'static str> {
+pub(super) fn open(path: &Path, limit: usize) -> Result<Source, &'static str> {
     let name = leaf(path)
         .ok_or("该文件名无法安全地在 Windows 和 Mac 之间传输。")?
         .to_owned();
@@ -142,23 +196,6 @@ pub(super) fn read(path: &Path, limit: usize) -> Result<Source, &'static str> {
     if meta.len() > limit as u64 {
         return Err(over);
     }
-    let mut data = Vec::new();
-    data.try_reserve_exact(meta.len() as usize)
-        .map_err(|_| bad)?;
-    (&file)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| bad)?;
-    if data.len() > limit {
-        return Err(over);
-    }
-    let current = file.metadata().map_err(|_| bad)?;
-    if current.len() != meta.len()
-        || data.len() as u64 != meta.len()
-        || current.last_write_time() != meta.last_write_time()
-    {
-        return Err("文件已更改，请重新选择。");
-    }
     let modified = meta
         .modified()
         .ok()
@@ -167,16 +204,51 @@ pub(super) fn read(path: &Path, limit: usize) -> Result<Source, &'static str> {
     Ok(Source {
         name,
         modified,
-        data,
+        size: meta.len(),
+        reader: SelectedFile {
+            file,
+            size: meta.len(),
+            write_time: meta.last_write_time(),
+            sent: 0,
+        },
     })
 }
 
 #[derive(PartialEq, Eq, Debug)]
-struct Stamp(u64, SystemTime, u64);
+struct Stamp {
+    volume: u32,
+    index: u64,
+    length: u64,
+    written: SystemTime,
+    created: u64,
+}
 fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if ordinary(&m) => Ok(Some(Stamp(m.len(), m.modified()?, m.creation_time()))),
-        Ok(_) => Err(io::ErrorKind::InvalidInput.into()),
+    // Use the file identity as well as timestamps. A same-name replacement
+    // can inherit the original file's creation time and byte count.
+    let candidate = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path);
+    match candidate {
+        Ok(file) => {
+            let m = file.metadata()?;
+            if !ordinary(&m) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: this handle stays open through the call. The output
+            // buffer has the size and alignment required by Win32.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Some(Stamp {
+                volume: info.dwVolumeSerialNumber,
+                index: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+                length: m.len(),
+                written: m.modified()?,
+                created: m.creation_time(),
+            }))
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -262,12 +334,12 @@ mod tests {
         let file = dir.path().join("文件-é.bin");
         let data = vec![45; 1024];
         fs::write(&file, &data).unwrap();
-        let src = read(&file, 1024).unwrap();
+        let src = open(&file, 1024).unwrap();
         assert_eq!(src.name, "文件-é.bin");
-        assert_eq!(src.data, data);
         assert!(src.modified > 0);
-        assert!(read(&file, 1023).is_err());
-        assert!(read(dir.path(), FILE_LIMIT).is_err());
+        assert_eq!(src.into_bytes().unwrap(), data);
+        assert!(open(&file, 1023).is_err());
+        assert!(open(dir.path(), FILE_LIMIT).is_err());
         let new = dir.path().join("new.dat");
         Destination::selected(new.clone())
             .unwrap()
@@ -291,6 +363,60 @@ mod tests {
         assert_eq!(fs::metadata(new).unwrap().len(), 0);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
+    #[test]
+    fn the_approved_handle_is_not_reopened_and_rejects_growth_or_short_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("picked.bin");
+        fs::write(&file, b"original").unwrap();
+        let src = open(&file, FILE_LIMIT).unwrap();
+        let old = dir.path().join("original.bin");
+        fs::rename(&file, &old).unwrap();
+        fs::write(&file, b"replaced").unwrap();
+        assert_eq!(src.into_bytes().unwrap(), b"original");
+        let src = open(&file, FILE_LIMIT).unwrap();
+        fs::write(&file, b"cut").unwrap();
+        assert!(src.into_bytes().is_err());
+        let src = open(&file, FILE_LIMIT).unwrap();
+        fs::write(&file, b"grew again").unwrap();
+        assert!(src.into_bytes().is_err());
+        assert_eq!(fs::read(old).unwrap(), b"original");
+        assert_eq!(fs::read(file).unwrap(), b"grew again");
+    }
+
+    #[test]
+    fn interrupted_mid_save_and_just_before_commit_leave_no_temp_or_overwrite() {
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("keep.bin");
+        fs::write(&target, b"keep me").unwrap();
+        let payload = vec![78; (2 << 20) + 1];
+        for stop in [2, 4] {
+            let dest = Destination::selected(target.clone()).unwrap();
+            let calls = Cell::new(0);
+            let e = dest
+                .save(&payload, || {
+                    calls.set(calls.get() + 1);
+                    calls.get() != stop
+                })
+                .unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(calls.get(), stop);
+            assert_eq!(fs::read(&target).unwrap(), b"keep me");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+        let dest = Destination::selected(target.clone()).unwrap();
+        let old = dir.path().join("old.bin");
+        fs::rename(&target, &old).unwrap();
+        fs::write(&target, b"new one").unwrap();
+        assert_ne!(
+            stamp(&target).unwrap().unwrap().index,
+            stamp(&old).unwrap().unwrap().index
+        );
+        assert!(dest.save(b"replace", || true).is_err());
+        assert_eq!(fs::read(&old).unwrap(), b"keep me");
+        assert_eq!(fs::read(&target).unwrap(), b"new one");
+    }
+
     #[test]
     fn a_new_destination_cannot_clobber_a_later_file() {
         let dir = tempfile::tempdir().unwrap();

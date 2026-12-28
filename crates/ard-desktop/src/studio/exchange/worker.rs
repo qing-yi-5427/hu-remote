@@ -162,17 +162,19 @@ impl Worker {
                 let perform = || -> Result<Done> {
                     match op {
                         Op::Save(dest, data) => {
-                            dest.save(&data, || gate.live.load(Ordering::Acquire))
-                                .map_err(|_| Failure::Invalid("保存失败，请重新选择位置。"))?;
+                            dest.save(&data, || {
+                                gate.live.load(Ordering::Acquire) && control.accepts_input()
+                            })
+                            .map_err(|_| Failure::Invalid("保存失败，请重新选择位置。"))?;
                             Ok(Done::Saved)
                         }
-                        Op::Load(path) => files::read(&path, files::FILE_LIMIT)
+                        Op::Load(path) => files::open(&path, files::FILE_LIMIT)
                             .map(Done::Loaded)
                             .map_err(Failure::Invalid),
                         Op::ImagePath(path) => {
-                            let data = files::read(&path, files::IMAGE_LIMIT)
-                                .map_err(Failure::Invalid)?
-                                .data;
+                            let data = files::open(&path, files::IMAGE_LIMIT)
+                                .and_then(Source::into_bytes)
+                                .map_err(Failure::Invalid)?;
                             prepare(data)
                         }
                         Op::LocalImage(seq) => {

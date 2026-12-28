@@ -423,12 +423,13 @@ impl Exchange {
     fn finish_work(&mut self, c: &SessionControl, kind: Kind, result: Result<Done, Failure>) {
         match result {
             Ok(Done::Loaded(file)) if self.page == Some(Page::Upload) && self.writable => {
-                let progress = Progress::new(true, file.name.clone(), file.data.len() as u64);
-                match c.upload_file(
+                let progress = Progress::new(true, file.name.clone(), file.size);
+                match c.upload_reader(
                     file.name,
                     self.folder.trim().to_owned(),
-                    file.data,
+                    file.size,
                     file.modified,
+                    file.reader,
                 ) {
                     Ok(()) => self.progress = Some(progress),
                     Err(e) => self.transfer_error(&e.to_string()),
