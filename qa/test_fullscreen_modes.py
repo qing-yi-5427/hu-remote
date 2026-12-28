@@ -44,6 +44,15 @@ class FullscreenModes(unittest.TestCase):
                 samples[index]["displays"]["4K"].update(update)
                 self.assertIn("Windows display mode", verdict(samples)[0])
 
+    def test_maximized_visible_bounds_alone_cannot_certify_the_restore_target(self):
+        samples = trace(maximized=True)
+        samples[0]["normalWorkspace"] = [-3200, -510, -1750, 430]
+        samples[-1]["normalWorkspace"] = [120, 65, 1570, 1005]
+        self.assertIn("unmaximize", verdict(samples)[0])
+        self.assertEqual(display_verdict(samples), [])
+        samples[-1]["normalWorkspace"] = samples[0]["normalWorkspace"]
+        self.assertEqual(verdict(samples), [])
+
     def test_other_monitor_and_window_only(self):
         samples = trace()
         samples[-1]["displays"]["HD"]["hz"] = 59

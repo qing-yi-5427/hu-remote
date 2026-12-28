@@ -127,6 +127,10 @@ def windows_reader(hwnd=None):
         _fields_ = [("size", w.DWORD), ("bounds", w.RECT), ("work", w.RECT),
                     ("flags", w.DWORD), ("device", w.WCHAR * 32)]
 
+    class Placement(c.Structure):
+        _fields_ = [("length", w.UINT), ("flags", w.UINT), ("show", w.UINT),
+                    ("minimum", w.POINT), ("maximum", w.POINT), ("normal", w.RECT)]
+
     class Mode(c.Structure):
         # DEVMODEW through dmDisplayFrequency, then the remaining 8 DWORDs.
         _fields_ = [("name", w.WCHAR * 32), ("spec", w.WORD), ("driver", w.WORD),
@@ -147,6 +151,7 @@ def windows_reader(hwnd=None):
         check(window_pid(hwnd, c.byref(owner)))
     rect = bind("GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
     client = bind("GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+    placement = bind("GetWindowPlacement", w.BOOL, w.HWND, c.POINTER(Placement))
     iconic = bind("IsIconic", w.BOOL, w.HWND)
     zoomed = bind("IsZoomed", w.BOOL, w.HWND)
     dpi = bind("GetDpiForWindow", w.UINT, w.HWND)
@@ -192,10 +197,14 @@ def windows_reader(hwnd=None):
         bounds, area, pid = w.RECT(), w.RECT(), w.DWORD()
         check(rect(hwnd, c.byref(bounds)))
         check(client(hwnd, c.byref(area)))
+        saved = Placement(length=c.sizeof(Placement))
+        check(placement(hwnd, c.byref(saved)))
         check(window_pid(hwnd, c.byref(pid)))
         if pid.value != owner.value:
             raise RuntimeError("Window owner changed")
-        return dict(displays=displays, window=dict(
+        # A maximized HWND can look correct while restoring to another screen.
+        # Keep these workspace coordinates separate from the visible screen bounds.
+        return dict(displays=displays, normalWorkspace=edges(saved.normal), window=dict(
             hwnd=hwnd, pid=pid.value, display=target, bounds=edges(bounds), client=[area.right, area.bottom],
             maximized=bool(zoomed(hwnd)), minimized=bool(iconic(hwnd)), dpi=check(dpi(hwnd))))
 
@@ -331,6 +340,10 @@ def verdict(samples, *, cycles=1, max_gap_ms=None):
         failures.append("window minimized during capture")
     if samples[-1]["window"] != window:
         failures.append("window bounds, DPI or maximization did not restore")
+    if window.get("maximized") and samples[0].get("normalWorkspace") != samples[-1].get("normalWorkspace"):
+        # An intentional rebase after moving a maximized window is possible.
+        # Validate it with an actual unmaximize, not a raw coordinate guess.
+        failures.append("inconclusive: saved normal bounds changed, unmaximize to check monitor and size")
     monitor = samples[0].get("displays", {}).get(display, {})
     full = monitor.get("bounds")
     if not full or (window["bounds"] == full and not window["maximized"]):
