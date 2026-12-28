@@ -99,6 +99,35 @@ class WindowsResize(unittest.TestCase):
                 row["peer"][key] = wrong
                 self.assertTrue(verify(row))
 
+    def test_feedback_must_be_valid_under_the_answer_in_effect(self):
+        peer = self.row["peer"]
+        peer.update(
+            drainBeforeAnswer=True,
+            queuedAudioFeedback=1,
+            queuedVideoFeedback=6,
+            rejectedBeforeAnswer=0,
+        )
+        self.assertEqual(verify(self.row), [])
+        for key in (
+            "rejectedFeedback",
+            "rejectedPriorFeedback",
+            "rejectedAudioFeedback",
+            "rejectedVideoFeedback",
+            "rejectedPriorBeforeMedia",
+            "rejectedBeforeRestartMedia",
+            "rejectedBeforeAnswer",
+        ):
+            with self.subTest(key=key):
+                peer[key] = 1
+                self.assertIn("feedback", verify(self.row))
+                peer[key] = 0
+        for key in ("queuedAudioFeedback", "queuedVideoFeedback", "rejectedBeforeAnswer"):
+            row = deepcopy(self.row)
+            del row["peer"][key]
+            self.assertIn("queue evidence", verify(row))
+        peer["drainBeforeAnswer"] = False
+        self.assertIn("queue evidence", verify(self.row))
+
     def test_restored_size_and_process_ownership_are_independent(self):
         self.row["launchModes"] = [[1680, 1024]]
         self.row["driver"]["bounds"].pop()

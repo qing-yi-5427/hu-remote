@@ -238,7 +238,8 @@ class Driver:
 
 
 class Fixture:
-    def __init__(self):
+    def __init__(self, *, drain_before_answer=False):
+        self.drain_before_answer = drain_before_answer
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.media = rx.streams()
         self.peer = None
@@ -279,6 +280,7 @@ class Fixture:
                             self.media,
                             require_drag=True,
                             require_click=True,
+                            drain_before_answer=self.drain_before_answer,
                         )
                         self.peer.run()
                     finally:
@@ -294,6 +296,23 @@ def verify(row):
     errors = list(row["errors"])
     peer, driver, process = row["peer"], row["driver"], row["process"]
     errors.extend(rx.failures(peer))
+    if any(
+        peer.get(key, 0) != 0
+        for key in (
+            "rejectedPriorFeedback",
+            "rejectedPriorBeforeMedia",
+            "rejectedVideoFeedback",
+            "rejectedAudioFeedback",
+            "rejectedBeforeRestartMedia",
+        )
+    ):
+        errors.append("feedback")
+    if peer.get("drainBeforeAnswer") is True:
+        for key in ("queuedAudioFeedback", "queuedVideoFeedback", "rejectedBeforeAnswer"):
+            if type(peer.get(key)) is not int or peer[key] < 0:
+                errors.append("queue evidence")
+    elif any(peer.get(key, 0) for key in ("queuedAudioFeedback", "queuedVideoFeedback")):
+        errors.append("queue evidence")
     if row["launchModes"] != [list(rx.INITIAL)]:
         errors.append("launch mode")
     if driver["phase"] != "complete":
@@ -321,8 +340,8 @@ def verify(row):
     return sorted(set(errors))
 
 
-def execute(exe, sha, build, out):
-    fixture = Fixture()
+def execute(exe, sha, build, out, *, drain_before_answer=False):
+    fixture = Fixture(drain_before_answer=drain_before_answer)
     with tempfile.TemporaryDirectory() as directory, fixture.listen() as port:
         client, dpi = stage(directory, port)
         driver = Driver(fixture, build == "release", client, dpi)
@@ -426,6 +445,12 @@ def main():
     parser.add_argument("--build", choices=("release", "native"), required=True)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--drain-before-answer",
+        action="store_true",
+        help="Check already queued feedback under the current answer before replacing it. "
+        "Packets received after the new answer remain subject to the original strict checks.",
+    )
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
     sha = hashlib.sha256(exe.read_bytes()).hexdigest()
@@ -433,7 +458,7 @@ def main():
         parser.error("wrong build identity")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    row = execute(exe, sha, args.build, out)
+    row = execute(exe, sha, args.build, out, drain_before_answer=args.drain_before_answer)
     print(json.dumps(row))
     return int(bool(row["failures"]))
 
