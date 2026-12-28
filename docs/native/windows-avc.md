@@ -61,6 +61,27 @@ foreach ($workers in 0,2,3) {
 
 2026-12-28 本机的 1366×768 序列三种模式都通过 24/24 单元的像素验证。收到最后一个压缩帧时，三种模式的待输出帧数分别是 0、2、3。后两种要显式结束码流才能在这次测试中交付全部图像。静态桌面可能长时间没有新输入，不能把这种积压转移给用户。因此仅保留测试，实时软件路径继续使用原解码模式。首次图层编译落在不同的输入上，这组小样本的分位数不能代表持续吞吐。
 
+## x64 汇编构建与对照
+
+2026-12-28 在本机 Release 的四条带软件回退上，检查到 OpenH264 构建脚本曾静默改用纯 C++。为比较 CPU 侧解码，测试把两份构建分别放到独立 Cargo 目录。对照组设置 `OPENH264_NO_ASM=1` 并校验构建记录，实验组利用 [NASM 3.02 官方 win64 包](https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip) 构建。归档 SHA-256 为 `161d0bfaff53c2f9e9f3e69fd0672323ebabafd1268976a5cec11be92a19aee7`，同时对照 [Scoop 清单](https://github.com/ScoopInstaller/Main/blob/master/bucket/nasm.json)。已下载的归档可用 `--archive` 指定。只向独立编译子进程传入 `NASM` 的绝对路径，不进行系统安装，也不随应用打包。两次都按本次 Cargo 报告的输出路径检查 common 和 decoder 静态库的 MSVC 链接符号，防止误用旧的缓存或 NASM 失败后未察觉。
+
+```powershell
+python -B -m unittest discover -s qa/native/avc -v
+python -B qa/native/avc/simd.py --adapter NVIDIA --apple --split --frames 8 --all-pixels
+python -B qa/native/avc/simd.py --adapter NVIDIA --apple --split --frames 120 --rounds 4
+```
+
+`--split` 将每张 3840×2176 的 testsrc2 合成画面沿高度切为四个不同的 3840×544 条带，仍裁出 2160 行显示。两组复用完全相同的压缩字节，逐轮交换运行顺序。8 次采集时两组各 32/32 输出与 FFmpeg 逐字节一致。另在 RTX 5090 D 上运行 4 轮各 120 次，首条带以外关闭测试回读。以下为一次采集的推送到提交毫秒数。末尾同样需显式结束才能交出最后一个单元。
+
+| 轮次 | C++ P50 / P95 / P99 | 启用汇编 P50 / P95 / P99 |
+| --- | --- | --- |
+| 1 | 11.812 / 12.312 / 13.661 | 11.824 / 12.672 / 13.420 |
+| 2 | 12.141 / 13.427 / 15.830 | 11.692 / 12.611 / 13.223 |
+| 3 | 11.850 / 12.793 / 13.287 | 11.819 / 12.833 / 13.484 |
+| 4 | 11.776 / 12.881 / 13.255 | 11.707 / 12.925 / 13.184 |
+
+前期整机负载变化时另有 3 轮，同一指标 P95 分别跨 16.093–40.137 和 13.645–47.544 ms。去掉 `--split` 的相邻条带相似序列另测 3 轮，P50 分别为 14.856–15.236 和 15.007–15.500 ms。尚未看到稳定的收益，暂不改变生产构建策略。以上验证的是构建产物中有对应汇编实现，不能据此确定每个输入调用了哪些 CPU 指令，也不能代表真实桌面的软件回退已经达标。
+
 ## 许可证
 
 现有 `tools/generate_license_catalog.py` 纳入 openh264-sys2 随附的上游 LICENSE。按 [OpenH264 源码许可](https://github.com/cisco/openh264/blob/master/LICENSE) 保留 BSD 两条款及通知。当前回退从源码构建，请在任何分发前另核实适用的专利许可。不能据此声称适用 [Cisco 官方二进制的许可费安排](https://www.openh264.org/faq.html)。FFmpeg、libx264、libx265 在以上测试中只用于离线生成和核对样本。

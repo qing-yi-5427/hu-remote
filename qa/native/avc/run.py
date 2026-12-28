@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[3]
 TEST = "avc_native::tests::private_desktop"
 
 
-def build(args):
+def build(args, *, env=None, observe=None):
     flags = ["cargo", "test", "--offline", "--locked", "--no-default-features",
              "--features", "qa", "-p", "macdesk-studio", "--lib", "--no-run", "--message-format=json"]
     if args.target_dir:
@@ -29,9 +29,11 @@ def build(args):
     if args.release:
         flags += ["--release"]
     path = None
-    with subprocess.Popen(flags, cwd=ROOT, stdout=subprocess.PIPE) as job:
+    with subprocess.Popen(flags, cwd=ROOT, env=env, stdout=subprocess.PIPE) as job:
         for line in job.stdout:
             m = json.loads(line)
+            if observe:
+                observe(m)
             if m["reason"] == "compiler-message" and m["message"]["level"] == "error":
                 print(m["message"]["rendered"])
             if m["reason"] == "compiler-artifact" and m["target"]["name"] == "macdesk_studio":
@@ -83,9 +85,15 @@ def reference(source, width, height, p3, count, verify, *, hevc=False):
 
 
 def fixture(work, name, width, rows, stripes, desktop_height, frames, p3,
-            *, apple=False, ordered=False, verify=False, hevc=False):
+            *, apple=False, ordered=False, verify=False, hevc=False, split=False):
     source = work / (name + (".hevc" if hevc else ".h264"))
     rate = 60 * stripes
+    # In split mode each set of stripes belongs to one full desktop.
+    # Keep the other synthetic fixtures unchanged for historical comparisons.
+    pattern = f"testsrc2=size={width}x{rows}:rate={rate}"
+    if split:
+        pattern = (f"testsrc2=size={width}x{rows * stripes}:rate=60,fps={rate},"
+                   f"crop={width}:{rows}:0:'mod(n,{stripes})*{rows}'")
     count = frames * stripes
     tags = "colorprim=smpte432:transfer=iec61966-2-1:colormatrix=bt709:fullrange=on" if p3 else (
         "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off")
@@ -99,7 +107,7 @@ def fixture(work, name, width, rows, stripes, desktop_height, frames, p3,
         extra = ["-crf", "26", "-force_key_frames", "expr:lt(n,4)"]
     subprocess.run([
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-        "-f", "lavfi", "-i", f"testsrc2=size={width}x{rows}:rate={rate}",
+        "-f", "lavfi", "-i", pattern,
         "-frames:v", str(count), "-an", "-pix_fmt", "yuv444p" if hevc else "yuv420p",
         "-c:v", "libx265" if hevc else "libx264",
         "-threads", "1" if apple else "4", "-preset", "ultrafast", "-tune", "zerolatency",
