@@ -167,7 +167,13 @@ impl<'a> Driver<'a> {
     fn gate(&mut self, action: GateAction, pointer: &mut PointerState) -> Result<(), Error> {
         match action {
             GateAction::None => (),
-            GateAction::RemoteEnded => return Err(Error::RemoteEnded),
+            GateAction::RemoteEnded => {
+                #[cfg(feature = "qa")]
+                if std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some() {
+                    eprintln!("HU:ROUTE:{} display sleep timeout", self.route.now());
+                }
+                return Err(Error::RemoteEnded);
+            }
             GateAction::Reject => return Err(Error::Protocol("Mac 未确认虚拟显示画面。")),
             GateAction::Hold => {
                 self.restore_control = true;

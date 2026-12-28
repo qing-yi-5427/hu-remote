@@ -308,6 +308,10 @@ impl Route {
     }
 
     pub fn sleep(&self, asleep: bool) {
+        #[cfg(feature = "qa")]
+        if std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some() {
+            eprintln!("HU:ROUTE:{} sleep={asleep}", self.now());
+        }
         let mut state = self.inner.lock().unwrap();
         if asleep {
             state.gate.sleep(self.now());

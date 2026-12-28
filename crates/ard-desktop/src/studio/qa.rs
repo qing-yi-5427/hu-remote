@@ -153,6 +153,12 @@ impl Probe {
                 let mut sample = json!({"t":elapsed.as_millis(),"state":format!("{:?}",app.state),
                     "rfb":v.control.rfb_active(),"size":v.control.display_size(),"frame":v.has_frame(),
                     "monitors":app.monitors.len(),"resizing":app.resizing,"minimized":app.minimized,
+                    "awake":match app.keep_status {
+                        Some(AwakeStatus::Active) => "active",
+                        Some(AwakeStatus::Failed(_)) => "failed",
+                        None if app.awake.is_some() => "starting",
+                        None => "off",
+                    },
                     "wire_bytes":v.control.stats().received_bytes,"updates":v.control.stats().decoded_updates});
                 if let Some(p) = v.player.as_ref() {
                     let a = p.audio.stats();

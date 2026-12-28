@@ -72,6 +72,14 @@ def gpu_load(counters, prefixes):
     return values
 
 
+_handle_count = ctypes.windll.kernel32.GetProcessHandleCount
+_handle_count.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+_handle_count.restype = ctypes.c_int
+_gui_resources = ctypes.windll.user32.GetGuiResources
+_gui_resources.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+_gui_resources.restype = ctypes.c_ulong
+
+
 class TreeSampler(Sampler):
     """CPU time includes exited children. Working set sums can include shared pages."""
 
@@ -134,6 +142,7 @@ class TreeSampler(Sampler):
                 pass
         modules = set()
         ws = private = inspected = 0
+        handles = gdi = user = counted = 0
         for pid in pids:
             try:
                 with closing_handle(win32api.OpenProcess(0x410, False, pid)) as handle:
@@ -141,6 +150,12 @@ class TreeSampler(Sampler):
                     ws += mem["WorkingSetSize"]
                     private += mem["PagefileUsage"]
                     values["memory_pids"] += 1
+                    count = ctypes.c_ulong()
+                    if _handle_count(int(handle), ctypes.byref(count)):
+                        handles += count.value
+                        gdi += _gui_resources(int(handle), 0)
+                        user += _gui_resources(int(handle), 1)
+                        counted += 1
                     names = {
                         Path(process.GetModuleFileNameEx(handle, h)).name.lower()
                         for h in process.EnumProcessModules(handle)
@@ -151,6 +166,8 @@ class TreeSampler(Sampler):
                 continue
         if values["memory_pids"] == len(pids):
             values.update(working_set_mib=ws / MIB, private_mib=private / MIB)
+        if counted == len(pids) and counted:
+            values.update(handles=handles, gdi_objects=gdi, user_objects=user)
         values["module_pids"] = inspected
         for feature, names in {
             "web_runtime": {

@@ -30,6 +30,11 @@ def main():
     parser.add_argument("--language", default="zh-CN", choices=("zh-CN", "en"))
     parser.add_argument("--content", type=int, nargs=2, default=[2560, 1440])
     parser.add_argument("--no-nvdec", action="store_true")
+    parser.add_argument(
+        "--keep-awake",
+        action="store_true",
+        help="Exercise the built-in renewable SSH display lease on a trusted Mac",
+    )
     parser.add_argument("--theme", choices=("light", "dark", "system"), default="system")
     parser.add_argument("--account-form", action="store_true")
     parser.add_argument("--form-end", action="store_true")
@@ -42,6 +47,8 @@ def main():
     exe = args.exe.resolve(strict=True)
     form = args.mode == "form"
     hp = args.mode in ("h264", "hevc", "auto")
+    if args.keep_awake and not (hp or args.mode == "virtual"):
+        parser.error("--keep-awake requires a virtual display session")
     argv = [
         str(exe),
         "--studio",
@@ -71,6 +78,18 @@ def main():
             rel = Path("PerchDesk/trusted-hosts") / hashlib.sha256(key.encode()).hexdigest()
             (Path(temp) / rel).parent.mkdir(parents=True)
             shutil.copyfile(Path(os.environ["LOCALAPPDATA"]) / rel, Path(temp) / rel)
+            if args.keep_awake:
+                ssh_key = args.host.rstrip(".").lower() + "\n22"
+                trust = (
+                    Path("PerchDesk/trusted-ssh-hosts")
+                    / hashlib.sha256(ssh_key.encode()).hexdigest()
+                )
+                source = Path(os.environ["LOCALAPPDATA"]) / trust
+                if not source.is_file() or source.stat().st_size != 32:
+                    parser.error("--keep-awake requires an existing SSH host pin")
+                (Path(temp) / trust).parent.mkdir(parents=True)
+                shutil.copyfile(source, Path(temp) / trust)
+                argv.extend(["--keep-awake", "1"])
             username, password = args.account.read_text(encoding="utf-8-sig").splitlines()[:2]
             cred = json.dumps({"username": username, "password": password}).encode()
             argv += [
@@ -109,7 +128,13 @@ def main():
             env["HU_QA_FORM_END"] = "1"
         if form and args.account_form:
             env["HU_QA_ACCOUNT_FORM"] = "1"
-        child, rows = run(argv, env, cred, args.seconds + 22, out / "process.log")
+
+        def returned_to_manual(events, _elapsed):
+            return not form and any(name == "MANUAL" for name, _ in events)
+
+        child, rows = run(
+            argv, env, cred, args.seconds + 22, out / "process.log", returned_to_manual
+        )
     resources = summarize([], rows)["resources"]
     data = json.loads((out / "window.json").read_text()) if (out / "window.json").exists() else {}
     samples = data.get("samples") or [{}]
@@ -126,6 +151,12 @@ def main():
         if not data.get("ui_capture"):
             errors.append("no UI capture")
     else:
+        if child["requested"] or data.get("elapsed_ms", 0) < args.seconds * 1000:
+            errors.append("session stopped early")
+        if args.keep_awake and (
+            last.get("awake") != "active" or any(s.get("awake") == "failed" for s in samples)
+        ):
+            errors.append("keep-awake lease")
         if data.get("retries", 0) or (out / "process.log").read_bytes().count(b"HU:LOGIN") != 1:
             errors.append("unexpected reconnect")
         if not data.get("first_ready_ms") or data.get("ended"):
@@ -162,6 +193,7 @@ def main():
         errors.append("WebView runtime module present")
     info = {
         "mode": args.mode,
+        "keep_awake": args.keep_awake,
         "process": child,
         "seconds": args.seconds,
         "density": args.density,
