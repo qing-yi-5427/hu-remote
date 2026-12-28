@@ -295,6 +295,11 @@ def main():
         help="use synthetic per-source SRs and 48/24 kHz audio/video clocks on HP loopback",
     )
     ap.add_argument("--numbered", action="store_true")
+    ap.add_argument(
+        "--separate-sampler",
+        action="store_true",
+        help="sample the loopback client job from a separate Python process",
+    )
     ap.add_argument("--clicks", type=int, default=0, help="private-desktop 4K AVC marker responses")
     ap.add_argument(
         "--hevc-vui",
@@ -336,6 +341,8 @@ def main():
     )
     args = ap.parse_args()
     host_pin.check_hint(ap, args.host, args.discovery_ip)
+    if args.separate_sampler and (args.host or args.mode not in ("h264", "hevc")):
+        ap.error("--separate-sampler requires an HP loopback")
     if args.build == "package" and (not args.exe or args.host or args.account):
         ap.error("--build package requires --exe and the silent loopback peer")
     clicks = None
@@ -517,6 +524,7 @@ def main():
             out / "process.log",
             finished,
             private_driver=clicks,
+            separate_sampler=args.separate_sampler,
         )
     errors = check(result, rows, state, args)
     if args.monitors:
@@ -607,6 +615,7 @@ def main():
         chrome=args.chrome,
         monitors=args.monitors,
         clicks=args.clicks,
+        separate_sampler=args.separate_sampler,
         language=args.language,
         theme=args.theme,
         driver_enabled=not args.no_nvdec,

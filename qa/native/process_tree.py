@@ -24,7 +24,9 @@ import win32process as process
 import win32service
 from lan import MIB, ROOT, Sampler, closing_handle
 
-SIGNAL = re.compile(rb"^HU:(WINDOW:\d+|LOGIN|AUTHENTICATED|DISPLAY|MANUAL)\r?$", re.MULTILINE)
+SIGNAL = re.compile(
+    rb"^HU:(WINDOW:\d+|LOGIN|AUTHENTICATED|CONSENT|APPROVED|DISPLAY|MANUAL)\r?$", re.MULTILINE
+)
 
 
 @contextmanager
@@ -215,7 +217,16 @@ def close_child(desktop, pid, signals):
 
 
 def run(
-    argv, env, credentials, deadline_s, log, finished=None, sample_ms=500, *, private_driver=None
+    argv,
+    env,
+    credentials,
+    deadline_s,
+    log,
+    finished=None,
+    sample_ms=500,
+    *,
+    private_driver=None,
+    separate_sampler=False,
 ):
     """Verify the child PID before WM_CLOSE. Optional QA drivers stay on the private desktop."""
     with isolated() as (name, desktop, group):
@@ -256,7 +267,13 @@ def run(
                 process.ResumeThread(th)
                 pipe.write(credentials)
                 pipe.close()
-                with closing(TreeSampler(group, ph, pid)) as sampler:
+                if separate_sampler:
+                    from sample_job import ProcessSampler
+
+                    provider = ProcessSampler(name, pid)
+                else:
+                    provider = TreeSampler(group, ph, pid)
+                with closing(provider) as sampler:
                     while True:
                         exited = (
                             win32event.WaitForSingleObject(ph, sample_ms) != win32event.WAIT_TIMEOUT

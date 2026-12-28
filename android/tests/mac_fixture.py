@@ -301,6 +301,10 @@ class Session:
             self.client.sendall(bytes(4) + u32(1))
             raise ProtocolError("wrong-test-account")
         self.client.sendall(bytes(8))
+        self.begin_session(auth)
+
+    def begin_session(self, auth):
+        """Continue after the synthetic account or guest was approved."""
         self.stats.update(authenticated=True, phase="session-select")
         self.report()
         check(self.receive(1) == b"\xc1", "client-init")
@@ -348,7 +352,7 @@ class Session:
                 if self.preselected:
                     self.stats["virtual"] = True
             elif tag == 10:
-                self.stats["control"] = message[3]
+                self.control_mode(message[3])
             elif tag == 0:
                 # Only the two supported 32-bit little-endian true-color formats.
                 # Preserve the logical colors, including numbered motion markers.
@@ -365,6 +369,8 @@ class Session:
                 check(message == b"\x12\0\0\x02\0\x01\0\0", "acknowledgement")
                 break
             check(message[0] in (3, 9, 10, 21), "unexpected-before-ack")
+            if message[0] == 10:
+                self.control_mode(message[3])
         stream = Cipher(algorithms.AES(key), modes.CBC(iv))
         self.encoder, self.decoder = stream.encryptor(), stream.decryptor()
         self.client.settimeout(3)
@@ -376,6 +382,9 @@ class Session:
             self.encrypted_virtual_request()
             self.stats["phase"] = "streaming"
         self.report()
+
+    def control_mode(self, mode):
+        self.stats["control"] = mode
 
     def encrypted_virtual_request(self):
         message = client_message(self.read)
@@ -532,7 +541,7 @@ class Session:
         elif tag == 5:
             self.pointer(message)
         elif tag == 10:
-            self.stats["control"] = message[3]
+            self.control_mode(message[3])
         elif tag == 11:
             self.send(pasteboard(self.text, self.image))
             self.stats["clipboardFromMac"] += 1
