@@ -1,8 +1,9 @@
 """Local fixture sockets and simulated packets. No ADB, LAN or account access."""
 
+import base64
 import json
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 if __package__:
     from . import lan_forward, lan_observe, probe
@@ -33,6 +34,30 @@ class LanSafety(TestCase):
                 lan_observe.block(pin, invalid)
         with self.assertRaises(probe.ProbeError):
             lan_observe.block(b"bad", b"x\ny")
+
+    def test_windows_text_stdin_cannot_shorten_the_checked_fifo_block(self):
+        emulator = Mock(serial="emulator-5588")
+        emulator.shell.return_value = "fifo"
+        running = Mock()
+        running.poll.return_value = None
+        for pin in (bytes(range(32)), b"\r\n" * 16, b"\x1a" * 32):
+            payload = lan_observe.block(pin, b"fixture\nfixture-pass")
+            written = []
+
+            def sink(args, payload=payload, written=written, **values):
+                encoded = values["input"]
+                self.assertNotIn("fixture", " ".join(args))
+                self.assertIn("test -p /proc/self/fd/3 && base64 -d >&3", args[-1])
+                self.assertTrue(encoded.isascii())
+                self.assertFalse(any(b in encoded for b in b"\r\n\x1a"))
+                self.assertEqual(base64.b64decode(encoded, validate=True), payload)
+                written.append(encoded)
+                return Mock(returncode=0)
+
+            with patch.object(lan_observe.subprocess, "run", side_effect=sink):
+                lan_observe.Emulator.write_pipe(emulator, "a" * 24, payload, running)
+            self.assertEqual(len(written), 1)
+            self.assertEqual(written[0], bytes(len(written[0])))
 
     def test_only_private_lan_addresses_on_live_path(self):
         for allowed in ("192.168.0.1", "10.1.2.3", "172.31.1.2"):

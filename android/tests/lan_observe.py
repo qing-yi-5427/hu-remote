@@ -7,6 +7,7 @@ permission for that target should run the live form. No credentials on argv.
 """
 
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -370,27 +371,34 @@ class Emulator(probe.Device):
                 # and close between mkfifo() and the reader's open(), in
                 # which case the kernel discards the unread data. Append
                 # avoids truncating a replaced non-FIFO before fstat.
-                shell = f"test -p {path} && exec 3>>{path} && test -p /proc/self/fd/3 && cat >&3"
-                writer = subprocess.run(
-                    [
-                        "adb",
-                        "-s",
-                        self.serial,
-                        "shell",
-                        "-T",
-                        "run-as",
-                        TARGET,
-                        "sh",
-                        "-c",
-                        shlex.quote(shell),
-                    ],
-                    input=payload,
-                    check=False,
-                    timeout=6,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
+                # Windows adb treats stdin as text even with -T. It stops
+                # at 0x1A and collapses CRLF. Keep the private block off argv
+                # and decode the ASCII transport only into the checked FIFO.
+                shell = f"test -p {path} && exec 3>>{path} && test -p /proc/self/fd/3 && base64 -d >&3"
+                encoded = bytearray(base64.b64encode(payload))
+                try:
+                    writer = subprocess.run(
+                        [
+                            "adb",
+                            "-s",
+                            self.serial,
+                            "shell",
+                            "-T",
+                            "run-as",
+                            TARGET,
+                            "sh",
+                            "-c",
+                            shlex.quote(shell),
+                        ],
+                        input=encoded,
+                        check=False,
+                        timeout=6,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                finally:
+                    encoded[:] = bytes(len(encoded))
                 check(writer.returncode == 0, "QA pipe unavailable")
                 return
             time.sleep(0.1)
