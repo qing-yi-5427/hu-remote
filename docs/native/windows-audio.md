@@ -166,6 +166,8 @@ cargo test --offline --locked --no-default-features --features qa -p ard-desktop
 
 每一项单独要求至少 60 次观测、跨度不少于 60 秒。只有连续日志、单一媒体代、设备一次启动、无缺包、无软件欠载、无播放中断和零余量事件时才估算。其余情况下斜率为空。短片可用于检验计数及直方图。2026-12-29 香港时间，离线 6 项 Rust 诊断测试和 16 项 Python 音频测试通过。静音端点的 190 包切代用例中，收到 75 次具备时钟的画面观测，其中 69 次能关联到播放头。该用例有意缺失 2 包并重开端点，四项斜率均为空。
 
+同一命令 `python -B qa/native/audio/continuity.py path/to/continuity-0.json` 现在同时校验时钟字段。若整个会话落在 CSV 内，`clock_validation` 返回 `full_csv`，由 Python 双遍最小二乘按事件独立复算覆盖率、分位数及斜率。长会话返回 `aggregate_and_prefix_counts`，只验证前缀下界与全程计数、分位数和连续性约束，无法用前缀独立复算剩余时段。旧日志缺少时钟对象则该值为空。校验不改变原有观察值。应另外核查会话诊断中的解码错误、丢弃、授权切换及重连。四份本机静音短测记录通过完整复算检查，新增 4 项独立测试后，Python 音频测试共 20 项通过。
+
 ## 独立静音速率实验
 
 `clock_probe.rs` 仅在带 QA 的测试目标中编译，正常的音频验证脚本跳过此项。专用测试显式打开独立、不持久化的共享音频流，只提交 SILENT。对照流使用应用原参数。各实验流按 [IAudioClockAdjustment](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudioclockadjustment) 的要求增加 RATEADJUST 标志，在启动前的普通线程上调用 [SetSampleRate](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclockadjustment-setsamplerate)，同线程释放。没有调整系统、设备、默认格式或其他会话。应用代码没有使用此接口。

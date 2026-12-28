@@ -8,6 +8,7 @@ import itertools
 import json
 from pathlib import Path
 
+from clock_report import verify
 from timing import estimate, read
 
 REASONS = {
@@ -108,7 +109,9 @@ def analyze(path):
     rows = read(path.with_name(f"audio-{index}.csv"))
     detail = read(path.with_name(f"incidents-{index}.csv"))
     events = validate(summary, rows, detail)
+    clocks = verify(summary, rows) if "clocks" in summary else None
     return {
+        "clock_validation": clocks,
         "summary": summary,
         "prefix_covers_entire_session": summary["rows"] == len(rows),
         "interrupted_ms": summary["interrupted_samples_after_start"] / 48,
