@@ -637,3 +637,23 @@ python -B android/tests/audio_summary.py --output android/.qa/audio-windows.csv 
 ```
 
 音频导出脚本对照原始记录复核顺序、档位、每窗的时钟与性能判定、配对判定及输入摘要格式。有符号音画偏差保留负值。缺测窗口不补零，旧端和试验指标不混合。附加三项导出测试后，Python 274 项通过。
+
+## 阶段十八，输入、剪贴板与认证回归，q34
+
+本轮候选代码为 `7ad5ae8`，含 `77a0d53` 的认证提示及 `d99afec` 的共享媒体计数器。沿用本分支原生预览包标识与调试签名，不覆盖正式安装。命令与此前的离线三 ABI 打包相同。包内的 JNI、DEX、资源、16 KiB 对齐、离线第三方声明及 FFmpeg 源码伴随包均已验证。
+
+| 产物 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `app-preview.apk` | 18112946 | `3C0B1DEA0A1E326FCCA9BB1715532AEEF52A943DD2011A8B9225973D9D704BF5` |
+| `hu-android-aac-source.zip` | 12060700 | `EC38ADEB86C92DA1218B4BE7912A480CB3BC85416C539D4A27066034CA283FAC` |
+
+[构建摘要、窗口统计与剪贴板顺序](../../android/tests/results/avd-validation-q34.json) 包含另四件诊断包的指纹。Kotlin 246 项、Rust Android 接口 27 项、Python 274 项均通过。主机和 x86_64 NDK 的 Clippy 检查通过。专用模拟器冷启动后以调试包运行 43 项，148.1 秒全部通过，无跳过。1080p 合成单带窗口时长 5298 ms，60.0 次提交每秒，解码错误、音轨欠载和 PCM 队列丢弃均为零。首包至提交的 P50/P95/P99 为 29.627/46.525/47.522 ms。仅覆盖该功能套件短窗口，4K、高刷新率、真机和长稳门槛仍开放。
+
+* 连接阶段先显示正在连接，在共享客户端完成认证请求写入之后才按账户认证或请求批准分别更新进度。JNI 测试检查成功路径先收到提交再收到认证完成。静默对端关闭时，两种事件都不应出现。访客批准的完整交互需要单独验收。
+* 在系统已写入本地剪贴板、应用监听器仍未运行时，主线程可能先收到上一条自动读取回复。现在通过系统时间戳与本次连接的本地标记复核。图片要在异步读写完成后再次检查。手动接收仍走显式操作。专门的 `--queued-reply` 钩子会在写入后、监听回调前立即投递一条旧回复，并检查新内容仍在。
+* 叠加上一阶段的复制键超时和 Mac 通知，连续两轮共 20 个场景全部通过。第 7、17 次复制均发生于本地更新上传之前，间隔 82、83 ms，随后读回正确。q32、q33 首次监听的失败记录继续保留，合成重放只能验证已知的覆盖路径，无法追溯此前每次失败的唯一成因。
+
+```powershell
+python -B android/tests/tablet.py --native --disposable-emulator emulator-5588 --report android/.qa/q34-full-suite.json
+python -B android/tests/copy_order.py --disposable-emulator emulator-5588 --late-key --notify --queued-reply --rounds 2 --report android/.qa/q34-copy.json
+```
