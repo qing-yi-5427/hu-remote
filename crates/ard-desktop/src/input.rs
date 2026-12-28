@@ -231,6 +231,7 @@ impl RemoteInput {
             // the Context lock. Leave the ordinary input burst borrowed.
             if let Some(s) = self.studio.as_mut() {
                 s.now = input.time;
+                s.backing = !control.rfb_active();
                 s.magnify = control.supports_magnify();
             }
             let state = (input.modifiers, input.pointer.hover_pos());
@@ -333,6 +334,8 @@ impl RemoteInput {
         send: &mut impl FnMut(Output<'_>) -> bool,
         sync: &mut impl FnMut(ClipboardAction) -> bool,
     ) {
+        let mapped = self.studio.as_ref().map(|s| screen.studio(s.backing));
+        let screen = mapped.as_ref().unwrap_or(screen);
         let mut win = self.win_held();
         let mut native = self
             .studio
@@ -383,6 +386,7 @@ impl RemoteInput {
             if let Some(position) = pointer_motion.take() {
                 self.set_pointer(send, position, false);
             }
+            let mut key_win = win;
             if self.captured && self.studio.is_some() {
                 let boundary = match event {
                     Event::Key { pressed, .. } => Some(*pressed),
@@ -390,7 +394,9 @@ impl RemoteInput {
                     _ => None,
                 };
                 if boundary.is_some() {
-                    self.native_keys(&mut native, boundary, options, send);
+                    key_win = self
+                        .native_keys(&mut native, boundary, options, send)
+                        .unwrap_or(win);
                 }
             }
             let side = native.side;
@@ -415,6 +421,10 @@ impl RemoteInput {
                         PointerButton::Primary => 1,
                         PointerButton::Middle => 2,
                         PointerButton::Secondary => 4,
+                        // ARD Studio does not negotiate extended pointer
+                        // events. 0x80 would announce a seventh byte that
+                        // the fixed-size message does not carry.
+                        PointerButton::Extra1 if self.studio.is_some() => 0,
                         PointerButton::Extra1 => 128,
                         PointerButton::Extra2 => 0,
                     };
@@ -427,7 +437,10 @@ impl RemoteInput {
                         self.modifiers(send, mapped(*modifiers, win));
                         self.buttons |= bit;
                         self.set_pointer(send, screen.map(*pos), true);
-                    } else if !pressed && self.buttons & bit != 0 {
+                    } else if !pressed
+                        && (self.buttons & bit != 0
+                            || bit == 0 && self.studio.is_some() && self.captured)
+                    {
                         self.modifiers(send, mapped(*modifiers, win));
                         self.buttons &= !bit;
                         self.set_pointer(send, screen.map(*pos), true);
@@ -522,6 +535,7 @@ impl RemoteInput {
                         win = false;
                         continue;
                     }
+                    let win = key_win;
                     if self.keyboard_pointer(screen, *key, *pressed, *repeat, send) {
                         continue;
                     }
@@ -700,7 +714,7 @@ impl RemoteInput {
                         },
                         |(_, mods)| mods,
                     );
-                    self.modifiers(send, mapped(local, observed.is_none() && win));
+                    self.modifiers(send, mapped(local, observed.is_none() && key_win));
                     if original == Key::V {
                         self.paste_pending_release = true;
                     }
@@ -782,6 +796,14 @@ pub struct InputOptions {
     pub fullscreen: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PointerSpace {
+    Original,
+    Studio,
+    Backing,
+}
+
+#[derive(Clone)]
 pub struct Screen {
     pub image: Rect,
     pub clip: Rect,
@@ -789,6 +811,12 @@ pub struct Screen {
     clip_px: Rect,
     pixels_per_point: f32,
     source: [u16; 2],
+    pointer_space: PointerSpace,
+    // Studio keeps its chosen scale and pan in fractional coordinates.
+    // Device-pixel snapping belongs to painting and original-screen input.
+    view: Rect,
+    view_clip_px: Rect,
+    view_scale: f32,
 }
 
 impl Screen {
@@ -835,7 +863,11 @@ impl Screen {
         scale_px: Option<f32>,
         pan_px: &mut Vec2,
     ) -> Option<Self> {
-        if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+        if !pixels_per_point.is_finite()
+            || pixels_per_point <= 0.0
+            || !canvas.is_finite()
+            || !pan_px.is_finite()
+        {
             return None;
         }
         // Glow rounds its clip edges to device pixels. Fit and hit-test the same area.
@@ -846,14 +878,28 @@ impl Screen {
             return None;
         }
         let source = egui::vec2(f32::from(width), f32::from(height));
+        let fit = (available_px.x / source.x).min(available_px.y / source.y);
         let size_px = if let Some(scale) = scale_px {
             (source * scale).round().max(Vec2::splat(1.0))
         } else {
-            let fit = (available_px.x / source.x).min(available_px.y / source.y);
             (source * fit).round().clamp(Vec2::splat(1.0), available_px)
         };
+        if !size_px.is_finite() || !fit.is_finite() {
+            return None;
+        }
         let excess = (size_px - available_px).max(Vec2::ZERO) * 0.5;
         *pan_px = pan_px.clamp(-excess, excess);
+        let view_scale = scale_px.unwrap_or(fit);
+        if !view_scale.is_finite() || view_scale <= 0. {
+            return None;
+        }
+        let visible = if scale_px.is_some() {
+            (canvas.size() * pixels_per_point / view_scale).min(source)
+        } else {
+            source
+        };
+        let hidden = source - visible;
+        let view_origin = (hidden * 0.5 - *pan_px / view_scale).clamp(Vec2::ZERO, hidden);
         let image_origin = origin_px + ((available_px - size_px) * 0.5 + *pan_px).round();
         let image_px = Rect::from_min_size(image_origin.to_pos2(), size_px);
         let clip_px = image_px.intersect(Rect::from_min_max(origin_px.to_pos2(), end_px.to_pos2()));
@@ -870,6 +916,10 @@ impl Screen {
             clip_px,
             pixels_per_point,
             source: [width, height],
+            pointer_space: PointerSpace::Original,
+            view: Rect::from_min_size(view_origin.to_pos2(), visible),
+            view_clip_px: clip_px,
+            view_scale,
         })
     }
 
@@ -902,7 +952,66 @@ impl Screen {
             && pos.y < self.clip_px.max.y
     }
 
+    fn studio(&self, backing: bool) -> Self {
+        Self {
+            pointer_space: if backing {
+                PointerSpace::Backing
+            } else {
+                PointerSpace::Studio
+            },
+            ..self.clone()
+        }
+    }
+
+    fn map_studio(&self, pos: Pos2) -> (u16, u16) {
+        // Match clientToElement + Display.absX/Y. Preserve fractional
+        // CSS coordinates until converting into framebuffer pixels.
+        // Outside an ordinary viewport noVNC clips one CSS pixel back.
+        // HP instead clamps to the last *backing* pixel of the crop.
+        // The toolbar may conceal part of an otherwise unchanged image.
+        // Keep the original projection origin so showing the toolbar
+        // cannot move an existing hit by one source pixel.
+        let mut location = (pos.to_vec2() * self.pixels_per_point).to_pos2();
+        if self.view_clip_px != self.clip_px {
+            location = location.max(self.clip_px.min);
+            if self.clip_px.max.x < self.view_clip_px.max.x {
+                location.x = location.x.min(self.clip_px.max.x - 1.);
+            }
+            if self.clip_px.max.y < self.view_clip_px.max.y {
+                location.y = location.y.min(self.clip_px.max.y - 1.);
+            }
+        }
+        let offset = location - self.view_clip_px.min;
+        let clip = |value: f32, span: f32| {
+            f64::from(
+                if self.pointer_space == PointerSpace::Studio && value >= span {
+                    (span - self.pixels_per_point).max(0.)
+                } else {
+                    value.clamp(0., span)
+                },
+            )
+        };
+        // The native surface size already includes the Retina factor.
+        let view = ard_core::hp_control::DisplayView {
+            x: f64::from(self.view.min.x),
+            y: f64::from(self.view.min.y),
+            width: f64::from(self.view.width()),
+            height: f64::from(self.view.height()),
+            fb_width: f64::from(self.source[0]),
+            fb_height: f64::from(self.source[1]),
+        };
+        view.pointer(
+            clip(offset.x, self.view.width() * self.view_scale),
+            clip(offset.y, self.view.height() * self.view_scale),
+            f64::from(self.view_scale),
+            self.source.into(),
+        )
+    }
+
     pub fn map(&self, pos: Pos2) -> (u16, u16) {
+        if self.pointer_space != PointerSpace::Original {
+            return self.map_studio(pos);
+        }
         let closest = self
             .pointer_px(pos)
             .clamp(self.clip_px.min, self.clip_px.max - Vec2::splat(1.0));

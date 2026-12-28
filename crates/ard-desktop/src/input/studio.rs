@@ -15,6 +15,7 @@ pub(super) struct Studio {
     pub config: StudioControls,
     pub now: f64,
     pub locked: bool,
+    pub backing: bool,
     lock: Option<Grab>,
     pub virtual_active: bool,
     pointer: Option<(Pos2, Rect)>,
@@ -132,7 +133,9 @@ impl Studio {
     }
 
     fn clamp(&self, screen: &Screen, pos: Pos2) -> Pos2 {
-        let max = screen.clip.max - Vec2::splat(1.0 / screen.pixels_per_point);
+        // desk-controls.js clamps relative motion to canvas.width-1 CSS
+        // pixels, irrespective of the monitor's device pixel ratio.
+        let max = screen.clip.max - Vec2::splat(1.0);
         pos.clamp(screen.clip.min, max.max(screen.clip.min))
     }
 

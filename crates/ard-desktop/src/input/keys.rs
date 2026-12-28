@@ -243,7 +243,7 @@ thread_local! {
 }
 
 #[derive(Default)]
-pub(super) struct Capture(isize);
+pub(super) struct Capture(isize, #[cfg(test)] Option<Box<RefCell<Pending>>>);
 
 fn focused(hwnd: HWND) -> bool {
     // SAFETY: query handles only. A child control is not the captured viewer.
@@ -269,11 +269,36 @@ impl Capture {
                     ..Pending::default()
                 }
             });
-            return Self(hwnd);
+            return Self(
+                hwnd,
+                #[cfg(test)]
+                None,
+            );
         }
         Self::default()
     }
+    // Drive the same limited metadata reducer as the HWND callback,
+    // with no hook, window handle or operating-system keystrokes.
+    #[cfg(test)]
+    pub(super) fn simulate(
+        &mut self,
+        vk: u16,
+        down: bool,
+        right: bool,
+        repeat: bool,
+        time: u32,
+    ) -> Modifiers {
+        assert_eq!(self.0, 0);
+        let mut pending = self.1.get_or_insert_with(Default::default).borrow_mut();
+        let flags = (isize::from(right) << 24) | (isize::from(repeat) << 30);
+        pending.observe(vk, down, flags, time);
+        pending.current.local()
+    }
     pub fn drain(&self) -> Frame {
+        #[cfg(test)]
+        if let Some(pending) = self.1.as_ref() {
+            return pending.borrow_mut().drain();
+        }
         if self.0 == 0 || !focused(self.0 as _) {
             return Frame::default();
         }
@@ -367,17 +392,19 @@ impl RemoteInput {
         before: Option<bool>,
         options: &InputOptions,
         send: &mut impl FnMut(Output<'_>) -> bool,
-    ) {
+    ) -> Option<bool> {
         if frame.overflow {
             *frame = Frame::default();
             self.release_with(send);
-            return;
+            return None;
         }
         while let Some(Step(side, change)) = frame.steps.pop_front() {
             frame.side = side;
             if let Change::Boundary(down) = change {
                 if Some(down) == before {
-                    break;
+                    // egui does not carry Win. The frame-end key state may
+                    // already describe a later shortcut in this same batch.
+                    return Some(side.local().mac_cmd);
                 }
                 continue;
             }
@@ -408,6 +435,7 @@ impl RemoteInput {
                 }
             }
         }
+        None
     }
 }
 

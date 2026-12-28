@@ -170,7 +170,9 @@ fn locked_device_deltas_are_not_replayed_as_absolute_click_positions() {
                 key(Key::Escape, true)
             ]
         ),
-        [Pointer(799, 0, 1), Pointer(799, 0, 0)]
+        // A locked noVNC synthetic pointer stops at CSS coordinate
+        // 399. At 2x backing scale the server receives 798.
+        [Pointer(798, 0, 1), Pointer(798, 0, 0)]
     );
     assert!(!h.input.pointer_locked());
     assert!(h.input.ui_pointer(&h.screen).is_none());
@@ -749,4 +751,110 @@ fn image_paste_honors_cross_frame_keydown_and_cancels_on_blur_or_ime() {
         );
         assert_eq!(out.last(), Some(&Remote(COMMAND, false)));
     }
+}
+
+#[test]
+fn win_between_repaints_remains_held_until_the_actual_release() {
+    use Output::Key as Remote;
+    for (vk, right) in [(91, false), (92, true)] {
+        let mut h = Harness::default();
+        let capture = &mut h.state().keys.capture;
+        capture.simulate(vk, true, right, false, 0);
+        capture.simulate(65, true, false, false, 8);
+        capture.simulate(65, false, false, false, 15);
+        capture.simulate(vk, false, right, false, 22);
+        // Like egui-winit on Windows, no mac_cmd and no Win-specific events.
+        let symbol = CONTROL + u32::from(right);
+        assert_eq!(
+            h.frame(
+                0.03,
+                &[
+                    key(Key::A, true),
+                    Event::Text("a".to_string()),
+                    key(Key::A, false)
+                ]
+            ),
+            [
+                Remote(symbol, true),
+                Remote(97, true),
+                Remote(97, false),
+                Remote(symbol, false),
+            ]
+        );
+        assert!(h.frame(0.05, &[]).is_empty());
+    }
+}
+
+#[test]
+fn side_buttons_do_not_mark_fixed_size_studio_pointer_packets_as_extended() {
+    let mut h = Harness::default();
+    let pos = pos2(33., 47.);
+    for extra in [PointerButton::Extra1, PointerButton::Extra2] {
+        let side = |pressed| Event::PointerButton {
+            pos,
+            button: extra,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let events = [
+            button(pos, true),
+            side(true),
+            side(false),
+            button(pos, false),
+        ];
+        let actual = h.frame(0., &events);
+        assert_eq!(
+            actual,
+            [1, 1, 1, 0].map(|mask| Output::Pointer(33, 47, mask))
+        );
+    }
+}
+
+#[test]
+fn studio_retains_css_scale_and_separates_drag_edges_from_original_screen() {
+    let make = |dpi, scale| {
+        Screen::place_zoomed(
+            Rect::from_min_size(Pos2::ZERO, vec2(960., 600.) * scale),
+            [960, 600],
+            dpi,
+            scale,
+            &mut Vec2::default(),
+        )
+        .unwrap()
+    };
+    let screen = make(1.5, 0.25);
+    let last = screen.clip.max;
+    assert_eq!(screen.map(last), (959, 599));
+    assert_eq!(screen.studio(false).map(last), (956, 596));
+    assert_eq!(screen.studio(true).map(last), (959, 599));
+    let image = make(1.25, 0.75);
+    // This CSS height lies exactly between two device pixels.
+    assert_eq!(image.image_px.height(), 563.);
+    for backing in [true, false] {
+        let view = image.studio(backing);
+        let target = pos2(360., 225.);
+        assert_eq!(view.map(target), (480, 300));
+        let clipped = view
+            .clipped_to(Rect::from_min_max(pos2(0., 80.), image.clip.max))
+            .unwrap();
+        assert_eq!(clipped.map(target), (480, 300));
+        assert!(!clipped.contains(pos2(1., 67.)));
+    }
+}
+
+#[test]
+fn scaled_crop_preserves_subpixel_pan_and_limits_virtual_backing_coordinates() {
+    let mut pan = vec2(138., 102.) * 1.875;
+    let image = Screen::place_zoomed(
+        Rect::from_min_size(Pos2::ZERO, vec2(480., 300.) * 1.25),
+        [960, 600],
+        1.5,
+        1.25,
+        &mut pan,
+    )
+    .unwrap();
+    assert_eq!(image.studio(true).map(pos2(-3., -1.)), (102, 48));
+    assert_eq!(image.studio(true).map(pos2(700., 600.)), (581, 347));
+    assert_eq!(image.studio(false).map(pos2(700., 600.)), (581, 347));
+    assert!(Screen::place_zoomed(image.clip, [960, 600], f32::MAX, 6., &mut pan).is_none());
 }
