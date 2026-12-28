@@ -114,8 +114,12 @@ fn unpack<const N: usize>(
     let mut start = usize::from(rect.y) * stride + usize::from(rect.x) * 4;
     for row in inflater.output().chunks_exact(row_bytes) {
         let dst = &mut pixels.data[start..start + width * 4];
-        for (group, &byte) in dst.chunks_mut(N * 4).zip(row) {
-            group.copy_from_slice(&palette[byte as usize].as_flattened()[..group.len()]);
+        let (groups, tail) = dst.as_chunks_mut::<4>().0.as_chunks_mut::<N>();
+        for (group, &byte) in groups.iter_mut().zip(row) {
+            *group = palette[byte as usize];
+        }
+        if !tail.is_empty() {
+            tail.copy_from_slice(&palette[row[groups.len()] as usize][..tail.len()]);
         }
         start += stride;
     }

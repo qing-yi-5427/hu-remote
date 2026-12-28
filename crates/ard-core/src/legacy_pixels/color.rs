@@ -51,16 +51,19 @@ impl Quant {
         Ok(())
     }
 
+    // Only partial updates and cache entries carry chroma AC. Full tiles
+    // always have a single offset for the whole 8x8 block.
+    pub(super) fn render_full(&self, coeffs: &Coefficients) -> Tile {
+        let chroma = |dc: i16| flat(i32::from(dc) * i32::from(self.chroma[0]));
+        plane(&coeffs.y, &self.luma).tint(chroma(coeffs.cb[0]), chroma(coeffs.cr[0]))
+    }
+
     pub(super) fn render(&self, coeffs: &Coefficients) -> Tile {
         let y = plane(&coeffs.y, &self.luma);
         let cb = plane(&coeffs.cb, &self.chroma);
         let cr = plane(&coeffs.cr, &self.chroma);
         if let (Plane::Flat(cb), Plane::Flat(cr)) = (&cb, &cr) {
-            let offsets = offsets(*cb, *cr);
-            return match y {
-                Plane::Flat(v) => [pixel(v, offsets); 64],
-                Plane::Block(values) => values.map(|v| pixel(v, offsets)),
-            };
+            return y.tint(*cb, *cr);
         }
         let (y, cb, cr) = (y.samples(), cb.samples(), cr.samples());
         std::array::from_fn(|i| from_ycbcr(y[i], cb[i], cr[i]))
@@ -92,6 +95,14 @@ enum Plane {
 }
 
 impl Plane {
+    fn tint(self, cb: u8, cr: u8) -> Tile {
+        let offsets = offsets(cb, cr);
+        match self {
+            Plane::Flat(v) => [pixel(v, offsets); 64],
+            Plane::Block(values) => values.map(|v| pixel(v, offsets)),
+        }
+    }
+
     fn samples(self) -> [u8; 64] {
         match self {
             Plane::Flat(v) => [v; 64],
@@ -129,23 +140,26 @@ pub(super) fn flat(dc: i32) -> u8 {
 // exceptionally large quantized coefficients, without debug overflow.
 #[inline]
 fn axis(input: [i32; 8], shift: u32) -> [i32; 8] {
-    let [a, b, c, d, e, f, g, h] = input.map(i64::from);
-    let z = (c + g) * 4433;
-    let t2 = z - g * 15137;
-    let t3 = z + c * 6270;
+    // Only additions and integer multiplications precede descaling, so
+    // all intermediate values can use the same modulo-2^32 arithmetic.
+    use std::num::Wrapping;
+    let [a, b, c, d, e, f, g, h] = input.map(Wrapping);
+    let z = (c + g) * Wrapping(4433);
+    let t2 = z - g * Wrapping(15137);
+    let t3 = z + c * Wrapping(6270);
     let t0 = (a + e) << 13;
     let t1 = (a - e) << 13;
     let (s0, s1, s2, s3) = (t0 + t3, t1 + t2, t1 - t2, t0 - t3);
 
-    let z1 = (h + b) * -7373;
-    let z2 = (f + d) * -20995;
-    let z5 = (h + d + f + b) * 9633;
-    let z3 = (h + d) * -16069 + z5;
-    let z4 = (f + b) * -3196 + z5;
-    let o0 = h * 2446 + z1 + z3;
-    let o1 = f * 16819 + z2 + z4;
-    let o2 = d * 25172 + z2 + z3;
-    let o3 = b * 12299 + z1 + z4;
+    let z1 = (h + b) * Wrapping(-7373);
+    let z2 = (f + d) * Wrapping(-20995);
+    let z5 = (h + d + f + b) * Wrapping(9633);
+    let z3 = (h + d) * Wrapping(-16069) + z5;
+    let z4 = (f + b) * Wrapping(-3196) + z5;
+    let o0 = h * Wrapping(2446) + z1 + z3;
+    let o1 = f * Wrapping(16819) + z2 + z4;
+    let o2 = d * Wrapping(25172) + z2 + z3;
+    let o3 = b * Wrapping(12299) + z1 + z4;
 
     let round = 1 << (shift - 1);
     [
@@ -158,10 +172,16 @@ fn axis(input: [i32; 8], shift: u32) -> [i32; 8] {
         s1 - o2,
         s0 - o3,
     ]
-    .map(|value| (value + round) as i32 >> shift)
+    .map(|value| (value + Wrapping(round)).0 >> shift)
 }
 
 pub(super) fn idct(mut block: [i32; 64]) -> [u8; 64] {
+    if block[8..].iter().all(|&v| v == 0) {
+        // With no vertical AC, the column pass makes eight identical rows.
+        let line = std::array::from_fn(|i| block[i] << 2);
+        let row = axis(line, 18).map(limit);
+        return std::array::from_fn(|i| row[i % 8]);
+    }
     for c in 0..8 {
         let column = std::array::from_fn(|r| block[8 * r + c]);
         let result = if column[1..].iter().all(|v| *v == 0) {

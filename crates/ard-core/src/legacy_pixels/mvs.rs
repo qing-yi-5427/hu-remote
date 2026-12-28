@@ -380,7 +380,7 @@ impl Mvs {
                     if !body.flag()? {
                         previous_dct = Some((
                             dpcm.predict(&mut body, thresholds)?,
-                            self.quant.render(&dpcm),
+                            self.quant.render_full(&dpcm),
                         ));
                     }
                     let (baseline, rendered) = previous_dct
