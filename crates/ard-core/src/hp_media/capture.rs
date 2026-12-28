@@ -76,6 +76,9 @@ pub struct CaptureStats {
     pub retired: u64,
     pub late: u64,
     pub superseded: u64,
+    /// Minimum cumulative eligible output count across the negotiated stripes.
+    /// As in the legacy sink, these need not belong to the same capture.
+    pub stripe_sets: u64,
     pub presented: u64,
     pub commits: u64,
     /// Committed captures carrying a timestamp from a submitted stripe's SR.
@@ -85,6 +88,9 @@ pub struct CaptureStats {
     pub catch_ups: u64,
     pub input_waits: u64,
     pub adaptive_waits: u64,
+    /// An early timer fired, the capture remained queued and the guarded
+    /// fallback deadline was armed. Excludes prefix-tail waits.
+    pub guarded_waits: u64,
     pub tail_waits: u64,
     pub tail_timeouts: u64,
 }
@@ -136,6 +142,13 @@ impl Run {
             && self.mask == mask
             && now.saturating_duration_since(self.at) <= Duration::from_millis(TAIL_MS)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Timer {
+    Ordinary,
+    Expedite,
+    Rearmed,
 }
 
 struct Wait {
@@ -305,6 +318,7 @@ pub struct CaptureQueue<T> {
     minimum_source: Option<i64>,
     catching_up_to: Option<i64>,
     shown: [Option<(i64, u64)>; 4],
+    stripe_draws: [u64; 4],
     pending: BTreeMap<u64, Meta>,
     groups: BTreeMap<i64, Group<T>>,
     decoded_count: usize,
@@ -330,6 +344,7 @@ impl<T> CaptureQueue<T> {
             minimum_source: None,
             catching_up_to: None,
             shown: [None; 4],
+            stripe_draws: [0; 4],
             pending: BTreeMap::new(),
             groups: BTreeMap::new(),
             decoded_count: 0,
@@ -487,6 +502,14 @@ impl<T> CaptureQueue<T> {
             self.stats.superseded += 1;
             return Ok(());
         }
+        self.stripe_draws[i] += 1;
+        if self.stripe_draws[i] == self.stats.stripe_sets + 1
+            && self.stripe_draws[..usize::from(self.config.answer.video.stripes)]
+                .iter()
+                .all(|&n| n > self.stats.stripe_sets)
+        {
+            self.stats.stripe_sets += 1;
+        }
         self.timing.check_guard();
         let previous = self.groups.get(&source).and_then(|g| g.frames[i].as_ref());
         if !self.newer(stripe, source, don) || previous.is_some_and(|f| f.don > don) {
@@ -575,18 +598,18 @@ impl<T> CaptureQueue<T> {
         (earlier, same)
     }
 
-    fn check_timer(&mut self, source: i64, now: Instant) -> bool {
+    fn check_timer(&mut self, source: i64, now: Instant) -> Timer {
         let single = self.groups.len() == 1;
         let Some(g) = self.groups.get_mut(&source) else {
-            return false;
+            return Timer::Ordinary;
         };
         if g.mask == self.full {
-            return false;
+            return Timer::Ordinary;
         }
         let wait = &mut g.wait;
         let elapsed = now.saturating_duration_since(g.start).as_millis() as u64;
         if wait.next.is_none_or(|deadline| elapsed < deadline) {
-            return false;
+            return Timer::Ordinary;
         }
         wait.next = None;
         if wait.expected != 0
@@ -599,7 +622,7 @@ impl<T> CaptureQueue<T> {
             }
             wait.tail = true;
             wait.next = Some(TAIL_MS);
-            return false;
+            return Timer::Ordinary;
         }
         if wait.tail && elapsed >= TAIL_MS {
             self.stats.tail_timeouts += 1;
@@ -607,7 +630,7 @@ impl<T> CaptureQueue<T> {
         wait.tail = false;
         if elapsed >= wait.normal {
             wait.waited = true;
-            return false;
+            return Timer::Ordinary;
         }
         if wait.repeating && elapsed >= REPEAT_MS {
             wait.short = true;
@@ -636,7 +659,7 @@ impl<T> CaptureQueue<T> {
             if elapsed < wait.ordinary {
                 self.stats.input_waits += 1;
             }
-            return true;
+            return Timer::Expedite;
         }
         let fallback = if wait.repeating && !wait.short {
             REPEAT_MS
@@ -648,7 +671,7 @@ impl<T> CaptureQueue<T> {
         } else {
             fallback
         });
-        false
+        Timer::Rearmed
     }
 
     fn eligible(&self, source: i64, last: i64, expedited: bool, now: Instant) -> bool {
@@ -691,12 +714,13 @@ impl<T> CaptureQueue<T> {
         let first = *self.groups.first_key_value()?.0;
         let last = *self.groups.last_key_value()?.0;
         self.timing.check_guard();
-        let expedited = self.check_timer(last, now);
+        let timer = self.check_timer(last, now);
         let mut source = None;
         let mut debt = 0u8;
         for (&n, g) in &self.groups {
             let (earlier, same) = self.owed(n);
-            let eligible = same == 0 && self.eligible(n, last, n == last && expedited, now);
+            let eligible =
+                same == 0 && self.eligible(n, last, n == last && timer == Timer::Expedite, now);
             if eligible && earlier == 0 && n == first {
                 source = Some(n);
                 break;
@@ -705,6 +729,9 @@ impl<T> CaptureQueue<T> {
                 source = Some(n);
             }
             debt |= g.mask;
+        }
+        if timer == Timer::Rearmed && source != Some(last) {
+            self.stats.guarded_waits += 1;
         }
         let source = source?;
         while self

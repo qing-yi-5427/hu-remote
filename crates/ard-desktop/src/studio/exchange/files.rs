@@ -30,7 +30,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 pub(super) const FILE_LIMIT: usize = 128 << 20;
 pub(super) const IMAGE_LIMIT: usize = 8 << 20;
 
-pub(super) struct Owner(pub isize);
+pub(in crate::studio) struct Owner(pub isize);
 impl HasDisplayHandle for Owner {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         Ok(DisplayHandle::windows())
@@ -313,7 +313,7 @@ fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
 
 // The picker is the overwrite confirmation. A new or changed object
 // after that confirmation must not be replaced by a delayed write.
-pub(super) struct Destination {
+pub(in crate::studio) struct Destination {
     path: PathBuf,
     confirmed: Option<Stamp>,
 }
@@ -336,7 +336,11 @@ impl Destination {
             path,
         })
     }
-    pub fn save_content(self, data: &Content, active: impl Fn() -> bool) -> io::Result<()> {
+    pub(in crate::studio::exchange) fn save_content(
+        self,
+        data: &Content,
+        active: impl Fn() -> bool,
+    ) -> io::Result<()> {
         let (file, len) = match data {
             Content::Memory(bytes) => return self.save(bytes, active),
             Content::Staged(file, len) => (file, len),
@@ -364,7 +368,7 @@ impl Destination {
             Ok(())
         })
     }
-    fn save(self, data: &[u8], active: impl Fn() -> bool) -> io::Result<()> {
+    pub(in crate::studio) fn save(self, data: &[u8], active: impl Fn() -> bool) -> io::Result<()> {
         self.commit(active, |out, active| {
             for chunk in data.chunks(1 << 20) {
                 if !active() {

@@ -59,7 +59,10 @@ pub struct Presented {
     pub stamp: MediaStamp,
     pub shown_at: Instant,
     pub queue: CaptureStats,
-    pub waiting: usize,
+    pub waiting: u16,
+    pub backlog: u16,
+    /// Age of the oldest remaining input after taking the last decoder batch.
+    pub queue_ms: u32,
 }
 
 // The desktop observer runs synchronously and keeps only the most recent
@@ -490,7 +493,7 @@ impl Stream {
         control: &SessionControl,
         position: Option<&Position>,
         dirty: bool,
-        waiting: usize,
+        (waiting, queue_ms): (usize, u32),
         observe: &Observer,
     ) -> Result<()> {
         if dirty && (self.prepared.is_some() || self.attached) {
@@ -517,7 +520,11 @@ impl Stream {
                 stamp: frame.stamp,
                 shown_at: committed,
                 queue: self.queue.stats,
-                waiting,
+                // The inbox holds at most 128 pictures. The capture queue
+                // adds up to 256 pending decode tokens and 16 acknowledgements.
+                waiting: waiting as u16,
+                backlog: (self.queue.backlog() + waiting) as u16,
+                queue_ms,
             });
             self.publish(control, position, false, observe)?;
         }
@@ -593,7 +600,10 @@ fn run(
                 .consider(&pending.pictures, &mut active.queue, &mut active.gpu);
         }
         pending.take_batch(&mut batch);
-        let waiting = pending.pictures.len();
+        let age = pending.pictures.front().map_or(0, |p| {
+            p.first_at.elapsed().as_millis().min(u128::from(u32::MAX)) as u32
+        });
+        let waiting = (pending.pictures.len(), age);
         drop(pending);
         let Some(config) = control.video_config() else {
             stream = None;

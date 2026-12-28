@@ -551,3 +551,26 @@ Mac 没有响应高性能请求	the Mac did not respond to the High Performance 
 高性能连接已中断。将重新申请标准虚拟屏幕。	High Performance was interrupted. Reconnecting to request a standard virtual screen.
 高性能连接已中断。已切换到标准虚拟屏幕。	High Performance was interrupted. Switched to a standard virtual screen.
 未能恢复与 Mac 的连接。请点“连接”重试。	Could not reconnect to the Mac. Select Connect to try again.
+导出会话诊断	Export session diagnostics
+导出 JSON	Export JSON
+已导出会话诊断。	Session diagnostics exported.
+JSON 预览	JSON preview
+导出文件只包含连接状态和运行统计。	The export contains only session status and performance statistics.
+防休眠已启用	Keep awake is on
+防休眠未生效	Keep awake failed
+正在启用防休眠…	Starting keep awake…
+防休眠未启用	Keep awake is off
+最近	Last
+输入后提前提交	Expedited after input
+自适应提交	Adaptive commits
+延长等待	Extended waits
+10 秒提交间隔	Commit intervals over 10 s
+收包	Packets
+组装	Assembled
+网络 · 最近一次报告	Network · Latest report
+组装停顿	assembly stalls
+丢包	Lost
+抖动	Jitter
+音频队列	Audio queue
+正值表示画面较晚，负值表示声音较晚。	Positive values mean video lags. Negative values mean audio lags.
+暂无可对齐的音画时间戳。	No matching audio and video timestamps yet.

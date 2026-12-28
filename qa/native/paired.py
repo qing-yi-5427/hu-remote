@@ -62,6 +62,8 @@ def check(runs):
         previous = last
         if row["build"] != ORDER[index]:
             problems.append("wrong A/B/B/A order at " + tag)
+        if row["schedule"].get("diagnostics"):
+            problems.append("diagnostics panel can perturb timings at " + tag)
         if row["errors"]:
             problems.append("failed media checks in " + tag)
         if any(row[k] != first[k] for k in SOURCE) or row["schedule"] != first["schedule"]:
@@ -177,6 +179,8 @@ def read_run(path):
     row["schedule"] = {key: raw[key] for key in SCHEDULE if key != "pause_ms"}
     row["schedule"]["pause_ms"] = peer["sessions"][0]["pauseMs"]
     row["schedule"]["separate_sampler"] = raw.get("separate_sampler", False)
+    if raw.get("diagnostics"):
+        row["schedule"]["diagnostics"] = True
     row["schedule"]["send_brackets"] = "send_duration_ms" in row
     samples = json.loads((path / "resources.json").read_text(encoding="utf8"))
     row["gap_alignment"] = gap_alignment(

@@ -34,6 +34,12 @@ def sample(index):
 
 
 class Pairs(unittest.TestCase):
+    def test_active_diagnostic_panel_is_not_a_performance_sample(self):
+        rows = [sample(i) for i in range(4)]
+        for row in rows:
+            row["schedule"]["diagnostics"] = True
+        self.assertTrue(compare(rows)["errors"])
+
     def test_keeps_tails_separate_from_resource_means(self):
         rows = [sample(i) for i in range(4)]
         rows[3]["steady_resources"]["cpu_cores"]["mean"] += 1

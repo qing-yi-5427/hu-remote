@@ -18,6 +18,14 @@ enum Step {
     End,
 }
 
+const HP_DIAGNOSTICS: &[Step] = &[
+    Step::Click("tools"),
+    Step::Click("diagnostics"),
+    Step::Capture("diagnostics"),
+    Step::Key(Key::Escape),
+    Step::End,
+];
+
 const STEPS: &[Step] = &[
     Step::Capture("toolbar"),
     Step::Click("tools"),
@@ -97,7 +105,8 @@ fn fixture(config: &Config) -> bool {
         && !config.profile.clipboard_to_mac
         && !config.profile.clipboard_to_windows
         && (config.session == Session::Virtual
-            || (config.session == Session::Share && config.profile.read_only))
+            || (matches!(config.session, Session::Share | Session::HighPerformance)
+                && config.profile.read_only))
 }
 
 pub(in crate::studio) fn target(
@@ -124,6 +133,7 @@ impl Chrome {
         let steps = match (std::env::var("HU_QA_CHROME").as_deref(), cfg.session) {
             (Ok("1"), Session::Virtual) => STEPS,
             (Ok("monitors"), Session::Share) => MONITORS,
+            (Ok("diagnostics"), Session::HighPerformance) => HP_DIAGNOSTICS,
             _ => return None,
         };
         (tag.len() == 32 && tag.bytes().all(|ch| ch.is_ascii_hexdigit()) && fixture(cfg)).then(
@@ -150,10 +160,12 @@ impl Chrome {
     }
 
     pub(super) fn tick(&mut self, app: &Studio, ctx: &Context, root: &Path) {
+        let hp = app.config.session == Session::HighPerformance;
         if !fixture(&app.config)
             || !app.viewer.as_ref().is_some_and(|v| {
                 v.has_frame()
-                    && v.control.display_size() == (960, 600)
+                    && v.control.display_size() == (if hp { (3840, 2160) } else { (960, 600) })
+                    && (!hp || v.player.is_some())
                     && v.control.peer_addr().is_ok_and(|p| p.ip().is_loopback())
             })
             || matches!(self.steps[self.step], Step::End)
@@ -161,7 +173,10 @@ impl Chrome {
             return;
         }
         let now = Instant::now();
-        let after = self.after.get_or_insert(now + Duration::from_millis(300));
+        // HP needs two complete one-second reports before the interval is meaningful.
+        let after = self
+            .after
+            .get_or_insert(now + Duration::from_millis(if hp { 3000 } else { 300 }));
         ctx.request_repaint_after(Duration::from_millis(16));
         if *after > now {
             return;
@@ -262,6 +277,18 @@ impl Chrome {
                     return;
                 }
                 let Some(shot) = image else { return };
+                if label == "diagnostics" {
+                    use std::io::Write;
+                    let Some(preview) = app.diagnostics.as_ref().and_then(|p| p.preview()) else {
+                        return;
+                    };
+                    if std::fs::File::create_new(root.join("session.json"))
+                        .and_then(|mut file| file.write_all(preview.as_bytes()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
                 let h = if label.starts_with("screens-")
                     || matches!(
                         label,

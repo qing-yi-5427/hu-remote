@@ -4,15 +4,25 @@
 
 //! Optional live diagnostics are scoped to one open panel. Do not persist
 //! remote names, pictures, keyboard metadata or server text to the profile.
-use super::{Duration, State, Studio, Viewer, egui, t, theme, vec2};
+mod report;
+use super::{
+    Duration, State, Studio, Viewer, egui,
+    exchange::{Destination, Owner},
+    t, theme, vec2,
+};
+use ard_core::hp_control::feedback::NetworkStats;
 use ard_core::{FrameQuality, RemoteInfo};
 use egui::{Align, ColorImage, Context, Layout, TextureHandle, Ui};
+use report::Report;
 use std::{io::Cursor, sync::Arc};
 
 #[derive(Default)]
 pub(super) struct Panel {
     source: Option<Arc<[u8]>>,
     texture: Option<TextureHandle>,
+    report: Option<Report>,
+    saving: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    notice: Option<&'static str>,
 }
 
 fn decode(bytes: &[u8], png: bool) -> Option<ColorImage> {
@@ -75,6 +85,49 @@ impl Panel {
         self.texture.is_some()
     }
 
+    #[cfg(feature = "qa")]
+    pub(super) fn preview(&self) -> Option<&str> {
+        self.report.as_ref().map(|s| s.json.as_str())
+    }
+
+    fn export(&mut self, ctx: &Context, hwnd: isize) {
+        let Some(report) = self.report.as_ref() else {
+            return;
+        };
+        let Some(path) = Owner(hwnd)
+            .dialog("导出会话诊断")
+            .add_filter("JSON", &["json"])
+            .set_file_name("互-session.json")
+            .save_file()
+        else {
+            self.notice = None;
+            return;
+        };
+        let Ok(dest) = Destination::selected(path) else {
+            self.notice = Some("保存失败，请重新选择位置。");
+            return;
+        };
+        let json = report.json.clone();
+        self.notice = Some("正在保存到 Windows…");
+        self.saving = Some(crate::background(ctx, move || {
+            dest.save(json.as_bytes(), || true)
+                .map_err(|_| String::new())
+        }));
+    }
+
+    fn stream_line(ui: &mut Ui, label: &str, n: NetworkStats) {
+        ui.label(format!(
+            "{}  ·  {} {}  ·  {} {}  ·  {} {:.2} ms",
+            label,
+            t("接收"),
+            n.received,
+            t("丢包"),
+            n.lost,
+            t("抖动"),
+            n.jitter_ms
+        ));
+    }
+
     fn header(&mut self, ui: &mut Ui, viewer: &Viewer, info: &RemoteInfo) {
         if let Some(data) = source(info) {
             if !self
@@ -89,7 +142,8 @@ impl Panel {
                 });
             }
         } else {
-            *self = Self::default();
+            self.source = None;
+            self.texture = None;
         }
         ui.horizontal(|ui| {
             if let Some(icon) = &self.texture {
@@ -121,11 +175,19 @@ impl Panel {
 
     fn body(&mut self, ui: &mut Ui, app: &Studio, v: &Viewer) {
         let Some(info) = v.control.remote_info() else {
-            *self = Self::default();
+            self.source = None;
+            self.texture = None;
+            self.report = None;
             theme::hint(ui, t("正在等待确认虚拟屏画面。"));
             return;
         };
         self.header(ui, v, &info);
+        if self.report.as_ref().is_none_or(|r| {
+            r.at.elapsed() >= Duration::from_millis(500) || r.video.is_some() != v.player.is_some()
+        }) {
+            self.report = Some(Report::capture(app, v, &info));
+        }
+        let report = self.report.as_ref().unwrap();
         ui.separator();
         let session = if v.player.is_some() {
             "高性能虚拟屏幕与声音"
@@ -187,7 +249,7 @@ impl Panel {
                 m.y
             ));
         }
-        if let Some(player) = &v.player {
+        if let Some(status) = &report.video {
             ui.separator();
             let title = t(match app.state {
                 State::Idle => "等待连接",
@@ -198,7 +260,6 @@ impl Panel {
                 State::Closed => "已关闭",
             });
             ui.strong(title);
-            let status = player.status.lock().unwrap();
             if let Some(p) = status.last {
                 let video = p.stream;
                 ui.label(format!(
@@ -221,63 +282,136 @@ impl Panel {
                     p.queue.superseded,
                     t("替换")
                 ));
+                ui.label(format!(
+                    "{} {}  ·  {} {}  ·  {} {}",
+                    t("输入后提前提交"),
+                    p.queue.input_waits,
+                    t("自适应提交"),
+                    p.queue.adaptive_waits,
+                    t("延长等待"),
+                    p.queue.guarded_waits
+                ));
             }
-            if let Some([a, b, c]) = status.quantiles() {
-                ui.label(format!("P50/95/99  {a:.1}/{b:.1}/{c:.1} ms"));
+            if let Some([a, b, c]) = status.intervals {
+                ui.label(format!(
+                    "{} · P50/95/99  {a:.1}/{b:.1}/{c:.1} ms",
+                    t("10 秒提交间隔")
+                ));
+            } else {
+                theme::hint(ui, t("最近 10 秒画面更新不足"));
+            }
+            if let Some(window) = status.pipeline {
+                ui.label(format!(
+                    "{} {} ms  ·  {} {}  ·  {} {}  ·  {} {}  ·  {} {}",
+                    t("最近"),
+                    window.ms,
+                    t("收包"),
+                    window.packets,
+                    t("组装"),
+                    window.assembled,
+                    t("解码"),
+                    window.decoded,
+                    t("提交"),
+                    window.commits
+                ));
             }
             if let Some(net) = &status.network {
+                ui.separator();
+                ui.strong(t("网络 · 最近一次报告"));
                 ui.label(format!(
-                    "UDP {} · {} {}",
+                    "UDP {} · {} {} · {} {}",
                     net.packets.iter().sum::<u64>(),
                     net.assembly.skipped,
-                    t("跳过")
+                    t("跳过"),
+                    net.assembly_stalls,
+                    t("组装停顿")
                 ));
+                if let Some(n) = net.audio_network {
+                    Self::stream_line(ui, t("音频流"), n);
+                }
+                for (i, n) in net.video_network.iter().enumerate() {
+                    if let Some(n) = n {
+                        Self::stream_line(ui, &format!("{} {}", t("分区"), i + 1), *n);
+                    }
+                }
             }
             if let Some(error) = status.failed {
                 ui.label(error);
             }
-            drop(status);
-            let audio = player.audio.stats();
-            ui.label(format!(
-                "AAC-ELD {} · {} {} · {} {}",
-                audio.decoded,
-                audio.underflows,
-                t("欠载"),
-                audio.decode_errors,
-                t("解码错误")
-            ));
-            ui.label(format!(
-                "{} {} · {} {} · {} {}",
-                t("接收"),
-                audio.received,
-                t("拒绝"),
-                audio.rejected,
-                t("丢弃"),
-                audio.queue_drops
-            ));
-            ui.label(format!(
-                "{} {} · {} {:.0}%",
-                t("音频流"),
-                audio.generation.unwrap_or(0),
-                if audio.muted {
-                    t("静音")
-                } else {
-                    t("音量")
-                },
-                audio.volume * 100.
-            ));
-            if let Some(us) = audio.av_skew_us {
-                ui.label(format!("A/V {:.1} ms", us as f64 / 1000.));
+            if let Some(audio) = report.audio {
+                ui.separator();
+                ui.label(format!(
+                    "AAC-ELD {} · {} {} · {} {}",
+                    audio.decoded,
+                    audio.underflows,
+                    t("欠载"),
+                    audio.decode_errors,
+                    t("解码错误")
+                ));
+                ui.label(format!(
+                    "{} {} · {} {} · {} {}",
+                    t("接收"),
+                    audio.received,
+                    t("拒绝"),
+                    audio.rejected,
+                    t("丢弃"),
+                    audio.queue_drops
+                ));
+                ui.label(format!(
+                    "{} {} · {} {:.0}% · {} {:.1} ms",
+                    t("音频流"),
+                    audio.generation.unwrap_or(0),
+                    if audio.muted {
+                        t("静音")
+                    } else {
+                        t("音量")
+                    },
+                    audio.volume * 100.,
+                    t("音频队列"),
+                    audio.queued_samples as f64 * 1000. / f64::from(ard_core::hp_media::AUDIO_RATE)
+                ));
+                match audio.av_skew_us {
+                    Some(us) => {
+                        ui.label(format!("A/V {:.1} ms", us as f64 / 1000.));
+                        theme::hint(ui, t("正值表示画面较晚，负值表示声音较晚。"));
+                    }
+                    None => {
+                        theme::hint(ui, t("暂无可对齐的音画时间戳。"));
+                    }
+                }
             }
         } else {
             v.diagnostics(ui);
         }
+        if app.standard_retry {
+            theme::hint(ui, t("高性能连接已中断。已切换到标准虚拟屏幕。"));
+        }
+        let keep_awake = match app.keep_status {
+            Some(super::AwakeStatus::Active) => "防休眠已启用",
+            Some(super::AwakeStatus::Failed(_)) => "防休眠未生效",
+            None if app.awake.is_some() => "正在启用防休眠…",
+            None => "防休眠未启用",
+        };
+        ui.label(t(keep_awake));
+        ui.separator();
+        egui::CollapsingHeader::new(t("JSON 预览")).show(ui, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&report.json).monospace()).wrap());
+        });
+        theme::hint(ui, t("导出文件只包含连接状态和运行统计。"));
     }
 
     pub(super) fn show(&mut self, ctx: &Context, app: &Studio) -> bool {
         let Some(viewer) = &app.viewer else {
             return true;
         };
+        if let Some(result) = self.saving.as_ref().and_then(crate::poll_background) {
+            self.notice = Some(if result.is_ok() {
+                "已导出会话诊断。"
+            } else {
+                "保存失败，请重新选择位置。"
+            });
+            self.saving = None;
+        }
         ctx.request_repaint_after(Duration::from_millis(500));
         let bounds = ctx.content_rect().size();
         let outcome = egui::Modal::new("studio-diagnostics".into()).show(ctx, |ui| {
@@ -285,12 +419,24 @@ impl Panel {
             theme::heading(ui, t("会话诊断"), 20.);
             theme::menu_scroll(ui);
             egui::ScrollArea::vertical()
-                .max_height((bounds.y - 144.).max(48.))
+                .max_height((bounds.y - if self.notice.is_some() { 178. } else { 144. }).max(48.))
                 .auto_shrink([false, true])
                 .show(ui, |ui| self.body(ui, app, viewer));
+            if let Some(notice) = self.notice {
+                theme::hint(ui, t(notice));
+            }
             ui.add_space(6.);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                theme::button(ui, t("关闭"), true).clicked()
+                let close = theme::button(ui, t("关闭"), true).clicked();
+                let enabled = self.report.is_some() && self.saving.is_none();
+                if ui
+                    .add_enabled_ui(enabled, |ui| theme::button(ui, t("导出 JSON"), false))
+                    .inner
+                    .clicked()
+                {
+                    self.export(ctx, app.hwnd);
+                }
+                close
             })
             .inner
         });

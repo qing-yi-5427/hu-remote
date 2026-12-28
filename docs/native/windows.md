@@ -272,3 +272,23 @@ python -B qa/native/windows_ab.py --build native --mode share --monitors menu --
 ```
 
 离线测试直接运行 v0.3.5 的 `display-info.js`，检查 SetDisplay 字节和菜单排序。自动组依次请求主屏 31、131、231、331。菜单组与 Android 共用加密回环服务端，预期为 31、50、150、142、231、全部。原来的第二块副屏消失时，剩余的第一块副屏无法匹配该位置，会重新选择主屏 231。窗口捕获限于 QA 版的只读合成账户、无剪贴板、私有桌面和本地回环。[两版自动组与原生菜单组](windows-connection-01.json)均收到上述预期命令，未观察到控制、键鼠或剪贴板消息。此处的菜单组由 QA 在原生窗口内触发。固定 960×600 的合成图用于分离选择和尺寸变化，真实多显示器、不同缩放及切换中的几何变化还需实测。
+
+### 会话诊断和本地导出
+
+在原生 Studio 的「工具 → 会话诊断」中查看实时摘要，展开「JSON 预览」核对内容，再用「导出 JSON」自行选择本地文件。默认文件名 `互-session.json`。确认后异步写入同目录的临时文件，成功后再替换。若目标在选择后被另一程序改动，则停止保存。预览和文件均只从固定字段生成，不序列化账号、键盘输入源名称、服务器名称、地址、SSRC、剪贴板、图像、原始时钟或配置对象。UTC 时间、软件版本、尺寸和运行计数会出现在文件里。头像仅在界面显示。
+
+高性能会话按连续两次同代媒体报告计算最近一个区间的收包、组帧、解码和提交数。采样区间实际长度记录在 `pipeline.ms`。缺少上一次样本、代次变更、计数器回退或时钟不前进时不产生差分。显示间隔分位数取最近 10 秒内最多 4096 个 GPU 提交通知。计算分位数、生成 JSON 和窗口排版前解除视频状态锁。网络报告逐音视频流显示最近区间的接收和丢包数，另有累积尚缺、重排、重复、过期与抖动。界面分区从 1 编号，兼容字段 `network.video[].index` 从 0 编号。
+
+* `stripeSets` 是每个分区累计输出数量的最小值。稀疏刷新下，条带可能来自不同画面。`commits` 记录捕获队列确认的提交。前者、后者、显示器扫描次数不可互换。
+* `adaptiveWaits`、`inputWaits` 和 `guardedWaits` 分别跟踪提前提交、其中输入触发的进一步提前提交、提前检查后需要延长等待的次数。缺少尾条带时另计 `tailWaits`。
+* `paintedRefreshes` 在旧版仅指 WebView 刷新。原生 HP 不存在这一阶段，值为空。旧 JS 的解码器跳过计数也没有统一对应值，`droppedStripes` 和 `pipeline.dropped` 留空。迟到、被替换、仅作解码参考的条带分别记录，不能相加作为丢帧率。原生传输数据放在 `transport`，没有旧版 HTTP 媒体桥的批处理统计。
+* 常规声画偏差要求有效的同源 SR 映射，正值表示视频较晚。测试构建的推算不进入导出文件。
+
+以下检查通过 Git 读取 v0.3.5 的实际面板脚本，在 Node 中替换 DOM、保存函数和媒体输入，运行原导出处理器。原生端使用私有桌面、指定回环对端和合成数据，自动打开实际面板、保存界面截图与预览字节。文件写入及覆盖保护另由 Rust 测试验证。脚本不会在 LAN 驱动界面，也不会替用户点击 Windows 保存对话框。带 `--diagnostics` 的轮次不参与性能配对。
+
+```powershell
+node --experimental-vm-modules --no-warnings qa/native/diagnostics-reference.mjs
+python -B qa/native/windows_ab.py --build native --exe $nativeQaExe --mode virtual --chrome 640 480 --seconds 12 --theme light --output .work/diagnostics-rfb
+python -B qa/native/windows_ab.py --build native --exe $nativeQaExe --mode hevc --sender-reports --diagnostics --seconds 10 --theme dark --output .work/diagnostics-hevc
+python -B qa/native/windows_ab.py --build native --exe $nativeQaExe --mode h264 --sender-reports --diagnostics --seconds 10 --language en --theme light --output .work/diagnostics-avc
+```

@@ -1,3 +1,4 @@
+mod sampling;
 use crate::native_audio::WindowsAudio;
 use ard_core::{
     SessionControl, VideoOptions,
@@ -9,6 +10,7 @@ use macdesk_studio::{
     native_video::VideoSurface,
     playback::{Notice, Playback, Presented, Standby, VideoInput},
 };
+pub(super) use sampling::Snapshot;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -23,24 +25,21 @@ pub struct Status {
     pub failed: Option<&'static str>,
     pub waiting_for: Option<&'static str>,
     times: VecDeque<Instant>,
+    sampling: sampling::Sampling,
     #[cfg(feature = "qa")]
     pub(super) cadence: super::qa::cadence::Captures,
 }
 
 impl Status {
+    #[cfg(feature = "qa")]
     pub fn quantiles(&self) -> Option<[f64; 3]> {
-        let mut times = self.times.iter().copied();
-        let mut prev = times.next()?;
-        let mut gaps = Vec::with_capacity(self.times.len());
-        for time in times {
-            gaps.push(time.saturating_duration_since(prev).as_secs_f64() * 1000.);
-            prev = time;
-        }
-        if gaps.is_empty() {
-            return None;
-        }
-        gaps.sort_unstable_by(f64::total_cmp);
-        Some([50, 95, 99].map(|n| gaps[(gaps.len() * n).div_ceil(100) - 1]))
+        sampling::quantiles(self.times.iter().copied())
+    }
+
+    fn report(&mut self, stats: Box<MediaStats>, at: Instant) {
+        let frame = self.last.map(|p| (p.stream.generation, p.queue, p.backlog));
+        self.sampling.record(at, &stats, frame);
+        self.network = Some(stats);
     }
 }
 
@@ -132,7 +131,7 @@ impl Pending {
             MediaEvent::Audio(frame) => {
                 output.submit(frame);
             }
-            MediaEvent::Stats(stats) => events.lock().unwrap().network = Some(stats),
+            MediaEvent::Stats(stats) => events.lock().unwrap().report(stats, Instant::now()),
             _ => (),
         }));
         let mut video = VideoOptions::new(plan.codec, delivery);

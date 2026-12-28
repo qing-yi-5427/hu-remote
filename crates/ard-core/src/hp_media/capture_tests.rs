@@ -327,6 +327,46 @@ fn catch_up_releases_old_layers_and_ignores_preceding_ack() {
 }
 
 #[test]
+fn stripe_sets_count_the_slowest_stripe_even_across_sparse_refreshes() {
+    let mut f = Fixture::new(VideoCodec::Hevc);
+    f.full(0, 0);
+    for (i, stripe) in [0, 0, 2, 1, 3].into_iter().enumerate() {
+        f.now += Duration::from_millis(130);
+        f.submit(4 + i as u64, 1 + i as u16, stripe);
+        f.decode(4 + i as u64);
+        f.now += Duration::from_millis(130);
+        f.drain();
+        assert!(f.queue.acknowledge(1 + i as i64, f.now));
+        assert_eq!(f.queue.stats.stripe_sets, if i == 4 { 2 } else { 1 });
+    }
+    assert_eq!(f.queue.stats.commits, 6);
+    assert_eq!(f.queue.stats.decoded, 9);
+}
+
+#[test]
+fn only_a_rearmed_early_probe_is_counted_as_a_guarded_wait() {
+    let mut f = Fixture::new(VideoCodec::Hevc);
+    for source in 0..=6 {
+        f.full(source, 4 * u64::from(source));
+        f.now += Duration::from_millis(16);
+    }
+    // A lone bottom stripe is not a prefix of the expected full picture.
+    f.submit(28, 7, 3);
+    f.decode(28);
+    let early = f.now + Duration::from_millis(16);
+    assert_eq!(f.queue.deadline(f.now), Some(early));
+    f.gate.guard(f.now);
+    assert!(f.queue.poll(early).is_none());
+    assert_eq!(f.queue.stats.guarded_waits, 1);
+    assert_eq!(f.queue.stats.adaptive_waits, 0);
+    assert!(f.queue.poll(early).is_none());
+    let normal = f.now + Duration::from_millis(36);
+    assert_eq!(f.queue.deadline(early), Some(normal));
+    assert_eq!(f.queue.poll(normal).unwrap().source, 7);
+    assert_eq!(f.queue.stats.guarded_waits, 1);
+}
+
+#[test]
 fn deadline_is_anchored_to_first_stripe_and_timer_never_crosses_generations() {
     for codec in [VideoCodec::Hevc, VideoCodec::H264] {
         for boundary in [119, 120, 121] {
@@ -347,6 +387,7 @@ fn deadline_is_anchored_to_first_stripe_and_timer_never_crosses_generations() {
             );
             let at = f.now + Duration::from_millis(boundary);
             let shown = f.queue.poll(at);
+            assert_eq!(f.queue.stats.guarded_waits, 0);
             assert_eq!(shown.is_some(), boundary >= 120);
             if shown.is_none() {
                 assert_eq!(

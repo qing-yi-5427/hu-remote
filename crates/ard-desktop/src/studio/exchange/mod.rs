@@ -5,6 +5,7 @@
 //! follow vendor/viewer/ard/{mirra-win-ui,studio-images,studio-text}.js.
 //! The original Windows PNG / DIBV5 adapter stays in macdesk-studio.
 mod files;
+pub(super) use files::{Destination, Owner};
 #[cfg(test)]
 mod isolated;
 mod panel;

@@ -57,6 +57,7 @@ pub struct MediaStats {
     #[cfg(feature = "qa")]
     pub stripe_clocks: Option<super::StripeClockStats>,
     pub assembly: AssemblyStats,
+    pub assembly_stalls: u64,
     pub audio: AudioStats,
     pub audio_network: Option<NetworkStats>,
     pub video_network: [Option<NetworkStats>; 4],
@@ -273,6 +274,7 @@ impl Stream {
             deliver(MediaEvent::Video(picture));
         }
         if let Some(stall) = self.video.stall.take() {
+            self.stats.assembly_stalls += 1;
             deliver(MediaEvent::Stalled {
                 generation: id,
                 expected_don: stall.expected_don,
@@ -290,6 +292,7 @@ impl Stream {
     ) -> io::Result<()> {
         let id = self.config.generation;
         if std::mem::take(&mut self.startup_overflow) {
+            self.stats.assembly_stalls += 1;
             deliver(MediaEvent::Stalled {
                 generation: id,
                 expected_don: None,

@@ -301,7 +301,12 @@ def main():
     ap.add_argument("--exe", type=Path)
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--host")
-    ap.add_argument("--keep-awake", action="store_true", help="request the pinned Mac display lease")
+    ap.add_argument(
+        "--diagnostics", action="store_true", help="inspect native 4K HP loopback statistics"
+    )
+    ap.add_argument(
+        "--keep-awake", action="store_true", help="request the pinned Mac display lease"
+    )
     ap.add_argument("--port", type=int, default=5900)
     ap.add_argument("--account", type=Path)
     ap.add_argument("--mode", choices=("h264", "hevc", "share", "virtual"), default="h264")
@@ -421,6 +426,22 @@ def main():
         ap.error("media-only route checks the encrypted native H.264 loopback")
     if bool(args.account) != bool(args.host):
         ap.error("LAN sessions need both --account and --host")
+    if args.diagnostics and (
+        not hp
+        or args.host
+        or args.account
+        or args.interactive
+        or args.clicks
+        or args.build != "native"
+        or args.seconds < 8
+        or args.pause_ms
+        or args.stripes != 4
+        or args.size != "3840x2160"
+        or not args.sender_reports
+    ):
+        ap.error(
+            "--diagnostics requires native four-stripe 4K HP loopback with --sender-reports and >=8s"
+        )
     if args.keep_awake and (not args.host or not hp or args.build not in ("reference", "native")):
         ap.error("--keep-awake requires a pinned Mac and a high-performance QA client")
     if args.hevc_vui != "source" and (args.host or args.mode != "hevc"):
@@ -495,7 +516,7 @@ def main():
                     "0",
                 ]
             )
-        if args.monitors or clicks or args.host:
+        if args.monitors or clicks or args.host or args.diagnostics:
             argv.extend(["--clipboard-to-mac", "0", "--clipboard-to-windows", "0"])
         if hp:
             argv.extend(["--codec", initial_codec, "--native-gpu", "0" if args.no_nvdec else "1"])
@@ -520,6 +541,8 @@ def main():
             env["HU_QA_CHROME"] = "1"
         elif args.monitors == "menu":
             env["HU_QA_CHROME"] = "monitors"
+        elif args.diagnostics:
+            env["HU_QA_CHROME"] = "diagnostics"
         env.pop("HU_QA_DISPLAY_ANSWER", None)
         if args.interactive:
             env["HU_QA_DISPLAY_ANSWER"] = requested_codec or args.mode
@@ -591,6 +614,10 @@ def main():
                 errors.append("window geometry")
             if min(s["drag"] for s in samples.values()) < 24:
                 errors.append("insufficient caption drag area")
+    if args.diagnostics or args.chrome:
+        from diagnostics_report import inspect_report
+
+        errors.extend(inspect_report(out, args.mode))
     backends = None
     if args.interactive or (hp and state and args.build == "native"):
         report = out / "window.json"
@@ -639,6 +666,7 @@ def main():
         requested_codec=requested_codec,
         backends=backends,
         chrome=args.chrome,
+        diagnostics=args.diagnostics,
         monitors=args.monitors,
         clicks=args.clicks,
         separate_sampler=args.separate_sampler,
