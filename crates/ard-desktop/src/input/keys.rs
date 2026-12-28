@@ -3,10 +3,12 @@
 
 //! egui's logical key set omits CapsLock, right/left identity, modifier
 //! taps and several non-text keys. Observe only the captured HWND on its
-//! own thread. No printable keys or text are stored by this observer.
+//! own thread. The observer keeps no raw characters, VKs or scan codes.
+//! egui lacks the keypad multiply key, so handle its mapped X11 action
+//! directly and discard the optional in-frame Text echo.
 use super::{
     CONTROL, InputOptions, Key, MacModifiers, ModifierLayout, Modifiers, Output, RemoteInput,
-    keysym, studio,
+    SessionControl, keysym, studio,
 };
 use std::{
     cell::RefCell,
@@ -25,6 +27,7 @@ use windows_sys::Win32::{
 };
 
 const CAPS: u32 = 0xffe5;
+const KP_MULTIPLY: u32 = 0xffaa;
 const MAX_EVENTS: usize = 128;
 const SHIFT_BIT: u8 = 1;
 const CTRL_BIT: u8 = 2;
@@ -132,6 +135,9 @@ pub(super) enum Location {
     // With NumLock off, VK_CLEAR is forwarded as a special key. Winit
     // also reports its physical Numpad5 to egui as a second, printable 5.
     ClearEcho,
+    // egui has no Key for KP_Multiply. An unmodified press can echo as
+    // Text, while Ctrl prevents that Text event entirely.
+    MultiplyEcho,
 }
 
 #[derive(Default)]
@@ -143,14 +149,13 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    /// egui has no Key for several printing operators. A text-only event
-    /// may use the next keypad location, never a later unrelated key.
-    pub fn keypad_text(&self, text: &str) -> bool {
-        matches!(text.as_bytes(), [b'*' | b',' | b'.' | b'='])
-            && self.steps.iter().find_map(|Step(_, change)| match change {
-                Change::Boundary { down, location } => Some(*location == Location::Keypad && *down),
-                _ => None,
-            }) == Some(true)
+    /// Match only an optional echo of the next keypad multiply. A main
+    /// row shortcut and an IME commit can produce the same character.
+    pub fn multiply_echo(&self) -> bool {
+        self.steps.iter().find_map(|Step(_, change)| match change {
+            Change::Boundary { location, .. } => Some(*location),
+            _ => None,
+        }) == Some(Location::MultiplyEcho)
     }
 }
 
@@ -234,6 +239,9 @@ fn keypad_slot(key: Key) -> Key {
 #[derive(Default)]
 struct Pending {
     owner: isize,
+    // Bound to the captured viewer. All Win32 reads are gated again at
+    // message delivery, even before the next egui update sees revocation.
+    authority: Option<SessionControl>,
     frame: Frame,
     current: Side,
     ctrl_since: Option<u32>,
@@ -246,6 +254,24 @@ impl Pending {
             self.frame.overflow = true;
         } else {
             self.frame.steps.push_back(Step(self.current, change));
+        }
+    }
+
+    fn observe_captured(&mut self, vk: u16, down: bool, flags: isize, time: u32) {
+        if self
+            .authority
+            .as_ref()
+            .is_some_and(SessionControl::accepts_keyboard_input)
+        {
+            self.observe(vk, down, flags, time);
+        } else {
+            // Do not carry earlier edges across a disabled interval.
+            self.frame = Frame {
+                overflow: true,
+                ..Default::default()
+            };
+            self.ctrl_since = None;
+            self.current = Side::default();
         }
     }
 
@@ -316,6 +342,7 @@ impl Pending {
             VK_SNAPSHOT => 0xff61,
             VK_PAUSE => 0xff13,
             VK_CLEAR => 0xff9d,
+            VK_MULTIPLY => KP_MULTIPLY,
             VK_CANCEL => 0xff69,
             VK_VOLUME_MUTE => 0x1008ff12,
             VK_VOLUME_DOWN => 0x1008ff11,
@@ -335,7 +362,7 @@ impl Pending {
                 return;
             }
         };
-        if !repeat {
+        if !repeat || symbol == KP_MULTIPLY {
             if symbol == CAPS && down {
                 self.current.caps = !self.current.caps;
             }
@@ -345,7 +372,12 @@ impl Pending {
                 solo: self.current.left | self.current.right == 0,
             });
         }
-        if vk == VK_CLEAR && !extended && flags >> 16 & 0xff == 0x4c {
+        if vk == VK_MULTIPLY && down {
+            self.push(Change::Boundary {
+                down,
+                location: Location::MultiplyEcho,
+            });
+        } else if vk == VK_CLEAR && !extended && flags >> 16 & 0xff == 0x4c {
             self.push(Change::Boundary {
                 down,
                 location: Location::ClearEcho,
@@ -377,9 +409,11 @@ fn focused(hwnd: HWND) -> bool {
 }
 
 impl Capture {
-    pub fn start(hwnd: isize) -> Self {
-        // SAFETY: this HWND belongs to the UI thread calling start.
-        if hwnd != 0
+    pub fn activate(&mut self, hwnd: isize, control: &SessionControl) {
+        // SAFETY: this HWND belongs to the UI thread calling activate.
+        if self.0 == 0
+            && hwnd != 0
+            && control.accepts_keyboard_input()
             && focused(hwnd as _)
             && unsafe { SetWindowSubclass(hwnd as _, Some(observer), 2, 0) != 0 }
         {
@@ -387,6 +421,7 @@ impl Capture {
             PENDING.with(|slot| {
                 *slot.borrow_mut() = Pending {
                     owner: hwnd,
+                    authority: Some(control.clone()),
                     current,
                     frame: Frame {
                         side: current,
@@ -395,13 +430,17 @@ impl Capture {
                     ..Pending::default()
                 }
             });
-            return Self(
-                hwnd,
-                #[cfg(test)]
-                None,
-            );
+            self.0 = hwnd;
         }
-        Self::default()
+    }
+    #[cfg(test)]
+    pub(super) fn accepts_multiply(control: &SessionControl) -> bool {
+        let mut pending = Pending {
+            authority: Some(control.clone()),
+            ..Default::default()
+        };
+        pending.observe_captured(VK_MULTIPLY, true, 0, 0);
+        !pending.frame.steps.is_empty()
     }
     // Drive the same limited metadata reducer as the HWND callback,
     // with no hook, window handle or operating-system keystrokes.
@@ -491,7 +530,7 @@ unsafe extern "system" fn observer(
                 if let Ok(mut state) = slot.try_borrow_mut()
                     && state.owner == hwnd as isize
                 {
-                    state.observe(
+                    state.observe_captured(
                         wparam as u16,
                         matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN),
                         lparam,
@@ -551,7 +590,7 @@ impl RemoteInput {
     pub(super) fn native_keys(
         &mut self,
         frame: &mut Frame,
-        before: Option<(bool, bool)>,
+        before: Option<(bool, Location)>,
         options: &InputOptions,
         send: &mut impl FnMut(Output<'_>) -> bool,
     ) -> Option<bool> {
@@ -564,8 +603,10 @@ impl RemoteInput {
         while let Some(Step(side, change)) = frame.steps.pop_front() {
             frame.side = side;
             if let Change::Boundary { down, location } = change {
-                if before.is_some_and(|(pressed, is_five)| {
-                    pressed == down && (location != Location::ClearEcho || is_five)
+                if before.is_some_and(|(pressed, echo)| {
+                    pressed == down
+                        && (matches!(location, Location::Main | Location::Keypad)
+                            || echo == location)
                 }) {
                     frame.location = location;
                     // egui does not carry Win. The frame-end key state may
@@ -585,7 +626,7 @@ impl RemoteInput {
             };
             if let Change::Special { symbol, down, solo } = change {
                 if down {
-                    if s.keys.held.contains(&symbol) {
+                    if s.keys.held.contains(&symbol) && symbol != KP_MULTIPLY {
                         continue;
                     }
                     if symbol == CAPS && !s.config.caps_lock_passthrough {

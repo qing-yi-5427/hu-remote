@@ -33,7 +33,7 @@ Windows 在收到无法归属的回复后沿用原版 160 毫秒等待时间。�
 | `node qa/native/exchange-reference.mjs` | 10 个上传、下载和还原后剪贴板向量吻合 |
 | Rust 核心交换与预处理 | 22 通过，含只读切换、写入顺序、读取取消、解码中撤销、流式写入与压缩预算 |
 | Windows PNG、DIBV5 和写入守护纯测试 | 6 通过 |
-| 桌面输入、剪贴板与交换 | 89 通过，8 个外部驱动测试默认跳过 |
+| 桌面输入、剪贴板与交换 | 91 通过，8 个外部驱动测试默认跳过 |
 | `node qa/native/input/compare.mjs` | 旧版与 Rust 输入差分通过，详见 docs/native/input.md |
 | `node qa/native/exchange_windows/compare.mjs` | 192 个 v0.3.5 图片状态场景及 224 组复制和剪切时序一致 |
 | `python -B qa/native/exchange_windows/loopback.py` | 加密回环通过，267 条加密记录，26 个键盘事件与 4 个鼠标事件，无按键或鼠标按钮残留 |

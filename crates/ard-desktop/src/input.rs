@@ -336,7 +336,7 @@ impl RemoteInput {
                 self.release(control);
             }
         }
-        self.finish_studio(ctx, screen);
+        self.finish_studio(ctx, screen, control);
     }
 
     // An ordinary keydown owns its key until release. egui has already
@@ -449,23 +449,33 @@ impl RemoteInput {
             let mut key_win = win;
             let mut keypad = false;
             if self.captured && self.studio.is_some() {
+                use keys::Location;
                 let boundary = match event {
-                    Event::Key { pressed, .. } => Some(*pressed),
-                    Event::Copy | Event::Cut | Event::Paste(_) => Some(true),
-                    Event::Text(text) if ignore_text != Some(index) && native.keypad_text(text) => {
-                        Some(true)
+                    Event::Key {
+                        key: Key::Num5,
+                        pressed,
+                        ..
+                    } => Some((*pressed, Location::ClearEcho)),
+                    Event::Key { pressed, .. } => Some((*pressed, Location::Main)),
+                    Event::Copy | Event::Cut | Event::Paste(_) => Some((true, Location::Main)),
+                    Event::Text(text)
+                        if ignore_text != Some(index) && text == "*" && native.multiply_echo() =>
+                    {
+                        Some((true, Location::MultiplyEcho))
                     }
                     _ => None,
                 };
-                if let Some(pressed) = boundary {
-                    let is_five = matches!(event, Event::Key { key: Key::Num5, .. });
+                if boundary.is_some() {
                     key_win = self
-                        .native_keys(&mut native, Some((pressed, is_five)), options, send)
+                        .native_keys(&mut native, boundary, options, send)
                         .unwrap_or(win);
-                    if native.location == keys::Location::ClearEcho {
+                    if matches!(
+                        native.location,
+                        Location::ClearEcho | Location::MultiplyEcho
+                    ) {
                         continue;
                     }
-                    keypad = native.location == keys::Location::Keypad
+                    keypad = native.location == Location::Keypad
                         && match event {
                             Event::Key { key, .. } => keys::keypad_key(*key),
                             _ => true,
@@ -528,6 +538,8 @@ impl RemoteInput {
                         self.set_pointer(send, screen.map(*pos), true);
                     } else if *pressed && !screen.contains(*pos) {
                         self.release_with(send);
+                        native = Default::default();
+                        shortcuts = Default::default();
                         win = false;
                     }
                 }
@@ -614,6 +626,8 @@ impl RemoteInput {
                     }
                     if *pressed && *key == Key::Escape && self.pointer_locked() {
                         self.release_with(send);
+                        native = Default::default();
+                        shortcuts = Default::default();
                         win = false;
                         continue;
                     }
@@ -741,16 +755,7 @@ impl RemoteInput {
                 Event::Text(text) if self.captured && ignore_text != Some(index) => {
                     if let Some(s) = self.studio.as_ref() {
                         if !s.keys.composing {
-                            // egui exposes keypad multiply as Text only. Match the
-                            // observed keypad location without collecting characters.
-                            if keypad
-                                && let [ch] = text.as_bytes()
-                                && let Some(symbol) = keys::keypad_symbol(u32::from(*ch))
-                            {
-                                studio::send_chord(&[symbol], send);
-                            } else {
-                                keys::text_chunks(text, send);
-                            }
+                            keys::text_chunks(text, send);
                         }
                     } else {
                         send(Output::Text(text));
@@ -835,6 +840,8 @@ impl RemoteInput {
                 }
                 Event::WindowFocused(false) => {
                     self.release_with(send);
+                    native = Default::default();
+                    shortcuts = Default::default();
                     win = false;
                 }
                 _ => {}

@@ -79,6 +79,7 @@ pub(crate) fn interrupted_image_fixture(c: &SessionControl, mut barrier: impl Fn
         clip.bind_images(images.clone());
         deferred::pending_fixture(&mut h.input, &mut clip);
         assert_eq!(images.pending_paste(), Some(12));
+        assert!(keys::Capture::accepts_multiply(c));
         if reason == Disconnected {
             c.disconnect();
             assert!(!c.accepts_input());
@@ -163,6 +164,7 @@ pub(crate) fn interrupted_image_fixture(c: &SessionControl, mut barrier: impl Fn
         assert_eq!(h.input.mods, MacModifiers::default());
         assert!(!h.input.captured);
         if matches!(reason, ReadOnly | Disconnected) {
+            assert!(!keys::Capture::accepts_multiply(c));
             // Session permission can disappear before a stale UI snapshot
             // switches mode. A fresh click may not reacquire observation.
             h.options.read_only = false;
@@ -201,10 +203,18 @@ impl Harness {
         self.input.studio.as_deref_mut().unwrap()
     }
     fn frame(&mut self, time: f64, events: &[Event]) -> Vec<Output<'static>> {
+        self.frame_with_modifiers(time, events, Modifiers::NONE)
+    }
+    fn frame_with_modifiers(
+        &mut self,
+        time: f64,
+        events: &[Event],
+        modifiers: Modifiers,
+    ) -> Vec<Output<'static>> {
         self.state().now = time;
         let mut out = Vec::new();
         self.input.process_events(
-            (events, (Modifiers::NONE, Some(self.hover))),
+            (events, (modifiers, Some(self.hover))),
             clipboard_keys::Frame::default(),
             &self.screen,
             &self.options,
@@ -752,6 +762,97 @@ fn keypad_center_suppresses_only_the_physical_winit_fallback() {
 }
 
 #[test]
+fn keypad_multiply_tracks_repeats_and_ctrl_even_when_egui_emits_no_text() {
+    use Output::Key as K;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MULTIPLY};
+    let mut h = Harness::default();
+    let echo = || Event::Text("*".into());
+    h.state()
+        .keys
+        .capture
+        .simulate(VK_MULTIPLY, true, false, false, 0);
+    assert_eq!(h.frame(0.0, &[echo()]), [K(0xffaa, true)]);
+    h.state()
+        .keys
+        .capture
+        .simulate(VK_MULTIPLY, true, false, true, 1);
+    h.state()
+        .keys
+        .capture
+        .simulate(VK_MULTIPLY, false, false, false, 2);
+    assert_eq!(h.frame(0.1, &[echo()]), [K(0xffaa, true), K(0xffaa, false)]);
+    for release_ctrl_first in [false, true] {
+        let capture = &mut h.state().keys.capture;
+        capture.simulate(VK_CONTROL, true, false, false, 3);
+        let mods = capture.simulate(VK_MULTIPLY, true, false, false, 4);
+        assert_eq!(
+            h.frame_with_modifiers(0.2, &[], mods),
+            [K(COMMAND, true), K(0xffaa, true)]
+        );
+        let release = if release_ctrl_first {
+            [(VK_CONTROL, COMMAND), (VK_MULTIPLY, 0xffaa)]
+        } else {
+            [(VK_MULTIPLY, 0xffaa), (VK_CONTROL, COMMAND)]
+        };
+        for (vk, sym) in release {
+            let mods = h.state().keys.capture.simulate(vk, false, false, false, 5);
+            assert_eq!(h.frame_with_modifiers(0.3, &[], mods), [K(sym, false)]);
+        }
+    }
+    assert!(h.input.pressed.is_empty() && h.state().keys.is_empty());
+    assert_eq!(h.input.mods, MacModifiers::default());
+}
+
+#[test]
+fn keypad_multiply_is_released_on_blur_and_never_replayed_after_recapture() {
+    use Output::Key as K;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MULTIPLY;
+    let mut h = Harness::default();
+    h.state()
+        .keys
+        .capture
+        .simulate(VK_MULTIPLY, true, false, false, 0);
+    assert_eq!(h.frame(0.0, &[Event::Text("*".into())]), [K(0xffaa, true)]);
+    h.state()
+        .keys
+        .capture
+        .simulate(VK_MULTIPLY, true, false, true, 1);
+    let events = [
+        Event::WindowFocused(false),
+        Event::WindowFocused(true),
+        button(h.hover, true),
+        button(h.hover, false),
+    ];
+    let out = h.frame(0.1, &events);
+    let keys: Vec<_> = out.into_iter().filter(|e| matches!(e, K(_, _))).collect();
+    assert_eq!(keys, [K(0xffaa, false)]);
+    assert!(h.input.captured);
+    h.state()
+        .keys
+        .capture
+        .simulate(VK_MULTIPLY, false, false, false, 2);
+    assert!(h.frame(0.2, &[]).is_empty());
+    assert!(h.input.pressed.is_empty() && h.state().keys.is_empty());
+    // A regular asterisk arriving as shifted 8 remains ordinary text.
+    h.state().keys.capture.simulate(0x38, true, false, false, 3);
+    h.state()
+        .keys
+        .capture
+        .simulate(0x38, false, false, false, 4);
+    assert_eq!(
+        h.frame(
+            0.3,
+            &[
+                key(Key::Num8, true),
+                Event::Text("*".into()),
+                key(Key::Num8, false)
+            ]
+        ),
+        [K(42, true), K(42, false)]
+    );
+}
+
+#[test]
 fn keypad_location_does_not_override_keyboard_pointer_or_unrelated_shortcuts() {
     let mut h = Harness::default();
     h.state().config.keyboard_pointer = true;
@@ -762,7 +863,7 @@ fn keypad_location_does_not_override_keyboard_pointer_or_unrelated_shortcuts() {
         h.frame(0.2, &[key(Key::Enter, false)]).as_slice(),
         [Output::Pointer(_, _, 1), Output::Pointer(_, _, 0)]
     ));
-    h.state().keys.capture.simulate(0x6a, true, false, false, 3);
+    h.state().keys.capture.simulate(0x92, true, false, false, 3);
     assert_eq!(
         h.frame(0.3, &[key(Key::C, true), key(Key::C, false)]),
         [Output::Key(99, true), Output::Key(99, false)]

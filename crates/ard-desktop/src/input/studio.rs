@@ -236,6 +236,7 @@ impl RemoteInput {
         if enabled {
             self.capture();
             let s = self.studio.as_mut().unwrap();
+            s.keys.capture.activate(self.hwnd, control);
             s.locked = true;
             s.lock = Some(Grab(ctx.clone()));
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked));
@@ -266,16 +267,19 @@ impl RemoteInput {
         if !self.captured {
             self.captured = true;
             self.shortcuts = clipboard_keys::Capture::start(self.hwnd);
-            if let Some(s) = self.studio.as_mut() {
-                s.keys.capture = super::keys::Capture::start(self.hwnd);
-            }
         }
     }
 
-    pub(super) fn finish_studio(&mut self, ctx: &egui::Context, screen: &Screen) {
+    pub(super) fn finish_studio(
+        &mut self,
+        ctx: &egui::Context,
+        screen: &Screen,
+        control: &SessionControl,
+    ) {
         if let Some(s) = self.studio.as_mut() {
             s.finish(ctx);
             if self.captured {
+                s.keys.capture.activate(self.hwnd, control);
                 let pos = if s.virtual_active || s.locked {
                     s.pointer(screen)
                 } else {
