@@ -5,11 +5,11 @@ use std::sync::atomic::Ordering;
 
 use aes::Aes128;
 use aes::cipher::{Block, BlockDecrypt, KeyInit};
-use flate2::{Compression, write::ZlibEncoder};
 use zeroize::Zeroizing;
 
 use crate::StudioEvent;
 use crate::display::{DisplayInfo, select_message};
+use crate::exchange::{PASTEBOARD_TEXT, text_message};
 use crate::frame::{Codecs, Inflate, Pixels};
 use crate::gestures;
 use crate::session::Shared;
@@ -26,7 +26,6 @@ const APPLE_ENCODINGS: &[i32] = &[
 ];
 const ARD_ENCRYPTION_REQUEST: [u8; 12] = [0x12, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1];
 const ARD_ENCRYPTION_ACK: [u8; 8] = [0x12, 0, 0, 2, 0, 1, 0, 0];
-const PASTEBOARD_TEXT: &[u8] = b"public.utf8-plain-text";
 const MAX_PASTEBOARD: usize = 8 * MAX_TEXT;
 
 type TunnelMaterial = (Zeroizing<[u8; 16]>, Zeroizing<[u8; 16]>);
@@ -444,7 +443,7 @@ impl Input {
                 if shared.native {
                     send(
                         writer,
-                        &native_clipboard(shared.clipboard_id.load(Ordering::Acquire), &text)?,
+                        &text_message(shared.clipboard_id.load(Ordering::Acquire), &text)?,
                     )?;
                 } else {
                     let mut data = Zeroizing::new(vec![6, 0, 0, 0]);
@@ -562,25 +561,6 @@ fn clipboard_request(id: u32) -> [u8; 8] {
 
 fn clipboard_sync(enabled: bool) -> [u8; 8] {
     [0x15, 0, 0, u8::from(enabled), 0, 0, 0, 0]
-}
-
-fn native_clipboard(id: u32, text: &str) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut board = Zeroizing::new(Vec::with_capacity(20 + PASTEBOARD_TEXT.len() + text.len()));
-    board.extend_from_slice(&1_u32.to_be_bytes());
-    board.extend_from_slice(&(PASTEBOARD_TEXT.len() as u32).to_be_bytes());
-    board.extend_from_slice(PASTEBOARD_TEXT);
-    board.extend_from_slice(&[0; 8]);
-    board.extend_from_slice(&(text.len() as u32).to_be_bytes());
-    board.extend_from_slice(text.as_bytes());
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(&board)?;
-    let payload = Zeroizing::new(encoder.finish()?);
-    let mut message = Zeroizing::new(vec![0x1f, 0, 0, 0]);
-    message.extend_from_slice(&id.to_be_bytes());
-    message.extend_from_slice(&(board.len() as u32).to_be_bytes());
-    message.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    message.extend_from_slice(&payload);
-    Ok(message)
 }
 
 fn parse_pasteboard(mut value: &[u8]) -> io::Result<Option<String>> {

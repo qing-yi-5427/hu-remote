@@ -27,7 +27,7 @@
 use crate::{
     Error, StudioEvent,
     frame::Inflate,
-    wire::{ReadWire, invalid},
+    wire::{MAX_TEXT, ReadWire, invalid},
 };
 use flate2::{Compression, write::ZlibEncoder};
 use rand::{RngCore, rngs::OsRng};
@@ -86,6 +86,7 @@ impl Reads {
 }
 
 const MIB: usize = 1 << 20;
+pub(crate) const PASTEBOARD_TEXT: &[u8] = b"public.utf8-plain-text";
 pub(crate) const MAX_FILE: usize = 128 * MIB;
 pub(crate) const MAX_PACKED: usize = 16 * MIB;
 pub(crate) const MAX_PLAIN: usize = 32 * MIB;
@@ -200,19 +201,42 @@ pub(crate) fn image_message(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
         Some(Image::Jpeg) => b"public.jpeg",
         _ => return Err(Error::Input("发送图片支持 PNG 和 JPEG。")),
     };
-    let mut encoder = ZlibEncoder::new(vec![0; 16], Compression::default());
+    let bytes = pasteboard_message(0, label, data, Compression::default())?;
+    if bytes.len() - 16 > 7 * MIB {
+        return Err(Error::Input("压缩后的图片超过 7 MiB。"));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn text_message(id: u32, text: &str) -> io::Result<Zeroizing<Vec<u8>>> {
+    if text.len() > MAX_TEXT {
+        return Err(invalid("剪贴板文本超过 1 MiB。"));
+    }
+    // Level 7 enables zlib-rs's longer match search. Level 6 still uses
+    // twice as many bytes as the v0.3.5 deflator for long repeated text.
+    pasteboard_message(id, PASTEBOARD_TEXT, text.as_bytes(), Compression::new(7))
+}
+
+// Both callers bound the data before compression. Stream directly from the
+// borrowed UTF-8 or image into the final message, keeping no plaintext copy.
+fn pasteboard_message(
+    id: u32,
+    label: &[u8],
+    data: &[u8],
+    compression: Compression,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(vec![0; 16]);
+    let mut encoder = ZlibEncoder::new(&mut *bytes, compression);
     encoder.write_all(&1u32.to_be_bytes())?;
     encoder.write_all(&(label.len() as u32).to_be_bytes())?;
     encoder.write_all(label)?;
     encoder.write_all(&[0; 8])?;
     encoder.write_all(&(data.len() as u32).to_be_bytes())?;
     encoder.write_all(data)?;
-    let mut bytes = Zeroizing::new(encoder.finish()?);
+    encoder.finish()?;
     let size = bytes.len() - 16;
-    if size > 7 * MIB {
-        return Err(Error::Input("压缩后的图片超过 7 MiB。"));
-    }
     bytes[0] = 31;
+    bytes[4..8].copy_from_slice(&id.to_be_bytes());
     bytes[8..12].copy_from_slice(&((20 + label.len() + data.len()) as u32).to_be_bytes());
     bytes[12..16].copy_from_slice(&(size as u32).to_be_bytes());
     Ok(bytes)
@@ -589,6 +613,68 @@ mod tests {
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
     }
+    #[test]
+    fn text_pasteboard_boundaries_headers_and_inflation_budget() {
+        let sample = "Hu Remote 0　合成剪贴板测试\n模拟数据 ⌘🌙\n";
+        let mut full = sample.repeat(MAX_TEXT / sample.len());
+        while full.len() < MAX_TEXT {
+            full.push('x');
+        }
+        assert_eq!(full.len(), MAX_TEXT);
+        for text in ["", "a\0b\r\n中🌙", full.as_str()] {
+            let bytes = text_message(ID, text).unwrap();
+            assert_eq!(&bytes[..4], &[31, 0, 0, 0]);
+            assert_eq!(&bytes[4..8], &ID.to_be_bytes());
+            let size = 20 + PASTEBOARD_TEXT.len() + text.len();
+            assert_eq!(&bytes[8..12], &(size as u32).to_be_bytes());
+            assert_eq!(&bytes[12..16], &((bytes.len() - 16) as u32).to_be_bytes());
+            let mut inflater = Inflate::new();
+            inflater.expand(&bytes[16..], size).unwrap();
+            let data = inflater.output();
+            assert_eq!(data.len(), size);
+            assert_eq!(&data[..4], &1_u32.to_be_bytes());
+            assert_eq!(&data[4..8], &(PASTEBOARD_TEXT.len() as u32).to_be_bytes());
+            assert_eq!(&data[8..size - text.len() - 12], PASTEBOARD_TEXT);
+            assert_eq!(
+                &data[size - text.len() - 12..size - text.len() - 4],
+                &[0; 8]
+            );
+            assert_eq!(
+                &data[size - text.len() - 4..size - text.len()],
+                &(text.len() as u32).to_be_bytes()
+            );
+            assert_eq!(&data[size - text.len()..], text.as_bytes());
+            assert!(Inflate::new().expand(&bytes[16..], size - 1).is_err());
+            if text.len() == MAX_TEXT {
+                // v0.3.5 uses about 3.2 KiB. Leave room for valid DEFLATE
+                // variation while rejecting the old 12 KiB wire regression.
+                assert!(bytes.len() <= 4 * 1024);
+            }
+        }
+        full.push('x');
+        assert!(text_message(ID, &full).is_err());
+    }
+
+    #[test]
+    fn image_pasteboard_preserves_raw_and_compressed_limits() {
+        use rand::{SeedableRng, rngs::StdRng};
+        let mut data = vec![0; 8 * MIB];
+        data[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let packet = image_message(&data).unwrap();
+        assert_eq!(&packet[..8], &[31, 0, 0, 0, 0, 0, 0, 0]);
+        data.push(0);
+        assert!(matches!(
+            image_message(&data),
+            Err(Error::Input("图片超过 8 MiB。"))
+        ));
+        data.truncate(7 * MIB);
+        StdRng::seed_from_u64(7).fill_bytes(&mut data[8..]);
+        assert!(matches!(
+            image_message(&data),
+            Err(Error::Input("压缩后的图片超过 7 MiB。"))
+        ));
+    }
+
     #[test]
     fn matches_v035_upload_download_and_inflated_pasteboard() {
         let mut examples = 0;
