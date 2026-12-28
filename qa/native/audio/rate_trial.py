@@ -37,6 +37,8 @@ def run(binary, dll, output):
                        env=env, cwd=tmp, timeout=133, check=True)
     journal = output / "continuity-0.json"
     validation = water.analyze(journal)
+    if validation["validation"] == "shape_only_interrupted":
+        raise ValueError("interrupted playback or unverified terminal ledger")
     checked = inspect(json.loads(journal.read_text(encoding="utf-8")))
     if checked["authorized_after_last_observation"]:
         raise ValueError("terminal observation did not include every access unit")

@@ -100,11 +100,28 @@ def evidence(window, record):
 
     if not record["summary"]["clocks"]["continuous"]:
         raise ValueError("interrupted audio has no continuous clock evidence")
+    if "terminal" in record and not record["terminal"]["closed_muted_ledger"]:
+        raise ValueError("unverified closing worker")
     snapshots = drift(window)
     last = last_audio(window)
     if not closes(record["summary"], snapshots, last):
         raise ValueError("snapshot and journal do not close the same PCM ledger")
     return aggregate(record, snapshots, last["queue"])
+
+
+def worker_evidence(window, record):
+    """Verify a worker cut independently of earlier, asynchronous UI polls."""
+    from drift import analyze as drift
+
+    tail = record.get("terminal")
+    if not tail or not tail["closed_muted_ledger"]:
+        raise ValueError("a verified terminal ledger is required")
+    snapshots = drift(window, terminal=tail)
+    return {
+        **aggregate(record, snapshots, tail["pcm"]["queued"]),
+        "terminal": tail,
+        "window_to_terminal": snapshots["window_to_terminal"],
+    }
 
 
 def last_audio(window):
@@ -182,12 +199,14 @@ def diagnostic(window, record, journal):
     return report
 
 
-def analyze(path, journal=None, *, include_evidence=False, passive_diagnostic=False):
+def analyze(path, journal=None, *, include_evidence=False, passive_diagnostic=False,
+            terminal_evidence=False):
     window = json.loads(path.read_text(encoding="utf-8"))
     result = summarize(window)
-    if include_evidence and passive_diagnostic:
-        raise ValueError("choose strict evidence or a passive diagnostic")
-    if (include_evidence or passive_diagnostic) and journal is None:
+    modes = sum((include_evidence, passive_diagnostic, terminal_evidence))
+    if modes > 1:
+        raise ValueError("choose a single evidence mode")
+    if modes and journal is None:
         raise ValueError("a complete journal is required for evidence")
     if journal is not None:
         from continuity import analyze as validate
@@ -210,6 +229,8 @@ def analyze(path, journal=None, *, include_evidence=False, passive_diagnostic=Fa
             result.update(evidence(window, record))
         if passive_diagnostic:
             result.update(diagnostic(window, record, journal))
+        if terminal_evidence:
+            result.update(worker_evidence(window, record))
     return result
 
 
@@ -220,9 +241,11 @@ if __name__ == "__main__":
     cli.add_argument("--evidence", action="store_true", help="include verified muted PCM totals")
     cli.add_argument("--passive-diagnostic", action="store_true",
                      help="also report watermarks and projections, exit 1 on a terminal mismatch")
+    cli.add_argument("--terminal-evidence", action="store_true",
+                     help="require a verified closing worker and reconcile the preceding window")
     args = cli.parse_args()
     report = analyze(args.window, args.journal, include_evidence=args.evidence,
-                     passive_diagnostic=args.passive_diagnostic)
+                     passive_diagnostic=args.passive_diagnostic, terminal_evidence=args.terminal_evidence)
     print(json.dumps(report, indent=2, allow_nan=False))
     if args.passive_diagnostic and not report["terminal_comparison"]["same_pcm_ledger"]:
         raise SystemExit(1)

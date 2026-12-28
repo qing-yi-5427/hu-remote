@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 from clock_report import verify
+from terminal_ledger import inspect as inspect_terminal
 from timing import estimate, read
 
 REASONS = {
@@ -110,7 +111,9 @@ def analyze(path):
     detail = read(path.with_name(f"incidents-{index}.csv"))
     events = validate(summary, rows, detail)
     clocks = verify(summary, rows) if "clocks" in summary else None
+    terminal = inspect_terminal(summary, rows)
     return {
+        **({"terminal": terminal} if terminal is not None else {}),
         "clock_validation": clocks,
         "summary": summary,
         "prefix_covers_entire_session": summary["rows"] == len(rows),
@@ -122,5 +125,15 @@ def analyze(path):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("summary", type=Path, nargs="+")
-    for path in cli.parse_args().summary:
-        print(path.name, json.dumps(analyze(path), ensure_ascii=False, indent=2))
+    cli.add_argument("--terminal", action="store_true",
+                     help="require a complete muted ledger from the closing worker")
+    args = cli.parse_args()
+    rejected = False
+    for path in args.summary:
+        output = analyze(path)
+        if args.terminal:
+            output = output.get("terminal")
+            rejected |= not output or not output["closed_muted_ledger"]
+        print(path.name, json.dumps(output, ensure_ascii=False, indent=2))
+    if rejected:
+        raise SystemExit(1)

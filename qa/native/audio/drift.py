@@ -30,15 +30,16 @@ def interval(window, start, end):
     return {**window, "samples": [r for r in window["samples"] if start * 1000 <= r["t"] < end * 1000]}
 
 
-def analyze(window, seconds=180):
+def analyze(window, seconds=180, *, terminal=None):
     """Fit trends only over a single continuous, fully muted generation."""
     if window.get("retries") != 0 or seconds <= 0:
         raise ValueError("require a single run without retries and a positive bin size")
     samples = [s for s in window["samples"] if s.get("audio", {}).get("decoded", 0)]
-    if len(samples) < 3:
+    if not samples or (len(samples) < 3 and terminal is None):
         raise ValueError("too few active snapshots")
     times = [s["t"] / 1000 for s in samples]
-    if times[-1] - times[0] < 60 or any(b <= a for a, b in itertools.pairwise(times)):
+    short = len(samples) < 3 or times[-1] - times[0] < 60
+    if (short and terminal is None) or any(b <= a for a, b in itertools.pairwise(times)):
         raise ValueError("need increasing times spanning at least one minute")
     if len({s["video"]["gen"] for s in samples}) != 1:
         raise ValueError("multiple generations")
@@ -81,7 +82,12 @@ def analyze(window, seconds=180):
             paired_t.append(t)
             paired_skew.append(a["skew_us"] / 1e6)
             active[1].append(paired_skew[-1] * 1000)
-    if pending[-1]:
+    close = None
+    if terminal is not None:
+        from terminal_ledger import compare_snapshot
+
+        close = compare_snapshot(terminal, samples[-1])
+    elif pending[-1]:
         raise ValueError("last observation still has input awaiting decode")
     segments = []
     for i, (q, skew) in bins.items():
@@ -95,6 +101,7 @@ def analyze(window, seconds=180):
             }
         )
     return {
+        **({"window_to_terminal": close} if close is not None else {}),
         "active_samples": len(samples),
         "elapsed_s": times[-1] - times[0],
         "mute_offset_samples": offset,
@@ -102,13 +109,13 @@ def analyze(window, seconds=180):
         "in_flight_observations": sum(x > 0 for x in pending),
         "peak_in_flight": max(pending),
         "observed_queue_ms": summary([q * 1000 for q in queue]),
-        "decoded_vs_wall_ppm": slope_ppm(times, decoded),
-        "submitted_vs_wall_ppm": slope_ppm(times, submitted),
-        "queue_ppm": slope_ppm(times, queue),
+        "decoded_vs_wall_ppm": None if short else slope_ppm(times, decoded),
+        "submitted_vs_wall_ppm": None if short else slope_ppm(times, submitted),
+        "queue_ppm": None if short else slope_ppm(times, queue),
         "valid_skews": len(paired_skew),
         "skew_ms": summary([v * 1000 for v in paired_skew]),
         "abs_skew_ms": summary([abs(v) * 1000 for v in paired_skew]),
-        "skew_ppm": slope_ppm(paired_t, paired_skew),
+        "skew_ppm": None if short else slope_ppm(paired_t, paired_skew),
         "bins": segments,
     }
 

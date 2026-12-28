@@ -209,11 +209,16 @@ def analyze(path):
     w = s.get("water")
     if not w:
         raise ValueError("enable passive QA watermarks")
+    tail = verified.get("terminal")
+    if tail is not None and not tail["closed_muted_ledger"]:
+        return {"validation": "shape_only_unverified_terminal", **summarize(w)}
     if w["overflow_rows"] or s["triggers"] or not s["clocks"]["continuous"]:
         return {"validation": "shape_only_interrupted", **summarize(w)}
     rows = read(path.with_name(f"audio-{path.stem[11:]}.csv"))
     validation = water.verify(w, rows, verified["prefix_covers_entire_session"])
     ledger, edges = reconcile(rows, w, s)
+    if tail is not None and ledger["final_pending_pairs_including_unobserved_tail"] != tail["pcm"]["queued"]:
+        raise ValueError("terminal queue disagrees with mixer ledger")
     return {"validation": validation, "ledger": ledger, **summarize(w, edges)}
 
 

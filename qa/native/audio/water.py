@@ -214,7 +214,8 @@ def analyze(path):
         raise ValueError("run QA with HU_QA_AUDIO_WATER=1")
     check(water)
     status = "shape_only_interrupted"
-    if summary["clocks"]["continuous"]:
+    terminal = record.get("terminal")
+    if summary["clocks"]["continuous"] and (terminal is None or terminal["closed_muted_ledger"]):
         rows = read(path.with_name(path.name.replace("continuity-", "audio-")).with_suffix(".csv"))
         status = verify(water, rows, record["prefix_covers_entire_session"])
     clean = [b for b in water["bins"] if usable(b)]

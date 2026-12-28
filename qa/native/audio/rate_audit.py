@@ -147,6 +147,8 @@ if __name__ == "__main__":
     parser.add_argument("--allow-idle", action="store_true", help="smoke only, report inactive trial")
     args = parser.parse_args()
     validation = water.analyze(args.journal)
+    if validation["validation"] == "shape_only_interrupted":
+        parser.error("interrupted playback or unverified terminal ledger")
     journal = json.loads(args.journal.read_text(encoding="utf-8"))
     checked = inspect(journal, not args.allow_idle)
     print(json.dumps({"water": validation, "rate": checked}, indent=2))
