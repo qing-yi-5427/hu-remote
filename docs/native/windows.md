@@ -76,6 +76,12 @@ python -X utf8 -B qa/native/desktop_suite.py --reference .work/reference/hu-remo
 
 每项输出窗口回读、控件或应答检查、进程树模块样本数和同尺寸图片的逐像素差异。原屏的采样颜色、分辨率和应答次数需匹配。整个窗口像素差异单独报告，需再检查标题栏、许可内容及抗锯齿等因素。
 
+[第一轮逐项结果](windows-desktop-01.json)使用 `75430c2e` 与 `8e595ab8`，26 次启动均正常退出，428 次进程树完整模块采样未见浏览器运行时。这里的对照组只打开 v0.3.5 的启动器和原屏。旧版虚拟屏使用的 WebView2 另在高性能对照中检查。
+
+* 5 组非许可启动器和 6 组原屏窗口共 11,315,670 个像素逐个 RGB 通道一致。每个原屏用例两侧都收到 12 次应答，包括最后一个从 4K 改到 1280×900 的场景。
+* 两侧许可摘要均为 6 项，差异的 4,470 个像素仅出现在替换解码库的那一行。完整页的自动用例选取最长的许可正文。v0.3.5 选中 crossbeam-channel，原生选中 FFmpeg 适配库。两侧均可滚动与返回。两图相差 105,555 个像素，涉及左侧组件索引及右侧正文，顶部导航和搜索区域一致。
+* 参考目录 225 项，原生目录 168 项。条目合并了使用相同文本的组件。运行 `python -B tools/native_licenses.py --check` 重新计算原生 Windows x64 的普通及构建依赖，核对 223 个外部 Rust 包、打包组件和移植声明。
+
 ### 登录后选择会话及受控显示
 
 `142638c` 将无命令 2 授权的 HP 路径与已获授权的登录分开。先以只读模式建立隧道，在 1103 ACK 后仅请求一次虚拟屏。首次媒体请求同时要求有效 Message 1 和加密 DisplayInfo2 的虚拟标志。旧版本的同尺寸实体屏标志和隧道前的元数据均不足以放行。首次展示后才按用户许可开启输入、交换和音频。若 Mac 一直没有确认版本 5 虚拟显示，等待超时，拒绝自动改为共享实体屏。
@@ -292,6 +298,8 @@ python -B qa/native/windows_ab.py --build native --exe $nativeQaExe --mode virtu
 python -B qa/native/windows_ab.py --build native --exe $nativeQaExe --mode hevc --sender-reports --diagnostics --seconds 10 --theme dark --output .work/diagnostics-hevc
 python -B qa/native/windows_ab.py --build native --exe $nativeQaExe --mode h264 --sender-reports --diagnostics --seconds 10 --language en --theme light --output .work/diagnostics-avc
 ```
+
+原生 `8e595ab8` 运行上述三个隔离用例，RFB、HEVC、H.264 均生成可解析的 JSON 和诊断面板截图。两组 HP 导出都包含四条带和静音设备计数。重复检查 v0.3.5 导出处理器，标准和高性能样本均通过。写入保护和隐私检查由独立测试覆盖，未在用户会话中打开保存对话框。
 
 ### 动态虚拟屏与按键顺序
 

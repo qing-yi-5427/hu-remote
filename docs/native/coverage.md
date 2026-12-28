@@ -4,10 +4,10 @@
 
 | 用户旅程 | Windows 原生 | Android 原生 | 仍需对照 |
 |---|---|---|---|
-| 发现、配置、外观、更新与帮助 | 复用 Rust 启动器。Studio 中英文分别截图 | 复用 Kotlin 与配置，AVD 模拟升级保留设置及主机身份 | 老配置与空配置，逐 Mac 记忆，主题和布局，数据保留与升级。Windows 保留简中、英文，已有 de/fr/es/ja/ko 照旧映射英文 |
+| 发现、配置、外观、更新与帮助 | 7 组启动器对照，5 组普通界面逐像素一致，2 组许可内容差异已复核。中英文访客表单实测 | 复用 Kotlin 与配置，AVD 模拟升级保留设置及主机身份 | 老配置与空配置，逐 Mac 记忆，主题和布局，数据保留与升级。Windows 保留简中、英文，已有 de/fr/es/ja/ko 照旧映射英文 |
 | 直连、备用地址、IPv6、SSH、信任与取消 | 受信任 LAN Mac 与 SSH 保活实连。正式版和原生各 7 项地址回环，含 IPv4/IPv6 双向备用、拒绝及取消 | AVD 回环含隧道 | 真实网络备用地址、SSH 转发、跨网段 IPv6、拒绝和超时后的配置保留 |
 | 账户、VNC 密码、访客请求控制或观看 | Mac 账户实测，访客回环正式版 6/7、原生 7/7，覆盖只读、审批、关闭和拒绝 | AVD 账户、权限与只读回环 | Mac 用户实际批准或拒绝，VNC 专用密码，敏感操作授权 |
-| 原屏色彩、缩放、1∶1、指针 | 原有原生路径和 Studio 原屏，4K Mac；灰阶和 MVS 差分 | AVD 原屏像素回读、两种合成路径，实际 Mac 原屏只读 | 真实显示器色彩、跨屏拖放、多显示器排列、DPI 和方向变化 |
+| 原屏色彩、缩放、1∶1、指针 | 原屏 4K RFB 回环 6 组逐像素一致，Studio 4K Mac 实连，灰阶和 MVS 差分 | AVD 原屏像素回读、两种合成路径，实际 Mac 原屏只读 | 真实显示器色彩、跨屏拖放、多显示器排列、DPI 和方向变化 |
 | 多显示器选择与编号变化 | 旧 JS 字节与排列差分，两版加密回环自动选择一致。原生窗口菜单、编号更换和拔屏通过 | AVD 加密回环菜单与 Windows 同为 31、50、150、142、231、全部 | 实际 Mac 多屏、系统级点击、显示区域变化和混合缩放 |
 | 标准虚拟屏、Retina、尺寸与授权 | 加密回环。现有 Mac 对两版均未授予普通虚拟登录 | AVD 允许及拒绝回环，实连同一 Mac 未获授予 | 第二个已获授权的真实登录、多个显示器、不同缩放及排列变化，确认临时原屏始终隔离 |
 | HP 虚拟屏、动态/固定大小、4K | Mac 实测 H.264 NVDEC 与 MF+D3D11、HEVC NVDEC。4K H.264 和 HEVC 加密四带对照，独立采样 AVC 120 Hz 四轮各 1440/1440 帧提交，HEVC 实连 90 分钟，三次抽查 4K 60 Hz | AVD 与真实 Mac 1080p/4K H.264、HEVC 四带可见，显示帧率偏低。AVD 软件 HEVC 4:4:4 在 4K 离屏提交为 50–55 Hz，ARM 真机离屏解码不代表整机显示 | 相同内容/色度/条带 A/B，多带和稀疏更新，首图、丢包、重协商、保活、休眠、关闭 |
@@ -24,4 +24,4 @@
 
 * [Windows 构建与实机](windows.md)、[Android 构建和 AVD](android.md)、[性能记录](performance.md)
 * [HP 控制通道](hp-control.md)、[媒体通道](hp-media.md)、[H.264 硬解和回退](windows-avc.md)、[Windows 音频](windows-audio.md)
-* [地址、重连、启动和多屏](windows-connection-01.json)、[访客与批准](windows-approval-01.json)、[解码选择首轮](windows-codecs-01.json)、[复测](windows-codecs-02.json)、[高刷与点击](windows-high-rate-01.json)、[光标判定](cursor.md)、[输入](input.md)、[Windows 文件与图片](../../qa/native/exchange_windows/README.md)、[文件边界和资源](../../qa/native/exchange_windows/files.md)、[Mac 实连 HEVC 四轮](windows-lan-hevc-01.json)、[4K 连续性首轮](windows-soak-01.json)、[一小时](windows-soak-02.json)、[90 分钟](windows-soak-03.json)
+* [启动器和原屏](windows-desktop-01.json)、[地址、重连、启动和多屏](windows-connection-01.json)、[访客与批准](windows-approval-01.json)、[解码选择首轮](windows-codecs-01.json)、[复测](windows-codecs-02.json)、[高刷与点击](windows-high-rate-01.json)、[光标判定](cursor.md)、[输入](input.md)、[Windows 文件与图片](../../qa/native/exchange_windows/README.md)、[文件边界和资源](../../qa/native/exchange_windows/files.md)、[Mac 实连 HEVC 四轮](windows-lan-hevc-01.json)、[4K 连续性首轮](windows-soak-01.json)、[一小时](windows-soak-02.json)、[90 分钟](windows-soak-03.json)
