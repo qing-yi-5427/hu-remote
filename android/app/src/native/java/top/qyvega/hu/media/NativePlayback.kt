@@ -79,8 +79,9 @@ internal class NativePlayback(
             require(width in 16..7680 && height in 16..4320 && width * height <= 8_388_608)
             require(stripes == 1 || stripes == 4)
             val mode = if (activity.window.isWideColorGamut) flags or 1 else flags
-            audio = AacPlayback(activity, ::fetch, ::audioStatus) { main { interrupted() } }
-                .also { it.mute(true) }
+            audio = AacPlayback(activity, ::fetch, ::audioStatus, { main { interrupted() } }) { token, pcm ->
+                SessionNative.decodeEld(handle, epoch, id, token, pcm)
+            }.also { it.mute(true) }
             layer = VideoLayer(parent,width,height,stripes,mode,previous?.layer,::status,this)
         }
 
@@ -191,6 +192,7 @@ internal class NativePlayback(
                 .put("videoChanges",videoChanges).put("audioChanges",audioChanges)
                 .put("audioFrames",playback?.decoded).put("audioConcealed",playback?.silenceFrames)
                 .put("audioHardware",playback?.hardware).put("audioErrors",audioErrors)
+                .put("audioBackend",playback?.backend).put("audioQueueDrops",playback?.dropped)
                 .put("decoderErrors",decoderErrors).put("generationAgeMs",now-started)
             if (reported > 0) record.put("relaySample",sample).put("relayRequestedAt",reported)
                 .put("relayAgeMs",now-reported)

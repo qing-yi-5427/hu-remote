@@ -49,3 +49,27 @@
 | 高要求连续性 | 双周期各两窗口加 SurfaceFlinger 与 VM UDP 采样，首次 A 和 B 分别出现 195 及 112 次虚拟机接收缓冲错误。两侧均触发重协商，B 另出现一次控制反馈拒绝。初版 B 缺少组装停顿指标，已补实际事件计数。保留失败记录。 |
 
 SurfaceView 回调、SurfaceFlinger 的层呈现、首包到提交和实际端到端延迟分别计量。仅 SurfaceFlinger 可反映本测试中所取图层的送显；主机模拟器的帧时序、AudioTrack 和模拟 GPU 仍无法覆盖 ARM 算力、无线网络、真实屏幕或扬声器。一次性手工回环不替代完整多轮对照。
+
+## 阶段三，AAC 兼容解码与可复现预览包
+
+* 系统 AAC-ELD 仍为首选。按已声明的 ELD 能力和硬件支持排序，初始化失败或回调报告异常时切换下一个可用解码器。设备均不可用时由 Rust 按当前会话代次动态加载同一 ABI 下的 `libhuaac.so`。音频仍在独立线程处理，经同一个 PCM 时钟送入 AudioTrack，保留丢失帧补静音、静音状态和音频焦点策略。
+* 独立的 C 适配器与 FFmpeg 9.0 使用 LGPL 2.1 或后续版本。上游归档与 Windows 相同，启用 AAC 解码，关闭程序、网络、GPL 与 nonfree 组件。库可替换，不把 FFmpeg 链接进会话库。APK 离线许可页收录重建说明、适配器说明、上游声明及 LGPL。交付 APK 时须附同次构建的完整源码包。
+* 在 Android 15 x86_64 模拟器上使用 `--native --media-only --media-cycles 1 --force-software-audio --measure-udp` 运行同一加密 HP 回环。脚本核对实际使用的后端。首次 FFmpeg 窗口 5302 ms、99 音频帧/s、0 欠载、0 音频队列丢帧、0 音频错误，资源释放核对通过。合成静音数据可验证播放时钟和链路，无法评价主观音质或实机声画同步。
+* R8 去掉了未使用的 AndroidX LinkifyCompat 地址识别分支，该分支引用 WebView。保留 JNI 入口、回调和动态装载的 SSH 算法类。调试测试额外保留 Kotlin 与 Lifecycle 运行时，避免测试 APK 在独立类加载器中找不到类。检查器逐个扫描最终 DEX 文件和资源，校验会话符号、独立 AAC ABI、三平台 ELF、APK 内的 16 KiB 对齐、源码包内容及运行时许可。
+* 首次预览包在专用 AVD 成功冷启动，未覆盖正式版。ARM 两个 ABI 已编译且经静态检查，尚未在真机运行。
+
+### 预览包重建
+
+使用 JDK 17、Android SDK 35、NDK r28 或更新版本、Rust stable 与 cargo-ndk。安装 `aarch64-linux-android`、`armv7-linux-androideabi`、`x86_64-linux-android` 三个 target。AAC 构建要求 Python 3.12+、Git for Windows、MSVC x64 Build Tools 与 Windows SDK。测试使用带 libx264 的 ffmpeg、Python cryptography 与 paramiko。脚本仅构建使用本机调试证书的独立预览版，不安装、不发布。
+
+```powershell
+./android/build-native.ps1 -IncludeTests
+# 已有全部工具缓存和经校验的 MSYS Make 归档时可离线重建
+./android/build-native.ps1 -Offline -MakePackage <make-4.4.1-3-x86_64.pkg.tar.zst> -IncludeTests
+# 本地 AAC 输入未变化时复用刚构建的三套动态库，仍会检查配套源码
+./android/build-native.ps1 -Offline -ReuseAac -IncludeTests
+```
+
+预览版包名为 `top.qyvega.hu.nativeqa.preview`，输出 `android/app/build/native/outputs/apk/preview/app-preview.apk` 和 `android/app/build/native/outputs/hu-android-aac-source.zip`。仅需复核则运行 `python -B android/tools/verify_native.py <apk> <zip>`。Gradle 单独构建时须先准备 JNI 与 AAC 库，再检查离线许可。运行完整回归用调试版的两个 APK，路径分别为 `apk/debug/app-debug.apk` 与 `apk/androidTest/debug/app-debug-androidTest.apk`。测试专用的强制兼容解码仅在调试版生效。
+
+R8 调试构建复测于本轮通过 30 项模拟器测试，0 跳过，93.0 s。系统 MediaCodec 音频窗口 5334 ms，音频 100.1 帧/s，视频提交 59.9 次/s，AudioTrack 欠载 0，首包至呈现提交的 P50/P95/P99 为 30.935/49.930/52.255 ms。该指标包含组包、解码和排队，不含显示器实际扫描。启动预热中记录 57 个仅用于参考的解码单元，稳定窗口内该计数增量为 0。Kotlin 单元测试 211 通过，Rust JNI 9 通过。

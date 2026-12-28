@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
@@ -71,7 +72,7 @@ def clean(text):
 
 
 # The native implementation retains credits for the protocol ports. The
-# browser, JavaScript libraries, fonts, artwork and FFmpeg are not packaged.
+# browser, JavaScript libraries, fonts and artwork are not packaged.
 NATIVE_GROUPS = {
     "ARD · Mirra · protocol sources": VIEWER_GROUPS["noVNC-ARD · Mirra"],
     "Independent JPEG Group": VIEWER_GROUPS["Independent JPEG Group"],
@@ -269,6 +270,18 @@ def java_pages(apache, native=False):
     return pages, len(resolved)
 
 
+def aac_pages():
+    from build_aac import ARCHIVE, SOURCE_HASH, checked
+    source = checked(VIEWER / "ard/hp/vendor/libav/sources" / ARCHIVE, SOURCE_HASH)
+    with tarfile.open(source, "r:xz") as archive:
+        def text(name):
+            return archive.extractfile("ffmpeg-9.0/" + name).read().decode("utf-8")
+        return [
+            page("FFmpeg 9.0 · AAC-ELD", read(ANDROID / "tools/AAC-NOTICE.txt"), text("LICENSE.md")),
+            page("GNU LGPL 2.1 · FFmpeg · libhuaac.so", text("COPYING.LGPLv2.1")),
+        ]
+
+
 def build(native=False):
     name = ET.parse(APP / "src/main/res/values/styles.xml").findtext(".//string[@name='app_name']")
     if not name:
@@ -277,7 +290,7 @@ def build(native=False):
     rust, apache = rust_pages(crates)
     android, count = java_pages(apache, native)
     groups = NATIVE_GROUPS if native else VIEWER_GROUPS
-    chapters = [*android, *viewer_pages(groups), *rust]
+    chapters = [*android, *viewer_pages(groups), *(aac_pages() if native else []), *rust]
     titles = "\n".join(chapter.split("\n", 1)[0] for chapter in chapters)
     first = page(f"{name} · Android", "开源许可 · Open source notices", PROJECT, titles)
     pages = [clean(chapter) for chapter in [first, *chapters]]
@@ -296,12 +309,22 @@ def check_apk(apk, data, native=False):
         expected = {"assets/" + asset for group in VIEWER_GROUPS.values() for asset in group.values()}
         if native:
             expected = {"assets/strings.tsv", "assets/notices.txt"}
+            # AGP adds compiled ART startup profiles to optimized APKs.
+            for name, prefix in (("baseline.prof", b"pro\0"), ("baseline.profm", b"prm\0")):
+                path = "assets/dexopt/" + name
+                if path in archive.namelist() and archive.read(path).startswith(prefix):
+                    expected.add(path)
             extra = {item for item in archive.namelist() if item.startswith("assets/")} - expected
             if extra:
                 raise ValueError(f"Unexpected native assets: {sorted(extra)}")
+            expected.update("lib/" + abi + "/libhuaac.so" for abi in TARGETS)
             for abi in TARGETS:
+                decoder = archive.read(f"lib/{abi}/libhuaac.so")
+                if any(f"hu_aac_{entry}_v1".encode() not in decoder for entry in ("open", "decode", "close")):
+                    raise ValueError(f"Missing AAC ABI: {abi}")
                 so = archive.read(f"lib/{abi}/libhurelay.so")
-                if b"_SessionNative_run" not in so or any(route in so for route in (b"/media-stats", b"/route-info", b"/host-identity")):
+                if b"_SessionNative_run" not in so or b"_SessionNative_decodeEld" not in so or any(
+                        route in so for route in (b"/media-stats", b"/route-info", b"/host-identity")):
                     raise ValueError(f"Unexpected session backend: {abi}")
         expected.update("lib/" + abi + "/libhurelay.so" for abi in TARGETS)
         missing = expected.difference(archive.namelist())

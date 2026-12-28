@@ -9,6 +9,7 @@ import android.media.MediaFormat
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import top.qyvega.hu.BuildConfig
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
@@ -21,6 +22,7 @@ internal class AacPlayback(
     private val fetch: (Int, ByteBuffer?) -> Int,
     private val report: (String) -> Unit,
     interrupted: () -> Unit,
+    private val software: ((Int, ByteArray) -> Int)? = null,
 ) : MediaCodec.Callback(), Closeable {
     private class UnitIn(val token: Int, val size: Int, val concealed: Int, val epoch: Int)
     private class UnitOut(val concealed: Int, val epoch: Int)
@@ -45,12 +47,18 @@ internal class AacPlayback(
         private set
     @Volatile var dropped = 0L
         private set
+    @Volatile var backend = "starting"
+        private set
     @Volatile var hardware = false
         private set
 
     init {
         worker.post {
             if (!closed.get()) {
+                if (BuildConfig.DEBUG && forceSoftware) {
+                    start()
+                    return@post
+                }
                 candidates = runCatching {
                     val choices = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter {
                         !it.isEncoder && !it.isAlias && it.supportedTypes.any { type -> type.equals(MIME, true) }
@@ -87,16 +95,56 @@ internal class AacPlayback(
                 next.setCallback(this, worker)
                 next.configure(format, null, null, 0)
                 next.start()
+                backend = "MediaCodec"
                 return
             } catch (_: Exception) {
                 releaseDecoder()
             }
         }
-        if (!closed.get()) {
-            failed = true
-            while (queued.isNotEmpty()) discard(queued.removeFirst().token)
-            audio.close()
-            report("5 21")
+        if (closed.get()) return
+        if (software == null) return fail()
+        hardware = false
+        backend = "FFmpeg"
+        pumpSoftware(software)
+    }
+
+    private fun fail() {
+        failed = true
+        while (queued.isNotEmpty()) discard(queued.removeFirst().token)
+        audio.close()
+        report("5 21")
+    }
+
+    private fun play(epoch: Int, concealed: Int, pcm: ByteArray) {
+        if (closed.get() || epoch != session.get() || muted) return
+        repeat(concealed / PcmClock.SAMPLES) {
+            audio.pcm(silence)
+            silenceFrames++
+        }
+        decoded++
+        audio.pcm(pcm)
+    }
+
+    /** Raw units stay in the same generation-bound Rust registry. Decoding
+     * runs on the AAC thread and never waits for the video or UI threads. */
+    private fun pumpSoftware(decode: (Int, ByteArray) -> Int) {
+        while (queued.isNotEmpty() && !closed.get()) {
+            val packet = queued.removeFirst()
+            if (packet.epoch != session.get()) {
+                discard(packet.token)
+                continue
+            }
+            count.decrementAndGet()
+            val pcm = ByteArray(PcmClock.HEADER + PcmClock.BYTES)
+            when (runCatching { decode(packet.token, pcm) }.getOrDefault(-2)) {
+                PcmClock.SAMPLES -> play(packet.epoch, packet.concealed, pcm)
+                0 -> return close() // retired token or generation
+                -1 -> {
+                    dropped++
+                    report("5 22")
+                }
+                else -> return fail()
+            }
         }
     }
 
@@ -141,7 +189,11 @@ internal class AacPlayback(
     }
 
     private fun pump() {
-        val current = codec ?: return
+        val current = codec
+        if (current == null) {
+            if (software != null) pumpSoftware(software)
+            return
+        }
         while (input.isNotEmpty() && queued.isNotEmpty()) {
             val packet = queued.removeFirst()
             if (packet.epoch != session.get()) {
@@ -150,9 +202,8 @@ internal class AacPlayback(
             }
             val index = input.removeFirst()
             count.decrementAndGet()
-            val bytes = checkNotNull(current.getInputBuffer(index))
-            bytes.clear()
-            if (!bytes.isDirect || bytes.isReadOnly || bytes.remaining() < packet.size) {
+            val bytes = runCatching { current.getInputBuffer(index)?.apply { clear() } }.getOrNull()
+            if (bytes == null || !bytes.isDirect || bytes.isReadOnly || bytes.remaining() < packet.size) {
                 fetch(packet.token, null)
                 error("Unusable AAC input buffer")
             }
@@ -196,14 +247,9 @@ internal class AacPlayback(
                 while (bytes.hasRemaining()) {
                     val source = waiting.removeFirst()
                     if (source.epoch == session.get() && !muted) {
-                        repeat(source.concealed / PcmClock.SAMPLES) {
-                            audio.pcm(silence)
-                            silenceFrames++
-                        }
                         val pcm = ByteArray(PcmClock.HEADER + PcmClock.BYTES)
                         bytes.get(pcm, PcmClock.HEADER, PcmClock.BYTES)
-                        decoded++
-                        audio.pcm(pcm)
+                        play(source.epoch, source.concealed, pcm)
                     } else bytes.position(bytes.position()+PcmClock.BYTES)
                 }
             } finally {
@@ -235,6 +281,7 @@ internal class AacPlayback(
     }
 
     companion object {
+        @Volatile internal var forceSoftware = false
         private const val MIME = MediaFormat.MIMETYPE_AUDIO_AAC
     }
 }

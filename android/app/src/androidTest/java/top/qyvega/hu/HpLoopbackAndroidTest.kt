@@ -16,6 +16,17 @@ class HpLoopbackAndroidTest {
     fun encryptedVirtualScreenWithSrtpVideoAndSound() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("huHpFixture") == "true")
+        val software = args.getString("huHpSoftware") == "true"
+        configureTestAudio(software)
+        try {
+            run(software)
+        } finally {
+            configureTestAudio(false)
+        }
+    }
+
+    private fun run(software: Boolean) {
+        val args = InstrumentationRegistry.getArguments()
         val cycles = args.getString("huHpCycles", "1").toInt()
         val windows = args.getString("huHpWindows", "1").toInt()
         val runNumber = args.getString("huHpRun", "0").toInt()
@@ -79,6 +90,7 @@ class HpLoopbackAndroidTest {
                     assertFalse(window.getBoolean("reoffering"))
                     assertEquals("MediaCodec", window.getString("decoder"))
                     assertEquals("AudioTrack", window.getString("audioOutput"))
+                    if (software) assertEquals("FFmpeg", window.getString("audioBackend"))
                 }
             }
         }

@@ -17,6 +17,7 @@ internal object SessionNative {
                              screenWidth: Int, screenHeight: Int): Long
     external fun feedback(handle: Long, epoch: Int, generation: Long, kind: Int, token: Int, a: Int, b: Int)
     external fun fill(handle: Long, epoch: Int, generation: Long, token: Int, buffer: java.nio.ByteBuffer?): Int
+    external fun decodeEld(handle: Long, epoch: Int, generation: Long, token: Int, pcm: ByteArray): Int
     external fun resize(handle: Long, epoch: Int, width: Int, height: Int, scale: Int): Boolean
     external fun videoVisible(handle: Long, epoch: Int, visible: Boolean)
     external fun refresh(handle: Long, epoch: Int): Boolean

@@ -1,0 +1,74 @@
+# Build the isolated Android preview without touching an installed app or release credentials.
+# Prerequisites and test commands are in docs/native/android.md.
+[CmdletBinding()]
+param(
+    [switch]$Offline,
+    [string]$MakePackage,
+    [switch]$ReuseAac,
+    [switch]$IncludeTests
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Confirm-BuildStep([string]$Step) {
+    if ($LASTEXITCODE -ne 0) { throw "$Step failed (exit $LASTEXITCODE)." }
+}
+
+$originalPath = $env:Path
+$originalSdk = $env:ANDROID_HOME
+$originalUtf8 = $env:PYTHONUTF8
+if ($MakePackage) { $MakePackage = (Resolve-Path -LiteralPath $MakePackage).Path }
+if ($ReuseAac -and $MakePackage) { throw 'Choose an AAC rebuild or reuse, not both.' }
+Push-Location $PSScriptRoot
+try {
+    $env:PYTHONUTF8 = '1'
+    # Quoted PATH entries can break the Gradle batch wrapper.
+    $env:Path = $env:Path.Replace([string][char]34, '')
+    if (-not $env:ANDROID_HOME) {
+        if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_HOME = $env:ANDROID_SDK_ROOT }
+        else { $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk' }
+    }
+    $base = Join-Path $PSScriptRoot 'app/build/native'
+    $libs = Join-Path $base 'generated/nativeJni'
+    $companion = Join-Path $base 'outputs/hu-android-aac-source.zip'
+    $apk = Join-Path $base 'outputs/apk/preview/app-preview.apk'
+    & ./build-relay.ps1 -Native -Offline:$Offline
+    Confirm-BuildStep 'Rust sessions'
+
+    if ($ReuseAac) {
+        foreach ($abi in 'arm64-v8a', 'armeabi-v7a', 'x86_64') {
+            if (-not (Test-Path -LiteralPath (Join-Path $libs "$abi/libhuaac.so") -PathType Leaf)) {
+                throw "Missing $abi decoder. Run once without -ReuseAac."
+            }
+        }
+        if (-not (Test-Path -LiteralPath $companion -PathType Leaf)) {
+            throw 'Missing AAC source companion. Run once without -ReuseAac.'
+        }
+    } else {
+        $buildAac = @('-B', 'tools/build_aac.py', '--output', $libs, '--sources-zip', $companion,
+                      '--work-parent', '.gradle/hu-aac')
+        if ($MakePackage) { $buildAac += @('--make-package', $MakePackage) }
+        if ($Offline) { $buildAac += '--offline' }
+        & python @buildAac
+        Confirm-BuildStep 'AAC-ELD library'
+    }
+    $gradle = @('--no-daemon', '--console=plain', '-PhuNative=true', ':app:noticeInputs', ':app:assemblePreview')
+    if ($Offline) { $gradle += '--offline' }
+    if ($IncludeTests) {
+        & python -B tests/media-fixtures.py --tablet
+        Confirm-BuildStep 'Local media samples'
+        $gradle += @(':app:testDebugUnitTest', ':app:assembleDebug', ':app:assembleDebugAndroidTest')
+    }
+    & ./gradlew.bat @gradle
+    Confirm-BuildStep 'Native Android APK'
+    & python -B tools/verify_native.py $apk $companion
+    Confirm-BuildStep 'Packaged runtime and license verification'
+    Get-FileHash -Algorithm SHA256 -LiteralPath $apk, $companion |
+        ForEach-Object { Write-Output "$($_.Hash)  $($_.Path)" }
+}
+finally {
+    Pop-Location
+    $env:Path = $originalPath
+    $env:ANDROID_HOME = $originalSdk
+    $env:PYTHONUTF8 = $originalUtf8
+}

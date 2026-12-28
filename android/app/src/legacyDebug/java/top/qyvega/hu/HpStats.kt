@@ -1,5 +1,7 @@
 package top.qyvega.hu
 
+internal fun configureTestAudio(software: Boolean) { require(!software) }
+
 internal fun readHpStats(session: RemoteSession, tail: Boolean, reply: (String) -> Unit) {
     session.web?.evaluateJavascript(if (tail) "window.huHpRead?.(true)" else INSTALL, reply)
 }

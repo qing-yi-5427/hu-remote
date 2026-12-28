@@ -70,15 +70,31 @@ android {
         }
     }
     buildTypes {
-        debug { applicationIdSuffix '.debug' }
+        debug {
+            applicationIdSuffix '.debug'
+            if (nativeViewer) {
+                testProguardFile 'native-tests.pro'
+                proguardFile 'native-debug.pro'
+                minifyEnabled true
+                proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'native.pro'
+            }
+        }
         preview {
             applicationIdSuffix '.preview'
             signingConfig signingConfigs.debug
             debuggable false
             matchingFallbacks = ['release']
+            if (nativeViewer) {
+                minifyEnabled true
+                proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'native.pro'
+            }
         }
         release {
-            if (System.getenv('HU_SIGN_FILE')) {
+            if (nativeViewer) {
+                minifyEnabled true
+                proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'native.pro'
+            }
+            if (!nativeViewer && System.getenv('HU_SIGN_FILE')) {
                 signingConfig signingConfigs.create('localRelease') {
                     storeFile file(System.getenv('HU_SIGN_FILE'))
                     storePassword System.getenv('HU_SIGN_PASSWORD')

@@ -50,7 +50,7 @@ MEDIA = POINT + GAP_DELTAS + [key + "Delta" for key in RELAY] + list(MINIMUM) + 
     submittedDelta referenceOnlyDelta catchUpsDelta supersededOutputsDelta
     audioFramesHz audioUnderruns audioConcealed audioQueueMs audioWorkerMs audioDroppedSamples
     peakPollRoundTripMs audioStartupTrimMs audioClockAdjustedMs width height stripes dropped surfaceP95Ms inputP95Ms
-    packetToCommitP50Ms packetToCommitP95Ms packetToCommitP99Ms decoderErrors
+    packetToCommitP50Ms packetToCommitP95Ms packetToCommitP99Ms decoderErrors audioQueueDrops
     submitToCommitP95Ms peakBatchPackets relayAudioPackets relayVideoPackets rendererSwitches
     invalidWindows maxRejected maxRelayErrors maxAudioErrors finalRelaySample finalRelayAfterMs""".split()
 TUNNEL_VIDEO = "packets packetsPerSecond durationMs gapsGe25ms gapsGt50ms peakGapUs".split()
@@ -128,6 +128,8 @@ def android_counts(source, point=False):
         for key, label in (("decoder", "MediaCodec"), ("audioOutput", "AudioTrack")):
             if source.get(key) == label:
                 result[key] = label
+        if source.get("audioBackend") in ("MediaCodec", "FFmpeg"):
+            result["audioBackend"] = source["audioBackend"]
         if isinstance(source.get("resources"), dict):
             result["resources"] = counters(source["resources"], RESOURCES, ("portsFree",))
         # One per cycle and one per stable SurfaceFlinger window.
@@ -444,7 +446,7 @@ def stop(process):
             process.wait(timeout=5)
 
 
-def fixture(stack, name, media=None):
+def fixture(stack, name, media=None, *, motion=None):
     # Resolve a cached interpreter first so the child we own is the listener,
     # not a package manager that could leave an orphan on shutdown.
     python, env = sys.executable, os.environ.copy()
@@ -460,6 +462,12 @@ def fixture(stack, name, media=None):
         python = sys._base_executable
         env["PYTHONPATH"] = os.pathsep.join(sys.path)
     args = [python, "-B", str(HERE / f"{name}_fixture.py"), "--ephemeral"]
+    if motion:
+        if name != "mac" or media:
+            raise ValueError("motion requires the isolated desktop fixture")
+        args.extend(("--motion-fps", "60", "--report", str(motion.report)))
+        if motion.grid:
+            args.append("--motion-grid")
     if media and media.size:
         args.extend(("--size", media.size))
     if media and media.stripes:
@@ -497,6 +505,7 @@ class Tablet:
     package = DEBUG_PACKAGE
     runner = RUNNER
     native = False
+    software_audio = False
 
     def __init__(self, serial, native=False):
         self.native = native
@@ -605,6 +614,8 @@ class Tablet:
         # The marker is local to the app report and is never exported.
         run = time.monotonic_ns() % 2_147_483_646 + 1
         args = ["-e", "huHpRun", str(run)]
+        if self.software_audio:
+            args.extend(("-e", "huHpSoftware", "true"))
         if log.size:
             args.extend(("-e", "huHpSize", log.size))
         if full:
@@ -660,6 +671,7 @@ class Tablet:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", action="store_true", help="Run the isolated Rust + Kotlin debug APK")
+    parser.add_argument("--force-software-audio", action="store_true", help="Exercise the replaceable AAC fallback")
     parser.add_argument("--media-size", choices=("1920x1080", "2728x1818", "3408x2272", "3840x2160"),
                         help="Match the virtual resolution and the generated HP stream")
     parser.add_argument("--media-stripes", type=int, choices=(1,4), help="Require one or four AVC stripes")
@@ -689,6 +701,8 @@ def main():
                         help="Require recovery. For pauses of 3000 ms or more, verify 3 s elapsed before the first new offer")
     parser.add_argument("--report", type=Path, help="Write only allowlisted media counters to a JSON file")
     args = parser.parse_args()
+    if args.force_software_audio and not (args.native and args.media_only):
+        parser.error("--force-software-audio requires --native --media-only")
     if args.media_cycles and not (args.repeat_media or args.media_only):
         parser.error("--media-cycles needs --media-only or --repeat-media")
     if (args.media_windows or args.fresh_process) and not args.media_only:
@@ -722,6 +736,7 @@ def main():
                    args.media_windows or 1, cycles if args.fresh_process else 0,
                    args.media_size, args.media_stripes)
     tablet = Tablet(args.disposable_emulator, args.native)
+    tablet.software_audio = args.force_software_audio
     with ExitStack() as stack:
         services = [("hp", 15910)]
         if not args.media_only:

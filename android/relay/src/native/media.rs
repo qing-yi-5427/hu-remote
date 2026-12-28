@@ -2,6 +2,8 @@
 //! waits for the JVM, a display pulse, MediaCodec or AudioTrack. Compressed
 //! bytes remain in Rust until an actual codec input buffer is available.
 
+mod aac;
+
 use super::{connection, jni_result};
 use ard_core::{
     SessionControl, VideoOptions,
@@ -90,6 +92,8 @@ pub(super) struct Sink {
     stopped: AtomicBool,
     input: AtomicBool,
     packets: Mutex<Packets>,
+    #[cfg(target_os = "android")]
+    software: Mutex<Option<aac::Decoder>>,
 }
 
 impl Sink {
@@ -164,6 +168,8 @@ impl Setup {
                 stopped: AtomicBool::new(false),
                 input: AtomicBool::new(false),
                 packets: Mutex::default(),
+                #[cfg(target_os = "android")]
+                software: Mutex::default(),
             }),
             rx,
             vm: env.get_java_vm().map_err(|_| ())?,
