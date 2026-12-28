@@ -26,12 +26,21 @@ def read(path):
                 for row in csv.DictReader(stream)]
 
 
-def replay(rows, initial=2880, match=False):
+def reserve(variation_us):
+    # Cover the measured excursion plus one AAC block and one endpoint pull.
+    if variation_us > 60_000:
+        return 4800
+    if variation_us > 40_000:
+        return 3840
+    return 2880
+
+
+def replay(rows, initial=2880, match=False, adaptive=False):
     queue = 0
     playing = False
     target = initial
     played = rendered = errors = discarded = 0
-    first = first_packet = None
+    first = first_packet = started_at = None
     revision = None
     for r in rows:
         if r["revision"] != revision:
@@ -41,6 +50,8 @@ def replay(rows, initial=2880, match=False):
             playing = False
         if r["kind"] == "A":
             first_packet = first_packet or r
+            if adaptive and not playing:
+                target = max(target, reserve(r["variation_us"]))
             for _ in range(1 + min(r["lost"], 50)):
                 queue += 480
                 if queue > 12_000:
@@ -63,11 +74,13 @@ def replay(rows, initial=2880, match=False):
                 queue -= n
                 played += n
                 first = first or r
+                started_at = started_at or target // 48
             count -= n
         if match and (queue, played, errors) != (r["queued"], r["played"], r["underflows"]):
             raise ValueError(f"Playback diverged at {r['at_us']} us, "
                              f"expected queue={queue} played={played} underruns={errors}")
     return {"underflows": errors, "dropped": discarded,
+            "initial_ms": started_at,
             "first_submit_us": first["at_us"] - first_packet["reference_us"] if first else None}
 
 
@@ -138,4 +151,5 @@ if __name__ == "__main__":
         rows = read(path)
         info = estimate(rows)
         info["replay_at_ms"] = {n: replay(rows, n * 48, args.legacy and n == 60) for n in (60, 80, 100)}
+        info["predicted_adaptive"] = replay(rows, adaptive=True)
         print(path.name, json.dumps(info, ensure_ascii=False, indent=2))
