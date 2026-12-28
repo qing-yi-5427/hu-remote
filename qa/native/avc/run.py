@@ -44,35 +44,69 @@ def build(args):
     return path
 
 
-def fixture(work, name, width, rows, stripes, desktop_height, frames, p3):
+def decoded_fingerprint(source):
+    return subprocess.check_output([
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+        "-i", source, "-an", "-pix_fmt", "yuvj420p", "-fps_mode", "passthrough",
+        "-f", "hash", "-hash", "sha256", "-",
+    ]).strip()
+
+
+def reference(source, width, height, p3, count, verify):
+    """Store exact NV12 as a temporary file only in all-pixel mode."""
+    size = width * height
+    opts = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+            "-i", source, "-frames:v", str(count if verify else 1), "-an",
+            "-pix_fmt", "yuvj420p" if p3 else "yuv420p", "-f", "rawvideo", "-"]
+    with subprocess.Popen(opts, stdout=subprocess.PIPE) as proc:
+        first = None
+        with (source.with_suffix(".nv12") if verify else Path(os.devnull)).open("wb") as output:
+            for _ in range(count if verify else 1):
+                raw = proc.stdout.read(size * 3 // 2)
+                if len(raw) != size * 3 // 2:
+                    raise RuntimeError("Truncated ffmpeg reference")
+                uv = bytearray(size // 2)
+                uv[::2] = raw[size:size + size // 4]
+                uv[1::2] = raw[size + size // 4:]
+                packed = raw[:size] + uv
+                output.write(packed)
+                first = first or packed
+    if proc.returncode or not first:
+        raise RuntimeError("Unable to decode ffmpeg reference")
+    return first
+
+
+def fixture(work, name, width, rows, stripes, desktop_height, frames, p3,
+            *, apple=False, ordered=False, verify=False):
     source = work / (name + ".h264")
     rate = 60 * stripes
     count = frames * stripes
     tags = "colorprim=smpte432:transfer=iec61966-2-1:colormatrix=bt709:fullrange=on" if p3 else (
         "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off")
     params = f"aud=1:repeat-headers=1:keyint={count}:scenecut=0:{tags}"
+    extra = []
+    if apple:
+        params += ":cabac=1:8x8dct=1:ref=1:bframes=0:weightp=0"
+        extra = ["-crf", "26", "-force_key_frames", "expr:lt(n,4)"]
     subprocess.run([
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
         "-f", "lavfi", "-i", f"testsrc2=size={width}x{rows}:rate={rate}",
         "-frames:v", str(count), "-an", "-pix_fmt", "yuv420p", "-c:v", "libx264",
-        "-threads", "4", "-preset", "ultrafast", "-tune", "zerolatency",
-        "-x264-params", params, "-f", "h264", source,
+        "-threads", "1" if apple else "4", "-preset", "ultrafast", "-tune", "zerolatency",
+        "-x264-params", params, *extra, "-f", "h264", source,
     ], check=True)
-    # Preserve first-picture Y and both chroma planes exactly. Repack only.
-    decoded = subprocess.check_output([
-        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", source,
-        "-frames:v", "1", "-an", "-pix_fmt", "yuvj420p" if p3 else "yuv420p",
-        "-f", "rawvideo", "-",
-    ])
-    luma = width * rows
-    assert len(decoded) == luma * 3 // 2
-    uv = bytearray(luma // 2)
-    uv[::2] = decoded[luma:luma + luma // 4]
-    uv[1::2] = decoded[luma + luma // 4:]
+    if apple:
+        from striped import convert
+        baseline = decoded_fingerprint(source) if verify else None
+        source.write_bytes(convert(source.read_bytes(), restrict=ordered))
+        if verify:
+            if baseline != decoded_fingerprint(source):
+                raise RuntimeError("Synthetic order fields changed decoded picture bytes")
+            print("Verified unchanged x264 decoded payload", baseline.decode())
+    packed = reference(source, width, rows, p3, count, verify)
     with (work / (name + ".bin")).open("wb") as out:
         out.write(struct.pack(">5H", width, rows, stripes, desktop_height, frames))
-        out.write(decoded[:luma])
-        out.write(uv)
+        out.write(packed)
         access_units = []
         unit = bytearray()
         for nal in re.split(rb"\x00\x00(?:\x00)?\x01", source.read_bytes()):
@@ -99,7 +133,9 @@ def private_run(binary, work, args):
     try:
         path = work / "result.log"
         env = dict(os.environ, HU_QA_AVC_DESKTOP=desktop, HU_QA_AVC_PATH=str(work),
-                   HU_QA_AVC_MODE=args.mode, HU_QA_AVC_ADAPTER=args.adapter)
+                   HU_QA_AVC_MODE=args.mode, HU_QA_AVC_ADAPTER=args.adapter,
+                   HU_QA_AVC_APPLE="1" if args.apple else "0",
+                   HU_QA_AVC_ORDERED="1" if args.ordered else "0")
         argv = [binary, "--exact", TEST, "--ignored", "--nocapture", "--test-threads=1"]
         with path.open("wb") as output, open(os.devnull, "rb") as empty:
             start = win32process.STARTUPINFO()
@@ -137,17 +173,31 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=["software", "hardware", "auto", "warp", "nvdec"],
                         default="auto")
     parser.add_argument("--frames", type=int, default=24)
+    parser.add_argument("--apple", action="store_true", help="generate 16-reference High 5.2 POC0 stripes")
+    parser.add_argument("--ordered", action="store_true",
+                        help="signal zero reorder on synthetic Apple-like sequence only")
+    parser.add_argument("--all-pixels", action="store_true",
+                        help="compare every NV12 byte after GPU readback (up to 24 frames)")
     parser.add_argument("--small", action="store_true", help="test only the cropped 1366x768 surface")
     args = parser.parse_args()
     if not 2 <= args.frames <= 240:
         parser.error("frames must be in [2, 240]")
+    if args.apple and (args.small or args.frames < 5):
+        parser.error("--apple needs >=5 four-stripe captures and cannot be used with --small")
+    if args.ordered and not args.apple:
+        parser.error("--ordered requires --apple")
+    if args.all_pixels and (args.mode == "nvdec" or args.frames > 24):
+        parser.error("--all-pixels needs a D3D11 decoder and <=24 captures")
+    if args.mode in {"nvdec", "warp"} and args.adapter:
+        parser.error("these modes do not select an adapter")
     binary = build(args)
     with tempfile.TemporaryDirectory(prefix="hu-avc-") as tmp:
         work = Path(tmp)
-        if args.mode != "nvdec":
-            fixture(work, "cropped", 1366, 768, 1, 768, args.frames, False)
+        if args.mode != "nvdec" and not args.apple:
+            fixture(work, "cropped", 1366, 768, 1, 768, args.frames, False, verify=args.all_pixels)
             if not args.small:
-                fixture(work, "fullhd", 1920, 1080, 1, 1080, args.frames, True)
+                fixture(work, "fullhd", 1920, 1080, 1, 1080, args.frames, True, verify=args.all_pixels)
         if not args.small or args.mode == "nvdec":
-            fixture(work, "uhd", 3840, 544, 4, 2160, args.frames, True)
+            fixture(work, "uhd", 3840, 544, 4, 2160, args.frames, True,
+                    apple=args.apple, ordered=args.ordered, verify=args.all_pixels)
         private_run(binary, work, args)

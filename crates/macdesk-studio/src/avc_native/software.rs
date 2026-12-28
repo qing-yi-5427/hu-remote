@@ -39,6 +39,12 @@ impl Software {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn finish_clip(&mut self, flow: &mut Flow) -> Report<()> {
+        while !flow.pending.is_empty() && self.receive(None, flow)? {}
+        Ok(())
+    }
+
     fn receive(&mut self, input: Option<(i64, &[u8])>, flow: &mut Flow) -> Report<bool> {
         let mut planes = [ptr::null_mut(); 3];
         let mut info = SBufferInfo::default();

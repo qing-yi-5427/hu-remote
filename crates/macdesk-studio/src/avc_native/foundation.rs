@@ -354,6 +354,21 @@ impl Hardware {
         self.output(flow)
     }
 
+    #[cfg(test)]
+    pub fn finish_clip(&mut self, flow: &mut Flow) -> Report<()> {
+        // SAFETY: Only the private-desktop test can mark an actual end of
+        // stream. Never drain a live connection on a pause or a static frame.
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)
+                .map_err(failed("MF test EOS"))?;
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
+                .map_err(failed("MF test drain"))?;
+        }
+        self.output(flow)
+    }
+
     fn output(&mut self, flow: &mut Flow) -> Report<()> {
         for _ in 0..super::MAX_PENDING + 4 {
             let mut buffer = MFT_OUTPUT_DATA_BUFFER::default();

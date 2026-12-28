@@ -118,6 +118,9 @@ pub struct AvcDecoder {
 impl AvcDecoder {
     pub fn new(surface: &VideoSurface, stream: StreamConfig, wide: bool) -> Report<Self> {
         let (device, video, warp) = graphics::choose()?;
+        // QA can compare the software route on the same rendering adapter.
+        #[cfg(feature = "qa")]
+        let video = video && std::env::var("HU_QA_AVC_SOFTWARE").as_deref() != Ok("1");
         Self::with_device(surface, stream, wide, device, video, warp)
     }
 

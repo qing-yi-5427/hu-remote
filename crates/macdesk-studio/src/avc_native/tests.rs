@@ -3,7 +3,15 @@ use windows_core::Interface;
 
 use crate::native_video::GpuDecoder;
 use ard_core::hp_media::{AssemblyGate, CaptureQueue, MediaStamp};
-use std::{env, ffi::c_void, fs, path::Path, ptr, time::Instant};
+use std::{
+    env,
+    ffi::c_void,
+    fs,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+    ptr,
+    time::Instant,
+};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
 use windows_sys::Win32::{
     System::Threading::GetCurrentThreadId,
@@ -128,6 +136,9 @@ impl TestDecoder {
 }
 
 fn verify_pixels(actual: &[u8], expected: &[u8]) {
+    if actual == expected {
+        return;
+    }
     assert_eq!(actual.len(), expected.len());
     let mismatch = actual.iter().zip(expected).filter(|(a, b)| a != b).count();
     let worst = actual
@@ -136,7 +147,7 @@ fn verify_pixels(actual: &[u8], expected: &[u8]) {
         .map(|(a, b)| a.abs_diff(*b))
         .max()
         .unwrap();
-    assert_eq!(mismatch, 0, "first decoded NV12 mismatch, worst={worst}");
+    assert_eq!(mismatch, 0, "decoded NV12 mismatch, worst={worst}");
 }
 
 fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
@@ -145,6 +156,16 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
     let (width, rows, stripes, height, frames) =
         (word(0), word(2), word(4) as u8, word(6), word(8));
     let (expected, mut data) = file[10..].split_at(usize::from(width) * usize::from(rows) * 3 / 2);
+    let apple = env::var("HU_QA_AVC_APPLE").as_deref() == Ok("1");
+    let ordered = env::var("HU_QA_AVC_ORDERED").as_deref() == Ok("1");
+    let pixels_path = path.with_extension("nv12");
+    let mut oracle = pixels_path
+        .exists()
+        .then(|| fs::File::open(pixels_path).unwrap());
+    let mut verified = 0;
+    let mut total_outputs = 0;
+    let mut tail = 0;
+    let mut max_pending = 0;
     let mut stream = StreamConfig {
         generation: 42,
         codec: VideoCodec::H264,
@@ -172,9 +193,10 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
     let mut presented = 0;
     let mut durations = Vec::new();
     let mut count = 0;
-    for frame in 0..frames {
+    for frame in 0..=frames {
+        let eos = frame == frames;
         let mut batch = Vec::new();
-        for stripe in 0..stripes {
+        for stripe in 0..if eos { 0 } else { stripes } {
             let length = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
             let (unit, rest) = data[4..].split_at(length);
             data = rest;
@@ -186,7 +208,7 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
                 frame,
                 stripe,
                 timestamp: u32::from(frame) * 400,
-                key: count == 0,
+                key: count == 0 || (apple && frame == 0),
                 random_access: count == 0,
                 data: unit.to_vec(),
                 first_at: first,
@@ -198,7 +220,31 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
             count += 1;
         }
         let before = Instant::now();
-        call!(d, decode(&batch)).unwrap();
+        if eos {
+            if let TestDecoder::Direct(decoder) = &mut d {
+                let flow = &mut decoder.flow;
+                tail = flow.pending.len();
+                if !apple || ordered && mode == "hardware" {
+                    assert_eq!(tail, 0, "unexpected pending pictures before EOS");
+                }
+                if tail != 0 {
+                    // Measure any buffered tail separately; a finite clip has
+                    // a known end. This does not imply idle live-stream output.
+                    flow.collect();
+                    match &mut decoder.engine {
+                        Engine::Hardware(hw) => hw.finish_clip(flow).unwrap(),
+                        Engine::Software(sw) => sw.finish_clip(flow).unwrap(),
+                    }
+                    assert!(flow.pending.is_empty());
+                }
+            }
+        } else {
+            call!(d, decode(&batch)).unwrap();
+            if let TestDecoder::Direct(decoder) = &d {
+                max_pending = max_pending.max(decoder.flow.pending.len());
+                assert!(max_pending <= MAX_STARTUP_PICTURES);
+            }
+        }
         while let Some(output) = call!(d, next_output()) {
             let Output::Frame {
                 don,
@@ -210,14 +256,30 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
                 panic!("unexpected reference-only picture");
             };
             assert_eq!((actual_width, actual_rows), (width.into(), rows.into()));
-            if don == 0
-                && let TestDecoder::Direct(decoder) = &d
-            {
-                verify_pixels(&decoder.flow.target.staged_pixels(layer.token), expected);
-                decoder
-                    .flow
-                    .target
-                    .check_planar_color(layer.token, expected);
+            assert_eq!(
+                don, total_outputs,
+                "synthetic input has monotonic POC and no B frames"
+            );
+            total_outputs += 1;
+            if let TestDecoder::Direct(decoder) = &d {
+                if let Some(oracle) = &mut oracle {
+                    let mut packed = vec![0u8; expected.len()];
+                    oracle
+                        .seek(SeekFrom::Start(don * expected.len() as u64))
+                        .unwrap();
+                    oracle.read_exact(&mut packed).unwrap();
+                    verify_pixels(&decoder.flow.target.staged_pixels(layer.token), &packed);
+                    verified += 1;
+                } else if don == 0 {
+                    verify_pixels(&decoder.flow.target.staged_pixels(layer.token), expected);
+                    verified += 1;
+                }
+                if don == 0 {
+                    decoder
+                        .flow
+                        .target
+                        .check_planar_color(layer.token, expected);
+                }
             }
             queue
                 .decoded(don, actual_width, actual_rows, layer, Instant::now())
@@ -246,11 +308,18 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
             assert!(queue.acknowledge(capture.source, Instant::now()));
             presented += 1;
         }
-        if frame > 0 {
+        if frame > 0 && !eos {
             durations.push(before.elapsed());
         }
     }
     assert!(data.is_empty());
+    assert_eq!(total_outputs, count);
+    if oracle.is_some() {
+        assert_eq!(verified, count);
+    }
+    eprintln!(
+        "outputs={total_outputs} pixel_checks={verified} max_pending={max_pending} before_eos={tail}"
+    );
     durations.sort_unstable();
     let p = |n: usize| durations[(durations.len() * n).div_ceil(100) - 1].as_secs_f64() * 1000.0;
     eprintln!(
