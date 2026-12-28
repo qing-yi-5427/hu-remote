@@ -1,6 +1,6 @@
 mod access;
-pub use access::ExchangePermit;
-pub(crate) use access::{AccessFlag, WriteGrant};
+pub(crate) use access::{AccessFlag, TypingGrant, WriteGrant};
+pub use access::{ExchangePermit, TypingPermit};
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read};
@@ -188,19 +188,19 @@ impl SessionControl {
     }
 
     pub fn type_text(&self, text: &str) -> Result<(), Error> {
-        self.enqueue_text(text, WriteGrant::capture(&self.shared))
+        self.enqueue_text(text, TypingGrant::ordinary(&self.shared))
     }
 
     /// For text authorized by an earlier confirmation, retain that exact
     /// authority through the writer, including while another send is blocked.
-    pub fn type_text_with_permit(&self, text: &str, permit: &ExchangePermit) -> Result<(), Error> {
+    pub fn type_text_with_permit(&self, text: &str, permit: &TypingPermit) -> Result<(), Error> {
         if !permit.valid_for(self) {
             return Err(Error::Input("控制权限已改变，请重新确认。"));
         }
         self.enqueue_text(text, permit.grant)
     }
 
-    fn enqueue_text(&self, text: &str, grant: WriteGrant) -> Result<(), Error> {
+    fn enqueue_text(&self, text: &str, grant: TypingGrant) -> Result<(), Error> {
         if text.chars().take(4097).count() > 4096 {
             return Err(Error::Input("一次最多可键入 4096 个字符。"));
         }
@@ -286,7 +286,7 @@ impl SessionControl {
 
     /// The current display reported by the Mac, or None for the combined view.
     pub fn reported_display(&self) -> Option<u32> {
-        let id = self.shared.advanced.current.load(Ordering::Acquire);
+        let id = self.shared.advanced.current.id();
         (id != u32::MAX).then_some(id)
     }
 

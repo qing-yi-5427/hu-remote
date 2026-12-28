@@ -41,7 +41,7 @@ impl AccessFlag {
 }
 
 /// Stored only inside the originating session. Callers crossing session
-/// boundaries use ExchangePermit, which also checks the owner's identity.
+/// boundaries use a permit, which also checks the owner's identity.
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct WriteGrant {
@@ -77,7 +77,7 @@ impl WriteGrant {
 #[derive(Clone)]
 pub struct ExchangePermit {
     owner: Weak<Shared>,
-    pub(super) grant: WriteGrant,
+    grant: WriteGrant,
 }
 
 impl ExchangePermit {
@@ -93,7 +93,84 @@ impl ExchangePermit {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Target {
+    viewport: u64,
+    display: u64,
+    video: u64,
+}
+
+impl Target {
+    fn capture(shared: &Shared) -> Self {
+        let access = &shared.advanced;
+        Self {
+            viewport: shared.viewport.load(Ordering::Acquire),
+            display: access.current.snapshot(),
+            video: access
+                .route
+                .as_ref()
+                .map_or(0, |route| route.progress.generation.load(Ordering::Acquire)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TypingGrant {
+    write: WriteGrant,
+    confirmed: Option<Target>,
+}
+
+impl TypingGrant {
+    pub(super) fn ordinary(shared: &Shared) -> Self {
+        Self {
+            write: WriteGrant::capture(shared),
+            confirmed: None,
+        }
+    }
+
+    pub(crate) fn valid(self, shared: &Shared) -> bool {
+        self.confirmed.is_none_or(|target| {
+            shared.native
+                && shared.input_geometry.load(Ordering::Acquire) == (target.viewport >> 32) as u32
+                && shared
+                    .advanced
+                    .route
+                    .as_ref()
+                    .is_none_or(|r| r.confirmed_input(target.video))
+                && target == Target::capture(shared)
+        }) && self.write.valid(shared)
+    }
+}
+
+/// A confirmation bound to a particular ARD screen. Works on a classic
+/// shared desktop as well as Studio, without enabling file exchange.
+#[derive(Clone)]
+pub struct TypingPermit {
+    owner: Weak<Shared>,
+    pub(super) grant: TypingGrant,
+}
+
+impl TypingPermit {
+    pub fn valid_for(&self, control: &SessionControl) -> bool {
+        std::ptr::eq(self.owner.as_ptr(), std::sync::Arc::as_ptr(&control.shared))
+            && self.grant.valid(&control.shared)
+    }
+}
+
 impl SessionControl {
+    /// Capture the visible target before showing a confirmation dialog.
+    /// An ordinary input event does not need this extra geometry check.
+    pub fn typing_permit(&self) -> Option<TypingPermit> {
+        let permit = TypingPermit {
+            owner: std::sync::Arc::downgrade(&self.shared),
+            grant: TypingGrant {
+                write: WriteGrant::capture(&self.shared),
+                confirmed: Some(Target::capture(&self.shared)),
+            },
+        };
+        permit.valid_for(self).then_some(permit)
+    }
+
     /// Resizing a confirmed display suspends pointer coordinates, not exchange.
     /// A read-only transition or loss of display ownership, even a brief one,
     /// invalidates a permit permanently.

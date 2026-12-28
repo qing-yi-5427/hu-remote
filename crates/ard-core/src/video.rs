@@ -244,6 +244,23 @@ impl Route {
     pub fn input(&self) -> bool {
         self.input.load(Ordering::Acquire)
     }
+    /// A retained picture may still accept normal controls during recovery.
+    /// A fresh confirmation requires the user to see its exact target.
+    pub(crate) fn confirmed_input(&self, generation: u64) -> bool {
+        if !self.input() {
+            return false;
+        }
+        if !self.hp() {
+            return generation == 0;
+        }
+        let state = self.inner.lock().unwrap();
+        state.visible
+            && state.permitted
+            && !state.held
+            && state.outcome.is_none()
+            && state.acknowledged == generation
+            && state.active.is_some_and(|s| s.generation == generation)
+    }
     pub fn pixels(&self) -> bool {
         self.pixels.load(Ordering::Acquire)
     }

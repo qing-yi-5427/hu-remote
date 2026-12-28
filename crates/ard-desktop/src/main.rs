@@ -80,12 +80,12 @@ impl Startup {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Verification {
     UnlockApp,
     EnableAppLock,
     DisableAppLock,
-    TypePassword,
+    TypePassword(ard_core::TypingPermit),
 }
 
 struct Notice {
@@ -147,7 +147,7 @@ struct App {
     lock_enabled: bool,
     locked: bool,
     verify: Option<(Verification, Receiver<Result<(), String>>)>,
-    confirm_type: bool,
+    confirm_type: Option<ard_core::TypingPermit>,
     #[cfg(feature = "qa")]
     qa: Option<qa::Run>,
 }
@@ -251,7 +251,7 @@ impl App {
             lock_enabled: locked,
             locked,
             verify: None,
-            confirm_type: false,
+            confirm_type: None,
             #[cfg(feature = "qa")]
             qa: qa::Run::from_args(),
         };
@@ -748,8 +748,8 @@ impl App {
         self.retry_at = None;
         self.stable_since = None;
         self.session_clipboard = None;
-        self.confirm_type = false;
-        if matches!(&self.verify, Some((Verification::TypePassword, _))) {
+        self.confirm_type = None;
+        if matches!(&self.verify, Some((Verification::TypePassword(_), _))) {
             self.verify = None;
         }
         self.reset_mode(ctx);
@@ -911,9 +911,9 @@ impl App {
                     .plan
                     .as_ref()
                     .is_some_and(|plan| plan.profile.auth == Auth::Mac)
-                    && self.viewer.as_ref().is_some_and(Viewer::can_type)
+                    && let Some(viewer) = self.viewer.as_ref().filter(|v| v.can_type())
                 {
-                    self.confirm_type = true;
+                    self.confirm_type = viewer.control.typing_permit();
                 }
             }
             Action::Studio => self.launch_studio(ctx, false),
@@ -932,7 +932,7 @@ impl App {
             return;
         }
         let message = match action {
-            Verification::TypePassword => t("验证身份以在 Mac 中输入密码"),
+            Verification::TypePassword(_) => t("验证身份以在 Mac 中输入密码"),
             Verification::UnlockApp => t("验证身份以解锁互"),
             _ => t("验证身份以更改互的启动保护"),
         };
@@ -1027,7 +1027,7 @@ impl App {
             });
         }
         if let Some((action, result)) = self.verify.as_ref().and_then(|(action, receiver)| {
-            poll_background(receiver).map(|result| (*action, result))
+            poll_background(receiver).map(|result| (action.clone(), result))
         }) {
             self.verify = None;
             match (action, result) {
@@ -1044,12 +1044,13 @@ impl App {
                     Ok(()) => self.inform(t("已关闭启动保护。")),
                     Err(error) => self.fail(error),
                 },
-                (Verification::TypePassword, Ok(())) => {
+                (Verification::TypePassword(permit), Ok(())) => {
                     if let (Some(viewer), Some(plan)) = (&mut self.viewer, &self.plan)
-                        && viewer.can_type()
-                        && plan.profile.auth == Auth::Mac
+                        && (!viewer.can_type()
+                            || plan.profile.auth != Auth::Mac
+                            || !viewer.type_verified_password(&plan.password, &permit))
                     {
-                        viewer.type_verified_password(&plan.password);
+                        viewer.show_notice(ctx, t("会话已改变，未输入密码。"));
                     }
                 }
                 (_, Err(error)) => {
@@ -1136,8 +1137,8 @@ impl App {
                         self.retries = 0;
                     }
                     self.viewer = None;
-                    self.confirm_type = false;
-                    if matches!(&self.verify, Some((Verification::TypePassword, _))) {
+                    self.confirm_type = None;
+                    if matches!(&self.verify, Some((Verification::TypePassword(_), _))) {
                         self.verify = None;
                     }
                     self.reset_mode(ctx);
@@ -1340,7 +1341,7 @@ impl eframe::App for App {
         if self.locked {
             self.locked_ui(ctx);
         } else if let Some(viewer) = &mut self.viewer {
-            let modal = self.confirm_type || self.verify.is_some();
+            let modal = self.confirm_type.is_some() || self.verify.is_some();
             if let Some(action) = viewer.ui(ctx, self.mode, modal) {
                 self.viewer_action(ctx, action);
             }

@@ -3,6 +3,48 @@
 use crate::wire::{ReadWire, invalid};
 use crate::{Event, StudioEvent};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Low word = last authenticated display number. The revision in the
+/// high word changes on an outgoing switch or a new number, including
+/// round trips between two displays of exactly the same dimensions.
+pub(crate) struct CurrentDisplay(AtomicU64);
+
+impl Default for CurrentDisplay {
+    fn default() -> Self {
+        Self(AtomicU64::new(u64::from(u32::MAX)))
+    }
+}
+
+impl CurrentDisplay {
+    pub fn snapshot(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn id(&self) -> u32 {
+        self.snapshot() as u32
+    }
+
+    pub fn switching(&self) {
+        self.0.fetch_add(1 << 32, Ordering::AcqRel);
+    }
+
+    pub fn report(&self, id: u32) {
+        let mut current = self.snapshot();
+        while current as u32 != id {
+            let next = ((current >> 32) as u32).wrapping_add(1);
+            match self.0.compare_exchange_weak(
+                current,
+                u64::from(next) << 32 | u64::from(id),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(latest) => current = latest,
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoteDisplay {

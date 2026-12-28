@@ -16,6 +16,65 @@ fn writable() -> (MemoryRfb, SessionControl) {
     (rfb, control)
 }
 
+#[test]
+fn classic_confirmation_survives_neither_resize_roundtrip_nor_display_change() {
+    let mut rfb = MemoryRfb::new();
+    let c = SessionControl {
+        _lifetime: Arc::new(ControlLifetime(Arc::downgrade(&rfb.shared))),
+        shared: rfb.shared.clone(),
+    };
+    assert!(c.exchange_permit().is_none());
+    assert!(c.typing_permit().is_none());
+    rfb.receive(&[(0, [0, 0, 2, 1], &[0; 8])]).unwrap();
+    let _ = rfb.frame();
+    rfb.outbound.lock().unwrap().inner.clear();
+    let grant = c.typing_permit().unwrap();
+    c.type_text_with_permit("A", &grant).unwrap();
+    rfb.write_input(rfb.next_transfer());
+    assert_eq!(rfb.outbound.lock().unwrap().inner.len(), 16);
+    rfb.outbound.lock().unwrap().inner.clear();
+    c.type_text_with_permit("B", &grant).unwrap();
+    let queued = rfb.next_transfer();
+    rfb.shared.set_dimensions(4, 1);
+    rfb.shared.set_dimensions(2, 1);
+    assert!(!grant.valid_for(&c));
+    rfb.write_input(queued);
+    assert!(rfb.outbound.lock().unwrap().inner.is_empty());
+    assert!(c.typing_permit().is_none());
+    rfb.receive(&[(0, [0, 0, 2, 1], &[1; 8])]).unwrap();
+    let _ = rfb.frame();
+    let grant = c.typing_permit().unwrap();
+    let display = &rfb.shared.advanced.current;
+    let original = display.id();
+    display.report(original);
+    assert!(grant.valid_for(&c));
+    display.report(7);
+    assert!(!grant.valid_for(&c));
+    display.report(original);
+    assert!(c.type_text_with_permit("C", &grant).is_err());
+    assert!(c.typing_permit().is_some());
+}
+
+#[test]
+fn retained_picture_and_unacknowledged_replacement_cannot_authorize_text() {
+    let (rfb, c) = writable();
+    let route = rfb.shared.advanced.route.as_ref().unwrap();
+    let mut next = c.video_config().unwrap();
+    let first = c.typing_permit().unwrap();
+    route.retire_picture();
+    assert!(!first.valid_for(&c));
+    assert!(c.typing_permit().is_none());
+    next.generation = 2;
+    route.offered(2);
+    assert!(route.activated(next));
+    assert!(c.typing_permit().is_none());
+    assert!(c.before_present(2));
+    assert!(c.typing_permit().is_none());
+    assert!(c.presented(2));
+    assert!(c.typing_permit().is_some());
+    assert!(!first.valid_for(&c));
+}
+
 fn replace_display(rfb: &MemoryRfb, c: &SessionControl) {
     let route = rfb.shared.advanced.route.as_ref().unwrap();
     let mut stream = c.video_config().unwrap();
@@ -40,7 +99,7 @@ fn replace_display(rfb: &MemoryRfb, c: &SessionControl) {
 fn queued_publications_do_not_cross_a_restored_grant() {
     for display_lost in [true, false] {
         let (rfb, c) = writable();
-        let grant = c.exchange_permit().unwrap();
+        let grant = c.typing_permit().unwrap();
         c.sync_clipboard_text("background").unwrap();
         c.clipboard("manual").unwrap();
         c.clipboard_image(b"\x89PNG\r\n\x1a\nfixture".to_vec())
@@ -78,7 +137,7 @@ fn queued_publications_do_not_cross_a_restored_grant() {
             rfb.write_input(rfb.next_transfer());
             rfb.outbound.lock().unwrap().inner.clear();
         }
-        c.type_text_with_permit("A", &c.exchange_permit().unwrap())
+        c.type_text_with_permit("A", &c.typing_permit().unwrap())
             .unwrap();
         rfb.write_input(rfb.next_transfer());
         assert_eq!(rfb.outbound.lock().unwrap().inner.len(), 16);
@@ -165,7 +224,8 @@ fn resumed_display_cannot_append_or_finish_an_old_download() {
             assert_cancelled(&rfb);
             assert_eq!(rfb.outbound.lock().unwrap().inner, cancel);
             if let Some(receipt) = receipt {
-                assert!(receipt.take(receipt.token()).is_none());
+                let token = receipt.token();
+                assert!(receipt.take(token).is_none());
             }
             c.download_file("/x".into()).unwrap();
             rfb.feed_download(b"next", b"");
@@ -205,5 +265,6 @@ fn dequeued_file_chunk_and_completed_private_stage_keep_their_original_grant() {
     replace_display(&rfb, &c);
     rfb.write_input(finish);
     assert_cancelled(&rfb);
-    assert!(receipt.take(receipt.token()).is_none());
+    let token = receipt.token();
+    assert!(receipt.take(token).is_none());
 }

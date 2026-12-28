@@ -329,11 +329,7 @@ impl Viewer {
         self.clipboard.update_focus(ctx, &self.control, false);
     }
 
-    pub fn type_verified_password(
-        &mut self,
-        value: &str,
-        permit: &ard_core::ExchangePermit,
-    ) -> bool {
+    pub fn type_verified_password(&mut self, value: &str, permit: &ard_core::TypingPermit) -> bool {
         self.prepare_dialog();
         self.control.type_text_with_permit(value, permit).is_ok()
     }

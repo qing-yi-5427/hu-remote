@@ -49,6 +49,25 @@ fn setup() -> (MemoryRfb, SessionControl, PointerState) {
 }
 
 #[test]
+fn a_monitor_request_cancels_confirmation_before_any_reply() {
+    let (mut rfb, c) = advanced_rfb(false);
+    rfb.shared.advanced.selection.lock().unwrap().prefer_main = true;
+    let mut state = PointerState::default();
+    rfb.receive(&[(0, [0, 0, 2, 1], &[0; 8])]).unwrap();
+    let _ = rfb.frame();
+    detail(&mut rfb, &[(6, 0, 1, true), (9, -1, 0, false)]);
+    assert_eq!(next(&rfb), (vec![9, 6], Some(6)));
+    let permit = c.typing_permit().unwrap();
+    assert_eq!(drain(&rfb, &mut state), select_message(Some(6)));
+    assert!(!permit.valid_for(&c));
+    let permit = c.typing_permit().unwrap();
+    c.select_display(Some(9)).unwrap();
+    c.type_text_with_permit("B", &permit).unwrap();
+    assert_eq!(drain(&rfb, &mut state), select_message(Some(9)));
+    assert!(!permit.valid_for(&c));
+}
+
+#[test]
 fn legacy_list_cannot_replace_detailed_information_even_after_an_empty_report() {
     let (mut rfb, control, mut state) = setup();
     let mut old = vec![0, 2, 0, 1, 0, 2, 0, 0];
@@ -146,10 +165,7 @@ fn ambiguous_main_and_unencrypted_screen_lists_do_not_choose_a_monitor() {
     rfb.protocol
         .read_message(&mut inbound, &rfb.outbound, &rfb.shared)
         .unwrap();
-    assert_eq!(
-        rfb.shared.advanced.current.load(Ordering::Acquire),
-        u32::MAX
-    );
+    assert_eq!(rfb.shared.advanced.current.id(), u32::MAX);
     detail(&mut rfb, &[(1, 0, 0, true), (2, 1, 1, true)]);
     assert_eq!(next(&rfb).1, None);
     assert!(drain(&rfb, &mut state).is_empty());

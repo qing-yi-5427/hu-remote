@@ -1,12 +1,9 @@
 //! Opt-in extensions on the existing authenticated RFB transport. A separate
 //! configuration keeps the original desktop/API defaults byte compatible.
-use crate::display::Selection;
+use crate::display::{CurrentDisplay, Selection};
 use crate::session::AccessFlag;
 use crate::{DisplayMode, Error, RemoteDisplay};
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, AtomicU32},
-};
+use std::sync::{Mutex, atomic::AtomicBool};
 
 /// Display choices the authenticated Mac will accept. A command-2 grant
 /// and an HP-only route are different authorities. The latter must never
@@ -100,7 +97,7 @@ pub(crate) struct AdvancedState {
     pub observe_only: bool,
     pub view_only: AccessFlag,
     pub selection: Mutex<Selection>,
-    pub current: AtomicU32,
+    pub current: CurrentDisplay,
     pub display: DisplayMode,
     pub virtual_size: Option<(u32, u32, u8)>,
 }
@@ -129,7 +126,7 @@ impl AdvancedState {
             display,
             view_only: AccessFlag::new(observe_only || options.resume_as_viewer),
             selection: Mutex::new(selection),
-            current: AtomicU32::new(u32::MAX),
+            current: CurrentDisplay::default(),
             virtual_size: options.virtual_size,
         }
     }

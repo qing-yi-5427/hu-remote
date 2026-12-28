@@ -1,7 +1,7 @@
 //! Session-specific input preferences, verification and background timeout.
 use super::{Login, Studio, Viewer, theme};
 use crate::{i18n::t, input::StudioControls};
-use ard_core::{ExchangePermit, SessionControl};
+use ard_core::{SessionControl, TypingPermit};
 use eframe::egui::{self, Context, Ui};
 use std::{
     path::PathBuf,
@@ -12,7 +12,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Controls {
     draft: Option<Draft>,
-    confirm: Option<PasswordTarget>,
+    confirm: Option<TypingPermit>,
     verify: Option<Verification>,
     hidden: Option<Instant>,
     lock_requested: bool,
@@ -20,47 +20,18 @@ pub(super) struct Controls {
     may_control: bool,
 }
 
-// Bind the prompt before it opens. A successful Windows Hello response
-// must never be reused for a replacement connection or picture.
-struct PasswordTarget {
-    permit: ExchangePermit,
-    display: Option<u32>,
-    size: (u16, u16),
-    generation: Option<u64>,
-}
-
-impl PasswordTarget {
-    fn capture(c: &SessionControl) -> Option<Self> {
-        let target = Self {
-            permit: c.exchange_permit()?,
-            display: c.reported_display(),
-            size: c.display_size(),
-            generation: c.video_config().map(|s| s.generation),
-        };
-        target.matches(c).then_some(target)
-    }
-
-    fn matches(&self, c: &SessionControl) -> bool {
-        self.display == c.reported_display()
-            && self.size == c.display_size()
-            && self.generation == c.video_config().map(|s| s.generation)
-            && c.accepts_input()
-            && self.permit.valid_for(c)
-    }
-}
-
 struct Verification {
-    target: PasswordTarget,
+    target: TypingPermit,
     result: Receiver<Result<(), String>>,
 }
 
 impl Verification {
-    fn poll(&self, c: &SessionControl) -> Option<Result<ExchangePermit, String>> {
+    fn poll(&self, c: &SessionControl) -> Option<Result<TypingPermit, String>> {
         Some(match self.result.try_recv() {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(t("验证已取消。").into()),
             Ok(Err(message)) => Err(message),
-            Ok(Ok(())) if self.target.matches(c) => Ok(self.target.permit.clone()),
+            Ok(Ok(())) if self.target.valid_for(c) => Ok(self.target.clone()),
             Ok(Ok(())) => Err(t("会话已改变，未输入密码。").into()),
         })
     }
@@ -130,7 +101,7 @@ impl Controls {
 
     pub fn password(&mut self, c: &SessionControl) {
         if self.can_confirm() {
-            self.confirm = PasswordTarget::capture(c);
+            self.confirm = c.typing_permit();
         }
     }
 
@@ -333,7 +304,7 @@ impl Studio {
         }
         if let Some(target) = tools.confirm.take() {
             let (send, close) = crate::viewer::confirm_password(ctx);
-            if !target.matches(&v.control) || !v.can_type() || !tools.can_type_password {
+            if !target.valid_for(&v.control) || !v.can_type() || !tools.can_type_password {
                 v.show_notice(ctx, t("会话已改变，未输入密码。"));
             } else if send {
                 let hwnd = self.hwnd;
@@ -380,17 +351,13 @@ pub(super) fn delayed_verification_fixture(
     }
     controls.start(Login::Account, false, true);
     controls.password(c);
-    let mut target = controls.confirm.take().unwrap();
-    assert!(target.matches(c));
-    let actual = target.display;
-    target.display = if actual.is_some() { None } else { Some(7) };
-    assert!(!target.matches(c));
-    target.display = actual;
+    let target = controls.confirm.take().unwrap();
+    assert!(target.valid_for(c));
     let (tx, result) = std::sync::mpsc::channel();
     let verification = Verification { target, result };
     assert!(verification.poll(c).is_none());
     move |c| {
-        assert!(c.accepts_input() && c.exchange_permit().is_some());
+        assert!(c.accepts_input() && c.typing_permit().is_some());
         tx.send(Ok(())).unwrap();
         assert!(matches!(verification.poll(c), Some(Err(_))));
         assert!(verification.poll(c).is_none());

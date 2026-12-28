@@ -370,16 +370,18 @@ python -B qa/native/exchange_windows/loopback.py
 |---|---|---|
 | 剪贴板回复 | `3bce3fa`、`ffb87fa` | 过期图片回复只移除其对应的本地请求。请求入队、解码和交付均保留原授权，失权时已排队的自动同步、手动文本及图片不再发送 |
 | 文件传输 | `ffb87fa` | 文件作业绑定原授权和作业编号。数据读入前后、开始发送分片时、交付已写完的私有暂存对象时分别复核。旧取消消息不能替换当前作业 |
-| Windows Hello | `cb6ba44` | 显示确认框时绑定会话、显示器编号、尺寸和视频代次。验证结果返回后复核，输入还要通过写线程的原授权检查。测试用本地通道模拟返回，不调用真实身份验证 |
+| Windows Hello | `cb6ba44` 后续扩展到原屏 | 原屏和 Studio 使用独立的 `TypingPermit`。确认、验证返回、写线程实际发出键值时均检查原会话、控制权限、显示器切换历史、已交付的画面尺寸代次和视频代次。普通键入仍可在尺寸交接时使用，文件和剪贴板授权保持独立 |
 | 延迟图片粘贴 | `386f636` | 本机剪贴板序号改变只取消这次粘贴。若原授权已失效，连同后续积压的键、文字和复制通知一起清空。已实际按下的键由控制线程释放一次 |
 | GPU 合成 | `3edbe01` | 区分解码器上一次提交和此刻可见的画面。恢复时仍有保留图可以沿用，保留图撤下且替代图未到时暂停输入。静态桌面重新显示时可直接重挂，不能多算一次视频提交 |
 
 ```powershell
-cargo test --offline --locked -p ard-core --lib -- session::tests::resize::revocation session::tests::clipboard
+cargo test --offline --locked -p ard-core --lib -- session::tests::resize::revocation session::tests::displays session::tests::clipboard
 cargo test --offline --locked -p macdesk-studio --no-default-features --lib -- playback::tests::coverage
 cargo test --offline --locked -p ard-desktop --no-default-features --bin hu-remote -- studio::media studio::controls input::deferred
 python -B -m unittest discover -s qa/native -p test_resize_windows.py
 python -B qa/native/exchange_windows/loopback.py
 ```
+
+同尺寸显示器之间往返、画面尺寸变化后恢复，以及未收到显示器切换回复时，旧确认都应当失效。相同编号重复上报不会中断确认。HP 解码恢复时可以保留最后的画面，直到替代画面提交成功才允许新确认。原屏第一帧尚未交给查看器时也不能确认。测试用本地通道模拟 Windows Hello 返回，检查验证期间短暂切到只读再恢复的情形。加密回环增加了等待粘贴时的只读往返，核对 40 次按下或释放，结束时没有按住的按键或鼠标按钮。
 
 这些检查不会替用户操作系统剪贴板、输入真实密码或发起访客请求。窗口保持前台、Mac 上的实际焦点位置、物理输入和真实显示器仍需单独验证。

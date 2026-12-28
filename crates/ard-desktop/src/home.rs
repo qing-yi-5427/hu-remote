@@ -1210,18 +1210,19 @@ impl App {
     }
 
     pub fn unlock_dialog(&mut self, ctx: &egui::Context) {
-        if !self.confirm_type {
+        let (Some(permit), Some(viewer)) = (self.confirm_type.take(), self.viewer.as_mut()) else {
             return;
-        }
-        if let Some(viewer) = &mut self.viewer {
-            viewer.prepare_dialog();
+        };
+        viewer.prepare_dialog();
+        if !viewer.can_type() || !permit.valid_for(&viewer.control) {
+            viewer.show_notice(ctx, t("会话已改变，未输入密码。"));
+            return;
         }
         let (confirm, close) = crate::viewer::confirm_password(ctx);
         if confirm {
-            self.verify(ctx, Verification::TypePassword);
-        }
-        if confirm || close {
-            self.confirm_type = false;
+            self.verify(ctx, Verification::TypePassword(permit));
+        } else if !close {
+            self.confirm_type = Some(permit);
         }
     }
 }

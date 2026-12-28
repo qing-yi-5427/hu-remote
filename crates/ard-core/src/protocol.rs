@@ -12,7 +12,7 @@ use crate::display::{DisplayInfo, select_message};
 use crate::exchange::{PASTEBOARD_TEXT, text_message};
 use crate::frame::{Codecs, Inflate, Pixels};
 use crate::gestures;
-use crate::session::{Shared, WriteGrant};
+use crate::session::{Shared, TypingGrant, WriteGrant};
 use crate::video::Signal;
 use crate::wire::{Inbound, MAX_TEXT, Outbound, ReadWire, Tunnel, invalid};
 use crate::{Cursor, Error, Event, FrameQuality, Rect};
@@ -274,7 +274,7 @@ pub(crate) enum Input {
         delta_y: i16,
         geometry: u32,
     },
-    TypeText(Zeroizing<String>, WriteGrant),
+    TypeText(Zeroizing<String>, TypingGrant),
     Clipboard(Zeroizing<String>, WriteGrant),
     ClipboardSync {
         enabled: bool,
@@ -429,6 +429,7 @@ impl Input {
                     send(writer, &pointer(state.position.0, state.position.1, 0))?;
                     state.released_on_resize |= std::mem::take(&mut state.buttons);
                 }
+                shared.advanced.current.switching();
                 send(writer, &select_message(selected))?;
                 state.sent_display = selected;
             }
@@ -508,7 +509,10 @@ impl Input {
                     data.extend_from_slice(&key_event(symbol, true));
                     data.extend_from_slice(&key_event(symbol, false));
                 }
-                send_authorized(writer, shared, grant, &data)?;
+                let mut out = writer.lock().unwrap();
+                if grant.valid(shared) {
+                    out.send(&data)?;
+                }
             }
             Self::Scroll {
                 x,
@@ -1003,10 +1007,7 @@ impl Protocol {
         let info = DisplayInfo::parse(&content)?;
         let (raw_width, raw_height) = (info.width, info.height);
         if reader.tunnel.is_some() {
-            shared
-                .advanced
-                .current
-                .store(info.current, Ordering::Release);
+            shared.advanced.current.report(info.current);
         }
         if let Some(route) = &shared.advanced.route {
             let prior = route.reported_virtual();
