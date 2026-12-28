@@ -179,6 +179,10 @@ internal class NativePlayback(
                     .put("audioRunning",n(5)==1L).put("audioWorkerMs",n(6))
                     .put("audioCorrecting",n(7)==1L).put("audioStartupTrimMs",(n(8)+24)/48)
                     .put("audioClockAdjustedMs",(n(9)+24)/48)
+                    .also {
+                        if (parts.size >= 13) it.put("audioBaseMs", n(10)).put("audioStartFrames", n(11))
+                            .put("audioExpandedMs", (n(12) + 24) / 48)
+                    }
             }
         }
 
@@ -193,6 +197,17 @@ internal class NativePlayback(
                 timing.enabled = true
             }
             if (values.size < 49) return
+            val intervals = timing.intervals.report()
+            stats.put("pcmSamples", intervals.samples).put("pcmExcluded", intervals.excluded)
+            fun distribution(prefix: String, valuesUs: IntArray) {
+                for (index in 0..2) {
+                    val key = prefix + when (index) { 0 -> "P50Ms"; 1 -> "P95Ms"; else -> "P99Ms" }
+                    if (valuesUs.isEmpty()) stats.remove(key) else stats.put(key, valuesUs[index] / 1000.0)
+                }
+            }
+            distribution("pcmQueue", intervals.queueUs)
+            distribution("pcmDevice", intervals.deviceUs)
+            distribution("pcmTotal", intervals.totalUs)
             stats.put("renderTimes", values[36]).put("trackTimes", values[37]).put("headTimes", values[38])
             fun series(prefix: String, at: Int) {
                 val samples = values[at]

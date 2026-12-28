@@ -32,6 +32,7 @@ internal class RemoteAudio(
     private val reply: (String) -> Unit,
     private val interrupted: () -> Unit,
     private val timing: OutputTiming?,
+    startMs: Int = PcmClock.BASE_MS,
 ) : PcmOutput {
     constructor(context: Context, reply: (String) -> Unit, interrupted: () -> Unit) :
         this(context, reply, interrupted, null)
@@ -56,7 +57,7 @@ internal class RemoteAudio(
     private var nextReopen = 0L
     private var startFrames = 0
     private var reportedPlaying = false
-    private val clock = PcmClock()
+    private val clock = PcmClock(startMs)
     private var primeEpoch = 0
     private val prime = Runnable { guarded { startBuffered() } }
     private val attributes = AudioAttributes.Builder()
@@ -138,7 +139,12 @@ internal class RemoteAudio(
     private fun configureReserve(output: AudioTrack) {
         val frames = output.setBufferSizeInFrames(reserve)
         startFrames = minOf(if (frames > 0) frames else output.bufferSizeInFrames, reserve).coerceAtLeast(1)
-        if (Build.VERSION.SDK_INT >= 31) startFrames = output.setStartThresholdInFrames(startFrames)
+        // Keep the full device reserve. Only instrumentation requests an
+        // earlier start. Read back the accepted threshold instead of assuming
+        // an OEM device honored it.
+        if (Build.VERSION.SDK_INT >= 31) {
+            startFrames = output.setStartThresholdInFrames(minOf(startFrames, clock.baseMs * 48))
+        }
     }
 
     private fun guarded(action: () -> Unit) {
@@ -280,8 +286,10 @@ internal class RemoteAudio(
         reportedPlaying = playing
         dropped += overflow.getAndSet(0) * PcmClock.SAMPLES.toLong()
         val queuedMs = pending * 10 + deviceMs
+        val details = if (timing == null) "" else
+            " ${clock.baseMs} $startFrames ${clock.lengthened}"
         reply("9 $queuedMs ${clock.targetMs} $underruns $dropped ${if (playing) 1 else 0} ${pending * 10} " +
-            "${if (clock.correcting) 1 else 0} ${clock.trimmed} ${clock.shortened}")
+            "${if (clock.correcting) 1 else 0} ${clock.trimmed} ${clock.shortened}$details")
     }
 
     private fun reset() {

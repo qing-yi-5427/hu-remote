@@ -17,7 +17,7 @@ class HpLoopbackAndroidTest {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("huHpFixture") == "true")
         val software = args.getString("huHpSoftware") == "true"
-        configureTestAudio(software)
+        configureTestAudio(software, args.getString("huHpStartMs", "100").toInt())
         try {
             run(software)
         } finally {

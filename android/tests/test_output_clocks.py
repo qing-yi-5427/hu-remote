@@ -6,7 +6,7 @@ import struct
 import unittest
 
 from hp_fixture import AUDIO, VIDEO, ClockedSender, Sender, aes_ctr, number
-from tablet import android_counts, clock_failures, fixture_counts
+from tablet import android_counts, audio_start_failures, clock_failures, fixture_counts
 
 
 class ClockTests(unittest.TestCase):
@@ -84,3 +84,46 @@ class ClockTests(unittest.TestCase):
             ("trackTimes", 0),
         ):
             self.assertTrue(clock_failures({**self.sample, key: value}, self.fixture, True))
+
+    def audio_window(self, ms=60, count=1):
+        return android_counts({
+            **self.sample,
+            "audioBaseMs": ms,
+            "audioStartFrames": ms * 48,
+            "audioTargetMs": ms,
+            "audioExpandedMs": 0,
+            "audioStartupTrimMs": 0,
+            "audioDroppedSamples": 0,
+            "audioUnderruns": 0,
+            "audioErrors": 0,
+            "audioConcealed": 0,
+            "audioQueueDrops": 0,
+            "audioRestarts": 0,
+            "pcmSamples": 82 * count,
+            "pcmExcluded": 0,
+            "trackTimes": 107 * count,
+            "renderTimes": 83 * count,
+            "avPairs": 75 * count,
+            **{f"{key}P{n}Ms": n for key in ("pcmQueue", "pcmDevice", "pcmTotal") for n in (50, 95, 99)},
+        })
+
+    def test_start_threshold_requires_actual_playback_and_fresh_samples_per_window(self):
+        for ms in (40, 60, 80, 100):
+            first, second = self.audio_window(ms), self.audio_window(ms, 2)
+            self.assertEqual(audio_start_failures({"windows": [first, second]}, self.fixture, ms), [])
+            for key in ("avPairs", "pcmSamples"):
+                stale = {**second, key: first[key]}
+                self.assertTrue(audio_start_failures({"windows": [first, stale]}, self.fixture, ms))
+        self.assertTrue(audio_start_failures({}, self.fixture, 40))
+
+    def test_never_count_a_shorter_reserve_at_the_expense_of_output_integrity(self):
+        for key, bad in (
+            ("audioBaseMs", 40), ("audioStartFrames", 4800), ("audioTargetMs", 20),
+            ("audioUnderruns", 1), ("audioQueueDrops", 1), ("audioDroppedSamples", 480),
+            ("audioStartupTrimMs", 10), ("audioErrors", 1), ("audioConcealed", 1),
+            ("audioRestarts", 1), ("pcmExcluded", 1), ("pcmQueueP50Ms", -1),
+            ("pcmDeviceP95Ms", 100), ("pcmTotalP99Ms", 10), ("trackTimes", 0),
+        ):
+            with self.subTest(key=key):
+                windows = [{**self.audio_window(), key: bad}]
+                self.assertTrue(audio_start_failures({"windows": windows}, self.fixture, 60))

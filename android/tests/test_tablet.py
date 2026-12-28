@@ -423,6 +423,12 @@ class MediaTest(unittest.TestCase):
     def test_bad_schedule_rejected_before_device_lookup(self):
         for args in (["--media-pause-ms", "200"], ["--media-only", "--media-pause-ms", "5001"],
                      ["--media-only", "--require-reoffer"], ["--media-cycles", "2"], ["--measure-udp"],
+                     ["--audio-start-ms", "40"],
+                     ["--media-only", "--native", "--sender-reports", "--audio-start-ms", "40"],
+                     ["--media-only", "--native", "--sender-reports", "--require-output-timestamps",
+                      "--media-stripes", "4", "--audio-start-ms", "40"],
+                     ["--media-only", "--native", "--sender-reports", "--require-output-timestamps",
+                      "--audio-start-ms", "25"],
                      ["--repeat-media", "--min-commit-hz", "50"], ["--media-only", "--min-commit-hz", "nan"],
                      ["--media-only", "--min-commit-hz", "0"], ["--media-only", "--min-surface-hz", "60"],
                      ["--media-only", "--measure-surface", "--min-surface-hz", "1e999"],

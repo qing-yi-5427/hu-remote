@@ -37,7 +37,10 @@ internal class AacPlayback(
     private val waiting = ArrayDeque<UnitIn>()
     private val retried = HashSet<String>()
     private var completed = 0
-    private val audio = audio ?: RemoteAudio(context.applicationContext, report, interrupted, timing)
+    private val audio = audio ?: RemoteAudio(
+        context.applicationContext, report, interrupted, timing,
+        if (BuildConfig.DEBUG && timing != null) testStartMs else PcmClock.BASE_MS,
+    )
     private val silence = ByteArray(PcmClock.HEADER + PcmClock.BYTES)
     private var codec: MediaCodec? = null
     private var ticks = 0L
@@ -302,6 +305,7 @@ internal class AacPlayback(
 
     companion object {
         @Volatile internal var forceSoftware = false
+        @Volatile internal var testStartMs = PcmClock.BASE_MS
         private const val MIME = MediaFormat.MIMETYPE_AUDIO_AAC
     }
 }

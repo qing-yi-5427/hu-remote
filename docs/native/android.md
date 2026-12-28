@@ -558,3 +558,18 @@ q31 使用 `9986cc8` 时的 Android 代码，专用 API 35 x86_64 模拟器，�
 剪贴板首轮在延迟按键后重新获得焦点时，Android 保留了较新的合成内容，向对端回读仍是远端复制结果。单独连续运行两轮时，第二轮的键盘复制没有覆盖最初的合成占位内容。随后对端仅记录合成命令类型和相对时间，旧版与新版各一轮十种场景均通过。两侧第七次复制都在按键之后才收到本地新内容，间隔为 83 和 82 ms。冷启后原生版又连续通过了两轮共二十次检查。此结果不能排除窗口焦点和输入派发之间的时序问题。
 
 [HEVC 纹理交替测试](../../android/tests/results/avd-render-q31.csv) 在同一原生调试包、合成加密 1080p 四带输入和 120 Hz 模拟器上，以保留平面、普通合成、普通合成、保留平面顺序各运行 12 秒。四轮都完成观察，主窗口分别为 39.83、50.69、44.25、54.43 Hz。宿主 CPU 峰值均超过 40%，图层呈现均未满足门槛，无法建立有效配对。保留平面选项继续仅供实验。
+
+## 阶段十七，定位 Android 音频延迟
+
+仅在专用模拟器原生调试包上，用可选启动阈值测量第一段 PCM 到达 AudioTrack 的时间。应用默认仍是 100 ms。可在 Android 12 以上试验 40、60、80 ms 三档，设备缓冲容量请求不变，首次取得音频焦点时仍能保留 100 ms 的音频。常规会话、旧版对照、离屏或多带渲染均不启用较低档。
+
+`audio_compare.py` 在同一对调试 APK 和测试 APK 上交替运行两个档位。A 是 100 ms，B 是试验档位。只接受已经确认应用、合成 H.264 素材和发送脚本摘要的离线模拟器。使用相同 48 kHz 静音 AAC-ELD 和 60 Hz 单带视频，重新启动测试进程，确认设备真正接受了相应起播帧数。除原来的 HP 检查，还要求每窗输出时间戳和配对数继续增长，缺失项、音频启动裁剪、欠载、丢样、补帧或输出组件变化均阻断配对。
+
+* `pcmQueue` 从整块解码完成到全部 480 个双声道采样帧写入 AudioTrack。`pcmDevice` 从全部写入到该块首采样帧的 AudioTimestamp，`pcmTotal` 按同一块的总延迟独立排序，不相加两个分位数。
+* 仅计完整 PCM 原始块，回放头估算、补静音、变速拼接和跨代结果不参与。若音轨开始呈现时该块仍未写完，单独记录排除计数，不截断为零。解码时刻使用现有 PCM 消息的私有头，音频载荷不变，不额外穿越 JNI。窗口值累积，分位数取当前音轨最近至多 600 个有效样本。
+* 以上三段不包含解码前等待、系统后续处理、真实扬声器或显示器。音画偏差仍以 SR 和两侧输出时间戳的直接配对为准。
+
+```powershell
+python -B android/tests/audio_compare.py --disposable-emulator emulator-5588 --refresh 120 --pairs 2 --windows 2 --start-ms 40 --output android/.qa/audio-40.json
+python -B android/tests/tablet.py --disposable-emulator emulator-5588 --native --media-only --media-cycles 1 --media-windows 2 --sender-reports --require-output-timestamps --audio-start-ms 100 --report android/.qa/track-100.json
+```

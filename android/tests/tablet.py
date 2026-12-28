@@ -49,6 +49,9 @@ MEDIA = POINT + GAP_DELTAS + [key + "Delta" for key in RELAY] + list(MINIMUM) + 
     initialUnderruns underrunsDelta maxPollGapMs sampleStartMs picturesHz decodedHz commitsHz updatesHz
     submittedDelta referenceOnlyDelta catchUpsDelta supersededOutputsDelta
     audioFramesHz audioUnderruns audioConcealed audioQueueMs audioWorkerMs audioDroppedSamples
+    audioBaseMs audioTargetMs audioStartFrames audioExpandedMs pcmSamples pcmExcluded
+    pcmQueueP50Ms pcmQueueP95Ms pcmQueueP99Ms pcmDeviceP50Ms pcmDeviceP95Ms pcmDeviceP99Ms
+    pcmTotalP50Ms pcmTotalP95Ms pcmTotalP99Ms
     peakPollRoundTripMs audioStartupTrimMs audioClockAdjustedMs width height stripes dropped surfaceP95Ms inputP95Ms
     packetToCommitP50Ms packetToCommitP95Ms packetToCommitP99Ms decoderErrors audioQueueDrops
     assemblySkipped assemblyMalformed keyPictures burstReferenceOnly peakPending decoderP95Ms assemblyP95Ms
@@ -367,10 +370,46 @@ def clock_failures(sample, fixture, require_timestamps):
     return problems
 
 
+AUDIO_START_MS = (40, 60, 80, 100)
+
+
+def audio_start_failures(sample, fixture, requested):
+    """Only compare confirmed thresholds and fresh, time-stamped PCM output."""
+    problems = []
+    windows = sample.get("windows") or []
+    if not windows:
+        return ["missingWindows"]
+    pcm = pairs = 0
+    for index, window in enumerate(windows, 1):
+        prefix = f"window{index}/"
+        problems.extend(prefix + key for key in clock_failures(window, fixture, True))
+        if (window.get("audioBaseMs") != requested or window.get("audioStartFrames") != requested * 48 or
+                not requested <= window.get("audioTargetMs", -1) <= 130):
+            problems.append(prefix + "threshold")
+        # The PCM trace and the native clock pair are sampled by different
+        # threads. Require progress within each series, not simultaneous totals.
+        if (window.get("pcmSamples", 0) <= pcm or
+                window.get("pcmExcluded") != 0 or window.get("avPairs", 0) <= pairs):
+            problems.append(prefix + "observations")
+        pcm = window.get("pcmSamples", 0)
+        pairs = window.get("avPairs", 0)
+        for name in ("pcmQueue", "pcmDevice", "pcmTotal"):
+            p50, p95, p99 = (window.get(f"{name}P{rank}Ms", -1) for rank in (50, 95, 99))
+            if not 0 <= p50 <= p95 <= p99 <= 2000:
+                problems.append(prefix + name)
+        for key in ("audioStartupTrimMs", "audioDroppedSamples", "audioQueueDrops", "audioUnderruns",
+                    "audioErrors", "audioConcealed", "audioRestarts"):
+            if window.get(key) != 0:
+                problems.append(prefix + key)
+    return problems
+
+
 class MediaLog:
     """Pair by fixture connection order and instrumentation cycle, never by a nearest timestamp."""
     def __init__(self, path=None, pause_ms=0, require_reoffer=False, limits=None, windows=1, fresh_cycles=0,
-                 size=None, stripes=None, sender_reports=False, require_timestamps=False, video_burst_us=0):
+                 size=None, stripes=None, sender_reports=False, require_timestamps=False, video_burst_us=0,
+                 audio_start_ms=None):
+        self.audio_start_ms = audio_start_ms
         self.video_burst_us = video_burst_us
         self.sender_reports, self.require_timestamps = sender_reports, require_timestamps
         self.size, self.stripes = size, stripes
@@ -411,6 +450,8 @@ class MediaLog:
                        stableAfterReoffer=stable)
             if self.sender_reports:
                 issues = clock_failures(sample, fixture, self.require_timestamps)
+                if self.audio_start_ms is not None:
+                    issues.extend(audio_start_failures(sample, fixture, self.audio_start_ms))
                 if issues:
                     row["clockFailures"] = issues
                     complete = False
@@ -438,6 +479,8 @@ class MediaLog:
         report = dict(sessions=self.sessions, complete=final, passed=final and not failed)
         if self.sender_reports:
             report.update(senderReports=True, requireOutputTimestamps=self.require_timestamps)
+            if self.audio_start_ms is not None:
+                report["audioStartMs"] = self.audio_start_ms
         if self.resources:
             report["resourceRuns"] = self.resources
         if self.windows > 1:
@@ -668,6 +711,8 @@ class Tablet:
         # The marker is local to the app report and is never exported.
         run = time.monotonic_ns() % 2_147_483_646 + 1
         args = ["-e", "huHpRun", str(run)]
+        if log.audio_start_ms is not None:
+            args.extend(("-e", "huHpStartMs", str(log.audio_start_ms)))
         if self.software_audio:
             args.extend(("-e", "huHpSoftware", "true"))
         if log.size:
@@ -740,6 +785,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", action="store_true", help="Run the isolated Rust + Kotlin debug APK")
     parser.add_argument("--force-software-audio", action="store_true", help="Exercise the replaceable AAC fallback")
+    parser.add_argument("--audio-start-ms", type=int, choices=AUDIO_START_MS,
+                        help="Debug-only native AudioTrack start threshold. Requires output timestamp checks")
     parser.add_argument("--media-size", choices=("1920x1080", "2728x1818", "3408x2272", "3840x2160"),
                         help="Match the virtual resolution and the generated HP stream")
     parser.add_argument("--media-stripes", type=int, choices=(1,4), help="Require one or four AVC stripes")
@@ -779,6 +826,8 @@ def main():
         parser.error("--sender-reports requires --native --media-only")
     if args.require_output_timestamps and (not args.sender_reports or args.media_stripes == 4):
         parser.error("--require-output-timestamps requires --sender-reports and single stream")
+    if args.audio_start_ms is not None and not args.require_output_timestamps:
+        parser.error("--audio-start-ms requires --require-output-timestamps")
     if args.force_software_audio and not (args.native and args.media_only):
         parser.error("--force-software-audio requires --native --media-only")
     if args.media_cycles and not (args.repeat_media or args.media_only):
@@ -814,7 +863,8 @@ def main():
     cycles = args.media_cycles or 3
     log = MediaLog(args.report, args.media_pause_ms, args.require_reoffer, limits,
                    args.media_windows or 1, cycles if args.fresh_process else 0,
-                   args.media_size, args.media_stripes, args.sender_reports, args.require_output_timestamps)
+                   args.media_size, args.media_stripes, args.sender_reports, args.require_output_timestamps,
+                   audio_start_ms=args.audio_start_ms)
     tablet = Tablet(args.disposable_emulator, args.native)
     tablet.software_audio = args.force_software_audio
     tablet.observe_process = args.measure_process

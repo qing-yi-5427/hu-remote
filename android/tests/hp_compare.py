@@ -75,7 +75,9 @@ def environment(args):
     }
 
 
-def measure(args, variant):
+def measure(args, variant, *, audio_start_ms=None):
+    if audio_start_ms is not None and (variant != "B" or audio_start_ms not in tablet.AUDIO_START_MS):
+        raise ValueError("Native playback experiment only")
     app = tablet.Tablet(args.serial, variant == "B")
     app.observe_process = True
     with TemporaryDirectory() as work, ExitStack() as cleanup:
@@ -87,6 +89,9 @@ def measure(args, variant):
             size=args.size,
             stripes=1,
             video_burst_us=getattr(args, "video_burst_us", 0),
+            sender_reports=audio_start_ms is not None,
+            require_timestamps=audio_start_ms is not None,
+            audio_start_ms=audio_start_ms,
         )
         server = tablet.fixture(cleanup, "hp", log)
         app.map(cleanup, 15910, server["port"])
