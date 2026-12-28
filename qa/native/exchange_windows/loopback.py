@@ -141,7 +141,9 @@ def main():
     ), stats
     assert stats["imagePaste"] and stats["finderCopies"] == 1, stats
     assert stats["cancelRequested"] and stats["cancelled"], stats
-    assert stats["keys"] == 38 and stats["held"] == 0, stats
+    # Each interrupted paste, including a read-only round trip between
+    # frames, contributes exactly one Command down and one release.
+    assert stats["keys"] == 40 and stats["held"] == 0, stats
     assert stats["pointers"] == 4 and stats["buttons"] == 0, stats
     assert stats["horizontal"] == stats["vertical"] == 1, stats
     assert stats["pinch"]["closed"] == 1, stats

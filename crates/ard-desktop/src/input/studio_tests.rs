@@ -67,6 +67,7 @@ pub(crate) fn interrupted_image_fixture(c: &SessionControl, mut barrier: impl Fn
         ZeroArea,
         Teardown,
         ReadOnly,
+        Restored,
         Disconnected,
     }
     use Exit::*;
@@ -78,6 +79,7 @@ pub(crate) fn interrupted_image_fixture(c: &SessionControl, mut barrier: impl Fn
         ZeroArea,
         Teardown,
         ReadOnly,
+        Restored,
         Disconnected,
     ] {
         let mut h = Harness::default();
@@ -86,7 +88,7 @@ pub(crate) fn interrupted_image_fixture(c: &SessionControl, mut barrier: impl Fn
         let images = exchange.images();
         assert!(!images.paste(12));
         clip.bind_images(images.clone());
-        deferred::pending_fixture(&mut h.input, &mut clip);
+        deferred::pending_fixture(&mut h.input, &mut clip, c);
         assert_eq!(images.pending_paste(), Some(12));
         assert!(keys::Capture::accepts_multiply(c));
         if reason == Disconnected {
@@ -155,9 +157,16 @@ pub(crate) fn interrupted_image_fixture(c: &SessionControl, mut barrier: impl Fn
             h.options.blocked = reason == Blocked;
             h.options.read_only = reason == ReadOnly;
             h.options.sync_clipboard = reason != Unsynced;
-            if reason == ReadOnly {
+            if matches!(reason, ReadOnly | Restored) {
                 c.set_view_only(true).unwrap();
                 assert!(!c.accepts_input());
+                if reason == Restored {
+                    // No input tick between the two permission changes.
+                    c.set_view_only(false).unwrap();
+                    images.revoke();
+                    assert!(c.exchange_permit().is_some());
+                    assert!(h.input.deferred.as_ref().unwrap().revoked(c));
+                }
             }
             let raw = egui::RawInput {
                 focused: reason != Blur,

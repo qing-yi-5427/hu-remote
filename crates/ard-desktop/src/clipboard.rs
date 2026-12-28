@@ -337,6 +337,13 @@ impl Clipboard {
         self.state.active && allowed(control, self.grant.as_ref()) && foreground(self.owner)
     }
 
+    pub(crate) fn image_grant(&self, control: &SessionControl) -> Option<ExchangePermit> {
+        self.grant
+            .as_ref()
+            .filter(|p| p.valid_for(control))
+            .cloned()
+    }
+
     pub(crate) fn image_guard(&self, sequence: u32) -> Option<crate::studio::exchange::PasteGuard> {
         self.images.as_ref().map(|images| images.guard(sequence))
     }

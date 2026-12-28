@@ -8,7 +8,7 @@
 use super::{ClipboardAction, Key, MacModifiers, Output, RemoteInput};
 use crate::clipboard::{Clipboard, PasteState};
 use crate::studio::exchange::{PASTE_TIMEOUT as TIMEOUT, PasteGuard};
-use ard_core::SessionControl;
+use ard_core::{ExchangePermit, SessionControl};
 use eframe::egui;
 use std::time::Instant;
 use zeroize::Zeroizing;
@@ -39,6 +39,9 @@ pub(super) struct Pending {
     actions: Vec<Action>,
     text_bytes: usize,
     guard: Option<PasteGuard>,
+    // A clipboard sequence can be superseded without losing input authority.
+    // Keep this separate from the guard, which only governs Command-V.
+    permit: Option<ExchangePermit>,
 }
 
 impl Pending {
@@ -53,8 +56,15 @@ impl Pending {
             }],
             text_bytes: 0,
             guard: None,
+            permit: None,
         }
     }
+    pub(super) fn revoked(&self, control: &SessionControl) -> bool {
+        self.permit
+            .as_ref()
+            .is_none_or(|permit| !permit.valid_for(control))
+    }
+
     fn current(&self) -> bool {
         self.guard.as_ref().is_some_and(PasteGuard::current)
     }
@@ -191,9 +201,23 @@ pub(super) struct Route<'a> {
 }
 
 impl Route<'_> {
+    fn active(&mut self) -> bool {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|wait| wait.revoked(self.control))
+        {
+            self.lost = true;
+        }
+        !self.lost
+    }
+
     /// True transfers ownership of a delivered, still-held physical V
     /// back to RemoteInput, before any events from this frame run.
     pub fn poll(&mut self, cancel: bool) -> bool {
+        if !self.active() {
+            return false;
+        }
         let Some(wait) = &self.pending else {
             return false;
         };
@@ -222,7 +246,7 @@ impl Route<'_> {
     }
 
     fn flush(&mut self, paste: bool, announce: bool) -> bool {
-        if !self.clipboard.accepts_local_keys(self.control) {
+        if !self.active() || !self.clipboard.accepts_local_keys(self.control) {
             self.lost = true;
             self.clipboard.cancel_image_paste();
             return false;
@@ -241,21 +265,29 @@ impl Route<'_> {
             }
             let ctx = self.ctx;
             let control = self.control;
-            wait.replay(
+            let Some(permit) = wait.permit.take() else {
+                self.lost = true;
+                return false;
+            };
+            let owes_key = wait.replay(
                 paste,
-                |event| event.send(control),
+                |event| permit.valid_for(control) && event.send(control),
                 |sequence, started| {
-                    self.clipboard
-                        .copied_if_current(ctx, control, sequence, started);
+                    if permit.valid_for(control) {
+                        self.clipboard
+                            .copied_if_current(ctx, control, sequence, started);
+                    }
                 },
-            )
+            );
+            self.lost = !permit.valid_for(control);
+            !self.lost && owes_key
         } else {
             false
         }
     }
 
     pub fn output(&mut self, output: Output<'_>) -> bool {
-        if self.lost {
+        if !self.active() {
             return false;
         }
         if let Some(wait) = &mut self.pending {
@@ -273,7 +305,7 @@ impl Route<'_> {
     }
 
     pub fn sync(&mut self, action: ClipboardAction) -> bool {
-        if self.lost {
+        if !self.active() {
             return false;
         }
         if let Some(wait) = &mut self.pending {
@@ -295,8 +327,11 @@ impl Route<'_> {
                 if self.clipboard.paste(self.control) {
                     return true;
                 }
-                if let Some(sequence) = self.clipboard.image_pending(self.control) {
+                if let Some(sequence) = self.clipboard.image_pending(self.control)
+                    && let Some(permit) = self.clipboard.image_grant(self.control)
+                {
                     let mut pending = Pending::new(sequence, origin, Instant::now());
+                    pending.permit = Some(permit);
                     pending.guard = self.clipboard.image_guard(sequence);
                     self.pending = Some(pending);
                     self.ctx.request_repaint_after(TIMEOUT);
@@ -443,7 +478,11 @@ fn queued_physical_fixture(control: &SessionControl, late: bool) {
 /// Stage a synthetic image without reading the clipboard. The future
 /// interpretation (Command released, X held) must be discarded on teardown.
 #[cfg(test)]
-pub(super) fn pending_fixture(input: &mut RemoteInput, clipboard: &mut Clipboard) {
+pub(super) fn pending_fixture(
+    input: &mut RemoteInput,
+    clipboard: &mut Clipboard,
+    c: &SessionControl,
+) {
     let now = Instant::now();
     let mut wait = Pending::new(
         12,
@@ -459,6 +498,8 @@ pub(super) fn pending_fixture(input: &mut RemoteInput, clipboard: &mut Clipboard
     );
     input.studio.as_mut().unwrap().waiting_paste_key = Some(Key::Paste);
     wait.guard = Some(clipboard.image_guard(12).unwrap());
+    wait.permit = Some(c.exchange_permit().unwrap());
+    assert!(wait.queue_clipboard(ClipboardAction::AfterCopy));
     for output in [
         Output::Key(super::COMMAND, false),
         Output::Text("不应发出"),

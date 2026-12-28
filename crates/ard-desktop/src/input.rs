@@ -144,7 +144,14 @@ impl RemoteInput {
     }
 
     pub fn release(&mut self, control: &SessionControl) {
-        self.release_with(&mut |event| event.send(control));
+        // The control writer releases keys and buttons on authorization
+        // loss. Clear local state without replaying those releases against
+        // a replacement session that may already be interactive.
+        let revoked = self
+            .deferred
+            .as_ref()
+            .is_some_and(|wait| wait.revoked(control));
+        self.release_with(&mut |event| !revoked && event.send(control));
         if let Some(s) = self.studio.as_mut() {
             s.unlock_os();
         }
