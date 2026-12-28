@@ -307,12 +307,19 @@ mod tests {
             failed: None,
             intervals: None,
         };
-        let mut audio = AudioDiagnostics::default();
-        audio.decoded = 123;
+        #[cfg(not(feature = "qa"))]
+        let audio = AudioDiagnostics {
+            decoded: 123,
+            ..Default::default()
+        };
         #[cfg(feature = "qa")]
-        {
-            audio.estimated_video_skew_us = Some(888_444);
-        }
+        let audio = {
+            // The QA build also has private device clock fields.
+            let mut sample = AudioDiagnostics::default();
+            sample.decoded = 123;
+            sample.estimated_video_skew_us = Some(888_444);
+            sample
+        };
         hp(&mut data, State::Streaming, &s, Some(audio));
         assert_eq!(data["commits"], 100);
         assert!(data["paintedRefreshes"].is_null());
