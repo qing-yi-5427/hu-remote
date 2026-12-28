@@ -460,8 +460,20 @@ impl Studio {
                 };
                 ui.label(egui::RichText::new(label).size(16.).strong());
             });
-            if self.retry_at.is_some() {
-                theme::hint(ui, t("正在重新连接…"));
+            if let Some(at) = self.retry_at {
+                let remaining = at.saturating_duration_since(super::Instant::now());
+                let seconds = remaining.as_secs_f64().ceil() as u64;
+                theme::hint(
+                    ui,
+                    tf(
+                        "{} 秒后重连（{}/{}）",
+                        &[&seconds, &self.failures, &super::recovery::MAX_RETRIES],
+                    ),
+                );
+                // Keep the original deadline even when a repaint was delayed.
+                let next = super::Duration::from_secs(seconds.saturating_sub(1));
+                ui.ctx()
+                    .request_repaint_after(remaining.saturating_sub(next));
             }
             ui.add_space(10.);
             return if theme::button(ui, t("取消"), false).clicked() {

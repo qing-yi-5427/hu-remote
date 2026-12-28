@@ -324,9 +324,6 @@ impl Viewer {
     pub fn ui(&mut self, ctx: &egui::Context, mode: Mode, modal_open: bool) -> Option<Action> {
         let mut action = None;
         self.video_position = None;
-        if self.player.is_some() && self.control.rfb_active() {
-            self.player.take();
-        }
         if self.player.is_some()
             && let Some(c) = self.control.video_config()
         {

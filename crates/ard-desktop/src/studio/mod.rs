@@ -12,6 +12,7 @@ mod layout;
 pub(crate) mod media;
 #[cfg(feature = "qa")]
 mod qa;
+mod recovery;
 mod selection;
 mod ui;
 
@@ -61,7 +62,8 @@ struct Studio {
     viewer: Option<Viewer>,
     surface: Option<VideoSurface>,
     message: String,
-    connected: Option<Instant>,
+    ready_since: Option<Instant>,
+    standard_retry: bool,
     retry_at: Option<Instant>,
     failures: usize,
     last_disconnect: Option<Instant>,
@@ -184,7 +186,8 @@ impl Studio {
             viewer: None,
             surface: None,
             message: String::new(),
-            connected: None,
+            ready_since: None,
+            standard_retry: false,
             retry_at: None,
             failures: 0,
             last_disconnect: None,
@@ -232,7 +235,7 @@ impl Studio {
         req: Option<DisplayRequest>,
         read_only: bool,
     ) -> Result<Option<ard_core::VideoOptions>, String> {
-        let video = if self.config.hp() {
+        let video = if self.using_hp() {
             let decision = self.codecs.decision(ctx, &self.config);
             #[cfg(feature = "qa")]
             self.config.signal(&format!("DECODER:{decision:?}"));
@@ -267,6 +270,9 @@ impl Studio {
 
     fn start(&mut self, ctx: &egui::Context) -> Result<(), String> {
         self.retry_at = None;
+        if self.failures == 0 {
+            self.standard_retry = false;
+        }
         self.reap();
         if let Some(worker) = &self.retiring {
             if worker.expired() {
@@ -277,8 +283,7 @@ impl Studio {
             return Ok(());
         }
         self.form.hide(ctx);
-        if self.config.hp() && self.codecs.decision(ctx, &self.config) == codec::Decision::Checking
-        {
+        if self.using_hp() && self.codecs.decision(ctx, &self.config) == codec::Decision::Checking {
             self.config.autostart = true;
             self.message = codec::Decision::Checking.message().into();
             return Ok(());
@@ -310,9 +315,13 @@ impl Studio {
     fn reap(&mut self) {
         if self.retiring.as_ref().is_some_and(media::Retiring::done)
             && let Some(worker) = self.retiring.take()
-            && !worker.finish()
         {
-            self.config.signal("WORKER_FAILED");
+            if !worker.finish() {
+                self.config.signal("WORKER_FAILED");
+            } else {
+                #[cfg(feature = "qa")]
+                self.config.signal("WORKER_RETIRED");
+            }
         }
     }
 
@@ -338,13 +347,16 @@ impl Studio {
                 self.config.profile.reverse_scroll = viewer.profile.reverse_scroll;
                 self.config.profile.clipboard = viewer.profile.clipboard;
             }
-            self.retiring = viewer.stop();
+            if let Some(retiring) = viewer.stop() {
+                debug_assert!(self.retiring.is_none());
+                self.retiring = Some(retiring);
+            }
         } else if let Some(pending) = self.pending.take() {
             self.retiring = Some(pending.retire());
         }
         self.session_profile = None;
         self.task = None;
-        self.connected = None;
+        self.ready_since = None;
         self.monitors.clear();
         self.selected = None;
         self.resizing = false;
@@ -353,8 +365,8 @@ impl Studio {
 
     fn end(&mut self, ctx: &egui::Context, message: String, established: bool, retryable: bool) {
         let stable = self
-            .connected
-            .is_some_and(|start| start.elapsed() >= Duration::from_secs(60));
+            .ready_since
+            .is_some_and(|start| start.elapsed() >= recovery::STABLE);
         if stable {
             self.failures = 0;
         }
@@ -370,7 +382,7 @@ impl Studio {
             && self.config.login == Login::Account
             && retryable
             && !looped
-            && self.failures < 10
+            && self.failures < recovery::MAX_RETRIES
             && (established || self.failures > 0)
         {
             let delay = reconnect_delay(self.failures, self.config.is_virtual());
@@ -378,6 +390,9 @@ impl Studio {
             self.retry_at = Some(Instant::now() + delay);
             ctx.request_repaint_after(delay);
         } else {
+            if retryable && (looped || self.failures >= recovery::MAX_RETRIES) {
+                self.message = t("未能恢复与 Mac 的连接。请点“连接”重试。").into();
+            }
             self.config.signal("MANUAL");
         }
         ctx.request_repaint();
@@ -392,7 +407,12 @@ impl Studio {
                 self.monitors = displays;
                 self.selected = selected;
             }
-            Event::Studio(StudioEvent::VideoState(state)) => self.state = state,
+            Event::Studio(StudioEvent::VideoState(state)) => {
+                if state == State::Streaming {
+                    self.ready_since.get_or_insert_with(Instant::now);
+                }
+                self.state = state;
+            }
             Event::Studio(StudioEvent::Resizing(active)) => self.resizing = active,
             Event::Studio(
                 StudioEvent::VideoHeld | StudioEvent::VideoReady(_) | StudioEvent::Video(_),
@@ -439,7 +459,9 @@ impl Studio {
                 Update::Connected(info, control) => {
                     self.form = form::Form::default();
                     self.config.signal("AUTHENTICATED");
-                    self.connected = Some(Instant::now());
+                    // HP can be authenticated for several seconds before the
+                    // first picture. Its retry budget starts at Streaming.
+                    self.ready_since = self.pending.is_none().then(Instant::now);
                     self.message.clear();
                     let mut viewer = Viewer::new(
                         info,
@@ -448,6 +470,13 @@ impl Studio {
                         self.hwnd,
                     );
                     viewer.studio = true;
+                    if self.standard_retry {
+                        viewer.notice_for(
+                            ctx,
+                            t("高性能连接已中断。已切换到标准虚拟屏幕。"),
+                            Duration::from_secs(8),
+                        );
+                    }
                     if !viewer.profile.read_only {
                         let exchange = exchange::Exchange::new(self.hwnd);
                         viewer.bind_exchange(&exchange);
@@ -492,11 +521,16 @@ impl Studio {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                         return;
                     }
-                    self.end(ctx, reason, end.established(), end.retryable());
+                    if end == connection::End::Interrupted {
+                        self.interrupted(ctx, reason);
+                    } else {
+                        self.end(ctx, reason, end.established(), end.retryable());
+                    }
                     return;
                 }
             }
         }
+        self.standard_handoff(ctx);
         self.maintain(ctx);
     }
 
@@ -618,7 +652,7 @@ fn reconnect_delay(failures: usize, virtual_display: bool) -> Duration {
 
 #[test]
 fn virtual_retries_leave_time_for_window_server_to_retire_the_display() {
-    for i in 0..10 {
+    for i in 0..recovery::MAX_RETRIES {
         assert_eq!(
             reconnect_delay(i, true).as_millis(),
             if i < 4 { 6000 } else { 10000 }
