@@ -576,3 +576,10 @@ JSON 预览	JSON preview
 音频队列	Audio queue
 正值表示画面较晚，负值表示声音较晚。	Positive values mean video lags. Negative values mean audio lags.
 暂无可对齐的音画时间戳。	No matching audio and video timestamps yet.
+已接收	Received
+单分区	1 stripe
+视频分区 {}	Stripe {}
+音量 {}%（已静音）	Volume {}% (muted)
+控制权限已改变，请重新确认。	Control permissions changed. Confirm again to continue.
+控制权限已改变，请重新发起传输。	Control permissions changed. Start the transfer again.
+传输已取消。	Transfer cancelled.

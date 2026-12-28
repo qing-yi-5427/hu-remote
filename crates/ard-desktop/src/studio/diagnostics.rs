@@ -10,7 +10,8 @@ use super::{
     exchange::{Destination, Owner},
     t, theme, vec2,
 };
-use ard_core::hp_control::feedback::NetworkStats;
+use crate::i18n::tf;
+use ard_core::hp_control::{VideoCodec, feedback::NetworkStats};
 use ard_core::{FrameQuality, RemoteInfo};
 use egui::{ColorImage, Context, TextureHandle, Ui};
 use report::Report;
@@ -121,7 +122,7 @@ impl Panel {
         ui.label(format!(
             "{}  ·  {} {}  ·  {} {}  ·  {} {:.2} ms",
             label,
-            t("接收"),
+            t("已接收"),
             n.received,
             t("丢包"),
             n.lost,
@@ -265,13 +266,19 @@ impl Panel {
             if let Some(p) = status.last {
                 let video = p.stream;
                 ui.label(format!(
-                    "{:?} · {} · {} × {} · {} {}",
-                    video.codec,
+                    "{} · {} · {} × {} · {}",
+                    match video.codec {
+                        VideoCodec::H264 => "H.264",
+                        VideoCodec::Hevc => "HEVC",
+                    },
                     p.backend,
                     video.width,
                     video.height,
-                    video.stripes,
-                    t("分区")
+                    if video.stripes == 1 {
+                        t("单分区").to_owned()
+                    } else {
+                        format!("{} {}", video.stripes, t("分区"))
+                    }
                 ));
                 ui.label(format!(
                     "{} {} · {} {} · {} {} · {} {}",
@@ -333,7 +340,7 @@ impl Panel {
                 }
                 for (i, n) in net.video_network.iter().enumerate() {
                     if let Some(n) = n {
-                        Self::stream_line(ui, &format!("{} {}", t("分区"), i + 1), *n);
+                        Self::stream_line(ui, &tf("视频分区 {}", &[&(i + 1)]), *n);
                     }
                 }
             }
@@ -352,23 +359,23 @@ impl Panel {
                 ));
                 ui.label(format!(
                     "{} {} · {} {} · {} {}",
-                    t("接收"),
+                    t("已接收"),
                     audio.received,
                     t("拒绝"),
                     audio.rejected,
                     t("丢弃"),
                     audio.queue_drops
                 ));
+                let volume = format!("{:.0}", audio.volume * 100.);
                 ui.label(format!(
-                    "{} {} · {} {:.0}% · {} {:.1} ms",
+                    "{} {} · {} · {} {:.1} ms",
                     t("音频流"),
                     audio.generation.unwrap_or(0),
                     if audio.muted {
-                        t("静音")
+                        tf("音量 {}%（已静音）", &[&volume])
                     } else {
-                        t("音量")
+                        format!("{} {volume}%", t("音量"))
                     },
-                    audio.volume * 100.,
                     t("音频队列"),
                     audio.queued_samples as f64 * 1000. / f64::from(ard_core::hp_media::AUDIO_RATE)
                 ));
