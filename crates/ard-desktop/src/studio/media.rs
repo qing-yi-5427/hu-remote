@@ -23,6 +23,8 @@ pub struct Status {
     pub failed: Option<&'static str>,
     pub waiting_for: Option<&'static str>,
     times: VecDeque<Instant>,
+    #[cfg(feature = "qa")]
+    pub(super) cadence: super::qa::cadence::Captures,
 }
 
 impl Status {
@@ -173,6 +175,13 @@ impl Pending {
                     if fresh {
                         state.cursor_hidden = false;
                         state.times.clear();
+                    }
+                    #[cfg(feature = "qa")]
+                    {
+                        if fresh {
+                            state.cadence.reset();
+                        }
+                        state.cadence.record(shown.first_at, shown.shown_at);
                     }
                     while state.times.len() >= 4096
                         || state.times.front().is_some_and(|&t| {

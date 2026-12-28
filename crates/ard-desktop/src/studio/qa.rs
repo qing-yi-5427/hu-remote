@@ -1,4 +1,5 @@
 //! QA screenshots require a disconnected dummy form or the isolated loopback chrome test.
+pub(super) mod cadence;
 pub(super) mod chrome;
 mod samples;
 use super::*;
@@ -255,7 +256,7 @@ impl Probe {
                             "submitted":last.queue.submitted,"decoded":last.queue.decoded,
                             "late":last.queue.late,"superseded":last.queue.superseded,
                             "retired":last.queue.retired,"catch_ups":last.queue.catch_ups,
-                            "presented":last.queue.presented,
+                            "presented":last.queue.presented,"arrival_timing":s.cadence.report(),
                             "commits":last.queue.commits,"quantiles_ms":s.quantiles(),
                             "correlated_commits":last.queue.correlated_commits,
                             "first_correlated_commits":last.queue.first_correlated_commits});
