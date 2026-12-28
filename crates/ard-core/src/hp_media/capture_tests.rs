@@ -168,6 +168,91 @@ fn catch_up_uses_only_a_complete_newer_desktop() {
 }
 
 #[test]
+fn catch_up_target_survives_sustained_overload_and_frame_wrap() {
+    let mut f = Fixture::new(VideoCodec::Hevc);
+    let initial = 65500u16;
+    f.full(initial, 0);
+    let enqueue = |f: &mut Fixture, don: u64| {
+        f.submit(don, initial.wrapping_add((don / 4) as u16), (don % 4) as u8);
+    };
+    for don in 4..68 {
+        enqueue(&mut f, don);
+    }
+    for round in 0..10 {
+        let base = 4 + round * 64;
+        let keep = base + 60;
+        let omit = f.queue.reference_only(f.now, true);
+        assert_eq!(omit, (base..keep).collect::<Vec<_>>());
+        assert!(!f.queue.commit_reference_only(f.now, true, &[]));
+        assert!(!f.queue.commit_reference_only(f.now, true, &[keep]));
+        assert!(!f.queue.catching_up());
+        assert!(f.queue.commit_reference_only(f.now, true, &omit));
+        assert!(f.queue.catching_up());
+        // Newer full sets keep arriving faster than the decoder. Losing
+        // the fixed target here would mark every remaining output obsolete.
+        for don in base + 64..base + 128 {
+            enqueue(&mut f, don);
+            assert!(f.queue.reference_only(f.now, true).is_empty());
+        }
+        for don in omit {
+            assert!(f.queue.retire(don));
+        }
+        for don in keep..keep + 4 {
+            f.decode(don);
+        }
+        let capture = f.queue.poll(f.now).unwrap();
+        assert_eq!(capture.source, i64::from(initial) + (keep / 4) as i64);
+        assert_eq!(capture.stripes.len(), 4);
+        assert!(!f.queue.acknowledge(capture.source + 1, f.now));
+        assert!(f.queue.catching_up());
+        assert!(f.queue.acknowledge(capture.source, f.now));
+        assert!(!f.queue.catching_up());
+        f.now += Duration::from_millis(16);
+    }
+    assert_eq!(f.queue.stats.catch_ups, 10);
+    assert_eq!(f.queue.stats.commits, 11);
+    assert_eq!(f.queue.stats.retired, 600);
+    assert_eq!(f.queue.backlog(), 64);
+}
+
+#[test]
+fn catch_up_releases_old_layers_and_ignores_preceding_ack() {
+    let mut f = Fixture::new(VideoCodec::Hevc);
+    f.full(0, 0);
+    for don in 4..8 {
+        f.submit(don, 1, (don % 4) as u8);
+        f.decode(don);
+    }
+    let previous = f.queue.poll(f.now).unwrap();
+    f.submit(8, 2, 0);
+    f.decode(8);
+    for don in 9..76 {
+        f.submit(don, (don / 4) as u16, (don % 4) as u8);
+    }
+    let omit = f.queue.reference_only(f.now, true);
+    // A nonempty subset of accepted requests is sufficient to commit.
+    assert!(f.queue.commit_reference_only(f.now, true, &omit[..1]));
+    assert_eq!(f.queue.stats.superseded, 1);
+    assert!(f.queue.acknowledge(previous.source, f.now));
+    assert!(f.queue.catching_up());
+    f.decode(10);
+    assert_eq!(f.queue.stats.superseded, 2);
+    assert!(f.queue.poll(f.now + Duration::from_secs(1)).is_none());
+    for don in 72..76 {
+        f.decode(don);
+    }
+    let target = f.queue.poll(f.now).unwrap();
+    assert_eq!(target.source, 18);
+    assert!(f.queue.acknowledge(target.source, f.now));
+    assert!(!f.queue.catching_up());
+    f.decode(11);
+    assert!(f.queue.poll(f.now).is_none());
+    assert_eq!(f.queue.stats.superseded, 3);
+    f.queue.hold();
+    assert_eq!(f.queue.backlog(), 0);
+}
+
+#[test]
 fn deadline_is_anchored_to_first_stripe_and_timer_never_crosses_generations() {
     for codec in [VideoCodec::Hevc, VideoCodec::H264] {
         for boundary in [119, 120, 121] {

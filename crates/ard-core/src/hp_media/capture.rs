@@ -69,6 +69,7 @@ pub struct CaptureStats {
     pub superseded: u64,
     pub presented: u64,
     pub commits: u64,
+    pub catch_ups: u64,
     pub input_waits: u64,
     pub adaptive_waits: u64,
     pub tail_waits: u64,
@@ -285,6 +286,8 @@ pub struct CaptureQueue<T> {
     stride: Option<u32>,
     last_don: Option<u64>,
     latest: Option<i64>,
+    minimum_source: Option<i64>,
+    catching_up_to: Option<i64>,
     shown: [Option<(i64, u64)>; 4],
     pending: BTreeMap<u64, Meta>,
     groups: BTreeMap<i64, Group<T>>,
@@ -308,6 +311,8 @@ impl<T> CaptureQueue<T> {
             stride: None,
             last_don: None,
             latest: None,
+            minimum_source: None,
+            catching_up_to: None,
             shown: [None; 4],
             pending: BTreeMap::new(),
             groups: BTreeMap::new(),
@@ -386,6 +391,7 @@ impl<T> CaptureQueue<T> {
     /// Platform outputs still held here are released immediately.
     pub fn hold(&mut self) {
         self.held = true;
+        self.catching_up_to = None;
         self.pending.clear();
         self.groups.clear();
         self.acks.clear();
@@ -459,6 +465,12 @@ impl<T> CaptureQueue<T> {
         } = meta;
         let i = usize::from(stripe);
         self.stats.decoded += 1;
+        if self.minimum_source.is_some_and(|floor| source < floor) {
+            // A surface already in the decoder may beat the omission notice.
+            // Drop the handle immediately while preserving its reference work.
+            self.stats.superseded += 1;
+            return Ok(());
+        }
         self.timing.check_guard();
         let previous = self.groups.get(&source).and_then(|g| g.frames[i].as_ref());
         if !self.newer(stripe, source, don) || previous.is_some_and(|f| f.don > don) {
@@ -520,7 +532,10 @@ impl<T> CaptureQueue<T> {
         let mut earlier = 0;
         let mut same = 0;
         for (&don, p) in &self.pending {
-            if p.source > source || !self.newer(p.stripe, p.source, don) {
+            if p.source > source
+                || self.minimum_source.is_some_and(|floor| p.source < floor)
+                || !self.newer(p.stripe, p.source, don)
+            {
                 continue;
             }
             let current = self
@@ -749,6 +764,12 @@ impl<T> CaptureQueue<T> {
         let ack = self.acks.pop_front().unwrap();
         self.timing.check_guard();
         self.timing.acknowledged(&ack, now, self.full > 1);
+        if let Some(target) = self.catching_up_to {
+            self.timing.invalidate();
+            if source >= target {
+                self.catching_up_to = None;
+            }
+        }
         self.stats.commits += 1;
         true
     }
@@ -757,24 +778,76 @@ impl<T> CaptureQueue<T> {
     /// queue pressure. All access units still pass through the same decoder.
     /// No caller is obliged to use this optimization.
     pub fn reference_only(&self, now: Instant, android: bool) -> Vec<u64> {
+        let Some(source) = self.catch_up_target(now, android) else {
+            return Vec::new();
+        };
+        self.pending
+            .iter()
+            .filter_map(|(&don, p)| (p.source < source).then_some(don))
+            .collect()
+    }
+
+    /// A decoder has accepted an omission request. Do not issue another
+    /// skip until this complete desktop or a newer one is acknowledged.
+    pub fn catching_up(&self) -> bool {
+        self.catching_up_to.is_some()
+    }
+
+    /// Commit a nonempty subset returned by reference_only, using the same
+    /// instant and with no intervening queue mutation. Continue to call
+    /// retire(don) on each actual decoder completion, never at request time.
+    pub fn commit_reference_only(&mut self, now: Instant, android: bool, omitted: &[u64]) -> bool {
+        if omitted.is_empty() {
+            return false;
+        }
+        let Some(source) = self.catch_up_target(now, android) else {
+            return false;
+        };
+        if !omitted
+            .iter()
+            .all(|don| self.pending.get(don).is_some_and(|p| p.source < source))
+        {
+            return false;
+        }
+        self.timing.guard(now);
+        self.catching_up_to = Some(source);
+        self.minimum_source = Some(source);
+        self.stats.catch_ups += 1;
+        while self
+            .groups
+            .first_key_value()
+            .is_some_and(|(&n, _)| n < source)
+        {
+            let (_, g) = self.groups.pop_first().unwrap();
+            self.stats.superseded += u64::from(g.mask.count_ones());
+            self.decoded_count -= g.mask.count_ones() as usize;
+        }
+        true
+    }
+
+    fn catch_up_target(&self, now: Instant, android: bool) -> Option<i64> {
         let stripes = usize::from(self.config.answer.video.stripes);
         let queued = self.pending.len();
         let threshold = if android { 5 * stripes } else { 24 };
-        if self.held || self.established != self.full || queued < threshold {
-            return Vec::new();
+        if self.held || self.catching_up() || self.established != self.full || queued < threshold {
+            return None;
         }
         let oldest = self.pending.values().map(|p| p.first_at).min().unwrap();
         let age = now.saturating_duration_since(oldest).as_millis();
         if queued < 52 && age < if android { 80 } else { 110 } {
-            return Vec::new();
+            return None;
         }
         let mut masks = BTreeMap::<i64, u8>::new();
         for p in self.pending.values() {
+            if self.minimum_source.is_some_and(|floor| p.source <= floor) {
+                continue;
+            }
             *masks.entry(p.source).or_default() |= 1 << p.stripe;
         }
-        let Some(mut source) = self.latest else {
-            return Vec::new();
-        };
+        let mut source = self.latest?;
+        if self.minimum_source.is_some_and(|floor| source <= floor) {
+            return None;
+        }
         if android && ((stripes == 1 && queued < 12 && age < 200) || (stripes > 1 && queued < 64)) {
             let skip = if queued < 8 * stripes { 1 } else { 2 };
             if let Some((&n, _)) = masks
@@ -788,11 +861,8 @@ impl<T> CaptureQueue<T> {
         let covered = self.groups.get(&source).map_or(0, |g| g.mask)
             | masks.get(&source).copied().unwrap_or(0);
         if covered != self.full {
-            return Vec::new();
+            return None;
         }
-        self.pending
-            .iter()
-            .filter_map(|(&don, p)| (p.source < source).then_some(don))
-            .collect()
+        Some(source)
     }
 }
