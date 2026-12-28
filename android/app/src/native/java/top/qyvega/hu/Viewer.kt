@@ -266,6 +266,7 @@ internal class Viewer(
             11 -> exchange?.uploaded(number)
             13 -> exchange?.transferError(number)
             14 -> exchange?.reply(null, true)
+            17 -> exchange?.ambiguous()
             16 -> {
                 hpStartupTimeout = number == 6L
                 playback?.state(number.toInt())

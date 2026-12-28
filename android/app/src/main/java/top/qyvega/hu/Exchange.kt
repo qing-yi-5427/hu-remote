@@ -90,6 +90,8 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         viewerReady()
     }
     private var clipSequence = 0L
+    var focusVersion = 0L
+        private set
     @Volatile private var active = true
     private val listener = ClipboardManager.OnPrimaryClipChangedListener { syncLocal(false) }
     var syncing = a.prefs.flag("sync",true)
@@ -121,6 +123,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         else syncLocal(false)
     }
     fun onFocusLost() {
+        focusVersion++
         a.main.removeCallbacks(retryCopy)
         pendingCopy.focusLost(a.lockedByDefault)
     }

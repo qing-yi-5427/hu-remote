@@ -5,6 +5,7 @@ import android.os.Looper
 import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
+import top.qyvega.hu.ClipboardReads.Purpose
 import java.io.Closeable
 
 /**
@@ -29,9 +30,11 @@ internal class NativeExchange(
         if (!closed) exchange.message(kind, data)
     }
 
-    private enum class Purpose { AUTO, MANUAL, COPY, FINDER }
-    private data class Read(val purpose: Purpose, val serial: Long, val deadline: Long)
-    private val reads = ArrayDeque<Read>()
+    private val reads = ClipboardReads(
+        ::now, ::authorize, { if (active) exchange.focusVersion else null },
+        { trusted && SessionNative.requestText(handle, epoch) },
+        { retry -> ui.postDelayed({ retry() }, 160) },
+    )
     private var revision = 0L
     private var lastText: String? = null
     private var registration = 0L
@@ -65,17 +68,13 @@ internal class NativeExchange(
     }
 
     private fun request(purpose: Purpose) {
-        if (!trusted || reads.size >= 48 || !SessionNative.requestText(handle, epoch)) {
-            if (purpose == Purpose.MANUAL) fire("clipError")
-            return
-        }
         val until = when (purpose) {
             Purpose.COPY -> copyExpires
             Purpose.FINDER -> now() + 3250
             Purpose.MANUAL -> now() + 3000
             Purpose.AUTO -> now() + PendingTextCopy.WINDOW_MS
         }
-        reads.addLast(Read(purpose, revision, until))
+        if (!reads.request(purpose, revision, until) && purpose == Purpose.MANUAL) fire("clipError")
     }
 
     fun beginCopy(id: Long, accepted: Boolean) {
@@ -96,7 +95,7 @@ internal class NativeExchange(
         // identical to the previous clipboard only after the fallback delay.
         ui.postDelayed({
             if (revision == order && registration == id && now() < copyExpires &&
-                reads.none { it.serial == order && it.purpose == Purpose.COPY }) request(Purpose.COPY)
+                !reads.pending(order, Purpose.COPY)) request(Purpose.COPY)
         }, 160)
         ui.postDelayed({ if (revision == order && registration == id) cancelCopy() }, copyExpires - now())
     }
@@ -105,25 +104,26 @@ internal class NativeExchange(
         if (!trusted || !exchange.syncing) return
         when {
             finder -> return
-            registration != 0L -> if (reads.none { it.serial == revision }) request(Purpose.COPY)
-            automatic && !preparingImage -> if (reads.none { it.serial == revision }) request(Purpose.AUTO)
+            registration != 0L -> if (!reads.pending(revision)) request(Purpose.COPY)
+            automatic && !preparingImage -> if (!reads.pending(revision)) request(Purpose.AUTO)
             else -> lastText = null
         }
     }
 
-    private fun answer(): Read? {
-        val job = reads.removeFirstOrNull() ?: return null
-        if (job.serial != revision || now() >= job.deadline || !trusted) return null
+    private fun authorize(job: ClipboardReads.Read): Boolean {
+        if (job.serial != revision || !trusted) return false
         return when (job.purpose) {
-            Purpose.COPY -> job.takeIf { registration != 0L && exchange.syncing }
-            Purpose.FINDER -> job.takeIf { finder }
-            Purpose.MANUAL -> job.takeIf { active }
-            Purpose.AUTO -> job.takeIf { automatic }
+            Purpose.COPY -> registration != 0L && exchange.syncing
+            Purpose.FINDER -> finder
+            Purpose.MANUAL -> active
+            Purpose.AUTO -> automatic
         }
     }
 
+    fun ambiguous() = reads.ambiguous()
+
     fun reply(text: String?, tooLarge: Boolean = false) {
-        val read = answer() ?: return
+        val read = reads.take(text != null || tooLarge) ?: return
         if (text == null || text.length > 262144 || '\u0000' in text) {
             if (tooLarge || read.purpose == Purpose.MANUAL) fire("clipError")
             return
@@ -294,7 +294,7 @@ internal class NativeExchange(
             return
         }
         val size = meta.toInt()
-        val read = if (image) answer() else null
+        val read = if (image) reads.take(true) else null
         val job = if (image) null else batch
         val valid = if (image) read != null && active && read.purpose != Purpose.FINDER
             else job != null && job.folder == null && trusted

@@ -192,7 +192,14 @@ impl Transfers {
         let size = data.len() as i64;
         let Some(token) = self.store(image, data, ticket) else {
             if self.ticket(image) != ticket {
-                return Ok(());
+                // A concurrent local copy invalidated this payload. Keep
+                // the Kotlin read FIFO aligned even though there is no
+                // image to deliver. File batches use independent tickets.
+                return if image {
+                    notify(env, listener, 4, 0, None, None)
+                } else {
+                    Ok(())
+                };
             }
             return notify(
                 env,
