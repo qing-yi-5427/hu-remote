@@ -5,6 +5,7 @@ param(
     [switch]$Offline,
     [string]$MakePackage,
     [string]$NasmPackage,
+    [ValidateRange(1, 32)][int]$CodecJobs,
     [switch]$ReuseAac,
     [switch]$IncludeTests,
     [switch]$IncludeProbe,
@@ -53,6 +54,7 @@ try {
                       '--work-parent', '.gradle/hu-aac')
         if ($MakePackage) { $buildAac += @('--make-package', $MakePackage) }
         if ($NasmPackage) { $buildAac += @('--nasm-package', $NasmPackage) }
+        if ($CodecJobs) { $buildAac += @('--jobs', $CodecJobs) }
         if ($Offline) { $buildAac += '--offline' }
         & python @buildAac
         Confirm-BuildStep 'AAC-ELD library'
@@ -68,6 +70,9 @@ try {
         Confirm-BuildStep 'UHD media samples'
         & python -B tests/media-fixtures.py --hevc
         Confirm-BuildStep 'HEVC media samples'
+    } elseif ($IncludeTests) {
+        & python -B tests/media-fixtures.py --hevc-p3
+        Confirm-BuildStep 'HEVC lifecycle test sample'
     }
     # AGP can clean the previous :app:packageDebug output when switching
     # variant roots. Stage each optional instrument before building the app.

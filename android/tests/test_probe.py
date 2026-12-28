@@ -1,4 +1,5 @@
 """The physical-device path must never launch UI or share emulator fixtures."""
+
 import json
 from types import SimpleNamespace
 from unittest import TestCase
@@ -31,9 +32,14 @@ class ProbeTests(TestCase):
     def test_manifest_rejects_a_real_app_or_permissions(self):
         valid = manifest()
         probe.verify_manifest(valid)
-        for invalid in (valid.replace(probe.CLASS, "other"), valid.replace(probe.PACKAGE, "wrong"),
-                        valid.replace("true", "false"), valid + " E: uses-permission (line=2)\n",
-                        valid + " E: activity (line=3)\n", valid + " E: service (line=4)\n"):
+        for invalid in (
+            valid.replace(probe.CLASS, "other"),
+            valid.replace(probe.PACKAGE, "wrong"),
+            valid.replace("true", "false"),
+            valid + " E: uses-permission (line=2)\n",
+            valid + " E: activity (line=3)\n",
+            valid + " E: service (line=4)\n",
+        ):
             with self.assertRaises(probe.ProbeError):
                 probe.verify_manifest(invalid)
 
@@ -50,8 +56,9 @@ class ProbeTests(TestCase):
         self.assertFalse(probe.locked("mWakefulness=Asleep", policy.replace("true", "false")))
 
     def test_failed_command_cannot_leak_serial_in_errors(self):
-        with patch.object(probe.subprocess, "run", return_value=SimpleNamespace(
-                returncode=1, stdout="private", stderr="private")):
+        with patch.object(
+            probe.subprocess, "run", return_value=SimpleNamespace(returncode=1, stdout="private", stderr="private")
+        ):
             with self.assertRaises(probe.ProbeError) as result:
                 probe.run("adb", "-s", "private", "get-state")
             self.assertNotIn("private", str(result.exception))
@@ -79,34 +86,86 @@ class ProbeTests(TestCase):
         device.adb.assert_called_once()
 
     def test_result_validation_requires_offscreen_marker_and_matching_case(self):
-        row = dict(stage="done", passed=True, emulator=False, jni=True, hardware=True, commits=300, ms=5000,
-                   submitted=301, drained=301, decoded=1200, latched=290, codecError=0, releaseErrors=0,
-                   markerMask=15, width=3840, height=2160, stripes=4, commitsHz=60.0)
+        row = {
+            "stage": "done",
+            "passed": True,
+            "emulator": False,
+            "jni": True,
+            "hardware": True,
+            "commits": 300,
+            "ms": 5000,
+            "submitted": 301,
+            "drained": 301,
+            "decoded": 1200,
+            "latched": 290,
+            "codecError": 0,
+            "releaseErrors": 0,
+            "markerMask": 15,
+            "width": 3840,
+            "height": 2160,
+            "stripes": 4,
+            "commitsHz": 60.0,
+        }
         row.update({key: 1.0 for key in probe.TIMES})
         valid = response(row)
         self.assertTrue(probe.sample(valid, "uhd4", False)["passed"])
         i444 = dict(row, hevc=444, planarHevc=True, hardware=False, chroma444=True)
         self.assertTrue(probe.sample(response(i444), "hevc-uhd", False)["passed"])
+        for parallel, variant in ((True, "parallel444-uhd"), (False, "inline444-uhd")):
+            own = dict(i444, parallelHevc=parallel)
+            self.assertTrue(probe.sample(response(own), variant, False)["passed"])
+            for invalid in (
+                dict(own, planarHevc=False),
+                dict(own, hardware=True),
+                dict(own, parallelHevc=not parallel),
+                i444,
+            ):
+                with self.assertRaises(probe.ProbeError):
+                    probe.sample(response(invalid), variant, False)
+        p3 = dict(i444, parallelHevc=True, width=640, height=384, p3ToSrgb=True, p3Pictures=1204)
+        self.assertTrue(probe.sample(response(p3), "parallel444-p3", False)["passed"])
+        for invalid in (dict(p3, p3ToSrgb=False), dict(p3, p3Pictures=1203)):
+            with self.assertRaises(probe.ProbeError):
+                probe.sample(response(invalid), "parallel444-p3", False)
         for case in ("uhd4", "hardware444-uhd"):
             with self.assertRaises(probe.ProbeError):
                 probe.sample(response(i444), case, False)
         with self.assertRaises(probe.ProbeError):
             probe.sample(response(dict(i444, chroma444=False)), "hevc-uhd", False)
-        for different in (dict(emulator=True), dict(markerMask=7), dict(submitted=310), dict(commitsHz=61),
-                          dict(stripes=1), dict(ms=float("nan")), dict(releaseErrors=1), dict(decoded=300),
-                          dict(unknown="private"), dict(commitGapP95Ms=2)):
+        for different in (
+            {"emulator": True},
+            {"markerMask": 7},
+            {"submitted": 310},
+            {"commitsHz": 61},
+            {"stripes": 1},
+            {"ms": float("nan")},
+            {"releaseErrors": 1},
+            {"decoded": 300},
+            {"unknown": "private"},
+            {"commitGapP95Ms": 2},
+        ):
             with self.assertRaises(probe.ProbeError):
                 probe.sample(response({**row, **different}), "uhd4", False)
-        failure = response(dict(stage="codec", passed=False, codecError=3), code=0)
+        failure = response({"stage": "codec", "passed": False, "codecError": 3}, code=0)
         self.assertFalse(probe.sample(failure, "uhd", False)["passed"])
 
     def test_audio_needs_exact_concealment_and_packet_count(self):
-        row = dict(stage="done", passed=True, emulator=False, jni=True, hardware=False, decoded=150,
-                   pcmFrames=151, concealed=1, dropped=0, audioErrors=0)
+        row = {
+            "stage": "done",
+            "passed": True,
+            "emulator": False,
+            "jni": True,
+            "hardware": False,
+            "decoded": 150,
+            "pcmFrames": 151,
+            "concealed": 1,
+            "dropped": 0,
+            "audioErrors": 0,
+        }
         self.assertTrue(probe.sample(response(row), "audio", False)["passed"])
-        self.assertTrue(probe.sample(response(dict(row,audioRestarts=1)), "audio-restart", False)["passed"])
+        self.assertTrue(probe.sample(response(dict(row, audioRestarts=1)), "audio-restart", False)["passed"])
         with self.assertRaises(probe.ProbeError):
             probe.sample(response(row), "audio-restart", False)
-        for different in (dict(concealed=0), dict(pcmFrames=149), dict(dropped=1), dict(decoded=149,pcmFrames=150)):
+        for different in ({"concealed": 0}, {"pcmFrames": 149}, {"dropped": 1}, {"decoded": 149, "pcmFrames": 150}):
             with self.assertRaises(probe.ProbeError):
                 probe.sample(response({**row, **different}), "audio", False)

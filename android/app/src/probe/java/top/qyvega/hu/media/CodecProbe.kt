@@ -87,8 +87,9 @@ class CodecProbe : Instrumentation() {
                 "hevc420" -> video(1920, 1080, 4, hevc = 420)
                 "hardware444" -> video(1920, 1080, 4, hevc = 444)
                 "hardware444-uhd" -> video(3840, 2160, 4, hevc = 444)
-                "hevc444" -> video(1920, 1080, 4, hevc = 444)
-                "hevc-uhd" -> video(3840, 2160, 4, hevc = 444)
+                "inline444-p3", "parallel444-p3" -> video(640, 384, 4, hevc = 444)
+                "hevc444", "inline444", "parallel444" -> video(1920, 1080, 4, hevc = 444)
+                "hevc-uhd", "inline444-uhd", "parallel444-uhd" -> video(3840, 2160, 4, hevc = 444)
                 else -> error("Unsupported mode")
             }
             guard(true)
@@ -175,10 +176,30 @@ class CodecProbe : Instrumentation() {
         val commitNs = LongArray(submitNs.size)
         val decoded = AtomicInteger()
         lateinit var decoder: VideoDecoder
+        val verifyP3 = mode.endsWith("-p3")
+        val metadata = AtomicInteger()
         val compatibility = AtomicInteger()
+        val parallel = AtomicInteger()
         val feed = object : VideoFeed {
             override fun engine(): VideoEngine {
                 if (mode.startsWith("hardware") || hevc == 420) return VideoEngine()
+                if (mode.startsWith("inline") || mode.startsWith("parallel")) {
+                    val codec = Hevc444(w, h, mode.startsWith("parallel"))
+                    if (!verifyP3) return VideoEngine(planar = codec)
+                    return VideoEngine(planar = object : PlanarDecoder by codec {
+                        private fun checked(token: Int, image: IntArray): Int {
+                            if (token > 0) {
+                                check(image[6] == 12 && image[7] == 13 && image[8] == 1 && image[9] == 0)
+                                metadata.incrementAndGet()
+                            }
+                            return token
+                        }
+
+                        override fun decode(feed: VideoFeed, token: Int, size: Int, image: IntArray) =
+                            checked(codec.decode(feed, token, size, image), image)
+                        override fun poll(image: IntArray) = checked(codec.poll(image), image)
+                    })
+                }
                 return NativeVideo.engine(hevc != 0, w, h, stripes)
             }
 
@@ -221,6 +242,7 @@ class CodecProbe : Instrumentation() {
                     "1" -> {
                         lowLatency.set(values[2].toInt())
                         compatibility.set(values.getOrNull(8)?.toInt() ?: 0)
+                        parallel.set(values.getOrNull(9)?.toInt() ?: 0)
                         hardware.set(values[1].toInt())
                     }
                     "5" -> error.set(values[1].toInt())
@@ -235,7 +257,10 @@ class CodecProbe : Instrumentation() {
                     SystemClock.sleep(2)
                 }
                 result.put("hardware", hardware.get() == 1).put("lowLatency", lowLatency.get() == 1)
-                    .put("planarHevc", compatibility.get() == 1)
+                    .put("planarHevc", compatibility.get() == 1).put("parallelHevc", parallel.get() == 1)
+                if (mode.startsWith("inline") || mode.startsWith("parallel")) {
+                    check(compatibility.get() == 1 && (parallel.get() == 1) == mode.startsWith("parallel"))
+                }
                 check(error.get() == 0)
                 stage = "decode"
                 val start = System.nanoTime()
@@ -274,7 +299,11 @@ class CodecProbe : Instrumentation() {
                 check(commits.get() == submitted && error.get() == 0)
                 stage = "markers"
                 texture.consume()
-                val mask = texture.markerMask(w, stripes, hevc == 444)
+                val mask = texture.markerMask(w, stripes, hevc == 444, verifyP3)
+                if (verifyP3) {
+                    check(metadata.get() == submitted * stripes)
+                    result.put("p3ToSrgb", true).put("p3Pictures", metadata.get())
+                }
                 if (hevc == 444) result.put("chroma444",true)
                 result.put("markerMask", mask)
                 check(mask == (1 shl stripes) - 1)

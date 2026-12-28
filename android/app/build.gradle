@@ -147,6 +147,7 @@ if (nativeViewer && !observe) {
     def testMedia = tasks.register('copyNativeTestMedia', Sync) {
         from('build/generated/mediaFixtures') {
             include 'media-full.bin', 'media-p3.bin', 'media-stripes.bin'
+            include 'media-hevc444-640x384.bin'
             if (probe) {
                 include 'media-hevc420-1920x1080.bin', 'media-hevc444-1920x1080.bin', 'media-hevc444-3840x2160.bin'
                 include 'media-full-3840x2160.bin', 'media-stripes-3840x2160.bin'

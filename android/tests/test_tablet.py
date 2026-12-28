@@ -218,6 +218,15 @@ class MediaTest(unittest.TestCase):
                 app.media(Mock(windows=1, processes=None), 1, full=True)
                 self.assertEqual(app.test.call_args.args[1], expected)
 
+    def test_native_suite_counts_hevc_lifecycle_even_when_probe_not_installed(self):
+        with patch.object(tablet.time, "monotonic_ns", return_value=1):
+            app = object.__new__(Tablet)
+            app.native = True
+            app.test = Mock()
+            app.run = Mock(return_value=json.dumps(dict(runNumber=2, cycle=1)))
+            app.media(Mock(windows=1, processes=None, size=None), 1, full=True)
+            self.assertEqual(app.test.call_args.args[1], 35)
+
     def test_udp_counter_uses_exact_header_and_unsigned_integer(self):
         data = "UdpLite: RcvbufErrors\nUdpLite: 99\nUdp: X  RcvbufErrors Y\nUdp: 11 0 19"
         self.assertEqual(tablet.udp_rcvbuf_errors(data), 0)

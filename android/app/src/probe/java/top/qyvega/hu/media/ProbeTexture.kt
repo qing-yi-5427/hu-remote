@@ -71,7 +71,7 @@ internal class ProbeTexture : Closeable {
 
     /** Read just one pixel per band, after the timed sample, from the colored
      * left edge in media-fixtures.py. A complete frame has every bit set. */
-    fun markerMask(width: Int, stripes: Int, verify444: Boolean): Int {
+    fun markerMask(width: Int, stripes: Int, verify444: Boolean, verifyP3: Boolean): Int {
         val program = GL.glCreateProgram()
         val ok = IntArray(1)
         fun compile(type: Int, source: String) {
@@ -140,6 +140,21 @@ internal class ProbeTexture : Closeable {
                     val r = pixels.get(4*row).toInt() and 255
                     val b = pixels.get(4*row+2).toInt() and 255
                     check(if (x == 102) r > 150 && b < 95 else b > 140 && r < 95)
+                }
+            }
+        }
+        if (verifyP3) {
+            // TV-range BT.709 YUV (140,125,100) decodes to Display P3
+            // (94,160,138). Linearize, transform and re-encode to SDR sRGB.
+            val srgb = intArrayOf(69, 162, 137)
+            GL.glUniform2f(GL.glGetUniformLocation(program,"sampleStep"), .5f, 1f / stripes)
+            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+            GL.glReadPixels(0, 0, 1, stripes, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, pixels)
+            check(GL.glGetError() == GL.GL_NO_ERROR)
+            repeat(stripes) { row ->
+                for (c in srgb.indices) {
+                    val actual = pixels.get(4 * row + c).toInt() and 255
+                    check(kotlin.math.abs(actual - srgb[c]) <= 3)
                 }
             }
         }
