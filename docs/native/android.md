@@ -369,3 +369,52 @@ python -B android/tests/probe.py --disposable-emulator emulator-5588 --cases inl
 | `mediaThreads` / `releaseErrors` | 成功退出要求残留媒体线程和资源释放错误均为零 |
 
 仅在只读调试 APK 使用 `--variant baseline`、`cadence`、`parallel` 或 `combined` 切换实验。首项保持当前行为。`cadence` 针对单带输出，输入事件后 500 ms 内禁止新增的呈现时间提示，其他时间上限为 8.33 ms。分带输出改为同时请求活动窗口刷新率。`parallel` 只在显式 HEVC 且确实选中软件解码时记录为有效。`combined` 同时启用两者。报告要求实验配置与运行路径完全相符。只读工具本身不产生输入，交互延迟须另测。
+
+## 阶段十四，启动授权、显示器和剪贴板
+
+原版 Android 在 `android/viewer/bootstrap.js` 建立宿主通信，`Viewer.kt` 固定会话类型、编解码器、加密与重连选项。`vendor/viewer/ard.html` 的虚拟屏要求、显式 HEVC 限制和唯一主屏自动选择也适用。新实现把协议终态与网络断开分开，任何显示、输入、剪贴板许可仍由当前连接的 Rust 会话决定。重试不会改写保存的设备配置。
+
+| 条件 | 对应的 Android 行为 |
+| --- | --- |
+| 加密虚拟屏仍在准备，初次等待 Message 1 达 5 秒 | 符合共享核心的等待条件时再等 5 秒。仍超时，仅在用户允许、此前无重试且尚未开始串流时，等待至少 6 秒再用原参数连接一次 |
+| 显式 HEVC 4:4:4 | 上述启动超时可重试一次，普通失败停止。禁止切换到 H.264 或普通 RFB |
+| 已获虚拟登录授权的 H.264 或自动模式 | 核心允许时可在同一加密连接恢复普通虚拟屏。高性能协商失败或开始串流后不足 60 秒即断线时，后续重连可重新申请普通虚拟屏并提示用户 |
+| 只有高性能虚拟画面已确认，未获独立虚拟登录授权 | 纯网络断开仍可按原高性能配置重连，不能据此申请普通虚拟屏。明确拒绝虚拟显示时终止 |
+| 主机身份、认证、远端主动结束 | 保留原有分类和终止行为，不计作启动等待超时 |
+| 显示列表变动 | 首次多屏且主屏唯一时自动选择，按共享核心的帧缓冲坐标排序，界面最多 32 项。菜单选择带上当时看到的屏幕 ID 及会话代号，单屏不显示切换菜单 |
+| 剪贴板回复归属不明 | 已失效请求的回复丢弃，按未决票据、焦点、读权限和原截止时间再核验，最多延迟 160 ms 补查一次，保持回复顺序。不会重发 Finder 快捷键 |
+
+在同一台离线测试模拟器上可单独跑以下测试。六组高性能启动条件由真实加密 TCP 回环模拟。第七项通过 Kotlin 菜单切屏，用实际图层像素和服务端收到的选择序列交叉检查。序列为主屏 31、左屏 50、换号后的 150、右屏 142、拔掉左屏后的 242 和全部显示器。过期行点击不可额外切换。完整原生套件也运行这些用例。
+
+```powershell
+python -B android/tests/native_startup.py --disposable-emulator emulator-5588 --report android/.qa/startup.json
+python -B android/tests/tablet.py --disposable-emulator emulator-5588 --native --report android/.qa/full.json
+```
+
+### 音画同步的证据边界
+
+`--sender-reports` 让合成源每秒为各路发送经过 SRTCP 认证的发送者报告。音频时钟 48 kHz、视频时钟 24 kHz，共用一个测试时基，AAC-ELD 内容为静音。默认对照输入保持原有时间戳和流量。双方都必须收到可信报告并成功映射媒体单元，才算通过时钟关联检查。
+
+只有直接输出到 SurfaceView 的单带调试会话，在双方报告有效后才附加采样。MediaCodec 的帧呈现时间与 AudioTrack 的 AudioTimestamp 对齐。通过设备已接受的 PCM 帧位置追溯到同一批原始音频，最多回推 10 ms，不计补静音、拼接变速、超出环形缓冲、过期或乱序时间戳。采样不跨协商代号，重开音轨时清空待匹配项。两端观测时间相隔超过 200 ms 不配对，同一个输出在同一序列内最多使用一次。
+
+* `avPairs` 是实际配对总数。`avSignedP50Ms` 为有符号偏差中位数，正值表示视频相对更晚。`avP50Ms`、`avP95Ms`、`avP99Ms` 为最近最多 600 对的绝对偏差。
+* `avHead*` 使用读取播放头时的本地时间估算，单独列出。`--require-output-timestamps` 不接受播放头估算替代 AudioTimestamp。没有样本时不输出分位数。
+* 这些都是 Android 输出接口的时间证据，无法测量物理屏幕扫描、扬声器发声或 Mac 采集的绝对端到端延迟。只读联测的离屏音频接收器没有 AudioTrack。四带拼接未取得逐帧有效显示时间，不能从 EGL 提交推断音画同步。
+
+```powershell
+python -B android/tests/tablet.py --disposable-emulator emulator-5588 --native --media-only --media-cycles 1 --media-windows 2 --sender-reports --require-output-timestamps --report android/.qa/output-clocks.json
+```
+
+### 离线交替对照
+
+`hp_compare.py` 用冻结的旧 APK 和当前原生 APK 对比同一 H.264 输入。`variant_compare.py` 在同一对原生应用和观察器 APK 上切换两种渲染配置，限专用离线 AVD 和合成输入。第二项会校验素材及 APK 摘要、分辨率、分带数、实际渲染路径、资源计数和逐轮图层采样。保留每次采样和不通过的原因。缺项、超出负载限制、源发送抖动或不满足图层门槛的配对不计算效果差值。只读采样无法验收实际键鼠响应或物理刷新。
+
+`planes` 是 HEVC 兼容解码的附加实验，保留各带的原始 4:4:4 平面纹理。需要覆盖整帧、稀疏更新、尺寸变化、显示暂停、色彩和内存验证。现有预览默认不启用分散呈现、解码并行和保留平面纹理。
+
+```powershell
+python -B android/tests/hp_compare.py --disposable-emulator emulator-5588 --refresh 120 --pairs 2 --windows 2 --size 1920x1080 --output android/.qa/hp-pair.json
+python -B android/tests/variant_compare.py --disposable-emulator emulator-5588 --refresh 120 --mode auto --b cadence --seconds 12 --output android/.qa/avc-cadence
+python -B android/tests/variant_compare.py --disposable-emulator emulator-5588 --refresh 120 --mode hevc --a combined --b planes --seconds 12 --output android/.qa/hevc-planes
+```
+
+本阶段在 Windows 4K 长测期间仅运行了低负载的报告判定和输入格式单元测试。新增 Android 代码、真实 JNI 关联、图层输出和设备套件待后续独立窗口验证。
