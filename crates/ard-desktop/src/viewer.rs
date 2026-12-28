@@ -164,10 +164,10 @@ impl Viewer {
         self.text_entry
     }
 
-    pub fn stop(&mut self) {
+    pub fn stop(&mut self) -> Option<crate::studio::media::Retiring> {
         self.input.release(&self.control);
-        self.player.take();
         self.control.disconnect();
+        self.player.take().map(|player| player.retire())
     }
 
     fn notice(&mut self, ctx: &egui::Context, message: impl Into<String>) {

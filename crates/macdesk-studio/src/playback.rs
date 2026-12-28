@@ -76,6 +76,13 @@ pub struct Standby {
 }
 
 impl Standby {
+    /// Disconnect the credential handoff before waiting for a prewarmed
+    /// decoder. Otherwise the worker could still be waiting on recv().
+    pub fn retire(self) -> thread::JoinHandle<()> {
+        drop(self.send);
+        self.playback.retire()
+    }
+
     pub fn start(self, control: SessionControl, observe: Observer) -> io::Result<Playback> {
         self.send
             .send((control, observe))
@@ -235,14 +242,32 @@ impl Playback {
     }
 
     fn cancel(&self) {
-        self.input.0.pending.lock().unwrap().stop = true;
+        if self.worker.is_none() {
+            return;
+        }
+        let mut inbox = self
+            .input
+            .0
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inbox.stop = true;
+        inbox.pictures.clear();
+        inbox.bytes = 0;
+        drop(inbox);
         self.input.0.wake.notify_one();
     }
 
-    /// For a test harness or session owner outside the UI event loop.
-    pub fn finish(mut self) -> thread::Result<()> {
+    /// Stop accepting pictures immediately. A window owner can reap this
+    /// handle while it continues to service native messages during teardown.
+    pub fn retire(mut self) -> thread::JoinHandle<()> {
         self.cancel();
-        self.worker.take().unwrap().join()
+        self.worker.take().unwrap()
+    }
+
+    /// For a test harness or session owner outside the UI event loop.
+    pub fn finish(self) -> thread::Result<()> {
+        self.retire().join()
     }
 }
 
@@ -552,6 +577,16 @@ fn run(
 mod tests {
     use super::*;
     use ard_core::hp_media::VideoCodec;
+
+    #[test]
+    fn cancelling_a_standby_unblocks_the_credential_wait_without_a_device() {
+        let surface = VideoSurface::new(1).unwrap();
+        let input = VideoInput::default();
+        let monitor = input.clone();
+        let pending = input.prepare(surface, false, false, None).unwrap();
+        pending.retire().join().unwrap();
+        assert!(monitor.0.pending.lock().unwrap().stop);
+    }
 
     #[test]
     fn only_preallocate_matching_four_stripe_geometry() {

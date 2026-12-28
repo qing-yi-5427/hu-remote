@@ -275,6 +275,7 @@ def run(argv, env, credentials, deadline_s, log, finished=None, sample_ms=500):
                     "qpc_hz": hz.value,
                     "timed_out": timed_out,
                     "forced": forced,
+                    "worker_failed": b"HU:WORKER_FAILED" in log.read_bytes(),
                     "requested": requested,
                     "children_left": remain,
                 }, rows

@@ -179,6 +179,7 @@ impl Studio {
         if start {
             self.failures = 0;
             if let Err(e) = self.start(ctx) {
+                self.detach();
                 self.message = e;
             }
         }

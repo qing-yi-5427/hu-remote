@@ -117,7 +117,7 @@ def peer(args, out, temp):
 def check(result, rows, state, args):
     errors = []
     signals = [label for label, _ in result["events"]]
-    if result["code"] or result["forced"] or result["children_left"]:
+    if result["code"] or result["forced"] or result["children_left"] or result["worker_failed"]:
         errors.append("process cleanup")
     if result["timed_out"]:
         errors.append("deadline")

@@ -737,7 +737,7 @@ impl App {
 
     fn stop(&mut self, ctx: &egui::Context) {
         if let Some(mut viewer) = self.viewer.take() {
-            viewer.stop();
+            let _ = viewer.stop();
         }
         self.task = None;
         self.plan = None;
@@ -1369,7 +1369,7 @@ impl Drop for App {
         self.placement
             .leave_original(self.hwnd, self.mode.mini || self.mode.fullscreen);
         if let Some(viewer) = &mut self.viewer {
-            viewer.stop();
+            let _ = viewer.stop();
         }
         if let Some(save) = self.profile_save.take() {
             // Also keep the credential and configuration writes together if the windowing host exits early.

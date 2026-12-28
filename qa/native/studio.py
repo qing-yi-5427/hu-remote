@@ -105,7 +105,7 @@ def main():
     if args.density == "fixed-window" and data.get("content_px") != args.content:
         errors.append(f"physical client frame mismatch {data.get('content_px')}")
     code = child["code"]
-    if child["timed_out"] or child["forced"] or child["children_left"]:
+    if child["timed_out"] or child["forced"] or child["children_left"] or child["worker_failed"]:
         errors.append("window or worker cleanup")
     if code or not data:
         errors.append("child failed or no QA telemetry")

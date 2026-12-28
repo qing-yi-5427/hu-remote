@@ -50,6 +50,7 @@ struct Studio {
     icon: egui::TextureHandle,
     task: Option<Task>,
     pending: Option<media::Pending>,
+    retiring: Option<media::Retiring>,
     session_profile: Option<Profile>,
     viewer: Option<Viewer>,
     surface: Option<VideoSurface>,
@@ -215,6 +216,7 @@ impl Studio {
             ),
             task: None,
             pending: None,
+            retiring: None,
             session_profile: None,
             viewer: None,
             surface: None,
@@ -261,6 +263,15 @@ impl Studio {
 
     fn start(&mut self, ctx: &egui::Context) -> Result<(), String> {
         self.retry_at = None;
+        self.reap();
+        if let Some(worker) = &self.retiring {
+            if worker.expired() {
+                return Err(t("上次会话的视频设备仍在关闭，请稍后重试。").into());
+            }
+            self.config.autostart = true;
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return Ok(());
+        }
         if self.config.hp() && self.probe.is_some() {
             self.config.autostart = true;
             return Ok(());
@@ -310,6 +321,15 @@ impl Studio {
         Ok(())
     }
 
+    fn reap(&mut self) {
+        if self.retiring.as_ref().is_some_and(media::Retiring::done)
+            && let Some(worker) = self.retiring.take()
+            && !worker.finish()
+        {
+            self.config.signal("WORKER_FAILED");
+        }
+    }
+
     fn detach(&mut self) {
         self.controls = controls::Controls::default();
         self.exchange = None;
@@ -317,10 +337,16 @@ impl Studio {
         self.awake.take();
         self.awake_status = None;
         self.keep_active = false;
-        if let Some(mut viewer) = self.viewer.take() {
-            viewer.stop();
+        if let Some(surface) = self.surface.take() {
+            surface.revoke();
         }
-        self.pending = None;
+        debug_assert!(self.viewer.is_none() || self.pending.is_none());
+        if let Some(mut viewer) = self.viewer.take() {
+            self.retiring = viewer.stop();
+        } else if let Some(pending) = self.pending.take() {
+            self.retiring = Some(pending.retire());
+        }
+        self.session_profile = None;
         self.task = None;
         self.connected = None;
         self.monitors.clear();
@@ -389,11 +415,16 @@ impl Studio {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(probe) = &self.probe
-            && let Ok(value) = probe.try_recv()
-        {
-            self.hevc = value;
-            self.probe = None;
+        self.reap();
+        if let Some(probe) = &self.probe {
+            match probe.try_recv() {
+                Ok(value) => {
+                    self.hevc = value;
+                    self.probe = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.probe = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
         if self.config.autostart && (!self.config.hp() || self.probe.is_none())
             || self.retry_at.is_some_and(|at| Instant::now() >= at)
@@ -404,12 +435,14 @@ impl Studio {
             }
         }
         for count in 1..=connection::UPDATE_CAPACITY {
-            let Some(update) = self
-                .task
-                .as_ref()
-                .and_then(|task| task.updates.try_recv().ok())
-            else {
-                break;
+            let Some(task) = &self.task else { break };
+            let update = match task.updates.try_recv() {
+                Ok(update) => update,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.end(ctx, t("连接进程意外结束。").into(), false, false);
+                    return;
+                }
             };
             if count == connection::UPDATE_CAPACITY {
                 ctx.request_repaint();
@@ -448,7 +481,7 @@ impl Studio {
                         match pending.start(ctx, viewer.control.clone()) {
                             Ok(player) => viewer.player = Some(player),
                             Err(error) => {
-                                viewer.stop();
+                                let _ = viewer.stop();
                                 self.end(ctx, error, false, false);
                                 return;
                             }
@@ -612,8 +645,10 @@ impl eframe::App for Studio {
 impl Drop for Studio {
     fn drop(&mut self) {
         self.detach();
-        if let Some(surface) = self.surface.take() {
-            surface.revoke();
+        if let Some(worker) = self.retiring.take()
+            && !worker.finish()
+        {
+            self.config.signal("WORKER_FAILED");
         }
         self.placement
             .leave_original(self.hwnd, self.mode.mini || self.mode.fullscreen);

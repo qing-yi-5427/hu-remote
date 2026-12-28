@@ -61,7 +61,59 @@ pub struct Player {
     pub status: Arc<Mutex<Status>>,
 }
 
+/// One DirectComposition target is allowed above the content of a window.
+/// Retain ownership through the worker's last Commit and the driver cleanup.
+/// Reconnect polls this handle without blocking message dispatch.
+pub(crate) struct Retiring {
+    worker: std::thread::JoinHandle<()>,
+    since: Instant,
+    audio_closed: bool,
+}
+
+impl Retiring {
+    fn new(worker: std::thread::JoinHandle<()>, audio: &WindowsAudio) -> Self {
+        // Delivery may still hold another Arc. Stop WASAPI now so that an old
+        // session cannot resume audio or keep its device on the next login.
+        use crate::native_audio::AudioError;
+        audio.shutdown();
+        let audio_closed = !matches!(
+            audio.stats().last_error,
+            Some(AudioError::ShutdownTimeout | AudioError::WorkerPanicked)
+        );
+        Self {
+            audio_closed,
+            worker,
+            since: Instant::now(),
+        }
+    }
+
+    pub fn done(&self) -> bool {
+        self.worker.is_finished()
+    }
+
+    pub fn expired(&self) -> bool {
+        self.since.elapsed() >= Duration::from_secs(2)
+    }
+
+    pub fn finish(self) -> bool {
+        while !self.done() && !self.expired() {
+            std::thread::park_timeout(Duration::from_millis(2));
+        }
+        self.done() && self.worker.join().is_ok() && self.audio_closed
+    }
+}
+
+impl Player {
+    pub fn retire(self) -> Retiring {
+        Retiring::new(self.playback.retire(), &self.audio)
+    }
+}
+
 impl Pending {
+    pub fn retire(self) -> Retiring {
+        Retiring::new(self.input.retire(), &self.audio)
+    }
+
     pub fn prepare(
         preference: Preference,
         hevc: bool,
@@ -154,10 +206,10 @@ impl Pending {
             // transitions, never once per decoded stripe or packet.
             ctx.request_repaint();
         });
-        let playback = self
-            .input
-            .start(control, observer)
-            .map_err(|e| e.to_string())?;
+        let playback = self.input.start(control, observer).map_err(|e| {
+            self.audio.shutdown();
+            e.to_string()
+        })?;
         Ok(Player {
             playback,
             audio: self.audio,
