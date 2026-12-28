@@ -225,7 +225,7 @@ impl Exchange {
                 .add_enabled(self.to_mac, Button::new(t("发送 Windows 文本")))
                 .clicked()
             {
-                match crate::clipboard::read_selected_text(self.hwnd)
+                match crate::clipboard::read_selected_text(self.hwnd, c)
                     .and_then(|text| c.clipboard(&text).map_err(|_| "操作失败。"))
                 {
                     Ok(()) => {

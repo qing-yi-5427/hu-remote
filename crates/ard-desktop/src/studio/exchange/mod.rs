@@ -673,7 +673,12 @@ impl Exchange {
             }
             Reply::Text(text) if matches!(kind, Read::Preview | Read::Receive) => {
                 if kind == Read::Receive {
-                    match crate::clipboard::write_received_text(self.hwnd, ticket.sequence, &text) {
+                    match crate::clipboard::write_received_text(
+                        self.hwnd,
+                        c,
+                        ticket.sequence,
+                        &text,
+                    ) {
                         Ok(Some(seq)) => {
                             let mut f = self.images.0.borrow_mut();
                             f.published = Some(seq);
