@@ -107,14 +107,27 @@ try {
     & ./gradlew.bat @gradle
     Confirm-BuildStep 'Native Android APK'
     $verify = @('-B', 'tools/verify_native.py', $apk, $companion, '--libraries', $libs)
+    $signed = @($apk)
     if ($IncludeTests -or $IncludeObserver) {
-        $verify += @('--also', (Join-Path $base 'outputs/apk/debug/app-debug.apk'))
+        $debugApk = Join-Path $base 'outputs/apk/debug/app-debug.apk'
+        $verify += @('--also', $debugApk)
+        $signed += $debugApk
     }
     if ($IncludeProbe) {
-        $verify += @('--also', (Join-Path $base 'outputs/hu-offline-probe-debug.apk'))
+        $probeApk = Join-Path $base 'outputs/hu-offline-probe-debug.apk'
+        $verify += @('--also', $probeApk)
+        $signed += $probeApk
+    }
+    if ($IncludeTests) {
+        $signed += Join-Path $base 'outputs/apk/androidTest/debug/app-debug-androidTest.apk'
+    }
+    if ($IncludeObserver) {
+        $signed += Join-Path $base 'outputs/hu-lan-observer-debug.apk'
     }
     & python @verify
     Confirm-BuildStep 'Packaged runtime and license verification'
+    & python -B tools/apk_signatures.py @signed
+    Confirm-BuildStep 'Local preview and QA signatures'
     Get-FileHash -Algorithm SHA256 -LiteralPath $apk, $companion |
         ForEach-Object { Write-Output "$($_.Hash)  $($_.Path)" }
 }
