@@ -452,10 +452,18 @@ impl RemoteInput {
                     _ => {}
                 }
             }
+            // Real mouse events target their physical position. A click or
+            // wheel need not be preceded by motion after keyboard/trackpad
+            // movement. Keep the separate synthetic position for next time.
+            if matches!(
+                event,
+                Event::PointerMoved(_) | Event::PointerButton { .. } | Event::MouseWheel { .. }
+            ) && let Some(s) = self.studio.as_mut()
+                && !s.locked
+            {
+                s.virtual_active = false;
+            }
             if let Event::PointerMoved(pos) = event {
-                if let Some(s) = self.studio.as_mut() {
-                    s.virtual_active = false;
-                }
                 pointer = Some(*pos);
                 if screen.contains(*pos) || self.buttons != 0 {
                     pointer_motion = Some(screen.map(*pos));

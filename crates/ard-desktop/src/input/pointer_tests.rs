@@ -124,3 +124,50 @@ fn locked_touch_echoes_are_not_mouse_clicks_and_blur_returns_the_pointer() {
     h.input.mask_locked_pointer(&mut raw);
     assert!(matches!(raw.events.as_slice(), [Event::PointerMoved(point)] if *point == pos));
 }
+
+#[test]
+fn physical_buttons_and_wheel_reclaim_the_pointer_without_a_move() {
+    use Output::{Pixels, Pointer};
+    for split in [false, true] {
+        let mut h = Harness::default();
+        h.state().config.keyboard_pointer = true;
+        let physical = h.hover;
+        let right = [key(Key::ArrowRight, true), key(Key::ArrowRight, false)];
+        assert_eq!(h.frame(0., &right), [Pointer(212, 150, 0)]);
+        let click = [
+            button(physical, true),
+            wheel(Unit::Point, vec2(1., -2.)),
+            button(physical, false),
+        ];
+        let mut out = Vec::new();
+        if split {
+            out.extend(h.frame(0.01, &click[..1]));
+            assert!(h.input.ui_pointer(&h.screen).is_none());
+            out.extend(h.frame(0.02, &click[1..]));
+        } else {
+            out.extend(h.frame(0.01, &click));
+        }
+        assert_eq!(
+            out,
+            [
+                Pointer(50, 80, 1),
+                Pixels(50, 80, -1., 2.),
+                Pointer(50, 80, 0)
+            ]
+        );
+        assert!(h.input.ui_pointer(&h.screen).is_none());
+        assert_eq!(h.frame(0.03, &right), [Pointer(224, 150, 0)]);
+        assert_eq!(h.frame(0.04, &click[1..2]), [Pixels(50, 80, -1., 2.)]);
+        assert!(h.input.ui_pointer(&h.screen).is_none());
+        h.state().locked = true;
+        assert_eq!(
+            h.frame(0.05, &click),
+            [
+                Pointer(224, 150, 1),
+                Pixels(224, 150, -1., 2.),
+                Pointer(224, 150, 0)
+            ]
+        );
+        assert_eq!(h.input.ui_pointer(&h.screen), Some(pos2(224., 150.)));
+    }
+}
