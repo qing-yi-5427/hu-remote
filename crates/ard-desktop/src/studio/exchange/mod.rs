@@ -41,6 +41,11 @@ enum Type {
     Image,
     Text,
 }
+#[derive(Clone, Copy)]
+enum Discard {
+    Clear,
+    Close,
+}
 struct Receipt {
     name: String,
     bytes: files::Content,
@@ -86,6 +91,7 @@ pub(crate) struct Exchange {
     finder_due: Option<Instant>,
     read_until: Option<Instant>,
     receipt: Option<Receipt>,
+    discard: Option<Discard>,
     draft: Zeroizing<String>,
     message: String,
     reveal_feedback: bool,
@@ -115,6 +121,7 @@ impl Exchange {
             finder_due: None,
             read_until: None,
             receipt: None,
+            discard: None,
             draft: Zeroizing::default(),
             message: String::new(),
             reveal_feedback: false,
@@ -159,6 +166,7 @@ impl Exchange {
         self.uploaded.clear();
         self.selected.clear();
         self.receipt = None;
+        self.discard = None;
         self.path.clear();
         self.finder.clear();
         self.draft = Zeroizing::default();
@@ -199,6 +207,7 @@ impl Exchange {
         self.finder_due = None;
         self.retry = None;
         self.receipt = None;
+        self.discard = None;
         self.path.clear();
         self.finder.clear();
         self.draft = Zeroizing::default();
@@ -490,7 +499,6 @@ impl Exchange {
             bytes,
             kind: Type::File,
         });
-        self.finder.clear();
         self.status("已接收。请选择保存位置。");
     }
 
@@ -562,6 +570,12 @@ impl Exchange {
             Ok(Done::Saved) => {
                 if self.receipt.as_ref().is_some_and(|r| r.kind == Type::File) {
                     self.receipt = None;
+                    // Only retire the exact Finder entry after a successful save.
+                    // A failed picker or write must leave this selection retryable.
+                    if let Some(i) = self.finder.iter().position(|p| p == self.path.trim()) {
+                        self.finder.remove(i);
+                        self.path.clear();
+                    }
                 }
                 self.status("已保存到 Windows。");
             }
@@ -619,6 +633,9 @@ impl Exchange {
                 let mut f = self.images.0.borrow_mut();
                 f.remote_hash = Some(hash);
                 f.local_hash = None;
+            }
+            Err(Failure::Cancelled) if kind == Kind::Save => {
+                self.status("已取消保存，仍可重新选择位置。");
             }
             Err(e) => self.failure(kind, e),
             _ => {}
@@ -705,6 +722,7 @@ impl Exchange {
                     self.path = paths.into_iter().next().unwrap();
                     self.status("已填入所选路径，请点击接收。");
                 } else {
+                    self.path.clear();
                     self.finder = paths;
                     self.status("选择要接收的路径，再点击接收。");
                 }

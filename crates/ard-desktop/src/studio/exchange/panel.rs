@@ -3,7 +3,7 @@
 
 //! Native modal UI mirroring the Windows viewer's transfer actions.
 use super::{
-    Exchange, Op, Page, Progress, Purpose, Read, Type,
+    Discard, Exchange, Op, Page, Progress, Purpose, Read, Type,
     files::{self, Owner},
 };
 use crate::{
@@ -23,6 +23,21 @@ fn actions(ui: &mut Ui, buttons: impl FnOnce(&mut Ui)) {
     } else {
         ui.horizontal_wrapped(buttons);
     }
+}
+
+fn confirm_discard(ctx: &egui::Context, name: &str) -> egui::ModalResponse<[egui::Response; 2]> {
+    egui::Modal::new(egui::Id::new("discard-download")).show(ctx, |ui| {
+        theme::modal_body(ui, 420., t("放弃接收的文件？"), |ui| {
+            ui.strong(name);
+            ui.label(t("文件尚未保存到 Windows。放弃后需要重新接收。"));
+        });
+        theme::modal_actions(ui, |ui| {
+            [
+                theme::button(ui, t("返回"), true),
+                theme::button(ui, t("放弃"), false),
+            ]
+        })
+    })
 }
 
 impl Exchange {
@@ -109,9 +124,28 @@ impl Exchange {
             self.revoke(c);
             return;
         }
+        if let (Some(action), Some(file)) = (self.discard, &self.receipt) {
+            let prompt = confirm_discard(ctx, &file.name);
+            if prompt.inner[0].clicked() || prompt.should_close() {
+                self.discard = None;
+            } else if prompt.inner[1].clicked() {
+                self.discard = None;
+                match action {
+                    Discard::Close => self.close(c),
+                    Discard::Clear => {
+                        self.receipt = None;
+                        self.message.clear();
+                    }
+                }
+            }
+            return;
+        }
         let response = self.modal(ctx, page, |panel, ui| {
             if panel.receipt.is_some() {
                 ui.push_id("receipt", |ui| panel.receipt_ui(ui, c));
+                if page == Page::Download {
+                    return;
+                }
                 ui.separator();
             }
             match page {
@@ -120,8 +154,19 @@ impl Exchange {
                 Page::Clipboard => panel.clipboard_ui(ui, c),
             }
         });
+        if self.busy() && response.backdrop_response.clicked() {
+            return;
+        }
         if response.inner.clicked() || response.should_close() {
-            self.close(c);
+            if page == Page::Download && self.receipt.is_some() {
+                if let Some(worker) = &self.worker {
+                    worker.cancel_save();
+                } else {
+                    self.discard = Some(Discard::Close);
+                }
+            } else {
+                self.close(c);
+            }
         }
     }
 
@@ -195,33 +240,34 @@ impl Exchange {
 
     fn download_ui(&mut self, ui: &mut Ui, c: &SessionControl) {
         ui.label(t("单个文件最多 128 MiB。关闭面板将清除未保存的结果。"));
-        ui.add_enabled_ui(self.receipt.is_none(), |ui| {
-            if ui.button(t("读取 Finder 中选中的文件")).clicked() {
-                self.finder.clear();
-                if Self::finder_chord(c) {
-                    self.finder_due = Some(Instant::now() + Duration::from_millis(160));
-                    self.status("正在等待 Mac…");
-                    ui.ctx().request_repaint();
-                } else {
-                    self.status("操作失败。");
-                }
+        if ui.button(t("读取 Finder 中选中的文件")).clicked() {
+            self.finder.clear();
+            if Self::finder_chord(c) {
+                self.finder_due = Some(Instant::now() + Duration::from_millis(160));
+                self.status("正在等待 Mac…");
+                ui.ctx().request_repaint();
+            } else {
+                self.status("操作失败。");
             }
-            for path in &self.finder {
-                if ui.selectable_label(&self.path == path, path).clicked() {
-                    self.path = path.clone();
-                }
+        }
+        for path in &self.finder {
+            if ui.selectable_label(&self.path == path, path).clicked() {
+                self.path = path.clone();
             }
-            ui.label(t("Mac 文件（完整路径）"));
-            ui.add(
-                TextEdit::singleline(&mut self.path)
-                    .hint_text("/Users/name/Documents/example.pdf")
-                    .char_limit(2048)
-                    .desired_width(f32::INFINITY),
-            );
-            if ui.button(t("接收")).clicked() {
-                self.download(ui.ctx(), c);
-            }
-        });
+        }
+        ui.label(t("Mac 文件（完整路径）"));
+        ui.add(
+            TextEdit::singleline(&mut self.path)
+                .hint_text("/Users/name/Documents/example.pdf")
+                .char_limit(2048)
+                .desired_width(f32::INFINITY),
+        );
+        if ui
+            .add_enabled(!self.path.trim().is_empty(), Button::new(t("接收")))
+            .clicked()
+        {
+            self.download(ui.ctx(), c);
+        }
     }
 
     fn clipboard_ui(&mut self, ui: &mut Ui, c: &SessionControl) {
@@ -353,8 +399,12 @@ impl Exchange {
             discard = ui.button(t("清除接收结果")).clicked();
         });
         if discard {
-            self.receipt = None;
-            self.message.clear();
+            if r.kind == Type::File {
+                self.discard = Some(Discard::Clear);
+            } else {
+                self.receipt = None;
+                self.message.clear();
+            }
         } else if save {
             if let Some(path) = Owner(self.hwnd)
                 .dialog(label)
@@ -428,6 +478,10 @@ impl Progress {
 fn modal_exchange_keeps_cancel_visible_for_long_names_and_clipboard_actions() {
     let mut exchange = Exchange::new(0);
     let name = "长文件名_archive_".repeat(16);
+    theme::modal_tests::check([true, true], |ctx| {
+        let prompt = confirm_discard(ctx, &name);
+        (prompt.response.rect, prompt.inner)
+    });
     for page in [Page::Upload, Page::Download, Page::Clipboard] {
         exchange.reveal_feedback = true;
         exchange.progress = (page != Page::Clipboard)

@@ -221,7 +221,9 @@ impl Worker {
                     }
                 };
                 let outcome = perform();
-                let _ = tx.send(if live() {
+                // A cancellation that races the final rename cannot undo it.
+                // Let the owner report the save if the file is already there.
+                let _ = tx.send(if live() || matches!(outcome, Ok(Done::Saved)) {
                     outcome
                 } else {
                     Err(Failure::Cancelled)
@@ -236,6 +238,12 @@ impl Worker {
             revision,
             version,
         })
+    }
+
+    pub fn cancel_save(&self) {
+        if self.kind == Kind::Save {
+            self.live.store(false, Ordering::Release);
+        }
     }
 
     pub fn poll(&self) -> Option<Result<Done>> {

@@ -597,3 +597,6 @@ IP、主机名或 vnc:// 地址	IP address, hostname, or vnc:// address
 连接被拒绝。请检查端口和 Mac 的屏幕共享设置。	Connection refused. Check the port and Screen Sharing on your Mac.
 连接超时。请确认 Mac 已唤醒并且网络可用。	Connection timed out. Check that your Mac is awake and online.
 无法到达这台 Mac。请检查网络和连接地址。	Mac unreachable. Check your network and the address.
+放弃接收的文件？	Discard the received file?
+文件尚未保存到 Windows。放弃后需要重新接收。	This file hasn't been saved to Windows. If you discard it, you'll need to receive it again.
+放弃	Discard

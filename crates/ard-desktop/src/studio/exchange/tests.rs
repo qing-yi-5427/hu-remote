@@ -659,8 +659,34 @@ fn encrypted_loopback() {
     exchange.close(c);
     exchange.open(Page::Download, &profile);
     exchange.path = format!("/Users/fixture/Downloads/{final_name}");
+    let other = format!("/Users/fixture/Desktop/{final_name}");
+    exchange.finder = vec![exchange.path.clone(), other.clone()];
     exchange.download(&ctx, c);
     pump(&mut exchange);
+    // Escape asks before discarding. A second Escape keeps the receipt.
+    for expected in [true, false] {
+        for pressed in [false, true] {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(input, |ctx| exchange.panel(ctx, c));
+        }
+        assert_eq!(exchange.discard.is_some(), expected);
+    }
+    exchange.finish_work(c, Kind::Save, Err(Failure::Cancelled));
+    let conflict = tmp.path().join("replaced.dat");
+    let dest = files::Destination::selected(conflict.clone()).unwrap();
+    std::fs::write(&conflict, b"newer").unwrap();
+    let data = exchange.receipt.as_ref().unwrap().bytes.clone();
+    exchange.start_work(&ctx, c, Op::Save(dest, data));
+    pump(&mut exchange);
+    assert_eq!(std::fs::read(conflict).unwrap(), b"newer");
+    assert_eq!(exchange.finder.len(), 2);
     let r = exchange.receipt.as_ref().expect("downloaded file");
     assert_eq!(r.name, final_name);
     assert_eq!(r.bytes.len(), bytes.len());
@@ -677,6 +703,8 @@ fn encrypted_loopback() {
     pump(&mut exchange);
     assert!(std::fs::read(&saved).unwrap() == bytes);
     assert!(exchange.receipt.is_none());
+    assert_eq!(exchange.finder, [other]);
+    assert!(exchange.path.is_empty());
     assert!(
         exchange
             .images
