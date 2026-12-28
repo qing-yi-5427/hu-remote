@@ -182,6 +182,9 @@ class TreeSampler(Sampler):
                 "msedgewebview2.exe",
             },
             "nvdec": {"nvcuvid.dll"},
+            # In-process Microsoft H.264 decoder MFT. By itself this snapshot
+            # cannot distinguish a capability probe from active DXVA work.
+            "mf_h264": {"msmpeg2vdec.dll"},
             "native_aac": {"hu-avcodec-aac.dll"},
         }.items():
             if modules.intersection(names):

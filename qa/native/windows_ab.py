@@ -427,7 +427,9 @@ def main():
         ap.error("automatic or changed codecs require a native high-performance loopback")
     if args.initial_codec and not args.interactive:
         ap.error("--initial-codec requires a post-login choice")
-    if args.media_only_route and (args.host or args.build != "native" or args.mode != "h264"):
+    if args.media_only_route and (
+        args.host or args.account or args.build not in ("native", "package") or args.mode != "h264"
+    ):
         ap.error("media-only route checks the encrypted native H.264 loopback")
     if bool(args.account) != bool(args.host):
         ap.error("LAN sessions need both --account and --host")

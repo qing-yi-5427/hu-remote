@@ -5,6 +5,7 @@ from pathlib import Path
 
 import preview
 from preview_suite import review, validate_case
+from test_preview_decoders import evidence
 
 
 class PreviewSuiteTests(unittest.TestCase):
@@ -90,12 +91,23 @@ class PreviewSuiteTests(unittest.TestCase):
             "audioPackets": 800,
         }
 
-        def verify(name, packet=peer, **changes):
+        def verify(name, packet=peer, expect_paths=False, **changes):
             self.write("result.json", {**data, **changes})
             self.write("peer.json", {"sessions": [packet], "stripes": 4, "media_sha256": "test"})
-            return review(self.base, self.identity, name, (name,), 0, True)
+            return review(
+                self.base, self.identity, name, (name,), 0, True, expect_paths=expect_paths
+            )
 
         self.assertFalse(verify("avc-4k")["errors"])
+        rows, modules = evidence("avc-4k")
+        self.write("resources.json", rows)
+        valid = verify("avc-4k", expect_paths=True, runtime=modules)
+        self.assertFalse(valid["errors"] or valid["cases"][0]["errors"])
+        self.assertEqual(valid["cases"][0]["decoder"]["video_decode_active"], 12)
+        rows[6]["gpu_VideoDecode_pct"] = 0
+        self.write("resources.json", rows)
+        failed = verify("avc-4k", expect_paths=True, runtime=modules)
+        self.assertTrue(failed["cases"][0]["errors"])
         self.assertTrue(verify("avc-4k", dict(peer, acks=1919))["errors"])
         self.assertTrue(verify("avc-4k", driver_enabled=False)["errors"])
         self.assertTrue(verify("avc-4k", source="LAN")["errors"])

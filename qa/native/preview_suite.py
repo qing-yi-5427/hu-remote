@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 import preview
+import preview_decoders
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
@@ -69,7 +70,7 @@ def validate_case(record, *, hp=False, driver_off=False, expect_nvdec=False):
     }
 
 
-def review(root, identity, suite, expected, code, expect_nvdec):
+def review(root, identity, suite, expected, code, expect_nvdec, *, expect_paths=False):
     group = suite not in MEDIA
     data = json.loads((root / ("report.json" if group else "result.json")).read_bytes())
     problems = []
@@ -107,6 +108,11 @@ def review(root, identity, suite, expected, code, expect_nvdec):
         result = validate_case(
             dict(data, case=suite), hp=hp, driver_off=off, expect_nvdec=expect_nvdec
         )
+        if expect_paths and hp:
+            resources = json.loads((root / "resources.json").read_bytes())
+            decoder, issues = preview_decoders.assess(suite, resources, result["runtime"])
+            result["decoder"] = decoder
+            result["errors"].extend(issues)
         peer = json.loads((root / "peer.json").read_bytes())
         if len(peer["sessions"]) != 1:
             problems.append("unexpected peer count")
@@ -154,7 +160,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--delivery", required=True, type=Path)
     ap.add_argument("--output", required=True, type=Path)
-    ap.add_argument("--expect-nvdec", action="store_true", help="require a hardware module for HP")
+    ap.add_argument(
+        "--expect-nvdec",
+        action="store_true",
+        help="require NVDEC for every enabled HP case, including single-stripe AVC",
+    )
+    ap.add_argument(
+        "--expect-paths",
+        action="store_true",
+        help="check per-stream decoder modules and process VideoDecode engine activity",
+    )
     args = ap.parse_args()
     if sys.platform != "win32":
         ap.error("the private desktop requires Windows")
@@ -192,6 +207,7 @@ def main():
         "verified_after": False,
         "expected": sum(map(len, groups.values())),
         "expect_nvdec": args.expect_nvdec,
+        "expect_paths": args.expect_paths,
         "scope": "Loopback protocol, module snapshots and shutdown. No presentation trace.",
         "suites": [],
     }
@@ -214,11 +230,21 @@ def main():
             options.extend(["--seconds", "8", "--mode", mode, *opts])
             if mode in ("h264", "hevc"):
                 options.extend(["--separate-sampler", "--sender-reports"])
+        code = None
         try:
             code = invoke(script, options, env, output / f"{name}.log", 60 * len(expected) + 60)
-            report = review(subdir, identity, name, expected, code, args.expect_nvdec)
+            report = review(
+                subdir,
+                identity,
+                name,
+                expected,
+                code,
+                args.expect_nvdec,
+                expect_paths=args.expect_paths,
+            )
         except (KeyError, ValueError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
             report = {"suite": name, "cases": [], "errors": [type(exc).__name__]}
+        report["exit_code"] = code
         result["suites"].append(report)
         save()
         print(
@@ -231,7 +257,8 @@ def main():
 
     verify("after")
     result["verified_after"] = preview.identity(exe) == identity
-    rows = [c for s in result["suites"] for c in s["cases"]]
+    # Never credit a case whose parent failed identity or protocol checks.
+    rows = [c for s in result["suites"] if not s["errors"] for c in s["cases"]]
     result["passed"] = sum(not row["errors"] for row in rows)
     result["ok"] = (
         result["verified_after"]
