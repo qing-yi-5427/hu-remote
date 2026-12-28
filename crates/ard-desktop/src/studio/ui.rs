@@ -259,12 +259,14 @@ impl Studio {
         {
             *action = Some(Action::Mini);
         }
-        if self.session_profile.as_ref().is_some_and(|p| !p.read_only) {
+        if !v.profile.read_only {
             v.keys_menu(ui, action, if wide { t("按键") } else { "" });
             v.clipboard_menu(ui, &ctx, if wide { t("剪贴板") } else { "" });
         }
         theme::command_menu(ui, Glyph::More, t("工具"), |ui| {
             ui.set_min_width(232.);
+            self.controls.menu(ui, v);
+            ui.separator();
             if ui.button(t("适应窗口 / 原始像素")).clicked() {
                 v.toggle_actual();
                 ui.close();
@@ -532,10 +534,13 @@ impl Studio {
                 self.licenses = None;
             }
         } else if let Some(viewer) = &mut self.viewer {
-            let blocked = overlays
-                .iter()
-                .any(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))));
+            let blocked = self.controls.blocking()
+                || overlays
+                    .iter()
+                    .any(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))));
             let pressed = viewer.ui(ctx, self.mode, blocked);
+            self.input_dialogs(ctx);
+            let viewer = self.viewer.as_mut().unwrap();
             if let Some(p) = &viewer.player {
                 media::composite(ctx, p, viewer.video_position.take(), &overlays);
             }
@@ -551,6 +556,7 @@ impl Studio {
             }
             Some(Action::Fullscreen) => self.fullscreen(ctx),
             Some(Action::Mini) => self.mini(ctx),
+            Some(Action::Unlock) => self.controls.password(),
             _ => (),
         }
     }

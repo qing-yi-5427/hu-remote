@@ -1216,21 +1216,11 @@ impl App {
         if let Some(viewer) = &mut self.viewer {
             viewer.prepare_dialog();
         }
-        let dialog = egui::Modal::new(egui::Id::new("verified-type")).show(ctx, |ui| {
-            ui.set_width(350.0);
-            theme::heading(ui, t("在 Mac 上输入密码"), 20.0);
-            theme::hint(ui, t("先在 Mac 画面中选中密码输入框。通过 Windows Hello 后，互会把本次连接使用的 Mac 账户密码输入到当前焦点位置。"));
-            ui.add_space(10.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let confirm = theme::button(ui, t("验证并输入"), true).clicked();
-                let cancel = theme::button(ui, t("取消"), false).clicked();
-                (confirm, cancel)
-            }).inner
-        });
-        if dialog.inner.0 {
+        let (confirm, close) = crate::viewer::confirm_password(ctx);
+        if confirm {
             self.verify(ctx, Verification::TypePassword);
         }
-        if dialog.inner.0 || dialog.inner.1 || dialog.should_close() {
+        if confirm || close {
             self.confirm_type = false;
         }
     }

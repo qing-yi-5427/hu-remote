@@ -15,6 +15,22 @@ use crate::profiles::Profile;
 use crate::theme::{self, Glyph};
 use ard_links::appearance::Appearance;
 
+pub(crate) fn confirm_password(ctx: &egui::Context) -> (bool, bool) {
+    use egui::{Align, Layout};
+    let dialog = egui::Modal::new(egui::Id::new("verified-type")).show(ctx, |ui| {
+            ui.set_width(350.0);
+            theme::heading(ui, t("在 Mac 上输入密码"), 20.0);
+            theme::hint(ui, t("先在 Mac 画面中选中密码输入框。通过 Windows Hello 后，互会把本次连接使用的 Mac 账户密码输入到当前焦点位置。"));
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let confirm = theme::button(ui, t("验证并输入"), true).clicked();
+                let cancel = theme::button(ui, t("取消"), false).clicked();
+                (confirm, cancel)
+            }).inner
+        });
+    (dialog.inner.0, dialog.inner.1 || dialog.should_close())
+}
+
 pub enum Action {
     Return,
     Fullscreen,
@@ -32,7 +48,8 @@ pub struct Viewer {
     pub(crate) studio: bool,
     pub(crate) video_position: Option<macdesk_studio::native_video::Position>,
     info: DesktopInfo,
-    profile: Profile,
+    pub(crate) profile: Profile,
+    pub(crate) password_enabled: bool,
     label: String,
     texture: Option<DesktopTexture>,
     cursor: Option<CursorImage>,
@@ -119,6 +136,7 @@ impl Viewer {
             video_position: None,
             clipboard: Clipboard::new(hwnd)
                 .directions(profile.clipboard_to_mac, profile.clipboard_to_windows),
+            password_enabled: profile.auth == crate::profiles::Auth::Mac,
             profile,
             label,
             texture: None,
@@ -762,7 +780,7 @@ impl Viewer {
                 self.text_entry = true;
                 ui.close();
             }
-            if self.profile.auth == crate::profiles::Auth::Mac
+            if self.password_enabled
                 && ui
                     .add_enabled(self.can_type(), egui::Button::new(t("输入 Mac 密码…")))
                     .clicked()
@@ -770,7 +788,27 @@ impl Viewer {
                 *action = Some(Action::Unlock);
                 ui.close();
             }
-            ui.separator();
+            if let Some(pref) = self.input.studio() {
+                let labels = pref.shortcuts.clone();
+                if ui.button(t("切换输入源")).clicked() {
+                    self.input.switch_input_source(&self.control);
+                    ui.close();
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(320.)
+                    .show(ui, |ui| {
+                        for label in labels {
+                            if ui.button(&label).clicked() {
+                                if !self.input.shortcut(&self.control, &label) {
+                                    self.notice(ui.ctx(), t("无法发送快捷键。"));
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+                ui.separator();
+            }
             for (label, modifiers, symbol) in [
                 (t("⌘ + 空格    Spotlight"), &[input::COMMAND][..], 0x20),
                 (t("⌘ + Tab    切换应用"), &[input::COMMAND][..], 0xff09),

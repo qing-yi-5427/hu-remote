@@ -1,6 +1,7 @@
 //! Native implementation of the independent Studio process. The parent keeps
 //! owning saved credentials and cancel/ack handling, exactly as in the launcher.
 mod config;
+mod controls;
 pub(crate) mod media;
 #[cfg(feature = "qa")]
 mod qa;
@@ -41,6 +42,7 @@ struct Studio {
     #[cfg(feature = "qa")]
     qa: Option<qa::Probe>,
     config: Config,
+    controls: controls::Controls,
     hwnd: isize,
     icon: egui::TextureHandle,
     task: Option<Task>,
@@ -211,6 +213,7 @@ impl Studio {
             #[cfg(feature = "qa")]
             qa,
             config,
+            controls: controls::Controls::default(),
             hwnd,
             icon: ctx.load_texture(
                 "Hu Studio",
@@ -311,6 +314,8 @@ impl Studio {
     }
 
     fn detach(&mut self) {
+        self.controls = controls::Controls::default();
+        self.minimized = false;
         self.awake.take();
         self.awake_status = None;
         self.keep_active = false;
@@ -421,6 +426,13 @@ impl Studio {
                         self.hwnd,
                     );
                     viewer.studio = true;
+                    self.controls.start(
+                        self.config.login,
+                        viewer.profile.read_only,
+                        !self.config.password.is_empty(),
+                    );
+                    viewer.password_enabled =
+                        self.config.login == Login::Account && !self.config.password.is_empty();
                     viewer
                         .input
                         .set_studio(crate::input::StudioControls::load());
@@ -465,6 +477,12 @@ impl Studio {
         let Some(viewer) = &self.viewer else { return };
         let c = &viewer.control;
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if self.controls.expired(ctx, minimized, viewer) {
+            self.detach();
+            self.message = t("会话已在后台自动断开。").into();
+            self.config.signal("MANUAL");
+            return;
+        }
         if minimized != self.minimized {
             self.minimized = minimized;
             let _ = c.video_visible(!minimized);
