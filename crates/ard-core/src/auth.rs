@@ -95,7 +95,7 @@ fn ard_rsa(
     username: &str,
     password: &str,
     identity: Option<&crate::identity::HostIdentity>,
-) -> io::Result<Zeroizing<[u8; 16]>> {
+) -> Result<Zeroizing<[u8; 16]>, Error> {
     writer.write_all(&[33, 0, 0, 0, 10, 1, 0, b'R', b'S', b'A', b'1', 0, 0, 0, 0])?;
     let len = reader.u32()? as usize;
     let reply = reader.read_bytes(len, 8192)?;
@@ -104,17 +104,19 @@ fn ard_rsa(
     let _response = header.u16()?;
     let key_len = header.u16()? as usize;
     if key_len > header.len() {
-        return Err(invalid("Mac RSA 登录应答无效。"));
+        return Err(invalid("Mac RSA 登录应答无效。").into());
     }
     let der = &header[..key_len];
     let server = RsaPublicKey::from_pkcs1_der(der)
         .or_else(|_| RsaPublicKey::from_public_key_der(der))
-        .map_err(|_| invalid("Mac RSA 登录密钥无效。"))?;
+        .map_err(|_| Error::Authentication(crate::identity::INVALID))?;
     if !(1024..=4096).contains(&server.n().bits()) {
-        return Err(invalid("Mac RSA 登录密钥长度不受支持。"));
+        return Err(Error::Authentication(crate::identity::INVALID));
     }
     if let Some(identity) = identity {
-        identity.verify(&server)?;
+        // Trust errors are terminal for this login on both platforms. Keep
+        // them distinct from transport failures without parsing UI text.
+        identity.verify(&server).map_err(Error::Authentication)?;
     }
     let mut key = Zeroizing::new([0; 16]);
     rng(&mut *key)?;
@@ -132,10 +134,54 @@ fn ard_rsa(
     writer.write_all(&blob)?;
     let size = reader.u32()? as usize;
     if size > 8192 {
-        return Err(invalid("Mac RSA 登录应答无效。"));
+        return Err(invalid("Mac RSA 登录应答无效。").into());
     }
     reader.skip(size)?;
     Ok(key)
+}
+
+#[test]
+fn changed_or_unavailable_login_identity_stops_before_credentials() {
+    use crate::identity::{CHANGED, HostIdentity, UNAVAILABLE};
+    use rsa::pkcs1::EncodeRsaPublicKey;
+    let dir = tempfile::tempdir().unwrap();
+    let identity = HostIdentity::at(dir.path(), "fixture.invalid", 5900);
+    let make = |n| {
+        RsaPublicKey::new(
+            (rsa::BigUint::from(1u32) << 1023) + rsa::BigUint::from(n),
+            65537u32.into(),
+        )
+        .unwrap()
+    };
+    let first = make(3u32);
+    identity.verify(&first).unwrap();
+    let changed = make(5u32).to_pkcs1_der().unwrap();
+    let der = changed.as_bytes();
+    let mut response = Vec::new();
+    response.extend_from_slice(&((6 + der.len()) as u32).to_be_bytes());
+    response.extend_from_slice(&[1, 0, 0, 0]);
+    response.extend_from_slice(&(der.len() as u16).to_be_bytes());
+    response.extend_from_slice(der);
+
+    let blocked = dir.path().join("not-a-directory");
+    std::fs::write(&blocked, b"").unwrap();
+    let inaccessible = HostIdentity::at(&blocked, "fixture.invalid", 5900);
+    for (pin, expected) in [(&identity, CHANGED), (&inaccessible, UNAVAILABLE)] {
+        let mut sent = Vec::new();
+        let result = ard_rsa(
+            &mut response.as_slice(),
+            &mut sent,
+            "fixture",
+            "demo",
+            Some(pin),
+        );
+        assert!(matches!(result, Err(Error::Authentication(reason)) if reason == expected));
+        assert_eq!(
+            &sent,
+            &[33, 0, 0, 0, 10, 1, 0, b'R', b'S', b'A', b'1', 0, 0, 0, 0]
+        );
+    }
+    identity.verify(&first).unwrap();
 }
 
 fn vnc(reader: &mut impl Read, writer: &mut impl Write, password: &str) -> io::Result<()> {
