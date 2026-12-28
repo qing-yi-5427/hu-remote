@@ -318,6 +318,10 @@ impl GpuDecoder {
 
 #[cfg(test)]
 impl GpuDecoder {
+    pub(crate) fn present_count(&self) -> u32 {
+        self.decoder.flow.gpu.as_ref().unwrap().present_count()
+    }
+
     pub(crate) fn check_display_switch(&mut self) {
         let flow = &mut self.decoder.flow;
         flow.gpu

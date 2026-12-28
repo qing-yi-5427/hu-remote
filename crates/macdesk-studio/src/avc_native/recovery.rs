@@ -29,6 +29,13 @@ impl TestDecoder {
         ))
     }
 
+    fn present_count(&self) -> u32 {
+        match self {
+            Self::Direct(decoder) => decoder.flow.target.present_count(),
+            Self::Nvidia(decoder) => decoder.present_count(),
+        }
+    }
+
     pub(super) fn pixels(&self, token: i64) -> Vec<u8> {
         match self {
             Self::Direct(decoder) => decoder.flow.target.staged_pixels(token),
@@ -61,6 +68,9 @@ pub(super) fn verify(
     let mut stale: Option<Layer> = None;
     let mut base = 0;
     let mut checked = 0;
+    let mut handoffs = 0;
+    let mut reattached = 0;
+    let mut counts = [0; 3];
     let mut longest = Duration::ZERO;
     // Exercise one live handoff in addition to all requested disconnects.
     let mut retained: Option<crate::hevc::gpu::Still> = None;
@@ -141,6 +151,7 @@ pub(super) fn verify(
                 // A superseded still can neither cover nor detach its successor.
                 assert!(!previous.place(Some(&Position::full(800, 450))).unwrap());
                 drop(previous);
+                handoffs += 1;
             }
             assert!(surface.window.has_attached_video());
             if !replacing && attempt == 1 {
@@ -149,12 +160,35 @@ pub(super) fn verify(
                 let position = Position::full(960, 540);
                 let mut covered = Position::full(960, 540);
                 covered.exclusions.push(covered.clip);
+                counts[0] = d.present_count();
+                assert!(counts[0] > 0);
+                let mut partial = position.clone();
+                partial.exclusions.push([10, 10, 160, 90]);
                 for hidden in [None, Some(&covered)] {
+                    let current = counts[reattached];
+                    // Moving a panel, removing a panel or an identical
+                    // placement does not detach the visible swap chain.
+                    for layout in [&partial, &position, &position] {
+                        assert!(call!(d, place(Some(layout))).unwrap());
+                        assert!(surface.window.has_attached_video());
+                        assert_eq!(d.present_count(), current, "reclip submitted a new picture");
+                    }
                     assert!(!call!(d, place(hidden)).unwrap());
+                    assert!(!call!(d, place(hidden)).unwrap());
+                    assert_eq!(d.present_count(), current, "hidden picture was submitted");
                     assert!(!surface.window.has_attached_video());
                     assert!(call!(d, freeze()).unwrap().is_none());
                     assert!(call!(d, place(Some(&position))).unwrap());
                     assert!(surface.window.has_attached_video());
+                    reattached += 1;
+                    counts[reattached] = d.present_count();
+                    assert_eq!(
+                        counts[reattached],
+                        current + 1,
+                        "a newly attached target must replay the last complete frame exactly once"
+                    );
+                    assert!(call!(d, place(Some(&position))).unwrap());
+                    assert_eq!(d.present_count(), counts[reattached]);
                 }
             }
         }
@@ -194,7 +228,8 @@ pub(super) fn verify(
         stale = Some(layer);
     }
     assert_eq!(checked, 2 * (repetitions + 1) * u64::from(stripes));
+    assert_eq!((handoffs, reattached), (1, 2));
     eprintln!(
-        "recovery cycles={repetitions} handoff=1 checked={checked} longest_drop={longest:?} static_reattach=2"
+        "recovery cycles={repetitions} handoff={handoffs} checked={checked} longest_drop={longest:?} static_reattach={reattached} present_counts={counts:?}"
     );
 }

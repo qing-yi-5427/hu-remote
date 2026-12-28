@@ -3,6 +3,11 @@
 use super::*;
 
 impl Presenter {
+    pub(crate) fn present_count(&self) -> u32 {
+        // SAFETY: the private desktop test still owns this live swap chain.
+        unsafe { self.chain.GetLastPresentCount() }.unwrap()
+    }
+
     /// Explicit QA readback of one staged layer. Production presentation
     /// keeps the complete frame on the GPU, reading only optional cursor luma.
     pub(crate) fn staged_pixels(&self, token: i64) -> Vec<u8> {
@@ -71,6 +76,10 @@ impl Presenter {
 }
 
 impl NativePresenter {
+    pub(crate) fn present_count(&self) -> u32 {
+        self.target.present_count()
+    }
+
     pub(crate) fn check_display_switch(&mut self) {
         self.target.check_display_switch(&mut self.perf);
     }
