@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "android" / "tests"))
 from hp_fixture import HighPerformance, Link, stream_units
-from mac_fixture import SIZE, Session, check, client_message
+from mac_fixture import SIZE, Session, check
 
 HD = (1920, 1080)
 UHD = (3840, 2160)
@@ -339,12 +339,11 @@ class Hp(Capture, HighPerformance):
             # clear setup. The native client also protects that request.
             check(self.stats.get("control") == 0, "did not start as observer")
             if self.native:
-                check(not self.stats.get("virtualRequest"), "early virtual request")
+                # Session.login already consumed and validated message 29.
                 check(
-                    client_message(self.read)[0] == 29,
+                    self.stats.get("encryptedVirtual") == 1,
                     "missing encrypted virtual request",
                 )
-                self.stats.update(virtualRequest=True, virtual=True)
             else:
                 check(self.stats.get("virtualRequest"), "missing virtual request")
 
