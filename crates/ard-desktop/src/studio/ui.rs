@@ -202,7 +202,8 @@ impl Studio {
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
             }
             if let Some(saved) = self.full.take() {
-                self.placement.exit_fullscreen(ctx, self.hwnd, saved, MIN);
+                self.placement
+                    .exit_fullscreen(ctx, self.hwnd, saved, self.minimum(ctx));
             }
         }
         self.placement.changed(ctx);
@@ -224,8 +225,9 @@ impl Studio {
             restore.place_mini(ctx, self.hwnd, vec2(550., 367.), false);
             self.mini = Some(restore);
         } else if let Some(restore) = self.mini.take() {
-            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MIN));
-            self.placement.restore(ctx, self.hwnd, &restore, MIN);
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(self.minimum(ctx)));
+            self.placement
+                .restore(ctx, self.hwnd, &restore, self.minimum(ctx));
         }
         self.placement.changed(ctx);
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.mode.mini {

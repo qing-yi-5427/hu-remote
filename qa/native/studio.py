@@ -27,6 +27,7 @@ def main():
         choices=("auto", "logical", "physical", "retina", "fixed-window", "4k"),
     )
     parser.add_argument("--language", default="zh-CN", choices=("zh-CN", "en"))
+    parser.add_argument("--content", type=int, nargs=2, default=[2560, 1440])
     parser.add_argument("--no-nvdec", action="store_true")
     parser.add_argument("--exe", type=Path, default=ROOT / "target/release/hu-remote.exe")
     args = parser.parse_args()
@@ -49,6 +50,10 @@ def main():
         "--density",
         args.density,
     ]
+    if args.density == "fixed-window":
+        argv.extend(
+            ["--content-width", str(args.content[0]), "--content-height", str(args.content[1])]
+        )
     if args.no_nvdec:
         argv.extend(["--native-gpu", "0"])
     with tempfile.TemporaryDirectory(prefix="hu-window-") as temp:
@@ -96,6 +101,8 @@ def main():
     samples = data.get("samples") or [{}]
     last = samples[-1]
     errors = []
+    if args.density == "fixed-window" and data.get("content_px") != args.content:
+        errors.append(f"physical client frame mismatch {data.get('content_px')}")
     if code or not data:
         errors.append("child failed or no QA telemetry")
     if form:

@@ -632,6 +632,9 @@ impl App {
             command.args(["--clipboard-to-windows", "0"]);
         }
         command.args(["--modifier-layout", self.profile.modifier_layout().as_str()]);
+        if self.profile.reverse_scroll {
+            command.args(["--reverse-scroll", "1"]);
+        }
         if !self.profile.reconnect {
             command.arg("--reconnect").arg("0");
         }

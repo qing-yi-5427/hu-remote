@@ -120,7 +120,9 @@ impl Probe {
             }
         }
         if done {
+            let physical = (app.content(ctx) * ctx.pixels_per_point()).round();
             let result = json!({"ui_capture":self.captured,"elapsed_ms":elapsed.as_millis(),
+                "content_px":[physical.x as u32,physical.y as u32],"ppp":ctx.pixels_per_point(),
                 "connected_ms":self.connected.map(|t|t.as_millis()),"first_ready_ms":self.first.map(|t|t.as_millis()),
                 "ended":app.viewer.is_none(),"retries":app.failures,
                 "samples":self.samples});

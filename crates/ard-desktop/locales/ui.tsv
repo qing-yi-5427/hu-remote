@@ -336,3 +336,148 @@ SSH 标准虚拟会话	Standard session over SSH
 次更新	updates
 次合并	coalesced
 平均解码 / 快照	Avg. decode / snapshot
+Mac 剪贴板中没有支持的图片。	No supported image on the Mac clipboard.
+Mac 文件传输消息格式无效。	The Mac sent an invalid file transfer message.
+Mac 文件（完整路径）	Mac file (full path)
+Mac 未返回剪贴板内容。	The Mac did not return the clipboard contents.
+Mac 目标文件夹（完整路径）	Mac destination folder (full path)
+Windows 剪贴板中没有 PNG 或 JPEG 图片。	The Windows clipboard contains no PNG or JPEG.
+Windows 剪贴板暂无可发送的文本。	Windows clipboard text is unavailable.
+Windows 图片剪贴板不可用	The Windows image clipboard is unavailable
+Windows 文件	Windows file
+三指上滑	Three-finger swipe up
+三指下滑	Three-finger swipe down
+三指右滑	Three-finger swipe right
+三指左滑	Three-finger swipe left
+三指轻点	Three-finger tap
+下载	Downloads
+专用虚拟屏幕	Dedicated virtual screen
+丢弃	Discarded
+主显示器	Main
+互	互
+互 · 高级共享	互 · Advanced Sharing
+从 Mac 接收文件	Receive a file from Mac
+从不	Never
+会话	Session
+会话已在后台自动断开。	Disconnected after the background timeout.
+会话已改变，未输入密码。	The session changed. The password was not entered.
+会话设置	Session settings
+会话诊断	Session diagnostics
+保存失败，请重新选择位置。	Could not save the file. Choose another location.
+保持 Mac 唤醒	Keep Mac awake
+共享 Mac 当前屏幕	Share the current Mac screen
+关闭窗口	Close window
+分区	stripes
+分钟	min
+切换全屏 (F11)	Toggle full screen (F11)
+切换输入源	Switch input source
+剪贴板已更新或会话不再处于前台，已取消操作。	Cancelled because the clipboard changed or the session lost focus.
+单个文件最多 128 MiB。	The maximum file size is 128 MiB.
+单个文件最多 128 MiB。关闭面板将清除未保存的结果。	One file up to 128 MiB. Closing this panel discards unsaved results.
+参数无效	Invalid argument
+参数缺少值	A launch argument is missing its value.
+反向滚动	Reverse scrolling
+发送	Send
+发送 Windows 剪贴板图片	Send Windows clipboard image
+发送 Windows 文本	Send Windows text
+发送到 Mac	Send to Mac
+发送文件	Send file
+发送文件到 Mac	Send a file to Mac
+另存到 Windows…	Save to Windows…
+另存图片…	Save image…
+另存文本…	Save text…
+可多选并依次发送，每个文件最多 128 MiB。	Select one or more files. Each file can be up to 128 MiB.
+后台自动断开	Disconnect automatically in the background
+向对方显示的姓名	Name to display on the Mac
+固定窗口尺寸	Custom picture size
+图片剪贴板	Image clipboard
+图片和文本剪贴板	Images and text
+图片太大，不能复制；可另存原图。	Image too large to copy; save the original instead.
+图片超过 8 MiB。	The image exceeds 8 MiB.
+复制到 Windows	Copy to Windows
+将 Caps Lock 直接发送到 Mac	Send Caps Lock directly to the Mac
+工具	Tools
+已保存到 Mac：	Saved on Mac: 
+已保存到 Windows。	Saved to Windows.
+已发送 Windows 剪贴板文本。	Sent Windows clipboard text.
+已发送到 Mac 剪贴板。	Sent to the Mac clipboard.
+已取消保存，仍可重新选择位置。	Save cancelled. You can choose another location.
+已启用	On
+已填入所选路径，请点击接收。	Path filled in. Select Receive to continue.
+已复制到 Windows 剪贴板。	Copied to the Windows clipboard.
+已接收。请选择保存位置。	Received. Choose where to save it.
+已接收图片。	Image received.
+已接收至 Windows。	Received into Windows.
+已读取到面板。	Loaded into the panel.
+当前窗口无法锁定鼠标。	This window could not capture the mouse.
+快捷菜单 · 每行一个，按显示顺序	Quick menu · One shortcut per line, in display order
+恢复默认	Restore defaults
+所有显示器	All Displays
+拒绝	Rejected
+按 Esc 解除锁定	Press Esc to release the pointer
+接收	Receive
+接收文件	Receive file
+接收至 Windows	Receive to Windows
+提交	Submitted
+操作失败。	The operation failed.
+文件已更改，请重新选择。	The file changed. Select it again.
+文本剪贴板	Text clipboard
+文稿	Documents
+断开连接	Disconnect
+无法保存输入设置。	Could not save input settings.
+无法写入 Windows 剪贴板。	Could not write to the Windows clipboard.
+无法发送快捷键。	Could not send the shortcut.
+无法启动文件传输任务。	Could not start the transfer.
+无法打开屏幕键盘。	Could not open the on-screen keyboard.
+无法读取所选文件。	Could not read the selected file.
+无法读取账户信息	Could not read the account information.
+显示与音频设置	Display and audio settings
+显示器	Displays
+最大化或还原	Maximize or restore
+未能保持 Mac 唤醒	Could not keep the Mac awake
+未能同步本地图片，已取消粘贴。	Paste cancelled because the local image could not be synchronized.
+本地光标	Local cursor
+桌面	Desktop
+欠载	Underruns
+正在保存到 Windows…	Saving to Windows…
+正在等待 Mac…	Waiting for the Mac…
+正在读取 Windows 剪贴板…	Reading the Windows clipboard…
+正在读取 Windows 文件…	Reading Windows file…
+正在重新连接…	Reconnecting…
+没有收到 Finder 的文件路径。请先在 Mac 的 Finder 中选中文件。	No paths were received. Select files in Finder on the Mac first.
+清除接收结果	Discard received file
+等待 Mac 确认…	Waiting for the Mac…
+置顶小窗	Always-on-top mini window
+虚拟屏尺寸	Virtual screen size
+虚拟屏幕尺寸无效。	Invalid virtual display size.
+解码	Decoded
+触控板模式（关闭即直接触控）	Trackpad mode (off for direct touch)
+该文件名无法安全地在 Windows 和 Mac 之间传输。	This file name cannot be safely transferred between Windows and Mac.
+请从互的连接页面打开高级共享。	Open Advanced Sharing from the 互 connection page.
+请先选择一个文件。	Choose a file first.
+请对方允许控制	Ask to control
+请对方允许观看	Ask to observe
+请等当前操作完成。	Wait for the current operation to finish.
+请输入 1 至 63 字节的姓名	Enter a name of 1 to 63 bytes.
+请输入 640 × 480 至 16384 × 16384 像素的内容区尺寸。	Enter a content size from 640 × 480 to 16384 × 16384 pixels.
+请输入有效的 Mac 绝对路径。	Enter a valid absolute path on the Mac.
+请输入有效的组合键，例如 Cmd+Shift+4。三指动作也可使用 Keyboard。	Enter a valid shortcut such as Cmd+Shift+4. For three-finger gestures, Keyboard is also supported.
+请选择普通文件。	Select a regular file.
+读取 Finder 中选中的文件	Read files selected in Finder
+读取 Mac 剪贴板图片	Get Mac clipboard image
+读取到面板	Read into panel
+账户信息过长	The account information is too long.
+跳过	Skipped
+输入与后台	Input and background
+输入要发送的文字	Text to send
+适应窗口 / 原始像素	Fit window / actual pixels
+选择 Windows 文件…	Choose Windows files…
+选择图片发送	Send a chosen image
+选择要接收的路径，再点击接收。	Choose a path, then click Receive.
+遥控器方向键移动指针，长按确认键右击	Use remote arrow keys to move the pointer and hold OK to right-click
+锁定鼠标	Capture mouse
+静音	Mute
+音量	Volume
+音频流	Audio stream
+验证已取消。	Verification cancelled.
+高性能虚拟屏幕与声音	High Performance virtual screen with sound

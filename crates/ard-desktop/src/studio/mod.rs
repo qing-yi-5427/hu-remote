@@ -3,6 +3,7 @@
 mod config;
 mod controls;
 pub(crate) mod exchange;
+mod layout;
 pub(crate) mod media;
 #[cfg(feature = "qa")]
 mod qa;
@@ -21,7 +22,7 @@ use ard_core::{
     AdvancedOptions, Event, RemoteDisplay, StudioEvent,
     hp_control::{DisplayRequest, State},
 };
-use ard_links::{appearance, window_size::MachineKey};
+use ard_links::appearance;
 use config::{Config, Login};
 use eframe::egui::{self, Vec2, ViewportCommand, vec2};
 use macdesk_studio::{
@@ -59,6 +60,7 @@ struct Studio {
     last_disconnect: Option<Instant>,
     mode: Mode,
     placement: window::Placement,
+    layout: layout::Layout,
     mini: Option<window::Snapshot>,
     full: Option<window::Snapshot>,
     last_request: Option<DisplayRequest>,
@@ -100,12 +102,13 @@ pub fn run(args: impl Iterator<Item = String>) -> eframe::Result {
         i18n::apply(language);
     }
     let icon = std::sync::Arc::new(theme::icon());
+    let (initial, minimum) = config.window_sizes();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("PerchDesk")
             .with_decorations(false)
-            .with_inner_size(vec2(1120., 746.))
-            .with_min_inner_size(MIN)
+            .with_inner_size(initial)
+            .with_min_inner_size(minimum)
             .with_drag_and_drop(true)
             .with_icon(icon.clone()),
         centered: true,
@@ -179,23 +182,7 @@ impl Studio {
         theme::set_taskbar_icon(hwnd);
         window::set_resize_border(hwnd, true);
         let mut placement = window::Placement::default();
-        let machine = config
-            .profile
-            .port
-            .parse()
-            .ok()
-            .and_then(|port| MachineKey::new(&config.profile.host, port));
-        let fixed = config.is_virtual()
-            && config.profile.virtual_resolution == VirtualResolution::FixedWindow;
-        placement.enter_original(
-            if fixed {
-                machine.map(|m| m.fixed())
-            } else {
-                machine
-            },
-            hwnd,
-            MIN,
-        );
+        let layout = layout::Layout::enter(&config, &mut placement, hwnd);
         let probe = if config.direct_gpu
             && !config.profile.ssh
             && config.profile.video_codec == profiles::VideoCodec::Auto
@@ -238,6 +225,7 @@ impl Studio {
             last_disconnect: None,
             mode: Mode::default(),
             placement,
+            layout,
             mini: None,
             full: None,
             last_request: None,
@@ -609,8 +597,7 @@ impl eframe::App for Studio {
                 self.config.signal("MANUAL");
             }
         }
-        self.placement
-            .observe(ctx, self.hwnd, self.mode.mini || self.mode.fullscreen, MIN);
+        self.layout_window(ctx);
         self.poll(ctx);
         self.resize(ctx);
         self.ui(ctx);

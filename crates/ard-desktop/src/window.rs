@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 use ard_links::window_size::{
-    Display, Geometry, MachineKey, Placement as SavedPlacement, WindowMemory, WindowSize,
+    Display, FixedWindowSize, Geometry, MachineKey, Placement as SavedPlacement, WindowMemory,
+    WindowSize,
 };
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand, pos2, vec2};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -276,6 +277,7 @@ pub struct Placement {
 
 struct Remembered {
     memory: WindowMemory,
+    fixed_caption: Option<f64>,
     preferred: Option<Geometry>,
     last: Option<(Option<NormalBounds>, bool)>,
 }
@@ -290,6 +292,7 @@ impl Remembered {
         let preferred = memory.restore_geometry(hwnd, minimum);
         Self {
             memory,
+            fixed_caption: None,
             preferred,
             last: None,
         }
@@ -299,7 +302,7 @@ impl Remembered {
     // once before temporarily replacing this window or leaving the session.
     fn capture_normal(&mut self, hwnd: isize) {
         if self.preferred.is_none() {
-            self.memory.observe(hwnd);
+            self.memory.observe_with_caption(hwnd, self.fixed_caption);
         }
     }
 
@@ -307,7 +310,7 @@ impl Remembered {
         // Drawing a remote frame does not normally change the window.
         if self.last != Some((bounds, max)) && (bounds.is_some() || max) {
             self.last = Some((bounds, max));
-            self.memory.observe(hwnd);
+            self.memory.observe_with_caption(hwnd, self.fixed_caption);
         }
     }
 }
@@ -343,7 +346,9 @@ impl Placement {
             && let Some(viewer) = &mut self.remembered
             && viewer.preferred.is_none()
         {
-            viewer.memory.observe(hwnd);
+            viewer
+                .memory
+                .observe_with_caption(hwnd, viewer.fixed_caption);
             viewer.memory.current().cloned()
         } else {
             SavedPlacement::capture(hwnd)
@@ -374,6 +379,44 @@ impl Placement {
 
     pub fn enter_original(&mut self, machine: Option<MachineKey>, hwnd: isize, min: Vec2) {
         self.remembered = machine.map(|machine| Remembered::new(machine, hwnd, min));
+    }
+
+    /// A custom Studio frame has a separate saved location. The content
+    /// size is always the requested physical extent, even if it is smaller
+    /// than the ordinary logical minimum at the current scale.
+    pub(crate) fn enter_studio(
+        &mut self,
+        machine: Option<MachineKey>,
+        hwnd: isize,
+        min: Vec2,
+        fixed: Option<FixedWindowSize>,
+        caption_dip: f32,
+    ) {
+        let Some(size) = fixed else {
+            self.enter_original(machine, hwnd, min);
+            return;
+        };
+        let memory = WindowMemory::new(machine.as_ref().map(MachineKey::fixed));
+        let normal = machine.as_ref().and_then(MachineKey::load);
+        let last = memory.current().or(normal.as_ref());
+        let display = Display::target(last, hwnd);
+        let margin = (f64::from(caption_dip) * display.scale()).round() as u32;
+        let minimum = WindowSize {
+            width: min.x.ceil() as u32,
+            height: min.y.ceil() as u32,
+        };
+        let target = display.geometry(
+            last,
+            minimum,
+            minimum,
+            Some([size.width, size.height + margin]),
+        );
+        self.remembered = Some(Remembered {
+            memory,
+            fixed_caption: Some(f64::from(caption_dip)),
+            preferred: Some(target),
+            last: None,
+        });
     }
 
     pub fn leave_original(&mut self, hwnd: isize, special: bool) {
@@ -535,8 +578,12 @@ impl Placement {
             .filter(|_| !snapshot.mini)
             .and_then(|viewer| {
                 viewer.last = None;
-                viewer.preferred.take()?;
-                viewer.memory.restore_geometry(hwnd, minimum)
+                let preferred = viewer.preferred.take()?;
+                if viewer.fixed_caption.is_some() {
+                    Some(preferred)
+                } else {
+                    viewer.memory.restore_geometry(hwnd, minimum)
+                }
             });
         if let Some(geometry) = preferred {
             self.apply_geometry(ctx, hwnd, geometry, min);
@@ -547,9 +594,18 @@ impl Placement {
                 self.changed(ctx);
                 return;
             }
-            let geometry = saved
-                .restore_exact(hwnd)
-                .unwrap_or_else(|| saved.restore(hwnd, minimum));
+            let geometry = if let Some(caption) = self
+                .remembered
+                .as_ref()
+                .and_then(|s| s.fixed_caption)
+                .filter(|_| !snapshot.mini)
+            {
+                saved.restore_fixed(hwnd, caption)
+            } else {
+                saved
+                    .restore_exact(hwnd)
+                    .unwrap_or_else(|| saved.restore(hwnd, minimum))
+            };
             self.apply_geometry(ctx, hwnd, geometry, min);
             return;
         }
@@ -795,6 +851,7 @@ mod tests {
         let mut placement = Placement {
             remembered: Some(Remembered {
                 memory: WindowMemory::default(),
+                fixed_caption: None,
                 preferred: Some(preferred),
                 last: None,
             }),
