@@ -10,7 +10,11 @@
 #include <libavutil/buffer.h>
 #include <libavutil/mem.h>
 
+#if defined(_WIN32)
 #define API __declspec(dllexport)
+#else
+#define API __attribute__((visibility("default")))
+#endif
 enum { RATE = 48000, CHANNELS = 2, SAMPLES = 480, MAX_UNIT = 65535 };
 
 typedef struct Decoder {
