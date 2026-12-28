@@ -21,7 +21,7 @@ use tao::{
     platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
     window::{Icon, WindowBuilder},
 };
-use window_size::FixedWindow;
+use window_size::{FixedDpi, FixedWindow};
 use wry::{WebViewBuilder, WebViewBuilderExtWindows};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -503,18 +503,22 @@ fn run(
     let mut mini: Option<MiniRestore> = None;
     let mut awake_lease = None;
     let mut awake_generation = 0u64;
-    let mut last_dpi = window.scale_factor();
+    let mut dpi = FixedDpi::new(window.scale_factor());
     let mut maximized = window.is_maximized();
     events.run(move |event, _, flow| {
         let _keep = (&view, &runtime, &tunnel, &appearance_watch);
         *flow = ControlFlow::Wait;
+        let normal_fixed = || fixed_window.filter(|_| {
+            mini.is_none() && window.fullscreen().is_none()
+                && !window.is_minimized() && !window.is_maximized()
+        });
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
                 drop(awake_lease.take());
-                windows.save(&window, fixed_window.is_some(), mini.is_some());
+                windows.save(&window, fixed_window, mini.is_some());
                 if let Some(presentation) = &presentation {
                     presentation.navigating();
                 }
@@ -524,7 +528,7 @@ fn run(
                 event: WindowEvent::Resized(_) | WindowEvent::Moved(_),
                 ..
             } => {
-                windows.observe(&window, fixed_window.is_some(), mini.is_some());
+                windows.observe(&window, fixed_window, mini.is_some());
                 // Also cover native maximize/restore (Win+Up, Snap, double click).
                 let current = window.is_maximized();
                 if maximized != current {
@@ -538,12 +542,10 @@ fn run(
                 event: WindowEvent::ScaleFactorChanged { scale_factor, new_inner_size },
                 ..
             } => {
-                let previous = std::mem::replace(&mut last_dpi, scale_factor);
-                if let Some(fixed) = fixed_window
-                    && mini.is_none() && window.fullscreen().is_none()
-                    && !window.is_minimized() && !window.is_maximized()
-                {
-                    *new_inner_size = fixed.at_new_dpi(window.inner_size(), previous, scale_factor);
+                if let Some(size) = dpi.changed(
+                    scale_factor, window.scale_factor(), normal_fixed(), window.inner_size(),
+                ) {
+                    *new_inner_size = size;
                 }
             }
             Event::UserEvent(StudioEvent::Appearance(value)) => {
@@ -585,7 +587,7 @@ fn run(
                 "virtual-awake-off" => drop(awake_lease.take()),
                 "close" | "virtual-display-ended" => {
                     drop(awake_lease.take());
-                    windows.save(&window, fixed_window.is_some(), mini.is_some());
+                    windows.save(&window, fixed_window, mini.is_some());
                     if let Some(presentation) = &presentation {
                         presentation.navigating();
                     }
@@ -639,18 +641,19 @@ fn run(
                 }
                 "fixed-window:reset" => {
                     if fixed_window.is_some() {
-                        windows.save(&window, true, mini.is_some());
+                        windows.save(&window, fixed_window, mini.is_some());
                         fixed_window = None;
                         window.set_min_inner_size(Some(window_size::MINIMUM));
                         if window.fullscreen().is_none() {
                             windows.restore(&window, None);
                         }
+                        dpi = FixedDpi::new(window.scale_factor());
                     }
                 }
                 request if request.starts_with("fixed-window:") => {
                     let requested = FixedWindow::parse(&request[13..]);
                     let applied = requested.is_some_and(|target| {
-                        windows.save(&window, fixed_window.is_some(), mini.is_some());
+                        windows.save(&window, fixed_window, mini.is_some());
                         window.set_fullscreen(None);
                         window.set_maximized(false);
                         if fixed_window.is_none() {
@@ -667,6 +670,7 @@ fn run(
                         false
                     });
                     let scale = window.scale_factor();
+                    dpi = FixedDpi::new(scale);
                     let _ = view.evaluate_script(&format!(
                         "window.dispatchEvent(new CustomEvent('deskfixedready', {{detail:{{applied:{applied},scale:{scale}}}}}));"
                     ));
@@ -677,7 +681,8 @@ fn run(
                 }
                 "fullscreen" | "window-state" => {
                     if action == "fullscreen" {
-                        windows.toggle_fullscreen(&window, fixed_window.is_some(), mini.is_some());
+                        windows.toggle_fullscreen(&window, fixed_window, mini.is_some());
+                        dpi = FixedDpi::new(window.scale_factor());
                     }
                     let fullscreen = window.fullscreen().is_some();
                     maximized = window.is_maximized();
@@ -700,18 +705,20 @@ fn run(
                         windows.restore_from_mini(&window, fixed_window);
                         notify_mini_state(&view, false, window.inner_size().to_logical(window.scale_factor()));
                     } else {
-                        windows.save(&window, fixed_window.is_some(), false);
+                        windows.save(&window, fixed_window, false);
                         let size = window.inner_size();
-                        window.set_maximized(false);
                         mini = Some(MiniRestore { size });
                         notify_mini_state(&view, true, size.to_logical(window.scale_factor()));
-                        window.set_inner_size(LogicalSize::new(480., 330.));
-                        window.set_always_on_top(true);
+                        windows.enter_mini(&window, fixed_window);
                     }
+                    dpi = FixedDpi::new(window.scale_factor());
                 }
                 _ => {}
             },
             Event::RedrawEventsCleared => {
+                if let Some(size) = dpi.correction() && normal_fixed().is_some() {
+                    FixedWindow::correct_normal_size(&window, size);
+                }
                 if let Some(deadline) = windows.active(fixed_window.is_some()).settle() {
                     *flow = ControlFlow::WaitUntil(deadline);
                 }

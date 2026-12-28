@@ -6,6 +6,7 @@ use tao::{
     platform::windows::WindowExtWindows,
     window::{Fullscreen, ResizeDirection, Window},
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
 
 pub(super) const MINIMUM: LogicalSize<u32> = LogicalSize::new(440, 320);
 
@@ -59,10 +60,15 @@ impl FixedWindow {
         PhysicalSize::new(self.content.width, self.content.height + title_pixels)
     }
 
-    fn minimum(self, dpi: f64) -> PhysicalSize<u32> {
-        let size = self.client_size(dpi);
-        let min = MINIMUM.to_physical::<u32>(dpi);
-        PhysicalSize::new(min.width.min(size.width), min.height.min(size.height))
+    fn minimum(size: PhysicalSize<u32>, dpi: f64) -> LogicalSize<f64> {
+        // Tao evaluates a logical minimum against the current monitor in
+        // WM_GETMINMAXINFO. A physical minimum would stick to the launch DPI
+        // and could exceed the entire mini window after moving to 100%.
+        let size = size.to_logical::<f64>(dpi);
+        LogicalSize::new(
+            size.width.min(f64::from(MINIMUM.width)),
+            size.height.min(f64::from(MINIMUM.height)),
+        )
     }
 
     pub(super) fn at_new_dpi(
@@ -82,15 +88,68 @@ impl FixedWindow {
 
     pub(super) fn apply(self, window: &Window) -> bool {
         // Fixed describes the Mac display and the initial picture area only.
-        window.set_min_inner_size(Some(self.minimum(window.scale_factor())));
-        let size = self.client_size(window.scale_factor());
+        let scale = window.scale_factor();
+        let size = self.client_size(scale);
+        window.set_min_inner_size(Some(Self::minimum(size, scale)));
         window.set_inner_size(size);
         window.inner_size() == size
+    }
+
+    pub(super) fn correct_normal_size(window: &Window, size: PhysicalSize<u32>) {
+        // Only a very small custom picture needs a lower limit on a denser
+        // display. Tao's setter also restores maximized windows, so the caller
+        // must check that the user is still in normal mode.
+        let minimum = Self::minimum(size, window.scale_factor());
+        if minimum != MINIMUM.cast::<f64>() {
+            window.set_min_inner_size(Some(minimum));
+        }
+        if window.inner_size() != size {
+            window.set_inner_size(size);
+        }
+    }
+}
+
+pub(super) struct FixedDpi {
+    scale: f64,
+    pending: Option<PhysicalSize<u32>>,
+}
+
+impl FixedDpi {
+    pub(super) fn new(scale: f64) -> Self {
+        Self {
+            scale,
+            pending: None,
+        }
+    }
+
+    pub(super) fn changed(
+        &mut self,
+        event: f64,
+        actual: f64,
+        fixed: Option<FixedWindow>,
+        client: PhysicalSize<u32>,
+    ) -> Option<PhysicalSize<u32>> {
+        // Tao queues WM_DPICHANGED events raised inside a fullscreen/mini
+        // action. Its final HWND already has the restored size and DPI.
+        if event != actual || self.scale == event {
+            return None;
+        }
+        let previous = std::mem::replace(&mut self.scale, event);
+        self.pending = fixed.map(|f| f.at_new_dpi(client, previous, event));
+        self.pending
+    }
+
+    pub(super) fn correction(&mut self) -> Option<PhysicalSize<u32>> {
+        // On Windows 11 Tao can apply the OS-suggested rectangle after the
+        // callback. Check once after that message, never continuously resize.
+        self.pending.take()
     }
 }
 
 pub(super) struct ViewerWindows {
-    fullscreen_restore: Option<Placement>,
+    // Placement holds the normal rectangle, even when maximized. Keep the
+    // visible frame too so an already successful Tao restore needs no resize.
+    fullscreen_restore: Option<(Placement, Frame)>,
     normal: WindowMemory,
     fixed: WindowMemory,
     default_size: WindowSize,
@@ -144,54 +203,45 @@ impl ViewerWindows {
         }
     }
 
-    pub(super) fn observe(&mut self, window: &Window, fixed: bool, mini: bool) {
+    pub(super) fn observe(&mut self, window: &Window, fixed: Option<FixedWindow>, mini: bool) {
         if !mini && window.fullscreen().is_none() {
-            self.active(fixed).observe(window.hwnd());
+            self.active(fixed.is_some())
+                .observe_with_caption(window.hwnd(), fixed.map(|f| f.title_height));
         }
     }
 
-    pub(super) fn save(&mut self, window: &Window, fixed: bool, mini: bool) {
+    pub(super) fn save(&mut self, window: &Window, fixed: Option<FixedWindow>, mini: bool) {
         // A close request can precede the final queued move/size notification.
         self.observe(window, fixed, mini);
-        self.active(fixed).flush();
+        self.active(fixed.is_some()).flush();
     }
 
-    pub(super) fn toggle_fullscreen(&mut self, window: &Window, fixed: bool, mini: bool) {
+    pub(super) fn toggle_fullscreen(
+        &mut self,
+        window: &Window,
+        fixed: Option<FixedWindow>,
+        mini: bool,
+    ) {
         if window.fullscreen().is_none() {
-            // Choose the monitor while the original (possibly maximized)
-            // HWND still identifies it, before any restore/WM_DPICHANGED.
+            // Keep the maximized HWND on its monitor. An explicit SW_RESTORE
+            // here would briefly show a smaller window before fullscreen.
             let monitor = window.current_monitor();
             self.save(window, fixed, mini);
-            self.fullscreen_restore = if mini {
+            let saved = if mini {
                 Placement::capture(window.hwnd())
             } else {
-                self.active(fixed).current().cloned()
+                self.active(fixed.is_some()).current().cloned()
             };
-            if window.is_maximized() && self.fullscreen_restore.is_some() {
-                window.set_maximized(false);
-            }
+            self.fullscreen_restore = saved.map(|saved| (saved, Frame::capture(window)));
             window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
         } else {
             window.set_fullscreen(None);
-            if let Some(saved) = self.fullscreen_restore.take() {
-                // A fixed desktop can have been manually resized since launch.
-                // Restore its actual window, without reapplying the Mac preset.
-                let minimum = if fixed || mini {
-                    WindowSize {
-                        width: 1,
-                        height: 1,
-                    }
-                } else {
-                    WindowSize {
-                        width: MINIMUM.width,
-                        height: MINIMUM.height,
-                    }
-                };
-                let geometry = saved.restore(window.hwnd(), minimum);
-                apply_bounds(window, geometry);
-                if geometry.maximized {
-                    window.set_maximized(true);
+            if let Some((saved, frame)) = self.fullscreen_restore.take() {
+                if frame.restore_if_placed(window, &saved) {
+                    return;
                 }
+                let geometry = temporary_bounds(&saved, window.hwnd(), fixed, mini);
+                restore_bounds(window, geometry);
             }
         }
     }
@@ -201,30 +251,145 @@ impl ViewerWindows {
         self.apply_geometry(window, fixed.is_some(), geometry);
     }
 
+    pub(super) fn enter_mini(&mut self, window: &Window, fixed: Option<FixedWindow>) {
+        // SW_RESTORE can put a moved maximized HWND back on the old monitor.
+        // Select both the position and physical size before leaving maximized.
+        let position =
+            if window.is_maximized() && !Placement::normal_on_current_monitor(window.hwnd()) {
+                self.active(fixed.is_some())
+                    .current()
+                    .and_then(|saved| temporary_bounds(saved, window.hwnd(), fixed, false).position)
+                    .or_else(|| window.current_monitor().map(|m| m.position().into()))
+            } else {
+                None
+            };
+        let bounds = mini_bounds(position, window.scale_factor());
+        window.set_maximized(false);
+        apply_bounds(window, bounds);
+        window.set_always_on_top(true);
+    }
+
     pub(super) fn restore_from_mini(&mut self, window: &Window, fixed: Option<FixedWindow>) {
         // The configured pixel size is for new sessions. Restore the user's
         // last normal or maximized window from this session, including in fixed mode.
-        if fixed.is_some()
-            && let Some(geometry) = self.fixed.restore_geometry(
-                window.hwnd(),
-                WindowSize {
-                    width: 1,
-                    height: 1,
-                },
-            )
-        {
-            self.apply_geometry(window, true, geometry);
+        if let Some(saved) = self.active(fixed.is_some()).current() {
+            let geometry = temporary_bounds(saved, window.hwnd(), fixed, false);
+            self.apply_geometry(window, fixed.is_some(), geometry);
         } else {
             self.restore(window, fixed);
         }
     }
 
     fn apply_geometry(&mut self, window: &Window, fixed: bool, geometry: Geometry) {
-        apply_bounds(window, geometry);
-        if geometry.maximized {
-            window.set_maximized(true);
-        }
+        restore_bounds(window, geometry);
         self.active(fixed).restored(window.hwnd());
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Frame {
+    position: Option<PhysicalPosition<i32>>,
+    outer: PhysicalSize<u32>,
+    client: PhysicalSize<u32>,
+    maximized: bool,
+}
+
+impl Frame {
+    fn capture(window: &Window) -> Self {
+        Self {
+            position: window.outer_position().ok(),
+            outer: window.outer_size(),
+            client: window.inner_size(),
+            maximized: window.is_maximized(),
+        }
+    }
+
+    fn restore_if_placed(self, window: &Window, saved: &Placement) -> bool {
+        // Placement::capture rebases an old normal rectangle to the current
+        // monitor. Check the raw Win32 placement too, or a later SW_RESTORE
+        // could still jump back to the monitor the maximized window left.
+        let placed = || {
+            (!self.maximized || Placement::normal_on_current_monitor(window.hwnd()))
+                && Placement::capture(window.hwnd()).as_ref() == Some(saved)
+        };
+        if !placed() {
+            return false;
+        }
+        let current = Self::capture(window);
+        if current == self {
+            return true;
+        }
+        // Tao can restore WS_MAXIMIZE and the normal placement but leave
+        // the outer frame at the monitor rectangle. Keep the HWND maximized
+        // and put its invisible resize borders back without flashing a
+        // normal window between fullscreen and maximize.
+        let Some(position) = self.position else {
+            return false;
+        };
+        if !self.maximized || !current.maximized {
+            return false;
+        }
+        // SAFETY: the HWND is owned by this event loop. Size and position
+        // came from this same window and its unchanged monitor placement.
+        let applied = unsafe {
+            SetWindowPos(
+                window.hwnd() as _,
+                std::ptr::null_mut(),
+                position.x,
+                position.y,
+                self.outer.width as i32,
+                self.outer.height as i32,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        };
+        applied != 0 && Self::capture(window) == self && placed()
+    }
+}
+
+fn mini_bounds(position: Option<[i32; 2]>, scale: f64) -> Geometry {
+    Geometry {
+        position,
+        client: LogicalSize::new(480., 330.)
+            .to_physical::<u32>(scale)
+            .into(),
+        maximized: false,
+    }
+}
+
+fn temporary_bounds(
+    saved: &Placement,
+    hwnd: isize,
+    fixed: Option<FixedWindow>,
+    mini: bool,
+) -> Geometry {
+    // A custom 4K picture plus its caption may exceed the desktop height.
+    // Fit it to a work area only when the original layout is unavailable.
+    saved.restore_exact(hwnd).unwrap_or_else(|| {
+        if !mini && let Some(fixed) = fixed {
+            return saved.restore_fixed(hwnd, fixed.title_height);
+        }
+        let minimum = if mini {
+            WindowSize {
+                width: 1,
+                height: 1,
+            }
+        } else {
+            WindowSize {
+                width: MINIMUM.width,
+                height: MINIMUM.height,
+            }
+        };
+        saved.restore(hwnd, minimum)
+    })
+}
+
+fn restore_bounds(window: &Window, geometry: Geometry) {
+    if window.is_maximized() {
+        window.set_maximized(false);
+    }
+    apply_bounds(window, geometry);
+    if geometry.maximized {
+        window.set_maximized(true);
     }
 }
 
@@ -243,6 +408,18 @@ pub(super) fn apply_bounds(window: &Window, geometry: Geometry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mini_keeps_the_entry_monitor_and_its_dpi_after_a_maximized_move() {
+        let second = mini_bounds(Some([4136, 812]), 1.5);
+        assert_eq!(second.position, Some([4136, 812]));
+        assert_eq!(second.client, [720, 495]);
+        assert!(!second.maximized);
+        let first = mini_bounds(Some([-1751, -304]), 1.25);
+        assert_eq!(first.position, Some([-1751, -304]));
+        assert_eq!(first.client, [600, 413]);
+        assert_eq!(mini_bounds(None, 1.0).position, None);
+    }
 
     #[test]
     fn studio_grips_cover_only_the_eight_native_resize_directions() {
@@ -276,11 +453,50 @@ mod tests {
     }
 
     #[test]
+    fn repeated_or_buffered_dpi_notifications_do_not_resize_a_restored_fixed_window() {
+        let fixed = FixedWindow::parse("3840x2160:38");
+        let restored = PhysicalSize::new(3840, 2217);
+        let mut dpi = FixedDpi::new(1.5);
+        assert_eq!(dpi.changed(1.0, 1.5, fixed, restored), None);
+        assert_eq!(dpi.changed(1.5, 1.5, fixed, restored), None);
+        assert_eq!(dpi.correction(), None);
+    }
+
+    #[test]
+    fn moving_a_custom_window_retains_dragged_pixels_and_only_corrects_once() {
+        let fixed = FixedWindow::parse("3840x2160:38");
+        let dragged = PhysicalSize::new(1321, 923);
+        let moved = PhysicalSize::new(1321, 942);
+        let mut dpi = FixedDpi::new(1.0);
+        assert_eq!(dpi.changed(1.5, 1.5, fixed, dragged), Some(moved));
+        assert_eq!(dpi.correction(), Some(moved));
+        assert_eq!(dpi.correction(), None);
+        // No fixed-window resizing during a fullscreen or mini transition.
+        assert_eq!(dpi.changed(2.0, 2.0, None, moved), None);
+        assert_eq!(dpi.correction(), None);
+    }
+
+    #[test]
     fn fixed_minimum_never_enlarges_small_custom_dimensions() {
         let fixed = FixedWindow::parse("640x480:38").unwrap();
-        assert_eq!(fixed.minimum(1.0), PhysicalSize::new(440, 320));
-        assert_eq!(fixed.minimum(1.5), PhysicalSize::new(640, 480));
-        assert_eq!(fixed.minimum(2.0), fixed.client_size(2.0));
+        let minimum =
+            |dpi| FixedWindow::minimum(fixed.client_size(dpi), dpi).to_physical::<u32>(dpi);
+        assert_eq!(minimum(1.0), PhysicalSize::new(440, 320));
+        assert_eq!(minimum(1.5), PhysicalSize::new(640, 480));
+        assert_eq!(minimum(2.0), fixed.client_size(2.0));
+    }
+
+    #[test]
+    fn fixed_minimum_tracks_dpi_and_fits_the_mini_window_on_either_display() {
+        let fixed = FixedWindow::parse("3840x2160:38").unwrap();
+        let limit = FixedWindow::minimum(fixed.client_size(1.5), 1.5);
+        assert_eq!(limit.to_physical::<u32>(1.5), PhysicalSize::new(660, 480));
+        assert_eq!(limit.to_physical::<u32>(1.), PhysicalSize::new(440, 320));
+        for scale in [1., 1.25, 1.5, 2.] {
+            let min = limit.to_physical::<u32>(scale);
+            let [width, height] = mini_bounds(None, scale).client;
+            assert!(min.width <= width && min.height <= height);
+        }
     }
 
     #[test]

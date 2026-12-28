@@ -5,7 +5,8 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT},
     Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
-        MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
+        MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect,
+        MonitorFromWindow,
     },
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
@@ -42,18 +43,45 @@ impl Placement {
     /// Freeze the live window independently of the per-machine layout. Nothing
     /// from a temporary fullscreen or mini window belongs in that layout.
     pub fn capture(hwnd: isize) -> Option<Self> {
-        Self::read(hwnd as _, None)
+        Self::read(hwnd as _, None, None)
     }
 
     pub fn restore(&self, hwnd: isize, minimum: WindowSize) -> Geometry {
         Display::target(Some(self), hwnd).geometry(Some(self), minimum, minimum, None)
     }
 
+    /// Only for a live session's temporary modes. A fixed 4K picture plus
+    /// its title bar can legitimately be taller than a 4K desktop.
+    pub fn restore_exact(&self, hwnd: isize) -> Option<Geometry> {
+        Display::target(Some(self), hwnd).exact_geometry(self)
+    }
+
+    /// Restore the current custom picture, independent of its launch preset.
+    /// Only the measured title bar is expressed in logical pixels.
+    pub fn restore_fixed(&self, hwnd: isize, caption: f64) -> Geometry {
+        let screen = Display::target(Some(self), hwnd);
+        let client = self.fixed_client(caption, screen.dpi);
+        let minimum = WindowSize {
+            width: 1,
+            height: 1,
+        };
+        Geometry {
+            maximized: self.maximized,
+            ..screen.geometry(Some(self), minimum, minimum, Some(client))
+        }
+    }
+
+    fn fixed_client(&self, caption: f64, dpi: u32) -> [u32; 2] {
+        let height = |dpi| (caption * (f64::from(dpi) / 96.)).round() as u32;
+        let picture = self.client[1].saturating_sub(height(self.dpi));
+        [self.client[0], picture.saturating_add(height(dpi))]
+    }
+
     pub fn maximized(&self) -> bool {
         self.maximized
     }
 
-    fn read(hwnd: HWND, previous: Option<&Self>) -> Option<Self> {
+    fn read(hwnd: HWND, previous: Option<&Self>, fixed_caption: Option<f64>) -> Option<Self> {
         // SAFETY: these APIs query the viewer's HWND and write only to local
         // rectangles. A destroyed or minimized window has no usable geometry.
         if hwnd.is_null() || unsafe { IsIconic(hwnd) } != 0 {
@@ -62,35 +90,11 @@ impl Placement {
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let screen = Display::from_monitor(monitor)?;
         if unsafe { IsZoomed(hwnd) } != 0 {
-            if let Some(previous) = previous {
-                return Some(screen.maximized_from(previous));
-            }
-            // A launcher or first observation can already be maximized. These
-            // frameless top-level windows have no client insets in normal mode.
-            // rcNormalPosition uses workspace coordinates, not screen coordinates.
-            let mut wp = WINDOWPLACEMENT {
-                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
-            };
-            let mut info = MONITORINFOEXW::default();
-            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-            if unsafe { GetWindowPlacement(hwnd, &mut wp) } == 0
-                || unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } == 0
-            {
-                return None;
-            }
-            let r = wp.rcNormalPosition;
-            let m = info.monitorInfo.rcMonitor;
-            let pos = [
-                r.left - m.left + screen.origin[0],
-                r.top - m.top + screen.origin[1],
-            ];
-            let size = [
-                (r.right - r.left).try_into().ok()?,
-                (r.bottom - r.top).try_into().ok()?,
-            ];
-            let placed = screen.placement(pos, size, true);
-            return placed.valid().then_some(placed);
+            // Maximizing can race the final normal move/resize notification.
+            // Prefer Windows' actual restore rectangle to the last observed
+            // one, and never interpret another monitor's origin at this DPI.
+            let live = Self::normal_placement(hwnd);
+            return screen.maximized(live.as_ref(), previous, fixed_caption);
         }
         let (mut outer, mut client) = (RECT::default(), RECT::default());
         if unsafe { GetWindowRect(hwnd, &mut outer) } == 0
@@ -107,6 +111,82 @@ impl Placement {
             false,
         );
         placed.valid().then_some(placed)
+    }
+
+    /// Win+Shift+Arrow and programmatic moves can leave a maximized window's
+    /// normal rectangle on the old monitor. Inspect the raw placement before
+    /// deciding whether the native fullscreen restore can be used unchanged.
+    pub fn normal_on_current_monitor(hwnd: isize) -> bool {
+        let handle = hwnd as HWND;
+        let Some((normal, _)) = Self::normal_rect(handle) else {
+            return false;
+        };
+        // SAFETY: the monitor queries only read the validated HWND and RECT.
+        unsafe {
+            let current = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
+            !current.is_null() && (IsZoomed(handle) == 0 || current == normal)
+        }
+    }
+
+    fn normal_rect(hwnd: HWND) -> Option<(HMONITOR, RECT)> {
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the supplied rectangle and placement are local, writable
+        // values, and Windows does not retain either pointer.
+        if hwnd.is_null() || unsafe { GetWindowPlacement(hwnd, &mut wp) } == 0 {
+            return None;
+        }
+        // WINDOWPLACEMENT uses workspace coordinates for both viewer HWNDs.
+        // A top/left app bar shifts the midpoint of a straddling rectangle.
+        // Resolve against the current monitor before testing the previous one.
+        let raw = wp.rcNormalPosition;
+        let current = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let to_screen = |monitor: HMONITOR| {
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            // SAFETY: monitor came from Windows, info lives through this call.
+            if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } == 0
+            {
+                return None;
+            }
+            Some(workspace_to_screen(
+                raw,
+                info.monitorInfo.rcMonitor,
+                info.monitorInfo.rcWork,
+            ))
+        };
+        let here = to_screen(current)?;
+        // SAFETY: these calls only read the supplied rectangle.
+        let target = unsafe { MonitorFromRect(&here, MONITOR_DEFAULTTONEAREST) };
+        if target == current {
+            return Some((current, here));
+        }
+        Some((target, to_screen(target)?))
+    }
+
+    fn normal_placement(hwnd: HWND) -> Option<Self> {
+        let (monitor, r) = Self::normal_rect(hwnd)?;
+        let screen = Display::from_monitor(monitor)?;
+        let position = [r.left, r.top];
+        let size = [
+            (r.right - r.left).try_into().ok()?,
+            (r.bottom - r.top).try_into().ok()?,
+        ];
+        let placed = screen.placement(position, size, true);
+        placed.valid().then_some(placed)
+    }
+}
+
+fn workspace_to_screen(r: RECT, monitor: RECT, work: RECT) -> RECT {
+    let dx = work.left - monitor.left;
+    let dy = work.top - monitor.top;
+    RECT {
+        left: r.left + dx,
+        right: r.right + dx,
+        top: r.top + dy,
+        bottom: r.bottom + dy,
     }
 }
 
@@ -230,8 +310,33 @@ impl Display {
         }
     }
 
-    fn maximized_from(self, previous: &Placement) -> Placement {
-        if self.name == previous.display {
+    fn maximized(
+        self,
+        live: Option<&Placement>,
+        previous: Option<&Placement>,
+        fixed_caption: Option<f64>,
+    ) -> Option<Placement> {
+        let normal = live
+            .filter(|p| p.display == self.name)
+            .or(previous)
+            .or(live)?;
+        // A maximized cross-monitor move may leave rcNormalPosition on
+        // the old display, or Windows may already have scaled it in DIPs.
+        // Keep a current on-screen origin, but scale only the caption for
+        // custom content. Repeated move/resize events must not scale twice.
+        let fixed = fixed_caption.map(|caption| {
+            let source = previous
+                .filter(|p| p.maximized || p.display != self.name || p.dpi != self.dpi)
+                .unwrap_or(normal);
+            source.fixed_client(caption, self.dpi)
+        });
+        Some(self.maximized_from(normal, fixed))
+    }
+
+    fn maximized_from(self, previous: &Placement, fixed: Option<[u32; 2]>) -> Placement {
+        if self.name == previous.display
+            && fixed.is_none_or(|size| size == previous.client && self.dpi == previous.dpi)
+        {
             // Retain the original DPI so geometry() can adapt on restore.
             return Placement {
                 maximized: true,
@@ -244,7 +349,7 @@ impl Display {
             width: 1,
             height: 1,
         };
-        let fit = self.geometry(Some(previous), minimum, minimum, None);
+        let fit = self.geometry(Some(previous), minimum, minimum, fixed);
         let position = fit.position.unwrap_or(self.origin);
         self.placement(position, fit.client, true)
     }
@@ -270,6 +375,23 @@ impl Display {
         f64::from(self.dpi) / 96.0
     }
 
+    fn exact_geometry(&self, saved: &Placement) -> Option<Geometry> {
+        (saved.valid()
+            && saved.display == self.name
+            && saved.dpi == self.dpi
+            && saved.work == self.area
+            && saved.desktop == self.desktop
+            && self.title_visible(saved))
+        .then(|| Geometry {
+            position: Some([
+                self.origin[0] + saved.offset[0],
+                self.origin[1] + saved.offset[1],
+            ]),
+            client: saved.client,
+            maximized: saved.maximized,
+        })
+    }
+
     /// Use the actual current display scale, including when opening on a
     /// different monitor from the launcher. Fixed content pixels never shrink.
     pub fn geometry(
@@ -287,21 +409,14 @@ impl Display {
         // a window outside the work area. Only fit it back to one display
         // when the layout changes or no usable title bar would be left.
         if let Some(s) = saved
-            && s.display == self.name
-            && s.dpi == self.dpi
-            && s.work == self.area
-            && s.desktop == self.desktop
             && fixed.is_none_or(|size| size == s.client)
             && (0..2).all(|i| {
                 s.client[i] <= self.desktop[i] && (fixed.is_some() || s.client[i] >= min[i])
             })
-            && self.title_visible(s)
+            && let Some(mut geometry) = self.exact_geometry(s)
         {
-            return Geometry {
-                position: Some([self.origin[0] + s.offset[0], self.origin[1] + s.offset[1]]),
-                client: s.client,
-                maximized: fixed.is_none() && s.maximized,
-            };
+            geometry.maximized &= fixed.is_none();
+            return geometry;
         }
         let client = fixed.unwrap_or_else(|| {
             let size = saved.map_or([logical(default.width), logical(default.height)], |s| {
@@ -383,7 +498,13 @@ impl WindowMemory {
     }
 
     pub fn observe(&mut self, hwnd: isize) {
-        if let Some(placement) = Placement::read(hwnd as _, self.current()) {
+        self.observe_with_caption(hwnd, None);
+    }
+
+    /// Only a custom fixed-content session provides a measured caption.
+    /// A fixed *remote* desktop (including the 4K preset) still uses DIPs.
+    pub fn observe_with_caption(&mut self, hwnd: isize, fixed_caption: Option<f64>) {
+        if let Some(placement) = Placement::read(hwnd as _, self.current(), fixed_caption) {
             self.record(placement, Instant::now());
         }
     }
@@ -391,7 +512,7 @@ impl WindowMemory {
     /// A restored window may have been fitted to a temporary, smaller display.
     /// Simply opening and closing it must not erase the user's original layout.
     pub fn restored(&mut self, hwnd: isize) {
-        if let Some(placement) = Placement::read(hwnd as _, self.current()) {
+        if let Some(placement) = Placement::read(hwnd as _, self.current(), None) {
             if self.baseline.is_some() {
                 self.baseline = Some(placement.clone());
             }
@@ -428,6 +549,43 @@ impl WindowMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn convert_workspace_before_selecting_a_screen_near_a_seam() {
+        let monitor = RECT {
+            left: 1920,
+            top: -651,
+            right: 4080,
+            bottom: 3189,
+        };
+        let raw = RECT {
+            left: 1292,
+            top: -652,
+            right: 2492,
+            bottom: 248,
+        };
+        let work = RECT {
+            left: 1968,
+            top: -611,
+            ..monitor
+        };
+        let screen = workspace_to_screen(raw, monitor, work);
+        assert!((raw.left + raw.right) / 2 < monitor.left);
+        assert!((screen.left + screen.right) / 2 > monitor.left);
+        assert_eq!(
+            [screen.left, screen.top, screen.right, screen.bottom],
+            [1340, -612, 2540, 288]
+        );
+        let bottom_bar = RECT {
+            bottom: 3149,
+            ..monitor
+        };
+        let same = workspace_to_screen(raw, monitor, bottom_bar);
+        assert_eq!(
+            [same.left, same.top, same.right, same.bottom],
+            [1292, -652, 2492, 248]
+        );
+    }
 
     const DEFAULT: WindowSize = WindowSize {
         width: 1120,
@@ -472,6 +630,61 @@ mod tests {
     }
 
     #[test]
+    fn same_screen_maximize_uses_the_live_restore_rectangle_not_a_debounced_move() {
+        assert!(!Placement::normal_on_current_monitor(0));
+        let previous = secondary(144).placement([-3320, -450], [1743, 952], false);
+        let live = secondary(144).placement([-3251, -333], [1801, 1201], true);
+        assert_eq!(
+            secondary(144).maximized(Some(&live), Some(&previous), None),
+            Some(live.clone())
+        );
+        assert_eq!(
+            secondary(144).maximized(Some(&live), None, None),
+            Some(live)
+        );
+        assert_eq!(
+            secondary(144).maximized(None, Some(&previous), None),
+            Some(Placement {
+                maximized: true,
+                ..previous
+            })
+        );
+        assert_eq!(secondary(144).maximized(None, None, None), None);
+    }
+
+    #[test]
+    fn exact_session_restore_keeps_an_oversize_picture_but_rejects_an_unusable_layout() {
+        let saved = secondary(144).placement([-3840, -720], [3840, 2217], false);
+        let expected = Geometry {
+            position: Some([-3840, -720]),
+            client: [3840, 2217],
+            maximized: false,
+        };
+        assert_eq!(secondary(144).exact_geometry(&saved), Some(expected));
+        // Startup fitting remains bounded by the work area.
+        assert_eq!(
+            secondary(144)
+                .geometry(Some(&saved), DEFAULT, MIN, None)
+                .client,
+            [3840, 2080]
+        );
+        assert_eq!(secondary(192).exact_geometry(&saved), None);
+        let mut moved = secondary(144);
+        moved.area[1] -= 32;
+        assert_eq!(moved.exact_geometry(&saved), None);
+        let removed = Placement {
+            display: "missing".into(),
+            ..saved.clone()
+        };
+        assert_eq!(secondary(144).exact_geometry(&removed), None);
+        let hidden = Placement {
+            offset: [0, -9000],
+            ..saved
+        };
+        assert_eq!(secondary(144).exact_geometry(&hidden), None);
+    }
+
+    #[test]
     fn maximized_move_rebases_normal_bounds_before_freezing_fullscreen() {
         let hd = Display {
             name: "HD".into(),
@@ -483,7 +696,15 @@ mod tests {
         };
         let normal = hd.placement([50, 35], [1200, 800], false);
         for dpi in [96, 120, 144, 192] {
-            let saved = secondary(dpi).maximized_from(&normal);
+            let saved = secondary(dpi).maximized_from(&normal, None);
+            assert_eq!(
+                secondary(dpi).maximized(Some(&normal), None, None),
+                Some(saved.clone())
+            );
+            assert_eq!(
+                secondary(dpi).maximized(Some(&normal), Some(&saved), None),
+                Some(saved.clone())
+            );
             let client = [1200 * dpi / 96, 800 * dpi / 96];
             assert_eq!(saved.dpi, dpi);
             assert_eq!(saved.work, [3840, 2080]);
@@ -498,8 +719,71 @@ mod tests {
             );
             assert_eq!(target.client, client);
             assert!(target.maximized);
-            assert_eq!(secondary(dpi).maximized_from(&saved), saved);
+            assert_eq!(secondary(dpi).maximized_from(&saved, None), saved);
         }
+    }
+
+    #[test]
+    fn custom_maximized_move_keeps_picture_pixels_when_normal_rectangle_stays_behind() {
+        let hd = || Display {
+            name: "HD".into(),
+            origin: [0, 0],
+            area: [1920, 1040],
+            other_work_areas: Vec::new(),
+            desktop: [5760, 2160],
+            dpi: 96,
+        };
+        let source = hd().placement([50, 35], [1321, 923], true);
+        let ordinary = secondary(144)
+            .maximized(Some(&source), Some(&source), None)
+            .unwrap();
+        assert_eq!(ordinary.client, [1982, 1385]);
+        let custom = secondary(144)
+            .maximized(Some(&source), Some(&source), Some(38.))
+            .unwrap();
+        assert_eq!(custom.client, [1321, 942]);
+        assert_eq!(custom.offset, [(3840 - 1321) / 2, (2080 - 942) / 2]);
+        assert!(custom.maximized);
+        assert_eq!(
+            secondary(144).maximized(Some(&source), Some(&custom), Some(38.)),
+            Some(custom.clone())
+        );
+        let back = hd()
+            .maximized(Some(&custom), Some(&custom), Some(38.))
+            .unwrap();
+        assert_eq!(back.client, source.client);
+        assert!(back.maximized);
+    }
+
+    #[test]
+    fn custom_maximized_move_accepts_a_new_origin_but_rejects_windows_scaled_pixels() {
+        let source = Placement {
+            display: "HD".into(),
+            dpi: 96,
+            client: [1321, 923],
+            maximized: true,
+            ..sample().1
+        };
+        let scaled = secondary(144).placement([-3613, -403], [1982, 1385], true);
+        let expected = Placement {
+            client: [1321, 942],
+            ..scaled.clone()
+        };
+        for previous in [&source, &expected] {
+            assert_eq!(
+                secondary(144).maximized(Some(&scaled), Some(previous), Some(38.)),
+                Some(expected.clone())
+            );
+        }
+        // A normal user resize immediately followed by maximize still wins.
+        let dragged = Placement {
+            maximized: false,
+            ..expected
+        };
+        assert_eq!(
+            secondary(144).maximized(Some(&scaled), Some(&dragged), Some(38.)),
+            Some(scaled)
+        );
     }
 
     #[test]
