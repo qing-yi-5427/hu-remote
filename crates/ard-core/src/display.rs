@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MPL-2.0
+// Native counterpart of vendor/viewer/ard/display-info.js.
+use crate::wire::{ReadWire, invalid};
+use std::io;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteDisplay {
+    pub id: u32,
+    pub main: bool,
+    pub scale: f64,
+    pub x: i16,
+    pub y: i16,
+    pub fb_x: i16,
+    pub fb_y: i16,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub(crate) struct DisplayInfo {
+    pub version: u16,
+    pub width: u16,
+    pub height: u16,
+    pub current: u32,
+    pub flags: u32,
+    pub displays: Vec<RemoteDisplay>,
+}
+
+impl DisplayInfo {
+    /// Input excludes the u16 frame length. A screen can vanish mid-report.
+    /// Only complete entries in this record are meaningful.
+    pub fn parse(mut data: &[u8]) -> io::Result<Self> {
+        if data.len() < 20 {
+            return Err(invalid("Mac 显示器信息不完整。"));
+        }
+        let version = data.u16()?;
+        data.skip(4)?;
+        let width = data.u16()?;
+        let height = data.u16()?;
+        let current = data.u32()?;
+        let flags = data.u32()?;
+        let count = data.u16()? as usize;
+        let mut displays = Vec::with_capacity(count.min(data.len() / 56));
+        for mut row in data.chunks_exact(56).take(count) {
+            let scale = f64::from_be_bytes(row.array()?);
+            row.skip(8)?;
+            let id = row.u32()?;
+            let y = row.u16()? as i16;
+            let x = row.u16()? as i16;
+            row.skip(4)?;
+            let fb_y = row.u16()? as i16;
+            let fb_x = row.u16()? as i16;
+            let height = i32::from(row.u16()? as i16) - i32::from(fb_y);
+            let width = i32::from(row.u16()? as i16) - i32::from(fb_x);
+            let main = row.u32()? & 1 != 0;
+            displays.push(RemoteDisplay {
+                id,
+                main,
+                scale,
+                x,
+                y,
+                fb_x,
+                fb_y,
+                width,
+                height,
+            });
+        }
+        Ok(Self {
+            version,
+            width,
+            height,
+            current,
+            flags,
+            displays,
+        })
+    }
+}
+
+pub(crate) fn select_message(id: Option<u32>) -> [u8; 8] {
+    let mut data = [0x0d, u8::from(id.is_none()), 0, 0, 0, 0, 0, 0];
+    data[4..].copy_from_slice(&id.unwrap_or_default().to_be_bytes());
+    data
+}
+
+#[derive(Default)]
+pub(crate) struct Selection {
+    pub displays: Vec<RemoteDisplay>,
+    pub selected: Option<u32>,
+    pub prefer_main: bool,
+    decided: bool,
+}
+
+impl Selection {
+    pub fn select(&mut self, id: Option<u32>) -> bool {
+        if id.is_some_and(|id| !self.displays.iter().any(|d| d.id == id)) {
+            return false;
+        }
+        self.selected = id;
+        self.decided = true;
+        true
+    }
+
+    /// Lock/unlock may renumber every display. Match the old position among
+    /// main or secondary screens before deciding on a new default.
+    pub fn update(&mut self, displays: Vec<RemoteDisplay>) -> bool {
+        if displays.is_empty() {
+            return false;
+        }
+        let before = self.selected;
+        if let Some(id) = before
+            && !displays.iter().any(|d| d.id == id)
+        {
+            self.selected = self.displays.iter().find(|d| d.id == id).and_then(|old| {
+                let peers = |list: &[RemoteDisplay]| {
+                    let mut peers: Vec<_> = list
+                        .iter()
+                        .filter(|d| d.main == old.main)
+                        .map(|d| (d.x, d.y, d.id))
+                        .collect();
+                    peers.sort_by_key(|&(x, y, _)| (x, y));
+                    peers
+                };
+                let rank = peers(&self.displays).iter().position(|p| p.2 == id)?;
+                peers(&displays).get(rank).map(|p| p.2)
+            });
+            self.decided = self.selected.is_some();
+        }
+        if !self.decided && displays.len() > 1 {
+            self.decided = true;
+            let mut main = displays.iter().filter(|d| d.main);
+            if self.prefer_main
+                && let Some(display) = main.next()
+                && main.next().is_none()
+            {
+                self.selected = Some(display.id);
+            }
+        }
+        self.displays = displays;
+        self.selected != before
+    }
+}

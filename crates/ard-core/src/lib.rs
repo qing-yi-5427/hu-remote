@@ -1,4 +1,7 @@
 mod auth;
+mod display;
+mod gestures;
+pub use display::RemoteDisplay;
 mod events;
 mod frame;
 pub mod hp_control;
