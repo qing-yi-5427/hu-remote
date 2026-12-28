@@ -6,6 +6,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.widget.FrameLayout
 import org.json.JSONObject
+import top.qyvega.hu.BuildConfig
 import top.qyvega.hu.SessionNative
 import top.qyvega.hu.input.DesktopBounds
 import java.io.Closeable
@@ -58,6 +59,11 @@ internal class NativePlayback(
     ) : VideoFeed {
         @Volatile var layer: VideoLayer? = null
         @Volatile var audio: AacPlayback? = null
+        // Only QA's direct single-picture decoder and real AudioTrack can
+        // supply both output timestamps. No extra callbacks on release builds.
+        override val outputTiming = if (BuildConfig.DEBUG && stripes == 1 && audioOutput == null) {
+            OutputTiming { kind, token, ns -> reply(kind, token, (ns ushr 32).toInt(), ns.toInt()) }
+        } else null
         private val placement = AtomicBoolean()
         private val received = AtomicInteger()
         private val ready = AtomicInteger()
@@ -88,7 +94,7 @@ internal class NativePlayback(
             require(stripes == 1 || stripes == 4)
             val mode = if (activity.window.isWideColorGamut) flags or 1 else flags
             audio = AacPlayback(activity, ::fetch, ::audioStatus, { main { interrupted() } },
-                audioOutput?.invoke()) { token, pcm ->
+                audioOutput?.invoke(), outputTiming) { token, pcm ->
                 SessionNative.decodeEld(handle, epoch, id, token, pcm)
             }.also { it.mute(true) }
             layer = VideoLayer(parent,width,height,stripes,mode,previous?.layer,::status,this)
@@ -176,11 +182,37 @@ internal class NativePlayback(
             }
         }
 
+        private fun outputClocks(values: IntArray) {
+            if (values.size < 36) return
+            stats.put("audioSenderReports", values[32]).put("videoSenderReports", values[33])
+                .put("correlatedAudio", values[34]).put("correlatedVideo", values[35])
+            val timing = outputTiming ?: return
+            if (!timing.enabled && values[34] > 0 && values[35] > 0 &&
+                stats.optString("renderer") == "SurfaceView") {
+                reply(15)
+                timing.enabled = true
+            }
+            if (values.size < 49) return
+            stats.put("renderTimes", values[36]).put("trackTimes", values[37]).put("headTimes", values[38])
+            fun series(prefix: String, at: Int) {
+                val samples = values[at]
+                stats.put(prefix + "Pairs", samples)
+                if (samples == 0) return
+                stats.put(prefix + "SignedP50Ms", values[at + 1] / 1000.0)
+                    .put(prefix + "P50Ms", values[at + 2] / 1000.0)
+                    .put(prefix + "P95Ms", values[at + 3] / 1000.0)
+                    .put(prefix + "P99Ms", values[at + 4] / 1000.0)
+            }
+            series("av", 39)
+            series("avHead", 44)
+        }
+
         private fun network(fps: Int, backlog: Int, values: IntArray) {
             val at = SystemClock.elapsedRealtime()
             main {
                 sample++
                 reported = at
+                outputClocks(values)
                 stats.put("fps",fps / 1000.0).put("backlog",backlog)
                     .put("packets",values[0]).put("videoPackets",values[0]).put("lost",values[1])
                     .put("mediaRejected",values[2]).put("rejected",values[2]).put("drops",values[3])

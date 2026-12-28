@@ -53,13 +53,15 @@ MEDIA = POINT + GAP_DELTAS + [key + "Delta" for key in RELAY] + list(MINIMUM) + 
     packetToCommitP50Ms packetToCommitP95Ms packetToCommitP99Ms decoderErrors audioQueueDrops
     assemblySkipped assemblyMalformed keyPictures burstReferenceOnly peakPending decoderP95Ms assemblyP95Ms
     lateStripes beforeKey adaptiveLevel audioRestarts audioFailure
+    audioSenderReports videoSenderReports correlatedAudio correlatedVideo renderTimes trackTimes headTimes
+    avPairs avSignedP50Ms avP50Ms avP95Ms avP99Ms avHeadPairs avHeadSignedP50Ms avHeadP50Ms avHeadP95Ms avHeadP99Ms
     submitToCommitP95Ms peakBatchPackets relayAudioPackets relayVideoPackets rendererSwitches
     invalidWindows maxRejected maxRelayErrors maxAudioErrors finalRelaySample finalRelayAfterMs""".split()
 TUNNEL_VIDEO = "packets packetsPerSecond durationMs gapsGe25ms gapsGt50ms peakGapUs".split()
 OFFER = "atMs offer requested stripes frames videoPackets audioPackets videoFeedback audioFeedback rejectedFeedback".split()
 FIXTURE = OFFER[3:] + """session sessionElapsedMs offers width height videoBytes acks rateReports pauseMs pauseCount
     pauseAtMs pauseAtOffer pauseAtFrame pauseElapsedMs workerStopTimeouts peakAudioSendGapUs peakFrameSendGapUs
-    rejectedBeforeRestartMedia rejectedAudioFeedback rejectedVideoFeedback""".split()
+    audioSenderReports videoSenderReports rejectedBeforeRestartMedia rejectedAudioFeedback rejectedVideoFeedback""".split()
 SILENCE_MS = 3000
 
 
@@ -342,10 +344,33 @@ def window_failures(sample, limits, prefix):
     return problems
 
 
+def clock_failures(sample, fixture, require_timestamps):
+    """SR receipt alone never certifies a local output timestamp."""
+    problems = []
+    for source in ("audio", "video"):
+        field = source + "SenderReports"
+        if not 0 < sample.get(field, 0) <= fixture.get(field, 0):
+            problems.append(field)
+        key = "correlated" + source.title()
+        if sample.get(key, 0) <= 0:
+            problems.append(key)
+    if require_timestamps:
+        pairs = sample.get("avPairs", 0)
+        if (sample.get("renderer") != "SurfaceView" or not sample.get("rendererConfirmed") or
+                sample.get("stripes") != 1 or not 0 < pairs <= min(sample.get("trackTimes", 0),
+                                                                    sample.get("renderTimes", 0))):
+            problems.append("avPairs")
+        if ("avSignedP50Ms" not in sample or not
+                0 <= sample.get("avP50Ms", -1) <= sample.get("avP95Ms", -1) <= sample.get("avP99Ms", -1)):
+            problems.append("avDistribution")
+    return problems
+
+
 class MediaLog:
     """Pair by fixture connection order and instrumentation cycle, never by a nearest timestamp."""
     def __init__(self, path=None, pause_ms=0, require_reoffer=False, limits=None, windows=1, fresh_cycles=0,
-                 size=None, stripes=None):
+                 size=None, stripes=None, sender_reports=False, require_timestamps=False):
+        self.sender_reports, self.require_timestamps = sender_reports, require_timestamps
         self.size, self.stripes = size, stripes
         self.path, self.pause_ms, self.require_reoffer = path, pause_ms, require_reoffer
         self.limits = limits
@@ -382,6 +407,11 @@ class MediaLog:
             resumed, stable = recovery_evidence(sample, fixture)
             row = dict(index=index, android=sample, fixture=fixture, reofferedAfterPause=resumed,
                        stableAfterReoffer=stable)
+            if self.sender_reports:
+                issues = clock_failures(sample, fixture, self.require_timestamps)
+                if issues:
+                    row["clockFailures"] = issues
+                    complete = False
             if self.pause_ms >= SILENCE_MS:
                 row["reofferedAfter3sPause"] = long_pause_reoffer(fixture)
                 if self.require_reoffer and not row["reofferedAfter3sPause"]:
@@ -404,6 +434,8 @@ class MediaLog:
         # all requested connections have independently passed.
         final = complete and (not self.fresh_cycles or len(self.sessions) == self.fresh_cycles)
         report = dict(sessions=self.sessions, complete=final, passed=final and not failed)
+        if self.sender_reports:
+            report.update(senderReports=True, requireOutputTimestamps=self.require_timestamps)
         if self.resources:
             report["resourceRuns"] = self.resources
         if self.windows > 1:
@@ -479,6 +511,8 @@ def fixture(stack, name, media=None, *, motion=None):
         args.extend(("--stripes", str(media.stripes)))
     if media and media.pause_ms:
         args.extend(("--pause-ms", str(media.pause_ms)))
+    if media and getattr(media, "sender_reports", False) is True:
+        args.append("--sender-reports")
     if media and media.windows > 1:
         args.extend(("--seconds", "120"))
     proc = subprocess.Popen(args,
@@ -704,6 +738,10 @@ def main():
                         help="Media-only. Sample the matching debug SurfaceFlinger layer for each stable window")
     parser.add_argument("--measure-process", action="store_true",
                         help="Also collect main-process CPU/PSS and optional host-wide CPU/GPU counters")
+    parser.add_argument("--sender-reports", action="store_true",
+                        help="Native media-only. Require accepted audio and video sender clocks")
+    parser.add_argument("--require-output-timestamps", action="store_true",
+                        help="With sender reports, require MediaCodec and AudioTimestamp pairs on a direct layer")
     parser.add_argument("--measure-udp", action="store_true",
                         help="Media-only. Report one VM-wide UDP RcvbufErrors delta across all cycles if readable")
     parser.add_argument("--min-commit-hz", type=float, help="Minimum whole-picture commits/s per stable sample")
@@ -723,6 +761,10 @@ def main():
                         help="Require recovery. For pauses of 3000 ms or more, verify 3 s elapsed before the first new offer")
     parser.add_argument("--report", type=Path, help="Write only allowlisted media counters to a JSON file")
     args = parser.parse_args()
+    if args.sender_reports and not (args.native and args.media_only):
+        parser.error("--sender-reports requires --native --media-only")
+    if args.require_output_timestamps and (not args.sender_reports or args.media_stripes == 4):
+        parser.error("--require-output-timestamps requires --sender-reports and single stream")
     if args.force_software_audio and not (args.native and args.media_only):
         parser.error("--force-software-audio requires --native --media-only")
     if args.media_cycles and not (args.repeat_media or args.media_only):
@@ -758,7 +800,7 @@ def main():
     cycles = args.media_cycles or 3
     log = MediaLog(args.report, args.media_pause_ms, args.require_reoffer, limits,
                    args.media_windows or 1, cycles if args.fresh_process else 0,
-                   args.media_size, args.media_stripes)
+                   args.media_size, args.media_stripes, args.sender_reports, args.require_output_timestamps)
     tablet = Tablet(args.disposable_emulator, args.native)
     tablet.software_audio = args.force_software_audio
     tablet.observe_process = args.measure_process

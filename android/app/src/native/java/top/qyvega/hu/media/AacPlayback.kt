@@ -23,6 +23,7 @@ internal class AacPlayback(
     private val report: (String) -> Unit,
     interrupted: () -> Unit,
     audio: PcmOutput? = null,
+    private val timing: OutputTiming? = null,
     private val software: ((Int, ByteArray) -> Int)? = null,
 ) : MediaCodec.Callback(), Closeable {
     private class UnitIn(val token: Int, val size: Int, val concealed: Int, val epoch: Int)
@@ -36,7 +37,7 @@ internal class AacPlayback(
     private val waiting = ArrayDeque<UnitIn>()
     private val retried = HashSet<String>()
     private var completed = 0
-    private val audio = audio ?: RemoteAudio(context.applicationContext, report, interrupted)
+    private val audio = audio ?: RemoteAudio(context.applicationContext, report, interrupted, timing)
     private val silence = ByteArray(PcmClock.HEADER + PcmClock.BYTES)
     private var codec: MediaCodec? = null
     private var ticks = 0L
@@ -121,13 +122,14 @@ internal class AacPlayback(
         report("5 21")
     }
 
-    private fun play(epoch: Int, concealed: Int, pcm: ByteArray) {
+    private fun play(token: Int, epoch: Int, concealed: Int, pcm: ByteArray) {
         if (closed.get() || epoch != session.get() || muted) return
         repeat(concealed / PcmClock.SAMPLES) {
             audio.pcm(silence)
             silenceFrames++
         }
         decoded++
+        timing?.tag(pcm, token)
         audio.pcm(pcm)
     }
 
@@ -143,7 +145,7 @@ internal class AacPlayback(
             count.decrementAndGet()
             val pcm = ByteArray(PcmClock.HEADER + PcmClock.BYTES)
             when (runCatching { decode(packet.token, pcm) }.getOrDefault(-2)) {
-                PcmClock.SAMPLES -> play(packet.epoch, packet.concealed, pcm)
+                PcmClock.SAMPLES -> play(packet.token, packet.epoch, packet.concealed, pcm)
                 0 -> return close() // retired token or generation
                 -1 -> {
                     dropped++
@@ -267,7 +269,7 @@ internal class AacPlayback(
                     if (source.epoch == session.get() && !muted) {
                         val pcm = ByteArray(PcmClock.HEADER + PcmClock.BYTES)
                         bytes.get(pcm, PcmClock.HEADER, PcmClock.BYTES)
-                        play(source.epoch, source.concealed, pcm)
+                        play(source.token, source.epoch, source.concealed, pcm)
                     } else bytes.position(bytes.position()+PcmClock.BYTES)
                 }
             } finally {

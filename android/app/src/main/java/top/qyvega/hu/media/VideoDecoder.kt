@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger
 /** Compressed input goes straight from Rust to the codec's direct buffer.
  * Keep the high-rate callbacks typed and off the Activity thread. */
 internal interface VideoFeed {
+    val outputTiming: OutputTiming? get() = null
     val activeCadence: Boolean get() = false
     val planeSlots: Boolean get() = false
     fun canSpread(now: Long): Boolean = false
@@ -168,10 +169,14 @@ internal class VideoDecoder(
                 decoder.setCallback(this, worker)
                 decoder.configure(format, compositor?.input ?: surface, null, 0)
                 if (rendered != null) {
-                    decoder.setOnFrameRenderedListener({ _, _, _ ->
+                    decoder.setOnFrameRenderedListener({ _, ptsUs, atNs ->
                         // Some codecs echo the stream timestamp instead of
-                        // the monotonic clock. Measure the callbacks locally.
-                        if (!closed.get()) rendered(System.nanoTime())
+                        // the monotonic clock. Keep local cadence separate.
+                        if (!closed.get()) {
+                            val now = System.nanoTime()
+                            rendered(now)
+                            feed?.outputTiming?.video(ptsUs, atNs, now)
+                        }
                     }, Handler(Looper.getMainLooper()))
                 }
                 decoder.start()

@@ -4,6 +4,7 @@
 
 mod aac;
 mod burst;
+mod clock;
 #[cfg(target_os = "android")]
 mod hevc;
 #[cfg(target_os = "android")]
@@ -417,6 +418,7 @@ struct Stream {
     failed: bool,
     startup: VecDeque<(jint, [jint; 3])>,
     samples: Samples,
+    trace: Option<Box<clock::Trace>>,
 }
 
 impl Stream {
@@ -441,6 +443,7 @@ impl Stream {
             failed: false,
             startup: VecDeque::new(),
             samples: Samples::default(),
+            trace: None,
         })
     }
 
@@ -470,6 +473,9 @@ impl Stream {
                 self.queue.submit(&video).map_err(|_| ())?;
                 self.samples.peak_pending = self.samples.peak_pending.max(self.pending.len() + 1);
                 self.video_token = self.video_token.checked_add(1).ok_or(())?;
+                if let Some(trace) = self.trace.as_mut() {
+                    trace.bind(self.video_token, video.stamp);
+                }
                 self.pending.insert(
                     self.video_token,
                     Pending {
@@ -503,6 +509,9 @@ impl Stream {
                     return Ok(());
                 }
                 self.audio_token = self.audio_token.checked_sub(1).ok_or(())?;
+                if let Some(trace) = self.trace.as_mut() {
+                    trace.bind(self.audio_token, audio.stamp);
+                }
                 (
                     3,
                     self.audio_token,
@@ -639,6 +648,20 @@ impl Stream {
             }
             5 => return Err(()),
             14 => self.placement = None,
+            15 if self.direct && self.config.answer.video.stripes == 1 => {
+                self.trace.get_or_insert_with(Box::default);
+            }
+            16 | 17 if self.visible => {
+                if let Some(trace) = self.trace.as_mut() {
+                    let ns = (u64::from(width as u32) << 32) | u64::from(height as u32);
+                    trace.observe(token, ns, kind == 17, now);
+                }
+            }
+            18 => {
+                if let Some(trace) = self.trace.as_mut() {
+                    trace.reset();
+                }
+            }
             _ => (),
         }
         Ok(())
@@ -720,44 +743,56 @@ impl Stream {
             .flatten()
             .map(|s| s.lost)
             .sum::<u64>();
+        let mut report = [0; 36 + clock::WORDS];
+        report[..36].copy_from_slice(&[
+            count(network.packets[1]),
+            count(lost),
+            count(network.rejected.iter().sum()),
+            count(stats.retired + stats.late + stats.superseded + network.assembly.discarded),
+            percentile(&samples.decode_to_commit_us, 95),
+            percentile(&samples.packet_to_commit_us, 50),
+            percentile(&samples.packet_to_commit_us, 95),
+            percentile(&samples.packet_to_commit_us, 99),
+            count(stats.submitted),
+            count(stats.decoded),
+            count(stats.retired),
+            count(stats.late),
+            count(stats.superseded),
+            count(network.assembly.discarded),
+            count(network.packets[0]),
+            count(network.retries),
+            count(network.malformed),
+            count(network.feedback_sent),
+            count(network.rejected[0]),
+            count(network.rejected[1]),
+            count(network.rejected_port.iter().sum()),
+            count(network.assembly.pictures),
+            count(sink.stalls.load(Ordering::Relaxed)),
+            count(network.assembly.skipped),
+            count(network.assembly.malformed),
+            count(network.assembly.keys),
+            count(samples.burst),
+            count(samples.peak_pending as u64),
+            percentile(&samples.decoder_us, 95),
+            percentile(&samples.assembly_us, 95),
+            jint::from(sink.priority.get().copied().unwrap_or(false)),
+            count(stats.catch_ups),
+            count(network.sender_reports[0]),
+            count(network.sender_reports[1]),
+            count(network.correlated_units[0]),
+            count(network.correlated_units[1]),
+        ]);
+        let words = if let Some(trace) = &self.trace {
+            report[36..].copy_from_slice(&trace.report());
+            &report[..]
+        } else {
+            &report[..36]
+        };
         output.call(
             self.config.generation,
             7,
             [fps, count(stats.commits), self.queue.backlog() as jint],
-            &[
-                count(network.packets[1]),
-                count(lost),
-                count(network.rejected.iter().sum()),
-                count(stats.retired + stats.late + stats.superseded + network.assembly.discarded),
-                percentile(&samples.decode_to_commit_us, 95),
-                percentile(&samples.packet_to_commit_us, 50),
-                percentile(&samples.packet_to_commit_us, 95),
-                percentile(&samples.packet_to_commit_us, 99),
-                count(stats.submitted),
-                count(stats.decoded),
-                count(stats.retired),
-                count(stats.late),
-                count(stats.superseded),
-                count(network.assembly.discarded),
-                count(network.packets[0]),
-                count(network.retries),
-                count(network.malformed),
-                count(network.feedback_sent),
-                count(network.rejected[0]),
-                count(network.rejected[1]),
-                count(network.rejected_port.iter().sum()),
-                count(network.assembly.pictures),
-                count(sink.stalls.load(Ordering::Relaxed)),
-                count(network.assembly.skipped),
-                count(network.assembly.malformed),
-                count(network.assembly.keys),
-                count(samples.burst),
-                count(samples.peak_pending as u64),
-                percentile(&samples.decoder_us, 95),
-                percentile(&samples.assembly_us, 95),
-                jint::from(sink.priority.get().copied().unwrap_or(false)),
-                count(stats.catch_ups),
-            ],
+            words,
         )
     }
 }
@@ -917,10 +952,13 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_feedback(
     second: jint,
 ) {
     if let Some(sink) = sink(id, epoch) {
-        sink.post(
-            generation as u64,
-            Work::Feedback(generation as u64, kind, [token, first, second]),
-        );
+        let work = Work::Feedback(generation as u64, kind, [token, first, second]);
+        if (15..=18).contains(&kind) {
+            // Optional timestamps never trigger pressure recovery.
+            let _ = sink.send.try_send(work);
+        } else {
+            sink.post(generation as u64, work);
+        }
     }
 }
 

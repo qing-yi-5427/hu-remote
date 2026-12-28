@@ -337,6 +337,7 @@ class LanObserve : Instrumentation() {
             referenceOnly catchUps peakPending assemblyStalls rejected beforeKey keyPictures assemblySkipped
             lost drops assemblyMalformed assemblyP95Ms receiveRetries videoRejected audioRejected
             processingQueueSize pendingCommits backlog audioQueueDrops relayErrors audioRestarts
+            audioSenderReports videoSenderReports correlatedAudio correlatedVideo
             packetToCommitP50Ms packetToCommitP95Ms packetToCommitP99Ms decoderP95Ms surfaceP95Ms""".trimIndent()
             .split(Regex("\\s+"))
     }

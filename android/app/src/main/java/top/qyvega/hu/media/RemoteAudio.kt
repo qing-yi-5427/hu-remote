@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
@@ -30,7 +31,12 @@ internal class RemoteAudio(
     context: Context,
     private val reply: (String) -> Unit,
     private val interrupted: () -> Unit,
+    private val timing: OutputTiming?,
 ) : PcmOutput {
+    constructor(context: Context, reply: (String) -> Unit, interrupted: () -> Unit) :
+        this(context, reply, interrupted, null)
+
+    private val timestamp = if (timing != null) AudioTimestamp() else null
     private val manager = context.getSystemService(AudioManager::class.java)
     private val closed = AtomicBoolean()
     private val queue = AtomicInteger()
@@ -208,6 +214,7 @@ internal class RemoteAudio(
         underruns = previousUnderruns
         track = null
         MediaLifetime.release { output.release() }
+        timing?.reset()
         accepted = 0
         samples = 0
         deviceMs = 0
@@ -218,6 +225,7 @@ internal class RemoteAudio(
 
     private fun playPacket(packet: ByteArray, bytes: Int, pending: Int, epoch: Int) {
         var output = track ?: return
+        val firstFrame = accepted
         var priming = output.playState != AudioTrack.PLAYSTATE_PLAYING
         PcmWriter.drain(bytes, { cancelled(epoch) }, SystemClock::uptimeMillis, SystemClock::sleep,
             recover = { error ->
@@ -240,13 +248,24 @@ internal class RemoteAudio(
             output.write(packet, PcmClock.HEADER + offset, size, AudioTrack.WRITE_NON_BLOCKING)
         }
         if (cancelled(epoch)) return
+        if (accepted - firstFrame == PcmClock.SAMPLES.toLong()) {
+            timing?.accepted(packet, bytes, firstFrame)
+        }
         val playing = output.playState == AudioTrack.PLAYSTATE_PLAYING
         val notify = ++samples % 25 == 0 || samples == 1 || playing != reportedPlaying
         if (notify || samples % 5 == 0) {
             val current = max(underruns, previousUnderruns + output.underrunCount)
             if (current > underruns) clock.underrun(SystemClock.elapsedRealtime())
             underruns = current
-            val deviceFrames = (accepted - output.playbackHeadPosition.toLong()) and 0xffff_ffffL
+            val head = output.playbackHeadPosition.toLong()
+            if (playing && timing?.enabled == true && timestamp != null) {
+                val at = System.nanoTime()
+                timing.audio(head, at, accepted, at, estimate = true)
+                if (runCatching { output.getTimestamp(timestamp) }.getOrDefault(false)) {
+                    timing.audio(timestamp.framePosition, timestamp.nanoTime, accepted, System.nanoTime(), estimate = false)
+                }
+            }
+            val deviceFrames = (accepted - head) and 0xffff_ffffL
             deviceMs = (deviceFrames.coerceAtMost(output.bufferSizeInFrames.toLong()) / 48).toInt()
             if (notify) report(playing, pending, deviceMs)
         }
@@ -273,6 +292,7 @@ internal class RemoteAudio(
             output.flush()
             configureReserve(output)
         }
+        timing?.reset()
         accepted = 0
         deviceMs = 0
         samples = 0
