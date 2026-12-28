@@ -1,6 +1,8 @@
+import json
 import unittest
+from pathlib import Path
 
-from phase_audit import CYCLES, LEVELS, PERIOD, analyze
+from phase_audit import CYCLES, LEVELS, PERIOD, analyze, explain, rates
 
 
 def capture(errors=None):
@@ -37,6 +39,20 @@ class PhaseAudit(unittest.TestCase):
         self.assertEqual(result["observed_total_extra"], 289)
         self.assertEqual(result["peak_abs_residual"], 5)
         self.assertEqual(result["three_period_command_shift_pairs"], 0.105)
+
+    def test_fixed_bias_and_binary32_cannot_explain_recorded_failure(self):
+        path = Path(__file__).resolve().parents[3] / "docs/native/windows-audio-rate.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        inferred = explain(record)
+        self.assertEqual(inferred["raw_excess_after_activation_pairs"], [27, 33])
+        self.assertEqual(inferred["best_unrestricted_constant_pairs"], 30)
+        self.assertEqual(inferred["best_constant_peak_abs_residual_pairs"], 3)
+        model = inferred["binary32_models"]
+        self.assertEqual(model["api_f32"]["terminal_shift_pairs"], 0)
+        self.assertAlmostEqual(model["ratio_f32"]["terminal_shift_pairs"], -0.115723)
+        self.assertAlmostEqual(model["inverse_ratio_f32"]["terminal_shift_pairs"], 0.028827)
+        self.assertFalse(record["passed_one_pair_boundary"])
+        self.assertEqual(rates(13 / 16)["api_f32"], 13 / 16)
 
     def test_reject_partial_or_impossible_observations(self):
         for before, after in [("holds=675", "holds=100"), ("min_padding=63", "min_padding=47"),
