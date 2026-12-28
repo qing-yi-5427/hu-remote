@@ -169,6 +169,7 @@ const channel = {
     send(bytes) { socket.write(Buffer.from(bytes)); },
     close() { socket.end(); this.readyState = WebSocket.CLOSED; },
     readyState:WebSocket.OPEN, binaryType:'', protocol:'',
+    get bufferedAmount() { return socket.writableLength; },
     onmessage:null, onopen:null, onerror:null, onclose:null,
 };
 rfb._sock.attach(channel);
@@ -274,7 +275,11 @@ try {
     await ready();
     await barrier();
     if (echo) await echo();
-    else {
+    else if (trace.files) {
+        const {run} = await import('../exchange_windows/limits.mjs');
+        await run(rfb,trace.files);
+        await barrier();
+    } else {
         for (const scene of trace.scenes) await testScene(scene);
         console.log("INPUT_NS=" + JSON.stringify(timings));
     }

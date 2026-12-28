@@ -573,9 +573,26 @@ impl Download {
                 // Resource fork bytes are counted for protocol completeness.
                 // Only the regular file's data fork is returned to the caller.
                 let copy = data.len().min(self.file_size - self.data.len());
-                self.data
-                    .try_reserve(copy)
-                    .map_err(|_| "文件接收内存不足。")?;
+                // EventQueue accounts for allocation capacity. Vec's normal
+                // doubling can exceed the accepted file length on the final
+                // fragment (e.g. 128 MiB delivered in 32,767-byte chunks).
+                let required = self.data.len() + copy;
+                if required > self.data.capacity() {
+                    // Grow incrementally until a whole maximum-size chunk
+                    // has arrived. Reserve the rest once, avoiding a final
+                    // 64 MiB + 128 MiB transient allocation on large files.
+                    let capacity = if self.data.len() >= MAX_CHUNK {
+                        self.file_size
+                    } else {
+                        (self.data.capacity() * 2)
+                            .max(required)
+                            .max(32 * 1024)
+                            .min(self.file_size)
+                    };
+                    self.data
+                        .try_reserve_exact(capacity - self.data.len())
+                        .map_err(|_| "文件接收内存不足。")?;
+                }
                 self.data.extend_from_slice(&data[..copy]);
                 self.received += data.len();
                 return Ok(Some(StudioEvent::TransferProgress {
@@ -732,6 +749,30 @@ mod tests {
         body[100..102].copy_from_slice(&(name.len() as u16).to_be_bytes());
         body[104..104 + name.len()].copy_from_slice(name.as_bytes());
         body
+    }
+
+    #[test]
+    fn irregular_chunks_fit_the_file_event_capacity_without_preallocating_untrusted_lengths() {
+        let mut down = Download::default();
+        let name = "odd.bin";
+        let n = 2 * MIB;
+        down.consume(101, &file_record(name, n as u64, 0), name)
+            .unwrap();
+        assert_eq!(down.data.capacity(), 0);
+        let mut total = 0;
+        while total < n {
+            let len = 32_767.min(n - total);
+            let mut part = (len as u32).to_be_bytes().to_vec();
+            part.resize(len + 4, 45);
+            down.consume(102, &part, name).unwrap();
+            assert!(down.data.capacity() <= n);
+            total += len;
+        }
+        let Some(StudioEvent::Downloaded { data, .. }) = down.consume(104, &[], name).unwrap()
+        else {
+            panic!("missing download")
+        };
+        assert!(data.len() == n && data.capacity() <= n && data.iter().all(|&v| v == 45));
     }
 
     #[test]

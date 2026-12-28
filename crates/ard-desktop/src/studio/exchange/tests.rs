@@ -200,18 +200,18 @@ fn js_v035() {
     println!("v0.3.5 image clipboard differential: {count} scenarios");
 }
 
-#[test]
-#[ignore = "run python -B qa/native/exchange_windows/loopback.py for the isolated local peer"]
-fn encrypted_loopback() {
+mod limits;
+
+fn synthetic_session() -> ard_core::Session {
     use ard_core::{
         AdvancedOptions, Authentication, ConnectCancellation, ConnectionOptions, DisplayMode,
-        Event, FrameQuality, PreparedClipboardImage, connect_advanced_direct,
+        FrameQuality, connect_advanced_direct,
     };
     let port = std::env::var("HU_EXCHANGE_PEER_PORT")
         .expect("synthetic peer port")
         .parse()
         .unwrap();
-    let session = connect_advanced_direct(
+    connect_advanced_direct(
         ConnectionOptions {
             host: "127.0.0.1".to_owned(),
             port,
@@ -226,7 +226,14 @@ fn encrypted_loopback() {
         |_| FrameQuality::FullColor,
         AdvancedOptions::default(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+#[ignore = "run python -B qa/native/exchange_windows/loopback.py for the isolated local peer"]
+fn encrypted_loopback() {
+    use ard_core::{Event, PreparedClipboardImage};
+    let session = synthetic_session();
     let c = &session.control;
     let ctx = egui::Context::default();
     let mut exchange = Exchange::new(0);
