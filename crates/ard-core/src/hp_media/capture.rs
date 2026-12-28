@@ -13,6 +13,13 @@ use std::{
 
 use super::{AssemblyGate, MediaStamp, StreamConfig, VideoCodec, VideoPicture, rtp::extend};
 
+#[cfg(any(test, feature = "qa"))]
+#[path = "waiting.rs"]
+mod waiting;
+
+const DESKTOP_PRESSURE: usize = 24;
+const DESKTOP_AGE_MS: u128 = 110;
+const FORCE_PRESSURE: usize = 52;
 const MAX_DECODE: usize = 256;
 const MAX_DECODED: usize = 64;
 const MAX_ACKS: usize = 16;
@@ -839,6 +846,11 @@ impl<T> CaptureQueue<T> {
         {
             return false;
         }
+        self.begin_catch_up(source, now);
+        true
+    }
+
+    fn begin_catch_up(&mut self, source: i64, now: Instant) {
         self.timing.guard(now);
         self.catching_up_to = Some(source);
         self.minimum_source = Some(source);
@@ -852,19 +864,22 @@ impl<T> CaptureQueue<T> {
             self.stats.superseded += u64::from(g.mask.count_ones());
             self.decoded_count -= g.mask.count_ones() as usize;
         }
-        true
     }
 
     fn catch_up_target(&self, now: Instant, android: bool) -> Option<i64> {
         let stripes = usize::from(self.config.answer.video.stripes);
         let queued = self.pending.len();
-        let threshold = if android { 5 * stripes } else { 24 };
+        let threshold = if android {
+            5 * stripes
+        } else {
+            DESKTOP_PRESSURE
+        };
         if self.held || self.catching_up() || self.established != self.full || queued < threshold {
             return None;
         }
         let oldest = self.pending.values().map(|p| p.first_at).min().unwrap();
         let age = now.saturating_duration_since(oldest).as_millis();
-        if queued < 52 && age < if android { 80 } else { 110 } {
+        if queued < FORCE_PRESSURE && age < if android { 80 } else { DESKTOP_AGE_MS } {
             return None;
         }
         let mut masks = BTreeMap::<i64, u8>::new();

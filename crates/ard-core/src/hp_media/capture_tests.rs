@@ -420,3 +420,6 @@ fn legacy_capture_oracle() {
     assert!(scenarios >= 34 && operations >= 2000);
     println!("{scenarios} scheduler runs, {operations} ordered virtual-clock checks");
 }
+
+#[path = "capture_pressure_tests.rs"]
+mod pressure;
