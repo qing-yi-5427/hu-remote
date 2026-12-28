@@ -93,6 +93,8 @@ impl PerfTrace {
                     decode_batch_sizes: [0; 4],
                     next_dxgi_ms: 0.0,
                     dxgi_presentation: Vec::new(),
+                    full: std::env::var_os("HU_QA_ALL_GPU_CALLS").is_some(),
+                    slow: Vec::new(),
                 }),
         }
     }
@@ -107,7 +109,7 @@ impl PerfTrace {
                 samples.calls += 1;
                 // Rotate the sampled slot across blocks. Always taking the
                 // sixteenth call would favor one of four interleaved stripes.
-                (matches!(phase, Phase::DisplayColorRefresh) || choose_sample(index))
+                (output.full || matches!(phase, Phase::DisplayColorRefresh) || choose_sample(index))
                     .then(|| (phase, Instant::now()))
             }),
         }
@@ -119,7 +121,15 @@ impl PerfTrace {
         if let Some((phase, start)) = sample.started
             && let Some(output) = &mut self.output
         {
-            output.phases[phase as usize].record(start.elapsed().as_secs_f64() * 1000.0);
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            output.phases[phase as usize].record(ms);
+            if output.full && ms >= 32.0 && output.slow.len() < 512 {
+                output.slow.push((
+                    PHASE_NAMES[phase as usize],
+                    start.duration_since(output.start).as_secs_f64() * 1000.,
+                    ms,
+                ));
+            }
         }
     }
 
@@ -168,7 +178,8 @@ impl Drop for PerfTrace {
                 output.path,
                 &serde_json::json!({
                     "kind": "hevc-active",
-                    "sampleEvery": SAMPLE_EVERY,
+                    "sampleEvery": if output.full { 1 } else { SAMPLE_EVERY },
+                    "slowCalls": output.slow,
                     "allCalls": ["displayColorRefresh"],
                     "workerLifetimeMs": output.start.elapsed().as_secs_f64() * 1000.0,
                     "decodeAheadBatchCountsForSizes1To4": output.decode_batch_sizes,
@@ -214,6 +225,8 @@ struct PerfOutput {
     decode_batch_sizes: [u64; 4],
     next_dxgi_ms: f64,
     dxgi_presentation: Vec<(f64, Option<(u32, i32)>)>,
+    full: bool,
+    slow: Vec<(&'static str, f64, f64)>,
 }
 
 #[cfg(feature = "qa")]
@@ -264,6 +277,7 @@ impl Samples {
             "estimatedTotalMs": (self.count != 0).then(|| self.total * self.calls as f64 / self.count as f64),
             "p50Ms": quantile(50),
             "p95Ms": quantile(95),
+            "p99Ms": quantile(99),
             "maxMs": (self.count != 0).then_some(self.max),
         })
     }
