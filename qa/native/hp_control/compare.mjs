@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // The old viewer is used only as a test oracle. Fixtures are synthetic.
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -76,20 +76,25 @@ function displayVectors() {
     }
 }
 
+import { negotiationVectors, verifyOffers } from './negotiation.mjs';
+
 feedbackVectors();
 displayVectors();
+await negotiationVectors(row,hex);
 
 const temp = mkdtempSync(join(tmpdir(),'hu-control-'));
 try {
     const file = join(temp,'vectors.tsv');
+    const offers = join(temp,'offers.txt');
     writeFileSync(file, rows.join('\n') + '\n');
     console.log('Comparing', rows.length, 'synthetic records against the local v0.3.5 viewer');
     const run = spawnSync('cargo', ['test','--locked','-p','ard-core','hp_control::differential::js_v035','--','--ignored','--exact','--nocapture'], {
-        cwd:root, env:{...process.env,HU_CONTROL_VECTORS:file}, encoding:'utf8', stdio:['ignore','pipe','inherit'],
+        cwd:root, env:{...process.env,HU_CONTROL_VECTORS:file,HU_NATIVE_OFFERS:offers}, encoding:'utf8', stdio:['ignore','pipe','inherit'],
     });
     if (run.error) throw run.error;
     process.stdout.write(run.stdout);
     if (run.status !== 0 || !run.stdout.includes('1 passed')) process.exitCode = 1;
+    else await verifyOffers(rows,readFileSync(offers,'utf8'));
 } finally {
     rmSync(temp, {recursive:true, force:true});
 }

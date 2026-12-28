@@ -34,12 +34,82 @@ fn js_v035() {
     let vectors = std::fs::read_to_string(file).unwrap();
     let mut streams: [_; 4] = std::array::from_fn(|_| Reception::new(24.0));
     let mut rate = VideoRateFeedback::default();
+    let mut offers = Vec::new();
     let mut previous = None;
     let mut counts = std::collections::BTreeMap::new();
     for line in vectors.lines() {
         let v = line.split('\t').collect::<Vec<_>>();
         *counts.entry(v[0]).or_insert(0usize) += 1;
         match v[0] {
+            "hello" => {
+                let actual =
+                    parse_message1(&bytes(v[1])).map_or_else(|_| "-".to_string(), |s| s.join("|"));
+                assert_eq!(actual, v[2], "{line}");
+            }
+            "ports" => {
+                let actual = parse_stream_ports(&bytes(v[1]));
+                let expected = (v[2] != "-").then(|| Ports {
+                    audio: parse(v[2]),
+                    video: parse(v[3]),
+                });
+                assert_eq!(actual, expected, "{line}");
+            }
+            "offer" => {
+                let secrets = negotiation::Secrets {
+                    session_id: std::array::from_fn(|i| 0xa0 + i as u8),
+                    keys: Box::new(StreamKeys {
+                        audio: std::array::from_fn(|i| i as u8),
+                        video: std::array::from_fn(|i| 255 - i as u8),
+                    }),
+                    audio_ssrc: 0x11223344,
+                    video_ssrc: 0xf1e2d3c4,
+                    call_ids: [
+                        "6c2abaf6-be13-413a-9c3e-2094daf1c85b".into(),
+                        "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE".into(),
+                    ],
+                };
+                let ntp = ntp_from_unix_ms(parse(v[1]));
+                assert_eq!(ntp, parse::<u64>(v[2]));
+                let codecs = v[3].split(',').filter_map(codec).collect::<Vec<_>>();
+                let out = negotiation::build_offer(
+                    &secrets,
+                    ntp,
+                    &Endpoint::default(),
+                    &codecs,
+                    parse(v[4]),
+                    parse(v[5]),
+                )
+                .unwrap();
+                // zlib-rs and CompressionStream are free to choose different
+                // legal DEFLATE tokens. JS verifies every raw field and both
+                // inflated protobuf payloads in a second, independent pass.
+                offers.push(
+                    out.iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>(),
+                );
+            }
+            "answer" => {
+                let actual = parse_answer(&bytes(v[2]), parse(v[1])).map_or_else(
+                    |_| "-".to_string(),
+                    |ans| {
+                        format!(
+                            "{},{},{},{},{},{}",
+                            ans.version,
+                            ans.audio_ssrc,
+                            ans.video.ssrc,
+                            ans.video.width,
+                            ans.video.height,
+                            ans.video.stripes
+                        )
+                    },
+                );
+                assert_eq!(
+                    actual, v[3],
+                    "answer #{} expected {} requested {}",
+                    counts["answer"], v[3], v[1]
+                );
+            }
             "displayDefault" => {
                 let default = virtual_display_message(None).unwrap();
                 assert_eq!(default, bytes(v[1]));
@@ -166,5 +236,11 @@ fn js_v035() {
         }
     }
     assert_eq!(counts["rtp"], 16600);
+    assert_eq!(offers.len(), 24);
+    std::fs::write(
+        std::env::var_os("HU_NATIVE_OFFERS").unwrap(),
+        offers.join("\n"),
+    )
+    .unwrap();
     println!("JS vs Rust comparison passed {counts:?}");
 }
