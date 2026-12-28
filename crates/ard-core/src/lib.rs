@@ -7,6 +7,7 @@ pub use display::RemoteDisplay;
 mod events;
 mod exchange;
 mod frame;
+mod legacy_pixels;
 pub mod hp_control;
 pub mod hp_media;
 pub mod identity;
