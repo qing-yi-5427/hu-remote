@@ -340,3 +340,16 @@ python -B qa/native/test_panel_report.py
 python -B qa/native/windows_ab.py --build native --exe target/release/hu-remote.exe --mode virtual --chrome 640 480 --panels --seconds 11 --theme light --language zh-CN --output target/panels-zh
 python -B qa/native/windows_ab.py --build native --exe target/release/hu-remote.exe --mode virtual --chrome 640 480 --panels --seconds 11 --theme dark --language en --output target/panels-en
 ```
+
+QA 程序 `8e595ab8` 在 150% 缩放下完成上述两轮，已逐张查看简中浅色和英文深色的实际截图。640×480 内容区的输入面板可滚动，恢复默认、取消和保存保留在底部。剪贴板、收发文件面板均能显示并关闭。私有桌面没有获得前台控制，发送和读取按钮保持禁用。另行查看三张空白访客表单，观看、控制、只读控制分别保留各自的方式与提示。只读控制明确说明获批后仍只能观看。未向真实 Mac 发送访客申请。
+
+### 文件和剪贴板授权的持续性
+
+`3403bf6`、`a3db456` 将文件、剪贴板任务绑定到发起时的可写会话。后台线程不持有会话的强引用。切换只读、失去虚拟屏或断开会使先前的许可失效，重新获准后不会恢复旧任务。已确认的虚拟屏普通改尺寸时，指针坐标可能暂不可用，文件和文本传输仍可用。权限检查还保留本机的前台窗口、剪贴板序号和目标文件状态检查。
+
+```powershell
+cargo test --offline --locked -p ard-core --lib -- session::access session::tests::resize
+python -B qa/native/exchange_windows/loopback.py
+```
+
+新增用例覆盖不同会话、短暂只读往返、临时丢失显示授权、仅解码恢复以及旧上传完成通知先于下一次界面刷新到达。加密回环核对 279 条记录，上传 0、32,769、2,097,153 字节，最大文件再次下载后逐字节一致。取消、图片发送与读取、模拟粘贴和 Finder 选择均完成。未调用用户的系统剪贴板。
