@@ -3,6 +3,7 @@
 No app paths, serials, package list, PIDs or hardware identifiers are exported.
 Samples cover the complete instrumentation process, including startup and exit.
 """
+
 import re
 import statistics
 import subprocess
@@ -18,8 +19,12 @@ else:
 def pss(report):
     """Use App Summary PSS KiB only. Graphics PSS is not physical GPU memory."""
     result = {}
-    for name, field in (("TOTAL PSS", "totalPssKiB"), ("Native Heap", "nativePssKiB"),
-                        ("Java Heap", "javaPssKiB"), ("Graphics", "graphicsPssKiB")):
+    for name, field in (
+        ("TOTAL PSS", "totalPssKiB"),
+        ("Native Heap", "nativePssKiB"),
+        ("Java Heap", "javaPssKiB"),
+        ("Graphics", "graphicsPssKiB"),
+    ):
         match = re.search(r"(?m)^\s*" + name + r":\s*(\d+)\b", report)
         if match:
             result[field] = int(match[1])
@@ -60,7 +65,7 @@ def aggregate(points):
     result = {}
     for key in sorted(set().union(*(s.keys() for s in points))):
         values = [s[key] for s in points if key in s]
-        result[key] = dict(n=len(values), median=round(statistics.median(values), 3), max=max(values))
+        result[key] = {"n": len(values), "median": round(statistics.median(values), 3), "max": max(values)}
     return result
 
 
@@ -83,9 +88,13 @@ class ProcessSampler:
         self.thread.join(timeout=10)
 
     def report(self):
-        return dict(scope="instrumentation", samples=len(self.points),
-                    partial=self.thread.is_alive() or self.missing > 0,
-                    failedReads=self.missing, measures=aggregate(self.points))
+        return {
+            "scope": "instrumentation",
+            "samples": len(self.points),
+            "partial": self.thread.is_alive() or self.missing > 0,
+            "failedReads": self.missing,
+            "measures": aggregate(self.points),
+        }
 
     def _run(self):
         def host():
@@ -121,10 +130,21 @@ class ProcessSampler:
             start = end
             if self.gpu:
                 try:
-                    row.update(gpu_metrics(subprocess.check_output([
-                        "nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"
-                    ], timeout=2, stderr=subprocess.DEVNULL, encoding="ascii",
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))))
+                    row.update(
+                        gpu_metrics(
+                            subprocess.check_output(
+                                [
+                                    "nvidia-smi",
+                                    "--query-gpu=utilization.gpu,memory.used",
+                                    "--format=csv,noheader,nounits",
+                                ],
+                                timeout=2,
+                                stderr=subprocess.DEVNULL,
+                                encoding="ascii",
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            )
+                        )
+                    )
                 except (OSError, UnicodeError, subprocess.SubprocessError):
                     self.gpu = False
             if row:

@@ -1,10 +1,12 @@
 """Offline checks for Android comparisons and their failure conditions."""
+
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock
 
 if __package__:
-    from . import native_compare as comparison, process_metrics
+    from . import native_compare as comparison
+    from . import process_metrics
 else:
     import native_compare as comparison
     import process_metrics
@@ -20,16 +22,20 @@ class NativeReports(TestCase):
             Graphics:    3600                           3600
            TOTAL PSS:    9503                         TOTAL RSS: 12500
         """
-        self.assertEqual(comparison.pss(sample), {
-            "totalPssKiB": 9503, "javaPssKiB": 1500, "nativePssKiB": 2501, "graphicsPssKiB": 3600})
+        self.assertEqual(
+            comparison.pss(sample),
+            {"totalPssKiB": 9503, "javaPssKiB": 1500, "nativePssKiB": 2501, "graphicsPssKiB": 3600},
+        )
         self.assertEqual(comparison.pss("TOTAL RSS: 55000"), {})
 
     def test_gpu_telemetry_is_optional_and_not_attributed_to_the_app(self):
         self.assertEqual(process_metrics.gpu_metrics("6, 1834\n"), {"hostGpuPct": 6, "hostUsedVRAMMiB": 1834})
         for ambiguous in ("N/A, 100", "120, 0", "9, 12\n1, 13", ""):
             self.assertEqual(process_metrics.gpu_metrics(ambiguous), {})
-        self.assertEqual(process_metrics.aggregate([{}, dict(mainCpuPct=75), dict(mainCpuPct=125)]),
-                         {"mainCpuPct": {"n": 2, "median": 100, "max": 125}})
+        self.assertEqual(
+            process_metrics.aggregate([{}, {"mainCpuPct": 75}, {"mainCpuPct": 125}]),
+            {"mainCpuPct": {"n": 2, "median": 100, "max": 125}},
+        )
         self.assertEqual(process_metrics.aggregate([]), {})
 
     def test_main_cpu_uses_clock_ticks_and_rejects_restarts(self):
@@ -53,14 +59,28 @@ class NativeReports(TestCase):
                 comparison.producer(dev, app)
 
     def test_profiles_have_distinct_stages(self):
-        values = dict(p50=1, p95=2, p99=3, p100=4)
-        valid = dict(ms=10000, direct=600, frames=600, uploadMs=values, submitMs=values,
-                     submitGapMs=values, variant="N", overflow=False)
+        values = {"p50": 1, "p95": 2, "p99": 3, "p100": 4}
+        valid = {
+            "ms": 10000,
+            "direct": 600,
+            "frames": 600,
+            "uploadMs": values,
+            "submitMs": values,
+            "submitGapMs": values,
+            "variant": "N",
+            "overflow": False,
+        }
         sanitized = comparison.native_stages(dict(valid, unrelated="ignore"), 10)
         self.assertNotIn("unrelated", sanitized)
         self.assertEqual(sanitized["submitGapMs"]["max"], 4)
-        for invalid in (dict(overflow=True), dict(direct=599), dict(variant="B"),
-                        dict(ms=11000), dict(ms=float("nan")),
-                        dict(submitMs=dict(values, p50=3)), dict(uploadMs=dict(values, p95=False))):
+        for invalid in (
+            {"overflow": True},
+            {"direct": 599},
+            {"variant": "B"},
+            {"ms": 11000},
+            {"ms": float("nan")},
+            {"submitMs": dict(values, p50=3)},
+            {"uploadMs": dict(values, p95=False)},
+        ):
             with self.assertRaises(ValueError):
                 comparison.native_stages(dict(valid, **invalid), 10)

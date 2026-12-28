@@ -5,37 +5,44 @@ and time each engine's own stages. All actual paired measurements use normal
 debug-app sessions and SurfaceFlinger. Never join samples across layers.
 """
 
-from argparse import ArgumentParser
-from contextlib import ExitStack
 import json
 import math
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import threading
 import time
+from argparse import ArgumentParser
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import hp_surface, standard_compare as standard, tablet
+    from . import hp_surface, tablet
+    from . import standard_compare as standard
     from .process_metrics import cpu, pss, task_time
 else:
-    from process_metrics import cpu, pss, task_time
     import hp_surface
     import standard_compare as standard
     import tablet
+    from process_metrics import cpu, pss, task_time
 
 
 def native_stages(raw, seconds):
     if raw.get("variant") != "N" or raw.get("overflow") is not False:
         raise ValueError("Expected native profile")
-    if (type(raw["frames"]) is not int or raw["frames"] != raw["direct"]
-            or not 1 < raw["frames"] <= 10000 or type(raw["ms"]) not in (int, float)
-            or not math.isfinite(raw["ms"]) or abs(raw["ms"] / 1000 - seconds) > .5):
+    if (
+        type(raw["frames"]) is not int
+        or raw["frames"] != raw["direct"]
+        or not 1 < raw["frames"] <= 10000
+        or type(raw["ms"]) not in (int, float)
+        or not math.isfinite(raw["ms"])
+        or abs(raw["ms"] / 1000 - seconds) > 0.5
+    ):
         raise ValueError("Invalid native sample")
     stages = {k: raw[k] for k in ("ms", "frames")}
     for name in ("uploadMs", "submitMs", "submitGapMs"):
         values = [raw[name][k] for k in ("p50", "p95", "p99", "p100")]
-        if (any(type(v) not in (float, int) or not math.isfinite(v) or v < 0 for v in values)
-                or values != sorted(values)):
+        if any(type(v) not in (float, int) or not math.isfinite(v) or v < 0 for v in values) or values != sorted(
+            values
+        ):
             raise ValueError("Invalid or unordered native timings")
         stages[name] = dict(zip(("p50", "p95", "p99", "max"), values))
     return stages
@@ -61,7 +68,7 @@ def wait_motion(path, seen, fps):
                 return s["motionId"]
         except ValueError:
             pass
-        time.sleep(.2)
+        time.sleep(0.2)
     raise RuntimeError("Timed out waiting for an encrypted desktop session")
 
 
@@ -107,9 +114,19 @@ def run(args):
             raise ValueError("The clients must be independent APKs")
         hz = int(dev.shell("getconf", "CLK_TCK"))
         rows, profiles = [], {}
-        report = dict(seed=args.seed, order=order, environment=environment, apk=digest,
-                      seconds=args.seconds, ceiling=args.ceiling, grid=args.grid, fps=args.fps, profiles=profiles,
-                      rows=rows, complete=False)
+        report = {
+            "seed": args.seed,
+            "order": order,
+            "environment": environment,
+            "apk": digest,
+            "seconds": args.seconds,
+            "ceiling": args.ceiling,
+            "grid": args.grid,
+            "fps": args.fps,
+            "profiles": profiles,
+            "rows": rows,
+            "complete": False,
+        }
         args.output.parent.mkdir(parents=True, exist_ok=True)
         stream = stack.enter_context(args.output.open("x", encoding="utf-8"))
 
@@ -154,8 +171,13 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--pairs", type=int, choices=range(1, 5), default=4)
     parser.add_argument("--seconds", type=int, choices=range(10, 121), metavar="10..120", default=120)
-    parser.add_argument("--fps", type=int, choices=standard.RATES, default=60,
-                        help="Source rate, must match SurfaceFlinger refresh for a clean sample")
+    parser.add_argument(
+        "--fps",
+        type=int,
+        choices=standard.RATES,
+        default=60,
+        help="Source rate, must match SurfaceFlinger refresh for a clean sample",
+    )
     parser.add_argument("--grid", action="store_true")
     parser.add_argument("--seed", type=int, default=1226)
     parser.add_argument("--ceiling", type=float, default=40)
