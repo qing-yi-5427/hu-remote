@@ -5,6 +5,8 @@ A's frozen test APK always requests a 1920x1080 desktop. Issue that same
 request from B. The local server can answer with a larger video raster,
 which both clients must actually decode. This isolates media playback. A
 real Mac's 4K negotiation is a separate test. Nothing is installed here.
+--source-hz sets the cadence of the same encoded pictures. --refresh is
+the independent panel rate checked from SurfaceFlinger in every window.
 """
 
 import argparse
@@ -25,7 +27,16 @@ else:
     import tablet
 
 ANDROID = Path(__file__).resolve().parents[1]
-LIMITS = {"minCommitHz": 58, "minSurfaceHz": 55, "maxSurfaceOver50ms": 0, "requireContinuity": True}
+
+
+def limits_for(hz):
+    """Keep the 60 Hz tolerances in absolute frames per second at higher rates."""
+    if type(hz) is not int or hz not in standard.RATES:
+        raise ValueError("Unknown source rate")
+    return {"minCommitHz": hz - 2, "minSurfaceHz": hz - 5, "maxSurfaceOver50ms": 0, "requireContinuity": True}
+
+
+LIMITS = limits_for(60)
 CLIENT_REQUEST = "1920x1080"
 APKS = ("debug/app-debug.apk", "androidTest/debug/app-debug-androidTest.apk")
 RESOURCES = ("mainCpuPct", "totalPssKiB", "hostCpuPct", "hostGpuPct", "hostUsedVRAMMiB")
@@ -83,7 +94,8 @@ def measure(args, variant, *, audio_start_ms=None):
     with TemporaryDirectory() as work, ExitStack() as cleanup:
         log = tablet.MediaLog(
             Path(work) / "trial.json",
-            limits=LIMITS,
+            limits=limits_for(getattr(args, "source_hz", 60)),
+            video_hz=getattr(args, "source_hz", 60),
             windows=args.windows,
             fresh_cycles=1,
             size=args.size,
@@ -122,9 +134,14 @@ def number(value):
     return type(value) in (float, int) and math.isfinite(value) and value >= 0
 
 
-def assess(report, size, windows, refresh, video_burst_us=0):
+def assess(report, size, windows, refresh, video_burst_us=0, source_hz=None):
     """A failed threshold invalidates the run. Do not pool away a bad window."""
+    # Before the fixture clock was exported the only supported cadence was 60 Hz.
+    hz = 60 if source_hz is None else source_hz
+    limits = limits_for(hz)
     flags = []
+    if hz > refresh:
+        flags.append("refresh-source")
     if not report.get("complete") or report.get("functionalPassed") is not True:
         flags.append("functional")
     sessions = report.get("sessions", [])
@@ -140,10 +157,10 @@ def assess(report, size, windows, refresh, video_burst_us=0):
     ):
         flags.append("audit")
     if (
-        report.get("performanceLimits") != LIMITS
+        report.get("performanceLimits") != limits
         or report.get("performancePassed") is not True
         or report.get("passed") is not True
-        or tablet.performance_failures(sessions, LIMITS, report.get("vmUdpRcvbufErrorsDelta"))
+        or tablet.performance_failures(sessions, limits, report.get("vmUdpRcvbufErrorsDelta"))
     ):
         flags.append("performance")
     geometry = (*map(int, size.split("x")), 1)
@@ -163,8 +180,15 @@ def assess(report, size, windows, refresh, video_burst_us=0):
         flags.append("source-burst")
     if source.get("requestedStripes") != [1]:
         flags.append("offer")
+    if source_hz is not None or "videoHz" in source or "videoClockHz" in source:
+        clock = 24_000 if report.get("senderReports") is True else 90_000
+        if type(source.get("videoHz")) is not int or source["videoHz"] != hz:
+            flags.append("source-rate")
+        if type(source.get("videoClockHz")) is not int or source["videoClockHz"] != clock:
+            flags.append("source-clock")
     if any(
-        not number(source.get(key)) or source[key] >= 25000 for key in ("peakFrameSendGapUs", "peakAudioSendGapUs")
+        not number(source.get(key)) or source[key] >= threshold
+        for key, threshold in (("peakFrameSendGapUs", 1_500_000 / hz), ("peakAudioSendGapUs", 25_000))
     ):
         flags.append("source-jitter")
     if any(app.get("resources", {}).get(key) != 0 for key in ("codecErrors", "trackErrors", "finalUnderruns")):
@@ -237,6 +261,10 @@ def paired(rows):
 
 
 def run(args):
+    hz = getattr(args, "source_hz", 60)
+    limits_for(hz)
+    if hz > args.refresh or getattr(args, "video_burst_us", 0) * hz >= 1_000_000:
+        raise ValueError("The source rate must fit the display and the packet groups must fit one frame")
     baseline = environment(args)
     order = standard.schedule(args.seed, args.pairs)
     report = {
@@ -246,6 +274,7 @@ def run(args):
         "requested": CLIENT_REQUEST,
         "fixture": args.size,
         "refreshHz": args.refresh,
+        "sourceHz": hz,
         "windows": args.windows,
         "videoBurstUs": getattr(args, "video_burst_us", 0),
         "rows": [],
@@ -267,7 +296,7 @@ def run(args):
             if environment(args) != baseline:
                 raise ValueError("HP environment changed")
             result = measure(args, variant)
-            flags = assess(result, args.size, args.windows, args.refresh, report["videoBurstUs"])
+            flags = assess(result, args.size, args.windows, args.refresh, report["videoBurstUs"], hz)
             report["rows"].append({"variant": variant, "flags": flags, "report": result})
             write()
             print(variant, "flags", flags, flush=True)
@@ -288,6 +317,8 @@ def main():
     parser.add_argument("--native", type=Path, default=ANDROID / "app/build/native/outputs/apk")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--refresh", type=int, required=True, choices=standard.RATES)
+    parser.add_argument("--source-hz", type=int, choices=standard.RATES, default=60,
+                        help="Replay the same encoded pictures at this rate, up to --refresh")
     parser.add_argument("--video-burst-us", type=int, choices=range(12001), default=0, metavar="0..12000",
                         help="Diagnostic single-stream group pacing before each original frame deadline")
     parser.add_argument("--seed", type=int, default=1226)

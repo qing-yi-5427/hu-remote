@@ -18,7 +18,7 @@ def trial(ms=100):
     report = test_hp_compare.trial()
     report.update(audioStartMs=ms, senderReports=True, requireOutputTimestamps=True)
     session = report["sessions"][0]
-    session["fixture"].update(audioSenderReports=15, videoSenderReports=15)
+    session["fixture"].update(videoClockHz=24_000, audioSenderReports=15, videoSenderReports=15)
     for index, window in enumerate(session["android"]["windows"], 1):
         window.update(
             audioStartFrames=ms * 48,

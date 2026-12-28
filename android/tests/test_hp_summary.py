@@ -43,6 +43,25 @@ def read(record):
 
 
 class HpSummary(unittest.TestCase):
+    def test_independent_source_panel_and_clock_are_checked_before_export(self):
+        record = sample()
+        self.assertNotIn("sourceHz", read(record)[0])
+        record["sourceHz"] = 90
+        for row in record["rows"]:
+            row["report"] = test_hp_compare.fast_trial(90)
+        record["pairsBminusA"] = summary.hp.paired(record["rows"])
+        window = read(record)[0]
+        self.assertEqual(window["targetHz"], 120)
+        self.assertEqual(window["sourceHz"], 90)
+        self.assertEqual(window["source_videoHz"], 90)
+        self.assertEqual(window["source_videoClockHz"], 90_000)
+        for hz in (60, 120, 144, 59.9, None):
+            with self.assertRaises(summary.schema.probe.ProbeError):
+                read(dict(record, sourceHz=hz))
+        record["videoBurstUs"] = 11112
+        with self.assertRaises(summary.schema.probe.ProbeError):
+            read(record)
+
     def test_every_window_is_reported_and_local_strings_are_absent(self):
         record = sample()
         record["environment"]["localLog"] = "private"

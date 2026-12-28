@@ -43,6 +43,7 @@ def trial():
         }
     peer = example.peer()
     peer.update(
+        videoHz=60, videoClockHz=90_000,
         requestedStripes=[1], width=3840, height=2160, stripes=1, peakFrameSendGapUs=16670, peakAudioSendGapUs=10002
     )
     measures = {name: {"median": 12.5, "max": 32.1, "n": 8} for name in hp.RESOURCES}
@@ -60,11 +61,68 @@ def trial():
     }
 
 
+def fast_trial(hz):
+    report = trial()
+    report["performanceLimits"] = hp.limits_for(hz)
+    session = report["sessions"][0]
+    session["fixture"].update(videoHz=hz, peakFrameSendGapUs=1_025_000 // hz)
+    for window in session["android"]["windows"]:
+        window.update(commitsHz=hz - 1)
+        window["surface"].update(fps=hz - 3, refreshHz=max(120, hz))
+    return report
+
+
 def flags(report):
     return hp.assess(report, "3840x2160", 2, 120)
 
 
 class Comparison(TestCase):
+    def test_high_rate_keeps_every_gate_and_rejects_60_hz_aliasing(self):
+        for hz in (90, 120, 144):
+            def reasons():
+                return hp.assess(report, "3840x2160", 2, max(120, hz), source_hz=hz)
+
+            report = fast_trial(hz)
+            self.assertEqual(reasons(), [])
+            self.assertIn("refresh-source", hp.assess(report, "3840x2160", 2, 60, source_hz=hz))
+            self.assertIn("source-rate", flags(report))
+            session = report["sessions"][0]
+            session["android"]["windows"][-1]["surface"]["fps"] = hz - 5.1
+            self.assertIn("performance", reasons())
+            session["android"]["windows"][-1]["surface"]["fps"] = hz - 5
+            self.assertEqual(reasons(), [])
+            session["android"]["windows"][0]["commitsHz"] = 60
+            self.assertIn("performance", reasons())
+            session["android"]["windows"][0]["commitsHz"] = hz - 2
+            session["fixture"]["peakFrameSendGapUs"] = 1_500_000 // hz + 1
+            self.assertIn("source-jitter", reasons())
+            session["fixture"]["peakFrameSendGapUs"] -= 2
+            self.assertEqual(reasons(), [])
+            session["fixture"]["peakAudioSendGapUs"] = 25_000
+            self.assertIn("source-jitter", reasons())
+            session["fixture"].update(peakAudioSendGapUs=24_999, videoClockHz=24_000)
+            self.assertIn("source-clock", reasons())
+            report["senderReports"] = True
+            self.assertEqual(reasons(), [])
+            del session["fixture"]["videoHz"]
+            self.assertIn("source-rate", reasons())
+
+    def test_legacy_rate_only_when_no_new_metadata(self):
+        report = trial()
+        peer = report["sessions"][0]["fixture"]
+        del peer["videoHz"], peer["videoClockHz"]
+        self.assertEqual(flags(report), [])
+        self.assertIn("source-rate", hp.assess(report, "3840x2160", 2, 120, source_hz=60))
+        peer.update(videoHz=60, videoClockHz=90_000)
+        self.assertEqual(hp.tablet.fixture_counts(peer)["videoClockHz"], 90_000)
+
+    def test_reject_invalid_rates_before_opening_a_device(self):
+        with patch.object(hp, "environment") as adb:
+            for hz, burst in ((30, 0), (120, 8334), (144, 0), (120.0, 0), (0, 0)):
+                with self.assertRaises(ValueError):
+                    hp.run(SimpleNamespace(source_hz=hz, refresh=120, video_burst_us=burst))
+            adb.assert_not_called()
+
     def test_every_window_and_original_requirements_remain_mandatory(self):
         report = trial()
         self.assertEqual(flags(report), [])

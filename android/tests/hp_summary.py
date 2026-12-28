@@ -64,11 +64,16 @@ def rows(raw, batch=1):
     size = schema.category(summary, "fixture", ("1920x1080", "3840x2160"))
     refresh = summary["refreshHz"]
     burst = summary.get("videoBurstUs", 0)
+    hz = summary.get("sourceHz", 60)
     schema.check(
         type(burst) is int
         and 0 <= burst <= 12000
         and type(refresh) is int
         and refresh in hp.standard.RATES
+        and type(hz) is int
+        and hz in hp.standard.RATES
+        and hz <= refresh
+        and burst * hz < 1_000_000
         and type(windows) is int
         and 2 <= windows <= 12
         and summary["requested"] == hp.CLIENT_REQUEST,
@@ -85,9 +90,11 @@ def rows(raw, batch=1):
         "senderSha256": digest(env["senderSha256"]),
         "reportSha256": hashlib.sha256(raw).hexdigest(),
     }
+    if "sourceHz" in summary:
+        meta["sourceHz"] = hz
     for kind, row in zip(order, summary["rows"], strict=True):
         schema.check(kind == row["variant"], "trial order mismatch")
-        expected = hp.assess(row["report"], size, windows, refresh, burst)
+        expected = hp.assess(row["report"], size, windows, refresh, burst, summary.get("sourceHz"))
         schema.check(expected == row["flags"], "changed trial flags")
     pairs = hp.paired(summary["rows"])
     schema.check(pairs == summary["pairsBminusA"], "changed paired results")
@@ -118,6 +125,9 @@ def rows(raw, batch=1):
             "comparable": int(not pairs[pair]["flags"]),
             "vmUdpRcvbufErrorsDelta": schema.metric(report, "vmUdpRcvbufErrorsDelta"),
         }
+        if "sourceHz" in summary:
+            for key in ("videoHz", "videoClockHz"):
+                common["source_" + key] = schema.metric(source, key)
         for key in SOURCE:
             common["source_" + key] = schema.metric(source, key)
         for key in schema.MEASURES:
@@ -150,7 +160,9 @@ def main():
         "duplicate report",
     )
     with args.output.open("x", encoding="utf-8", newline="") as output:
-        writer = csv.DictWriter(output, tuple(data[0]), lineterminator="\n")
+        # Preserve historic columns. Mixed runs leave unavailable values empty.
+        columns = tuple(dict.fromkeys(key for row in data for key in row))
+        writer = csv.DictWriter(output, columns, lineterminator="\n")
         writer.writeheader()
         writer.writerows(data)
     print(

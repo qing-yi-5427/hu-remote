@@ -71,7 +71,7 @@ TUNNEL_VIDEO = "packets packetsPerSecond durationMs gapsGe25ms gapsGt50ms peakGa
 OFFER = "atMs offer requested stripes frames videoPackets audioPackets videoFeedback audioFeedback rejectedFeedback".split()
 FIXTURE = OFFER[3:] + """session sessionElapsedMs offers width height videoBytes acks rateReports pauseMs pauseCount
     pauseAtMs pauseAtOffer pauseAtFrame pauseElapsedMs workerStopTimeouts peakAudioSendGapUs peakFrameSendGapUs
-    videoBurstUs videoBurstGroups
+    videoBurstUs videoBurstGroups videoHz videoClockHz
     audioSenderReports videoSenderReports rejectedBeforeRestartMedia rejectedAudioFeedback rejectedVideoFeedback""".split()
 SILENCE_MS = 3000
 
@@ -415,7 +415,8 @@ class MediaLog:
     """Pair by fixture connection order and instrumentation cycle, never by a nearest timestamp."""
     def __init__(self, path=None, pause_ms=0, require_reoffer=False, limits=None, windows=1, fresh_cycles=0,
                  size=None, stripes=None, sender_reports=False, require_timestamps=False, video_burst_us=0,
-                 audio_start_ms=None):
+                 audio_start_ms=None, video_hz=60):
+        self.video_hz = video_hz
         self.audio_start_ms = audio_start_ms
         self.video_burst_us = video_burst_us
         self.sender_reports, self.require_timestamps = sender_reports, require_timestamps
@@ -565,6 +566,8 @@ def fixture(stack, name, media=None, *, motion=None):
         args.extend(("--pause-ms", str(media.pause_ms)))
     if media and getattr(media, "sender_reports", False) is True:
         args.append("--sender-reports")
+    if media and getattr(media, "video_hz", 60) != 60:
+        args.extend(("--hz", str(media.video_hz)))
     if media and getattr(media, "video_burst_us", 0):
         args.extend(("--video-burst-us", str(media.video_burst_us)))
     if media and media.windows > 1:
