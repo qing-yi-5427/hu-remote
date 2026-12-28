@@ -400,8 +400,26 @@ impl ImageSync {
             .recheck(now, false, |t| request(t.kind, t.sequence))
     }
 
+    /// The core has already removed one request on delivery. Keep the
+    /// other slots, including stale ones still awaiting a terminal event.
+    pub(super) fn discard_image_reply(&self) {
+        self.0.borrow_mut().reads.pop_front();
+    }
+
     pub(crate) fn revoke(&self) {
-        self.0.borrow_mut().invalidate(true);
+        let mut f = self.0.borrow_mut();
+        f.invalidate(true);
+        // A delivery only means the write was admitted. The writer can
+        // drop it on revocation. Mac contents can also change while sync
+        // is disabled, so the same sequence must be sent again on paste.
+        f.initial = None;
+        f.delivered = None;
+        f.published = None;
+        f.local_hash = None;
+        f.remote_hash = None;
+        f.recheck = None;
+        f.automatic_completed = false;
+        f.notice = None;
     }
     pub(crate) fn pause(&self) {
         self.0.borrow_mut().invalidate(false);

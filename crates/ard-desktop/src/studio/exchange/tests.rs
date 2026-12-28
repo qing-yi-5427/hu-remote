@@ -130,6 +130,57 @@ fn explicit_paste_of_baseline_waits_for_image_then_fires_once() {
 }
 
 #[test]
+fn revocation_rebaselines_images_without_forgetting_replies_in_flight() {
+    let x = ImageSync::default();
+    let now = Instant::now();
+    x.start(Some(8));
+    assert!(!x.paste(9));
+    x.0.borrow_mut().complete(9, [7; 32]);
+    assert_eq!(x.take_paste(), Some(9));
+    x.pause();
+    assert!(x.paste(9)); // Focus loss alone is not a different copy.
+    x.request(Read::Copy, 9, now);
+    x.0.borrow_mut().published = Some(10);
+    x.revoke();
+    assert_eq!(x.published(), None);
+    assert_eq!(x.0.borrow().local_hash, None);
+    assert_eq!(x.0.borrow().remote_hash, None);
+    x.start(Some(9));
+    x.local_image(9);
+    assert!(x.0.borrow().publishing.is_none());
+    assert!(!x.paste(9));
+    assert_eq!(x.pending_paste(), Some(9));
+    x.cancel_paste();
+    assert!(x.begin_manual(Read::Finder, 9, now));
+    assert!(x.text_at(text("stale"), now).is_none());
+    assert!(x.0.borrow().reply.is_none());
+    assert!(x.text_at(text("current"), now).is_none());
+    assert!(matches!(x.0.borrow_mut().reply.take(), Some((_, Reply::Text(v))) if *v == "current"));
+}
+
+#[test]
+fn a_discarded_image_consumes_one_slot_but_never_a_following_read() {
+    let x = ImageSync::default();
+    let now = Instant::now();
+    for _ in 0..100 {
+        assert!(x.begin_manual(Read::Image, 1, now));
+        x.revoke();
+        x.discard_image_reply();
+    }
+    x.request(Read::Copy, 1, now);
+    x.request(Read::Automatic, 2, now);
+    x.revoke();
+    x.discard_image_reply();
+    x.request(Read::Copy, 3, now);
+    assert!(x.text_at(text("old second"), now).is_none());
+    assert!(matches!(x.text_at(text("new"), now), Some(ClipboardReply::Text(v)) if *v == "new"));
+    assert!(
+        x.retry_text(now + COPY_DELAY, |_, _| panic!("unexpected retry"))
+            .is_none()
+    );
+}
+
+#[test]
 fn manual_read_is_serialized_and_rejected_enqueue_releases_its_slot() {
     let x = ImageSync::default();
     let now = Instant::now();
@@ -626,6 +677,11 @@ fn encrypted_loopback() {
     pump(&mut exchange);
     assert!(std::fs::read(&saved).unwrap() == bytes);
     assert!(exchange.receipt.is_none());
+    assert!(
+        exchange
+            .images
+            .begin_manual(Read::Image, 11, Instant::now())
+    );
     assert!(c.set_view_only(true).is_ok());
     assert!(
         c.clipboard_image_prepared(PreparedClipboardImage::prepare(png).unwrap())
@@ -646,7 +702,25 @@ fn encrypted_loopback() {
     assert!(!exchange.busy() && !exchange.blocking());
     assert!(exchange.selected.is_empty() && exchange.uploaded.is_empty());
     assert!(!exchange.writable_for(c));
+    exchange.event(
+        &ctx,
+        c,
+        StudioEvent::ClipboardImage {
+            mime: "image/png",
+            data: png.to_vec(),
+        },
+    );
+    assert!(exchange.images.0.borrow().reply.is_none());
     exchange.setup(&ctx, c, &profile);
+    assert!(
+        exchange
+            .images
+            .begin_manual(Read::Finder, 11, Instant::now())
+    );
+    assert!(exchange.images.text(text("/current")).is_none());
+    assert!(
+        matches!(exchange.images.0.borrow_mut().reply.take(), Some((_, Reply::Text(v))) if *v == "/current")
+    );
     assert!(exchange.writable_for(c));
     keep_frame.set(true);
     crate::input::interrupted_image_fixture(c, || {

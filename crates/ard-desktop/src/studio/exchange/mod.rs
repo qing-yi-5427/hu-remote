@@ -173,6 +173,7 @@ impl Exchange {
         if self.progress.is_some() {
             self.cancelling = c.cancel_transfer().is_ok();
         }
+        self.images.revoke();
         self.reset();
     }
 
@@ -184,6 +185,7 @@ impl Exchange {
             }
             self.cancelling = true;
         }
+        self.images.0.borrow_mut().invalidate(true);
         self.reset();
     }
 
@@ -193,7 +195,6 @@ impl Exchange {
         self.worker = None;
         self.images.0.borrow_mut().applying = false;
         self.page = None;
-        self.images.0.borrow_mut().invalidate(true);
         self.read_until = None;
         self.finder_due = None;
         self.retry = None;
@@ -222,6 +223,9 @@ impl Exchange {
             }
             if self.permit.is_some() {
                 self.revoke(c);
+            }
+            if matches!(event, StudioEvent::ClipboardImage { .. }) {
+                self.images.discard_image_reply();
             }
             return;
         }

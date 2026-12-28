@@ -390,6 +390,9 @@ impl Clipboard {
                 let _ = control.set_clipboard_notifications(false);
             }
             if let Some(images) = &self.images {
+                // ImageSync keeps the stale wire slot for both text and
+                // images, so this old request needn't delay a fresh poll.
+                self.state.requested = None;
                 images.revoke();
             }
         }
@@ -409,13 +412,22 @@ impl Clipboard {
         } else {
             None
         };
+        if !enabled
+            && self.state.enabled
+            && let Some(images) = &self.images
+        {
+            // Turning sync off must also reset a blurred viewer.
+            self.state.requested = None;
+            images.revoke();
+        }
         if self.state.update(enabled, focused, sequence) {
             if self.state.active
                 && let Some(images) = &self.images
             {
                 images.start(sequence.map(NonZeroU32::get));
             }
-            if !self.state.active
+            if enabled
+                && !self.state.active
                 && let Some(images) = &self.images
             {
                 images.pause();
