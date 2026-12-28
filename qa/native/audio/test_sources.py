@@ -1,0 +1,93 @@
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from sources import analyze, summarize
+
+
+def example():
+    samples = []
+    for i in range(3):
+        video = {
+            "gen": 7, "stripes": 2, "commits": 10 + i * 10,
+            "correlated_commits": i * 8, "first_correlated_commits": i * 4,
+        }
+        network = {
+            "sender_reports": [i, i, 0, 0, 0],
+            "media_units": [100 + i * 100, 25 + i * 25, 25 + i * 25, 0, 0],
+            "correlated_units": [i * 100, i * 24, 0, 0, 0],
+        }
+        samples.append({"t": i * 1000, "network": network, "video": video})
+    return {"samples": samples, "retries": 0}
+
+
+class Sources(unittest.TestCase):
+    def test_sender_reports_remain_source_specific(self):
+        result = summarize(example())
+        audio, first, second = result["sources"]
+        self.assertEqual(audio["first_report_seen_ms"], 1000)
+        self.assertEqual(audio["units"]["fraction"], 200 / 300)
+        self.assertEqual(audio["unmapped_after_first_observation"], 0)
+        self.assertEqual(first["unmapped_after_first_observation"], 1)
+        self.assertEqual(first["units"]["mapped"], 48)
+        self.assertIsNone(second["unmapped_after_first_observation"])
+        self.assertIsNone(second["first_report_seen_ms"])
+        self.assertEqual(second["units"]["fraction"], 0)
+        self.assertEqual(result["first_stripe_in_group"]["fraction"], 8 / 30)
+        self.assertEqual(result["committed_stripe"]["fraction"], 16 / 30)
+
+    def test_video_and_older_transport_totals_are_independent(self):
+        trace = example()
+        del trace["samples"][-1]["network"]
+        for row in trace["samples"][:2]:
+            row["network"]["media_units"][2] = 0
+        result = summarize(trace)
+        self.assertEqual(result["latest_video_sample_ms"], 2000)
+        self.assertEqual(result["latest_network_sample_ms"], 1000)
+        self.assertEqual(result["sources"][1]["units"]["total"], 50)
+        self.assertIsNone(result["sources"][2]["units"]["fraction"])
+
+    def test_partial_or_regressing_counters_not_treated_as_coverage(self):
+        cases = [
+            ("video", "gen", 3), ("video", "stripes", 4),
+            ("video", "first_correlated_commits", 1),
+            ("video", "correlated_commits", 19), ("video", "commits", -1),
+            ("network", "sender_reports", [0, 2, 0, 0, 0]),
+            ("network", "sender_reports", [2, 2, 0, 1, 0]),
+            ("network", "correlated_units", [200, 50, 0, 0, 0]),
+            ("network", "media_units", [300, 75, 75]),
+            ("network", "media_units", [300, True, 75, 0, 0]),
+        ]
+        for section, key, value in cases:
+            with self.subTest(key=key, value=value):
+                trace = example()
+                trace["samples"][-1][section][key] = value
+                with self.assertRaises(ValueError):
+                    summarize(trace)
+        with self.assertRaises(ValueError):
+            summarize({**example(), "retries": 1})
+
+    def test_marker_and_valid_skew_use_own_denominator(self):
+        import json
+
+        validated = {
+            "clock_validation": "aggregate_and_prefix_counts",
+            "summary": {"authorized_audio": 296, "clocks": {
+                "single_revision": True, "mapped_audio": 197, "video_observations": 29,
+                "mapped_video": 15, "valid_video_skews": 12,
+            }},
+        }
+        with (patch.object(Path, "read_text", return_value=json.dumps(example())),
+              patch("continuity.analyze", return_value=validated)):
+            sample = analyze(Path("window.json"), Path("continuity-0.json"))
+            audio = sample["audio_worker"]
+            self.assertEqual(audio["audio"]["fraction"], 197 / 296)
+            self.assertEqual(audio["video"]["fraction"], 15 / 29)
+            self.assertEqual(audio["valid_skew"]["fraction"], 12 / 29)
+            validated["summary"]["clocks"]["single_revision"] = False
+            with self.assertRaises(ValueError):
+                analyze(Path("window.json"), Path("continuity-0.json"))
+
+
+if __name__ == "__main__":
+    unittest.main()
