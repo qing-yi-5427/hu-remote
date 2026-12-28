@@ -227,6 +227,13 @@ def main():
             PERCHDESK_QA_HEVC_TIMINGS=str(out / "gpu.jsonl"),
             HU_QA_PRESENT_LOG=str(out / "present.bin"),
         )
+        # Limit the browser argument to the reference child on LAN only.
+        # Its WebAudio context can still decode, but must not play Mac sounds
+        # on the user's speakers. Native QA mutes its own WASAPI frames.
+        if args.host and args.build != "native":
+            env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+                env.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "") + " --mute-audio"
+            ).strip()
         cred = json.dumps({"username": user, "password": password}).encode()
 
         def finished(events, elapsed):
@@ -252,6 +259,9 @@ def main():
         mode=args.mode,
         seconds=args.seconds,
         source="LAN" if args.host else "loopback",
+        requested_size=args.size,
+        driver_enabled=not args.no_nvdec,
+        browser_mute_requested=bool(args.host and args.build != "native"),
         sha256=digest,
         errors=errors,
     )

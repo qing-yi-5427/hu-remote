@@ -49,3 +49,5 @@ python -X utf8 -B qa/native/test_submissions.py
 `c1019f7` 用原有配置键分别保存普通和固定窗口位置。启动时内容区按指定物理像素计算，标题栏单独随 DPI 缩放。监视器间移动时保留手动调整过的物理尺寸。实际在 150% 缩放私有桌面上以 `--mode form --density fixed-window --content 640 480` 和 `--content 1280 720 --language en` 复核内容区。跨显示器移动仅有状态测试。
 
 `d3ea8af` 使登录取消、正常关闭、重连复用同一套释放流程。先撤去显示资格，用户输入释放后断开连接。音频设备显式停止，视频退出时保留线程所有权，窗口继续处理消息，等待上一代退出后才允许新连接。故障驱动超时或线程异常发出的 `HU:WORKER_FAILED` 会让两种自动化都失败。
+
+实际 LAN 会话用 `python -X utf8 -B qa/native/lan_present.py .work/session --output .work/session-summary.json` 查看 DXGI 时间。每次成功提交均计入，另列条带编号相对前次有变化的提交。稀疏场景无需重新发送所有条带，缺少源帧编号时不推算丢帧率。为对照版设置的浏览器静音参数只传给 LAN 测试子进程。它不能充分说明设备实际发声或两端音频开销一致。

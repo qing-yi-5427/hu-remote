@@ -94,6 +94,7 @@ def main():
             PERCHDESK_LANGUAGE=args.language,
             HU_QA_NATIVE_OUTPUT=str(out),
             HU_QA_NATIVE_SECONDS=str(args.seconds),
+            HU_QA_PRESENT_LOG=str(out / "present.bin"),
             PERCHDESK_QA_HEVC_TIMINGS=str(out / "gpu.jsonl"),
         )
         child, rows = run(argv, env, cred, args.seconds + 22, out / "process.log")

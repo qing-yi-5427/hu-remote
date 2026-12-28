@@ -79,7 +79,9 @@ impl Probe {
             }
         }
         let now = Instant::now();
-        let done = elapsed >= self.duration;
+        // External A/B drivers close the same HWND after the peer finishes.
+        // Persist counters in that frame even when the watchdog hasn't fired.
+        let done = elapsed >= self.duration || ctx.input(|i| i.viewport().close_requested());
         if let Some(v) = app.viewer.as_ref() {
             self.connected.get_or_insert(elapsed);
             if v.has_frame() {
