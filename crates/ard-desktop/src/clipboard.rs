@@ -324,6 +324,11 @@ impl Clipboard {
             None
         };
         if self.state.update(enabled, focused, sequence) {
+            if self.state.active
+                && let Some(images) = &self.images
+            {
+                images.start(sequence.map(NonZeroU32::get));
+            }
             if !self.state.active
                 && let Some(images) = &self.images
             {
@@ -574,7 +579,8 @@ impl Clipboard {
         let mut notice = std::mem::take(&mut self.paste_error)
             .then_some("未能同步本地文本，已取消粘贴。请重试或暂停同步后粘贴 Mac 内容。")
             .or(image_notice);
-        if self.images.as_ref().is_some_and(ImageSync::blocked) {
+        let finishing = !self.state.active && self.state.finishing_copy(now);
+        if !finishing && self.images.as_ref().is_some_and(ImageSync::blocked) {
             self.state.invalidate_receive();
             self.next_work = now;
             return notice;
@@ -622,7 +628,13 @@ impl Clipboard {
         if self.to_windows
             && control.supports_clipboard_requests()
             && self.state.requested.is_none()
-            && self.images.as_ref().is_none_or(ImageSync::allows_automatic)
+            && self.images.as_ref().is_none_or(|images| {
+                if finishing {
+                    images.accepts_read()
+                } else {
+                    images.allows_automatic()
+                }
+            })
         {
             let kind = if let Some((kind, due)) = self.state.deliberate {
                 (now >= due).then_some(kind)

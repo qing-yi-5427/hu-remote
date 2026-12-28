@@ -5,8 +5,12 @@
 //! follow vendor/viewer/ard/{mirra-win-ui,studio-images,studio-text}.js.
 //! The original Windows PNG / DIBV5 adapter stays in macdesk-studio.
 mod files;
+#[cfg(test)]
+mod isolated;
 mod panel;
 mod sync;
+#[cfg(test)]
+mod tests;
 mod worker;
 pub(crate) use sync::{ImageSync, Read};
 
@@ -14,11 +18,10 @@ use crate::{i18n::t, profiles::Profile};
 use ard_core::{SessionControl, StudioEvent};
 use clipboard_win::raw;
 use eframe::egui;
-use macdesk_studio::Images;
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use sync::{Reply, Send as Purpose, Ticket};
@@ -63,7 +66,6 @@ impl Progress {
 
 pub(crate) struct Exchange {
     hwnd: isize,
-    backend: Option<Arc<Mutex<Images>>>,
     images: ImageSync,
     page: Option<Page>,
     worker: Option<Worker>,
@@ -91,7 +93,6 @@ impl Exchange {
     pub fn new(hwnd: isize) -> Self {
         Self {
             hwnd,
-            backend: None,
             images: ImageSync::default(),
             page: None,
             worker: None,
@@ -160,6 +161,7 @@ impl Exchange {
         }
         self.progress = None;
         self.worker = None;
+        self.images.0.borrow_mut().applying = false;
         self.page = None;
         self.images.0.borrow_mut().invalidate(true);
         self.read_until = None;
@@ -244,7 +246,11 @@ impl Exchange {
     fn setup(&mut self, ctx: &egui::Context, c: &SessionControl, profile: &Profile) {
         self.to_mac = profile.clipboard_to_mac;
         self.to_windows = profile.clipboard_to_windows;
-        self.focused = ctx.input(|i| i.focused) && worker::focused(self.hwnd);
+        let focused = ctx.input(|i| i.focused) && worker::focused(self.hwnd);
+        if self.focused && !focused {
+            self.images.0.borrow_mut().invalidate(self.blocking());
+        }
+        self.focused = focused;
         self.writable = !profile.read_only && c.accepts_input();
     }
 
@@ -267,10 +273,10 @@ impl Exchange {
                     f.invalidate(false);
                 }
             }
-            if !self.focused || !self.writable {
-                if f.waiting.is_some() || f.publishing.is_some() || f.ready_paste.is_some() {
-                    f.invalidate(true);
-                }
+            if (!self.focused || !self.writable)
+                && (f.waiting.is_some() || f.publishing.is_some() || f.ready_paste.is_some())
+            {
+                f.invalidate(true);
             }
         }
         if !self.writable && self.blocking() {
@@ -300,6 +306,7 @@ impl Exchange {
         {
             let kind = worker.kind;
             self.worker = None;
+            self.images.0.borrow_mut().applying = false;
             self.finish_work(c, kind, result);
         }
         if !self.focused || !self.writable {
@@ -360,17 +367,45 @@ impl Exchange {
         if self.worker.is_some() {
             return;
         }
-        let backend = self
-            .backend
-            .get_or_insert_with(|| Arc::new(Mutex::new(Images::new(self.hwnd))));
-        match Worker::start(ctx, c, self.hwnd, &self.images, backend, op) {
-            Ok(worker) => self.worker = Some(worker),
+        match Worker::start(ctx, c, self.hwnd, &self.images, op) {
+            Ok(worker) => {
+                self.images.0.borrow_mut().applying = matches!(worker.kind, Kind::Publish(_));
+                self.worker = Some(worker);
+            }
             Err(e) => {
                 self.images.0.borrow_mut().publishing = None;
                 self.status(e.message());
             }
         }
         ctx.request_repaint();
+    }
+    fn finder_chord(c: &SessionControl) -> bool {
+        let mut sent = true;
+        for (symbol, down) in [
+            (0xffe9, true),
+            (0xffeb, true),
+            (99, true),
+            (99, false),
+            (0xffeb, false),
+            (0xffe9, false),
+        ] {
+            sent &= c.key(symbol, down).is_ok();
+        }
+        sent
+    }
+
+    fn download(&mut self, c: &SessionControl) {
+        let path = self.path.trim();
+        match c.download_file(path.to_owned()) {
+            Ok(()) => {
+                self.progress = Some(Progress::new(
+                    false,
+                    path.rsplit('/').next().unwrap_or_default().to_owned(),
+                    0,
+                ))
+            }
+            Err(e) => self.status(&e.to_string()),
+        }
     }
     fn next_upload(&mut self, ctx: &egui::Context, c: &SessionControl) {
         let Some(path) = self.selected.front().cloned() else {

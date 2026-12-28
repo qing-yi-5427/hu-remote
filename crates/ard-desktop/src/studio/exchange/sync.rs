@@ -79,12 +79,14 @@ pub(super) struct Flow {
     pub automatic_completed: bool,
     pub publishing: Option<Publish>,
     pub delivered: Option<u32>,
+    initial: Option<u32>,
     pub local_hash: Option<[u8; 32]>,
     pub remote_hash: Option<[u8; 32]>,
     pub published: Option<u32>,
     pub ready_paste: Option<u32>,
     pub notice: Option<&'static str>,
     pub blocked: bool,
+    pub applying: bool,
     pub revision: Arc<AtomicU64>,
     pub waiting: Option<Read>,
 }
@@ -124,7 +126,23 @@ impl Flow {
     }
     pub fn invalidate(&mut self, manual: bool) {
         self.revision.fetch_add(1, Ordering::Release);
-        self.retire(false);
+        // A text-only Copy that was requested while foreground may finish
+        // after Alt+Tab. Its original deadline/sequence remain authoritative
+        // in Clipboard. Image writes still require active focus.
+        if manual {
+            self.retire(false);
+        } else {
+            for item in self
+                .reads
+                .iter_mut()
+                .filter(|t| !t.kind.panel() && t.kind != Read::Copy)
+            {
+                item.stale = true;
+            }
+            if self.reply.as_ref().is_some_and(|(t, _)| !t.kind.panel()) {
+                self.reply = None;
+            }
+        }
         self.ready_paste = None;
         if manual
             || !matches!(
@@ -208,12 +226,9 @@ impl Flow {
         self.publishing = Some(Publish { sequence, kind });
     }
     pub fn complete(&mut self, sequence: u32, hash: [u8; 32]) {
-        let Some(p) = self.publishing.take() else {
+        let Some(p) = self.publishing.take_if(|job| job.sequence == sequence) else {
             return;
         };
-        if p.sequence != sequence {
-            return;
-        }
         self.local_hash = Some(hash);
         self.remote_hash = None;
         self.delivered = Some(sequence);
@@ -230,11 +245,15 @@ pub(crate) struct ImageSync(pub(super) Rc<RefCell<Flow>>);
 
 impl ImageSync {
     pub(crate) fn blocked(&self) -> bool {
-        self.0.borrow().blocked
+        let f = self.0.borrow();
+        f.blocked || f.applying
     }
     pub(crate) fn allows_automatic(&self) -> bool {
+        !self.blocked() && self.accepts_read()
+    }
+    pub(crate) fn accepts_read(&self) -> bool {
         let f = self.0.borrow();
-        !f.blocked
+        !f.applying
             && f.waiting.is_none()
             && f.reply.is_none()
             && f.reads.len() < 48
@@ -270,9 +289,15 @@ impl ImageSync {
         f.remote_hash = None;
         f.delivered = None;
     }
+    pub(crate) fn start(&self, seq: Option<u32>) {
+        let mut f = self.0.borrow_mut();
+        if f.initial.is_none() {
+            f.initial = seq;
+        }
+    }
     pub(crate) fn local_image(&self, seq: u32) {
         let mut f = self.0.borrow_mut();
-        if f.published != Some(seq) && f.delivered != Some(seq) {
+        if f.initial != Some(seq) && f.published != Some(seq) && f.delivered != Some(seq) {
             f.queue(seq, Send::Auto);
         }
     }

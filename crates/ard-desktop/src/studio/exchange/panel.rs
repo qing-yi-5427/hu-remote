@@ -157,18 +157,7 @@ impl Exchange {
         ui.add_enabled_ui(self.receipt.is_none(), |ui| {
             if ui.button(t("读取 Finder 中选中的文件")).clicked() {
                 self.finder.clear();
-                let mut success = true;
-                for (sym, down) in [
-                    (0xffe9, true),
-                    (0xffeb, true),
-                    (99, true),
-                    (99, false),
-                    (0xffeb, false),
-                    (0xffe9, false),
-                ] {
-                    success &= c.key(sym, down).is_ok();
-                }
-                if success {
+                if Self::finder_chord(c) {
                     self.finder_due = Some(Instant::now() + Duration::from_millis(160));
                     self.status("正在等待 Mac…");
                     ui.ctx().request_repaint();
@@ -189,17 +178,7 @@ impl Exchange {
                     .desired_width(f32::INFINITY),
             );
             if ui.button(t("接收")).clicked() {
-                let path = self.path.trim();
-                match c.download_file(path.to_owned()) {
-                    Ok(()) => {
-                        self.progress = Some(Progress::new(
-                            false,
-                            path.rsplit('/').next().unwrap_or_default().to_owned(),
-                            0,
-                        ))
-                    }
-                    Err(e) => self.status(&e.to_string()),
-                }
+                self.download(c);
             }
         });
     }

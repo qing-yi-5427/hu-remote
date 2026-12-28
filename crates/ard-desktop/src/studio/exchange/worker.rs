@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
@@ -27,6 +27,16 @@ use zeroize::Zeroizing;
 pub(super) fn focused(hwnd: isize) -> bool {
     // SAFETY: read-only foreground check. Does not activate a window.
     hwnd != 0 && unsafe { GetForegroundWindow() as isize == hwnd }
+}
+
+pub(super) fn should_write(
+    hash: [u8; 32],
+    local: Option<[u8; 32]>,
+    remote: Option<[u8; 32]>,
+    manual: bool,
+    baseline: bool,
+) -> bool {
+    manual || (!baseline && local != Some(hash) && remote != Some(hash))
 }
 
 pub(super) enum Op {
@@ -121,7 +131,6 @@ impl Worker {
         c: &SessionControl,
         hwnd: isize,
         sync: &ImageSync,
-        backend: &Arc<Mutex<Images>>,
         op: Op,
     ) -> Result<Self> {
         let kind = match &op {
@@ -144,7 +153,6 @@ impl Worker {
             version,
             hwnd,
         };
-        let board = Arc::clone(backend);
         let ctx = ctx.clone();
         let control = c.clone();
         thread::Builder::new()
@@ -173,9 +181,7 @@ impl Worker {
                             }
                             // Selection, initial-sequence and echo checks live in the UI
                             // broker. Explicit pastes may intentionally use the baseline.
-                            let data = board
-                                .lock()
-                                .map_err(|_| Failure::Busy)?
+                            let data = Images::new(hwnd)
                                 .read(seq, true)
                                 .map_err(|e| Failure::image(e.as_u16()))?
                                 .ok_or(Failure::Cancelled)?;
@@ -191,16 +197,13 @@ impl Worker {
                             baseline,
                         } => {
                             let hash: [u8; 32] = Sha256::digest(&*bytes).into();
-                            if !manual && (baseline || local == Some(hash) || remote == Some(hash))
-                            {
+                            if !should_write(hash, local, remote, manual, baseline) {
                                 return Ok(Done::Ignored(hash));
                             }
                             if !allowed() {
                                 return Err(Failure::Cancelled);
                             }
-                            let sequence = board
-                                .lock()
-                                .map_err(|_| Failure::Busy)?
+                            let sequence = Images::new(hwnd)
                                 .write_if(&bytes, seq, allowed)
                                 .map_err(|e| Failure::image(e.as_u16()))?;
                             Ok(Done::Published(sequence, hash))

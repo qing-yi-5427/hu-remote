@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: MPL-2.0
+// Ported from vendor/viewer/ard. See vendor/viewer/LICENSE.
+
+//! All controls in these tests are isolated state objects. The optional
+//! Win32 integration test lives in a separate process in isolated.rs.
+use super::*;
+use crate::clipboard::ClipboardReply;
+use std::sync::atomic::Ordering;
+
+fn text(body: &str) -> ClipboardReply {
+    ClipboardReply::from_text(body.to_owned())
+}
+
+#[test]
+fn delayed_text_and_expired_image_cannot_satisfy_the_next_panel_request() {
+    let x = ImageSync::default();
+    let now = Instant::now();
+    x.request(Read::Automatic, 10, now);
+    assert!(x.begin_manual(Read::Finder, 11, now));
+    assert!(x.text(text("/older/file")).is_none());
+    assert!(x.0.borrow().reply.is_none());
+    assert!(x.text(text("/current/file")).is_none());
+    {
+        let mut flow = x.0.borrow_mut();
+        let (ticket, reply) = flow.reply.take().unwrap();
+        assert_eq!(ticket.kind, Read::Finder);
+        assert!(matches!(reply,Reply::Text(ref t) if t.as_str()=="/current/file"));
+        flow.retire(true);
+    }
+    assert!(x.begin_manual(Read::Image, 12, now));
+    x.0.borrow_mut().retire(true);
+    assert!(x.begin_manual(Read::Preview, 13, now));
+    x.0.borrow_mut().image("image/png", vec![1], now);
+    assert!(x.0.borrow().reply.is_none());
+    x.text(text("safe"));
+    let (ticket, reply) = x.0.borrow_mut().reply.take().unwrap();
+    assert_eq!(ticket.kind, Read::Preview);
+    assert!(matches!(reply,Reply::Text(t) if t.as_str()=="safe"));
+}
+
+#[test]
+fn disable_or_newer_clipboard_revokes_workers_and_pending_paste() {
+    for cancel in 0..4 {
+        let x = ImageSync::default();
+        x.start(Some(10));
+        x.local_image(10);
+        assert!(x.0.borrow().publishing.is_none());
+        x.local_image(11);
+        let version = x.0.borrow().revision.clone();
+        let start = version.load(Ordering::Acquire);
+        assert!(!x.paste(11));
+        assert_eq!(version.load(Ordering::Acquire), start);
+        assert_eq!(x.0.borrow().publishing.unwrap().kind, Purpose::Paste);
+        assert!(!x.allows_automatic());
+        match cancel {
+            0 => x.pause(),
+            1 => x.new_text(),
+            2 => x.local_image(12),
+            _ => x.cancel_paste(),
+        }
+        assert_ne!(version.load(Ordering::Acquire), start);
+        x.0.borrow_mut().complete(11, [0; 32]);
+        assert!(x.take_paste().is_none());
+        if cancel == 2 {
+            assert_eq!(x.0.borrow().publishing.unwrap().sequence, 12);
+        }
+    }
+}
+
+#[test]
+fn explicit_paste_of_baseline_waits_for_image_then_fires_once() {
+    let x = ImageSync::default();
+    x.start(Some(22));
+    assert!(!x.paste(22));
+    assert!(x.take_paste().is_none());
+    x.0.borrow_mut().complete(22, [8; 32]);
+    assert!(!x.allows_automatic());
+    assert_eq!(x.take_paste(), Some(22));
+    assert!(x.take_paste().is_none());
+    assert!(x.paste(22));
+    assert!(x.0.borrow().publishing.is_none());
+    assert!(x.allows_automatic());
+}
+
+#[test]
+fn manual_read_is_serialized_and_rejected_enqueue_releases_its_slot() {
+    let x = ImageSync::default();
+    let now = Instant::now();
+    assert!(x.begin_manual(Read::Image, 33, now));
+    assert!(!x.begin_manual(Read::Finder, 33, now));
+    x.0.borrow_mut().reject_last();
+    assert!(x.allows_automatic());
+    x.request(Read::Copy, 33, now);
+    x.pause();
+    assert!(matches!(
+        x.text(text("foreground copy")),
+        Some(ClipboardReply::Text(_))
+    ));
+    x.request(Read::Automatic, 33, now);
+    x.pause();
+    assert!(x.text(text("late")).is_none());
+    x.request(Read::Automatic, 33, now);
+    x.0.borrow_mut().blocked = true;
+    x.0.borrow_mut().image("image/jpeg", vec![1, 2, 3], now);
+    assert!(x.completed());
+    assert!(!x.completed());
+    assert!(x.0.borrow().reply.is_none());
+}
+
+#[test]
+fn active_windows_publication_suspends_polling_and_rejects_echo() {
+    let x = ImageSync::default();
+    x.0.borrow_mut().applying = true;
+    assert!(x.blocked());
+    assert!(!x.allows_automatic());
+    x.0.borrow_mut().published = Some(93);
+    x.local_image(93);
+    assert!(x.0.borrow().publishing.is_none());
+    x.0.borrow_mut().applying = false;
+    assert_eq!(x.published(), Some(93));
+    assert!(x.allows_automatic());
+    let hash = [19u8; 32];
+    assert!(!worker::should_write(hash, Some(hash), None, false, false));
+    assert!(!worker::should_write(hash, None, Some(hash), false, false));
+    assert!(!worker::should_write(hash, None, None, false, true));
+    assert!(worker::should_write(hash, None, None, false, false));
+    assert!(worker::should_write(hash, None, Some(hash), true, false));
+}
+
+#[test]
+fn reply_backpressure_caps_tombstones_and_reopens_after_a_reply() {
+    let x = ImageSync::default();
+    for _ in 0..48 {
+        assert!(x.allows_automatic());
+        x.request(Read::Automatic, 41, Instant::now());
+    }
+    assert!(!x.allows_automatic());
+    assert!(!x.begin_manual(Read::Image, 41, Instant::now()));
+    assert!(x.text(text("old")).is_none());
+    assert!(x.allows_automatic());
+}
+
+#[test]
+#[ignore = "run node qa/native/exchange_windows/compare.mjs"]
+fn js_v035() {
+    let fixture =
+        std::fs::read_to_string(std::env::var_os("HU_EXCHANGE_VECTORS").expect("fixture path"))
+            .unwrap();
+    let mut count = 0;
+    for line in fixture.lines() {
+        let r: serde_json::Value = serde_json::from_str(line).unwrap();
+        let x = ImageSync::default();
+        let flag = |name: &str| r[name].as_bool().unwrap();
+        x.start(Some(r["base"].as_u64().unwrap() as u32));
+        x.0.borrow_mut().blocked = !flag("allowed");
+        if flag("offered") {
+            if flag("explicit") {
+                x.paste(2);
+            } else {
+                x.local_image(2);
+            }
+        }
+        let reads = u32::from(x.0.borrow().publishing.is_some());
+        let mut uploads = 0_u32;
+        if reads > 0 {
+            match r["change"].as_str().unwrap() {
+                "newer" => x.local_image(3),
+                "text" => x.new_text(),
+                "focus" => {
+                    x.pause();
+                    x.0.borrow_mut().blocked = true;
+                }
+                _ => {}
+            }
+            x.0.borrow_mut().complete(2, [0; 32]);
+            if x.0.borrow().delivered == Some(2) {
+                uploads += 1;
+            }
+            x.take_paste();
+        }
+        let mut writes = 0_u32;
+        for _ in 0..2 {
+            if x.allows_automatic() {
+                let mut f = x.0.borrow_mut();
+                let hash = [r["remote"].as_u64().unwrap() as u8; 32];
+                if worker::should_write(hash, f.local_hash, f.remote_hash, false, false) {
+                    writes += 1;
+                }
+                f.remote_hash = Some(hash);
+                f.local_hash = None;
+            }
+        }
+        assert_eq!(r["reads"], reads, "{line}");
+        assert_eq!(r["uploads"], uploads, "{line}");
+        assert_eq!(flag("sent"), uploads != 0, "{line}");
+        assert_eq!(r["writes"], writes, "{line}");
+        count += 1;
+    }
+    assert_eq!(count, 192);
+    println!("v0.3.5 image clipboard differential: {count} scenarios");
+}
+
+#[test]
+#[ignore = "run python -B qa/native/exchange_windows/loopback.py for the isolated local peer"]
+fn encrypted_loopback() {
+    use ard_core::{
+        AdvancedOptions, Authentication, ConnectCancellation, ConnectionOptions, DisplayMode,
+        Event, FrameQuality, PreparedClipboardImage, connect_advanced_direct,
+    };
+    let port = std::env::var("HU_EXCHANGE_PEER_PORT")
+        .expect("synthetic peer port")
+        .parse()
+        .unwrap();
+    let session = connect_advanced_direct(
+        ConnectionOptions {
+            host: "127.0.0.1".to_owned(),
+            port,
+            identity: None,
+            auth: Authentication::MacAccount {
+                username: "fixture".to_owned(),
+                password: "fixture-pass".to_owned(),
+            },
+        },
+        &ConnectCancellation::default(),
+        DisplayMode::Shared,
+        |_| FrameQuality::FullColor,
+        AdvancedOptions::default(),
+    )
+    .unwrap();
+    let c = &session.control;
+    let ctx = egui::Context::default();
+    let mut exchange = Exchange::new(0);
+    // No clipboard backend or display. All file paths are private temp files.
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = Profile {
+        username: "fixture".to_owned(),
+        ..Profile::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let next = || loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the synthetic peer"
+        );
+        match session.recv_event(Duration::from_secs(3)).unwrap() {
+            Event::FrameReady => {
+                if let Some(frame) = c.take_frame() {
+                    c.recycle_frame(frame);
+                }
+            }
+            Event::Disconnected(error) => panic!("unexpected disconnect: {error}"),
+            Event::RemoteEnded => panic!("fixture closed early"),
+            e @ (Event::Studio(
+                StudioEvent::ClipboardImage { .. }
+                | StudioEvent::TransferProgress { .. }
+                | StudioEvent::Uploaded(_)
+                | StudioEvent::Downloaded { .. }
+                | StudioEvent::TransferError(_),
+            )
+            | Event::Clipboard(_)
+            | Event::ClipboardTooLarge
+            | Event::ClipboardUnavailable) => break e,
+            _ => {}
+        }
+    };
+    c.clipboard("Hu→Mac").unwrap();
+    c.request_clipboard().unwrap();
+    assert!(matches!(next(),Event::Clipboard(text) if text=="Hu→Mac"));
+    let png = super::isolated::PNG;
+    c.clipboard_image_prepared(PreparedClipboardImage::prepare(png).unwrap())
+        .unwrap();
+    for (symbol, down) in [(0xffeb, true), (118, true), (118, false), (0xffeb, false)] {
+        c.key(symbol, down).unwrap();
+    }
+    assert!(exchange.images.begin_manual(Read::Image, 0, Instant::now()));
+    c.request_image().unwrap();
+    let Event::Studio(image) = next() else {
+        panic!("image reply");
+    };
+    exchange.event(&ctx, c, image);
+    let (ticket, reply) = exchange.images.0.borrow_mut().reply.take().unwrap();
+    assert_eq!(ticket.kind, Read::Image);
+    assert!(matches!(reply,Reply::Image("image/png",bytes) if bytes.as_slice()==png));
+    exchange.images.0.borrow_mut().retire(true);
+
+    c.scroll_pixels(25, 40, -13.5, 8.25).unwrap();
+    c.magnify(100, 200, 1, 1.2).unwrap();
+    c.magnify(100, 200, 2, 1.25).unwrap();
+    c.magnify(100, 200, 4, 1.0).unwrap();
+    assert!(Exchange::finder_chord(c));
+    c.request_clipboard().unwrap();
+    let Event::Clipboard(selection) = next() else {
+        panic!("finder paths");
+    };
+    let names = files::finder_paths(&selection).unwrap();
+    assert_eq!(names, ["/Users/fixture/Downloads/hu-loopback.txt"]);
+    exchange.writable = true;
+    exchange.open(Page::Download, &profile);
+    exchange.path = names[0].clone();
+    exchange.download(c);
+    let pump = |x: &mut Exchange| {
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "native exchange worker or peer timed out"
+            );
+            if let Some(work) = x.worker.as_ref() {
+                if let Some(result) = work.poll() {
+                    let kind = work.kind;
+                    x.worker = None;
+                    x.finish_work(c, kind, result);
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            } else if x.progress.is_some() || x.cancelling {
+                let Event::Studio(event) = next() else {
+                    panic!("transfer event");
+                };
+                x.event(&ctx, c, event);
+            } else {
+                break;
+            }
+        }
+    };
+    pump(&mut exchange);
+    assert_eq!(
+        exchange.receipt.as_ref().unwrap().bytes.as_slice(),
+        b"Hu Android file round-trip\n"
+    );
+    exchange.close(c);
+
+    exchange.open(Page::Download, &profile);
+    exchange.path = "/Users/fixture/cancel.bin".to_owned();
+    exchange.download(c);
+    // Wait for the peer to process the start, then cancel. A clipboard
+    // request acts as a round-trip barrier on the same encrypted stream.
+    c.request_clipboard().unwrap();
+    assert!(matches!(next(), Event::Clipboard(_)));
+    exchange.close(c);
+    pump(&mut exchange);
+    assert!(exchange.receipt.is_none());
+
+    let final_name = "三次 🧪.bin";
+    let bytes: Vec<u8> = (0..2_097_153u32)
+        .map(|n| (n.wrapping_mul(73) ^ (n >> 9)) as u8)
+        .collect();
+    exchange.open(Page::Upload, &profile);
+    for (name, n) in [("0.txt", 0), ("界限.dat", 32769), (final_name, bytes.len())] {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, &bytes[..n]).unwrap();
+        exchange.selected.push_back(path);
+    }
+    exchange.next_upload(&ctx, c);
+    pump(&mut exchange);
+    assert_eq!(
+        exchange.uploaded,
+        ["0.txt", "界限.dat", final_name],
+        "{}",
+        exchange.message
+    );
+    exchange.close(c);
+    exchange.open(Page::Download, &profile);
+    exchange.path = format!("/Users/fixture/Downloads/{final_name}");
+    exchange.download(c);
+    pump(&mut exchange);
+    let r = exchange.receipt.as_ref().expect("downloaded file");
+    assert_eq!(r.name, final_name);
+    assert_eq!(r.bytes.len(), bytes.len());
+    assert!(r.bytes.as_slice() == bytes);
+    let saved = tmp.path().join("saved.dat");
+    exchange.start_work(
+        &ctx,
+        c,
+        Op::Save(
+            files::Destination::selected(saved.clone()).unwrap(),
+            r.bytes.clone(),
+        ),
+    );
+    pump(&mut exchange);
+    assert!(std::fs::read(saved).unwrap() == bytes);
+    assert!(exchange.receipt.is_none());
+    assert!(c.set_view_only(true).is_ok());
+    assert!(
+        c.clipboard_image_prepared(PreparedClipboardImage::prepare(png).unwrap())
+            .is_err()
+    );
+    assert!(
+        c.download_file("/Users/fixture/forbidden.txt".to_owned())
+            .is_err()
+    );
+    c.disconnect();
+}
