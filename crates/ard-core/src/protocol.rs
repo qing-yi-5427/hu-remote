@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::StudioEvent;
 use crate::display::{DisplayInfo, select_message};
-use crate::frame::{Codecs, Inflate, Pixels, add_damage};
+use crate::frame::{Codecs, Inflate, Pixels};
 use crate::gestures;
 use crate::session::Shared;
 use crate::video::Signal;
@@ -780,8 +780,8 @@ impl Protocol {
                         return Err(invalid("单帧更新过大。"));
                     }
                     self.pixels
-                        .decode(reader, rect, encoding, &mut self.codecs)?;
-                    add_damage(&mut self.damage, rect);
+                        .decode(reader, rect, encoding, &mut self.codecs)?
+                        .add_damage(&mut self.damage, rect);
                 }
             }
         }
@@ -822,6 +822,7 @@ impl Protocol {
         }
         let old_area = self.pixels.full().area();
         if self.pixels.resize(width, height)? {
+            self.codecs.resized();
             if self.pixels.full().area() < old_area {
                 self.codecs.release_peak();
             }

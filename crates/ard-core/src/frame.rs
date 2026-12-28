@@ -4,6 +4,7 @@ use std::time::Instant;
 use flate2::{Decompress, FlushDecompress, Status};
 
 use crate::FrameDecodeStats;
+use crate::legacy_pixels::{LegacyPixels, Update};
 use crate::wire::{ReadWire, invalid};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +109,29 @@ pub(crate) fn add_damage(damage: &mut Vec<Rect>, mut rect: Rect) {
         rect = rect.bbox(damage.swap_remove(best));
     }
     damage.push(rect);
+}
+
+impl Update {
+    fn regions<'a>(&'a self, rect: &'a Rect) -> &'a [Rect] {
+        match self {
+            Update::Full => std::slice::from_ref(rect),
+            Update::Partial(runs) => runs,
+            Update::None => &[],
+        }
+    }
+
+    pub(crate) fn add_damage(self, damage: &mut Vec<Rect>, rect: Rect) {
+        let regions = self.regions(&rect);
+        // Rendering damage can include clean pixels. Keep exact coverage
+        // separate so a fragmented update cannot reveal missing pixels.
+        if regions.len() > 96 {
+            add_damage(damage, regions.iter().copied().reduce(Rect::bbox).unwrap());
+        } else {
+            for &run in regions {
+                add_damage(damage, run);
+            }
+        }
+    }
 }
 
 pub(crate) struct Pixels {
@@ -256,38 +280,57 @@ impl Pixels {
         rect: Rect,
         encoding: i32,
         codecs: &mut Codecs,
-    ) -> io::Result<()> {
-        self.check(rect)?;
+    ) -> io::Result<Update> {
+        if matches!(encoding, 1000 | 1001) && (rect.width == 0 || rect.height == 0) {
+            return Ok(Update::None);
+        }
+        // 1011 type 2 has no raster. Only a 129-byte quantization packet
+        // can use an empty or otherwise out-of-bounds rectangle.
+        let area = match self.check(rect) {
+            Ok(()) => rect.area(),
+            Err(_) if encoding == 1011 => 0,
+            Err(error) => return Err(error),
+        };
+        let mut update = Update::Full;
         match encoding {
             0 => self.raw(reader, rect)?,
             1 => self.copy(reader, rect)?,
             2 => self.rre(reader, rect)?,
             5 => self.hextile(reader, rect)?,
-            6 | 16 | 1002 => {
+            6 | 16 | 1000..=1002 | 1011 => {
                 let length = reader.u32()? as usize;
-                let limit = (1024 * 1024 + 8 * rect.area()).min(160 * 1024 * 1024);
+                let limit = if area == 0 {
+                    129
+                } else {
+                    (1024 * 1024 + 8 * area).min(160 * 1024 * 1024)
+                };
                 if length == 0 || length > limit {
                     return Err(invalid("压缩图像大小不受支持。"));
                 }
                 read_payload(reader, &mut codecs.compressed, length)?;
                 let started = Instant::now();
-                let area = rect.area();
-                let tiles =
-                    (rect.width as usize).div_ceil(64) * (rect.height as usize).div_ceil(64);
-                let (inflater, maximum) = match encoding {
-                    6 => (&mut codecs.zlib, area * 4),
-                    1002 => (&mut codecs.reduced_color, area * 2),
-                    _ => (&mut codecs.zrle, area * 4 + tiles * 382),
-                };
-                inflater.expand(&codecs.compressed, maximum)?;
-                let mut plain = inflater.output();
-                match encoding {
-                    6 => self.raw(&mut plain, rect)?,
-                    1002 => self.rgb555(&mut plain, rect)?,
-                    _ => self.zrle(&mut plain, rect)?,
-                }
-                if !plain.is_empty() {
-                    return Err(invalid("解压后的图像包含多余数据。"));
+                if matches!(encoding, 1000 | 1001 | 1011) {
+                    update = codecs
+                        .legacy
+                        .decode(encoding, &codecs.compressed, rect, self)?;
+                } else {
+                    let tiles =
+                        (rect.width as usize).div_ceil(64) * (rect.height as usize).div_ceil(64);
+                    let (inflater, maximum) = match encoding {
+                        6 => (&mut codecs.zlib, area * 4),
+                        1002 => (&mut codecs.reduced_color, area * 2),
+                        _ => (&mut codecs.zrle, area * 4 + tiles * 382),
+                    };
+                    inflater.expand(&codecs.compressed, maximum)?;
+                    let mut plain = inflater.output();
+                    match encoding {
+                        6 => self.raw(&mut plain, rect)?,
+                        1002 => self.rgb555(&mut plain, rect)?,
+                        _ => self.zrle(&mut plain, rect)?,
+                    }
+                    if !plain.is_empty() {
+                        return Err(invalid("解压后的图像包含多余数据。"));
+                    }
                 }
                 codecs.stats.compressed_bytes += length as u64;
                 codecs.stats.decode_micros += started.elapsed().as_micros() as u64;
@@ -307,20 +350,31 @@ impl Pixels {
             _ => &mut codecs.stats.other_rectangles,
         };
         *count += 1;
-        codecs.stats.pixels += rect.area() as u64;
+        let regions = update.regions(&rect);
+        codecs.stats.pixels += regions.iter().map(|r| r.area() as u64).sum::<u64>();
         if let Some(coverage) = &mut self.coverage {
             if encoding != 1 {
                 let width = usize::from(self.width);
-                for row in usize::from(rect.y)..rect.bottom() {
-                    let start = row * width + usize::from(rect.x);
-                    coverage.mark(start, start + usize::from(rect.width));
+                for &region in regions {
+                    for row in usize::from(region.y)..region.bottom() {
+                        let start = row * width + usize::from(region.x);
+                        coverage.mark(start, start + usize::from(region.width));
+                    }
+                }
+                // A full MVS update can contain an unknown cache or match
+                // source. Request one replacement while coverage has holes.
+                if encoding == 1011
+                    && codecs.compressed.first() == Some(&0)
+                    && !matches!(update, Update::Full)
+                {
+                    coverage.invalid_copy = true;
                 }
             }
             if coverage.missing == 0 {
                 self.coverage = None;
             }
         }
-        Ok(())
+        Ok(update)
     }
 
     fn raw(&mut self, reader: &mut impl Read, rect: Rect) -> io::Result<()> {
@@ -685,6 +739,7 @@ pub(crate) struct Codecs {
     zrle: Inflate,
     zlib: Inflate,
     reduced_color: Inflate,
+    legacy: LegacyPixels,
     pub(crate) stats: FrameDecodeStats,
 }
 
@@ -695,12 +750,18 @@ impl Codecs {
             zrle: Inflate::new(),
             zlib: Inflate::new(),
             reduced_color: Inflate::new(),
+            legacy: LegacyPixels::default(),
             stats: FrameDecodeStats::default(),
         }
     }
 
+    pub(crate) fn resized(&mut self) {
+        self.legacy.resized();
+    }
+
     pub(crate) fn release_peak(&mut self) {
         self.compressed = Vec::new();
+        self.legacy.release_peak();
         for inflater in [&mut self.zlib, &mut self.zrle, &mut self.reduced_color] {
             inflater.release_peak();
         }
@@ -788,6 +849,103 @@ impl Inflate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn packet(payload: &[u8]) -> Vec<u8> {
+        let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    #[test]
+    fn mvs_coverage_excludes_missing_tiles_and_quantization() {
+        let mut p = Pixels::new(16, 8).unwrap();
+        let mut codecs = Codecs::new();
+        let mut damage = Vec::new();
+        let all = p.full();
+        let left = Rect { width: 8, ..all };
+        let right = Rect { x: 8, ..left };
+        let empty = Rect {
+            width: 0,
+            height: 0,
+            ..all
+        };
+        let mut quant = [8; 129];
+        quant[0] = 2;
+        p.decode(&mut packet(&quant).as_slice(), empty, 1011, &mut codecs)
+            .unwrap()
+            .add_damage(&mut damage, empty);
+        assert!(damage.is_empty());
+        assert_eq!(codecs.stats.pixels, 0);
+        assert!(!p.complete());
+
+        // White on the left, a never-populated cache slot on the right.
+        let data = [0, 15, 25, 0, 0, 9, 6, 54, 128, 0, 1, 109];
+        p.decode(&mut packet(&data).as_slice(), all, 1011, &mut codecs)
+            .unwrap()
+            .add_damage(&mut damage, all);
+        assert_eq!(damage, [left]);
+        assert_eq!(codecs.stats.pixels, 64);
+        assert!(!p.complete());
+        assert!(p.request_copy_refresh());
+        assert!(!p.request_copy_refresh());
+        let single = [0, 15, 25, 0, 0, 8, 3, 104, 109];
+        p.decode(&mut packet(&single).as_slice(), right, 1011, &mut codecs)
+            .unwrap()
+            .add_damage(&mut damage, right);
+        assert_eq!(damage, [all]);
+        assert_eq!(codecs.stats.pixels, 128);
+        assert!(p.complete());
+        assert!(p.data.iter().all(|&b| b == 255));
+    }
+
+    #[test]
+    fn legacy_wire_limits_and_empty_rectangles_preserve_the_next_message() {
+        let mut p = Pixels::new(3, 1).unwrap();
+        let mut codecs = Codecs::new();
+        let empty = Rect {
+            height: 0,
+            ..p.full()
+        };
+        for encoding in [1000, 1001] {
+            let mut reader = &[0x42][..];
+            assert_eq!(
+                p.decode(&mut reader, empty, encoding, &mut codecs).unwrap(),
+                Update::None
+            );
+            assert_eq!(reader, &[0x42]);
+            let raw: &[u8] = if encoding == 1000 {
+                &[0x80]
+            } else {
+                &[0xf0, 0x10]
+            };
+            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(raw, 6);
+            let mut bytes = packet(&compressed);
+            bytes.push(0x53);
+            let mut reader = bytes.as_slice();
+            assert_eq!(
+                p.decode(&mut reader, p.full(), encoding, &mut codecs)
+                    .unwrap(),
+                Update::Full
+            );
+            assert_eq!(reader, &[0x53]);
+            assert!(p.complete());
+        }
+        codecs.release_peak();
+        for encoding in [1000, 1001, 1011] {
+            let bytes = [255, 255, 255, 255, 0x64];
+            let mut reader = bytes.as_slice();
+            assert!(
+                p.decode(&mut reader, p.full(), encoding, &mut codecs)
+                    .is_err()
+            );
+            assert_eq!(reader, &[0x64]);
+            assert_eq!(codecs.compressed.capacity(), 0);
+        }
+        assert!(
+            p.decode(&mut packet(&[0; 129]).as_slice(), empty, 1011, &mut codecs)
+                .is_err()
+        );
+    }
 
     #[test]
     fn compressed_storage_grows_only_after_complete_chunks() {
