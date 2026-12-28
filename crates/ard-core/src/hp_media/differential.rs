@@ -230,7 +230,7 @@ fn legacy_rtp_oracle() {
 #[test]
 #[ignore = "requires Node and vendor/viewer test sources"]
 fn legacy_avc_color_oracle() {
-    use super::{AvcColor, AvcMetadata, VideoColor};
+    use super::{AvcColor, VideoColor};
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../qa/native/hp_media/color.mjs");
     let trace = tempfile::NamedTempFile::new().unwrap();
@@ -257,13 +257,12 @@ fn legacy_avc_color_oracle() {
             transfer: n(5),
             matrix: n(6),
         });
-        let expected = (f[2] != "-").then(|| AvcMetadata {
-            color,
-            can_release_first: n(2) != 0,
-        });
+        let expected = (f[2] != "-").then(|| (color, n(2) != 0));
         let tracker = trackers.entry(f[0].parse().unwrap()).or_default();
         assert_eq!(
-            tracker.metadata_for_picture(&unhex(f[1])),
+            tracker
+                .metadata_for_picture(&unhex(f[1]))
+                .map(|m| (m.color, m.can_release_first)),
             expected,
             "{line}"
         );
@@ -271,4 +270,44 @@ fn legacy_avc_color_oracle() {
     }
     assert!(checks > 400);
     eprintln!("{checks} active AVC bitstream color and reorder checks");
+}
+
+#[test]
+fn avc_geometry_uses_active_conformance_crop_for_nv12() {
+    // Baseline libx264 SPS/PPS from three independent generated black frames.
+    let mut tracker = super::AvcColor::default();
+    for (sps, coded, visible) in [
+        (
+            "6742c028da01e0089f97011000000300100000030328f1832a",
+            [1920, 1088],
+            [1920, 1080],
+        ),
+        (
+            "6742c028da00f0045b011000000300100000030328f1832a",
+            [3840, 544],
+            [3840, 544],
+        ),
+        (
+            "6742c020da01581879bc0440000003004000000ca3c60ca8",
+            [1376, 768],
+            [1366, 768],
+        ),
+    ] {
+        let bytes = unhex(&format!("000001{sps}00000168ce0fc8000001658884"));
+        let g = tracker
+            .metadata_for_picture(&bytes)
+            .unwrap()
+            .geometry
+            .unwrap();
+        assert_eq!([g.coded_width, g.coded_height], coded);
+        assert_eq!([g.width, g.height], visible);
+        assert_eq!([g.left, g.top], [0, 0]);
+        assert_eq!(
+            tracker
+                .metadata_for_picture(&unhex("000001418884"))
+                .unwrap()
+                .geometry,
+            Some(g)
+        );
+    }
 }

@@ -16,8 +16,40 @@ pub struct VideoColor {
     pub matrix: u8,
 }
 
+/// Visible rectangle within a progressive eight-bit 4:2:0 coded surface.
+/// Kept separate from the desktop dimensions in the control-plane answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvcGeometry {
+    pub coded_width: u16,
+    pub coded_height: u16,
+    pub left: u16,
+    pub top: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl AvcGeometry {
+    fn from_mbs(width: u32, height: u32, crop: [u32; 4]) -> Option<Self> {
+        let coded_width = u16::try_from(width.checked_add(1)?.checked_mul(16)?).ok()?;
+        let coded_height = u16::try_from(height.checked_add(1)?.checked_mul(16)?).ok()?;
+        let pixels = |n: u32| u16::try_from(n.checked_mul(2)?).ok();
+        let [left, right, top, bottom] = crop.map(pixels);
+        let width = coded_width.checked_sub(left?)?.checked_sub(right?)?;
+        let height = coded_height.checked_sub(top?)?.checked_sub(bottom?)?;
+        (width != 0 && height != 0).then_some(Self {
+            coded_width,
+            coded_height,
+            left: left?,
+            top: top?,
+            width,
+            height,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AvcMetadata {
+    pub geometry: Option<AvcGeometry>,
     pub color: Option<VideoColor>,
     pub can_release_first: bool,
 }
@@ -215,6 +247,7 @@ impl<'a> Rbsp<'a> {
     }
 
     fn metadata(&mut self, profile: u32) -> Option<AvcMetadata> {
+        let mut nv12 = true;
         if matches!(
             profile,
             44 | 83 | 86 | 100 | 110 | 118 | 122 | 128 | 134 | 135 | 138 | 139 | 144 | 244
@@ -223,8 +256,9 @@ impl<'a> Rbsp<'a> {
             if chroma == 3 {
                 self.flag()?;
             }
-            self.ue(6)?;
-            self.ue(6)?;
+            let luma_depth = self.ue(6)?;
+            let chroma_depth = self.ue(6)?;
+            nv12 = chroma == 1 && luma_depth == 0 && chroma_depth == 0;
             self.flag()?;
             if self.flag()? {
                 for i in 0..if chroma == 3 { 12 } else { 8 } {
@@ -250,17 +284,24 @@ impl<'a> Rbsp<'a> {
         }
         let max_refs = self.ue(16)?;
         self.flag()?;
-        self.ue(u32::MAX)?;
-        self.ue(u32::MAX)?;
-        if !self.flag()? {
+        let width = self.ue(u32::MAX)?;
+        let height = self.ue(u32::MAX)?;
+        let progressive = self.flag()?;
+        if !progressive {
             self.flag()?;
         }
         self.flag()?;
+        let mut crop = [0; 4];
         if self.flag()? {
-            for _ in 0..4 {
-                self.ue(u32::MAX)?;
+            for value in &mut crop {
+                *value = self.ue(u32::MAX)?;
             }
         }
+        let geometry = if nv12 && progressive {
+            AvcGeometry::from_mbs(width, height, crop)
+        } else {
+            None
+        };
         let mut can_release_first = profile == 66;
         let mut color = None;
         if self.flag()? {
@@ -275,6 +316,7 @@ impl<'a> Rbsp<'a> {
             can_release_first |= self.no_reorder(max_refs).unwrap_or(false);
         }
         Some(AvcMetadata {
+            geometry,
             color,
             can_release_first: can_release_first && order == 2,
         })
