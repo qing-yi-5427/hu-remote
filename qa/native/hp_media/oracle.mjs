@@ -41,7 +41,7 @@ VideoAssembler.prototype.push = function(p, now) {
     // fixed-width wire boundary. Record and disclose exclusions explicitly.
     if (!Number.isInteger(p.seq) || p.seq < 0 || p.seq > 65535 ||
         !Number.isInteger(p.ssrc) || !p.payload || !p.extension) {
-        record('nonwire', id);
+        record('nonwire', id, !Number.isInteger(p.ssrc) || !p.extension ? 'ignored' : 'malformed');
     } else {
         record('push', id, now, p.ssrc, p.seq, hex(p.extension), hex(p.payload));
     }

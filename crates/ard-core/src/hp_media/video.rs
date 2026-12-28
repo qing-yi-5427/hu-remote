@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: MPL-2.0
+// Ported from vendor/viewer/ard/hp/rtp-video.js. See vendor/viewer/LICENSE.
+
+//! One bitstream across all SSRCs. The decoding order number (DON) orders
+//! pictures for the decoder, while the capture number groups dirty stripes
+//! for presentation. Neither counter orders RTP fragments within a picture.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use super::{
+    MediaStamp, StreamConfig, VideoCodec,
+    nal::{self, AccessUnit, Part},
+    rtp::{Rtp, delta, extend},
+};
+
+pub(super) const MAX_BYTES: usize = 64 << 20;
+const MAX_BUFFERED: usize = 512;
+const MAX_PARTS: usize = 8192;
+const IDLE: Duration = Duration::from_millis(1000);
+const REORDER: Duration = Duration::from_millis(40);
+
+/// One coded stripe, ready to pass directly to a native decoder. Use DON as
+/// the decoder's opaque callback token, not the RTP timestamp (which can be
+/// shared by several stripes). Discard callbacks from earlier generations.
+pub struct VideoPicture {
+    pub generation: u64,
+    pub don: u64,
+    pub frame: u16,
+    pub stripe: u8,
+    pub key: bool,
+    pub random_access: bool,
+    pub codec: VideoCodec,
+    pub data: Vec<u8>,
+    pub timestamp: u32,
+    pub first_at: Instant,
+    pub stamp: MediaStamp,
+    pub assembly: AssemblyGate,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AssemblyStats {
+    pub packets: u64,
+    pub ignored: u64,
+    pub malformed: u64,
+    pub duplicates: u64,
+    pub pictures: u64,
+    pub discarded: u64,
+    pub skipped: u64,
+    pub keys: u64,
+    pub buffered: usize,
+    pub buffered_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Stall {
+    pub expected_don: Option<u64>,
+    pub buffered: usize,
+}
+
+// Keep one generation-specific signal for the presentation queue. A short
+// high-frequency input window never opens when a sequence hole is observed.
+struct Gate {
+    origin: Instant,
+    pending: AtomicU32,
+    guard_until: AtomicU64,
+    input_until: AtomicU64,
+}
+
+const PENDING: u32 = 1 << 16;
+const UNKNOWN: u32 = 1 << 17;
+
+#[derive(Clone)]
+pub struct AssemblyGate(Arc<Gate>);
+
+impl AssemblyGate {
+    pub fn new(now: Instant) -> Self {
+        Self(Arc::new(Gate {
+            origin: now,
+            pending: AtomicU32::new(0),
+            guard_until: AtomicU64::new(0),
+            input_until: AtomicU64::new(0),
+        }))
+    }
+
+    pub fn blocks(&self, frame: u16, include_future: bool) -> bool {
+        let state = self.0.pending.load(Ordering::Acquire);
+        state & UNKNOWN != 0
+            || (state & PENDING != 0 && (include_future || delta(state as u16, frame) <= 0))
+    }
+
+    fn micros(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.0.origin).as_micros() as u64
+    }
+
+    pub(super) fn guard(&self, now: Instant) {
+        self.0.input_until.store(0, Ordering::Release);
+        self.0
+            .guard_until
+            .store(self.micros(now) + 500_000, Ordering::Release);
+    }
+
+    pub fn note_input(&self, now: Instant) {
+        self.0
+            .input_until
+            .store(self.micros(now) + 140_000, Ordering::Release);
+    }
+
+    pub(super) fn interactive(&self, now: Instant) -> bool {
+        self.micros(now) < self.0.input_until.load(Ordering::Acquire)
+    }
+
+    pub(super) fn guard_until(&self) -> u64 {
+        self.0.guard_until.load(Ordering::Acquire)
+    }
+
+    pub(super) fn guarded(&self, now: Instant) -> bool {
+        self.micros(now) < self.guard_until()
+    }
+}
+
+struct Piece {
+    order: i16,
+    part: Part,
+    offset: u32,
+    len: u16,
+}
+
+#[derive(Default)]
+struct Fragments {
+    first_seq: i64,
+    ordered: Vec<Piece>,
+    bytes: Vec<u8>,
+}
+
+impl Fragments {
+    fn order(&self, seq: i64) -> i16 {
+        delta(seq as u16, self.first_seq as u16)
+    }
+
+    fn locate(&self, seq: i64) -> Result<usize, usize> {
+        let order = self.order(seq);
+        if self.ordered.last().is_none_or(|last| order > last.order) {
+            return Err(self.ordered.len());
+        }
+        self.ordered.binary_search_by_key(&order, |part| part.order)
+    }
+
+    fn has(&self, seq: i64) -> bool {
+        self.first_seq + i64::from(self.order(seq)) == seq && self.locate(seq).is_ok()
+    }
+
+    fn insert(&mut self, at: usize, seq: i64, part: Part, payload: &[u8]) {
+        if self.ordered.is_empty() {
+            self.first_seq = seq;
+        }
+        self.ordered.insert(
+            at,
+            Piece {
+                order: self.order(seq),
+                part,
+                offset: self.bytes.len() as u32,
+                len: payload.len() as u16,
+            },
+        );
+        self.bytes.extend_from_slice(payload);
+    }
+
+    fn assemble(&self, codec: VideoCodec) -> Option<AccessUnit> {
+        nal::assemble(
+            codec,
+            self.ordered.iter().map(|p| {
+                let start = p.offset as usize;
+                (p.part, &self.bytes[start..start + usize::from(p.len)])
+            }),
+            self.bytes.len(),
+        )
+    }
+}
+
+struct Picture {
+    stripe: u8,
+    frame: u16,
+    count: usize,
+    first: Instant,
+    updated: Instant,
+    timestamp: u32,
+    stamp: MediaStamp,
+    fragments: Fragments,
+    built: Option<AccessUnit>,
+}
+
+impl Picture {
+    fn bytes(&self) -> usize {
+        self.built
+            .as_ref()
+            .map_or(self.fragments.bytes.len(), |unit| unit.data.len())
+    }
+}
+
+struct Parameters {
+    stripe: u8,
+    seq: i64,
+    bytes: Vec<u8>,
+}
+
+pub(super) struct VideoAssembler {
+    config: StreamConfig,
+    pub stats: AssemblyStats,
+    pub ready: VecDeque<VideoPicture>,
+    pub gate: AssemblyGate,
+    pub stall: Option<Stall>,
+    pub allow_resync: bool,
+    pub stall_after: Duration,
+    params: VecDeque<Parameters>,
+    avc_seq: [Option<i64>; 4],
+    pictures: BTreeMap<i64, Picture>,
+    recycled: Vec<Fragments>,
+    first: Option<i64>,
+    reference: Option<i64>,
+    next: Option<i64>,
+    provisional: Option<(i64, Instant)>,
+    stalled: bool,
+}
+
+impl VideoAssembler {
+    pub fn new(config: StreamConfig, now: Instant) -> Self {
+        Self {
+            config,
+            stats: AssemblyStats::default(),
+            ready: VecDeque::new(),
+            gate: AssemblyGate::new(now),
+            stall: None,
+            allow_resync: config.answer.video.stripes == 1,
+            stall_after: Duration::from_millis(200),
+            params: VecDeque::new(),
+            avc_seq: [None; 4],
+            pictures: BTreeMap::new(),
+            recycled: Vec::new(),
+            first: None,
+            reference: None,
+            next: None,
+            provisional: None,
+            stalled: false,
+        }
+    }
+
+    pub fn push(&mut self, rtp: &Rtp<'_>, now: Instant, stamp: MediaStamp) {
+        self.stats.packets += 1;
+        if self.stalled {
+            self.stats.ignored += 1;
+            return;
+        }
+        self.collect(rtp, now, stamp);
+        self.tick(now);
+    }
+
+    fn collect(&mut self, rtp: &Rtp<'_>, now: Instant, stamp: MediaStamp) {
+        let video = self.config.answer.video;
+        let stripe = rtp.ssrc.wrapping_sub(video.ssrc);
+        if stripe >= u32::from(video.stripes) || rtp.extension.len() != 8 {
+            self.stats.ignored += 1;
+            return;
+        }
+        let stripe = stripe as u8;
+        let count = usize::from(u16::from_be_bytes([rtp.extension[4], rtp.extension[5]]));
+        let frame = u16::from_be_bytes([rtp.extension[6], rtp.extension[7]]);
+        if !(1..=MAX_PARTS).contains(&count) || !(1..=65535).contains(&rtp.payload.len()) {
+            self.stats.malformed += 1;
+            return;
+        }
+        let Some(parsed) = nal::parse(rtp.payload, self.config.codec) else {
+            self.stats.malformed += 1;
+            return;
+        };
+        let seq = if self.config.codec == VideoCodec::H264 {
+            let reference = self.avc_seq[usize::from(stripe)].get_or_insert(i64::from(rtp.seq));
+            let seq = extend(*reference, rtp.seq);
+            *reference = (*reference).max(seq);
+            seq
+        } else {
+            i64::from(rtp.seq)
+        };
+        if matches!(parsed.part, Part::AvcParameters) {
+            // This envelope is not a picture. Its count and frame fields can
+            // disagree with the adjacent packet that determines the actual DON.
+            if let Some((&don, _)) = self.pictures.iter().find(|(_, p)| {
+                p.stripe == stripe
+                    && p.built.is_none()
+                    && p.fragments.ordered.len() < p.count
+                    && p.fragments.has(seq + 1)
+            }) {
+                self.add(don, seq, parsed.part, rtp.payload, now);
+            } else {
+                if self.params.len() >= 64 {
+                    self.params.pop_front();
+                }
+                if let Some(index) = self
+                    .params
+                    .iter()
+                    .position(|p| p.stripe == stripe && p.seq == seq)
+                {
+                    self.params.remove(index);
+                }
+                self.params.push_back(Parameters {
+                    stripe,
+                    seq,
+                    bytes: rtp.payload.to_vec(),
+                });
+            }
+            return;
+        }
+        let wire = parsed.don.unwrap_or(frame);
+        let reference = *self.reference.get_or_insert(i64::from(wire));
+        let don = extend(self.next.unwrap_or(reference), wire);
+        if self.next.is_some_and(|n| don < n) {
+            if self.first.is_some_and(|n| don >= n) {
+                self.stats.duplicates += 1;
+            } else {
+                self.stats.ignored += 1;
+            }
+            return;
+        }
+        let pic = self.pictures.entry(don).or_insert_with(|| Picture {
+            stripe,
+            frame,
+            count,
+            first: now,
+            updated: now,
+            timestamp: rtp.timestamp,
+            stamp,
+            fragments: if count > 1 {
+                self.recycled.pop().unwrap_or_default()
+            } else {
+                Fragments::default()
+            },
+            built: None,
+        });
+        if pic.stripe != stripe || pic.count != count {
+            self.stats.malformed += 1;
+            return;
+        }
+        if let Some(i) = self
+            .params
+            .iter()
+            .position(|p| p.stripe == stripe && p.seq == seq - 1)
+        {
+            let previous = self.params.remove(i).unwrap();
+            if pic.built.is_none()
+                && pic.fragments.ordered.len() + 1 < count
+                && !pic.fragments.has(seq)
+            {
+                self.add(don, seq - 1, Part::AvcParameters, &previous.bytes, now);
+                if self.stalled {
+                    return;
+                }
+            }
+        }
+        self.add(don, seq, parsed.part, rtp.payload, now);
+    }
+
+    fn add(&mut self, don: i64, seq: i64, part: Part, payload: &[u8], now: Instant) {
+        let pic = self.pictures.get_mut(&don).unwrap();
+        let index = match pic.fragments.locate(seq) {
+            Err(index) if pic.built.is_none() => index,
+            _ => {
+                self.stats.duplicates += 1;
+                return;
+            }
+        };
+        if pic.fragments.ordered.len() >= pic.count {
+            self.stats.malformed += 1;
+            return;
+        }
+        if self.stats.buffered_bytes + payload.len() > MAX_BYTES {
+            self.stop(0);
+            return;
+        }
+        pic.updated = now;
+        let direct = pic.count == 1;
+        let complete = if direct {
+            // Most partial desktop updates fit in one datagram. Build the
+            // Annex B unit directly out of the authenticated receive buffer.
+            nal::assemble(self.config.codec, [(part, payload)], payload.len())
+        } else {
+            pic.fragments.insert(index, seq, part, payload);
+            self.stats.buffered_bytes += payload.len();
+            if pic.fragments.ordered.len() < pic.count {
+                return;
+            }
+            pic.fragments.assemble(self.config.codec)
+        };
+        let Some(unit) = complete else {
+            if direct {
+                pic.fragments.insert(index, seq, part, payload);
+                self.stats.buffered_bytes += payload.len();
+            }
+            self.stats.malformed += 1;
+            return;
+        };
+        self.stats.buffered_bytes -= pic.fragments.bytes.len();
+        self.stats.buffered_bytes += unit.data.len();
+        if self.stats.buffered_bytes > MAX_BYTES {
+            self.stop(0);
+            return;
+        }
+        if !direct {
+            let mut fragments = std::mem::take(&mut pic.fragments);
+            if self.recycled.len() < 4 && fragments.bytes.capacity() <= (1 << 20) {
+                fragments.bytes.clear();
+                fragments.ordered.clear();
+                self.recycled.push(fragments);
+            }
+        }
+        let key = unit.key;
+        let provisional = self.config.initial
+            && self.config.answer.video.stripes > 1
+            && self.config.codec == VideoCodec::H264
+            && !unit.random_access
+            && pic.stripe != 0;
+        pic.built = Some(unit);
+        if self.next.is_none() && key {
+            if provisional {
+                // A later stripe's intra slice must not discard the first
+                // stripe's partially assembled IDR. Never renew this interval.
+                let candidate = self.provisional.get_or_insert((don, now + REORDER));
+                candidate.0 = candidate.0.min(don);
+                return;
+            }
+            self.start(don);
+        }
+        self.emit();
+    }
+
+    fn start(&mut self, don: i64) {
+        self.provisional = None;
+        self.discard_before(don, false);
+        let start = if don < 0 {
+            self.pictures = std::mem::take(&mut self.pictures)
+                .into_iter()
+                .map(|(n, p)| (n + 65536, p))
+                .collect();
+            don + 65536
+        } else {
+            don
+        };
+        self.first = Some(start);
+        self.next = Some(start);
+    }
+
+    fn discard_before(&mut self, don: i64, resync: bool) {
+        while self
+            .pictures
+            .first_key_value()
+            .is_some_and(|(&n, _)| n < don)
+        {
+            let (_, pic) = self.pictures.pop_first().unwrap();
+            self.stats.buffered_bytes -= pic.bytes();
+            if resync {
+                self.stats.skipped += 1;
+            } else {
+                self.stats.discarded += 1;
+            }
+        }
+    }
+
+    fn emit(&mut self) {
+        let Some(mut don) = self.next else { return };
+        while self
+            .pictures
+            .get(&don)
+            .is_some_and(|pic| pic.built.is_some())
+        {
+            let pic = self.pictures.remove(&don).unwrap();
+            let unit = pic.built.unwrap();
+            self.stats.buffered_bytes -= unit.data.len();
+            self.stats.pictures += 1;
+            self.stats.keys += u64::from(unit.key);
+            self.ready.push_back(VideoPicture {
+                generation: self.config.generation,
+                don: don as u64,
+                frame: pic.frame,
+                stripe: pic.stripe,
+                key: unit.key,
+                random_access: unit.random_access,
+                codec: self.config.codec,
+                data: unit.data,
+                timestamp: pic.timestamp,
+                first_at: pic.first,
+                stamp: pic.stamp,
+                assembly: self.gate.clone(),
+            });
+            don += 1;
+        }
+        self.next = Some(don);
+    }
+
+    fn stop(&mut self, buffered: usize) {
+        self.stall = Some(Stall {
+            expected_don: self.next.map(|n| n as u64),
+            buffered,
+        });
+        self.stalled = true;
+        self.pictures.clear();
+        self.params.clear();
+        self.stats.buffered_bytes = 0;
+        self.stats.buffered = 0;
+        self.gate.0.pending.store(UNKNOWN, Ordering::Release);
+    }
+
+    pub fn tick(&mut self, now: Instant) {
+        if self.stalled {
+            return;
+        }
+        let overflow = self.pictures.len() > MAX_BUFFERED;
+        if !overflow
+            && let Some((don, deadline)) = self.provisional
+            && now >= deadline
+        {
+            self.start(don);
+            self.emit();
+        }
+        let expired = self.next.is_some()
+            && self.pictures.values().any(|pic| {
+                now.saturating_duration_since(pic.updated)
+                    > if pic.built.is_some() {
+                        self.stall_after
+                    } else {
+                        IDLE
+                    }
+            });
+        if overflow || expired {
+            if self.allow_resync
+                && let Some(next) = self.next
+                && let Some((&don, _)) = self
+                    .pictures
+                    .range((next + 1)..)
+                    .find(|(_, pic)| pic.built.as_ref().is_some_and(|unit| unit.random_access))
+            {
+                self.discard_before(don, true);
+                self.next = Some(don);
+                self.emit();
+            } else {
+                self.stop(self.pictures.len());
+                return;
+            }
+        }
+        self.stats.buffered = self.pictures.len();
+        let pending =
+            if let (Some(next), Some((&last, p))) = (self.next, self.pictures.last_key_value()) {
+                if last - next + 1 > self.pictures.len() as i64 {
+                    UNKNOWN
+                } else {
+                    let oldest = self.pictures.values().fold(p.frame, |oldest, pic| {
+                        if delta(pic.frame, oldest) < 0 {
+                            pic.frame
+                        } else {
+                            oldest
+                        }
+                    });
+                    PENDING | u32::from(oldest)
+                }
+            } else {
+                0
+            };
+        self.gate.0.pending.store(pending, Ordering::Release);
+    }
+}
