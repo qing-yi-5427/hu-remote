@@ -1367,6 +1367,110 @@ mod tests {
     }
 
     #[test]
+    fn first_visible_virtual_frame_releases_only_its_latest_authenticated_cursor() {
+        use crate::{
+            hp_control::{StreamConfig, VideoCodec},
+            video::{Route, VideoOptions},
+        };
+        fn display(flags: u32) -> Vec<u8> {
+            let mut v = vec![0, 20, 0, 5, 0, 2, 0, 1, 0, 2, 0, 1, 0, 0, 0, 1];
+            v.extend_from_slice(&flags.to_be_bytes());
+            v.extend_from_slice(&[0, 0]);
+            v
+        }
+
+        let mut rfb = MemoryRfb::new();
+        let video = VideoOptions::new(VideoCodec::H264, Arc::new(|_| {}));
+        Arc::get_mut(&mut rfb.shared).unwrap().advanced.route =
+            Some(Route::new(false, Some(video), None).unwrap());
+        let shared = rfb.shared.clone();
+        let route = shared.advanced.route.as_ref().unwrap();
+        let control = SessionControl {
+            _lifetime: Arc::new(ControlLifetime(Arc::downgrade(&shared))),
+            shared: shared.clone(),
+        };
+        let rect = [0; 4];
+        route.encrypted();
+        let shape = |id: u8| [0, 0, 0, id, 0, 0, 0, 0];
+        rfb.receive(&[(1105, rect, &display(6)), (1104, rect, &shape(3))])
+            .unwrap();
+        rfb.receive(&[(1105, rect, &display(5)), (1104, rect, &shape(4))])
+            .unwrap();
+        rfb.no_frame();
+        assert!(!control.accepts_input());
+        // A contradictory authenticated report invalidates the old cursor,
+        // even when the console and new virtual desktop have the same size.
+        rfb.receive(&[(1105, rect, &display(6)), (1105, rect, &display(5))])
+            .unwrap();
+        let mut stream = StreamConfig {
+            generation: 1,
+            ..Default::default()
+        };
+        stream.answer.video.width = 2;
+        stream.answer.video.height = 1;
+        route.activated(stream);
+        assert!(control.before_present(1));
+        assert!(control.presented(1));
+        rfb.no_frame();
+        assert!(control.accepts_input());
+        rfb.receive(&[(1104, rect, &shape(7))]).unwrap();
+        assert!(matches!(rfb.events.try_recv(), Ok(Event::SystemCursor(7))));
+        route.cursor_event(&shared, None);
+        rfb.no_frame();
+    }
+
+    #[test]
+    fn negotiated_cursor_is_coalesced_without_becoming_available_before_first_frame() {
+        use crate::{
+            hp_control::{StreamConfig, VideoCodec},
+            video::{Route, VideoOptions},
+        };
+        let mut rfb = MemoryRfb::new();
+        Arc::get_mut(&mut rfb.shared).unwrap().advanced.route = Some(
+            Route::new(
+                false,
+                Some(VideoOptions::new(VideoCodec::H264, Arc::new(|_| {}))),
+                None,
+            )
+            .unwrap(),
+        );
+        let shared = rfb.shared.clone();
+        let route = shared.advanced.route.as_ref().unwrap();
+        let control = SessionControl {
+            _lifetime: Arc::new(ControlLifetime(Arc::downgrade(&shared))),
+            shared: shared.clone(),
+        };
+        route.encrypted();
+        let report = crate::display::DisplayInfo {
+            version: 5,
+            width: 2,
+            height: 1,
+            current: 1,
+            flags: 5,
+            displays: vec![],
+        };
+        route.display_info(&report, (2, 1));
+        for id in [2, 4, 9] {
+            rfb.receive(&[(1104, [0; 4], &[0, 0, 0, id, 0, 0, 0, 0])])
+                .unwrap();
+        }
+        rfb.no_frame();
+        let mut stream = StreamConfig {
+            generation: 3,
+            ..Default::default()
+        };
+        stream.answer.video.width = 2;
+        stream.answer.video.height = 1;
+        route.activated(stream);
+        assert!(control.before_present(3));
+        assert!(!control.presented(2));
+        rfb.no_frame();
+        assert!(control.presented(3));
+        assert!(matches!(rfb.events.try_recv(), Ok(Event::SystemCursor(9))));
+        rfb.no_frame();
+    }
+
+    #[test]
     fn virtual_request_is_sent_once_after_tunnel_ack_when_login_was_not_granted() {
         use crate::hp_control::{DisplayRequest, VideoCodec, virtual_display_message};
         use crate::video::{Route, VideoOptions};

@@ -886,7 +886,17 @@ impl Protocol {
             .current
             .store(info.current, Ordering::Release);
         if let Some(route) = &shared.advanced.route {
+            let prior = route.reported_virtual();
             let action = route.display_info(&info, (width, height));
+            if route.media_only && prior != route.reported_virtual() {
+                // Cursor IDs are meaningful only on the confirmed display.
+                // Never resolve an empty shape reference from the console.
+                self.cursor_cache.clear();
+                self.cursor = None;
+                self.system_cursor = None;
+                self.cursor_visible = true;
+                route.cursor_event(shared, None);
+            }
             #[cfg(feature = "qa")]
             if std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some() {
                 eprintln!(
@@ -1066,17 +1076,19 @@ impl Protocol {
     }
 
     fn publish_cursor(&self, shared: &Shared) {
-        if !shared.advanced.exchange_allowed() {
-            return;
-        }
-        if self.cursor_visible {
-            if let Some(cursor) = &self.cursor {
-                shared.send_event(Event::Cursor(cursor.clone()));
-            } else if let Some(id) = self.system_cursor {
-                shared.send_event(Event::SystemCursor(id));
-            }
+        let event = if !self.cursor_visible {
+            Event::Cursor(Cursor::hidden())
+        } else if let Some(cursor) = &self.cursor {
+            Event::Cursor(cursor.clone())
+        } else if let Some(id) = self.system_cursor {
+            Event::SystemCursor(id)
         } else {
-            shared.send_event(Event::Cursor(Cursor::hidden()));
+            return;
+        };
+        if let Some(route) = &shared.advanced.route {
+            route.cursor_event(shared, Some(event));
+        } else {
+            shared.send_event(event);
         }
     }
 

@@ -158,6 +158,7 @@ pub(crate) struct Route {
     pub quiet: AtomicBool,
     pub fallback: AtomicBool,
     inner: Mutex<Ownership>,
+    pending_cursor: Mutex<Option<Event>>,
     exchange: AtomicBool,
     input: AtomicBool,
     pixels: AtomicBool,
@@ -190,6 +191,7 @@ impl Route {
             progress: Arc::default(),
             quiet: AtomicBool::new(false),
             fallback: AtomicBool::new(false),
+            pending_cursor: Mutex::new(None),
             inner: Mutex::new(Ownership {
                 gate,
                 active: None,
@@ -232,9 +234,28 @@ impl Route {
     pub fn geometry_pending(&self) -> bool {
         self.inner.lock().unwrap().gate.geometry_awaiting_picture()
     }
-    fn reported_virtual(&self) -> Option<bool> {
+    pub(crate) fn reported_virtual(&self) -> Option<bool> {
         self.inner.lock().unwrap().gate.reported_virtual()
     }
+    // Serialize the first visible-frame handoff with the reader. A delayed
+    // flush must not replace a newer shape. Never call send_event with the
+    // ownership lock held: closing the receiver may stop the session.
+    pub(crate) fn cursor_event(&self, shared: &Shared, event: Option<Event>) {
+        let mut pending = self.pending_cursor.lock().unwrap();
+        if self.media_only && self.reported_virtual() != Some(true) {
+            *pending = None;
+            return;
+        }
+        if event.is_some() {
+            *pending = event;
+        }
+        if self.exchange()
+            && let Some(event) = pending.take()
+        {
+            shared.send_event(event);
+        }
+    }
+
     fn cursor_capture(&self) -> Capture {
         self.inner.lock().unwrap().capture
     }
@@ -442,6 +463,7 @@ impl SessionControl {
         }
         route.sync(&state);
         drop(state);
+        route.cursor_event(&self.shared, None);
         self.shared.signal(Signal::Presented(generation)).is_ok()
     }
 
