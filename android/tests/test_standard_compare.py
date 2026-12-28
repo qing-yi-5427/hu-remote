@@ -58,6 +58,24 @@ class StandardCompareTest(unittest.TestCase):
         row = compare.assess(motion(motionGrid=True), motion(12, motionGrid=True), surface(), [10] * 12, 40, [20])
         self.assertTrue(row["grid"])
 
+    def test_high_refresh_requires_matching_fixture_display_and_budget(self):
+        for rate in (90, 120, 144):
+            start = motion(motionRate=rate, motionGe1_5T=0)
+            end = motion(12, motionRate=rate, motionSent=12*rate, motionSlots=12*rate, motionGe1_5T=0)
+            args = ([10]*12, 40, [20], rate)
+            sf = surface(refreshHz=rate, fps=rate)
+            self.assertEqual(compare.assess(start, end, sf, *args)["flags"], [])
+            self.assertEqual(compare.assess(start, end, surface(), *args)["flags"], ["refresh"])
+            delayed = dict(end, motionGe1_5T=1)
+            self.assertEqual(compare.assess(start, delayed, sf, *args)["flags"], ["source-jitter"])
+            with self.assertRaises(ValueError):
+                compare.assess(start, motion(12), sf, *args)
+            path = Mock()
+            path.read_text.return_value = json.dumps(dict(loopbackOnly=True, size=[960, 600], sessions=[end]))
+            self.assertEqual(compare.snapshot(path, rate), end)
+            with self.assertRaises(ValueError):
+                compare.snapshot(path)
+
     def test_schedule_and_direction_even_when_b_runs_first(self):
         order = compare.schedule(1226)
         self.assertIn(order, ("ABBABAAB", "BAABABBA"))
@@ -208,7 +226,8 @@ class StandardCompareTest(unittest.TestCase):
             ready.set()
             self.assertTrue(done.wait(2))
 
-        def snapshot(path):
+        def snapshot(path, fps=60):
+            self.assertEqual(fps, 60)
             self.assertTrue(ready.wait(2))
             dev.calls += 1
             if dev.calls == 3:

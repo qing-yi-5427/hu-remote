@@ -571,7 +571,7 @@ class Session:
         if timing is not None:
             timing.update(fps=fps, startNs=round(start * 1e9), tape=[])
         count, slot, published = 0, 0, -1
-        previous, over25, over50, slow = None, 0, 0, 0
+        previous, over25, over50, slow, late = None, 0, 0, 0, 0
         while True:
             elapsed = time.perf_counter() - start
             if elapsed * fps >= slot:
@@ -592,13 +592,15 @@ class Session:
                 if measure:
                     timing["tape"].append((slot - 1, before_ns, round(sent * 1e9)))
                 if previous is not None:
+                    late += (sent - previous) * fps >= 1.5
                     over25 += sent - previous >= .025
                     over50 += sent - previous > .050
                 previous = sent
                 count += 1
                 if int(elapsed) != published:
                     self.stats.update(motionSent=count, motionSlots=slot, motionSeconds=round(elapsed, 4),
-                                      motionGe25ms=over25, motionOver50ms=over50, motionSlowSends=slow)
+                                      motionGe25ms=over25, motionOver50ms=over50, motionSlowSends=slow,
+                                      motionGe1_5T=late)
                     self.report()
                     published = int(elapsed)
             elif self.data or select.select([self.client], [], [], 0 if os.name == "nt" else slot / fps - elapsed)[0]:
@@ -680,7 +682,7 @@ def main():
     parser.add_argument("--ephemeral", action="store_true", help="Choose a free loopback port for self-tests.")
     parser.add_argument("--native-pinch", action="store_true",
                         help="Advertise Apple gesture events and validate incoming magnification.")
-    parser.add_argument("--motion-fps", type=int, choices=(0, 30, 59, 60), default=0,
+    parser.add_argument("--motion-fps", type=int, choices=(0, 30, 59, 60, 90, 120, 144), default=0,
                         help="Continuously update a 256x192 region of the standard desktop.")
     parser.add_argument("--motion-numbered", action="store_true",
                         help="Encode the scheduled slot modulo 128 in complementary bands.")
@@ -696,7 +698,7 @@ def main():
     if args.motion_grid and (args.motion_numbered or not args.motion_fps):
         parser.error("--motion-grid needs --motion-fps and cannot be combined with --motion-numbered")
     if args.motion_numbered and not args.motion_fps:
-        parser.error("--motion-numbered needs --motion-fps 30, 59 or 60")
+        parser.error("--motion-numbered needs a positive --motion-fps")
     if args.motion_timing:
         if not args.once or not args.motion_numbered:
             parser.error("--motion-timing requires --once and --motion-numbered")

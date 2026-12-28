@@ -470,7 +470,7 @@ def fixture(stack, name, media=None, *, motion=None):
     if motion:
         if name != "mac" or media:
             raise ValueError("motion requires the isolated desktop fixture")
-        args.extend(("--motion-fps", "60", "--report", str(motion.report)))
+        args.extend(("--motion-fps", str(getattr(motion, "fps", 60)), "--report", str(motion.report)))
         if motion.grid:
             args.append("--motion-grid")
     if media and media.size:

@@ -51,11 +51,11 @@ def producer(dev, app):
     return "gles", layers[0]
 
 
-def wait_motion(path, seen):
+def wait_motion(path, seen, fps):
     timeout = time.monotonic() + 25
     while time.monotonic() < timeout:
         try:
-            s = standard.snapshot(path)
+            s = standard.snapshot(path, fps)
             if s["motionId"] not in seen:
                 seen.add(s["motionId"])
                 return s["motionId"]
@@ -75,7 +75,7 @@ def measure(args, dev, app, seen, hz):
     dev.shell("run-as", package, "sh", "-c", "test ! -e files/qa-mode && echo fixture >files/qa-mode")
     try:
         dev.shell("am", "start", "-W", "-n", package + "/top.qyvega.hu.MainActivity")
-        session = wait_motion(args.report, seen)
+        session = wait_motion(args.report, seen, args.fps)
         pre = []
         standard.cpu_samples(threading.Event(), pre, 5)
         kind, layer = producer(dev, app)
@@ -108,7 +108,7 @@ def run(args):
         hz = int(dev.shell("getconf", "CLK_TCK"))
         rows, profiles = [], {}
         report = dict(seed=args.seed, order=order, environment=environment, apk=digest,
-                      seconds=args.seconds, ceiling=args.ceiling, grid=args.grid, profiles=profiles,
+                      seconds=args.seconds, ceiling=args.ceiling, grid=args.grid, fps=args.fps, profiles=profiles,
                       rows=rows, complete=False)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         stream = stack.enter_context(args.output.open("x", encoding="utf-8"))
@@ -154,6 +154,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--pairs", type=int, choices=range(1, 5), default=4)
     parser.add_argument("--seconds", type=int, choices=range(10, 121), metavar="10..120", default=120)
+    parser.add_argument("--fps", type=int, choices=standard.RATES, default=60,
+                        help="Source rate, must match SurfaceFlinger refresh for a clean sample")
     parser.add_argument("--grid", action="store_true")
     parser.add_argument("--seed", type=int, default=1226)
     parser.add_argument("--ceiling", type=float, default=40)
