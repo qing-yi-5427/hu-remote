@@ -113,10 +113,7 @@ impl Progress {
                     counters.pictures.fetch_add(1, Ordering::Relaxed);
                 }
                 MediaEvent::Audio(a)
-                    if a.generation == active && counters.audible.load(Ordering::Acquire) =>
-                {
-                    ()
-                }
+                    if a.generation == active && counters.audible.load(Ordering::Acquire) => {}
                 MediaEvent::Stalled { generation, .. } if *generation == active => {
                     counters.stalled.store(true, Ordering::Release)
                 }
