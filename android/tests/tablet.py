@@ -626,6 +626,8 @@ class Tablet:
             args.extend(("-e", "huHpSize", log.size))
         if full:
             args.extend(arg for flag in SWITCHES for arg in ("-e", flag, "true"))
+            if self.native:
+                args.extend(("-e", "huStartupFixture", "true"))
         else:
             args.extend(("-e", "huHpFixture", "true", "-e", "huHpCycles", str(cycles),
                          "-e", "huHpWindows", str(log.windows),
@@ -655,7 +657,7 @@ class Tablet:
                     if full:
                         # RawSurfaceAndroidTest uses @SdkSuppress(minSdkVersion = 34).
                         if self.native:
-                            expected = 36
+                            expected = 42
                         else:
                             expected = 30 if int(self.run("shell", "getprop", "ro.build.version.sdk")) >= 34 else 26
                     self.test(args, expected, max(240, (32 + 7 * (log.windows - 1)) * cycles + 15))
@@ -770,6 +772,12 @@ def main():
             if name == "hp":
                 tablet.map(stack, 15911, server["bridge"])
         if not args.media_only:
+            if args.native:
+                if __package__:
+                    from .native_startup import fixture as startup_fixture
+                else:
+                    from native_startup import fixture as startup_fixture
+                stack.enter_context(startup_fixture(tablet))
             with tablet.software_keyboard():
                 tablet.media(log, 1, full=True)
         if args.fresh_process:

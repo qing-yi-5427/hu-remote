@@ -1,0 +1,83 @@
+"""Strict startup schedule tests. These run without a device."""
+
+import unittest
+from unittest.mock import Mock
+
+import native_startup as startup
+
+
+def verified():
+    rows = {}
+    for case in startup.CASES.values():
+        duration = 5000 if case in startup.CONSOLE else 10000
+        rows[case] = [
+            {
+                "encrypted": True,
+                "grant": case not in startup.PENDING,
+                "error": False,
+                "highPerformance": True,
+                "durationMs": duration,
+                "redialGapMs": None,
+                "switchMs": 5000 if case == "auto-in-place" else None,
+            }
+        ]
+        if case in startup.TWO:
+            rows[case].append(
+                {**rows[case][0], "redialGapMs": 6000, "highPerformance": case != "h264-reconnect"}
+            )
+    return rows
+
+
+class StartupTests(unittest.TestCase):
+    def test_expected_rows(self):
+        self.assertEqual(startup.failures(verified()), [])
+
+    def test_missing_encryption_changed_dial_and_premature_grace_all_fail(self):
+        for case, field, value in (
+            ("hevc-timeout", "encrypted", False),
+            ("auto-pending", "grant", True),
+            ("hevc-timeout", "redialGapMs", 2000),
+            ("hevc-timeout", "highPerformance", False),
+            ("h264-denied", "switchMs", 5000),
+            ("hevc-denied", "switchMs", 5000),
+            ("h264-reconnect", "highPerformance", True),
+            ("auto-in-place", "switchMs", 0),
+            ("auto-pending", "durationMs", 5000),
+            ("auto-pending", "durationMs", 14000),
+        ):
+            rows = verified()
+            rows[case][-1][field] = value
+            with self.subTest(case=case, field=field):
+                self.assertTrue(startup.failures(rows))
+
+    def test_missing_extra_and_replayed_dials(self):
+        rows = verified()
+        del rows["h264-denied"]
+        rows["hevc-timeout"] *= 2
+        rows["auto-in-place"].clear()
+        self.assertEqual(
+            set(startup.failures(rows)),
+            {
+                "h264-denied/count",
+                "hevc-timeout/count",
+                "auto-in-place/count",
+            },
+        )
+
+    def test_preselected_route_forbids_control_and_payloads(self):
+        server = startup.Silent(Mock(), Mock(), "h264-denied")
+        server.dispatch(bytes([10, 0, 0, 0]))
+        for packet in [bytes([10, 0, 0, 1]), b"\x17", b"\x1f", b"\x22", b"\x02\0\0\0"]:
+            with self.assertRaises(startup.mac.ProtocolError):
+                server.dispatch(packet)
+
+    def test_unapproved_ordinary_switch_in_explicit_hevc_is_rejected(self):
+        server = startup.Silent(Mock(), Mock(), "hevc-denied")
+        with self.assertRaises(startup.mac.ProtocolError):
+            server.dispatch(b"\x02\0\0\x01\0\0\0\0")
+
+    def test_no_legacy_or_unscoped_host_route(self):
+        tablet = Mock(native=False)
+        with self.assertRaises(ValueError), startup.fixture(tablet):
+            self.fail("Requires native emulator")
+        tablet.map.assert_not_called()
