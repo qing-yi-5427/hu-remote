@@ -49,6 +49,18 @@ python -B qa/native/avc/run.py --release --mode software --adapter NVIDIA --appl
 
 显卡驱动的提交返回时间不等于显示器实际呈现时间。以上不包含网络、音频、输入和屏幕扫描，不能替代同条件正式版 A/B。软件光栅化在 4K 未达到 60 fps。本机真实 Mac 的 OpenH264 软件回退仍出现输入队列溢出，未通过验收。QA 构建可组合 `HU_REMOTE_DISABLE_NVDEC=1` 和 `HU_QA_AVC_SOFTWARE=1` 在同一显示适配器上复测。分辨率、图层预算及队列上限保持不变。
 
+## 软件解码线程的隔离验证
+
+仅在测试二进制中，直接使用静态链接的 OpenH264 API，在 Initialize 之前设置线程数。输入、输出描述及压缩数据的生命期覆盖全部工作线程。下面的命令在私有桌面分别验证常规单线程、原生 2 工作线程和 3 工作线程，要求合成单流的每一个字节匹配参考。
+
+```powershell
+foreach ($workers in 0,2,3) {
+    python -B qa/native/avc/run.py --release --mode software --adapter NVIDIA --small --all-pixels --frames 24 --workers $workers
+}
+```
+
+2026-12-28 本机的 1366×768 序列三种模式都通过 24/24 单元的像素验证。收到最后一个压缩帧时，三种模式的待输出帧数分别是 0、2、3。后两种要显式结束码流才能在这次测试中交付全部图像。静态桌面可能长时间没有新输入，不能把这种积压转移给用户。因此仅保留测试，实时软件路径继续使用原解码模式。首次图层编译落在不同的输入上，这组小样本的分位数不能代表持续吞吐。
+
 ## 许可证
 
-现有 `tools/generate_license_catalog.py` 纳入 openh264-sys2 随附的上游 LICENSE。按 [OpenH264 源码许可](https://github.com/cisco/openh264/blob/master/LICENSE) 保留 BSD 两条款及通知。当前回退从源码构建，请在任何分发前另核实适用的专利许可。不能据此声称适用 [Cisco 官方二进制的许可费安排](https://www.openh264.org/faq.html)。FFmpeg、libx264 在以上测试中只用于离线生成和核对样本。
+现有 `tools/generate_license_catalog.py` 纳入 openh264-sys2 随附的上游 LICENSE。按 [OpenH264 源码许可](https://github.com/cisco/openh264/blob/master/LICENSE) 保留 BSD 两条款及通知。当前回退从源码构建，请在任何分发前另核实适用的专利许可。不能据此声称适用 [Cisco 官方二进制的许可费安排](https://www.openh264.org/faq.html)。FFmpeg、libx264、libx265 在以上测试中只用于离线生成和核对样本。
