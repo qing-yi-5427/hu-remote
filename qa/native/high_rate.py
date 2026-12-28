@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+from high_rate_markdown import render
 from paired import ORDER, compare, read_run
 
 SECONDS = 12
@@ -158,12 +159,21 @@ def main():
     parser.add_argument("--root", type=Path, required=True, help="parent of ab-N capture folders")
     parser.add_argument("--first", type=int, default=1)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--markdown", type=Path, help="also write a new per-run timing and resource report"
+    )
     parser.add_argument("--capture", action="store_true")
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--native", type=Path)
     args = parser.parse_args()
     if args.first < 1 or args.output.exists() or not args.output.parent.is_dir():
         parser.error("use a positive first ID and a new report in an existing folder")
+    if args.markdown is not None and (
+        args.markdown.exists()
+        or not args.markdown.parent.is_dir()
+        or args.markdown.resolve() == args.output.resolve()
+    ):
+        parser.error("use a new distinct Markdown report in an existing folder")
     if args.capture:
         if not (args.reference and args.native):
             parser.error("capture requires --reference and --native instrumented executables")
@@ -179,6 +189,10 @@ def main():
     with args.output.open("x", encoding="utf8", newline="\n") as stream:
         json.dump(result, stream, allow_nan=False, ensure_ascii=False, indent=2)
         stream.write("\n")
+    if args.markdown is not None:
+        content = render(result)
+        with args.markdown.open("x", encoding="utf8", newline="\n") as stream:
+            stream.write(content)
     for name, group in result.items():
         print(name, group["ids"], group["errors"])
     return int(any(group["errors"] for group in result.values()))

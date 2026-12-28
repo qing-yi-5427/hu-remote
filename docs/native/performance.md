@@ -328,10 +328,10 @@ python -B qa/native/lan_compare.py --output .work/lan-hevc --report-only
 ```powershell
 python -B qa/native/test_high_rate.py
 python -B qa/native/high_rate.py --capture --reference .work/reference/hu-remote.exe --native target/release/hu-remote.exe --root .work --first 96 --output .work/rates.json
-python -B qa/native/high_rate.py --root .work --first 96 --output .work/rates-rechecked.json
+python -B qa/native/high_rate.py --root .work --first 96 --output .work/rates-rechecked.json --markdown .work/rates-rechecked.md
 ```
 
-第一条采集命令需要准备好两份带埋点的程序及各自的解码库，并使用尚未占用的连续 32 个目录编号。第二条汇总命令只读本地原始采集。两条命令都拒绝覆盖已有报告。每个采集进程清除会改变媒体行为的 QA 环境参数。发送程序记录末包调用前后两端时间，进程树和显卡资源在独立进程采样。
+第一条采集命令需要准备好两份带埋点的程序及各自的解码库，并使用尚未占用的连续 32 个目录编号。第二条汇总命令只读本地原始采集。两条命令都拒绝覆盖已有报告。可用 `--markdown` 从同一轮核对生成分组、逐轮延迟、合成点击、资源、节奏与异常表。Markdown 和 JSON 路径必须不同，均保留未通过的组。每个采集进程清除会改变媒体行为的 QA 环境参数。发送程序记录末包调用前后两端时间，进程树和显卡资源在独立进程采样。
 
 校验同时检查整组的版本与媒体路径、发送节奏配置、时间区间的先后、回执和相同条件下的窗口设置。不同样本的 P50、P95、P99 单独报告。校验失败组在汇总里保留每轮数据，不计算资源均值。即便结构检查全部通过，仍要逐轮复核发送抖动、背景负载和尾延迟。以上脚本不会验证实体面板刷新率或端到端光学时延。
 
