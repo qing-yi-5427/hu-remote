@@ -18,6 +18,10 @@ from xml.etree import ElementTree
 HERE = Path(__file__).resolve().parent
 DEBUG_PACKAGE = "top.qyvega.hu.debug"
 NATIVE_PACKAGE = "top.qyvega.hu.nativeqa.debug"
+CLOCK_TARGETS = {
+    "baseline": "top.qyvega.hu.nativeqa.resizeclock.debug",
+    "candidate": "top.qyvega.hu.nativeqa.resizeclock.candidate.debug",
+}
 NATIVE_TESTS = 46
 RUNNER = DEBUG_PACKAGE + ".test/androidx.test.runner.AndroidJUnitRunner"
 SWITCHES = ("huMacFixture", "huSyntheticClipboard", "huSshFixture", "huUi", "huMedia",
@@ -641,7 +645,8 @@ class Tablet:
         if resize_clock and not native:
             raise ValueError("Use the isolated native clock build")
         if native:
-            self.package = "top.qyvega.hu.nativeqa.resizeclock.debug" if resize_clock else NATIVE_PACKAGE
+            slot = "baseline" if resize_clock is True else resize_clock
+            self.package = CLOCK_TARGETS[slot] if slot else NATIVE_PACKAGE
             self.runner = self.package + ".test/androidx.test.runner.AndroidJUnitRunner"
         if not re.fullmatch(r"emulator-\d{4,5}", serial):
             raise ValueError("Specify a disposable Android emulator, e.g. emulator-5574")

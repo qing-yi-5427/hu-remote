@@ -127,7 +127,7 @@ def failures(row):
 
 @contextmanager
 def fixture(device, report=None, *, drain_before_answer=True, trace=False, quiet=False, clock=None):
-    if clock is not None and (not trace or quiet or device.package != "top.qyvega.hu.nativeqa.resizeclock.debug"):
+    if clock is not None and (not trace or quiet or device.package not in tablet.CLOCK_TARGETS.values()):
         raise ValueError("A clock probe requires the isolated instrument and original timing")
     if quiet and not (trace and drain_before_answer):
         raise ValueError("An isolated pause requires tracing and the unchanged pre-answer feedback check")

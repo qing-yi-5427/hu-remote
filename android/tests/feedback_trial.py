@@ -38,19 +38,19 @@ def isolated(device):
     return state
 
 
-def absent(device):
-    listing = device.shell("pm", "list", "packages", "-u", "--user", "0", build.ID)
-    return not any(line.removeprefix("package:") in build.APKS for line in listing.splitlines())
+def absent(device, slot):
+    listing = device.shell("pm", "list", "packages", "-u", "--user", "0", slot.app)
+    return not any(line.removeprefix("package:") in slot.apks for line in listing.splitlines())
 
 
 @contextmanager
-def install(serial, packages, artifacts, report):
+def install(serial, packages, artifacts, report, slot):
     check(re.fullmatch(r"emulator-\d{4,5}", serial), "offline emulator only")
     device = build.probe.Device(None, serial)
     before = isolated(device)
     for name, apk in {**build.validation.INSTALLED, build.PREVIEW: "app-preview.apk"}.items():
         check(before[name] == artifacts["q36"][apk], "q36 install differs")
-    check(absent(device), "clock package or retained data already present")
+    check(absent(device, slot), "clock package or retained data already present")
     owned = {}
     try:
         for name, (path, expected) in packages.items():
@@ -59,9 +59,9 @@ def install(serial, packages, artifacts, report):
             check("Success" in result, "isolated installation failed")
             owned[name] = expected
             check(installed(device, name) == expected, "installed digest mismatch")
-        yield build.tablet.Tablet(serial, native=True, resize_clock=True)
+        yield build.tablet.Tablet(serial, native=True, resize_clock=slot.name)
     finally:
-        for name in (build.TEST, build.ID):
+        for name in (slot.test, slot.app):
             if name in owned:
                 try:
                     device.verify()
@@ -69,12 +69,12 @@ def install(serial, packages, artifacts, report):
                     device.adb("uninstall", name, timeout=20)
                 except build.probe.ProbeError:
                     report["cleanupWarning"] = True
-        report["removed"] = absent(device)
+        report["removed"] = absent(device, slot)
         report["avdUnchanged"] = isolated(device) == before
         check(report["removed"] and report["avdUnchanged"], "incomplete cleanup")
 
 
-def inputs(packages):
+def inputs(packages, slot):
     files = [build.HERE / name for name in (
         "native_resize.py", "resize_fixture.py", "hp_fixture.py", "mac_fixture.py", "clock_summary.py",
         "resize_summary.py", "tablet.py", "clock_build.py", "feedback_trial.py",
@@ -87,7 +87,7 @@ def inputs(packages):
     )]
     files += [resize.hp.MEDIA / filename for filename in ("media-full.bin", "media-full-1280x720.bin")]
     files += [path for path, _ in packages.values()]
-    files.append(build.JNI / "x86_64/libhurelay.so")
+    files.append(slot.jni / "x86_64/libhurelay.so")
     return {**{f.name: build.digest(f) for f in files},
             "silenceSha256": hashlib.sha256(resize.hp.SILENCE).hexdigest()}
 
@@ -108,15 +108,16 @@ def trial(device, mode, path):
     return result
 
 
-def run(serial, order, root):
+def run(serial, order, root, slot):
     check(order in ("ABBA", "BAAB"), "use an explicit four-trial order")
     root.mkdir(parents=True, exist_ok=False)
-    packages = build.validate()
+    build.verify_baseline(slot)
+    packages = build.validate(slot)
     before = build.protect()
     result = dict(schema=1, emulator=True, synthetic=True, diagnostic="guest-clock", eligible=False,
-                  order=order, inputs=inputs(packages), protected=before, runs=[])
+                  order=order, slot=slot.name, inputs=inputs(packages, slot), protected=before, runs=[])
     try:
-        with install(serial, packages, before, result) as device:
+        with install(serial, packages, before, result, slot) as device:
             for i, mode in enumerate(order, 1):
                 if i > 1:
                     time.sleep(1)
@@ -124,7 +125,8 @@ def run(serial, order, root):
                 check(not device.run("reverse", "--list"), "another test owns a mapping")
                 result["runs"].append(trial(device, mode, root / f"{i}.json"))
     finally:
-        result["unchanged"] = build.protect() == before and inputs(packages) == result["inputs"]
+        build.verify_baseline(slot)
+        result["unchanged"] = build.protect() == before and inputs(packages, slot) == result["inputs"]
         result["complete"] = (len(result["runs"]) == len(order) and result["unchanged"]
                               and all(result.get(k) for k in ("removed", "avdUnchanged")))
         with (root / "summary.json").open("x", encoding="utf-8", newline="\n") as out:
@@ -138,8 +140,9 @@ def main():
     parser.add_argument("--disposable-emulator", required=True)
     parser.add_argument("--order", choices=("ABBA", "BAAB"), required=True)
     parser.add_argument("--output", type=Path, required=True, help="unused directory")
+    parser.add_argument("--slot", choices=("baseline", "candidate"), default="baseline")
     args = parser.parse_args()
-    run(args.disposable_emulator, args.order, args.output)
+    run(args.disposable_emulator, args.order, args.output, build.Slot(args.slot))
 
 
 if __name__ == "__main__":

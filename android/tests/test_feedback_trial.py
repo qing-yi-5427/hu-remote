@@ -109,3 +109,38 @@ class ClockTests(TestCase):
             self.assertEqual(point["valid"][1] + point["prior"][1], 16)
             self.assertEqual(link.feedback.call_count, int(drain))
             self.assertNotIn("invalid", json.dumps(point))
+
+    def test_isolated_slots_cannot_write_to_each_other(self):
+        if __package__:
+            from . import clock_build
+        else:
+            import clock_build
+        first = clock_build.BASELINE
+        second = clock_build.Slot("candidate")
+        self.assertEqual(first.app, "top.qyvega.hu.nativeqa.resizeclock.debug")
+        self.assertNotEqual(first.output, second.output)
+        self.assertEqual(first.output.parent, second.output.parent)
+        self.assertNotEqual(first.jni, second.jni)
+        self.assertNotEqual(first.directory, second.directory)
+        self.assertTrue(set(first.apks).isdisjoint(second.apks))
+        for slot in (first, second):
+            self.assertNotEqual(slot.output, clock_build.validation.BUILD)
+            self.assertEqual(slot.jni.parent, slot.output)
+            self.assertNotIn(slot.app, [tablet.NATIVE_PACKAGE, clock_build.PREVIEW])
+        for bad in ("", "../candidate", "preview", "Candidate", None):
+            with self.assertRaises(ValueError):
+                clock_build.Slot(bad)
+
+    def test_dedicated_runner_checks_the_selected_slot_before_use(self):
+        def fake(*args):
+            return {"ro.kernel.qemu": "1", "airplane-mode": "enabled", "wifi_on": "0",
+                    "instrumentation": tablet.CLOCK_TARGETS["baseline"] +
+                                       ".test/androidx.test.runner.AndroidJUnitRunner"}[args[-1]]
+
+        with patch.object(tablet.Tablet, "run", side_effect=fake):
+            slot = tablet.Tablet("emulator-5588", native=True, resize_clock="baseline")
+            self.assertEqual(slot.package, tablet.CLOCK_TARGETS["baseline"])
+            with self.assertRaises(RuntimeError):
+                tablet.Tablet("emulator-5588", native=True, resize_clock="candidate")
+            with self.assertRaises(ValueError):
+                tablet.Tablet("emulator-5588", native=False, resize_clock="candidate")

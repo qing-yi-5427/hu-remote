@@ -182,7 +182,9 @@ class NativeResizeAndroidTest {
         // The isolated debug APK alone owns this class and JNI export. Do not
         // load the native library into the AndroidTest class loader.
         val clock = if (InstrumentationRegistry.getArguments().getString("huResizeClock") == "true") {
-            check(tracing && context.packageName == "top.qyvega.hu.nativeqa.resizeclock.debug")
+            check(tracing && context.packageName in setOf(
+                "top.qyvega.hu.nativeqa.resizeclock.debug", "top.qyvega.hu.nativeqa.resizeclock.candidate.debug"
+            ))
             Class.forName("top.qyvega.hu.ResizeClock", true, context.classLoader).also {
                 check(it.getMethod("begin").invoke(null) == true)
             }
