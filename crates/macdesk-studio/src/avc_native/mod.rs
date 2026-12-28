@@ -1,6 +1,7 @@
 //! Native AVC decode and presentation. This path needs no CUDA, socket,
 //! browser or clipboard. The GPU worker owns all decoder and D3D11 objects.
 
+mod foundation;
 mod graphics;
 mod software;
 
@@ -82,10 +83,31 @@ impl Flow {
     }
 }
 
+enum Engine {
+    Hardware(Box<foundation::Hardware>),
+    Software(software::Software),
+}
+
+impl Engine {
+    fn open(device: &ID3D11Device, stripes: u8, video: bool) -> Report<Self> {
+        if video {
+            match foundation::Hardware::new(device, stripes) {
+                Ok(hardware) => return Ok(Self::Hardware(Box::new(hardware))),
+                Err(_reason) => {
+                    #[cfg(any(test, feature = "qa"))]
+                    eprintln!("AVC fallback on startup: {_reason}");
+                }
+            }
+        }
+        Ok(Self::Software(software::Software::new()?))
+    }
+}
+
 pub struct AvcDecoder {
     stream: StreamConfig,
     flow: Flow,
-    software: software::Software,
+    engine: Engine,
+    startup: Vec<(i64, Vec<u8>)>,
     warp: bool,
 }
 
@@ -100,7 +122,7 @@ impl AvcDecoder {
         stream: StreamConfig,
         wide: bool,
         device: ID3D11Device,
-        _video: bool,
+        video: bool,
         warp: bool,
     ) -> Report<Self> {
         if stream.codec != VideoCodec::H264 || stream.generation == 0 {
@@ -117,17 +139,52 @@ impl AvcDecoder {
                 metadata: AvcColor::default(),
                 started: false,
             },
-            software: software::Software::new()?,
+            engine: Engine::open(&device, stream.answer.video.stripes, video)?,
+            startup: Vec::new(),
             warp,
         })
     }
 
     pub fn backend(&self) -> &'static str {
-        if self.warp {
-            "openh264-warp"
-        } else {
-            "openh264-d3d11"
+        match self.engine {
+            Engine::Hardware(_) => "mf-d3d11",
+            Engine::Software(_) if self.warp => "openh264-warp",
+            Engine::Software(_) => "openh264-d3d11",
         }
+    }
+
+    fn submit(&mut self, token: i64, pic: &VideoPicture) -> Report<()> {
+        let hardware = match &mut self.engine {
+            Engine::Software(sw) => return sw.submit(token, &pic.data, &mut self.flow),
+            Engine::Hardware(hw) => hw,
+        };
+        let result = hardware.submit(token, &pic.data, pic.random_access, &mut self.flow);
+        if self.flow.started {
+            self.startup.clear();
+            return result;
+        }
+
+        // Some drivers advertise DXVA before inspecting the SPS and then
+        // silently switch to system memory. Keep only the bounded compressed
+        // startup prefix until we confirm a GPU surface. Never replay output.
+        let bytes = self
+            .startup
+            .iter()
+            .map(|(_, data)| data.len())
+            .sum::<usize>();
+        if result.is_ok() && self.startup.len() < 8 && bytes + pic.data.len() <= (8 << 20) {
+            self.startup.push((token, pic.data.clone()));
+            return Ok(());
+        }
+        #[cfg(any(test, feature = "qa"))]
+        eprintln!("AVC fallback before first output: {result:?}");
+        let mut sw = software::Software::new()?;
+        for (old, bytes) in self.startup.drain(..) {
+            sw.submit(old, &bytes, &mut self.flow)?;
+        }
+        sw.submit(token, &pic.data, &mut self.flow)?;
+        self.engine = Engine::Software(sw);
+        Ok(())
     }
 
     pub fn decode(&mut self, pictures: &[VideoPicture]) -> Report<()> {
@@ -158,7 +215,7 @@ impl AvcDecoder {
             {
                 return Err("AVC decoder pending queue exhausted");
             }
-            self.software.submit(token, &pic.data, &mut self.flow)?;
+            self.submit(token, pic)?;
         }
         self.flow.target.batch(pictures.len());
         Ok(())
