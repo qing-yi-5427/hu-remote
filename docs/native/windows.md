@@ -327,6 +327,8 @@ python -B qa/native/resize_windows.py --build release --exe .work/stable/hu-remo
 python -B qa/native/resize_windows.py --build native --exe target/release/hu-remote.exe --output .work/resize-native
 ```
 
+默认保持原反馈接收时序。另可对两端同时加 `--drain-before-answer`，在旧发送线程结束、新应答发出之前，非阻塞检查当时已经排队的一批反馈。详细计数见 `resize.json` 的 `queuedAudioFeedback` 和 `queuedVideoFeedback`。应答前未通过校验的包、新应答之后的旧反馈和所有其他拒收都判失败。两个模式分别对照，不能从各轮挑选通过的样本拼成一对。
+
 两台客户端依次使用同一组合成媒体，在不切换到前台的独立桌面运行。只向测试进程及其作业对象内的子窗口投递消息。此测试覆盖加密对端收到的事件与内容区域的物理像素换算，不判断物理显示器的扫描延时、声音或真实鼠标手感。
 
 ### 会话面板在缩放切换时的交互
@@ -361,3 +363,23 @@ python -B qa/native/exchange_windows/loopback.py
 ```
 
 新增用例覆盖不同会话、短暂只读往返、临时丢失显示授权、仅解码恢复以及旧上传完成通知先于下一次界面刷新到达。加密回环核对 279 条记录，上传 0、32,769、2,097,153 字节，最大文件再次下载后逐字节一致。取消、图片发送与读取、模拟粘贴和 Finder 选择均完成。未调用用户的系统剪贴板。
+
+### 画面与输入交接的复查
+
+| 路径 | 变更 | 检查点 |
+|---|---|---|
+| 剪贴板回复 | `3bce3fa`、`ffb87fa` | 过期图片回复只移除其对应的本地请求。请求入队、解码和交付均保留原授权，失权时已排队的自动同步、手动文本及图片不再发送 |
+| 文件传输 | `ffb87fa` | 文件作业绑定原授权和作业编号。数据读入前后、开始发送分片时、交付已写完的私有暂存对象时分别复核。旧取消消息不能替换当前作业 |
+| Windows Hello | `cb6ba44` | 显示确认框时绑定会话、显示器编号、尺寸和视频代次。验证结果返回后复核，输入还要通过写线程的原授权检查。测试用本地通道模拟返回，不调用真实身份验证 |
+| 延迟图片粘贴 | `386f636` | 本机剪贴板序号改变只取消这次粘贴。若原授权已失效，连同后续积压的键、文字和复制通知一起清空。已实际按下的键由控制线程释放一次 |
+| GPU 合成 | `3edbe01` | 区分解码器上一次提交和此刻可见的画面。恢复时仍有保留图可以沿用，保留图撤下且替代图未到时暂停输入。静态桌面重新显示时可直接重挂，不能多算一次视频提交 |
+
+```powershell
+cargo test --offline --locked -p ard-core --lib -- session::tests::resize::revocation session::tests::clipboard
+cargo test --offline --locked -p macdesk-studio --no-default-features --lib -- playback::tests::coverage
+cargo test --offline --locked -p ard-desktop --no-default-features --bin hu-remote -- studio::media studio::controls input::deferred
+python -B -m unittest discover -s qa/native -p test_resize_windows.py
+python -B qa/native/exchange_windows/loopback.py
+```
+
+这些检查不会替用户操作系统剪贴板、输入真实密码或发起访客请求。窗口保持前台、Mac 上的实际焦点位置、物理输入和真实显示器仍需单独验证。
