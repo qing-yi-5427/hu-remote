@@ -170,7 +170,7 @@ cargo test --offline --locked --no-default-features --features qa -p ard-desktop
 
 ## 独立静音速率实验
 
-`clock_probe.rs` 仅在带 QA 的测试目标中编译，正常的音频验证脚本跳过此项。专用测试显式打开独立、不持久化的共享音频流，只提交 SILENT。对照流使用应用原参数。各实验流按 [IAudioClockAdjustment](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudioclockadjustment) 的要求增加 RATEADJUST 标志，在启动前的普通线程上调用 [SetSampleRate](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclockadjustment-setsamplerate)，同线程释放。没有调整系统、设备、默认格式或其他会话。应用代码没有使用此接口。
+`clock_probe.rs` 仅在带 QA 的测试目标中编译，正常的音频验证脚本跳过此项。专用测试显式打开独立、不持久化的共享音频流，只提交 SILENT。对照流使用应用原参数。各实验流按 [IAudioClockAdjustment](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudioclockadjustment) 的要求增加 RATEADJUST 标志，在启动前的普通线程上调用 [SetSampleRate](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclockadjustment-setsamplerate)，同线程释放。没有调整系统、设备、默认格式或其他会话。正常构建不使用此接口。
 
 ```powershell
 $prior = $env:HU_QA_CLOCK_PROBE
@@ -322,6 +322,50 @@ python -B qa/native/audio/low_water.py qa/native/audio/soak64.water.csv --second
 **以下为离线假设。** 选取上述连续 60 秒的余量与输入包络循环重放，按完整 AAC 单元增加输入，用累计小数需求的上界扣除额外消耗。只调整下一桶的消耗估计。启动或失效后先学习 60 秒。要求连续 3 个完整的两秒桶既有最低水位增长，又有平均水位增长。设备容量、一个完整 480 对混音周期及 48 对余量都保留。输入稀疏、时钟缺失、异常、世代变化或低水位不足时撤销请求。单次常规变化不超过 2 ppm，上限 40 ppm，仅研究源时钟较快的情况。触及软件上限的可能性出现时终止推算。
 
 在 90 分钟合成情景下，0 ppm 不触发。按本轮实测的时钟差 +17.243 ppm 模拟，第 2,326 秒首次请求，活跃时最低 1,635 对，超过预留的 1,584 对。理论净增长从 93.11 ms 降至 40.13 ms。设为 +80 ppm 则可能超过 250 ms 上限，不输出全程增长估计。模型没有覆盖系统重采样、真实到包相位变化、听感或未知长时间停顿，不能作为实机验收。
+
+### 限填和低水位保护的静音 QA 原型
+
+正式运行路径仍按设备原速播放，不调用调速接口。原型仅编入 `qa`，还须是已经静音且正在写有效计时记录的会话，同时设置 `HU_QA_AUDIO_TIMING=1`、`HU_QA_AUDIO_WATER=1`、`HU_QA_AUDIO_DRIFT=1` 和现有 `HU_QA_NATIVE_OUTPUT`。关闭任一开关或正常构建均不启用。使用同一默认端点，先初始化普通共享客户端，实测周期 10 ms、容量 1,056 对后，才尝试另一个独立且不持久化的共享客户端。其分配量须为 2,238 对，实际预填仍为 1,056 对。协商或启动失败则沿用原普通客户端。该模式不增加 60/80/100 ms 软件储备。
+
+- 采用实际到达时间和混音器取样。每 200 个连续单周期取样形成一段，首末时钟间隔要求在 1.97 至 2.01 秒内，且有 190 至 210 个获准音频包。到包倒序或相隔超过 100 ms、无效帧、播放中断、缺失设备时钟、时钟回退或单步间隔超过 20 ms 时，撤回速率请求并重新学习。切代或重开设备不继承调整状态。
+- 先用 30 段学习最低余量和平均余量。随后每 12 段合并一次决策。过去 12 段的最低值和平均值都须高于各自基线至少 480 对。另保留普通客户端 1,056 对、完整混音周期 480 对和额外 48 对。在此 1,584 对的基础上，为后续 24 秒按最大速率多取的 42 对与首次预取的 32 对留出预算。每次真实取样后若可用量低于 1,626 对立即请求归零。没有人为暂停或插入样本来积累余量。
+- 每次常规调整仅改变 0.25 Hz，最大 +1.75 Hz。以 48 kHz 计为每级 5.208 ppm，最高 36.458 ppm，理论音高变化最大约 0.063 音分。以 2,400 个实际周期为一级，理论每级恰好多取 6 对。按实际取样数量修正播放头，等设备时钟到达对应周期末才确认偏移。只有补写策略判定时将 479–481 与 959–961 对视为相应整数周期，软件队列消费量、端点填充量、剩余量和实际写入仍逐对记录。
+- 辅助线程仅对本应用专用共享流设置速率。收到异常取样、设备接口失败、两个周期后请求仍未生效、播放头位置无法唯一映射，或整段累计残差超过一对时锁定为原速，并标记本轮无效。取消静音或计时中断时，在继续写入前结束辅助线程并恢复原速。恢复失败走原有设备错误、销毁和普通客户端重试路径。没有调整系统端点格式、音量、时钟或其他程序。
+
+```powershell
+python -B qa/native/audio/low_water.py qa/native/audio/soak64.water.csv --quarter --seconds 5400 --source-ppm 17.243
+python -B -m unittest discover -s qa/native/audio
+
+# 单独的 Windows 静音试验，在子进程中执行。--binary 取下方 cargo 打印的测试程序
+cargo test --locked --offline -p ard-desktop --bin hu-remote --no-default-features --features qa --no-run
+$env:HU_QA_CLOCK_PROBE = "1"
+python -B qa/native/audio/rate_trial.py --binary $testExe --dll target/native_audio/common/hu-avcodec-aac.dll --output $newTrialDirectory
+# 实际会话运行后检查，可选 --allow-idle 只用于未激活的短时冒烟检查
+python -B qa/native/audio/rate_audit.py .work/studio-N/continuity-0.json
+```
+
+离线情景仍循环使用第 64 轮连续 60 秒的真实包络。重新推算源快 17.243 ppm 的 90 分钟情景，首次请求在第 2,344 秒，活跃时最低 1,731 对，净增长约 45.24 ms，比原速假设少积累 47.875 ms。Rust 和 Python 独立算出 2,298 对额外消耗。假设的 32 对首次预取另计。零漂移情景保持原速，80 ppm 情景仍可能超过软件上限。这些是离线假设。
+
+静音试验通过原有 WindowsAudio 工作线程解码本地测试 AAC-ELD，持续约 122 秒，首批给 10 个包，在第 59 秒额外给 4 个完整单元，再持续每秒约 100 个包。用于检查计时、应用和设备队列、解码、调速与销毁的组合行为。它不模拟实际网络时钟漂移。完整日志的 `water.drift` 是按字段名和每桶末笔设备观察保存的向量。累计请求积分和整段最大残差的单位为一对的十万分之一。检查程序核对解码后有效样本、静音提交、真实混音器取样、预取、设备释放与尾部余额，单独报告最后一次观察之后到达的帧。覆盖不全、未调速、丢弃、隐蔽补帧、混音器累计余量不足或终值残差超过一对均不能通过主动调速核验。
+
+### 整级时钟测量仍未达标
+
+2026-12-29 香港时间 03:10–03:16，Windows 专用静音端点。15 级从原速升至 +1.75 Hz，再逐级回到原速。每级 2,400 次实际取样，均为单个 10 ms 周期。共延后补写 675 次，最低设备 padding 63 对。开始前和结束后另开的普通共享流各测得 192,000 对。对该命令使用 `HU_QA_CLOCK_QUARTER=1`，捕获标准输出和错误后用以下命令按每级原始计数独立核算。负例的两条校验命令都应返回非零。
+
+```powershell
+$env:HU_QA_CLOCK_PROBE = "1"
+$env:HU_QA_CLOCK_QUARTER = "1"
+cargo test --offline --locked --no-default-features --features qa -p ard-desktop --bin hu-remote native_audio::device::clock_probe::muted_live_rate_changes -- --exact --ignored --test-threads=1 --nocapture *> $testLog
+python -B qa/native/audio/phase_audit.py $testLog
+```
+
+[独立核算结果](windows-audio-rate.json)区分真实客户端取样与估算的有效消耗。实际累计取走 17,280,321 对，新增写入 17,280,289 对，差值恰好等于 1,056 减去 1,024。扣除假设的 32 对首次预取，额外消费为 289 对。理论应为 294 对，累计差 −5 对，约 −104.17 微秒。峰值残差绝对值为 5 对，超出一对边界。差值出现在回落阶段，回到原速这一段仍有 −1 对差值。
+
+每一档要求第三次取样观察时辅助线程已成功设置速率。若只考虑应用从请求到 API 返回的错位，按全部 14 次都偏移 3 个周期、每次 0.25 Hz 估计，最多影响 0.105 对。该核算不包含混音器内部生效时刻或转换器前后保留历史变化。客户端确有额外需求偏差，不能断言扬声器丢失了 5 对内容或已确定具体系统原因。
+
+同日 03:16–03:18，独立 122 秒 WindowsAudio 测试只执行了 +0.25、+0.50 Hz 两次变化，实测激活 37.91 秒。前 3 次取样缺少有效设备时钟，未参与学习。61 个桶中 59 个完整且无异常，末桶不完整。额外消耗 13 对，指令积分 12.955 对。终值差 +0.045 对，完整阶段最大累计差一对，最低可用量 9,651 对。该夹具刻意制造高水位，不能代表低延迟网络。没有设备错误、欠载、跳过 PCM 或隐蔽补帧。最后一次渲染观察已解码 12,212 个单元，5,853,133 对有效提交和 8,627 对剩余量相加恰为已解码量。末次观察后还有 1 个授权单元，无法确认该单元的最终去向。已收紧脚本，停止之前要求观测到最后一次解码之后的实际设备提交。这一新增尾段要求仍待重测。
+
+本轮未通过整体调速验收。常规运行保持原速，后续真实网络长测只启用计时和两秒最低余量，关闭 `HU_QA_AUDIO_DRIFT`。对纯观测长测可运行 `python -B qa/native/audio/low_water.py .work/studio-N/continuity-0.json --quarter`。输出是对未执行请求的估算，不能作为主动调速验收。
 
 ## 非静音离线差分
 

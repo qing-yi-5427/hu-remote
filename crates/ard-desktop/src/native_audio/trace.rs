@@ -50,6 +50,7 @@ struct Row {
     skew: Option<i64>,
     wait: WaitStats,
     startup: Option<super::preparation::Startup>,
+    drift: Option<water::Sample>,
 }
 
 pub(super) struct Trace {
@@ -110,6 +111,10 @@ impl Trace {
         })
     }
 
+    pub(super) fn recording(&self) -> bool {
+        self.tx.is_some() && self.complete.load(Ordering::Acquire)
+    }
+
     fn row(&self, kind: char, at: Instant, reference: Instant, stats: &AudioDiagnostics) -> Row {
         let origin = self.origin;
         Row {
@@ -135,6 +140,7 @@ impl Trace {
             skew: stats.av_skew_us,
             wait: stats.wait,
             startup: None,
+            drift: stats.drift.map(|d| water::Sample::new(d, stats)),
         }
     }
 

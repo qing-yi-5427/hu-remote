@@ -264,6 +264,8 @@ fn muted_wasapi_device_invalidation_and_reopen() {
         stats: AudioDiagnostics::default(),
         retry: time,
         last_input: time,
+        #[cfg(feature = "qa")]
+        experiment: false,
     };
     playback.input(silent(time, 1, 0));
     assert!(playback.stats.active && playback.device.is_some());
@@ -361,4 +363,132 @@ fn muted_wasapi_late_packet_then_expiry() {
 fn does_not_search_current_working_directory() {
     assert!(Path::new(decoder::LIBRARY_NAME).is_file());
     assert!(matches!(Decoder::open(), Err(AudioError::Library)));
+}
+
+#[cfg(feature = "qa")]
+#[test]
+#[ignore = "dedicated 122 s silent endpoint test, run qa/native/audio/rate_trial.py"]
+fn muted_rate_ledger() {
+    for name in [
+        "HU_QA_CLOCK_PROBE",
+        "HU_QA_AUDIO_TIMING",
+        "HU_QA_AUDIO_WATER",
+        "HU_QA_AUDIO_DRIFT",
+    ] {
+        assert_eq!(std::env::var(name).as_deref(), Ok("1"));
+    }
+    assert!(std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some());
+    let audio = WindowsAudio::new(true, 0.0).unwrap();
+    let start = Instant::now();
+    let mut next = 0;
+    // Ordinary silent AAC-ELD from the existing local fixture. At 59 s
+    // introduce four more whole frames, then continue 100 per second.
+    // This synthetic growth exercise is not a network clock measurement.
+    for n in 0..12_200_u32 {
+        let at = start + Duration::from_millis(u64::from(n) * 10);
+        thread::sleep(at.saturating_duration_since(Instant::now()));
+        let burst = match n {
+            0 => 10,
+            5900 => 5,
+            _ => 1,
+        };
+        for _ in 0..burst {
+            assert!(audio.submit(silent(start, 1, next)));
+            next += 1;
+        }
+        if n.is_multiple_of(50) {
+            audio.shown(1, stamp(start, next - 1), Instant::now());
+        }
+        if n.is_multiple_of(100) && n > 0 {
+            let stats = audio.stats();
+            let trial = stats.drift.expect("explicit muted trial");
+            if n.is_multiple_of(1000) {
+                eprintln!("rate_step_s={} rate_state={trial:?}", n / 100);
+            }
+            assert_eq!(trial.disarmed, 0, "{trial:?}");
+            assert_eq!(stats.errors + stats.underflows + stats.dropped_samples, 0);
+            assert!(stats.muted && stats.silent_samples == stats.rendered_samples);
+        }
+    }
+    // Retain the endpoint for a full observation after the final accepted
+    // unit has been decoded. Shutdown intentionally discards the reserve,
+    // so its last observed balance must include every unit.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut after_decode = None;
+    let stats = loop {
+        let current = audio.stats();
+        if current.decoded == u64::from(next)
+            && current.rendered_samples > *after_decode.get_or_insert(current.rendered_samples)
+        {
+            break current;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "final PCM not observed {current:?}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    };
+    eprintln!("rate_final={stats:?}");
+    audio.shutdown();
+    let end = audio.stats();
+    assert_eq!(end.errors + end.queue_drops + end.underflows, 0);
+    assert!(!end.active);
+    assert!(stats.muted && stats.silent_samples == stats.rendered_samples);
+    assert_eq!(
+        stats.decoded * 480,
+        stats.played_samples + stats.queued_samples as u64
+    );
+    let trial = stats.drift.unwrap();
+    assert_eq!(trial.disarmed, 0);
+    assert!(trial.changes >= 1 && trial.active_ticks >= 2400);
+    assert!(trial.active_minimum.is_some_and(|n| n >= 1584));
+    assert!((trial.extra * 100_000).abs_diff(trial.expected as i64) <= 100_000);
+}
+
+#[test]
+fn fractional_consumption_preserves_every_pair_and_an_exact_source_clock() {
+    let start = Instant::now();
+    let pair = |index| {
+        let value = f32::from_bits(0x3e80_0000 + index);
+        [value, -value]
+    };
+    let mut audio = Playout::default();
+    let mut enqueued = 0;
+    let mut delivered = 0;
+    let mut stats = AudioDiagnostics::default();
+    for tick in 0_u32..1000 {
+        let burst = if tick == 0 { 10 } else { 1 };
+        for _ in 0..burst {
+            let block = std::array::from_fn(|i| pair(enqueued + i as u32));
+            audio.write(&block, Some(stamp(start, enqueued / 480)));
+            enqueued += 480;
+        }
+        let count =
+            480 + usize::from(tick.is_multiple_of(53)) - usize::from(tick.is_multiple_of(79));
+        let mut requested = count;
+        while requested != 0 {
+            let mut out = [[0.0; 2]; AUDIO_SAMPLES];
+            let chunk = &mut out[..requested.min(AUDIO_SAMPLES)];
+            assert!(audio.read(chunk, 1.0, u64::from(delivered)));
+            for frame in &*chunk {
+                assert_eq!(*frame, pair(delivered));
+                delivered += 1;
+            }
+            requested -= chunk.len();
+        }
+        let now = start + playout::duration(u64::from(delivered));
+        audio.shown(
+            stamp(start, tick),
+            start + Duration::from_millis(u64::from(tick) * 10),
+        );
+        audio.played(u64::from(delivered), now);
+        audio.stats(now, &mut stats);
+        assert!(matches!(stats.av_skew_us, Some(-1..=1)));
+        assert_eq!(
+            stats.played_samples + stats.queued_samples as u64,
+            u64::from(enqueued)
+        );
+        assert_eq!(stats.dropped_samples + stats.underflows, 0);
+    }
+    assert_eq!(stats.played_samples, u64::from(delivered));
 }

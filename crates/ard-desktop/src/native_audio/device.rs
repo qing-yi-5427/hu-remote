@@ -1,5 +1,6 @@
-//! Shared-mode WASAPI. Every COM call, including destruction, happens on the
-//! audio worker. The control handle is separate from the endpoint event.
+//! Shared-mode WASAPI. The stream owner releases all COM interfaces. A
+//! dedicated MTA helper is available only during the muted QA experiment.
+//! The control handle is separate from the endpoint event.
 
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -148,6 +149,8 @@ impl StreamCursor {
 }
 
 pub(super) struct Device {
+    #[cfg(feature = "qa")]
+    rate: Option<drift::Rate>,
     render: IAudioRenderClient,
     clock: IAudioClock,
     client: IAudioClient,
@@ -161,6 +164,18 @@ pub(super) struct Device {
     deferral: Option<super::deferral::Deferral>,
     _audio_thread: Option<super::preparation::AudioThread>,
 }
+
+#[cfg(feature = "qa")]
+#[path = "clock_adjust.rs"]
+mod adjustment;
+#[cfg(feature = "qa")]
+#[path = "demand.rs"]
+mod demand;
+#[cfg(feature = "qa")]
+#[path = "drift.rs"]
+mod drift;
+#[cfg(feature = "qa")]
+pub(super) use drift::Stats as DriftStats;
 
 #[cfg(all(test, feature = "qa"))]
 #[path = "clock_probe.rs"]
@@ -179,7 +194,10 @@ fn wave_format() -> WAVEFORMATEX {
 }
 
 impl Device {
-    pub fn open(#[cfg(feature = "qa")] startup: &mut super::preparation::Startup) -> Result<Self> {
+    pub fn open(
+        #[cfg(feature = "qa")] startup: &mut super::preparation::Startup,
+        #[cfg(feature = "qa")] experiment: bool,
+    ) -> Result<Self> {
         #[cfg(feature = "qa")]
         let activation = Instant::now();
         let format = wave_format();
@@ -187,7 +205,6 @@ impl Device {
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
             | AUDCLNT_STREAMFLAGS_NOPERSIST;
-        let ready = Signal::new()?;
         // SAFETY: The worker initialized COM. Shared mode preserves device
         // settings and lets the Windows mixer convert the stream as needed.
         // Initialize chooses the minimum buffer for the endpoint.
@@ -202,11 +219,41 @@ impl Device {
                 Instant::now()
             };
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &format, None)?;
+            let size = client.GetBufferSize()?;
+            #[cfg(feature = "qa")]
+            if experiment
+                && let Some((candidate, rate)) = drift::Rate::prepare(&device, &client, size, flags)
+                && let Ok(ready) = Self::start(candidate, size, startup, initialization, Some(rate))
+            {
+                return Ok(ready);
+            }
+            Self::start(
+                client,
+                size,
+                #[cfg(feature = "qa")]
+                startup,
+                #[cfg(feature = "qa")]
+                initialization,
+                #[cfg(feature = "qa")]
+                None,
+            )
+        }
+    }
+
+    fn start(
+        client: IAudioClient,
+        size: u32,
+        #[cfg(feature = "qa")] startup: &mut super::preparation::Startup,
+        #[cfg(feature = "qa")] initialization: Instant,
+        #[cfg(feature = "qa")] rate: Option<drift::Rate>,
+    ) -> Result<Self> {
+        let ready = Signal::new()?;
+        // SAFETY: Only the owner starts this initialized, unstarted client.
+        unsafe {
             client.SetEventHandle(ready.handle())?;
             let render: IAudioRenderClient = client.GetService()?;
             let clock: IAudioClock = client.GetService()?;
             let frequency = clock.GetFrequency()?;
-            let size = client.GetBufferSize()?;
             if frequency == 0 || size == 0 || size > AUDIO_RATE {
                 return Err(Error::from_hresult(
                     windows::Win32::Foundation::E_UNEXPECTED,
@@ -229,6 +276,8 @@ impl Device {
                 startup.mmcss = registration.is_some();
             }
             Ok(Self {
+                #[cfg(feature = "qa")]
+                rate,
                 _audio_thread: registration,
                 deferral: super::deferral::Deferral::open(&client, size),
                 render,
@@ -245,6 +294,25 @@ impl Device {
         }
     }
 
+    #[cfg(feature = "qa")]
+    pub(super) fn note_arrival(&mut self, at: Instant, good: bool) {
+        if let Some(rate) = &mut self.rate {
+            rate.arrival(at, good);
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn cancel_experiment(&mut self) -> Result<()> {
+        if let Some(rate) = &mut self.rate
+            && !rate.cancel()
+        {
+            return Err(Error::from_hresult(
+                windows::Win32::Foundation::E_UNEXPECTED,
+            ));
+        }
+        Ok(())
+    }
+
     pub fn deadline(&self) -> Option<HANDLE> {
         self.deferral.as_ref()?.timer()
     }
@@ -259,6 +327,10 @@ impl Device {
         // SAFETY: This method exclusively owns the three interfaces. The driver
         // returns a writable stereo f32 buffer until its matching ReleaseBuffer.
         unsafe {
+            #[cfg(feature = "qa")]
+            if gain != 0.0 && self.rate.is_some() {
+                self.cancel_experiment()?;
+            }
             let now = Instant::now();
             if matches!(wake, Wake::Render) {
                 self.last_event = now;
@@ -274,20 +346,43 @@ impl Device {
             }
             let position =
                 ((u128::from(pos) * u128::from(AUDIO_RATE)) / u128::from(self.frequency)) as u64;
-            pcm.played(position, observed);
             let padding = self.client.GetCurrentPadding()?;
-            let mut available = self.size.saturating_sub(padding);
-            self.cursor.location(position, padding);
             stats.device_buffer_samples = self.size;
             stats.device_padding_samples = padding;
             stats.device_position_samples = position;
+            let (head, logical) = (position, self.size);
+            #[cfg(feature = "qa")]
+            let (head, logical) = if let Some(rate) = &mut self.rate {
+                let state = rate.observe(
+                    now,
+                    stats.device_elapsed_us,
+                    position,
+                    padding,
+                    pcm.playing_queue(),
+                );
+                stats.drift = Some(rate.snapshot());
+                state
+                    .ok_or_else(|| Error::from_hresult(windows::Win32::Foundation::E_UNEXPECTED))?
+            } else {
+                (head, logical)
+            };
+            pcm.played(head, observed);
+            let mut available = logical.saturating_sub(padding);
+            self.cursor.location(head, padding);
+            let cadence = available;
+            #[cfg(feature = "qa")]
+            let cadence = if self.rate.is_some() {
+                drift::cadence(available, padding)
+            } else {
+                cadence
+            };
             if let Some(strategy) = &mut self.deferral
                 && strategy.hold(
                     super::deferral::Read {
                         wake,
                         now,
                         padding,
-                        available,
+                        available: cadence,
                         short: pcm.short(available as usize),
                     },
                     &mut stats.wait,
@@ -316,6 +411,10 @@ impl Device {
                 stats.rendered_samples += u64::from(count);
                 available -= count;
                 self.cursor.submitted(count);
+                #[cfg(feature = "qa")]
+                if let Some(rate) = &mut self.rate {
+                    rate.submitted(count);
+                }
             }
         }
         Ok(())
@@ -324,6 +423,8 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        #[cfg(feature = "qa")]
+        drop(self.rate.take());
         // SAFETY: Same worker and same COM apartment as Initialize. Reset
         // discards pending frames before a different generation starts.
         unsafe {

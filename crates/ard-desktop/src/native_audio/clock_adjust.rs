@@ -1,7 +1,7 @@
 //! Private QA stream. No endpoint settings or system-wide changes.
 //! SetSampleRate must never run on a real-time audio processing thread.
 //! The thread that acquired IAudioClockAdjustment must release it.
-use super::{AUDIO_RATE, Apartment, IAudioClient, IAudioClockAdjustment};
+use super::{AUDIO_RATE, Apartment, IAudioClient};
 use std::{
     ffi::c_void,
     sync::{
@@ -12,7 +12,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
-use windows::core::Interface;
+use windows::{Win32::Media::Audio::IAudioClockAdjustment, core::Interface};
 
 pub(super) const MAX_MILLIHZ: u32 = AUDIO_RATE * 40 / 1000;
 
@@ -137,15 +137,22 @@ impl Control {
     pub(super) fn reset_failed(&self) -> bool {
         self.mail.reset_failed.load(Ordering::Acquire)
     }
-}
 
-impl Drop for Control {
-    fn drop(&mut self) {
+    pub(super) fn close(&mut self) {
         if let Some(worker) = self.worker.take() {
             self.mail.closing.store(true, Ordering::Release);
             let _ = self.pulse.try_send(());
             // Never let the worker outlive the borrowed COM interface.
-            let _ = worker.join();
+            if worker.join().is_err() {
+                self.mail.reset_failed.store(true, Ordering::Release);
+                self.mail.failed.store(true, Ordering::Release);
+            }
         }
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.close();
     }
 }

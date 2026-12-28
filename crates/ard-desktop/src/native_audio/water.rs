@@ -1,12 +1,104 @@
 //! Optional QA writer aggregation. No extra work on the device thread.
-use super::Row;
+use super::super::device::DriftStats;
+use super::{AudioDiagnostics, Row};
 use serde_json::{Value, json};
 
 const WIDTH_US: u64 = 2_000_000;
 const MAX_BINS: usize = 4096;
 
+// Store one compact vector per bucket. The field names are emitted once.
+// Retain allocation and invalidation even when drift control never engaged.
+const FIELDS: [&str; 23] = [
+    "allocated",
+    "logical",
+    "requested_millihz",
+    "applied_millihz",
+    "changes",
+    "learned",
+    "resets",
+    "low_stops",
+    "prefetch",
+    "extra",
+    "expected",
+    "max_residual",
+    "pulls",
+    "active_ticks",
+    "active_minimum",
+    "disarmed",
+    "decoded",
+    "undelivered",
+    "dropped",
+    "played",
+    "queued",
+    "rendered",
+    "post_padding",
+];
+
+#[derive(Clone, Copy)]
+pub(super) struct Sample {
+    d: DriftStats,
+    decoded: u64,
+    undelivered: u64,
+    dropped: u64,
+    played: u64,
+    queued: usize,
+    rendered: u64,
+    post_padding: u64,
+}
+
+impl Sample {
+    pub(super) fn new(d: DriftStats, stats: &AudioDiagnostics) -> Self {
+        Self {
+            d,
+            decoded: stats.decoded,
+            undelivered: stats.concealed
+                + stats.decode_errors
+                + stats.unavailable
+                + stats.errors
+                + stats.rendered_samples.saturating_sub(stats.silent_samples),
+            dropped: stats.dropped_samples,
+            played: stats.played_samples,
+            queued: stats.queued_samples,
+            rendered: stats.rendered_samples,
+            post_padding: 0,
+        }
+    }
+
+    fn compact(&self) -> Value {
+        let d = self.d;
+        json!([
+            d.allocated,
+            d.logical,
+            d.requested_millihz,
+            d.applied_millihz,
+            d.changes,
+            d.learned,
+            d.resets,
+            d.low_stops,
+            d.prefetch,
+            d.extra,
+            d.expected,
+            d.max_residual,
+            d.pulls,
+            d.active_ticks,
+            d.active_minimum,
+            d.disarmed,
+            self.decoded,
+            self.undelivered,
+            self.dropped,
+            self.played,
+            self.queued,
+            self.rendered,
+            self.post_padding,
+        ])
+    }
+}
+
 #[derive(Default)]
 struct Bucket {
+    // Keep ordinary long-duration watermarks compact. Allocate one
+    // optional point per active two-second interval on this writer only.
+    drift: Option<Box<Sample>>,
     received: u64,
     lost: u64,
     max_gap_us: u64,
@@ -109,6 +201,14 @@ impl Water {
         let padding = u64::from(r.padding);
         let written = r.rendered.saturating_sub(rendered);
         let effective = r.played.saturating_sub(played);
+        if let Some(mut sample) = r.drift {
+            sample.post_padding = padding + written;
+            if let Some(prior) = bucket.drift.as_deref_mut() {
+                *prior = sample;
+            } else {
+                bucket.drift = Some(Box::new(sample));
+            }
+        }
         let before = self.previous_padding.replace(padding + written);
         if r.buffer != self.buffer
             || r.buffer == 0
@@ -154,10 +254,10 @@ impl Water {
                     "partial": i as u64 == last,
                     "arrivals": b.received,
                     "lost": b.lost,
-                "max_gap_us": b.max_gap_us,
-                "max_pull_us": b.max_pull_us,
+                    "max_gap_us": b.max_gap_us,
+                    "max_pull_us": b.max_pull_us,
                     "pulls": b.observed,
-                "consumed_pairs": b.consumed,
+                    "consumed_pairs": b.consumed,
                     "min_pairs": b.minimum,
                     "max_pairs": b.minimum.map(|_| b.maximum),
                     "sum_pairs": b.sum,
@@ -168,7 +268,7 @@ impl Water {
                 })
             })
             .collect::<Vec<_>>();
-        json!({
+        let mut result = json!({
             "width_us": WIDTH_US,
             "capacity_pairs": self.buffer,
             "overflow_rows": self.overflow_rows,
@@ -176,7 +276,17 @@ impl Water {
             "last_at_us": (!bins.is_empty()).then_some(self.last),
             "partial_tail": !bins.is_empty(),
             "bins": bins,
-        })
+        });
+        if self.slots.iter().any(|b| b.drift.is_some()) {
+            let values = self
+                .slots
+                .iter()
+                .map(|b| b.drift.as_deref().map_or(Value::Null, Sample::compact));
+            let mut audit = json!({ "fields": FIELDS, "units_per_pair": 100_000 });
+            audit["samples"] = Value::Array(values.collect());
+            result["drift"] = audit;
+        }
+        result
     }
 }
 
@@ -245,6 +355,39 @@ mod tests {
         assert_eq!(bins[2]["generation_change"], true);
         assert_eq!(bins[2]["partial"], true);
         assert_eq!(summary["overflow_rows"], 0);
+    }
+
+    #[test]
+    fn drift_evidence_reconciles_padding_even_without_a_second_mixer_pull() {
+        let mut w = Water::default();
+        let mut r = sample();
+        let state = DriftStats {
+            allocated: 2238,
+            logical: 1056,
+            pulls: 480,
+            ..Default::default()
+        };
+        let stats = AudioDiagnostics {
+            decoded: 6,
+            played_samples: 480,
+            queued_samples: 2400,
+            rendered_samples: 480,
+            silent_samples: 480,
+            ..Default::default()
+        };
+        r.drift = Some(Sample::new(state, &stats));
+        w.observe(&r, 0, 0);
+        let reported = w.summary();
+        let drift = &reported["drift"];
+        let fields = drift["fields"].as_array().unwrap();
+        let data = drift["samples"][0].as_array().unwrap();
+        assert_eq!(data.len(), fields.len());
+        let value = |key: &str| &data[fields.iter().position(|v| v == key).unwrap()];
+        assert_eq!(value("post_padding"), 1056);
+        assert_eq!(value("rendered"), 480);
+        assert_eq!(value("pulls"), 480);
+        assert_eq!(value("decoded"), 6);
+        assert!(value("active_minimum").is_null());
     }
 
     #[test]

@@ -236,11 +236,6 @@ fn probe(endpoint: &IMMDevice, ppm: Option<i32>, cap: Option<u32>, late: bool) -
     }
 }
 
-#[path = "clock_adjust.rs"]
-mod adjustment;
-#[path = "demand.rs"]
-mod demand;
-
 #[test]
 #[ignore = "explicit HU_QA_CLOCK_PROBE=1, run after verifying capped silent stream"]
 fn muted_live_rate_changes() {
@@ -291,6 +286,7 @@ fn live_steps(endpoint: &IMMDevice, cap: u32, compensate: bool) -> Result<bool> 
         let mut total_extra = 0_i64;
         let mut unexpected = Vec::with_capacity(16);
         let mut expected = 0.0;
+        let mut worst_boundary = 0.0_f64;
         let ramp = std::env::var("HU_QA_CLOCK_RAMP").as_deref() == Ok("1");
         let steady = std::env::var("HU_QA_CLOCK_STEADY").as_deref() == Ok("1");
         let quarter = std::env::var("HU_QA_CLOCK_QUARTER").as_deref() == Ok("1");
@@ -375,6 +371,7 @@ fn live_steps(endpoint: &IMMDevice, cap: u32, compensate: bool) -> Result<bool> 
             let extra = samples as i64 - nominal as i64;
             expected += nominal as f64 * f64::from(millihz) / f64::from(AUDIO_RATE) / 1000.;
             total_extra += extra;
+            worst_boundary = worst_boundary.max((total_extra as f64 - expected).abs());
             eprintln!(
                 "live_step={step} applied_millihz={millihz} samples={samples} nominal={nominal} extra={extra}"
             );
@@ -384,7 +381,7 @@ fn live_steps(endpoint: &IMMDevice, cap: u32, compensate: bool) -> Result<bool> 
         client.Stop()?;
         client.Reset()?;
         eprintln!(
-            "live_cap={cap} min_padding={min_padding} observed_extra={total_extra} expected_extra={expected:.3}"
+            "live_cap={cap} min_padding={min_padding} observed_extra={total_extra} expected_extra={expected:.3} worst_boundary={worst_boundary:.3}"
         );
         let logical = demand.logical;
         eprintln!(
@@ -395,6 +392,7 @@ fn live_steps(endpoint: &IMMDevice, cap: u32, compensate: bool) -> Result<bool> 
             && holds == expected_holds
             && unexpected.is_empty()
             && demand.extra == total_extra
+            && (!quarter || worst_boundary <= 1.0)
             && (total_extra as f64 - expected).abs() <= 1.0)
     }
 }

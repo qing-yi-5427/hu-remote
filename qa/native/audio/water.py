@@ -132,7 +132,7 @@ def verify(water, rows, complete):
     check(water)
     prefix = replay(rows)
     if complete:
-        if water != prefix:
+        if {k: v for k, v in water.items() if k != "drift"} != prefix:
             raise ValueError("complete CSV disagrees with mixer observations")
         return "full_csv"
     if (water["capacity_pairs"] != prefix["capacity_pairs"]

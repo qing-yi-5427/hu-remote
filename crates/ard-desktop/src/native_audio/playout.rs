@@ -108,6 +108,11 @@ impl Playout {
         }
     }
 
+    #[cfg(feature = "qa")]
+    pub(super) fn playing_queue(&self) -> Option<usize> {
+        self.ring.is_playing().then(|| self.ring.queued())
+    }
+
     pub fn short(&self, requested: usize) -> bool {
         self.ring.is_playing() && self.ring.queued() < requested
     }

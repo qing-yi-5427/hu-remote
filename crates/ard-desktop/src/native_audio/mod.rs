@@ -64,6 +64,8 @@ pub struct AudioDiagnostics {
     pub device_position_samples: u64,
     #[cfg(feature = "qa")]
     pub device_elapsed_us: u64,
+    #[cfg(feature = "qa")]
+    drift: Option<device::DriftStats>,
     pub wait: deferral::WaitStats,
     #[cfg(feature = "qa")]
     pub startup: preparation::Startup,
@@ -313,6 +315,8 @@ struct Playback {
     stats: AudioDiagnostics,
     retry: Instant,
     last_input: Instant,
+    #[cfg(feature = "qa")]
+    experiment: bool,
 }
 
 impl Playback {
@@ -328,6 +332,10 @@ impl Playback {
     }
 
     fn fail(&mut self, err: AudioError) {
+        #[cfg(feature = "qa")]
+        {
+            self.experiment = false;
+        }
         self.reset();
         self.stats.errors += 1;
         self.stats.last_error = Some(err);
@@ -368,16 +376,23 @@ impl Playback {
         self.pcm.conceal(missing);
         self.stats.concealed += missing as u64;
         let mut pcm = [[0.0; 2]; AUDIO_SAMPLES];
-        if self.decoder.as_mut().unwrap().decode(&frame.data, &mut pcm) {
+        let good = self.decoder.as_mut().unwrap().decode(&frame.data, &mut pcm);
+        if good {
             self.pcm.write(&pcm, Some(frame.stamp));
             self.stats.decoded += 1;
         } else {
             self.stats.decode_errors += 1;
         }
         if self.device.is_none() {
+            #[cfg(feature = "qa")]
+            if self.experiment {
+                self.stats.drift = Some(device::DriftStats::unavailable());
+            }
             match Device::open(
                 #[cfg(feature = "qa")]
                 &mut self.stats.startup,
+                #[cfg(feature = "qa")]
+                self.experiment,
             ) {
                 Ok(device) => {
                     self.device = Some(device);
@@ -387,6 +402,12 @@ impl Playback {
                 }
                 Err(error) => self.fail(error.into()),
             }
+        }
+        #[cfg(feature = "qa")]
+        if self.experiment
+            && let Some(device) = &mut self.device
+        {
+            device.note_arrival(frame.first_at, good && frame.lost == 0);
         }
     }
 }
@@ -402,6 +423,11 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
         stats: AudioDiagnostics::default(),
         retry: Instant::now(),
         last_input: Instant::now(),
+        #[cfg(feature = "qa")]
+        experiment: trace.is_some()
+            && shared.muted.load(Ordering::Acquire)
+            && std::env::var("HU_QA_AUDIO_WATER").as_deref() == Ok("1")
+            && std::env::var("HU_QA_AUDIO_DRIFT").as_deref() == Ok("1"),
     };
     #[cfg(feature = "qa")]
     let mut prepared = {
@@ -435,6 +461,18 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
             #[cfg(feature = "qa")]
             if let Some(t) = &mut trace {
                 t.reset(revision);
+            }
+        }
+        #[cfg(feature = "qa")]
+        if playback.experiment
+            && (!shared.muted.load(Ordering::Acquire)
+                || !trace.as_ref().is_some_and(trace::Trace::recording))
+        {
+            playback.experiment = false;
+            if let Some(device) = &mut playback.device
+                && let Err(error) = device.cancel_experiment()
+            {
+                playback.fail(error.into());
             }
         }
         if let Some((stamp, at)) = shown {
