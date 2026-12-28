@@ -114,16 +114,20 @@ uv run --with paramiko python -B qa/keep_awake_ssh_loopback.py --peer
 
 ### 窗口、菜单和快捷键
 
-`--chrome` 只用于本机回环合成的 960×600 普通虚拟桌面、固定夹具身份和独立 Windows 桌面。脚本在测试子进程的 egui 输入队列中提供点击、滚轮、Esc、F11 和 F10。真实键盘、系统鼠标和剪贴板不参与。只保留合成窗口的菜单、设置页及其他时刻的标题条。该选项不接受 LAN 参数。
+`--chrome` 只用于本机回环合成的 960×600 普通虚拟桌面、固定夹具身份和独立 Windows 桌面。脚本在测试子进程的 egui 输入队列中提供点击、滚轮、Esc、F11 和 F10。真实键盘、系统鼠标和剪贴板不参与。只保留合成窗口的菜单、设置页、会话诊断和其他时刻的标题条。该选项不接受 LAN 参数。
 
 ```powershell
-python -B qa/native/windows_ab.py --build native --mode virtual --seconds 8 --chrome 640 480 --language en --theme light --output .work/chrome-en-small
-python -B qa/native/windows_ab.py --build native --mode virtual --seconds 8 --chrome 640 480 --theme dark --output .work/chrome-zh-small
-python -B qa/native/windows_ab.py --build native --mode virtual --seconds 8 --chrome 1280 720 --language en --theme dark --output .work/chrome-en
-python -B qa/native/windows_ab.py --build native --mode virtual --seconds 8 --chrome 1280 720 --theme light --output .work/chrome-zh
+python -B qa/native/windows_ab.py --build native --mode virtual --seconds 12 --chrome 640 480 --language en --theme light --output .work/chrome-en-small
+python -B qa/native/windows_ab.py --build native --mode virtual --seconds 12 --chrome 640 480 --theme dark --output .work/chrome-zh-small
+python -B qa/native/windows_ab.py --build native --mode virtual --seconds 12 --chrome 1280 720 --language en --theme dark --output .work/chrome-en
+python -B qa/native/windows_ab.py --build native --mode virtual --seconds 12 --chrome 1280 720 --theme light --output .work/chrome-zh
 ```
 
 150% 缩放，窗口内 4 组各 8 秒。标题栏最小可拖动宽度依次为 112.5、115.7、235.8、239.0 DIP。640×480 小窗的快捷入口收进菜单，滚动两次到显示设置。大窗无需滚动。按 Esc 关闭设置后点两次置顶小窗，F11 进入全屏、F10 固定并取消、F11 退出。四组均还原窗口和内容区，合成同伴均未收到按键、指针、文件或剪贴板操作。前一轮英文测试的滚轮落点停在嵌套菜单入口，未进入设置。复测把落点放到菜单主体内，便于复现。菜单上滚动条常显，未选中框单独描边。这里没有覆盖系统级键盘钩子、物理拖拽或跨屏移动。
+
+更新的用例增加关闭设置、重新打开工具菜单和会话诊断。合成同伴通过加密的 1102、1107、1109 发送虚拟账户、16×16 双色位图、设备版本和输入源。旧式方形像素和 PNG 分别测试通道顺序与透明度，PNG 使用独立的像素尺寸及分配上限。离开诊断弹窗即释放纹理，诊断界面不向远端发送本地按键或触发剪贴板同步。测试窗口不会捕获 LAN 画面。
+
+前两次 640×480 英文自动测试在第二次打开菜单处停下。分开模拟鼠标先移到标题栏再按下的动作，并在 Esc 后单独验证窗口已关闭，四组各 12 秒全部走完 24 个步骤。每组均生成 11 张合成截图，能打开带头像的诊断、关闭并完成迷你、全屏、固定工具栏和还原，远端误发事件为零。小窗滚动两次，大窗至多一次。
 
 ### 独立 x64 原生预览和源码重建
 

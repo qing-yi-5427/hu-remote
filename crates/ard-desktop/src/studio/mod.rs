@@ -2,6 +2,7 @@
 //! owning saved credentials and cancel/ack handling, exactly as in the launcher.
 mod config;
 mod controls;
+mod diagnostics;
 mod display;
 pub(crate) mod exchange;
 mod form;
@@ -78,6 +79,7 @@ struct Studio {
     awake: Option<KeepAwake>,
     awake_status: Option<Receiver<AwakeStatus>>,
     keep_status: Option<AwakeStatus>,
+    diagnostics: Option<diagnostics::Panel>,
     display: Option<display::Dialog>,
     muted: bool,
     volume: f32,
@@ -247,6 +249,7 @@ impl Studio {
             awake: None,
             awake_status: None,
             keep_status: None,
+            diagnostics: None,
             display: None,
             muted,
             volume: 1.,
@@ -289,7 +292,12 @@ impl Studio {
                 media::Output {
                     surface: self.surface.clone().unwrap(),
                     nvdec: self.config.direct_gpu,
-                    wide: false,
+                    // Follow the window's active display, including SDR
+                    // fallback when output capabilities cannot be established.
+                    #[cfg(not(feature = "qa"))]
+                    wide: true,
+                    #[cfg(feature = "qa")]
+                    wide: std::env::var("HU_QA_FORCE_SDR").as_deref() != Ok("1"),
                     request: req.ok_or(t("虚拟屏幕尺寸无效。"))?,
                 },
             )?;
@@ -358,6 +366,7 @@ impl Studio {
         self.awake.take();
         self.awake_status = None;
         self.keep_status = None;
+        self.diagnostics = None;
         self.display = None;
         if let Some(surface) = self.surface.take() {
             surface.revoke();

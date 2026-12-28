@@ -173,88 +173,14 @@ impl Studio {
                         ));
                         ui.close();
                     }
-                    ui.menu_button(t("会话诊断"), |ui| {
-                        ui.set_min_width(230.);
-                        ui.ctx().request_repaint_after(Duration::from_millis(500));
-                        if let Some(player) = &v.player {
-                            let status = player.status.lock().unwrap();
-                            ui.label(format!("{:?}", self.state));
-                            if let Some(p) = status.last {
-                                let cfg = p.stream;
-                                let video = cfg.answer.video;
-                                ui.label(format!(
-                                    "{:?} · {} · {} × {} · {} {}",
-                                    cfg.codec,
-                                    p.backend,
-                                    video.width,
-                                    video.height,
-                                    video.stripes,
-                                    t("分区")
-                                ));
-                                ui.label(format!(
-                                    "{} {} · {} {}",
-                                    p.queue.decoded,
-                                    t("解码"),
-                                    p.queue.commits,
-                                    t("提交")
-                                ));
-                            }
-                            if let Some([a, b, c]) = status.quantiles() {
-                                ui.label(format!("P50/95/99  {a:.1}/{b:.1}/{c:.1} ms"));
-                            }
-                            if let Some(net) = &status.network {
-                                ui.label(format!(
-                                    "UDP {} · {} {}",
-                                    net.packets.iter().sum::<u64>(),
-                                    net.assembly.skipped,
-                                    t("跳过")
-                                ));
-                            }
-                            if let Some(error) = status.failed {
-                                ui.label(error);
-                            }
-                            let audio = player.audio.stats();
-                            ui.label(format!(
-                                "AAC-ELD {} · {} {}",
-                                audio.decoded,
-                                audio.underflows,
-                                t("欠载")
-                            ));
-                            ui.label(format!(
-                                "{} {} · {} {} · {} {}",
-                                t("接收"),
-                                audio.received,
-                                t("拒绝"),
-                                audio.rejected,
-                                t("丢弃"),
-                                audio.queue_drops
-                            ));
-                            ui.label(format!(
-                                "{} {} · {} {:.0}%",
-                                t("音频流"),
-                                audio.generation.unwrap_or(0),
-                                if audio.muted {
-                                    t("静音")
-                                } else {
-                                    t("音量")
-                                },
-                                audio.volume * 100.
-                            ));
-                            if let Some(us) = audio.av_skew_us {
-                                ui.label(format!("A/V {:.1} ms", us as f64 / 1000.));
-                            }
-                        } else {
-                            v.diagnostics(ui);
-                        }
-                        if let Some(info) = v.control.remote_info() {
-                            if let Some(keyboard) = info.input {
-                                ui.label(keyboard.name);
-                            }
-                            if !info.username.is_empty() {
-                                ui.label(info.username);
-                            }
-                        }
-                    });
+                    let diagnostics = ui.button(t("会话诊断"));
+                    #[cfg(feature = "qa")]
+                    qa::chrome::target(&mut self.qa, "diagnostics", &diagnostics);
+                    if diagnostics.clicked() {
+                        v.prepare_dialog();
+                        self.diagnostics = Some(diagnostics::Panel::default());
+                        ui.close();
+                    }
                     ui.separator();
                     if ui.button(t("开源许可")).clicked() {
                         self.licenses = Some(licenses::Page::new(false));
@@ -346,6 +272,7 @@ impl Studio {
         }
         if self.mode.fullscreen
             && self.display.is_none()
+            && self.diagnostics.is_none()
             && self.licenses.is_none()
             && !self.controls.blocking()
             && !self.exchange.as_ref().is_some_and(|e| e.blocking())
@@ -392,6 +319,7 @@ impl Studio {
         if let (Some(exchange), Some(v)) = (&mut self.exchange, &self.viewer) {
             let blocked = self.licenses.is_some()
                 || self.display.is_some()
+                || self.diagnostics.is_some()
                 || self.controls.blocking()
                 || v.editing_text()
                 || egui::Popup::is_any_open(ctx);
@@ -411,6 +339,7 @@ impl Studio {
         } else if let Some(viewer) = &mut self.viewer {
             let blocked = exchanging
                 || self.display.is_some()
+                || self.diagnostics.is_some()
                 || self.controls.blocking()
                 || overlays
                     .iter()
@@ -420,6 +349,11 @@ impl Studio {
                 exchange.panel(ctx, &viewer.control);
             }
             self.input_dialogs(ctx);
+            if let Some(mut panel) = self.diagnostics.take()
+                && !panel.show(ctx, self)
+            {
+                self.diagnostics = Some(panel);
+            }
             if let Some(mut dialog) = self.display.take()
                 && !dialog.show(ctx, self)
             {

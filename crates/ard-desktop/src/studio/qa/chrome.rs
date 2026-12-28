@@ -25,6 +25,12 @@ const STEPS: &[Step] = &[
     Step::Click("display"),
     Step::Capture("settings"),
     Step::Key(Key::Escape),
+    Step::Capture("settings-closed"),
+    Step::Click("tools"),
+    Step::Capture("reopened"),
+    Step::Click("diagnostics"),
+    Step::Capture("diagnostics"),
+    Step::Key(Key::Escape),
     Step::Click("mini"),
     Step::Capture("mini"),
     Step::Click("mini"),
@@ -40,16 +46,16 @@ const STEPS: &[Step] = &[
 
 #[derive(Default)]
 pub(super) struct Chrome {
-    targets: HashMap<&'static str, egui::Rect>,
+    targets: HashMap<&'static str, (egui::Rect, bool)>,
     pending: Vec<Event>,
     up: Option<Event>,
+    moved: Option<&'static str>,
     step: usize,
     after: Option<Instant>,
     sent: bool,
     report: Vec<serde_json::Value>,
     drag: f32,
     scrolls: u32,
-    clip: Option<egui::Rect>,
     wheel_targets: Vec<[f32; 3]>,
 }
 
@@ -72,12 +78,8 @@ pub(in crate::studio) fn target(
     response: &Response,
 ) {
     if let Some(c) = qa.as_mut().and_then(|p| p.chrome.as_mut()) {
-        if name == "display" && response.interact_rect.contains(response.rect.center()) {
-            c.clip = Some(response.interact_rect);
-        } else if name == "display" {
-            c.clip = None;
-        }
-        c.targets.insert(name, response.rect);
+        let visible = response.interact_rect.contains(response.rect.center());
+        c.targets.insert(name, (response.rect, visible));
     }
 }
 
@@ -133,12 +135,14 @@ impl Chrome {
                     Step::Click(name) => (name, false),
                     _ => ("display", true),
                 };
-                let Some(rect) = self.targets.get(name) else {
+                let Some(&(rect, visible)) = self.targets.get(name) else {
                     return;
                 };
                 let pos = rect.center();
-                if name == "display" && self.clip.is_none() {
-                    let Some(tools) = self.targets.get("tools") else {
+                if matches!(name, "display" | "diagnostics")
+                    && (!visible || !ctx.content_rect().contains(pos))
+                {
+                    let Some((tools, _)) = self.targets.get("tools") else {
                         return;
                     };
                     if !egui::Popup::is_any_open(ctx) || self.scrolls > 8 {
@@ -164,6 +168,15 @@ impl Chrome {
                     return;
                 }
                 if !scroll_only {
+                    // Move into the new layer before pressing. A real cursor
+                    // also produces motion between the pop-up and toolbar.
+                    if self.moved != Some(name) {
+                        self.moved = Some(name);
+                        self.pending.push(Event::PointerMoved(pos));
+                        self.after = Some(now + Duration::from_millis(70));
+                        return;
+                    }
+                    self.moved = None;
                     let button = |pressed| Event::PointerButton {
                         pos,
                         button: PointerButton::Primary,
@@ -201,7 +214,10 @@ impl Chrome {
                     return;
                 }
                 let Some(shot) = image else { return };
-                let h = if matches!(label, "settings" | "menu" | "menu-end") {
+                let h = if matches!(
+                    label,
+                    "settings" | "menu" | "menu-end" | "diagnostics" | "reopened"
+                ) {
                     shot.height()
                 } else {
                     ((BAR * ctx.pixels_per_point()).round() as usize).min(shot.height())
@@ -221,6 +237,7 @@ impl Chrome {
                 self.report
                     .push(json!({"name":label,"ok":ok,"size":shot.size,
                     "popup":egui::Popup::is_any_open(ctx),"display":app.display.is_some(),
+                    "diagnostics":app.diagnostics.is_some(),"avatar":app.diagnostics.as_ref().is_some_and(|panel| panel.has_icon()),
                     "mini":app.mode.mini,"full":app.mode.fullscreen,"pin":app.bar_pinned,
                     "drag":self.drag}));
                 self.sent = false;

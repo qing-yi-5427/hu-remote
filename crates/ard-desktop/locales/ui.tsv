@@ -499,3 +499,22 @@ Windows 文件	Windows file
 未能防止 Mac 休眠。请检查 SSH 用户是否可以在 Mac 上运行 caffeinate。	Could not keep the Mac awake. Check that the SSH account can run caffeinate on the Mac.
 未能防止 Mac 休眠。请确认 Mac 已开启“远程登录”，并检查 SSH 地址和网络。	Could not keep the Mac awake. Turn on Remote Login on the Mac and check the SSH address and network.
 虚拟屏已启用防休眠。	Keep awake is active for this virtual display.
+16 阶灰度	16 shades of gray
+全彩	Full color
+共享控制	Shared control
+半色调	Halftone
+失败	Failed
+已关闭	Closed
+数千色	Thousands of colors
+替换	Superseded
+正在传输	Streaming
+正在协商	Negotiating
+正在等待画面	Waiting for video
+登录界面	Login window
+等待连接	Waiting to connect
+自适应	Adaptive
+解码错误	Decode errors
+设备版本	Device version
+输入源	Input source
+迟到	Late
+正在等待确认虚拟屏画面。	Waiting for the virtual display to be confirmed.

@@ -13,7 +13,7 @@ path = "src/main.rs"
 [features]
 default = ["legacy"]
 legacy = ["macdesk-studio/legacy"]
-qa = ["dep:image", "macdesk-studio/qa", "ard-core/qa"]
+qa = ["macdesk-studio/qa", "ard-core/qa"]
 
 [dependencies]
 libloading = "0.9"
@@ -22,7 +22,7 @@ ard-core = { path = "../ard-core" }
 ard-links = { path = "../ard-links" }
 clipboard-win = "5.4"
 eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
 macdesk-studio = { path = "../macdesk-studio", default-features = false }
 raw-window-handle = "0.6"
 rfd = "0.15"

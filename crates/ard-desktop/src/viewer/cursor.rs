@@ -159,7 +159,7 @@ fn read(icon: egui::CursorIcon) -> Option<Cursor> {
     }?;
     let mut bgra = black;
     restore_alpha(&mut bgra, &white, w as usize);
-    if bgra.chunks_exact(4).all(|p| p[3] == 0) {
+    if bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
         return None;
     }
     Some(Cursor {

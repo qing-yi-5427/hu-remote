@@ -397,6 +397,10 @@ impl Viewer {
         action
     }
 
+    pub(crate) fn server_name(&self) -> &str {
+        &self.info.name
+    }
+
     pub(crate) fn diagnostics(&self, ui: &mut egui::Ui) {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         let stats = self.control.stats();
@@ -417,7 +421,11 @@ impl Viewer {
         ui.separator();
         ui.strong(format!(
             "{} · {} × {}",
-            t("原屏"),
+            if self.studio && self.profile.virtual_display {
+                t("专用虚拟屏幕")
+            } else {
+                t("原屏")
+            },
             self.info.width,
             self.info.height
         ));

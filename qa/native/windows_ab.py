@@ -12,10 +12,12 @@ import os
 import select
 import shutil
 import socket
+import struct
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -64,6 +66,29 @@ def peer(args, out, temp):
                 digest.update(len(data).to_bytes(4, "big"))
                 digest.update(data)
         state.update(media_sha256=digest.hexdigest(), size=size, stripes=args.stripes)
+
+    class ChromeFixture(Session):
+        def frame(self):
+            super().frame()
+            if self.stats["frames"] != 1:
+                return
+            # No desktop or account data. The first half of the raw BGRA
+            # square is teal, the second amber. Send on the encrypted route.
+            check(self.stats["encrypted"], "metadata-before-encryption")
+            avatar = zlib.compress(
+                bytes((154, 171, 16, 255)) * 128 + bytes((47, 172, 245, 255)) * 128
+            )
+            user = b"Window QA"
+            device = struct.pack(">8xIHH", 1107, 2, 7)
+            source = b"Fixture input"
+            keyboard = struct.pack(">8xIHHIH", 1109, 8 + len(source), 2, 4, len(source)) + source
+            profile = (
+                struct.pack(">8xIH", 1102, len(user))
+                + user
+                + struct.pack(">II", len(avatar), 0)
+                + avatar
+            )
+            self.send(update(profile, device, keyboard))
 
     class Measured(HighPerformance):
         preselected = args.media_only_route
@@ -139,7 +164,7 @@ def peer(args, out, temp):
                     )
                 else:
                     link = None
-                    session = Session(client, key, lambda: None)
+                    session = (ChromeFixture if args.chrome else Session)(client, key, lambda: None)
                 state["sessions"].append(session.stats)
                 try:
                     if streams:
@@ -244,10 +269,10 @@ def main():
         or args.build != "native"
         or args.interactive
         or args.mode != "virtual"
-        or args.seconds < 7
+        or args.seconds < 9
         or not (640 <= args.chrome[0] <= 2560 and 480 <= args.chrome[1] <= 1440)
     ):
-        ap.error("--chrome requires a native loopback virtual session of at least seven seconds")
+        ap.error("--chrome requires a native loopback virtual session of at least nine seconds")
     if args.interactive and (args.host or args.build != "native"):
         ap.error("automatic answers are restricted to native loopback")
     if args.media_only_route and (args.host or args.build != "native" or args.mode != "h264"):
@@ -361,7 +386,7 @@ def main():
         samples = {s["name"]: s for s in chrome.get("samples", [])}
         if (
             not chrome.get("done")
-            or len(samples) != 8
+            or len(samples) != 11
             or not all(s["ok"] for s in samples.values())
         ):
             errors.append("incomplete window sequence")
@@ -370,6 +395,11 @@ def main():
                 not samples["menu"]["popup"]
                 or not samples["menu-end"]["popup"]
                 or not samples["settings"]["display"]
+                or samples["settings-closed"]["display"]
+                or not samples["reopened"]["popup"]
+                or not samples["diagnostics"]["diagnostics"]
+                or not samples["diagnostics"]["avatar"]
+                or samples["mini"]["diagnostics"]
             ):
                 errors.append("menus inaccessible")
             if not samples["mini"]["mini"] or samples["restored"]["mini"]:
