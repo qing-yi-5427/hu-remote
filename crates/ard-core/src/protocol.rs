@@ -13,6 +13,7 @@ use crate::display::{DisplayInfo, select_message};
 use crate::frame::{Codecs, Inflate, Pixels, add_damage};
 use crate::gestures;
 use crate::session::Shared;
+use crate::video::Signal;
 use crate::wire::{Inbound, MAX_TEXT, Outbound, ReadWire, Tunnel, invalid};
 use crate::{Cursor, Error, Event, FrameQuality, Rect};
 
@@ -64,6 +65,30 @@ fn request_update(
     Ok(())
 }
 
+fn refresh_rfb(
+    writer: &Mutex<Outbound<impl Write>>,
+    shared: &Shared,
+    width: u16,
+    height: u16,
+) -> io::Result<()> {
+    if let Some(route) = shared.advanced.route.as_ref()
+        && route.quiet.load(Ordering::Acquire)
+    {
+        if width > 0 && height > 0 {
+            send(writer, &auto_update(width, height))?;
+        }
+        Ok(())
+    } else {
+        request_update(writer, width, height, shared.native)
+    }
+}
+
+pub(crate) fn resume_rfb(writer: &Mutex<Outbound<impl Write>>, shared: &Shared) -> io::Result<()> {
+    send(writer, &set_encodings(APPLE_ENCODINGS))?;
+    let (w, h) = shared.dimensions();
+    refresh_rfb(writer, shared, w, h)
+}
+
 fn set_encodings(encodings: &[i32]) -> Vec<u8> {
     let mut data = vec![2, 0];
     data.extend_from_slice(&(encodings.len() as u16).to_be_bytes());
@@ -87,7 +112,14 @@ pub(crate) fn setup(
         viewer[17] = 1;
         viewer[25] = 15;
         viewer[34..45].copy_from_slice(&[0xb0, 0, 0x0c, 0x03, 0x90, 0, 0, 0, 0, 0, 0x40]);
-        let encodings = if quality == FrameQuality::ReducedColor {
+        let route = shared.advanced.route.as_ref();
+        let hp = route.is_some_and(|r| r.hp());
+        let encodings = if hp {
+            set_encodings(&[
+                1010, 16, 6, 0, 1, 5, 2, 1100, 1101, 1102, 1103, 1104, 1105, 1107, 1109, -223,
+                -224, -239, 1110,
+            ])
+        } else if quality == FrameQuality::ReducedColor {
             let mut list = vec![1002];
             list.extend_from_slice(APPLE_ENCODINGS);
             set_encodings(&list)
@@ -95,11 +127,13 @@ pub(crate) fn setup(
             set_encodings(APPLE_ENCODINGS)
         };
         send(writer, &viewer)?;
-        let control = !shared.advanced.view_only.load(Ordering::Acquire);
+        let control = !shared.advanced.view_only.load(Ordering::Acquire)
+            && !route.is_some_and(|r| r.needs_observe());
         send(writer, &[0x0a, 0, 0, u8::from(control)])?;
-        if let Some((w, h, scale)) = shared.advanced.virtual_size {
-            let request = crate::hp_control::DisplayRequest::new(w, h, scale);
-            let message = crate::hp_control::virtual_display_message(Some(request))
+        if let Some(route) = route
+            && (hp || route.request.is_some())
+        {
+            let message = crate::hp_control::virtual_display_message(route.request)
                 .map_err(|_| invalid("虚拟屏幕尺寸无效。"))?;
             send(writer, &message)?;
         }
@@ -117,6 +151,7 @@ pub(crate) fn setup(
 }
 
 pub(crate) enum Input {
+    Video(Signal),
     ViewportChanged,
     SelectDisplay(Option<u32>),
     ViewOnly(bool),
@@ -176,6 +211,12 @@ pub(crate) struct PointerState {
     pressed: Vec<u32>,
 }
 
+impl PointerState {
+    pub(crate) fn buttons_down(&self) -> bool {
+        self.buttons != 0
+    }
+}
+
 impl Input {
     pub(crate) fn send(
         self,
@@ -184,6 +225,37 @@ impl Input {
         state: &mut PointerState,
     ) -> Result<(), Error> {
         let (width, height, viewport) = shared.geometry();
+        if let Some(route) = &shared.advanced.route {
+            if !route.input()
+                && matches!(
+                    self,
+                    Self::Pointer { .. }
+                        | Self::Wheel { .. }
+                        | Self::Scroll { .. }
+                        | Self::Magnify { .. }
+                )
+            {
+                if let Self::Pointer { buttons, .. } = self {
+                    state.released_on_resize =
+                        (buttons & !6) | ((buttons & 2) << 1) | ((buttons & 4) >> 1);
+                }
+                return Ok(());
+            }
+            if !route.exchange()
+                && !matches!(
+                    self,
+                    Self::ViewOnly(true)
+                        | Self::ClipboardSync { .. }
+                        | Self::Refresh
+                        | Self::ViewportChanged
+                        | Self::CancelTransfer(_)
+                        | Self::TimeoutTransfer(..)
+                        | Self::TimeoutImage
+                )
+            {
+                return Ok(());
+            }
+        }
         if matches!(
             self,
             Self::ViewportChanged | Self::SelectDisplay(_) | Self::ViewOnly(true)
@@ -192,6 +264,7 @@ impl Input {
             send(writer, &gestures::magnify(x, y, 8, 1.0))?;
         }
         match self {
+            Self::Video(_) => return Err(Error::Protocol("未分派视频控制消息。")),
             Self::Wheel {
                 x,
                 y,
@@ -416,10 +489,15 @@ impl Input {
                 shared
                     .clipboard_caller_requests
                     .store(caller_requests, Ordering::Release);
+                shared
+                    .advanced
+                    .sync_requested
+                    .store(enabled, Ordering::Release);
+                let enabled = enabled && shared.advanced.writable().is_ok();
                 shared.clipboard_sync.store(enabled, Ordering::Release);
                 send(writer, &clipboard_sync(enabled))?;
             }
-            Self::Refresh => request_update(writer, width, height, shared.native)?,
+            Self::Refresh => refresh_rfb(writer, shared, width, height)?,
         }
         Ok(())
     }
@@ -615,7 +693,7 @@ impl Protocol {
             0x1e | 0x20 | 0x22 if shared.native => skip_transfer(reader, kind)?,
             0x51 if shared.native => {
                 self.display_info2(reader, 0, 0, shared)?;
-                request_update(writer, self.pixels.width, self.pixels.height, true)?;
+                refresh_rfb(writer, shared, self.pixels.width, self.pixels.height)?;
             }
             _ => {
                 return Err(io::Error::new(
@@ -676,6 +754,22 @@ impl Protocol {
                     self.display_info2(reader, rect.width, rect.height, shared)?;
                     refresh = true;
                 }
+                1010 | 1110 if shared.native => {
+                    let len = reader.u16()? as usize;
+                    if shared.advanced.route.as_ref().is_some_and(|r| r.hp()) {
+                        let mut bytes = vec![0; len + 2];
+                        bytes[..2].copy_from_slice(&(len as u16).to_be_bytes());
+                        reader.read_exact(&mut bytes[2..])?;
+                        shared
+                            .signal(Signal::Negotiation {
+                                message1: encoding == 1110,
+                                bytes,
+                            })
+                            .map_err(io::Error::other)?;
+                    } else {
+                        reader.skip(len)?;
+                    }
+                }
                 1107 | 1109 if shared.native => {
                     let size = reader.u16()? as usize;
                     reader.skip(size)?;
@@ -696,16 +790,23 @@ impl Protocol {
             outbound.send(&ARD_ENCRYPTION_ACK)?;
             outbound.tunnel = Some(Tunnel::new(&key, *iv));
             reader.tunnel = Some(Tunnel::new(&key, *iv));
+            drop(outbound);
+            if let Some(route) = &shared.advanced.route {
+                route.encrypted();
+            }
             self.publish_cursor(shared);
         }
         if self.codecs.stats.pixels != 0 {
             shared.record_framebuffer(std::mem::take(&mut self.codecs.stats));
         }
-        if self.pixels.complete() && (!shared.native || reader.tunnel.is_some()) {
+        if self.pixels.complete()
+            && (!shared.native || reader.tunnel.is_some())
+            && shared.advanced.rfb_allowed()
+        {
             shared.publish(&self.pixels, std::mem::take(&mut self.damage));
         }
         if refresh || self.pixels.request_copy_refresh() {
-            request_update(writer, self.pixels.width, self.pixels.height, shared.native)?;
+            refresh_rfb(writer, shared, self.pixels.width, self.pixels.height)?;
         } else if !shared.native {
             send(
                 writer,
@@ -724,7 +825,9 @@ impl Protocol {
             if self.pixels.full().area() < old_area {
                 self.codecs.release_peak();
             }
-            shared.set_dimensions(width, height);
+            if shared.advanced.rfb_allowed() {
+                shared.set_dimensions(width, height);
+            }
             self.damage.clear();
             self.damage.push(self.pixels.full());
             return Ok(true);
@@ -743,7 +846,22 @@ impl Protocol {
         let content = reader.read_bytes(size, u16::MAX as usize)?;
         let info = DisplayInfo::parse(&content)?;
         let (raw_width, raw_height) = (info.width, info.height);
-        if shared.advanced.enabled && !info.displays.is_empty() {
+        shared
+            .advanced
+            .current
+            .store(info.current, Ordering::Release);
+        if let Some(route) = &shared.advanced.route {
+            let action = route.display_info(&info, (width, height));
+            if action != crate::hp_control::GateAction::None {
+                shared
+                    .signal(Signal::Gate(action))
+                    .map_err(io::Error::other)?;
+            }
+        }
+        if shared.advanced.enabled
+            && !info.displays.is_empty()
+            && shared.advanced.exchange_allowed()
+        {
             let mut selection = shared.advanced.selection.lock().unwrap();
             let changed = selection.update(info.displays);
             let selected = selection.selected;
@@ -808,8 +926,16 @@ impl Protocol {
             4 if self.pixels.width > 0 && self.pixels.height > 0 => {
                 send(writer, &auto_update(self.pixels.width, self.pixels.height))?
             }
+            5 if reader.tunnel.is_some() => {
+                if let Some(route) = &shared.advanced.route {
+                    route.sleep(true);
+                }
+            }
             6 if reader.tunnel.is_some() => {
-                request_update(writer, self.pixels.width, self.pixels.height, true)?
+                if let Some(route) = &shared.advanced.route {
+                    route.sleep(false);
+                }
+                refresh_rfb(writer, shared, self.pixels.width, self.pixels.height)?
             }
             11 | 12 => {
                 self.cursor_visible = status == 12;
@@ -892,6 +1018,9 @@ impl Protocol {
     }
 
     fn publish_cursor(&self, shared: &Shared) {
+        if !shared.advanced.exchange_allowed() {
+            return;
+        }
         if self.cursor_visible {
             if let Some(cursor) = &self.cursor {
                 shared.send_event(Event::Cursor(cursor.clone()));

@@ -87,7 +87,7 @@ impl Session {
 
 #[derive(Clone)]
 pub struct SessionControl {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
     _lifetime: Arc<ControlLifetime>,
 }
 
@@ -222,6 +222,12 @@ impl SessionControl {
             dy,
             geometry: self.shared.input_geometry.load(Ordering::Acquire),
         })
+    }
+
+    /// The current display reported by the Mac, or None for the combined view.
+    pub fn reported_display(&self) -> Option<u32> {
+        let id = self.shared.advanced.current.load(Ordering::Acquire);
+        (id != u32::MAX).then_some(id)
     }
 
     pub fn select_display(&self, id: Option<u32>) -> Result<(), Error> {
@@ -366,6 +372,7 @@ const INPUT_LIMIT: usize = 512;
 struct PendingInputs {
     queue: VecDeque<QueuedInput>,
     last_pointer: Option<(u32, u8)>,
+    video_tick: Option<Instant>,
 }
 
 struct QueuedInput {
@@ -527,9 +534,28 @@ impl Shared {
         }
     }
 
+    pub(crate) fn media_addresses(
+        &self,
+    ) -> io::Result<(std::net::SocketAddr, std::net::SocketAddr)> {
+        Ok((self.socket.local_addr()?, self.socket.peer_addr()?))
+    }
+    pub(crate) fn accept_video_size(&self, w: u16, h: u16) {
+        self.set_dimensions(w, h);
+        let mut mailbox = self.frame.lock().unwrap();
+        mailbox.latest = None;
+        mailbox.recycled = None;
+        self.input_geometry
+            .store(self.geometry().2, Ordering::Release);
+    }
     fn take_frame(&self) -> Option<Frame> {
         let mut mailbox = self.frame.lock().unwrap();
         let frame = mailbox.latest.take()?;
+        if let Some(route) = &self.advanced.route {
+            if !route.pixels() {
+                return None;
+            }
+            route.rfb_presented();
+        }
         self.input_geometry
             .store(mailbox.geometry, Ordering::Release);
         Some(frame)
@@ -612,15 +638,17 @@ impl Shared {
             return Err(Error::Closed);
         }
         match &input {
+            Input::Video(_) => (),
             Input::ViewOnly(enabled) => {
+                if !self.advanced.exchange_allowed() {
+                    return Err(Error::Input("正在等待确认虚拟屏画面。"));
+                }
                 if self.advanced.transfer.lock().unwrap().is_some() {
                     return Err(Error::Input("请先完成或取消文件传输。"));
                 }
                 self.advanced.view_only.store(*enabled, Ordering::Release)
             }
-            Input::Refresh
-            | Input::SelectDisplay(_)
-            | Input::ClipboardSync { enabled: false, .. } => (),
+            Input::Refresh | Input::SelectDisplay(_) | Input::ClipboardSync { .. } => (),
             _ => self.advanced.writable()?,
         }
         let motion = if let Input::Pointer {
@@ -706,11 +734,19 @@ impl Shared {
                 *input_geometry = geometry;
                 return Some(Input::ViewportChanged);
             }
+            let now = Instant::now();
+            let mut wait = None;
+            if let Some(route) = &self.advanced.route {
+                if pending.video_tick.is_none_or(|t| now >= t) {
+                    pending.video_tick =
+                        Some(now + Duration::from_millis(if route.hp() { 25 } else { 100 }));
+                    return Some(Input::Video(crate::video::Signal::Tick));
+                }
+                wait = pending.video_tick.map(|t| t.saturating_duration_since(now));
+            }
             if let Some(input) = pending.queue.pop_front() {
                 return Some(input.input);
             }
-            let now = Instant::now();
-            let mut wait = None;
             if self.advanced.enabled {
                 let mut active = self.advanced.transfer.lock().unwrap();
                 if let Some(job) = active.as_mut() {
@@ -719,7 +755,7 @@ impl Shared {
                         Step::Send(data, progress) => {
                             return Some(Input::FileChunk(job.id, data, progress.map(Box::new)));
                         }
-                        Step::Wait(delay) => wait = Some(delay),
+                        Step::Wait(delay) => wait = Some(wait.map_or(delay, |w| w.min(delay))),
                         Step::Fail(reason) => return Some(Input::TimeoutTransfer(job.id, reason)),
                     }
                 }
@@ -748,6 +784,9 @@ impl Shared {
             self.ready.notify_all();
             std::mem::take(&mut pending.queue)
         };
+        if let Some(route) = &self.advanced.route {
+            route.close();
+        }
         let _ = self.socket.shutdown(Shutdown::Both);
         self.events.close(match reason {
             Some(Error::RemoteEnded) => Event::RemoteEnded,
@@ -891,6 +930,9 @@ pub fn connect_advanced(
     advanced: AdvancedOptions,
 ) -> Result<Session, Error> {
     validate(&options, display)?;
+    if advanced.video.is_some() && display != DisplayMode::Virtual {
+        return Err(Error::Input("高性能会话需要虚拟屏。"));
+    }
     if let Some((w, h, s)) = advanced.virtual_size
         && (display != DisplayMode::Virtual || w == 0 || h == 0 || !matches!(s, 1 | 2))
     {
@@ -999,14 +1041,27 @@ fn open_session(
         &options.auth,
         display,
         options.identity.as_ref(),
-        false,
+        advanced.as_ref().is_some_and(|opts| opts.video.is_some()),
     )?;
-    debug_assert!(display != DisplayMode::Virtual || init.virtual_granted);
+    let mut advanced = advanced;
+    let video = advanced.as_mut().and_then(|opts| opts.video.take());
+    let mut ext = AdvancedState::new(advanced, display, init.bitmap, observe);
+    if display == DisplayMode::Virtual && ext.enabled {
+        let request = ext
+            .virtual_size
+            .map(|(w, h, s)| crate::hp_control::DisplayRequest::new(w, h, s));
+        let video = video.filter(|_| crate::hp_control::offers_high_performance(&init.bitmap));
+        ext.route = Some(crate::video::Route::new(
+            init.virtual_granted,
+            video,
+            request,
+        )?);
+    }
     drop(options);
     let native = init.native;
     let (events, receiver) = EventQueue::channel();
     let shared = Arc::new(Shared {
-        advanced: AdvancedState::new(advanced, display, init.bitmap, observe),
+        advanced: ext,
         native,
         clipboard_id: AtomicU32::new(0),
         clipboard_sync: AtomicBool::new(false),
@@ -1058,10 +1113,43 @@ fn open_session(
     thread::Builder::new()
         .name("ard send".to_owned())
         .spawn(move || {
+            use crate::video::driver::Driver;
+            let mut driver = match shared
+                .advanced
+                .route
+                .as_ref()
+                .map(|r| Driver::start(&shared, &writer, r))
+                .transpose()
+            {
+                Ok(driver) => driver,
+                Err(e) => {
+                    shared.stop(Some(e));
+                    return;
+                }
+            };
             let mut pointer = PointerState::default();
             let mut geometry = 0;
             while let Some(input) = shared.receive_input(&mut geometry) {
-                if let Err(error) = input.send(&writer, &shared, &mut pointer) {
+                let result = match input {
+                    Input::Video(signal) => match &mut driver {
+                        Some(driver) => driver.handle(signal, &mut pointer),
+                        None => Err(Error::Protocol("未建立虚拟屏。")),
+                    },
+                    input => {
+                        if matches!(
+                            input,
+                            Input::Pointer { buttons: 1.., .. }
+                                | Input::Key { pressed: true, .. }
+                                | Input::Wheel { .. }
+                                | Input::Scroll { .. }
+                        ) && let Some(driver) = &driver
+                        {
+                            driver.note_input();
+                        }
+                        input.send(&writer, &shared, &mut pointer)
+                    }
+                };
+                if let Err(error) = result {
                     shared.stop(Some(error));
                     break;
                 }

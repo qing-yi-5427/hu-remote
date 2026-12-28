@@ -15,10 +15,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let host = args
         .next()
-        .ok_or("observe <host> [seconds] [port] [resolved IP]")?;
+        .ok_or("observe <host> [seconds] [port] [resolved IP] [original|standard|h264|hevc]")?;
     let seconds: u64 = args.next().unwrap_or("10".into()).parse()?;
     let port: u16 = args.next().unwrap_or("5900".into()).parse()?;
     let peer = args.next().unwrap_or_else(|| host.clone());
+    let mode = args.next().unwrap_or("original".to_owned());
+    use ard_core::{
+        VideoOptions,
+        hp_media::{MediaEvent, VideoCodec},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let received = Arc::new(AtomicU64::new(0));
+    let stripes = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let count = received.clone();
+    let mask = stripes.clone();
+    let video = match mode.as_str() {
+        "original" | "standard" => None,
+        "h264" | "hevc" => Some(VideoOptions::new(
+            if mode == "hevc" {
+                VideoCodec::Hevc
+            } else {
+                VideoCodec::H264
+            },
+            Arc::new(move |event| match event {
+                MediaEvent::Video(picture) => {
+                    if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                        let _ = tx.send((picture.generation, picture.codec, picture.key));
+                    }
+                    mask.fetch_or(1 << picture.stripe, Ordering::Relaxed);
+                }
+                MediaEvent::Stats(stats) => println!(
+                    "udp={:?} rejected={:?} lost={} malformed={}",
+                    stats.packets, stats.rejected, stats.assembly.skipped, stats.malformed
+                ),
+                MediaEvent::TransportError(kind) => println!("media_error={kind:?}"),
+                _ => (),
+            }),
+        )),
+        _ => return Err("expected original, standard, h264 or hevc".into()),
+    };
+    let hp = video.is_some();
     let mut lines = io::stdin().lock().lines();
     let username = lines
         .next()
@@ -39,7 +79,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         },
         &ConnectCancellation::default(),
-        DisplayMode::Shared,
+        if mode == "original" {
+            DisplayMode::Shared
+        } else {
+            DisplayMode::Virtual
+        },
         |_| FrameQuality::FullColor,
         |_, port, end, _| {
             use std::net::{TcpStream, ToSocketAddrs};
@@ -53,6 +97,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         AdvancedOptions {
             view_only: true,
+            video,
+            virtual_size: (mode != "original").then_some((1920, 1080, 2)),
             ..Default::default()
         },
     )?;
@@ -68,6 +114,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut previous = None;
     let mut intervals = Vec::new();
     while observed.elapsed() < Duration::from_secs(seconds) {
+        if let Ok((generation, codec, key)) = rx.try_recv() {
+            println!(
+                "first_encoded_ms={:.2} generation={generation} codec={codec:?} key={key}",
+                started.elapsed().as_secs_f64() * 1000.
+            );
+        }
         match session.recv_event(Duration::from_millis(100)) {
             Ok(Event::FrameReady) => {
                 if let Some(frame) = session.control.take_frame() {
@@ -89,6 +141,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(Event::Studio(StudioEvent::Displays { displays, .. })) => {
                 println!("monitors={}", displays.len())
             }
+            Ok(Event::Studio(StudioEvent::VideoState(state))) => println!("state={state:?}"),
+            Ok(Event::Studio(StudioEvent::Video(config))) => println!(
+                "negotiated {:?} {}x{} stripes={}",
+                config.codec,
+                config.answer.video.width,
+                config.answer.video.height,
+                config.answer.video.stripes
+            ),
             Ok(Event::Disconnected(_) | Event::RemoteEnded) | Err(ard_core::RecvError::Closed) => {
                 return Err("unexpected disconnect".into());
             }
@@ -106,7 +166,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stats.framebuffer.zrle_rectangles,
         stats.framebuffer.zlib_rectangles
     );
-    if frames == 0 {
+    if hp {
+        let count = received.load(Ordering::Acquire);
+        println!(
+            "encoded_units={count} stripe_mask={:#06b} surface_acknowledged=false",
+            stripes.load(Ordering::Acquire)
+        );
+        if count == 0 {
+            return Err("no authenticated access unit".into());
+        }
+    } else if frames == 0 {
         return Err("no complete frame".into());
     }
     Ok(())

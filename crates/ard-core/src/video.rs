@@ -1,0 +1,425 @@
+//! High-performance ARD session boundary. TCP and the decoded surface are
+//! different clocks. The renderer must obtain a permit for its generation,
+//! then acknowledge a visible frame before virtual input is allowed.
+pub(crate) mod driver;
+use crate::{
+    Error, Event, SessionControl, StudioEvent,
+    hp_control::{DisplayRequest, GateAction, StreamConfig, VideoCodec, VirtualGate},
+    hp_media::MediaEvent,
+    protocol::Input,
+    session::Shared,
+};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+pub type MediaDelivery = Arc<dyn Fn(MediaEvent) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct VideoOptions {
+    pub codec: VideoCodec,
+    pub local_cursor: bool,
+    pub deliver: MediaDelivery,
+    /// Android decoders generally use a single surface, Windows may accept
+    /// a four-stripe stream. This selects negotiation, not a resize.
+    pub single_stream: bool,
+    pub auto_hevc_fallback: bool,
+    pub allow_stripe_fallback: bool,
+}
+
+impl VideoOptions {
+    pub fn new(codec: VideoCodec, deliver: MediaDelivery) -> Self {
+        Self {
+            codec,
+            local_cursor: true,
+            deliver,
+            single_stream: cfg!(target_os = "android"),
+            auto_hevc_fallback: false,
+            allow_stripe_fallback: true,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Progress {
+    pub generation: AtomicU64,
+    pub pictures: AtomicU64,
+    pub packets: AtomicU64,
+    pub commits: AtomicU64,
+    pub decoder: AtomicU64,
+    pub buffered: AtomicU64,
+    pub backlog: AtomicU64,
+    pub stalled: AtomicBool,
+    pub unsupported: AtomicBool,
+    pub closed: AtomicBool,
+    pub audible: AtomicBool,
+}
+
+impl Progress {
+    pub fn callback(self: &Arc<Self>, sink: MediaDelivery) -> MediaDelivery {
+        let counters = self.clone();
+        Arc::new(move |event| {
+            let active = counters.generation.load(Ordering::Acquire);
+            match &event {
+                MediaEvent::Video(p) if p.generation == active => {
+                    counters.pictures.fetch_add(1, Ordering::Relaxed);
+                }
+                MediaEvent::Audio(a)
+                    if a.generation == active && counters.audible.load(Ordering::Acquire) =>
+                {
+                    ()
+                }
+                MediaEvent::Stalled { generation, .. } if *generation == active => {
+                    counters.stalled.store(true, Ordering::Release)
+                }
+                MediaEvent::UnsupportedVideo { generation, .. } if *generation == active => {
+                    counters.unsupported.store(true, Ordering::Release)
+                }
+                MediaEvent::TransportError(_) => counters.closed.store(true, Ordering::Release),
+                MediaEvent::Stats(report) if report.generation == active => {
+                    counters.packets.store(report.packets[1], Ordering::Release)
+                }
+                _ => return,
+            }
+            sink(event);
+        })
+    }
+}
+
+struct Ownership {
+    gate: VirtualGate,
+    active: Option<StreamConfig>,
+    visible: bool,
+    acknowledged: u64,
+    held: bool,
+    permitted: bool,
+}
+
+pub(crate) struct Route {
+    pub options: Option<VideoOptions>,
+    pub request: Option<DisplayRequest>,
+    pub started: Instant,
+    pub progress: Arc<Progress>,
+    pub quiet: AtomicBool,
+    pub fallback: AtomicBool,
+    inner: Mutex<Ownership>,
+    exchange: AtomicBool,
+    input: AtomicBool,
+    pixels: AtomicBool,
+}
+
+pub(crate) enum Signal {
+    Negotiation { message1: bool, bytes: Vec<u8> },
+    Gate(GateAction),
+    Presented(u64),
+    Resize(DisplayRequest),
+    Visible(bool),
+    LocalCursor(bool),
+    NeedKey,
+    DecoderError(u64),
+    Tick,
+}
+
+impl Route {
+    pub fn new(
+        granted: bool,
+        options: Option<VideoOptions>,
+        request: Option<DisplayRequest>,
+    ) -> Result<Self, Error> {
+        let gate = VirtualGate::new(true, granted, options.is_some(), request)?;
+        Ok(Self {
+            options,
+            request,
+            started: Instant::now(),
+            progress: Arc::default(),
+            quiet: AtomicBool::new(false),
+            fallback: AtomicBool::new(false),
+            inner: Mutex::new(Ownership {
+                gate,
+                active: None,
+                visible: false,
+                acknowledged: 0,
+                held: false,
+                permitted: false,
+            }),
+            exchange: AtomicBool::new(false),
+            input: AtomicBool::new(false),
+            pixels: AtomicBool::new(false),
+        })
+    }
+
+    pub fn now(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+    pub fn hp(&self) -> bool {
+        self.options.is_some() && !self.fallback.load(Ordering::Acquire)
+    }
+    pub fn needs_observe(&self) -> bool {
+        self.inner.lock().unwrap().gate.needs_observe()
+    }
+    pub fn exchange(&self) -> bool {
+        self.exchange.load(Ordering::Acquire)
+    }
+    pub fn input(&self) -> bool {
+        self.input.load(Ordering::Acquire)
+    }
+    pub fn pixels(&self) -> bool {
+        self.pixels.load(Ordering::Acquire)
+    }
+    pub fn may_keep_awake(&self) -> bool {
+        self.inner.lock().unwrap().gate.may_keep_awake()
+    }
+    pub fn can_wait(&self) -> bool {
+        self.inner.lock().unwrap().gate.can_wait_for_virtual()
+    }
+    pub fn geometry_pending(&self) -> bool {
+        self.inner.lock().unwrap().gate.geometry_awaiting_picture()
+    }
+    pub fn active(&self) -> Option<StreamConfig> {
+        self.inner.lock().unwrap().active
+    }
+    pub fn rfb_presented(&self) {
+        self.inner.lock().unwrap().gate.rfb_presented();
+    }
+    fn sync(&self, state: &Ownership) {
+        let valid = !state.held;
+        self.pixels.store(
+            valid && state.gate.allow_rfb_pixels() && (!self.hp() || !state.visible),
+            Ordering::Release,
+        );
+        self.exchange
+            .store(valid && state.gate.allow_exchange(), Ordering::Release);
+        self.input
+            .store(valid && state.gate.allow_input(), Ordering::Release);
+        self.progress.audible.store(
+            valid && state.visible && state.gate.allow_exchange(),
+            Ordering::Release,
+        );
+    }
+
+    pub fn encrypted(&self) {
+        let mut state = self.inner.lock().unwrap();
+        state.gate.encrypted();
+        self.sync(&state);
+    }
+
+    pub fn close(&self) {
+        let mut state = self.inner.lock().unwrap();
+        state.gate.close();
+        state.active = None;
+        self.progress.generation.store(0, Ordering::Release);
+        self.sync(&state);
+    }
+
+    pub fn activated(&self, stream: StreamConfig) {
+        let mut state = self.inner.lock().unwrap();
+        state.gate.activated(stream.answer.video);
+        state.active = Some(stream);
+        state.permitted = false;
+        self.progress
+            .generation
+            .store(stream.generation, Ordering::Release);
+        self.sync(&state);
+    }
+
+    pub fn sleep(&self, asleep: bool) {
+        let mut state = self.inner.lock().unwrap();
+        if asleep {
+            state.gate.sleep(self.now());
+        } else {
+            state.gate.wake();
+        }
+    }
+    pub fn tick(&self) -> GateAction {
+        let mut state = self.inner.lock().unwrap();
+        let action = state.gate.tick(self.now());
+        self.sync(&state);
+        action
+    }
+
+    pub fn display_info(&self, info: &crate::display::DisplayInfo, rect: (u16, u16)) -> GateAction {
+        let mut state = self.inner.lock().unwrap();
+        let action = state.gate.display_info(
+            info.version,
+            info.flags,
+            info.width,
+            info.height,
+            rect.0,
+            rect.1,
+            self.now(),
+        );
+        match action {
+            GateAction::Hold | GateAction::Reject => {
+                state.held = true;
+                state.permitted = false;
+            }
+            GateAction::Reveal => state.permitted = true,
+            _ => (),
+        }
+        self.sync(&state);
+        action
+    }
+    pub fn begin_resize(&self, request: DisplayRequest, buttons: bool) -> Result<bool, Error> {
+        let mut state = self.inner.lock().unwrap();
+        if state.gate.requested() == Some(request) {
+            return Ok(false);
+        }
+        let accepted = state.gate.begin_resize(request, buttons)?;
+        self.sync(&state);
+        Ok(accepted)
+    }
+    pub fn resize_done(&self, shown: bool) {
+        let mut state = self.inner.lock().unwrap();
+        state.gate.resize_done(shown);
+        self.sync(&state);
+    }
+    pub fn select_rfb(&self) -> bool {
+        let mut state = self.inner.lock().unwrap();
+        if !state.gate.can_fallback_to_standard() {
+            return false;
+        }
+        state.active = None;
+        state.visible = false;
+        state.held = false;
+        self.fallback.store(true, Ordering::Release);
+        self.quiet.store(false, Ordering::Release);
+        self.progress.generation.store(0, Ordering::Release);
+        self.sync(&state);
+        true
+    }
+}
+
+impl Shared {
+    pub(crate) fn signal(&self, signal: Signal) -> Result<(), Error> {
+        if self.advanced.route.is_none() {
+            return Err(Error::Input("此会话未请求虚拟屏。"));
+        }
+        self.queue(Input::Video(signal))
+    }
+}
+
+impl SessionControl {
+    pub fn display_size(&self) -> (u16, u16) {
+        self.shared.dimensions()
+    }
+
+    pub fn can_keep_awake(&self) -> bool {
+        self.shared
+            .advanced
+            .route
+            .as_ref()
+            .is_some_and(|route| route.may_keep_awake())
+    }
+
+    pub fn video_config(&self) -> Option<StreamConfig> {
+        self.shared.advanced.route.as_ref().and_then(Route::active)
+    }
+
+    pub fn before_present(&self, generation: u64) -> bool {
+        let Some(route) = &self.shared.advanced.route else {
+            return false;
+        };
+        let mut state = route.inner.lock().unwrap();
+        let Some(config) = state.active.filter(|c| c.generation == generation) else {
+            return false;
+        };
+        if state.permitted {
+            return true;
+        }
+        let action = state.gate.before_reveal(config.answer.video, route.now());
+        if action == GateAction::Reveal {
+            state.permitted = true;
+            return true;
+        }
+        if action == GateAction::Hold {
+            state.held = true;
+        }
+        route.sync(&state);
+        drop(state);
+        if action != GateAction::None {
+            let _ = self.shared.signal(Signal::Gate(action));
+        }
+        false
+    }
+
+    /// Call only after the target surface accepted the prepared picture.
+    pub fn presented(&self, generation: u64) -> bool {
+        let Some(route) = &self.shared.advanced.route else {
+            return false;
+        };
+        let mut state = route.inner.lock().unwrap();
+        if !state.permitted || !state.active.is_some_and(|c| c.generation == generation) {
+            return false;
+        }
+        route.progress.commits.fetch_add(1, Ordering::Relaxed);
+        if state.visible && state.acknowledged == generation && !state.held {
+            return true;
+        }
+        state.gate.presented();
+        if !state.gate.allow_exchange() {
+            return false;
+        }
+        state.held = false;
+        state.visible = true;
+        state.acknowledged = generation;
+        let Some((w, h)) = state.gate.picture_size() else {
+            return false;
+        };
+        drop(state);
+        self.shared.accept_video_size(w, h);
+        let state = route.inner.lock().unwrap();
+        if !state.permitted || !state.active.is_some_and(|c| c.generation == generation) {
+            return false;
+        }
+        route.sync(&state);
+        drop(state);
+        self.shared.signal(Signal::Presented(generation)).is_ok()
+    }
+
+    pub fn video_visible(&self, visible: bool) -> Result<(), Error> {
+        self.shared.signal(Signal::Visible(visible))
+    }
+    pub fn request_intra(&self) -> Result<(), Error> {
+        self.shared.signal(Signal::NeedKey)
+    }
+    pub fn set_local_cursor(&self, enabled: bool) -> Result<(), Error> {
+        self.shared.signal(Signal::LocalCursor(enabled))
+    }
+    pub fn decoder_failed(&self, generation: u64) -> Result<(), Error> {
+        self.shared.signal(Signal::DecoderError(generation))
+    }
+    pub fn media_backlog(&self, generation: u64, pictures: usize, packets: usize) {
+        if let Some(route) = &self.shared.advanced.route
+            && route.progress.generation.load(Ordering::Acquire) == generation
+        {
+            route
+                .progress
+                .buffered
+                .store(pictures as u64, Ordering::Release);
+            route
+                .progress
+                .backlog
+                .store(packets as u64, Ordering::Release);
+        }
+    }
+    pub fn decoded(&self, generation: u64) {
+        if let Some(route) = &self.shared.advanced.route
+            && route.progress.generation.load(Ordering::Acquire) == generation
+        {
+            route.progress.decoder.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    pub fn resize_virtual(&self, width: u32, height: u32, scale: u8) -> Result<(), Error> {
+        let request = DisplayRequest::new(width, height, scale);
+        request.mode()?;
+        self.shared.signal(Signal::Resize(request))
+    }
+}
+
+pub(crate) fn publish_video(shared: &Shared, stream: StreamConfig) {
+    shared.send_event(Event::Studio(StudioEvent::Video(stream)));
+}

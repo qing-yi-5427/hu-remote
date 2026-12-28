@@ -1,0 +1,301 @@
+//! The RFB writer is the sole control-plane owner. UDP callbacks never take
+//! the writer lock or wait for a decoder. Tick samples their atomic counters.
+use super::{Route, Signal, publish_video};
+use crate::{
+    Error, Event, StudioEvent,
+    hp_control::{
+        Action, Config, Failure, GateAction, HpSession, Input, State, virtual_display_message,
+    },
+    hp_media::MediaWorker,
+    protocol::{self, PointerState},
+    session::Shared,
+    wire::Outbound,
+};
+use std::{
+    net::TcpStream,
+    sync::{Mutex, atomic::Ordering},
+    time::Instant,
+};
+
+type Writer = Mutex<Outbound<TcpStream>>;
+pub(crate) struct Driver<'a> {
+    shared: &'a Shared,
+    writer: &'a Writer,
+    route: &'a Route,
+    hp: Option<HpSession>,
+    media: Option<MediaWorker>,
+    restore_control: bool,
+    last_pictures: u64,
+    last_packets: u64,
+    last_load: Instant,
+}
+
+impl<'a> Driver<'a> {
+    pub fn start(shared: &'a Shared, writer: &'a Writer, route: &'a Route) -> Result<Self, Error> {
+        let mut driver = Self {
+            shared,
+            writer,
+            route,
+            hp: None,
+            media: None,
+            restore_control: route.needs_observe(),
+            last_pictures: 0,
+            last_packets: 0,
+            last_load: Instant::now(),
+        };
+        if let Some(opts) = &route.options {
+            let mut cfg = Config::for_display(opts.codec, route.request, opts.single_stream);
+            cfg.capture_without_cursor = opts.local_cursor;
+            cfg.auto_hevc_fallback = opts.auto_hevc_fallback;
+            cfg.allow_stripe_fallback &= opts.allow_stripe_fallback;
+            driver.hp = Some(HpSession::new(cfg, route.now()));
+            driver.bind()?;
+            driver.feed(Input::Encrypted)?;
+        }
+        Ok(driver)
+    }
+
+    fn bind(&mut self) -> Result<(), Error> {
+        self.media.take();
+        let opts = self.route.options.as_ref().ok_or(Error::Closed)?;
+        let (local, peer) = self.shared.media_addresses()?;
+        self.media = Some(MediaWorker::bind(
+            local,
+            peer,
+            self.route.progress.callback(opts.deliver.clone()),
+        )?);
+        self.feed(Input::MediaReady)
+    }
+
+    fn worker(&self) -> Result<&MediaWorker, Error> {
+        self.media.as_ref().ok_or(Error::Closed)
+    }
+    fn send(&self, data: &[u8]) -> Result<(), Error> {
+        let mut writer = self.writer.lock().unwrap();
+        if writer.tunnel.is_none() {
+            return Err(Error::Protocol("高性能协商需要加密连接。"));
+        }
+        writer.send(data)?;
+        Ok(())
+    }
+    pub fn note_input(&self) {
+        if let Some(media) = &self.media {
+            let _ = media.note_input();
+        }
+    }
+    fn feed(&mut self, input: Input<'_>) -> Result<(), Error> {
+        let Some(hp) = &mut self.hp else {
+            return Ok(());
+        };
+        let actions = hp.handle(input, self.route.now());
+        self.route.quiet.store(hp.quiet(), Ordering::Release);
+        for action in actions {
+            match action {
+                Action::Offer {
+                    generation,
+                    wire,
+                    keys,
+                } => {
+                    self.worker()?.stage(generation, &keys)?;
+                    self.send(&wire)?;
+                }
+                Action::Ports(ports) => self.worker()?.set_ports(ports)?,
+                Action::Activate(stream) => {
+                    self.route.activated(stream);
+                    publish_video(self.shared, stream);
+                    self.worker()?.commit(stream)?;
+                }
+                Action::RequestIntra { generation } => self.worker()?.full_intra(generation)?,
+                Action::Abandon { generation } => {
+                    if let Some(worker) = &self.media {
+                        let _ = worker.abort(generation);
+                    }
+                }
+                Action::SilenceFeedback { generation } => {
+                    if let Some(worker) = &self.media {
+                        let _ = worker.silence_feedback(generation);
+                    }
+                }
+                Action::HoldPicture => self
+                    .shared
+                    .send_event(Event::Studio(StudioEvent::VideoHeld)),
+                Action::Resize { active, presented } => {
+                    if !active {
+                        self.route.resize_done(presented);
+                    }
+                    self.shared
+                        .send_event(Event::Studio(StudioEvent::Resizing(active)));
+                }
+                Action::State(state) => {
+                    self.shared
+                        .send_event(Event::Studio(StudioEvent::VideoState(state)));
+                    if let State::Failed(reason) = state {
+                        self.media.take();
+                        // A standard session remains usable only if the server
+                        // granted a virtual login and never started HP.
+                        if reason == Failure::NoMessage1 && self.route.select_rfb() {
+                            protocol::resume_rfb(self.writer, self.shared)?;
+                        } else {
+                            return Err(Error::Protocol(reason.code()));
+                        }
+                    }
+                }
+                Action::ReopenMedia => self.bind()?,
+            }
+        }
+        Ok(())
+    }
+
+    fn gate(&mut self, action: GateAction, pointer: &mut PointerState) -> Result<(), Error> {
+        match action {
+            GateAction::None => (),
+            GateAction::RemoteEnded => return Err(Error::RemoteEnded),
+            GateAction::Reject => return Err(Error::Protocol("Mac 未确认虚拟显示画面。")),
+            GateAction::Hold => {
+                self.restore_control = true;
+                protocol::Input::ViewOnly(true).send(self.writer, self.shared, pointer)?;
+                self.feed(Input::Hold)?;
+            }
+            GateAction::Restart => self.feed(Input::Restart)?,
+            GateAction::Reveal => {
+                self.feed(Input::Reveal)?;
+                if let Some(stream) = self.route.active() {
+                    self.shared
+                        .send_event(Event::Studio(StudioEvent::VideoReady(stream.generation)));
+                    self.feed(Input::RequestIntra(stream.generation))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn conditions(&mut self) -> Result<(), Error> {
+        self.feed(Input::CanWaitForVirtual(self.route.can_wait()))?;
+        self.feed(Input::GeometryPending(self.route.geometry_pending()))
+    }
+    fn tick(&mut self, pointer: &mut PointerState) -> Result<(), Error> {
+        self.gate(self.route.tick(), pointer)?;
+        if !self.route.hp() {
+            return Ok(());
+        }
+        if self.route.progress.closed.swap(false, Ordering::AcqRel) {
+            self.feed(Input::MediaClosed { recoverable: true })?;
+        }
+        self.conditions()?;
+        let p = &self.route.progress;
+        let id = p.generation.load(Ordering::Acquire);
+        if id != 0 {
+            let pictures = p.pictures.load(Ordering::Acquire);
+            let packets = p.packets.load(Ordering::Acquire);
+            if pictures != self.last_pictures {
+                self.feed(Input::Picture(id))?;
+                self.last_pictures = pictures;
+            }
+            if packets != self.last_packets {
+                self.feed(Input::Video(id))?;
+                self.last_packets = packets;
+            }
+            if p.stalled.swap(false, Ordering::AcqRel) {
+                self.feed(Input::Fault {
+                    generation: id,
+                    reason: Failure::AssemblyGap,
+                })?;
+            }
+            if p.unsupported.swap(false, Ordering::AcqRel) {
+                self.feed(Input::Fault {
+                    generation: id,
+                    reason: Failure::UnsupportedVideo,
+                })?;
+            }
+            if self.last_load.elapsed().as_millis() >= 1000 {
+                let commits = p.commits.load(Ordering::Acquire);
+                let decoder = p.decoder.load(Ordering::Acquire);
+                self.feed(Input::Load {
+                    generation: id,
+                    pictures: p.buffered.load(Ordering::Acquire) as usize,
+                    packets: p.backlog.load(Ordering::Acquire) as usize,
+                    commits,
+                    decoder,
+                    switch_pending: self.route.geometry_pending(),
+                })?;
+                self.last_load = Instant::now();
+            }
+        }
+        self.feed(Input::Tick)
+    }
+
+    pub fn handle(&mut self, signal: Signal, pointer: &mut PointerState) -> Result<(), Error> {
+        match signal {
+            Signal::Negotiation { message1, bytes } => {
+                if !self.route.hp() {
+                    return Ok(());
+                }
+                self.conditions()?;
+                self.feed(if message1 {
+                    Input::Message1(&bytes)
+                } else {
+                    Input::Answer(&bytes)
+                })?;
+            }
+            Signal::Gate(action) => self.gate(action, pointer)?,
+            Signal::Tick => self.tick(pointer)?,
+            Signal::Presented(generation) => {
+                if !self
+                    .route
+                    .active()
+                    .is_some_and(|c| c.generation == generation)
+                {
+                    return Ok(());
+                }
+                self.feed(Input::Presented(generation))?;
+                if self.restore_control && self.route.exchange() {
+                    self.restore_control = false;
+                    if !self.shared.advanced.view_only.load(Ordering::Acquire) {
+                        self.send(&[0x0a, 0, 0, 1])?;
+                        if self.shared.advanced.sync_requested.load(Ordering::Acquire) {
+                            self.send(&[21, 0, 0, 1, 0, 0, 0, 0])?;
+                            self.shared.clipboard_sync.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+            Signal::Resize(request) => {
+                if self
+                    .hp
+                    .as_ref()
+                    .is_some_and(|s| s.state() == State::Streaming && !s.reoffering())
+                    && self.route.begin_resize(request, pointer.buttons_down())?
+                {
+                    self.send(&virtual_display_message(Some(request))?)?;
+                    self.feed(Input::Reoffer)?;
+                } else if !self.route.hp() && self.route.exchange() {
+                    self.send(&virtual_display_message(Some(request))?)?;
+                }
+            }
+            Signal::Visible(visible) => self.feed(Input::Visible(visible))?,
+            Signal::LocalCursor(without) => {
+                self.feed(Input::Cursor {
+                    without,
+                    on_virtual: true,
+                })?;
+                if self
+                    .hp
+                    .as_ref()
+                    .is_some_and(|s| s.state() == State::Streaming && !s.reoffering())
+                {
+                    self.feed(Input::Reoffer)?;
+                }
+            }
+            Signal::NeedKey => {
+                if let Some(config) = self.route.active() {
+                    self.feed(Input::RequestIntra(config.generation))?;
+                }
+            }
+            Signal::DecoderError(generation) => self.feed(Input::Fault {
+                generation,
+                reason: Failure::Decoder,
+            })?,
+        }
+        Ok(())
+    }
+}

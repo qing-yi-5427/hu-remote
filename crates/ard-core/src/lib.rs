@@ -14,6 +14,8 @@ mod protocol;
 mod session;
 #[cfg(test)]
 mod tests;
+mod video;
+pub use video::{MediaDelivery, VideoOptions};
 mod wire;
 
 pub use events::{EventReceiver, RecvError};
