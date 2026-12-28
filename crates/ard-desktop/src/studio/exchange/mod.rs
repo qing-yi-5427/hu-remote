@@ -12,7 +12,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 mod worker;
-pub(crate) use sync::{ImageSync, PASTE_TIMEOUT, PasteGuard, Read};
+pub(crate) use sync::{COPY_DELAY, ImageSync, PASTE_TIMEOUT, PasteGuard, Read};
 
 use crate::{i18n::t, profiles::Profile};
 use ard_core::{SessionControl, StudioEvent};
@@ -344,6 +344,21 @@ impl Exchange {
                 });
             } else {
                 ctx.request_repaint_after(until - now);
+                let delay = self.images.0.borrow_mut().recheck(now, true, |ticket| {
+                    worker::focused(self.hwnd)
+                        && c.accepts_input()
+                        && (ticket.kind == Read::Finder || self.to_windows)
+                        && (ticket.kind != Read::Receive
+                            || raw::seq_num().map_or(0, |n| n.get()) == ticket.sequence)
+                        && if ticket.kind == Read::Image {
+                            c.request_image().is_ok()
+                        } else {
+                            c.request_clipboard().is_ok()
+                        }
+                });
+                if let Some(delay) = delay {
+                    ctx.request_repaint_after(delay);
+                }
             }
         }
 

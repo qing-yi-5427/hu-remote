@@ -45,8 +45,12 @@ impl Read {
     }
 }
 
+const MAX_READS: usize = 48;
+pub(crate) const COPY_DELAY: Duration = Duration::from_millis(160);
+
 #[derive(Clone, Copy)]
 pub(super) struct Ticket {
+    id: u64,
     pub kind: Read,
     pub sequence: u32,
     pub deadline: Instant,
@@ -113,6 +117,8 @@ impl Drop for PasteGuard {
 #[derive(Default)]
 pub(super) struct Flow {
     reads: VecDeque<Ticket>,
+    issued: u64,
+    recheck: Option<Instant>,
     pub reply: Option<(Ticket, Reply)>,
     pub automatic_completed: bool,
     pub publishing: Option<Publish>,
@@ -139,7 +145,10 @@ impl Flow {
                 ticket.stale = true;
             }
         }
+        self.recheck = None;
+        self.issued = self.issued.wrapping_add(1);
         self.reads.push_back(Ticket {
+            id: self.issued,
             kind,
             sequence,
             deadline: now + kind.timeout(),
@@ -202,9 +211,49 @@ impl Flow {
     }
 
     fn next(&mut self, now: Instant) -> Option<Ticket> {
-        self.reads
-            .pop_front()
-            .filter(|t| !t.stale && now < t.deadline)
+        let ticket = self.reads.pop_front()?;
+        if ticket.stale || now >= ticket.deadline {
+            // ARD does not echo our request id. An earlier request may
+            // never have answered, making this response ambiguous. Match
+            // studio-text.js: only a consumed slot may trigger one recheck.
+            if self.recheck.is_none()
+                && let Some(latest) = self.reads.back()
+                && !latest.stale
+                && now + COPY_DELAY < latest.deadline
+            {
+                self.recheck = Some(now + COPY_DELAY);
+            }
+            return None;
+        }
+        self.recheck = None;
+        // Rechecks share an id and deadline but have distinct wire slots.
+        // A later duplicate may never become the next user's response.
+        for other in self.reads.iter_mut().filter(|t| t.id == ticket.id) {
+            other.stale = true;
+        }
+        Some(ticket)
+    }
+
+    pub fn recheck(
+        &mut self,
+        now: Instant,
+        panel: bool,
+        mut request: impl FnMut(Ticket) -> bool,
+    ) -> Option<Duration> {
+        let due = self.recheck?;
+        let latest = *self.reads.back()?;
+        if latest.kind.panel() != panel {
+            return None;
+        }
+        if !latest.stale && now < latest.deadline && now < due {
+            return Some(due - now);
+        }
+        self.recheck = None;
+        if !latest.stale && now < latest.deadline && self.reads.len() < MAX_READS && request(latest)
+        {
+            self.reads.push_back(latest);
+        }
+        None
     }
 
     fn text(&mut self, reply: ClipboardReply, now: Instant) -> Option<ClipboardReply> {
@@ -301,7 +350,7 @@ impl ImageSync {
         !f.applying
             && f.waiting.is_none()
             && f.reply.is_none()
-            && f.reads.len() < 48
+            && f.reads.len() < MAX_READS
             && f.publishing.is_none()
             && f.ready_paste.is_none()
     }
@@ -322,6 +371,23 @@ impl ImageSync {
     }
     pub(crate) fn notice(&self) -> Option<&'static str> {
         self.0.borrow_mut().notice.take()
+    }
+
+    pub(crate) fn reserve_copy(&self) {
+        let mut f = self.0.borrow_mut();
+        f.invalidate(false);
+        f.retire(false);
+        f.automatic_completed = false;
+    }
+
+    pub(crate) fn retry_text(
+        &self,
+        now: Instant,
+        mut request: impl FnMut(Read, u32) -> bool,
+    ) -> Option<Duration> {
+        self.0
+            .borrow_mut()
+            .recheck(now, false, |t| request(t.kind, t.sequence))
     }
 
     pub(crate) fn pause(&self) {
@@ -391,7 +457,7 @@ impl ImageSync {
     }
     pub(super) fn begin_manual(&self, kind: Read, seq: u32, now: Instant) -> bool {
         let mut f = self.0.borrow_mut();
-        if f.reads.len() >= 48 || f.waiting.is_some() {
+        if f.reads.len() >= MAX_READS || f.waiting.is_some() {
             return false;
         }
         f.retire(false);

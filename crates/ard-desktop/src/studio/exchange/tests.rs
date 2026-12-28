@@ -175,6 +175,107 @@ fn active_windows_publication_suspends_polling_and_rejects_echo() {
 }
 
 #[test]
+fn ambiguous_reply_only_rechecks_a_live_read_and_consumes_the_duplicate() {
+    let now = Instant::now();
+    for initial in [Read::Baseline, Read::Automatic, Read::Copy] {
+        for payload in ["text", "image", "too-large"] {
+            let x = ImageSync::default();
+            x.request(initial, 41, now);
+            x.reserve_copy();
+            x.request(Read::Copy, 41, now);
+            x.pause(); // A deliberate text copy can finish after blur.
+            let retry = |at| {
+                let mut sent = 0;
+                let delay = x.retry_text(at, |kind, seq| {
+                    assert_eq!((kind, seq), (Read::Copy, 41));
+                    sent += 1;
+                    true
+                });
+                (delay, sent)
+            };
+            assert_eq!(retry(now), (None, 0));
+            match payload {
+                "text" => assert!(x.text(text("ambiguous")).is_none()),
+                "image" => x.0.borrow_mut().image("image/png", vec![7], Instant::now()),
+                _ => assert!(x.text(ClipboardReply::TooLarge).is_none()),
+            }
+            assert!(x.0.borrow().reply.is_none());
+            let after = Instant::now();
+            let (Some(delay), 0) = retry(after) else {
+                panic!("one recheck must be armed")
+            };
+            assert!(delay <= COPY_DELAY);
+            assert_eq!(retry(after + COPY_DELAY), (None, 1));
+            assert_eq!(retry(after + COPY_DELAY * 2), (None, 0));
+            assert!(
+                matches!(x.text(text("verified")), Some(ClipboardReply::Text(t)) if *t == "verified")
+            );
+            assert!(x.begin_manual(Read::Preview, 41, after));
+            assert!(x.text(text("late duplicate")).is_none());
+            assert!(x.0.borrow().reply.is_none());
+            assert!(x.text(text("preview")).is_none());
+            let (ticket, response) = x.0.borrow_mut().reply.take().unwrap();
+            assert_eq!(ticket.kind, Read::Preview);
+            assert!(matches!(response, Reply::Text(t) if *t == "preview"));
+            assert!(
+                x.0.borrow_mut()
+                    .recheck(after + COPY_DELAY, true, |_| panic!())
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn recheck_does_not_extend_expiry_or_survive_replacement_pause_or_early_success() {
+    let now = Instant::now();
+    for abort in ["expiry", "replacement", "pause", "success", "denied"] {
+        let x = ImageSync::default();
+        x.request(Read::Automatic, 11, now);
+        x.request(Read::Automatic, 11, now);
+        assert!(x.text(text("ambiguous")).is_none());
+        let after = Instant::now() + COPY_DELAY;
+        match abort {
+            "expiry" => {
+                x.retry_text(now + Read::Automatic.timeout(), |_, _| panic!());
+            }
+            "replacement" => x.request(Read::Copy, 11, now),
+            "pause" => x.pause(),
+            "success" => assert!(x.text(text("verified")).is_some()),
+            "denied" => {
+                x.retry_text(after, |_, _| false);
+            }
+            _ => unreachable!(),
+        }
+        assert!(x.retry_text(after, |_, _| panic!()).is_none());
+    }
+}
+
+#[test]
+fn panel_recheck_uses_the_matching_kind_and_does_not_consume_an_unrelated_text() {
+    let now = Instant::now();
+    for kind in [Read::Image, Read::Finder, Read::Receive, Read::Preview] {
+        let x = ImageSync::default();
+        x.request(Read::Automatic, 14, now);
+        assert!(x.begin_manual(kind, 14, now));
+        assert!(x.text(text("ambiguous")).is_none());
+        let due = Instant::now() + COPY_DELAY;
+        assert!(x.retry_text(due, |_, _| panic!()).is_none());
+        let mut sent = Vec::new();
+        x.0.borrow_mut().recheck(due, true, |ticket| {
+            sent.push((ticket.kind, ticket.sequence, ticket.deadline));
+            true
+        });
+        assert_eq!(sent, [(kind, 14, now + kind.timeout())]);
+        x.0.borrow_mut().retire(true);
+        x.request(Read::Copy, 15, now);
+        assert!(x.text(text("panel")).is_none());
+        assert!(x.text(text("late duplicate")).is_none());
+        assert!(matches!(x.text(text("new")), Some(ClipboardReply::Text(t)) if *t == "new"));
+    }
+}
+
+#[test]
 fn reply_backpressure_caps_tombstones_and_reopens_after_a_reply() {
     let x = ImageSync::default();
     for _ in 0..48 {

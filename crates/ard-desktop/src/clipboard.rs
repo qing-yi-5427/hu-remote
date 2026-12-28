@@ -2,7 +2,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::{NonZeroIsize, NonZeroU32};
 use std::time::{Duration, Instant};
 
-use crate::studio::exchange::{ImageSync, Read as ImageRead};
+use crate::studio::exchange::{COPY_DELAY, ImageSync, Read as ImageRead};
 use ard_core::{Error, SessionControl};
 use clipboard_win::{Clipboard as WindowsClipboard, formats::Unicode, raw};
 use eframe::egui;
@@ -473,15 +473,17 @@ impl Clipboard {
     }
 
     fn record_copy(&mut self, ctx: &egui::Context, control: &SessionControl, sequence: Sequence) {
-        let delay = Duration::from_millis(160);
         let now = Instant::now();
         self.note_activity(now);
-        self.state.mac_copy(sequence, now + delay);
+        self.state.mac_copy(sequence, now + COPY_DELAY);
         if let Some(images) = &self.images {
-            images.pause();
+            // The Studio broker keeps a distinct wire slot even when an
+            // older request is abandoned. Copy needn't await its timeout.
+            images.reserve_copy();
+            self.state.requested = None;
         }
         if control.supports_clipboard_requests() {
-            ctx.request_repaint_after(delay);
+            ctx.request_repaint_after(COPY_DELAY);
         } else {
             self.state.deliberate = Some((RequestKind::Copy, now + RETRY_WINDOW));
         }
@@ -762,6 +764,21 @@ impl Clipboard {
         let mut next = self.next_work;
         if let Some(request) = &self.state.requested {
             next = next.min(request.deadline);
+            if let Some(images) = &self.images
+                && !request.stale
+                && self.to_windows
+                && let Some(delay) = images.retry_text(now, |kind, seq| {
+                    seq != 0
+                        && request.sequence == NonZeroU32::new(seq)
+                        && raw::seq_num() == request.sequence
+                        && (self.state.active && foreground(self.owner)
+                            || kind == ImageRead::Copy && self.state.finishing_copy(now))
+                        && control.accepts_input()
+                        && control.request_clipboard().is_ok()
+                })
+            {
+                next = next.min(now + delay);
+            }
         } else if let Some((_, due)) = self.state.deliberate
             && self.images.as_ref().is_none_or(ImageSync::allows_automatic)
         {
