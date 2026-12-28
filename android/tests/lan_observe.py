@@ -56,6 +56,7 @@ BOOLEANS = {
     "encrypted",
     "hardware",
     "lowLatency",
+    "planarHevc",
     "passed",
 }
 NUMBERS = {
@@ -76,6 +77,8 @@ NUMBERS = {
     "audioConcealed",
     "audioErrors",
     "decoderErrors",
+    "decoderFailure",
+    "payloadType",
     "referenceOnly",
     "catchUps",
     "peakPending",
@@ -199,7 +202,7 @@ def prepare_fixture(args):
 
     def serve(client, stats):
         link = None
-        if args.mode == "h264":
+        if args.mode in ("h264", "auto"):
             size = tuple(map(int, args.size.split("x")))
             link = hp_fixture.Link(None)
             server = hp_fixture.HighPerformance(
@@ -415,9 +418,11 @@ def assess(report):
             )
         ):
             return False
-    if report["mode"] in ("h264", "hevc"):
+    if report["mode"] in ("h264", "hevc", "auto"):
+        expected = {"auto": (100, 123), "h264": (123,), "hevc": (100,)}
         return (
-            net["video"] > 0
+            android.get("payloadType") in expected[report["mode"]]
+            and net["video"] > 0
             and net["videoFeedback"] > 0
             and android.get("commits", 0) > 0
         )
@@ -436,7 +441,7 @@ def execute(args, report):
     try:
         with ExitStack() as cleanup:
             forward = cleanup.enter_context(
-                lan_forward.Forward(peer, args.mode in ("h264", "hevc"), server)
+                lan_forward.Forward(peer, args.mode in ("h264", "hevc", "auto"), server)
             )
             report["forward"] = forward.counters
             if server:
@@ -464,7 +469,7 @@ def main():
     parser.add_argument("--port", type=int, default=5900)
     parser.add_argument("--mismatch-pin", action="store_true")
     parser.add_argument(
-        "--mode", required=True, choices=("original", "standard", "h264", "hevc")
+        "--mode", required=True, choices=("original", "standard", "h264", "hevc", "auto")
     )
     parser.add_argument(
         "--size", choices=("1920x1080", "3840x2160"), default="1920x1080"
@@ -480,10 +485,10 @@ def main():
         or args.mismatch_pin
         and not args.fixture
         or args.fixture
-        and args.mode not in ("original", "h264")
+        and args.mode not in ("original", "h264", "auto")
     ):
         parser.error(
-            "use either an original/H.264 fixture or one pinned Mac and its account file"
+            "use either an original/H.264/auto fixture or one pinned Mac and its account file"
         )
     report = {
         "utc": int(time.time()),

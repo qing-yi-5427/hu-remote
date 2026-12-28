@@ -84,6 +84,11 @@ class CodecProbe : Instrumentation() {
                 "tablet4" -> video(3408, 2272, 4)
                 "uhd" -> video(3840, 2160, 1)
                 "uhd4" -> video(3840, 2160, 4)
+                "hevc420" -> video(1920, 1080, 4, hevc = 420)
+                "hardware444" -> video(1920, 1080, 4, hevc = 444)
+                "hardware444-uhd" -> video(3840, 2160, 4, hevc = 444)
+                "hevc444" -> video(1920, 1080, 4, hevc = 444)
+                "hevc-uhd" -> video(3840, 2160, 4, hevc = 444)
                 else -> error("Unsupported mode")
             }
             guard(true)
@@ -143,16 +148,18 @@ class CodecProbe : Instrumentation() {
                 .put("audioErrors", errors.get()).put("dropped", decoder.dropped)
                 .put("audioFailure",decoder.lastCodecFailure).put("audioRestarts",decoder.restarts)
             if (mode == "audio-restart") check(injected && decoder.restarts > 0 && decoder.decoded == 150L)
-            check(decoder.backend == "MediaCodec" && errors.get() == 0 && decoder.decoded >= 120 &&
+            check(decoder.backend == "MediaCodec" && errors.get() == 0 && decoder.decoded == 150L &&
                 decoder.dropped == 0L && decoder.silenceFrames == concealed && count.get().toLong() == decoder.decoded + concealed)
         }
     }
 
-    private fun video(w: Int, h: Int, stripes: Int, p3: Boolean = stripes > 1) {
+    private fun video(w: Int, h: Int, stripes: Int, p3: Boolean = stripes > 1, hevc: Int = 0) {
         stage = "asset"
         val type = if (stripes == 4) "stripes" else if (p3) "p3" else "full"
         val suffix = if (w == 1920) "" else "-$w" + "x$h"
-        val units = targetContext.assets.open("media-$type$suffix.bin").use {
+        val fixture = if (hevc == 0) "media-$type$suffix.bin" else "media-hevc$hevc-${w}x$h.bin"
+        if (hevc != 0) result.put("hevc", hevc)
+        val units = targetContext.assets.open(fixture).use {
             val input = DataInputStream(it.buffered())
             List(60 * stripes) {
                 ByteArray(input.readInt().also { n -> check(n in 1..4_194_304) }).also { input.readFully(it) }
@@ -168,7 +175,13 @@ class CodecProbe : Instrumentation() {
         val commitNs = LongArray(submitNs.size)
         val decoded = AtomicInteger()
         lateinit var decoder: VideoDecoder
+        val compatibility = AtomicInteger()
         val feed = object : VideoFeed {
+            override fun engine(): VideoEngine {
+                if (mode.startsWith("hardware") || hevc == 420) return VideoEngine()
+                return NativeVideo.engine(hevc != 0, w, h, stripes)
+            }
+
             override fun fill(token: Int, input: ByteBuffer): Int {
                 val data = units[(token - 1) % units.size]
                 input.put(data)
@@ -201,11 +214,13 @@ class CodecProbe : Instrumentation() {
             val surface = texture.open(w, h)
             stage = "codec"
             val prior = MediaLifetime.avcEnds.get()
-            decoder = VideoDecoder(w, h, stripes, if (p3) 2 else 0, { message ->
+            val flags = (if (p3) 2 else 0) or (if (hevc == 0) 0 else 16)
+            decoder = VideoDecoder(w, h, stripes, flags, { message ->
                 val values = message.split(' ')
                 when (values[0]) {
                     "1" -> {
                         lowLatency.set(values[2].toInt())
+                        compatibility.set(values.getOrNull(8)?.toInt() ?: 0)
                         hardware.set(values[1].toInt())
                     }
                     "5" -> error.set(values[1].toInt())
@@ -220,6 +235,7 @@ class CodecProbe : Instrumentation() {
                     SystemClock.sleep(2)
                 }
                 result.put("hardware", hardware.get() == 1).put("lowLatency", lowLatency.get() == 1)
+                    .put("planarHevc", compatibility.get() == 1)
                 check(error.get() == 0)
                 stage = "decode"
                 val start = System.nanoTime()
@@ -258,7 +274,8 @@ class CodecProbe : Instrumentation() {
                 check(commits.get() == submitted && error.get() == 0)
                 stage = "markers"
                 texture.consume()
-                val mask = texture.markerMask(w, stripes)
+                val mask = texture.markerMask(w, stripes, hevc == 444)
+                if (hevc == 444) result.put("chroma444",true)
                 result.put("markerMask", mask)
                 check(mask == (1 shl stripes) - 1)
                 stage = "release"

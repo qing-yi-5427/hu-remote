@@ -25,12 +25,18 @@ CLASS = "top.qyvega.hu.media.CodecProbe"
 RUNNER = PACKAGE + "/" + CLASS
 SIZES = {"1080": (1920, 1080, 1), "p3": (1920, 1080, 1), "stripes": (1920, 1080, 4),
          "tablet": (3408, 2272, 1), "tablet4": (3408, 2272, 4),
-         "uhd": (3840, 2160, 1), "uhd4": (3840, 2160, 4)}
+         "uhd": (3840, 2160, 1), "uhd4": (3840, 2160, 4),
+         "hevc420": (1920, 1080, 4), "hevc444": (1920, 1080, 4), "hevc-uhd": (3840, 2160, 4)}
+HEVC = {"hevc420": 420, "hevc444": 444, "hevc-uhd": 444}
 AUDIO = {"audio": 1, "audio-clean": 0, "audio-bursts": 58, "audio-restart": 1}
 CASES = [*AUDIO, *SIZES]
+# Isolate the vendor decoder without allowing known platform limitations to
+# be mistaken for a failure of the application's explicit HEVC path.
+SIZES.update({"hardware444": (1920, 1080, 4), "hardware444-uhd": (3840, 2160, 4)})
+HEVC.update({"hardware444": 444, "hardware444-uhd": 444})
 STAGES = set("start isolation jni select device-active-or-warm audio asset surface codec decode drain markers release done".split())
-BOOL = set("emulator is64Bit jni hardware lowLatency passed".split())
-COUNTERS = set("""api decoded concealed pcmFrames audioErrors audioFailure audioRestarts dropped elapsedMs width height stripes ms submitted commits
+BOOL = set("emulator is64Bit jni hardware lowLatency planarHevc chroma444 passed".split())
+COUNTERS = set("""api hevc decoded concealed pcmFrames audioErrors audioFailure audioRestarts dropped elapsedMs width height stripes ms submitted commits
                   latched commitsHz drained markerMask codecError releaseErrors""".split())
 TIMES = [key + "P" + str(p) + "Ms" for key in ("submitToCommit", "commitGap") for p in (50,95,99)]
 
@@ -129,11 +135,17 @@ def sample(raw, case, emulator):
     check(codes == ["-1"] and row["stage"] == "done" and row.get("jni") is True and
           row.get("emulator") is emulator and "hardware" in row, "incomplete probe")
     if case in AUDIO:
-        check(row.get("decoded", 0) >= 120 and row.get("concealed") == AUDIO[case] and row.get("dropped") == 0 and
+        check(row.get("decoded", 0) == 150 and row.get("concealed") == AUDIO[case] and row.get("dropped") == 0 and
               row.get("audioErrors") == 0 and row.get("pcmFrames") == row["decoded"] + AUDIO[case], "incomplete audio")
         if case == "audio-restart":
             check(row["decoded"] == 150 and row.get("audioRestarts", 0) > 0, "no complete audio recovery")
     else:
+        check(row.get("hevc") == HEVC.get(case), "wrong video stream")
+        if HEVC.get(case) == 444:
+            check(row.get("chroma444") is True, "lost full chroma resolution")
+            check(not row.get("planarHevc") or row["hardware"] is False, "inconsistent HEVC decoder")
+            if case.startswith("hardware"):
+                check(row["hardware"] is True and row.get("planarHevc") is False, "expected hardware HEVC")
         check(tuple(row.get(key) for key in ("width", "height", "stripes")) == SIZES[case],
               "wrong video mode")
         check(row.get("markerMask") == (1 << row["stripes"]) - 1 and row.get("codecError") == 0 and
@@ -216,7 +228,7 @@ def main():
     select = parser.add_mutually_exclusive_group(required=True)
     select.add_argument("--idle-model", help="exact model of the sole authorized, locked and sleeping tablet")
     select.add_argument("--disposable-emulator", help="serial of the dedicated HuNativeQA emulator")
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
+    parser.add_argument("--cases", nargs="+", choices=[*AUDIO, *SIZES], default=CASES)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     if len(set(args.cases)) != len(args.cases):

@@ -85,6 +85,13 @@ class ProbeTests(TestCase):
         row.update({key: 1.0 for key in probe.TIMES})
         valid = response(row)
         self.assertTrue(probe.sample(valid, "uhd4", False)["passed"])
+        i444 = dict(row, hevc=444, planarHevc=True, hardware=False, chroma444=True)
+        self.assertTrue(probe.sample(response(i444), "hevc-uhd", False)["passed"])
+        for case in ("uhd4", "hardware444-uhd"):
+            with self.assertRaises(probe.ProbeError):
+                probe.sample(response(i444), case, False)
+        with self.assertRaises(probe.ProbeError):
+            probe.sample(response(dict(i444, chroma444=False)), "hevc-uhd", False)
         for different in (dict(emulator=True), dict(markerMask=7), dict(submitted=310), dict(commitsHz=61),
                           dict(stripes=1), dict(ms=float("nan")), dict(releaseErrors=1), dict(decoded=300),
                           dict(unknown="private"), dict(commitGapP95Ms=2)):
@@ -100,6 +107,6 @@ class ProbeTests(TestCase):
         self.assertTrue(probe.sample(response(dict(row,audioRestarts=1)), "audio-restart", False)["passed"])
         with self.assertRaises(probe.ProbeError):
             probe.sample(response(row), "audio-restart", False)
-        for different in (dict(concealed=0), dict(pcmFrames=149), dict(dropped=1)):
+        for different in (dict(concealed=0), dict(pcmFrames=149), dict(dropped=1), dict(decoded=149,pcmFrames=150)):
             with self.assertRaises(probe.ProbeError):
                 probe.sample(response({**row, **different}), "audio", False)

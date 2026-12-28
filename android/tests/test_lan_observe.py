@@ -116,7 +116,7 @@ class LanSafety(TestCase):
         stats = {"authenticated": True, "encrypted": True}
         report = {
             "forward": bridge.counters,
-            "android": {"passed": True, "sampleMs": 5100, "commits": 1},
+            "android": {"passed": True, "sampleMs": 5100, "commits": 1, "payloadType": 123},
             "mismatchPin": False,
             "fixtureStats": stats,
             "mode": "h264",
@@ -124,6 +124,12 @@ class LanSafety(TestCase):
             "synthetic": True,
         }
         self.assertTrue(lan_observe.assess(report))
+        self.assertFalse(lan_observe.assess(dict(report, mode="hevc")))
+        self.assertTrue(lan_observe.assess(dict(report, mode="auto")))
+        hevc = dict(report, android={**report["android"], "payloadType": 100})
+        self.assertFalse(lan_observe.assess(hevc))
+        self.assertTrue(lan_observe.assess(dict(hevc, mode="hevc")))
+        self.assertTrue(lan_observe.assess(dict(hevc, mode="auto")))
         for key in ("keys", "pointers", "clipboardToMac", "rejectedFeedback"):
             self.assertFalse(
                 lan_observe.assess(dict(report, fixtureStats={**stats, key: 1}))

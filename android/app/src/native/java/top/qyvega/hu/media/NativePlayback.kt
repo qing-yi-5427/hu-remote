@@ -91,6 +91,7 @@ internal class NativePlayback(
         private fun fetch(token: Int, buffer: ByteBuffer?, completedAudio: Int = 0): Int =
             SessionNative.fill(handle, epoch, id, token, buffer, completedAudio)
         override fun fill(token: Int, input: ByteBuffer) = fetch(token, input)
+        override fun engine() = NativeVideo.engine(flags and 16 != 0, width, height, stripes)
 
         private fun reply(kind: Int, token: Int = 0, a: Int = 0, b: Int = 0) {
             if (!closed && active === this) SessionNative.feedback(handle,epoch,id,kind,token,a,b)
@@ -121,7 +122,8 @@ internal class NativePlayback(
                 1 -> {
                     main {
                         stats.put("hardware", n(1) == 1).put("lowLatency", n(2) == 1)
-                            .put("decoder","MediaCodec").put("rendererConfirmed", true)
+                            .put("decoder", if (n(8) == 1) "FFmpeg · HEVC 4:4:4" else "MediaCodec")
+                            .put("planarHevc", n(8) == 1).put("rendererConfirmed", true)
                             .put("renderer", when {
                                 n(3) == 1 -> "OpenGL ES · TextureView"
                                 n(5) == 1 -> "SurfaceView"
@@ -132,7 +134,7 @@ internal class NativePlayback(
                 }
                 4 -> if (n(1) == lastSerial) reply(4,n(1),n(2))
                 5 -> {
-                    main { decoderErrors++ }
+                    main { decoderErrors++; stats.put("decoderFailure",n(1)) }
                     reply(5,n(1))
                 }
                 6 -> main {

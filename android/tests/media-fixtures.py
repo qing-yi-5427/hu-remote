@@ -65,6 +65,43 @@ def encode(filename, width, raster_height, stripes, *, p3=False, numbered=False)
     print(f"{dest.name}  {count} access units, {dest.stat().st_size} bytes")
 
 
+def hevc(width, height, chroma):
+    """Compare Android's advertised Main profile with Apple's 8-bit I444."""
+    rows = ((height + 63) // 64) * 16
+    fps = 240
+    source = f"testsrc2=size={width}x{rows}:rate={fps}"
+    filters = ",".join(
+        f"drawbox=x=0:y=0:w=72:h=ih:color={color}:t=fill:enable='eq(mod(n,4),{i})'"
+        for i, color in enumerate(["red", "yellow", "green", "blue"])
+    )
+    if chroma == 444:
+        # Adjacent red and blue columns must survive the entire decoder and
+        # compositor. Run the draws after upsampling the synthetic source.
+        bars = ",".join(f"drawbox=x={x}:y=0:w=1:h=ih:color={'red' if x % 2 == 0 else 'blue'}:t=fill"
+                        for x in range(96, 112))
+        filters = f"format=yuv444p,{filters},{bars}"
+    result = subprocess.run([
+        "ffmpeg", "-hide_banner", "-v", "error", "-f", "lavfi", "-i", source,
+        "-vf", filters, "-frames:v", str(fps), "-an", "-c:v", "libx265",
+        "-pix_fmt", f"yuv{chroma}p", "-preset", "ultrafast", "-tune", "zerolatency",
+        "-crf", "23", "-colorspace", "bt709", "-color_primaries", "smpte432",
+        "-color_trc", "iec61966-2-1", "-x265-params",
+        f"log-level=error:aud=1:keyint={fps}:scenecut=0:repeat-headers=1:info=0:pools=4:frame-threads=1",
+        "-f", "hevc", "pipe:1",
+    ], check=True, stdout=subprocess.PIPE)
+    stream = result.stdout
+    offsets = [match.start() for match in re.finditer(rb"\x00\x00(?:\x00)?\x01\x46\x01", stream)]
+    if len(offsets) != fps or offsets[0] != 0:
+        raise RuntimeError("libx265 did not emit one delimiter per access unit")
+    offsets.append(len(stream))
+    dest = OUTPUT / f"media-hevc{chroma}-{width}x{height}.bin"
+    with dest.open("wb") as out:
+        for start, end in zip(offsets, offsets[1:]):
+            out.write(struct.pack(">I", end - start))
+            out.write(stream[start:end])
+    print(f"{dest.name}  {fps} access units, {dest.stat().st_size} bytes")
+
+
 def suite(width, height, *, single_p3=True):
     suffix = "" if (width, height) == (1920, 1080) else f"-{width}x{height}"
     encode(f"media-full{suffix}.bin", width, height, 1)
@@ -81,8 +118,14 @@ def main():
     mode.add_argument("--tablet", action="store_true", help="also generate 2728x1818 and 3408x2272")
     mode.add_argument("--uhd", action="store_true", help="only generate 3840x2160 single and four-stripe media")
     mode.add_argument("--numbered", action="store_true", help="only generate media-numbered.bin")
+    mode.add_argument("--hevc", action="store_true", help="only four-stripe Main and 4:4:4 8-bit HEVC")
     args = parser.parse_args()
     OUTPUT.mkdir(parents=True, exist_ok=True)
+    if args.hevc:
+        for chroma in (420, 444):
+            hevc(1920, 1080, chroma)
+        hevc(3840, 2160, 444)
+        return
     if args.numbered:
         encode("media-numbered.bin", 1920, 1080, 1, numbered=True)
         return

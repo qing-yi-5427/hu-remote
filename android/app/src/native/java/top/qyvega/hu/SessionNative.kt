@@ -18,6 +18,10 @@ internal object SessionNative {
     external fun adaptiveLevel(handle: Long, epoch: Int, generation: Long, original: Long): Int
     external fun feedback(handle: Long, epoch: Int, generation: Long, kind: Int, token: Int, a: Int, b: Int)
     external fun fill(handle: Long, epoch: Int, generation: Long, token: Int, buffer: java.nio.ByteBuffer?, completedAudio: Int): Int
+    external fun hasHevc(): Boolean
+    external fun openHevc(width: Int, height: Int): Boolean
+    external fun decodeHevc(token: Int, input: java.nio.ByteBuffer, size: Int, image: IntArray): Int
+    external fun closeHevc()
     external fun decodeEld(handle: Long, epoch: Int, generation: Long, token: Int, pcm: ByteArray): Int
     external fun resize(handle: Long, epoch: Int, width: Int, height: Int, scale: Int): Boolean
     external fun videoVisible(handle: Long, epoch: Int, visible: Boolean)

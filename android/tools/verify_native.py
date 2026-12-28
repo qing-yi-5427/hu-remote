@@ -1,4 +1,4 @@
-"""Validate the self-contained Android preview and replaceable AAC source package."""
+"""Validate the self-contained Android preview and replaceable FFmpeg source package."""
 
 from argparse import ArgumentParser
 import hashlib
@@ -23,6 +23,7 @@ def verify_sources(path):
             "build_aac.py": Path(aac.__file__),
             "build_native_audio.py": aac.HOST / "build_native_audio.py",
             "decoder.c": aac.HOST / "build_native_audio/decoder.c",
+            "hevc.c": aac.HERE / "hevc.c",
             "AAC-NOTICE.txt": aac.HERE / "AAC-NOTICE.txt",
             aac.ARCHIVE: source,
         }
@@ -96,7 +97,7 @@ def main():
     notices.check_apk(args.apk, data, native=True)
     verify_sources(args.sources)
     verify_preview(args.apk)
-    print("Verified offline notices, AAC sources, DEX, assets, 3 ABIs and 16 KiB alignment.")
+    print("Verified offline notices, FFmpeg sources, DEX, assets, 3 ABIs and 16 KiB alignment.")
 
 
 if __name__ == "__main__":

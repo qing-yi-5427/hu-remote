@@ -1,6 +1,6 @@
 //! AAC-ELD compatibility path for devices without a working platform decoder.
 //! The optional library can be rebuilt and replaced independently of libhurelay.
-//! Nothing from FFmpeg is linked into the session or video pipeline.
+//! The library is never linked into libhurelay.
 
 #[cfg(any(target_os = "android", test))]
 fn pcm16(sample: f32) -> [i8; 2] {
@@ -14,6 +14,7 @@ pub(super) use android::Decoder;
 
 #[cfg(target_os = "android")]
 mod android {
+    use super::super::library::Library;
     use super::super::{jni_result, sink};
     use super::pcm16;
     use ard_core::hp_media::{AUDIO_CHANNELS, AUDIO_SAMPLES, AUDIO_SPECIFIC_CONFIG};
@@ -30,15 +31,6 @@ mod android {
     type Decode = unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut f32, usize) -> i32;
     const SAMPLES: usize = AUDIO_CHANNELS * AUDIO_SAMPLES;
     const HEADER: i32 = 8;
-
-    struct Library(NonNull<c_void>);
-
-    impl Drop for Library {
-        fn drop(&mut self) {
-            // SAFETY: one matching successful dlopen, after the last symbol use.
-            unsafe { libc::dlclose(self.0.as_ptr()) };
-        }
-    }
 
     pub(in super::super) struct Decoder {
         generation: u64,
@@ -58,22 +50,18 @@ mod android {
             // SAFETY: bionic resolves only a fixed soname in the app namespace.
             // Each versioned symbol has the C ABI above and is checked for null.
             unsafe {
-                let library = Library(NonNull::new(libc::dlopen(
-                    c"libhuaac.so".as_ptr(),
-                    libc::RTLD_NOW | libc::RTLD_LOCAL,
-                ))?);
-                let handle = library.0.as_ptr();
-                let open = NonNull::new(libc::dlsym(handle, c"hu_aac_open_v1".as_ptr()))?;
-                let decode = NonNull::new(libc::dlsym(handle, c"hu_aac_decode_v1".as_ptr()))?;
-                let close = NonNull::new(libc::dlsym(handle, c"hu_aac_close_v1".as_ptr()))?;
+                let library = Library::open()?;
+                let open = library.symbol(c"hu_aac_open_v1")?;
+                let decode = library.symbol(c"hu_aac_decode_v1")?;
+                let close = library.symbol(c"hu_aac_close_v1")?;
                 let config = AUDIO_SPECIFIC_CONFIG;
-                let open = std::mem::transmute::<*mut c_void, Open>(open.as_ptr());
+                let open = std::mem::transmute::<*mut c_void, Open>(open);
                 Some(Self {
                     generation,
                     _library: library,
                     instance: NonNull::new(open(config.as_ptr(), config.len()))?,
-                    decode: std::mem::transmute::<*mut c_void, Decode>(decode.as_ptr()),
-                    close: std::mem::transmute::<*mut c_void, Close>(close.as_ptr()),
+                    decode: std::mem::transmute::<*mut c_void, Decode>(decode),
+                    close: std::mem::transmute::<*mut c_void, Close>(close),
                 })
             }
         }

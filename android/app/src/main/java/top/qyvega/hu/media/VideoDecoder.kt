@@ -18,11 +18,19 @@ import java.util.concurrent.atomic.AtomicInteger
 /** Compressed input goes straight from Rust to the codec's direct buffer.
  * Keep the high-rate callbacks typed and off the Activity thread. */
 internal interface VideoFeed {
+    fun engine(): VideoEngine = VideoEngine()
     fun fill(token: Int, input: ByteBuffer): Int
     fun decoded(token: Int, width: Int, height: Int)
     fun committed(serial: Int)
     fun retired(token: Int)
 }
+
+internal interface PlanarDecoder : Closeable {
+    /** Returns the decoded token, zero for a buffered packet or -1 for a stale generation. */
+    fun decode(feed: VideoFeed, token: Int, size: Int, image: IntArray): Int
+}
+
+internal class VideoEngine(val name: String? = null, val planar: PlanarDecoder? = null)
 
 /**
  * A single ordered AVC or HEVC decoder per ARD stream, including striped streams.
@@ -64,6 +72,7 @@ internal class VideoDecoder(
     private val screen = DecoderSurface<Surface>(if (rendered == null) Surface::release else null)
     private var compositor: StripeCompositor? = null
     private var codec: MediaCodec? = null
+    private var planar: PlanarDecoder? = null
     private var rasterWidth = width
     private var rasterHeight = if (stripes == 1) height else ((height + 63) / 64) * 16
     private var paused = false
@@ -92,7 +101,9 @@ internal class VideoDecoder(
         val posted = worker.post {
             if (!screen.take(surface, closed.get())) return@post
             guarded(3) {
-                val p3 = flags and 2 != 0
+                val engine = feed?.engine()
+                planar = engine?.planar
+                val p3 = flags and 2 != 0 || planar != null
                 val wide = flags and 1 != 0
                 // Full pictures keep the decoder's color-tagged Surface
                 // buffers, including Display P3, through the Android
@@ -100,11 +111,19 @@ internal class VideoDecoder(
                 if (stripes > 1) {
                     val renderer = StripeCompositor(width, height, stripes)
                     compositor = renderer
-                    renderer.open(surface, p3, wide, worker) { guarded(4) { capture() } }
+                    renderer.open(surface, p3, wide, worker, planar != null) { guarded(4) { capture() } }
+                }
+                if (planar != null) {
+                    check(stripes == 4 && rendered == null && flags and 16 != 0)
+                    val output = if (compositor?.wideOutput == true) 1 else 0
+                    reply("1 0 0 1 $output 0 1 0 1")
+                    feed()
+                    return@guarded
                 }
                 val mime = if (flags and 16 != 0) MediaFormat.MIMETYPE_VIDEO_HEVC
                     else MediaFormat.MIMETYPE_VIDEO_AVC
-                val decoder = MediaCodec.createDecoderByType(mime)
+                val decoder = engine?.name?.let(MediaCodec::createByCodecName)
+                    ?: MediaCodec.createDecoderByType(mime)
                 codec = decoder
                 val info = decoder.codecInfo
                 val caps = info.getCapabilitiesForType(mime)
@@ -159,7 +178,29 @@ internal class VideoDecoder(
         }
     }
 
+    private fun feedPlanar(decoder: PlanarDecoder) {
+        val renderer = checkNotNull(compositor)
+        val source = checkNotNull(feed)
+        while (units.isNotEmpty() && renderer.canStage && !closed.get()) {
+            val unit = units.removeFirst()
+            val image = renderer.planes
+            val token = decoder.decode(source, unit.token, unit.size, image)
+            if (token < 0) return close()
+            queued.addAndGet(-unit.size)
+            count.decrementAndGet()
+            if (token == 0) continue
+            checkNotNull(awaiting.remove(token))
+            if (omit.remove(token)) {
+                source.retired(token)
+                continue
+            }
+            renderer.stagePlanar(token)
+            source.decoded(token, image[4], image[5])
+        }
+    }
+
     private fun feed() {
+        planar?.let { return feedPlanar(it) }
         val decoder = codec ?: return
         while (inputs.isNotEmpty() && units.isNotEmpty()) {
             val index = inputs.removeFirst()
@@ -237,7 +278,7 @@ internal class VideoDecoder(
         inFlight = output
         codec!!.releaseOutputBuffer(output.index, true)
         // Only this one advertised token may still be waiting for a GL
-        // slot. Let WebView order the capture while the GPU acquires it.
+        // slot. Let the scheduler order the capture while the GPU acquires it.
         reportReady(output.token, output.width, output.height)
     }
 
@@ -304,6 +345,7 @@ internal class VideoDecoder(
             presentSlot(slot.index)
         }
         acknowledge(words[0], arrived, begin)
+        planar?.let(::feedPlanar)
     }
 
     private fun acknowledge(serial: Int, arrived: Long, begin: Long) {
@@ -403,6 +445,7 @@ internal class VideoDecoder(
             guarded(12) {
                 discardOutput(token)
                 renderNext()
+                planar?.let(::feedPlanar)
             }
         }
     }
@@ -429,6 +472,7 @@ internal class VideoDecoder(
                     feed?.retired(output.token) ?: reply("13 ${output.token}")
                 }
                 renderNext()
+                planar?.let(::feedPlanar)
             }
         }
     }
@@ -473,6 +517,8 @@ internal class VideoDecoder(
                 timings?.clear()
                 latest = null
                 inFlight = null
+                MediaLifetime.release { planar?.close() }
+                planar = null
                 MediaLifetime.release { codec?.release() }
                 codec = null
                 MediaLifetime.release { compositor?.close() }

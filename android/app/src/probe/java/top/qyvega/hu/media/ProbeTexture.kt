@@ -71,7 +71,7 @@ internal class ProbeTexture : Closeable {
 
     /** Read just one pixel per band, after the timed sample, from the colored
      * left edge in media-fixtures.py. A complete frame has every bit set. */
-    fun markerMask(width: Int, stripes: Int): Int {
+    fun markerMask(width: Int, stripes: Int, verify444: Boolean): Int {
         val program = GL.glCreateProgram()
         val ok = IntArray(1)
         fun compile(type: Int, source: String) {
@@ -117,7 +117,6 @@ internal class ProbeTexture : Closeable {
         val pixels = ByteBuffer.allocateDirect(16)
         GL.glReadPixels(0, 0, 1, stripes, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, pixels)
         check(GL.glGetError() == GL.GL_NO_ERROR)
-        GL.glDeleteProgram(program)
         var mask = 0
         repeat(stripes) { i ->
             fun ch(n: Int) = pixels.get(i*4+n).toInt() and 255
@@ -131,6 +130,20 @@ internal class ProbeTexture : Closeable {
             }
             if (matches) mask = mask or (1 shl i)
         }
+        if (verify444) {
+            for (x in 102..103) {
+                GL.glUniform2f(GL.glGetUniformLocation(program,"sampleStep"), (x + .5f) / width, 1f / stripes)
+                GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+                GL.glReadPixels(0, 0, 1, stripes, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, pixels)
+                check(GL.glGetError() == GL.GL_NO_ERROR)
+                repeat(stripes) { row ->
+                    val r = pixels.get(4*row).toInt() and 255
+                    val b = pixels.get(4*row+2).toInt() and 255
+                    check(if (x == 102) r > 150 && b < 95 else b > 140 && r < 95)
+                }
+            }
+        }
+        GL.glDeleteProgram(program)
         return mask
     }
 

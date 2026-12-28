@@ -63,6 +63,8 @@ try {
     if ($IncludeProbe) {
         & python -B tests/media-fixtures.py --uhd
         Confirm-BuildStep 'UHD media samples'
+        & python -B tests/media-fixtures.py --hevc
+        Confirm-BuildStep 'HEVC media samples'
     }
     # AGP can clean the previous :app:packageDebug output when switching
     # variant roots. Stage each optional instrument before building the app.

@@ -12,6 +12,7 @@ import top.qyvega.hu.input.InputTarget
 import top.qyvega.hu.input.RemoteInputView
 import top.qyvega.hu.media.DesktopSurface
 import top.qyvega.hu.media.NativePlayback
+import top.qyvega.hu.media.NativeVideo
 import java.io.Closeable
 import java.util.concurrent.Semaphore
 
@@ -168,13 +169,12 @@ internal class Viewer(
             }, { if (current && attempt == epoch) s.audioInterrupted(this) })
         }
         val credentials = s.accountPassword(this)
-        val settings = options.toString()
         val events = Listener(attempt)
         if (profile.auth == "account") status("authenticating")
         else s.event("consent", JSONObject().put("value", "waiting"))
         a.io.execute {
             val result = try {
-                SessionNative.run(handle, attempt, settings, credentials, events)
+                SessionNative.run(handle, attempt, NativeVideo.settings(options), credentials, events)
             } catch (_: Exception) {
                 5
             } finally {
@@ -327,7 +327,10 @@ internal class Viewer(
 
     private fun stopped(result: Int) {
         val since = readyAt
+        val unsupported = result == 7 || (since == 0L && result == 6 &&
+            playback?.stats()?.optInt("decoderErrors", 0)?.let { it > 0 } == true)
         detach()
+        if (unsupported) return s.fail(a.t("本机无法解码此视频格式"))
         if (result == 4) return s.end()
         if (result == 2) s.event("authError", JSONObject())
         if (result == 3) s.event("hostError", JSONObject())

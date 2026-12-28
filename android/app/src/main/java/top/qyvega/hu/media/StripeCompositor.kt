@@ -43,6 +43,9 @@ internal class StripeCompositor(
     private var current = false
     private var source: SurfaceTexture? = null
     private var framebuffer = 0
+    // Texture names + row-length flag in, size and CICP tags out.
+    val planes = IntArray(10)
+    private var planar: PlanarColor? = null
     private var external = 0
     private var capture = 0
     private var compose = 0
@@ -56,7 +59,7 @@ internal class StripeCompositor(
     var wideOutput = false
         private set
 
-    fun open(window: Surface, p3: Boolean, wide: Boolean, handler: Handler, onFrame: () -> Unit) {
+    fun open(window: Surface, p3: Boolean, wide: Boolean, handler: Handler, usePlanes: Boolean = false, onFrame: () -> Unit) {
         val candidate = EGL.eglGetDisplay(EGL.EGL_DEFAULT_DISPLAY)
         check(candidate != EGL.EGL_NO_DISPLAY && EGL.eglInitialize(candidate, null, 0, null, 0))
         display = candidate
@@ -91,10 +94,21 @@ internal class StripeCompositor(
         check(ids[0] >= width && ids[0] >= height / stripes)
         GL.glGenFramebuffers(1, ids, 0)
         framebuffer = ids[0]
-        capture = program(ACQUIRE, if (p3 && !wideOutput) CONVERT_P3 else COPY)
         compose = program(PLACE, PAINT)
-        transform = GL.glGetUniformLocation(capture, "transform")
         crop = GL.glGetUniformLocation(compose, "crop")
+        if (usePlanes) {
+            capture = program(PlanarColor.VERTEX, PlanarColor.FRAGMENT)
+            use(capture)
+            planar = PlanarColor(capture, wideOutput)
+            for (i in 0..2) planes[i] = texture(GL.GL_TEXTURE_2D)
+            planes[3] = if (GL.glGetString(GL.GL_VERSION).startsWith("OpenGL ES 3.") ||
+                "GL_EXT_unpack_subimage" in GL.glGetString(GL.GL_EXTENSIONS).split(' ')) 1 else 0
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, framebuffer)
+            check(GL.glGetError() == GL.GL_NO_ERROR)
+            return
+        }
+        capture = program(ACQUIRE, if (p3 && !wideOutput) CONVERT_P3 else COPY)
+        transform = GL.glGetUniformLocation(capture, "transform")
         external = texture(GL_TEXTURE_EXTERNAL_OES)
         val texture = SurfaceTexture(external)
         source = texture
@@ -131,6 +145,22 @@ internal class StripeCompositor(
             return
         }
         stream.getTransformMatrix(matrix)
+        beginStage(token, w, h, acquired)
+        GL.glBindTexture(GL_TEXTURE_EXTERNAL_OES, external)
+        GL.glUniformMatrix4fv(transform, 1, false, matrix, 0)
+        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    fun stagePlanar(token: Int) {
+        beginStage(token, planes[4], planes[5]) {}
+        // Allocating an RGBA staging target may have rebound unit zero.
+        // U and V remain on units one and two from the native uploader.
+        GL.glBindTexture(GL.GL_TEXTURE_2D, planes[0])
+        checkNotNull(planar).configure(planes)
+        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    private inline fun beginStage(token: Int, w: Int, h: Int, acquired: () -> Unit) {
         val slot = free.pollFirst() ?: Slot(texture(GL.GL_TEXTURE_2D))
         check(pending.put(token, slot) == null)
         acquired()
@@ -144,11 +174,8 @@ internal class StripeCompositor(
         if (programInUse != capture) GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, framebuffer)
         GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, slot.texture, 0)
         if (allocate) check(GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) == GL.GL_FRAMEBUFFER_COMPLETE)
-        GL.glBindTexture(GL_TEXTURE_EXTERNAL_OES, external)
         GL.glViewport(0, 0, w, h)
         use(capture)
-        GL.glUniformMatrix4fv(transform, 1, false, matrix, 0)
-        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
     }
 
     fun present(words: IntArray, visible: Boolean) {

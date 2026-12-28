@@ -148,6 +148,7 @@ if (nativeViewer && !observe) {
         from('build/generated/mediaFixtures') {
             include 'media-full.bin', 'media-p3.bin', 'media-stripes.bin'
             if (probe) {
+                include 'media-hevc420-1920x1080.bin', 'media-hevc444-1920x1080.bin', 'media-hevc444-3840x2160.bin'
                 include 'media-full-3840x2160.bin', 'media-stripes-3840x2160.bin'
                 include 'media-full-3408x2272.bin', 'media-stripes-3408x2272.bin'
             }

@@ -12,6 +12,7 @@ import org.json.JSONObject
 import top.qyvega.hu.input.InputTestActivity
 import top.qyvega.hu.media.DesktopSurface
 import top.qyvega.hu.media.NativePlayback
+import top.qyvega.hu.media.NativeVideo
 import top.qyvega.hu.media.PcmOutput
 import java.io.File
 import java.security.MessageDigest
@@ -39,7 +40,7 @@ class LanObserve : Instrumentation() {
             val mode = checkNotNull(params.getString("mode"))
             val seconds = checkNotNull(params.getString("seconds")).toInt()
             val size = checkNotNull(params.getString("size"))
-            check(mode in setOf("original","standard","h264","hevc") && seconds in 5..45)
+            check(mode in setOf("original","standard","h264","hevc","auto") && seconds in 5..45)
             check(size in setOf("1920x1080","3840x2160"))
             val dir = targetContext.cacheDir.resolve("qa-$nonce")
             check(dir.mkdir())
@@ -68,12 +69,12 @@ class LanObserve : Instrumentation() {
     }
 
     private fun observe(dir: File, login: LanCredentials, mode: String, seconds: Int, size: String) {
-        val hp = mode == "h264" || mode == "hevc"
+        val hp = mode in setOf("h264", "hevc", "auto")
         val options = JSONObject().put("user", login.name).put("auth","account").put("mode",when {
             hp -> "highperf"
             mode == "standard" -> "virtual"
             else -> "share"
-        }).put("codec",if (mode == "hevc") "hevc" else "h264")
+        }).put("codec",if (hp) mode else "h264")
             .put("readOnly",true).put("observing",true).put("reduced",false)
         val (width,height) = size.split('x').map(String::toInt)
         if (mode != "original") options.put("virtualSize",JSONArray().put(width).put(height).put(1))
@@ -92,7 +93,7 @@ class LanObserve : Instrumentation() {
             stage = "login"
             worker = thread(name = "Hu QA observe", isDaemon = true) {
                 val code = runCatching {
-                    SessionNative.run(handle,1,options.toString(),login.secret,profile)
+                    SessionNative.run(handle,1,NativeVideo.settings(options),login.secret,profile)
                 }.getOrDefault(5)
                 profile.ended.set(code)
             }
@@ -119,7 +120,9 @@ class LanObserve : Instrumentation() {
                 check(stats.optBoolean("streaming") && stats.optBoolean("sampleVisible") &&
                     stats.optBoolean("nativeSrtp") && stats.optBoolean("encrypted"))
                 check(stats.optInt("width") == width && stats.optInt("height") == height)
-                check(stats.optString("codec") == mode && stats.optInt("commits",0) > 0)
+                val actual = stats.optString("codec")
+                check(actual in setOf("h264", "hevc") && (mode == "auto" || mode == actual))
+                check(stats.optInt("commits",0) > 0)
                 check(stats.optInt("decoderErrors") == 0 && stats.optInt("videoChanges") == 0)
                 check(stats.optInt("assemblyStalls",-1) == 0 && stats.optInt("rejected",-1) == 0)
             } else {
@@ -217,6 +220,10 @@ class LanObserve : Instrumentation() {
             runOnMainSync { playback?.stats()?.let { data = it } }
             result.put("authMs",authMs).put("firstMs",firstMs).put("displays",displays.get())
                 .put("width",w).put("height",h).put("renders",renders.get())
+            when (data.optString("codec")) {
+                "h264" -> result.put("payloadType",123)
+                "hevc" -> result.put("payloadType",100)
+            }
             for (key in SUMMARY) {
                 val value = data.opt(key)
                 if (value is Number || value is Boolean) result.put(key,value)
@@ -236,7 +243,7 @@ class LanObserve : Instrumentation() {
     }
 
     companion object {
-        private val SUMMARY = """streaming sampleVisible nativeSrtp encrypted width height stripes hardware lowLatency
+        private val SUMMARY = """streaming sampleVisible nativeSrtp encrypted width height stripes hardware lowLatency planarHevc decoderFailure
             commits submitted decoded updates videoChanges audioFrames audioConcealed audioErrors decoderErrors
             referenceOnly catchUps peakPending assemblyStalls rejected beforeKey keyPictures assemblySkipped
             packetToCommitP50Ms packetToCommitP95Ms packetToCommitP99Ms decoderP95Ms surfaceP95Ms""".trimIndent()

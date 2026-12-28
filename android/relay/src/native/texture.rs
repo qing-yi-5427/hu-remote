@@ -58,54 +58,13 @@ impl Tile {
 #[cfg(target_os = "android")]
 mod gl {
     use super::*;
+    use crate::native::gl::*;
     use crate::native::{connection, jni_result};
     use jni::{
         JNIEnv,
         objects::{JIntArray, JObject},
         sys::{jboolean, jint, jlong},
     };
-    use std::ffi::c_void;
-
-    const TEXTURE: u32 = 0x0de1;
-    const ROW_LENGTH: u32 = 0x0cf2;
-    const RGBA: u32 = 0x1908;
-    const U8: u32 = 0x1401;
-    const LINEAR: i32 = 0x2601;
-    const CLAMP: i32 = 0x812f;
-    const MIN_FILTER: u32 = 0x2801;
-    const MAG_FILTER: u32 = 0x2800;
-    const WRAP_S: u32 = 0x2802;
-    const WRAP_T: u32 = 0x2803;
-
-    #[link(name = "GLESv2")]
-    unsafe extern "C" {
-        fn glBindTexture(target: u32, texture: u32);
-        fn glTexParameteri(target: u32, pname: u32, value: i32);
-        fn glPixelStorei(pname: u32, param: i32);
-        fn glTexImage2D(
-            target: u32,
-            level: i32,
-            internal: i32,
-            w: i32,
-            h: i32,
-            border: i32,
-            format: u32,
-            kind: u32,
-            data: *const c_void,
-        );
-        fn glTexSubImage2D(
-            target: u32,
-            level: i32,
-            x: i32,
-            y: i32,
-            w: i32,
-            h: i32,
-            format: u32,
-            kind: u32,
-            data: *const c_void,
-        );
-        fn glGetError() -> u32;
-    }
 
     fn upload(
         frame: &ard_core::Frame,

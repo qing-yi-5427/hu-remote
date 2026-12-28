@@ -4,6 +4,10 @@
 
 mod aac;
 mod burst;
+#[cfg(target_os = "android")]
+mod hevc;
+#[cfg(target_os = "android")]
+mod library;
 pub(super) mod quality;
 
 use super::{connection, jni_result};
@@ -189,6 +193,27 @@ impl Sink {
     }
 }
 
+// NativeVideo.kt supplies checked platform capabilities. Preserve the
+// Android AVC preference except when only HEVC can use a hardware decoder.
+fn select(choice: &str, formats: u8) -> Option<(VideoCodec, bool)> {
+    let requested = match choice {
+        "h264" => Some(VideoCodec::H264),
+        "hevc" => Some(VideoCodec::Hevc),
+        "auto" => None,
+        _ => return None,
+    };
+    let mut available = Vec::new();
+    if formats & 1 != 0 {
+        available.push(VideoCodec::H264);
+    }
+    if formats & 2 != 0 {
+        available.push(VideoCodec::Hevc);
+    }
+    let selected = VideoCodec::choose(&available, requested, formats & 4 != 0)?;
+    let fallback = requested.is_none() && selected == VideoCodec::Hevc && formats & 1 != 0;
+    Some((selected, fallback))
+}
+
 pub(super) struct Setup {
     pub sink: Arc<Sink>,
     rx: Receiver<Work>,
@@ -220,16 +245,12 @@ impl Setup {
         })
     }
 
-    pub(super) fn options(&self, codec: &str) -> Result<VideoOptions, ()> {
+    pub(super) fn options(&self, codec: &str, formats: u8) -> Option<VideoOptions> {
         let output = self.sink.clone();
-        let format = match codec {
-            "hevc" | "auto" => VideoCodec::Hevc,
-            "h264" => VideoCodec::H264,
-            _ => return Err(()),
-        };
+        let (format, fallback) = select(codec, formats)?;
         let mut options = VideoOptions::new(format, Arc::new(move |event| output.receive(event)));
-        options.auto_hevc_fallback = codec == "auto";
-        Ok(options)
+        options.auto_hevc_fallback = fallback;
+        Some(options)
     }
 
     pub(super) fn start(self, control: SessionControl) -> Result<(), ()> {
@@ -1033,6 +1054,21 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_videoVisible(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_respects_platform_availability_and_never_rewrites_an_explicit_choice() {
+        use VideoCodec::{H264, Hevc};
+        assert_eq!(select("auto", 0), None);
+        assert_eq!(select("auto", 1), Some((H264, false)));
+        assert_eq!(select("auto", 2), Some((Hevc, false)));
+        assert_eq!(select("auto", 3), Some((H264, false)));
+        assert_eq!(select("auto", 7), Some((Hevc, true)));
+        assert_eq!(select("h264", 2), None);
+        assert_eq!(select("hevc", 1), None);
+        assert_eq!(select("hevc", 7), Some((Hevc, false)));
+        assert_eq!(select("h264", 7), Some((H264, false)));
+        assert_eq!(select("other", 7), None);
+    }
 
     #[test]
     fn codec_packets_are_typed_bounded_and_single_consumer() {

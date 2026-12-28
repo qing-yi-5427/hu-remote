@@ -1,4 +1,4 @@
-"""Build an independently replaceable Android AAC-ELD decoder from FFmpeg.
+"""Build replaceable Android AAC-ELD and HEVC 4:4:4 decoders from FFmpeg.
 
 No upstream FFmpeg edits. The source archive is shared with the desktop
 adapter and the exact inputs are copied into a source-only companion zip.
@@ -35,11 +35,12 @@ FLAGS = (
     "--disable-autodetect", "--disable-network", "--disable-avformat",
     "--disable-avdevice", "--disable-avfilter", "--disable-swscale",
     "--disable-swresample", "--disable-x86asm", "--disable-debug", "--disable-symver",
-    "--disable-shared", "--enable-static", "--enable-decoder=aac",
+    "--disable-shared", "--enable-static", "--enable-decoder=aac", "--enable-decoder=hevc",
     "--disable-gpl", "--disable-nonfree", "--ar=llvm-ar", "--ranlib=llvm-ranlib",
     "--strip=llvm-strip", "--nm=llvm-nm", "--cc=clang", "--ld=clang",
 )
-EXPORTS = ("hu_aac_open_v1", "hu_aac_decode_v1", "hu_aac_close_v1")
+EXPORTS = ("hu_aac_open_v1", "hu_aac_decode_v1", "hu_aac_close_v1",
+           "hu_hevc_open_v1", "hu_hevc_decode_v1", "hu_hevc_close_v1")
 
 
 def digest(file):
@@ -123,8 +124,9 @@ def library(path, abi, decoder, output, env, bash, jobs):
         raise ValueError("Expected the LGPL 2.1+ configuration")
     run("-c", f"make -r -j{jobs:d} libavcodec/libavcodec.a libavutil/libavutil.a")
     shutil.copyfile(decoder, path / "decoder.c")
+    shutil.copyfile(HERE / "hevc.c", path / "hevc.c")
     subprocess.run([
-        shutil.which("clang",path=env["PATH"]),target,"-shared","-O2","-fPIC","-fvisibility=hidden","-I.","decoder.c",
+        shutil.which("clang",path=env["PATH"]),target,"-shared","-O2","-fPIC","-fvisibility=hidden","-I.","decoder.c","hevc.c",
         "-Wl,--gc-sections,-z,max-page-size=16384,-z,relro,-z,now,--exclude-libs,ALL",
         f"-Wl,-soname,{NAME}","-Wl,--no-undefined","-Wl,--strip-all",
         "libavcodec/libavcodec.a","libavutil/libavutil.a","-lm","-o",NAME,
@@ -142,7 +144,8 @@ def library(path, abi, decoder, output, env, bash, jobs):
 def package(output, source, decoder, path):
     output.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for file, name in ((source, ARCHIVE), (decoder, "decoder.c"), (HERE / "AAC-NOTICE.txt", "AAC-NOTICE.txt"),
+        for file, name in ((source, ARCHIVE), (decoder, "decoder.c"), (HERE / "hevc.c", "hevc.c"),
+                           (HERE / "AAC-NOTICE.txt", "AAC-NOTICE.txt"),
                            (Path(__file__), "build_aac.py"), (HOST / "build_native_audio.py", "build_native_audio.py"),
                            (path / "COPYING.LGPLv2.1", "COPYING.LGPLv2.1"),
                            (path / "LICENSE.md", "LICENSE.md")):

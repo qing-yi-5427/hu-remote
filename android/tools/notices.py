@@ -277,7 +277,7 @@ def aac_pages():
         def text(name):
             return archive.extractfile("ffmpeg-9.0/" + name).read().decode("utf-8")
         return [
-            page("FFmpeg 9.0 · AAC-ELD", read(ANDROID / "tools/AAC-NOTICE.txt"), text("LICENSE.md")),
+            page("FFmpeg 9.0 · AAC-ELD / HEVC 4:4:4", read(ANDROID / "tools/AAC-NOTICE.txt"), text("LICENSE.md")),
             page("GNU LGPL 2.1 · FFmpeg · libhuaac.so", text("COPYING.LGPLv2.1")),
         ]
 

@@ -10,7 +10,7 @@ Bouncy Castle
 ARD · Mirra · protocol sources
 Independent JPEG Group
 OpenScreens · rootshell-vnc
-FFmpeg 9.0 · AAC-ELD
+FFmpeg 9.0 · AAC-ELD / HEVC 4:4:4
 GNU LGPL 2.1 · FFmpeg · libhuaac.so
 Rust · libhurelay.so
 Rust · 01–05
@@ -1198,14 +1198,14 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-FFmpeg 9.0 · AAC-ELD
+FFmpeg 9.0 · AAC-ELD / HEVC 4:4:4
 
 Hu Remote for Android can use FFmpeg 9.0 (https://ffmpeg.org/) to decode
-AAC-ELD when a platform MediaCodec decoder is unavailable. Copyright (c)
-Fabrice Bellard and the FFmpeg contributors.
+AAC-ELD and 8-bit 4:4:4 HEVC when compatible platform decoding is unavailable.
+Copyright (c) Fabrice Bellard and the FFmpeg contributors.
 
-libhuaac.so contains the AAC decoder and a small C adapter. It is separate
-from the app and loaded dynamically. The adapter and FFmpeg use the GNU
+libhuaac.so contains the AAC and HEVC decoders and two C adapters. It is separate
+from the app and loaded dynamically. The adapters and FFmpeg use the GNU
 Lesser General Public License, version 2.1 or later, without warranty.
 See COPYING.LGPLv2.1 and LICENSE.md in the matching FFmpeg source package.
 Neither GPL nor nonfree components are enabled. The upstream FFmpeg source
@@ -1216,9 +1216,10 @@ at https://github.com/qing-yi-5427/hu-remote.
 You may modify and replace this library, including for private use.
 Reverse engineering to debug such modifications is permitted. The app
 does not pin a signature or checksum for this library at runtime. To supply
-a replacement, build a compatible library implementing the three hu_aac_*_v1
-entry points in decoder.c. Install the replacement under the same ABI and
-name before building the application with Gradle. Use a locally signed test
+a replacement, build a compatible library implementing the hu_aac_*_v1 and
+hu_hevc_*_v1 entry points in decoder.c and hevc.c. Install the replacement
+under the same ABI and name before building the application with Gradle.
+Use a locally signed test
 APK on a separate device or emulator. Keep application signing keys private.
 
 To rebuild from the source package, set ANDROID_NDK_HOME to NDK r28 or later

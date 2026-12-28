@@ -4,6 +4,8 @@
 //! redirect input to a subsequent desktop.
 
 mod exchange;
+#[cfg(target_os = "android")]
+mod gl;
 mod input;
 mod media;
 #[cfg(any(test, target_os = "android"))]
@@ -41,6 +43,8 @@ struct Options {
     auth: String,
     mode: String,
     codec: String,
+    #[serde(default)]
+    video_formats: u8,
     reduced: bool,
     read_only: bool,
     observing: bool,
@@ -239,6 +243,7 @@ const HOST: jint = 3;
 const ENDED: jint = 4;
 const REFUSED: jint = 5;
 const LOST: jint = 6;
+const UNSUPPORTED_VIDEO: jint = 7;
 
 fn failure(error: Error) -> jint {
     match error {
@@ -312,7 +317,14 @@ fn pump(
     let playback = (o.mode == "highperf")
         .then(|| media::Setup::new(env, listener))
         .transpose()?;
-    let video = playback.as_ref().map(|p| p.options(&o.codec)).transpose()?;
+    let video = if let Some(setup) = &playback {
+        let Some(options) = setup.options(&o.codec, o.video_formats) else {
+            return Ok(UNSUPPORTED_VIDEO);
+        };
+        Some(options)
+    } else {
+        None
+    };
     let (session, reduced) = match route.connect(&o, password, video) {
         Ok(s) => s,
         Err(e) => return Ok(failure(e)),
@@ -523,6 +535,7 @@ mod tests {
                         auth: "account".into(),
                         mode: "share".into(),
                         codec: "h264".into(),
+                        video_formats: 0,
                         read_only: false,
                         observing: false,
                         reduced: false,
