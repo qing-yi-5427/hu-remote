@@ -703,3 +703,11 @@ python -B -m unittest android.tests.test_process_metrics android.tests.test_nati
 python -B -m unittest android.tests.test_native_guest android.tests.test_tablet
 python -B android/tests/native_guest.py --disposable-emulator emulator-5588 --report android/.qa/guest.json
 ```
+
+### AudioTrack 参数回读与时间差
+
+旧两批音频记录只能确认请求起播时设备接受的采样帧数。新实验继续使用相同的设备缓冲预留和播放策略。只有原生调试包的单带直出、实际 AudioTrack 与有效双时钟同时存在时，才在现有回执时机读取系统配置与播放位置。不记录路由名称、设备标识或音频内容。
+
+* `trackRate`、`trackMode`、`trackCapacityFrames`、`trackBufferFrames` 与 `trackThresholdFrames` 记录播放期间由系统返回的值。模式 0、1、2 分别对应普通、低延迟和省电。配对要求实际采样率、模式、容量和缓冲相同，每轮门限与当轮请求相同，有效读数递增且配置不变。
+* `headDelta` 按 48 kHz 把同一次采样的 AudioTimestamp 投影到播放头位置，再减去读取播放头的本地时刻。正值表示系统时间戳估计该位置比播放头晚呈现。两侧帧号按 32 位展开，过期、逆序与未提交的位置单独统计，重复报告不增加覆盖。只对最近 600 个有效样本计算带符号分位数。该估算不参与独立的 PCM 区间、音画配对或播放控制，不能证明扬声器延迟。
+* `audio_compare.py` 对新采集强制校验回读值和时间进度。离线 46 项相关 Python 测试通过，重算 q33、q34 的 24 个旧窗口，与原 CSV 逐字节一致。设备回读与 Kotlin 测试留到新包验证。

@@ -268,7 +268,16 @@ internal class RemoteAudio(
                 val at = System.nanoTime()
                 timing.audio(head, at, accepted, at, estimate = true)
                 if (runCatching { output.getTimestamp(timestamp) }.getOrDefault(false)) {
-                    timing.audio(timestamp.framePosition, timestamp.nanoTime, accepted, System.nanoTime(), estimate = false)
+                    val now = System.nanoTime()
+                    timing.audio(timestamp.framePosition, timestamp.nanoTime, accepted, now, estimate = false)
+                    timing.track.observe(head, at, timestamp.framePosition, timestamp.nanoTime, accepted, now)
+                }
+                if (notify) {
+                    timing.track.configured(runCatching {
+                        TrackTiming.Settings(output.sampleRate, output.performanceMode, output.bufferCapacityInFrames,
+                            output.bufferSizeInFrames,
+                            if (Build.VERSION.SDK_INT >= 31) output.startThresholdInFrames else null)
+                    }.getOrNull())
                 }
             }
             val deviceFrames = (accepted - head) and 0xffff_ffffL

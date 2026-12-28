@@ -49,9 +49,22 @@ def validate(record):
         and type(refresh) is int and refresh in audio.hp.standard.RATES,
         "invalid trial conditions",
     )
+    # Only the first two archived series predate the readback fields.
+    # Every new capture requests validation, including missing-window runs.
+    require_track = "trackReadback" in record
+    if require_track:
+        schema.check(record["trackReadback"] is True, "invalid readback marker")
+    else:
+        schema.check(not any(
+            field in point
+            for trial in runs for session in trial["report"].get("sessions", [])
+            for point in session["android"].get("windows", [])
+            for field in audio.hp.tablet.TRACK_COUNTS + audio.hp.tablet.TRACK_DELTAS
+        ), "readback marker removed")
     for role, trial in zip(order, runs, strict=True):
         schema.check(role == trial["variant"], "wrong run order")
-        expected = audio.assess(trial["report"], thresholds[role], size, windows, refresh)
+        expected = audio.assess(trial["report"], thresholds[role], size, windows, refresh,
+                                require_track=require_track)
         schema.check(expected == trial["flags"], "changed trial flags")
     pairs = audio.paired(runs)
     schema.check(
@@ -115,6 +128,11 @@ def rows(raw, batch=1):
             output["avSignedP50Ms"] = signed(point, "avSignedP50Ms")
             for key in METRICS:
                 output[key] = schema.metric(point, key)
+            if record.get("trackReadback"):
+                for key in audio.hp.tablet.TRACK_COUNTS:
+                    output[key] = schema.metric(point, key)
+                for key in audio.hp.tablet.TRACK_DELTAS:
+                    output[key] = signed(point, key)
             surface = point.get("surface", {})
             for key in schema.SURFACE:
                 output["surface_" + key] = schema.metric(surface, key)
@@ -130,7 +148,8 @@ def main():
     data = [row for i, path in enumerate(args.reports, 1) for row in rows(path.read_bytes(), i)]
     schema.check(len({row["reportSha256"] for row in data}) == len(args.reports), "duplicate report")
     with args.output.open("x", encoding="utf-8", newline="") as output:
-        writer = csv.DictWriter(output, tuple(data[0]), lineterminator="\n")
+        fields = tuple(dict.fromkeys(key for row in data for key in row))
+        writer = csv.DictWriter(output, fields, lineterminator="\n")
         writer.writeheader()
         writer.writerows(data)
     print(len(data), "windows,", sum(row["comparable"] for row in data), "in comparable pairs")

@@ -10,6 +10,7 @@ internal class OutputTiming(private val deliver: (Int, Int, Long) -> Unit) {
     private val decodedUs = LongArray(starts.size)
     private val acceptedUs = LongArray(starts.size)
     val intervals = AudioIntervals()
+    val track = TrackTiming()
     private var next = 0
     private var lastTimestamp = 0
     private var lastHead = 0
@@ -74,6 +75,7 @@ internal class OutputTiming(private val deliver: (Int, Int, Long) -> Unit) {
     fun reset() {
         if (!enabled) return
         intervals.reset()
+        track.reset()
         tokens.fill(0)
         next = 0
         lastTimestamp = 0
@@ -136,14 +138,99 @@ internal class AudioIntervals {
             stats = Report(count, excluded, queue.copyOf(size), device.copyOf(size), IntArray(size))
         }
         for (i in stats.totalUs.indices) stats.totalUs[i] = stats.queueUs[i] + stats.deviceUs[i]
-        fun percentiles(values: IntArray): IntArray {
-            if (values.isEmpty()) return values
-            values.sort()
-            return intArrayOf(50, 95, 99).also { result ->
-                for (i in result.indices) result[i] = values[(values.size * result[i] - 1) / 100]
-            }
-        }
         return stats.copy(queueUs = percentiles(stats.queueUs), deviceUs = percentiles(stats.deviceUs),
             totalUs = percentiles(stats.totalUs))
+    }
+}
+
+private fun percentiles(values: IntArray): IntArray {
+    if (values.isEmpty()) return values
+    values.sort()
+    return intArrayOf(50, 95, 99).also { result ->
+        for (i in result.indices) result[i] = values[(values.size * result[i] - 1) / 100]
+    }
+}
+
+/**
+ * Debug direct-layer diagnostics only. Project AudioTimestamp to the
+ * position just returned by playbackHeadPosition on the same worker.
+ * Positive means the timestamp places that frame later than the head did.
+ * This is a signed estimate of the disagreement between two Android APIs.
+ * It never substitutes for a timestamp or changes playback.
+ */
+internal class TrackTiming {
+    data class Settings(val rate: Int, val mode: Int, val capacity: Int, val buffer: Int, val threshold: Int?)
+    data class Report(
+        val settings: Settings?, val reads: Int, val changes: Int, val unavailable: Int,
+        val samples: Int, val skipped: Int, val repeated: Int, val deltaUs: IntArray,
+    )
+
+    private val offsets = IntArray(600)
+    private var next = 0
+    private var samples = 0
+    private var skipped = 0
+    private var repeated = 0
+    private var lastFrame = 0L
+    private var lastNs = 0L
+    private var settings: Settings? = null
+    private var reads = 0
+    private var changes = 0
+    private var unavailable = 0
+
+    @Synchronized
+    fun configured(current: Settings?) {
+        if (current == null) {
+            unavailable++
+            return
+        }
+        if (settings != null && settings != current) changes++
+        settings = current
+        reads++
+    }
+
+    @Synchronized
+    fun observe(head: Long, headNs: Long, timestamp: Long, timestampNs: Long, accepted: Long, nowNs: Long) {
+        val headQueue = (accepted - head) and 0xffff_ffffL
+        val timestampQueue = (accepted - timestamp) and 0xffff_ffffL
+        val frame = accepted - timestampQueue
+        if (headNs <= 0 || timestampNs <= 0 || accepted <= 0 ||
+            nowNs - headNs !in 0L..500_000_000L || nowNs - timestampNs !in 0L..500_000_000L ||
+            headQueue > 48_000 || timestampQueue > 48_000 || accepted <= headQueue ||
+            frame <= 0 || frame < lastFrame || timestampNs < lastNs) {
+            skipped++
+            return
+        }
+        if (frame == lastFrame || timestampNs == lastNs) {
+            repeated++
+            return
+        }
+        lastFrame = frame
+        lastNs = timestampNs
+        val elapsed = (timestampQueue - headQueue) * 1_000_000_000L / 48_000L
+        offsets[next] = ((timestampNs - headNs + elapsed) / 1000).toInt()
+        next = (next + 1) % offsets.size
+        samples++
+    }
+
+    @Synchronized
+    fun reset() {
+        settings = null
+        reads = 0
+        changes = 0
+        unavailable = 0
+        lastFrame = 0
+        lastNs = 0
+        samples = 0
+        next = 0
+        skipped = 0
+        repeated = 0
+    }
+
+    fun report(): Report {
+        val snapshot = synchronized(this) {
+            Report(settings, reads, changes, unavailable, samples, skipped, repeated,
+                offsets.copyOf(minOf(samples, offsets.size)))
+        }
+        return snapshot.copy(deltaUs = percentiles(snapshot.deltaUs))
     }
 }

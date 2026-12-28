@@ -7,6 +7,7 @@ The media is synthetic, and the audio is silent. No handset is supported.
 
 import argparse
 import json
+import math
 import re
 from pathlib import Path
 
@@ -47,7 +48,35 @@ def environment(args):
     }
 
 
-def assess(report, requested, size, windows, refresh):
+def track_failures(points, requested):
+    """Independent readback after playback starts. Keep the original clock gates."""
+    problems = set()
+    first = None
+    reads = offsets = 0
+    for point in points:
+        if any(type(point.get(k)) is not int or point[k] < 0 for k in hp.tablet.TRACK_COUNTS):
+            problems.add("track-missing")
+            continue
+        config = tuple(point[k] for k in hp.tablet.TRACK_CONFIG)
+        rate, mode, capacity, buffer = config
+        if first is None:
+            first = config
+        if (config != first or rate != 48000 or mode not in (0, 1, 2)
+                or point["trackThresholdFrames"] != 48 * requested or not 48 * requested <= buffer <= capacity
+                or point["trackChanges"] or point["trackUnavailable"]):
+            problems.add("track-config")
+        if (point["trackReads"] <= reads or point["headDeltaSamples"] <= offsets
+                or point["headDeltaSkipped"]):
+            problems.add("track-clock")
+        reads, offsets = point["trackReads"], point["headDeltaSamples"]
+        values = [point.get(k) for k in hp.tablet.TRACK_DELTAS]
+        if (any(type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 1500 for v in values)
+                or values != sorted(values)):
+            problems.add("track-distribution")
+    return sorted(problems)
+
+
+def assess(report, requested, size, windows, refresh, *, require_track=True):
     flags = hp.assess(report, size, windows, refresh)
     if (report.get("audioStartMs") != requested or report.get("senderReports") is not True
             or report.get("requireOutputTimestamps") is not True):
@@ -57,6 +86,8 @@ def assess(report, requested, size, windows, refresh):
         failures = hp.tablet.audio_start_failures(sample, session["fixture"], requested)
         if session.get("clockFailures") or failures:
             flags.append("clock-output")
+        if require_track:
+            flags.extend(track_failures(sample.get("windows", []), requested))
         for window in sample.get("windows", []):
             if any(not hp.number(window.get(key)) for key in DELAY):
                 flags.append("delay-missing")
@@ -83,6 +114,14 @@ def paired(rows):
             pair["flags"].append("codec-changed")
             del pair["windows"], pair["resources"]
             continue
+        if any(
+            x.get(k) != y.get(k)
+            for x, y in zip(*stages, strict=True)
+            for k in hp.tablet.TRACK_CONFIG
+        ):
+            pair["flags"].append("track-changed")
+            del pair["windows"], pair["resources"]
+            continue
         for result, x, y in zip(pair["windows"], *stages, strict=True):
             result["delay"] = hp.differences(x, y, DELAY)
     return results
@@ -94,6 +133,7 @@ def run(args):
     thresholds = {"A": 100, "B": args.start_ms}
     report = {
         "scope": "emulator-native-audio",
+        "trackReadback": True,
         "environment": baseline,
         "order": order,
         "seed": args.seed,

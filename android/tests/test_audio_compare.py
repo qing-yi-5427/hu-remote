@@ -23,6 +23,10 @@ def trial(ms=100):
         window.update(
             audioStartFrames=ms * 48,
             audioBaseMs=ms,
+            trackRate=48000, trackMode=1, trackCapacityFrames=9600, trackBufferFrames=4800,
+            trackReads=index * 20, trackChanges=0, trackUnavailable=0, trackThresholdFrames=ms * 48,
+            headDeltaSamples=index * 90, headDeltaSkipped=0, headDeltaRepeated=index,
+            headDeltaP50Ms=-2.5, headDeltaP95Ms=4, headDeltaP99Ms=5,
             audioTargetMs=ms,
             audioStartupTrimMs=0,
             audioDroppedSamples=0,
@@ -110,3 +114,26 @@ class MeasuredAudio(TestCase):
             data = json.loads(args.output.read_text())
             self.assertFalse(data["complete"] or data["allPairsComparable"])
             self.assertEqual(len(data["rows"]), 1)
+
+    def test_readback_requires_fresh_real_clock_data_and_stable_reserve(self):
+        for key, wrong, expected in (
+            ("trackThresholdFrames", 1920, "track-config"), ("trackBufferFrames", 4000, "track-config"),
+            ("trackRate", 44100, "track-config"), ("trackMode", 3, "track-config"),
+            ("trackMode", 0, "track-config"), ("trackChanges", 1, "track-config"),
+            ("trackUnavailable", 1, "track-config"), ("trackCapacityFrames", False, "track-missing"),
+            ("headDeltaSamples", 90, "track-clock"), ("headDeltaSkipped", 1, "track-clock"),
+            ("trackReads", 20, "track-clock"), ("headDeltaP95Ms", -3.0, "track-distribution"),
+            ("headDeltaP50Ms", float("nan"), "track-distribution"),
+        ):
+            with self.subTest(field=key, value=wrong):
+                report = trial()
+                last = report["sessions"][0]["android"]["windows"][-1]
+                last[key] = wrong
+                self.assertIn(expected, audio.assess(report, 100, "3840x2160", 2, 120))
+
+    def test_effective_track_mode_can_invalidate_an_otherwise_clean_pair(self):
+        a, b = row("A"), row("B")
+        for window in b["report"]["sessions"][0]["android"]["windows"]:
+            window["trackMode"] = 0
+        self.assertEqual(audio.assess(b["report"], 40, "3840x2160", 2, 120), [])
+        self.assertEqual(audio.paired([a, b]), [{"firstRun": 1, "flags": ["track-changed"]}])

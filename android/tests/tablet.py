@@ -60,6 +60,13 @@ MEDIA = POINT + GAP_DELTAS + [key + "Delta" for key in RELAY] + list(MINIMUM) + 
     avPairs avSignedP50Ms avP50Ms avP95Ms avP99Ms avHeadPairs avHeadSignedP50Ms avHeadP50Ms avHeadP95Ms avHeadP99Ms
     submitToCommitP95Ms peakBatchPackets relayAudioPackets relayVideoPackets rendererSwitches
     invalidWindows maxRejected maxRelayErrors maxAudioErrors finalRelaySample finalRelayAfterMs""".split()
+TRACK_CONFIG = ("trackRate", "trackMode", "trackCapacityFrames", "trackBufferFrames")
+TRACK_COUNTS = TRACK_CONFIG + (
+    "trackReads", "trackChanges", "trackUnavailable", "trackThresholdFrames",
+    "headDeltaSamples", "headDeltaSkipped", "headDeltaRepeated",
+)
+TRACK_DELTAS = ("headDeltaP50Ms", "headDeltaP95Ms", "headDeltaP99Ms")
+MEDIA.extend(TRACK_COUNTS + TRACK_DELTAS)
 TUNNEL_VIDEO = "packets packetsPerSecond durationMs gapsGe25ms gapsGt50ms peakGapUs".split()
 OFFER = "atMs offer requested stripes frames videoPackets audioPackets videoFeedback audioFeedback rejectedFeedback".split()
 FIXTURE = OFFER[3:] + """session sessionElapsedMs offers width height videoBytes acks rateReports pauseMs pauseCount

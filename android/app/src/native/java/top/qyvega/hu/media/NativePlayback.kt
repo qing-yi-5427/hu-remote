@@ -208,6 +208,15 @@ internal class NativePlayback(
             distribution("pcmQueue", intervals.queueUs)
             distribution("pcmDevice", intervals.deviceUs)
             distribution("pcmTotal", intervals.totalUs)
+            val device = timing.track.report()
+            val settings = device.settings
+            stats.put("trackReads", device.reads).put("trackChanges", device.changes)
+                .put("trackUnavailable", device.unavailable).put("trackRate", settings?.rate)
+                .put("trackMode", settings?.mode).put("trackCapacityFrames", settings?.capacity)
+                .put("trackBufferFrames", settings?.buffer).put("trackThresholdFrames", settings?.threshold)
+                .put("headDeltaSamples", device.samples).put("headDeltaSkipped", device.skipped)
+                .put("headDeltaRepeated", device.repeated)
+            distribution("headDelta", device.deltaUs)
             stats.put("renderTimes", values[36]).put("trackTimes", values[37]).put("headTimes", values[38])
             fun series(prefix: String, at: Int) {
                 val samples = values[at]
