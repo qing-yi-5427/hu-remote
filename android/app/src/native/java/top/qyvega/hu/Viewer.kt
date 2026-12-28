@@ -159,7 +159,9 @@ internal class Viewer(
         if (visible) scheduleResize()
     }
 
-    fun mediaSnapshot() = playback?.stats() ?: JSONObject().put("stage","connecting")
+    fun mediaSnapshot() = (playback?.stats() ?: JSONObject().put("stage","connecting")).apply {
+        if (BuildConfig.DEBUG) put("geometryPending",resizing)
+    }
 
     private fun begin() {
         if (!current) return

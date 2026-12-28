@@ -61,6 +61,10 @@ try {
     }
     $gradle = @('--no-daemon', '--console=plain', '-PhuNative=true', ':app:noticeInputs', ':app:assemblePreview')
     if ($Offline) { $gradle += '--offline' }
+    if ($IncludeTests) {
+        & python -B tests/media-fixtures.py --resize
+        Confirm-BuildStep 'HP resize test stream'
+    }
     if ($IncludeProbe -or $IncludeTests) {
         & python -B tests/media-fixtures.py --tablet
         Confirm-BuildStep 'Local media samples'

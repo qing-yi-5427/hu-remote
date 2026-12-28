@@ -164,7 +164,7 @@ object HpLoopback {
         }
     }
 
-    private fun lifetime() = with(MediaLifetime) {
+    internal fun lifetime() = with(MediaLifetime) {
         mapOf("avcStarts" to avcStarts.get(), "avcEnds" to avcEnds.get(),
             "audioStarts" to audioStarts.get(), "audioEnds" to audioEnds.get(),
             "finalUnderruns" to finalUnderruns.get(), "releaseErrors" to releaseErrors.get(),
@@ -174,7 +174,7 @@ object HpLoopback {
 
     // Run off the UI thread after teardown. Never export thread names, file
     // paths, socket addresses or a process-wide error from a previous cycle.
-    private fun audit(before: Map<String, Int>, link: Link): JSONObject {
+    internal fun audit(before: Map<String, Int>, link: Link): JSONObject {
         val tasks = File("/proc/self/task").listFiles()
         val media = setOf("Hu AVC", "Hu Video", "Hu AAC", "Hu audio", "hu-relay", "hu-udp", "hu-present", "hu-media", "hu-hevc")
         val names = tasks?.mapNotNull { runCatching { it.resolve("comm").readText().trim() }.getOrNull() }
@@ -408,7 +408,7 @@ object HpLoopback {
     // Arrival means a complete TCP datagram read, before forwarding to UDP.
     // Only intervals with both endpoints inside the window count. The whole
     // cycle includes intentional silence and reoffers from its first packet.
-    private data class VideoGaps(
+    internal data class VideoGaps(
         var startNs: Long = 0L, var previousNs: Long = 0L, var packets: Int = 0,
         var peakNs: Long = 0L, var gapsGe25ms: Int = 0, var gapsGt50ms: Int = 0
     ) {
@@ -435,7 +435,7 @@ object HpLoopback {
         }
     }
 
-    private class Link : Closeable {
+    internal class Link : Closeable {
         val workers = AtomicInteger()
         private val local = InetAddress.getByName("127.0.0.1")
         private val socket = Socket()
@@ -462,8 +462,9 @@ object HpLoopback {
 
         @Synchronized fun videoSummary() = video.report(System.nanoTime())
 
-        fun connect() {
-            socket.connect(InetSocketAddress(local, 15911), 4000)
+        fun connect(port: Int = 15911) {
+            require(port == 15911 || port == 15935)
+            socket.connect(InetSocketAddress(local, port), 4000)
             socket.soTimeout = 8000
             socket.tcpNoDelay = true
             stream = DataInputStream(socket.getInputStream().buffered(65536))

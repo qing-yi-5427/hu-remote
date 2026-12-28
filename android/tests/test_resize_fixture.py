@@ -6,8 +6,9 @@ import unittest
 from unittest.mock import patch
 
 if __package__:
-    from . import resize_fixture as resize
+    from . import native_resize, resize_fixture as resize
 else:
+    import native_resize
     import resize_fixture as resize
 
 
@@ -84,6 +85,9 @@ class ResizeFixtureTest(unittest.TestCase):
     def test_pending_keyboard_unchanged_answer_and_retry(self):
         row = self.proceed(self.first())
         self.assertEqual(resize.failures(row), [])
+        self.assertEqual(native_resize.failures(row), [])
+        self.assertIn("coordinates", native_resize.failures(dict(row, centerClick=False)))
+        self.assertIn("scenario", native_resize.failures(dict(row, requireClick=False)))
         self.assertTrue(row["centerClick"])
         self.assertEqual(row["heldMs"], 800)
         self.assertNotIn("private", str(resize.result(dict(row, note="private"))))

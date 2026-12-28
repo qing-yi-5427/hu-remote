@@ -1,0 +1,133 @@
+"""Verify window-following HP resize and input on a disposable offline AVD.
+
+Use media-fixtures.py and media-fixtures.py --resize first. The QA app
+connects only to the two device loopback ports mapped for this interaction.
+"""
+
+import argparse
+import json
+import select
+import socket
+import threading
+from contextlib import ExitStack, contextmanager, suppress
+from pathlib import Path
+
+if __package__:
+    from . import hp_fixture as hp, resize_fixture as resize, tablet
+else:
+    import hp_fixture as hp
+    import resize_fixture as resize
+    import tablet
+
+TEST = "top.qyvega.hu.NativeResizeAndroidTest"
+
+
+def failures(row):
+    issues = resize.failures(row)
+    if row.get("requireDrag") is not True or row.get("requireClick") is not True:
+        issues.append("scenario")
+    if row.get("centerClick") is not True:
+        issues.append("coordinates")
+    return issues
+
+
+@contextmanager
+def fixture(device, report=None):
+    if not device.native:
+        raise ValueError("This diagnostic needs the native QA build")
+    media = resize.streams()
+    key = hp.rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    stopped = threading.Event()
+    lock = threading.Lock()
+    active, errors = [], []
+    peer = None
+    with ExitStack() as stack:
+        def listen(port):
+            listener = stack.enter_context(hp.listen(0))
+            listener.settimeout(0.25)
+            device.map(stack, port, listener.getsockname()[1])
+            return listener
+
+        screen, tunnel = listen(15934), listen(15935)
+
+        @contextmanager
+        def take(listener):
+            while not stopped.is_set():
+                try:
+                    sock = listener.accept()[0]
+                    break
+                except TimeoutError:
+                    continue
+            else:
+                raise EOFError
+            with sock:
+                with lock:
+                    if stopped.is_set():
+                        raise EOFError
+                    active.append(sock)
+                try:
+                    sock.settimeout(12)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    yield sock
+                finally:
+                    with lock:
+                        active.remove(sock)
+
+        def serve():
+            nonlocal peer
+            try:
+                with take(tunnel) as proxy:
+                    link = hp.Link(proxy)
+                    try:
+                        with take(screen) as client:
+                            peer = resize.ResizePeer(client, key, lambda: None, link, media,
+                                                     require_drag=True, require_click=True)
+                            peer.run()
+                    finally:
+                        link.close()
+            except (OSError, EOFError, hp.ProtocolError, ValueError):
+                errors.append("transport")
+
+        worker = threading.Thread(target=serve, daemon=True, name="hu-resize")
+        worker.start()
+        complete = False
+        try:
+            yield
+            complete = True
+        finally:
+            stopped.set()
+            worker.join(0.35)
+            with lock:
+                for connection in active:
+                    with suppress(OSError):
+                        connection.shutdown(socket.SHUT_RDWR)
+            worker.join(6)
+            if worker.is_alive() or active or select.select([screen, tunnel], [], [], 0)[0]:
+                errors.append("unexpected-connection")
+            row = resize.result(peer.stats) if peer else {}
+            errors.extend(failures(row))
+            if report:
+                data = dict(complete=complete, emulator=True, passed=complete and not errors,
+                            sample=row, failures=errors)
+                with report.open("x", encoding="utf-8") as out:
+                    json.dump(data, out, indent=2)
+                    out.write("\n")
+            if complete and errors:
+                raise RuntimeError("Resize verification failed " + ", ".join(errors))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--disposable-emulator", required=True)
+    parser.add_argument("--report", type=Path, required=True)
+    args = parser.parse_args()
+    if args.report.exists():
+        raise FileExistsError("An unused report path is required")
+    args.report.parent.mkdir(exist_ok=True, parents=True)
+    device = tablet.Tablet(args.disposable_emulator, native=True)
+    with fixture(device, args.report):
+        device.test(["-e", "huResizeFixture", "true", "-e", "class", TEST], 1, timeout=80)
+
+
+if __name__ == "__main__":
+    main()
