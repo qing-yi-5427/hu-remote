@@ -176,7 +176,7 @@ impl SessionControl {
             x,
             y,
             buttons,
-            geometry: self.shared.input_geometry.load(Ordering::Acquire),
+            geometry: Some(self.shared.input_geometry.load(Ordering::Acquire)),
         })
     }
 
@@ -466,7 +466,7 @@ const INPUT_LIMIT: usize = 512;
 #[derive(Default)]
 struct PendingInputs {
     queue: VecDeque<QueuedInput>,
-    last_pointer: Option<(u32, u8)>,
+    last_pointer: Option<(Option<u32>, u8)>,
     video_tick: Option<Instant>,
 }
 
@@ -811,7 +811,7 @@ impl Shared {
     pub(crate) fn queue(&self, input: Input) -> Result<(), Error> {
         self.enqueue(input, false)
     }
-    fn enqueue(&self, input: Input, automatic: bool) -> Result<(), Error> {
+    fn enqueue(&self, mut input: Input, automatic: bool) -> Result<(), Error> {
         let mut pending = self.pending.lock().unwrap();
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::Closed);
@@ -835,6 +835,17 @@ impl Shared {
             | Input::ClipboardSync { .. }
             | Input::CancelTransfer(_) => (),
             _ => self.advanced.writable()?,
+        }
+        // A same-size re-offer can finish between enqueue and dispatch.
+        // The writer checks the live gate too, but it cannot reconstruct
+        // the input state at admission. Keep button edges for the all-up
+        // barrier. Scroll and pinch have no valid coordinates to send.
+        if self.advanced.route.as_ref().is_some_and(|r| !r.input()) {
+            match &mut input {
+                Input::Pointer { geometry, .. } => *geometry = None,
+                Input::Scroll { .. } | Input::Wheel { .. } | Input::Magnify { .. } => return Ok(()),
+                _ => (),
+            }
         }
         let motion = if let Input::Pointer {
             buttons, geometry, ..
@@ -1385,8 +1396,11 @@ fn open_session(
                     input => {
                         if matches!(
                             input,
-                            Input::Pointer { buttons: 1.., .. }
-                                | Input::Key { pressed: true, .. }
+                            Input::Pointer {
+                                buttons: 1..,
+                                geometry: Some(_),
+                                ..
+                            } | Input::Key { pressed: true, .. }
                                 | Input::Wheel { .. }
                                 | Input::Scroll { .. }
                         ) && let Some(driver) = &driver
@@ -1416,6 +1430,7 @@ fn open_session(
 #[cfg(test)]
 mod tests {
     mod displays;
+    mod resize;
 
     use super::*;
     use crate::wire::Tunnel;
@@ -1628,7 +1643,7 @@ mod tests {
                 x: 1,
                 y: 0,
                 buttons: 1,
-                geometry: shared.geometry().2,
+                geometry: Some(shared.geometry().2),
             },
             Input::Key {
                 keysym: 97,
@@ -2852,7 +2867,7 @@ mod tests {
             x,
             y: 0,
             buttons,
-            geometry: rfb.shared.geometry().2,
+            geometry: Some(rfb.shared.geometry().2),
         };
         rfb.shared.queue(pointer(1, 1)).unwrap();
         rfb.shared.queue(pointer(2, 1)).unwrap();
@@ -2900,7 +2915,7 @@ mod tests {
                     x: 0,
                     y: 0,
                     buttons,
-                    geometry,
+                    geometry: Some(geometry),
                 })
                 .unwrap();
             if buttons == 1 {

@@ -583,8 +583,25 @@ impl SessionControl {
             route.progress.decoder.fetch_add(1, Ordering::Relaxed);
         }
     }
+    /// On a confirmed HP route, the writer's latest request (even in flight).
+    /// Queue admission is not an acknowledgement. A rejected or unchanged
+    /// first resize can restore the previous request when Resizing(false)
+    /// arrives. Never infer input or presentation permission from this value.
+    pub fn hp_requested_display(&self) -> Option<DisplayRequest> {
+        let route = self.shared.advanced.route.as_ref()?;
+        let state = route.inner.lock().unwrap();
+        if !route.hp() || !state.gate.allow_exchange() {
+            return None;
+        }
+        state.gate.requested()
+    }
+
     pub fn resize_virtual(&self, width: u32, height: u32, scale: u8) -> Result<(), Error> {
-        let request = DisplayRequest::new(width, height, scale);
+        self.resize_display(DisplayRequest::new(width, height, scale))
+    }
+
+    /// Enqueue the mode without discarding the caller's DPI comparison hints.
+    pub fn resize_display(&self, request: DisplayRequest) -> Result<(), Error> {
         request.mode()?;
         self.shared.signal(Signal::Resize(request))
     }

@@ -74,3 +74,39 @@ const reference = lines.join('\n')+'\n';
 if (process.argv.includes('--write')) writeFileSync(target,reference);
 else assert.equal(readFileSync(target,'utf8').replaceAll('\r\n','\n'),reference);
 console.log(lines.length+' v0.3.5 display, encoding, trackpad and wheel reference vectors');
+
+// Verify the original pending-resize path with real ARD and RFB writers.
+// Any of the seven chords may be held, then changed without releasing all
+// buttons. Only F8 and a fresh click after all-up may reach the Mac.
+Object.assign(rfb, {
+    _mirraWindowsViewer: true, _ardEncryptionEnabled: true, _ardRequireVirtual: true,
+    _ardVirtualMediaPending: false, _ardHpSkipHeldClick: false,
+});
+const samples = [];
+for (const fresh of [1, 2, 4]) {
+    let expected;
+    for (let first = 1; first <= 7; ++first) {
+        for (let added = 1; added <= 7; ++added) {
+            rfb._ardHpPendingResize = {};
+            rfb._sendMouse(2, 3, first);
+            rfb._handleWheel({clientX:2, clientY:3, deltaX:0, deltaY:1, deltaMode:0,
+                stopPropagation(){}, preventDefault(){}});
+            rfb.sendKey(0xffc5, 'F8', true);
+            rfb.sendKey(0xffc5, 'F8', false);
+            rfb._ardHpPendingResize = null;
+            for (const mask of [first, first | added, added, 0, fresh, 0]) {
+                rfb._sendMouse(2, 3, mask);
+            }
+            const bytes = sent();
+            assert.equal(bytes.length, 2 * (2 * 8 + 2 * 6));
+            expected ??= bytes;
+            assert.equal(bytes, expected);
+        }
+    }
+    samples.push(fresh + ' ' + expected);
+}
+const resizeTarget = fileURLToPath(new URL('../../crates/ard-core/src/session/tests/resize-wire.txt', import.meta.url));
+const resizeData = samples.join('\n') + '\n';
+if (process.argv.includes('--write-resize')) writeFileSync(resizeTarget, resizeData);
+else assert.equal(readFileSync(resizeTarget, 'utf8').replaceAll('\r\n', '\n'), resizeData);
+console.log('147 v0.3.5 pending-resize mouse combinations, F8 and wheel');

@@ -199,7 +199,9 @@ pub(crate) enum Input {
         x: u16,
         y: u16,
         buttons: u8,
-        geometry: u32,
+        // None means the pointer was sampled while the new picture was
+        // unconfirmed. Preserve its edges in order, never replay its position.
+        geometry: Option<u32>,
     },
     Key {
         keysym: u32,
@@ -234,6 +236,7 @@ pub(crate) struct PointerState {
     position: (u16, u16),
     buttons: u8,
     released_on_resize: u8,
+    skip_held_click: bool,
     magnify: Option<(u16, u16)>,
     pressed: Vec<u32>,
     /// None is the combined view requested in the initial session setup.
@@ -255,19 +258,27 @@ impl Input {
     ) -> Result<(), Error> {
         let (width, height, viewport) = shared.geometry();
         if let Some(route) = &shared.advanced.route {
-            if !route.input()
+            let locked = !route.input();
+            // ard-patch.js _sendMouse consumes the entire chord through the
+            // first all-up event. Filtering individual buttons can turn an
+            // added right button into a click on the replacement desktop.
+            if let Self::Pointer {
+                buttons, geometry, ..
+            } = self
+                && (locked || geometry.is_none() || state.skip_held_click)
+            {
+                state.skip_held_click = buttons != 0;
+                if buttons == 0 {
+                    state.released_on_resize = 0;
+                }
+                return Ok(());
+            }
+            if locked
                 && matches!(
                     self,
-                    Self::Pointer { .. }
-                        | Self::Wheel { .. }
-                        | Self::Scroll { .. }
-                        | Self::Magnify { .. }
+                    Self::Wheel { .. } | Self::Scroll { .. } | Self::Magnify { .. }
                 )
             {
-                if let Self::Pointer { buttons, .. } = self {
-                    state.released_on_resize =
-                        (buttons & !6) | ((buttons & 2) << 1) | ((buttons & 4) >> 1);
-                }
                 return Ok(());
             }
             if !route.exchange()
@@ -392,7 +403,7 @@ impl Input {
                 } else {
                     mask
                 };
-                if geometry != viewport || width == 0 || height == 0 {
+                if geometry != Some(viewport) || width == 0 || height == 0 {
                     state.released_on_resize = mask;
                     return Ok(());
                 }
