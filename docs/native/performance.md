@@ -278,3 +278,17 @@ python -B qa/native/lan_compare.py --output .work/lan-hevc --report-only
 程序在每次首次提交后等待 8 秒，通过已固定公钥的 SSH 通道采集 51 个 CoreGraphics 读数。Mac 侧需要已有的 Python 3，探测只经标准输入传送，显示器编号在每次采集内重新分配。刷新率未知、没有活动 4K 显示器、采样越过呈现窗口、显示模式变化及资源计数缺失都会标记为待查。即使读数稳定，这段观测也不能证明某个物理显示器就是远程视频源。
 
 每次单列所有成功提交、前后条带标识有变化的提交、启动至首次提交、变化间隔超过 50 ms 的次数。资源统计只使用首个提交后 3 秒至末次提交前 1 秒之间的完整采样区间。同时记录主机和后台负载。真实桌面内容与 Wi-Fi 状态不可重复，不能据此反推丢帧或点击至可见的延迟。原生路径额外检查解码器、条带、音频连续性与保活状态，旧版缺少对应的会话内计数。
+
+### 4K 独立采样复现
+
+`qa/native/high_rate.py` 固定 8 组各 4 轮，每轮 12 秒，按参考、原生、原生、参考的顺序逐次运行。AVC 为 60、90、120、144 Hz，HEVC 4:4:4 P3 为 60 和 120 Hz。以上视频带发送者报告。另两组分别在 AVC 60 和 120 Hz 发送 64 次合成点击。合计 37,152 个源帧和 512 次点击。参考程序使用正式版对应源码及相同的 DXGI 提交计时补丁。
+
+```powershell
+python -B qa/native/test_high_rate.py
+python -B qa/native/high_rate.py --capture --reference .work/reference/hu-remote.exe --native target/release/hu-remote.exe --root .work --first 96 --output .work/rates.json
+python -B qa/native/high_rate.py --root .work --first 96 --output .work/rates-rechecked.json
+```
+
+第一条采集命令需要准备好两份带埋点的程序及各自的解码库，并使用尚未占用的连续 32 个目录编号。第二条汇总命令只读本地原始采集。两条命令都拒绝覆盖已有报告。每个采集进程清除会改变媒体行为的 QA 环境参数。发送程序记录末包调用前后两端时间，进程树和显卡资源在独立进程采样。
+
+校验同时检查整组的版本与媒体路径、发送节奏配置、时间区间的先后、回执和相同条件下的窗口设置。不同样本的 P50、P95、P99 单独报告。校验失败组在汇总里保留每轮数据，不计算资源均值。即便结构检查全部通过，仍要逐轮复核发送抖动、背景负载和尾延迟。以上脚本不会验证实体面板刷新率或端到端光学时延。
