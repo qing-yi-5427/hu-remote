@@ -494,7 +494,15 @@ fn pump(
                 notify(env, listener, 16, stage, None, None)?;
             }
             Event::Studio(StudioEvent::Resizing(resizing)) => {
-                notify(env, listener, 15, resizing.into(), None, None)?
+                // Bit zero is the geometry hold. The high byte is the level
+                // actually accepted by the writer, not the enqueue result.
+                let level = conn
+                    .media
+                    .as_ref()
+                    .filter(|_| resizing)
+                    .map_or(0, |sink| sink.resize_started(&conn.control));
+                let state = i64::from(resizing) | (i64::from(level) << 8);
+                notify(env, listener, 15, state, None, None)?
             }
 
             Event::FrameReady => {

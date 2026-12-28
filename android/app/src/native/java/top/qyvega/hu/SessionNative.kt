@@ -28,6 +28,7 @@ internal object SessionNative {
     external fun resolveHevc(image: IntArray?)
     external fun closeHevc()
     external fun decodeEld(handle: Long, epoch: Int, generation: Long, token: Int, pcm: ByteArray): Int
+    external fun hpRequestedDisplay(handle: Long, epoch: Int): Long
     external fun resize(handle: Long, epoch: Int, width: Int, height: Int, scale: Int): Boolean
     external fun videoVisible(handle: Long, epoch: Int, visible: Boolean)
     external fun refresh(handle: Long, epoch: Int): Boolean

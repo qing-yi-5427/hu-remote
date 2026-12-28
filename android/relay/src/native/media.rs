@@ -184,6 +184,14 @@ impl Sink {
         self.post(generation, Work::Retry)
     }
 
+    pub(super) fn resize_started(&self, control: &SessionControl) -> u8 {
+        let requested = control.hp_requested_display();
+        self.quality
+            .lock()
+            .unwrap()
+            .resize_started(requested, Instant::now())
+    }
+
     pub(super) fn note_input(&self) {
         if !self.input.swap(true, Ordering::AcqRel) {
             self.post(0, Work::Input)
@@ -1041,11 +1049,7 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_adaptiveLevel(
             base,
             (video.width, video.height),
             Instant::now(),
-            |request| {
-                c.control
-                    .resize_virtual(request.width, request.height, request.scale)
-                    .is_ok()
-            },
+            |request| c.control.resize_display(request).is_ok(),
         );
         Ok(level.into())
     })

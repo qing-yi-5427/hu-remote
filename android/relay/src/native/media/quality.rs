@@ -29,6 +29,7 @@ pub(super) struct Adaptive {
     interval: Option<Sample>,
     sampled: Option<Instant>,
     changed: Option<Instant>,
+    proposed: Option<(DisplayRequest, u8)>,
     level: u8,
     bad: u8,
     good: u8,
@@ -57,6 +58,7 @@ impl Adaptive {
         self.good = 0;
         self.bad = 0;
         self.interval = None;
+        self.proposed = None;
     }
 
     pub(super) fn record(
@@ -167,11 +169,23 @@ impl Adaptive {
         let Some(sample) = self.interval.take() else {
             return self.level;
         };
+        // An interval without a matching Resizing(true) did not commit the
+        // previous proposal. Do not charge its cooldown or carry it forward.
+        self.proposed = None;
         let proposed = self.next(sample, now);
         if proposed != self.level
             && let Some(request) = adjusted(original, proposed)
             && request.mode().is_ok_and(|mode| mode.pixels() != current)
             && resize(request)
+        {
+            self.proposed = Some((request, proposed));
+        }
+        self.level
+    }
+
+    pub(super) fn resize_started(&mut self, requested: Option<DisplayRequest>, now: Instant) -> u8 {
+        if let Some((expected, proposed)) = self.proposed.take()
+            && requested == Some(expected)
         {
             self.changed = Some(now);
             self.level = proposed;
@@ -284,7 +298,15 @@ mod tests {
             };
             let old = auto.level;
             assert_eq!(auto.consider(3, DISPLAY, current, now, |_| panic!()), old);
-            let level = auto.consider(4, DISPLAY, current, now, |_| i != 3);
+            let mut sent = None;
+            assert_eq!(
+                auto.consider(4, DISPLAY, current, now, |request| {
+                    sent = Some(request);
+                    i != 3
+                }),
+                old
+            );
+            let level = auto.resize_started(sent, now);
             assert_eq!(
                 level,
                 match i {
@@ -295,6 +317,35 @@ mod tests {
             );
             assert_eq!(auto.consider(4, DISPLAY, current, now, |_| panic!()), level);
         }
+    }
+
+    #[test]
+    fn queue_admission_and_unrelated_reoffers_do_not_change_quality() {
+        let start = Instant::now();
+        let mut auto = Adaptive::default();
+        auto.begin(5, start);
+        let mut requested = None;
+        for i in 1..=4 {
+            let now = start + Duration::from_secs(i);
+            auto.previous = Some((5, now, Counts::default()));
+            auto.interval = Some(sample(9, 0));
+            let level = auto.consider(5, DISPLAY, (2880, 1800), now, |r| {
+                requested = Some(r);
+                true
+            });
+            assert_eq!(level, 0);
+            assert!(auto.changed.is_none());
+            if i == 3 {
+                assert!(requested.is_some());
+                assert_eq!(auto.resize_started(Some(DISPLAY), now), 0);
+                assert_eq!(auto.resize_started(requested, now), 0);
+                requested = None;
+            }
+        }
+        assert!(requested.is_some());
+        auto.begin(6, start + Duration::from_secs(5));
+        assert_eq!(auto.resize_started(requested, start), 0);
+        assert!(auto.changed.is_none());
     }
 
     #[test]

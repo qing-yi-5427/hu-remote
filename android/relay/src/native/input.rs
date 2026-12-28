@@ -267,6 +267,22 @@ fn followed_size(
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_hpRequestedDisplay(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+) -> jlong {
+    catch_unwind(|| {
+        connection(id, epoch)
+            .and_then(|c| c.control.hp_requested_display())
+            .and_then(|request| followed_size(request, 0).ok())
+            .unwrap_or(0)
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_top_qyvega_hu_SessionNative_displaySize(
     env: JNIEnv,
     _: JObject,

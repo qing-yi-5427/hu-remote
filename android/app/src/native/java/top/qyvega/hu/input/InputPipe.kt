@@ -29,6 +29,7 @@ internal class InputPipe(
     // Hardware edges can arrive while a paste is waiting for acknowledgement.
     // Track physical state separately from events that reached the wire.
     private var physicalButtons = 0
+    val dragging get() = physicalButtons != 0 || buttons != 0
     private var awaitingRaster = false
     private var skipHeldClick = false
     private var rasterEpoch = 0L

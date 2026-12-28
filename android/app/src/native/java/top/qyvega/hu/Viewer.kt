@@ -46,13 +46,22 @@ internal class Viewer(
     private var adaptiveLevel = 0
     private var videoHidden = false
     private val resize = Runnable {
-        if (!current || !s.ready || resizing || a.isInPictureInPictureMode ||
+        if (!current || !s.ready || window.held || resizing || videoHidden || a.isInPictureInPictureMode ||
             web.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true) return@Runnable
+        val hp = nextMode == "highperf"
+        if (hp && !readRequestedDisplay()) return@Runnable
         val next = window.next(requested) { previous ->
-            displaySize(previous = if (nextMode == "highperf") previous else 0L)
+            displaySize(previous = if (hp) previous else 0L)
         }
-        if (next > 0L && SessionNative.resize(handle, epoch,
-            (next ushr 24).toInt(), (next ushr 8).toInt() and 65535, next.toInt() and 255)) requested = next
+        if (next <= 0L) return@Runnable
+        // A successful enqueue says nothing about the writer's state. Verify
+        // its accepted mode again after a drag, re-offer or unchanged raster.
+        if (!hp || !web.pipe.dragging) {
+            val queued = SessionNative.resize(handle, epoch, (next ushr 24).toInt(),
+                (next ushr 8).toInt() and 65535, next.toInt() and 255)
+            if (queued && !hp) requested = next
+        }
+        if (hp) scheduleResize()
     }
     private var exchange: NativeExchange? = null
     private var displays = JSONArray()
@@ -95,6 +104,13 @@ internal class Viewer(
             }
             geometry.viewport(r-l,b-t,a.resources.displayMetrics.density)
         }
+        var imeVisible = false
+        display.setOnApplyWindowInsetsListener { _, insets ->
+            val shown = insets.isVisible(android.view.WindowInsets.Type.ime())
+            if (imeVisible && !shown) scheduleResize()
+            imeVisible = shown
+            insets
+        }
         parent.addView(display,MATCH,MATCH)
         parent.addView(web,MATCH,MATCH)
         web.post { if (current) begin() }
@@ -106,8 +122,16 @@ internal class Viewer(
             a.resources.displayMetrics.density.toDouble(), screen.width(), screen.height(), level, previous) }.getOrDefault(0)
     }
 
+    private fun readRequestedDisplay(): Boolean {
+        val actual = SessionNative.hpRequestedDisplay(handle, epoch)
+        if (actual <= 0L) return false
+        requested = actual
+        return true
+    }
+
     private fun adapt(generation: Long): Int {
-        if (!current || !s.ready || !a.foreground || !window.canAdapt || resizing || videoHidden || a.isInPictureInPictureMode ||
+        if (!current || !s.ready || !a.foreground || !window.canAdapt || resizing || videoHidden ||
+            web.pipe.dragging || a.isInPictureInPictureMode ||
             !profile.resolution.equals("window@auto", ignoreCase = true) ||
             web.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true) return adaptiveLevel
         val original = displaySize(0)
@@ -115,7 +139,7 @@ internal class Viewer(
             val level = SessionNative.adaptiveLevel(handle, epoch, generation, original)
             if (level in 0..2 && level != adaptiveLevel) {
                 adaptiveLevel = level
-                requested = displaySize()
+                scheduleResize()
             }
         }
         return adaptiveLevel
@@ -282,7 +306,11 @@ internal class Viewer(
                 else s.event("consent", JSONObject().put("value", "waiting"))
             16 -> playback?.state(number.toInt())
             15 -> {
-                resizing = number != 0L
+                resizing = number and 1L != 0L
+                if (resizing) {
+                    adaptiveLevel = (number ushr 8).toInt()
+                    readRequestedDisplay()
+                }
                 web.pipe.resizing(resizing)
                 updateInput()
                 if (!resizing) scheduleResize()
@@ -397,7 +425,9 @@ internal class Viewer(
                 syncCursor()
             }
             "mini" -> {
-                window.miniature(data.optBoolean("active"))
+                val active = data.optBoolean("active")
+                if (active && nextMode == "highperf" && s.ready) readRequestedDisplay()
+                window.miniature(active)
                 scheduleResize()
             }
             "audio" -> playback?.mute(data.optBoolean("muted"))
