@@ -198,6 +198,8 @@ internal class Viewer(
     }
 
     // Browser visibility follows the View automatically.
+    fun updateInput() { web.remoteInput = !s.observing }
+
     fun visibility(@Suppress("UNUSED_PARAMETER") visible: Boolean) = Unit
 
     fun command(name: String, data: JSONObject) {

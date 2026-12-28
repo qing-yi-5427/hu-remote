@@ -11,17 +11,19 @@ class NativeInputTest {
         val gestures = mutableListOf<Triple<Int, Int, Int>>()
         var resume: ((Boolean) -> Unit)? = null
         var failOn: Int? = null
+        var keyboardChecks = 0
+        var scrolls = 0
         override fun keys(edges: IntArray): Boolean {
             if (edges.any { it == failOn }) return false
             this.edges.addAll(edges.toList())
             return true
         }
         override fun pointer(x: Int, y: Int, buttons: Int) { clicks.add(buttons) }
-        override fun scroll(x: Int, y: Int, dx: Float, dy: Float) = Unit
+        override fun scroll(x: Int, y: Int, dx: Float, dy: Float) { scrolls++ }
         override fun magnify(x: Int, y: Int, phase: Int, ratio: Double) { gestures.add(Triple(x,y,phase)) }
         override fun copy(id: Long, accepted: Boolean) { copies.add(if (accepted) id else -id) }
         override fun beforePaste(resume: (Boolean) -> Unit) { this.resume = resume }
-        override fun checkKeyboard() = Unit
+        override fun checkKeyboard() { keyboardChecks++ }
         override fun cancelKeyboardCheck() = Unit
         override fun cursorMoved() = Unit
     }
@@ -47,6 +49,79 @@ class NativeInputTest {
         assertEquals(chord,sink.edges)
         assertEquals(listOf(33L),sink.copies)
         assertEquals(listOf(1,0),sink.clicks)
+    }
+
+    @Test fun resizeKeepsKeyboardAndSkipsClicksUntilTheHeldButtonIsReleased() {
+        pipe.keys(listOf(command))
+        pipe.resizing(true)
+        pipe.move(.1f, .1f, true)
+        pipe.button(1)
+        pipe.wheel(0f, 4f)
+        pipe.magnify(MagnifyPhase.BEGIN, 1.1f)
+        pipe.keys(listOf(99, -99, -command))
+        pipe.geometry.raster(1920, 1080)
+        pipe.resizing(false)
+        pipe.move(.1f, .1f, true)
+        pipe.button(3)
+        pipe.button(0)
+        assertEquals(listOf(command, 99, -99, -command), sink.edges)
+        assertEquals(listOf(33L), sink.copies)
+        assertTrue(sink.clicks.isEmpty())
+        assertTrue(sink.gestures.isEmpty())
+        assertEquals(0, sink.keyboardChecks)
+        assertEquals(0, sink.scrolls)
+        pipe.button(1)
+        pipe.button(0)
+        pipe.wheel(0f, 4f)
+        assertEquals(listOf(1, 0), sink.clicks)
+        assertEquals(1, sink.scrolls)
+    }
+
+    @Test fun resizeBetweenPasteAndAckDropsOnlyStalePointerActions() {
+        val chord = listOf(command, 118, -118, 99, -99, -command)
+        pipe.keys(chord)
+        pipe.button(1)
+        pipe.move(.01f, .1f, true)
+        pipe.wheel(1f, 4f)
+        pipe.resizing(true)
+        pipe.resizing(false)
+        pipe.button(0)
+        pipe.button(4)
+        pipe.button(0)
+        checkNotNull(sink.resume)(true)
+        assertEquals(chord, sink.edges)
+        assertEquals(listOf(33L), sink.copies)
+        assertEquals(0, sink.scrolls)
+        assertEquals(listOf(4, 0), sink.clicks)
+    }
+
+    @Test fun resizeReleasesARacingDownWithoutClickOrRepeatedCancel() {
+        pipe.button(1)
+        pipe.resizing(true)
+        pipe.resizing(true)
+        pipe.button(0)
+        pipe.resizing(false)
+        assertEquals(listOf(1, 0), sink.clicks)
+        assertEquals(0, sink.keyboardChecks)
+        pipe.magnify(MagnifyPhase.BEGIN, 1.01f)
+        pipe.resizing(true)
+        pipe.resizing(true)
+        pipe.resizing(false)
+        pipe.magnify(MagnifyPhase.END, 1f)
+        assertEquals(listOf(1, 8), sink.gestures.map { it.third })
+    }
+
+    @Test fun keyboardScopeStillEndsWhenFocusIsLostDuringResize() {
+        pipe.keys(listOf(command))
+        pipe.resizing(true)
+        pipe.release(deactivate = true)
+        pipe.keys(listOf(99, -99))
+        pipe.resizing(false)
+        pipe.keys(listOf(99, -99))
+        pipe.begin()
+        pipe.keys(listOf(98, -98))
+        assertTrue(sink.copies.isEmpty())
+        assertEquals(listOf(command, -command, 98, -98), sink.edges)
     }
 
     @Test fun focusLossCancelsOldPastesAndReleasesKeys() {

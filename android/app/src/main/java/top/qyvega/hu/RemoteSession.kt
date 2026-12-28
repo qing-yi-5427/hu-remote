@@ -310,7 +310,7 @@ internal class RemoteSession(
         updatePip()
         loading.show(false)
         web?.inputForeground=a.canInteract
-        web?.remoteInput=!observing
+        viewer?.updateInput()
         web?.requestFocus()
         exchange.start()
         buildDock()
@@ -459,7 +459,7 @@ internal class RemoteSession(
         observing=enabled
         exchange.controlChanged()
         command("observe",JSONObject().put("enabled",enabled))
-        if (!enabled) web?.remoteInput=true
+        if (!enabled) viewer?.updateInput()
         dock.collapse(false)
         buildDock()
         frame.requestApplyInsets()

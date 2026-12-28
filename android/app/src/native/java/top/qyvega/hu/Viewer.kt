@@ -283,6 +283,7 @@ internal class Viewer(
             16 -> playback?.state(number.toInt())
             15 -> {
                 resizing = number != 0L
+                web.pipe.resizing(resizing)
                 updateInput()
                 if (!resizing) scheduleResize()
             }
@@ -305,8 +306,8 @@ internal class Viewer(
         syncCursor()
     }
 
-    private fun updateInput() {
-        web.remoteInput = current && s.ready && !s.observing && !resizing && !videoHidden
+    fun updateInput() {
+        web.remoteInput = current && s.ready && !s.observing && !videoHidden
         syncCursor()
     }
 
@@ -320,6 +321,7 @@ internal class Viewer(
         playback?.close()
         playback = null
         resizing = false
+        web.pipe.resizing(false)
         videoHidden = false
         originalCursor = true
         exchange?.close()

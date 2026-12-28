@@ -26,6 +26,12 @@ internal class InputPipe(
     private var started = false
     private val active get() = started && !testing()
     private var buttons = 0
+    // Hardware edges can arrive while a paste is waiting for acknowledgement.
+    // Track physical state separately from events that reached the wire.
+    private var physicalButtons = 0
+    private var awaitingRaster = false
+    private var skipHeldClick = false
+    private var rasterEpoch = 0L
     private var start = -1L
     private var pressX = 0f
     private var pressY = 0f
@@ -127,13 +133,30 @@ internal class InputPipe(
         if (count > 0 && !out.keys(if (count == edges.size) edges else edges.copyOf(count))) release()
     }
 
+    /** A confirmed HP session still accepts keys, including a held modifier,
+     * while the replacement raster is pending. Discard only queued coordinates. */
+    fun resizing(pendingRaster: Boolean) {
+        if (awaitingRaster == pendingRaster) return
+        awaitingRaster = pendingRaster
+        if (!pendingRaster) return
+        rasterEpoch++
+        pending?.pointer = false
+        skipHeldClick = physicalButtons != 0
+        finishMagnify(MagnifyPhase.CANCEL)
+        target?.cancelKeyboardCheck()
+        if (buttons != 0) target?.pointer(geometry.remoteX, geometry.remoteY, 0)
+        buttons = 0
+        start = -1L
+    }
+
     private fun point(action: Action, motion: Boolean = false) {
-        if (!active || !geometry.valid) return
+        if (!active || !geometry.valid || awaitingRaster || skipHeldClick) return
         if (!motion) finishMagnify(MagnifyPhase.CANCEL)
         val waiting = pending
         if (waiting != null && (!motion || buttons != 0 || waiting.pointer)) {
             waiting.pointer = true
-            defer(waiting, 1) { point(action, motion) }
+            val epoch = rasterEpoch
+            defer(waiting, 1) { if (epoch == rasterEpoch) point(action, motion) }
         } else action.send()
     }
 
@@ -146,20 +169,28 @@ internal class InputPipe(
         }, true)
     }
 
-    fun button(mask: Int) = point({
-        if (mask !in 0..7 || mask == buttons || mask != 0 && buttons == 0 && !geometry.inside) return@point
-        val previous = buttons
-        buttons = mask
-        target?.pointer(geometry.remoteX, geometry.remoteY, mask)
-        if (mask == 1) {
-            start = now()
-            pressX = geometry.localX
-            pressY = geometry.localY
-        } else if (mask == 0 && previous == 1 && start >= 0 &&
-            now() - start < 450 && hypot(pressX - geometry.localX, pressY - geometry.localY) < 8f) {
-            target?.checkKeyboard()
+    fun button(mask: Int) {
+        if (!active || mask !in 0..7) return
+        physicalButtons = mask
+        if (awaitingRaster || skipHeldClick) {
+            skipHeldClick = mask != 0
+            return
         }
-    })
+        point({
+            if (mask == buttons || mask != 0 && buttons == 0 && !geometry.inside) return@point
+            val previous = buttons
+            buttons = mask
+            target?.pointer(geometry.remoteX, geometry.remoteY, mask)
+            if (mask == 1) {
+                start = now()
+                pressX = geometry.localX
+                pressY = geometry.localY
+            } else if (mask == 0 && previous == 1 && start >= 0 &&
+                now() - start < 450 && hypot(pressX - geometry.localX, pressY - geometry.localY) < 8f) {
+                target?.checkKeyboard()
+            }
+        })
+    }
 
     fun wheel(dx: Float, dy: Float) = point({
         if (geometry.inside && dx.isFinite() && dy.isFinite()) {
@@ -181,7 +212,7 @@ internal class InputPipe(
     fun magnify(phase: MagnifyPhase, factor: Float) {
         if (!active || !factor.isFinite() || factor <= 0f) return
         if (phase == MagnifyPhase.END || phase == MagnifyPhase.CANCEL) return finishMagnify(phase)
-        if (pending != null || !geometry.inside || !geometry.valid || buttons != 0)
+        if (awaitingRaster || skipHeldClick || pending != null || !geometry.inside || !geometry.valid || buttons != 0)
             return finishMagnify(MagnifyPhase.CANCEL)
         if (phase == MagnifyPhase.BEGIN) {
             finishMagnify(MagnifyPhase.CANCEL)
@@ -201,6 +232,8 @@ internal class InputPipe(
         pending?.copies?.forEach { target?.copy(it, false) }
         pending = null
         physical.clear()
+        physicalButtons = 0
+        skipHeldClick = false
         finishMagnify(MagnifyPhase.CANCEL)
         target?.cancelKeyboardCheck()
         if (buttons != 0) target?.pointer(geometry.remoteX, geometry.remoteY, 0)
