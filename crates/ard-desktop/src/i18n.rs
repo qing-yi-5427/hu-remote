@@ -50,7 +50,24 @@ static CATALOG: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(||
         .collect()
 });
 
+#[cfg(test)]
+thread_local! {
+    // Layout tests run alongside tests that rely on the process language.
+    static TEST_LANGUAGE: std::cell::Cell<Option<Language>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_language(language: Language, run: impl FnOnce()) {
+    let previous = TEST_LANGUAGE.replace(Some(language));
+    run();
+    TEST_LANGUAGE.set(previous);
+}
+
 pub fn current() -> Language {
+    #[cfg(test)]
+    if let Some(language) = TEST_LANGUAGE.get() {
+        return language;
+    }
     Language::ALL[usize::from(CURRENT.load(Ordering::Relaxed))]
 }
 

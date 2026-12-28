@@ -247,6 +247,73 @@ pub fn button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     ui.add(button)
 }
 
+const STACK_ACTIONS: f32 = 198.;
+
+/// Size a modal against the *current* viewport. A previous frame can be
+/// taller than the window after a DPI change. Keep the buttons outside
+/// the scroll area and move the heading into it only on small surfaces.
+pub fn modal_body<R>(ui: &mut Ui, limit: f32, title: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let bounds = ui.ctx().content_rect().size();
+    let width = (bounds.x - 36.).clamp(112., limit);
+    ui.set_width(width);
+    // ScrollArea also uses the previous frame's available height. Without
+    // resetting this bound a growing modal moves its buttons on every click.
+    ui.set_max_height(bounds.y);
+    let pinned = width >= 300. && bounds.y >= 260.;
+    if pinned {
+        heading(ui, title, 20.);
+        ui.add_space(5.);
+    }
+    let reserve = if width < STACK_ACTIONS { 116. } else { 76. };
+    menu_scroll(ui);
+    egui::ScrollArea::vertical()
+        .id_salt("modal-body")
+        .min_scrolled_height(32.)
+        .max_height((bounds.y - reserve - if pinned { 40. } else { 0. }).max(32.))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if !pinned {
+                heading(ui, title, 20.);
+                ui.add_space(5.);
+            }
+            body(ui)
+        })
+        .inner
+}
+
+pub fn modal_actions<R>(ui: &mut Ui, actions: impl FnOnce(&mut Ui) -> R) -> R {
+    // An unconstrained right-to-left row centers in the entire previous
+    // modal height. Allocate only the row so the window can shrink again.
+    ui.add_space(4.);
+    let width = ui.available_width();
+    if width < STACK_ACTIONS {
+        ui.vertical_centered_justified(actions).inner
+    } else {
+        ui.allocate_ui_with_layout(
+            vec2(width, 34.),
+            egui::Layout::right_to_left(egui::Align::Center),
+            actions,
+        )
+        .inner
+    }
+}
+
+/// The default collapsing header extends a single line past its container.
+/// Shape the caption first so a narrow modal can still show the full label.
+pub fn modal_section(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) {
+    let spacing = ui.spacing();
+    let width = (ui.available_width() - spacing.indent - spacing.button_padding.x).max(1.);
+    let caption = egui::WidgetText::from(title).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        width,
+        egui::TextStyle::Button,
+    );
+    egui::CollapsingHeader::new(caption)
+        .id_salt(title)
+        .show(ui, contents);
+}
+
 pub fn card(ui: &Ui) -> egui::Frame {
     egui::Frame::new()
         .fill(palette(ui).surface)
@@ -519,6 +586,9 @@ pub fn set_taskbar_icon(hwnd: isize) {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod modal_tests;
 
 #[cfg(test)]
 mod tests {

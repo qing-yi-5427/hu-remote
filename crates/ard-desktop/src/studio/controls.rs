@@ -1,7 +1,7 @@
 //! Session-specific input preferences, verification and background timeout.
 use super::{Login, Studio, Viewer, theme};
 use crate::{i18n::t, input::StudioControls};
-use eframe::egui::{self, Align, Context, Layout, Ui};
+use eframe::egui::{self, Context, Ui};
 use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, TryRecvError},
@@ -23,6 +23,7 @@ struct Draft {
     preferences: StudioControls,
     shortcuts: String,
     status: &'static str,
+    scroll_to_error: bool,
 }
 
 impl From<StudioControls> for Draft {
@@ -32,6 +33,7 @@ impl From<StudioControls> for Draft {
             preferences,
             shortcuts,
             status: "",
+            scroll_to_error: false,
         }
     }
 }
@@ -127,99 +129,119 @@ impl Draft {
         (prefs.validate() && !prefs.shortcuts.iter().any(|s| s == "Keyboard")).then_some(prefs)
     }
 
-    fn dialog(&mut self, ctx: &Context, viewer: &mut Viewer) -> bool {
-        let outcome = egui::Modal::new("studio-input".into()).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 50.).clamp(300., 430.));
-            theme::heading(ui, t("输入与后台"), 20.);
-            ui.add_space(6.);
-            egui::ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 168.).max(96.))
-                .show(ui, |ui| {
-                    let cfg = &mut self.preferences;
-                    ui.checkbox(&mut cfg.trackpad, t("触控板模式（关闭即直接触控）"));
-                    ui.checkbox(
-                        &mut cfg.keyboard_pointer,
-                        t("遥控器方向键移动指针，长按确认键右击"),
-                    );
-                    ui.checkbox(
-                        &mut cfg.caps_lock_passthrough,
-                        t("将 Caps Lock 直接发送到 Mac"),
-                    );
-                    ui.add_space(4.);
-                    ui.horizontal(|ui| {
-                        ui.label(t("后台自动断开"));
-                        let minutes = |v: u8| {
-                            if v == 0 {
-                                t("从不").to_string()
-                            } else {
-                                format!("{} {}", v, t("分钟"))
-                            }
-                        };
-                        egui::ComboBox::from_id_salt("idle")
-                            .selected_text(minutes(cfg.idle_minutes))
-                            .show_ui(ui, |ui| {
-                                for n in [0, 5, 15, 30, 60] {
-                                    ui.selectable_value(&mut cfg.idle_minutes, n, minutes(n));
-                                }
-                            });
-                    });
-                    ui.separator();
-                    ui.label(t("快捷菜单 · 每行一个，按显示顺序"));
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.shortcuts)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(4)
-                            .char_limit(2048),
-                    );
-                    ui.separator();
-                    egui::Grid::new("studio-gestures")
-                        .spacing([18., 5.])
-                        .show(ui, |ui| {
-                            for (binding, label) in cfg.bindings.iter_mut().zip([
-                                "三指上滑",
-                                "三指下滑",
-                                "三指左滑",
-                                "三指右滑",
-                                "三指轻点",
-                            ]) {
-                                ui.label(t(label));
-                                ui.add(
-                                    egui::TextEdit::singleline(binding)
-                                        .desired_width(170.)
-                                        .char_limit(48),
-                                );
-                                ui.end_row();
-                            }
-                        });
-                });
-            if !self.status.is_empty() {
-                ui.colored_label(ui.visuals().error_fg_color, t(self.status));
-            }
-            ui.add_space(8.);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::button(ui, t("保存"), true).clicked() {
-                    if let Some(prefs) = self.validated() {
-                        if prefs.save().is_ok() {
-                            viewer.input.set_studio(prefs);
-                            return true;
-                        }
-                        self.status = "无法保存输入设置。";
-                    } else {
-                        self.status =
-                            "请输入有效的组合键，例如 Cmd+Shift+4。三指动作也可使用 Keyboard。";
+    fn editor(&mut self, ctx: &Context) -> egui::ModalResponse<(egui::Response, egui::Response)> {
+        egui::Modal::new("studio-input".into()).show(ctx, |ui| {
+            let compact = ctx.content_rect().width() < 380.;
+            theme::modal_body(ui, 430., t("输入与后台"), |ui| {
+                if !self.status.is_empty() {
+                    let error = ui.colored_label(ui.visuals().error_fg_color, t(self.status));
+                    if std::mem::take(&mut self.scroll_to_error) {
+                        error.scroll_to_me(Some(egui::Align::TOP));
                     }
                 }
-                if theme::button(ui, t("取消"), false).clicked() {
-                    return true;
+                let cfg = &mut self.preferences;
+                ui.checkbox(&mut cfg.trackpad, t("触控板模式（关闭即直接触控）"));
+                ui.checkbox(
+                    &mut cfg.keyboard_pointer,
+                    t("遥控器方向键移动指针，长按确认键右击"),
+                );
+                ui.checkbox(
+                    &mut cfg.caps_lock_passthrough,
+                    t("将 Caps Lock 直接发送到 Mac"),
+                );
+                ui.add_space(4.);
+                let mut idle = |ui: &mut Ui| {
+                    ui.add(egui::Label::new(t("后台自动断开")).wrap());
+                    let minutes = |v: u8| {
+                        if v == 0 {
+                            t("从不").to_string()
+                        } else {
+                            format!("{} {}", v, t("分钟"))
+                        }
+                    };
+                    egui::ComboBox::from_id_salt("idle")
+                        .width(ui.available_width().clamp(80., 104.))
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .selected_text(minutes(cfg.idle_minutes))
+                        .show_ui(ui, |ui| {
+                            for n in [0, 5, 15, 30, 60] {
+                                ui.selectable_value(&mut cfg.idle_minutes, n, minutes(n));
+                            }
+                        });
+                };
+                if ui.available_width() >= 400. {
+                    ui.horizontal(idle);
+                } else {
+                    idle(ui);
                 }
-                if ui.button(t("恢复默认")).clicked() {
+                ui.separator();
+                ui.label(t("快捷菜单 · 每行一个，按显示顺序"));
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.shortcuts)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(4)
+                        .char_limit(2048),
+                );
+                ui.separator();
+                let inline = ui.available_width() >= 370.;
+                let mut fields = |ui: &mut Ui| {
+                    for (binding, label) in cfg.bindings.iter_mut().zip([
+                        "三指上滑",
+                        "三指下滑",
+                        "三指左滑",
+                        "三指右滑",
+                        "三指轻点",
+                    ]) {
+                        let label = ui.label(t(label));
+                        ui.add(
+                            egui::TextEdit::singleline(binding)
+                                .desired_width(if inline { 170. } else { f32::INFINITY })
+                                .char_limit(48),
+                        )
+                        .labelled_by(label.id);
+                        if inline {
+                            ui.end_row();
+                        }
+                    }
+                };
+                if inline {
+                    egui::Grid::new("studio-gestures")
+                        .spacing([18., 5.])
+                        .show(ui, fields);
+                } else {
+                    fields(ui);
+                }
+                if compact && ui.button(t("恢复默认")).clicked() {
                     *self = StudioControls::default().into();
                 }
-                false
+            });
+            theme::modal_actions(ui, |ui| {
+                let save = theme::button(ui, t("保存"), true);
+                let cancel = theme::button(ui, t("取消"), false);
+                if !compact && ui.button(t("恢复默认")).clicked() {
+                    *self = StudioControls::default().into();
+                }
+                (save, cancel)
             })
-            .inner
-        });
-        outcome.inner || outcome.should_close()
+        })
+    }
+
+    fn dialog(&mut self, ctx: &Context, viewer: &mut Viewer) -> bool {
+        let outcome = self.editor(ctx);
+        if outcome.inner.0.clicked() {
+            if let Some(prefs) = self.validated() {
+                if prefs.save().is_ok() {
+                    viewer.input.set_studio(prefs);
+                    return true;
+                }
+                self.status = "无法保存输入设置。";
+            } else {
+                self.status = "请输入有效的组合键，例如 Cmd+Shift+4。三指动作也可使用 Keyboard。";
+            }
+            self.scroll_to_error = true;
+            ctx.request_repaint();
+        }
+        outcome.inner.1.clicked() || outcome.should_close()
     }
 }
 
@@ -289,6 +311,22 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modal_resizes_with_and_without_validation_feedback() {
+        for status in [
+            "",
+            "请输入有效的组合键，例如 Cmd+Shift+4。三指动作也可使用 Keyboard。",
+        ] {
+            let mut draft = Draft::from(StudioControls::default());
+            draft.status = status;
+            draft.scroll_to_error = !status.is_empty();
+            theme::modal_tests::check([true, true], |ctx| {
+                let panel = draft.editor(ctx);
+                (panel.response.rect, [panel.inner.0, panel.inner.1])
+            });
+        }
+    }
 
     #[test]
     fn background_timer_uses_hidden_time_and_can_be_disabled() {

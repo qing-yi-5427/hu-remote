@@ -16,20 +16,33 @@ use crate::profiles::Profile;
 use crate::theme::{self, Glyph};
 use ard_links::appearance::Appearance;
 
-pub(crate) fn confirm_password(ctx: &egui::Context) -> (bool, bool) {
-    use egui::{Align, Layout};
-    let dialog = egui::Modal::new(egui::Id::new("verified-type")).show(ctx, |ui| {
-            ui.set_width(350.0);
-            theme::heading(ui, t("在 Mac 上输入密码"), 20.0);
+fn password_modal(ctx: &egui::Context) -> egui::ModalResponse<(egui::Response, egui::Response)> {
+    egui::Modal::new(egui::Id::new("verified-type")).show(ctx, |ui| {
+        theme::modal_body(ui, 350., t("在 Mac 上输入密码"), |ui| {
             theme::hint(ui, t("先在 Mac 画面中选中密码输入框。通过 Windows Hello 后，互会把本次连接使用的 Mac 账户密码输入到当前焦点位置。"));
-            ui.add_space(10.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let confirm = theme::button(ui, t("验证并输入"), true).clicked();
-                let cancel = theme::button(ui, t("取消"), false).clicked();
-                (confirm, cancel)
-            }).inner
         });
-    (dialog.inner.0, dialog.inner.1 || dialog.should_close())
+        theme::modal_actions(ui, |ui| {
+            let confirm = theme::button(ui, t("验证并输入"), true);
+            let cancel = theme::button(ui, t("取消"), false);
+            (confirm, cancel)
+        })
+    })
+}
+
+pub(crate) fn confirm_password(ctx: &egui::Context) -> (bool, bool) {
+    let dialog = password_modal(ctx);
+    (
+        dialog.inner.0.clicked(),
+        dialog.inner.1.clicked() || dialog.should_close(),
+    )
+}
+
+#[test]
+fn modal_password_actions_stay_distinct_after_dpi_changes() {
+    theme::modal_tests::check([true, true], |ctx| {
+        let panel = password_modal(ctx);
+        (panel.response.rect, [panel.inner.0, panel.inner.1])
+    });
 }
 
 pub enum Action {

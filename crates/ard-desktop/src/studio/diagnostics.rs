@@ -12,7 +12,7 @@ use super::{
 };
 use ard_core::hp_control::feedback::NetworkStats;
 use ard_core::{FrameQuality, RemoteInfo};
-use egui::{Align, ColorImage, Context, Layout, TextureHandle, Ui};
+use egui::{ColorImage, Context, TextureHandle, Ui};
 use report::Report;
 use std::{io::Cursor, sync::Arc};
 
@@ -23,6 +23,7 @@ pub(super) struct Panel {
     report: Option<Report>,
     saving: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     notice: Option<&'static str>,
+    reveal_notice: bool,
 }
 
 fn decode(bytes: &[u8], png: bool) -> Option<ColorImage> {
@@ -103,6 +104,7 @@ impl Panel {
             self.notice = None;
             return;
         };
+        self.reveal_notice = true;
         let Ok(dest) = Destination::selected(path) else {
             self.notice = Some("保存失败，请重新选择位置。");
             return;
@@ -394,10 +396,26 @@ impl Panel {
         };
         ui.label(t(keep_awake));
         ui.separator();
-        egui::CollapsingHeader::new(t("JSON 预览")).show(ui, |ui| {
+        theme::modal_section(ui, t("JSON 预览"), |ui| {
             ui.add(egui::Label::new(egui::RichText::new(&report.json).monospace()).wrap());
         });
         theme::hint(ui, t("导出文件只包含连接状态和运行统计。"));
+    }
+
+    fn modal(
+        ctx: &Context,
+        contents: impl FnOnce(&mut Ui) -> bool,
+    ) -> egui::ModalResponse<(egui::Response, egui::Response)> {
+        egui::Modal::new("studio-diagnostics".into()).show(ctx, |ui| {
+            let enabled = theme::modal_body(ui, 416., t("会话诊断"), contents);
+            theme::modal_actions(ui, |ui| {
+                let close = theme::button(ui, t("关闭"), true);
+                let export = ui
+                    .add_enabled_ui(enabled, |ui| theme::button(ui, t("导出 JSON"), false))
+                    .inner;
+                (close, export)
+            })
+        })
     }
 
     pub(super) fn show(&mut self, ctx: &Context, app: &Studio) -> bool {
@@ -411,36 +429,23 @@ impl Panel {
                 "保存失败，请重新选择位置。"
             });
             self.saving = None;
+            self.reveal_notice = true;
         }
         ctx.request_repaint_after(Duration::from_millis(500));
-        let bounds = ctx.content_rect().size();
-        let outcome = egui::Modal::new("studio-diagnostics".into()).show(ctx, |ui| {
-            ui.set_width((bounds.x - 54.).clamp(130., 416.));
-            theme::heading(ui, t("会话诊断"), 20.);
-            theme::menu_scroll(ui);
-            egui::ScrollArea::vertical()
-                .max_height((bounds.y - if self.notice.is_some() { 178. } else { 144. }).max(48.))
-                .auto_shrink([false, true])
-                .show(ui, |ui| self.body(ui, app, viewer));
+        let outcome = Self::modal(ctx, |ui| {
             if let Some(notice) = self.notice {
+                if std::mem::take(&mut self.reveal_notice) {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 theme::hint(ui, t(notice));
             }
-            ui.add_space(6.);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let close = theme::button(ui, t("关闭"), true).clicked();
-                let enabled = self.report.is_some() && self.saving.is_none();
-                if ui
-                    .add_enabled_ui(enabled, |ui| theme::button(ui, t("导出 JSON"), false))
-                    .inner
-                    .clicked()
-                {
-                    self.export(ctx, app.hwnd);
-                }
-                close
-            })
-            .inner
+            self.body(ui, app, viewer);
+            self.report.is_some() && self.saving.is_none()
         });
-        outcome.inner || outcome.should_close()
+        if outcome.inner.1.clicked() {
+            self.export(ctx, app.hwnd);
+        }
+        outcome.inner.0.clicked() || outcome.should_close()
     }
 }
 
@@ -449,6 +454,23 @@ mod tests {
     use super::*;
     use egui::Color32;
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    #[test]
+    fn modal_diagnostics_keeps_export_in_reach_above_a_long_report() {
+        theme::modal_tests::check([true, true], |ctx| {
+            let panel = Panel::modal(ctx, |ui| {
+                theme::hint(ui, t("保存失败，请重新选择位置。"));
+                for _ in 0..20 {
+                    ui.label("3840 × 2160 · NVDEC · 60 FPS · 9.22 / 16.67 / 28.16 ms");
+                }
+                theme::modal_section(ui, t("JSON 预览"), |ui| {
+                    ui.label("{}");
+                });
+                true
+            });
+            (panel.response.rect, [panel.inner.0, panel.inner.1])
+        });
+    }
 
     fn png(w: u32, h: u32) -> Vec<u8> {
         let mut data = Vec::new();

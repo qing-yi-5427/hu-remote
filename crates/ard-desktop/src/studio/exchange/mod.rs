@@ -88,6 +88,7 @@ pub(crate) struct Exchange {
     receipt: Option<Receipt>,
     draft: Zeroizing<String>,
     message: String,
+    reveal_feedback: bool,
     retry: Option<(u64, Instant)>,
 }
 
@@ -116,6 +117,7 @@ impl Exchange {
             receipt: None,
             draft: Zeroizing::default(),
             message: String::new(),
+            reveal_feedback: false,
             retry: None,
         }
     }
@@ -134,12 +136,14 @@ impl Exchange {
     }
     fn status(&mut self, text: &str) {
         self.message = t(text).to_owned();
+        self.reveal_feedback = true;
     }
     fn open(&mut self, page: Page, profile: &Profile) {
         self.images.0.borrow_mut().invalidate(true);
         self.images.0.borrow_mut().blocked = true;
         self.retry = None;
         self.page = Some(page);
+        self.reveal_feedback = true;
         self.home = files::user_home(&profile.username);
         self.folder = self
             .home
@@ -209,6 +213,7 @@ impl Exchange {
                 self.selected.pop_front();
                 self.uploaded.push(name);
                 if self.selected.is_empty() {
+                    self.reveal_feedback = true;
                     self.message = format!("{}{}", t("已保存到 Mac："), self.uploaded.join("、"));
                 } else {
                     self.next_upload(ctx, c);
@@ -243,6 +248,7 @@ impl Exchange {
     }
 
     fn transfer_error(&mut self, error: &str) {
+        self.reveal_feedback = true;
         self.message = if self.uploaded.is_empty() {
             t(error).to_owned()
         } else {
@@ -459,6 +465,7 @@ impl Exchange {
         match result {
             Ok(receipt) => {
                 self.staging = receipt;
+                self.reveal_feedback = true;
                 self.progress = Some(Progress::new(false, name, 0));
             }
             Err(e) => self.status(&e.to_string()),
@@ -491,7 +498,10 @@ impl Exchange {
                     file.modified,
                     file.reader,
                 ) {
-                    Ok(()) => self.progress = Some(progress),
+                    Ok(()) => {
+                        self.progress = Some(progress);
+                        self.reveal_feedback = true;
+                    }
                     Err(e) => self.transfer_error(&e.to_string()),
                 }
             }

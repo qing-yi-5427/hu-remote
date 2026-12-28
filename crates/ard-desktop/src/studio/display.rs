@@ -3,7 +3,7 @@
 use super::{
     AwakeStatus, Config, DisplayRequest, Studio, VirtualResolution, egui, form, profiles, t, theme,
 };
-use egui::{Align, Context, Layout, Ui, Vec2};
+use egui::{Context, Ui, Vec2};
 use macdesk_studio::keep_awake::Failure;
 use profiles::FixedWindowSize;
 
@@ -126,28 +126,44 @@ impl Dialog {
         }
     }
 
+    fn audio_options(&mut self, ui: &mut Ui) -> (bool, bool) {
+        let compact = ui.available_width() < 316.;
+        let controls = |ui: &mut Ui| {
+            let mute = ui.checkbox(&mut self.muted, t("静音")).changed();
+            let mut percent = self.volume * 100.;
+            let slider = egui::Slider::new(&mut percent, 0.0..=100.)
+                .suffix("%")
+                .max_decimals(2);
+            let changed = if compact {
+                let label = ui.label(t("音量"));
+                ui.spacing_mut().slider_width = (ui.available_width() - 84.).clamp(28., 140.);
+                ui.add(slider).labelled_by(label.id).changed()
+            } else {
+                ui.add(slider.text(t("音量"))).changed()
+            };
+            if changed {
+                self.volume = percent / 100.;
+            }
+            (mute, changed)
+        };
+        if compact {
+            ui.vertical(controls).inner
+        } else {
+            ui.horizontal(controls).inner
+        }
+    }
+
     fn options(&mut self, ui: &mut Ui, app: &Studio) {
         let Some(v) = &app.viewer else { return };
         if let Some(p) = &v.player {
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if ui.checkbox(&mut self.muted, t("静音")).changed() {
-                    p.audio.set_muted(self.muted);
-                }
-                let mut percent = self.volume * 100.;
-                if ui
-                    .add(
-                        egui::Slider::new(&mut percent, 0.0..=100.)
-                            .suffix("%")
-                            .max_decimals(2)
-                            .text(t("音量")),
-                    )
-                    .changed()
-                {
-                    self.volume = percent / 100.;
-                    p.audio.set_volume(self.volume);
-                }
-            });
+            let (mute, volume) = self.audio_options(ui);
+            if mute {
+                p.audio.set_muted(self.muted);
+            }
+            if volume {
+                p.audio.set_volume(self.volume);
+            }
             ui.checkbox(&mut self.local_cursor, t("本地光标"));
         }
         if !app.config.profile.ssh {
@@ -164,34 +180,34 @@ impl Dialog {
         }
     }
 
+    fn editor(
+        &mut self,
+        ctx: &Context,
+        content: Vec2,
+        options: impl FnOnce(&mut Self, &mut Ui),
+    ) -> egui::ModalResponse<(egui::Response, egui::Response)> {
+        egui::Modal::new("studio-display".into()).show(ctx, |ui| {
+            let ready = theme::modal_body(ui, 394., t("显示与音频设置"), |ui| {
+                let ready = self.size.fields(ui, content);
+                options(self, ui);
+                ready
+            });
+            theme::modal_actions(ui, |ui| {
+                let apply = ui
+                    .add_enabled_ui(ready, |ui| theme::button(ui, t("应用"), true))
+                    .inner;
+                let cancel = theme::button(ui, t("取消"), false);
+                (apply, cancel)
+            })
+        })
+    }
+
     /// Audio previews are immediate. A backdrop click or Escape restores the
     /// values from before opening, just like the explicit cancel button.
     pub(super) fn show(&mut self, ctx: &Context, app: &mut Studio) -> bool {
-        let mut apply = false;
-        let mut cancel = false;
-        let content = app.content(ctx);
-        let bounds = ctx.content_rect().size();
-        let outcome = egui::Modal::new("studio-display".into()).show(ctx, |ui| {
-            ui.set_width((bounds.x - 56.).clamp(140., 394.));
-            let mut ready = false;
-            egui::ScrollArea::vertical()
-                .max_height((bounds.y - 110.).max(50.))
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    theme::heading(ui, t("显示与音频设置"), 20.);
-                    ui.add_space(6.);
-                    ready = self.size.fields(ui, content);
-                    self.options(ui, app);
-                });
-            ui.add_space(10.);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                apply = ui
-                    .add_enabled_ui(ready, |ui| theme::button(ui, t("应用"), true))
-                    .inner
-                    .clicked();
-                cancel = theme::button(ui, t("取消"), false).clicked();
-            });
-        });
+        let outcome = self.editor(ctx, app.content(ctx), |dialog, ui| dialog.options(ui, app));
+        let apply = outcome.inner.0.clicked();
+        let cancel = outcome.inner.1.clicked();
         let Some(viewer) = &mut app.viewer else {
             return true;
         };
@@ -249,6 +265,24 @@ mod tests {
             &[][..],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn modal_display_preserves_actions_with_valid_or_invalid_size() {
+        let mut dialog = Dialog::new(&config("highperf"), true, false, 0.9987);
+        dialog.size.resolution = VirtualResolution::FixedWindow;
+        for fixed in ["3840x2160", "640x"] {
+            dialog.size.fixed = fixed.to_owned();
+            theme::modal_tests::check([fixed == "3840x2160", true], |ctx| {
+                let panel = dialog.editor(ctx, ctx.content_rect().size(), |dialog, ui| {
+                    dialog.audio_options(ui);
+                    ui.checkbox(&mut dialog.local_cursor, t("本地光标"));
+                    ui.checkbox(&mut dialog.keep_awake, t("会话期间保持 Mac 唤醒"));
+                    theme::hint(ui, awake_text(AwakeStatus::Failed(Failure::HostKey)));
+                });
+                (panel.response.rect, [panel.inner.0, panel.inner.1])
+            });
+        }
     }
 
     #[test]

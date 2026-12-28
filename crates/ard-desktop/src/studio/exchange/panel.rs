@@ -17,6 +17,14 @@ use eframe::egui::{self, Button, TextEdit, Ui};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+fn actions(ui: &mut Ui, buttons: impl FnOnce(&mut Ui)) {
+    if ui.available_width() < 284. {
+        ui.vertical_centered_justified(buttons);
+    } else {
+        ui.horizontal_wrapped(buttons);
+    }
+}
+
 impl Exchange {
     pub fn send_button(&mut self, ui: &mut Ui, c: &SessionControl, p: &Profile) {
         self.setup(ui.ctx(), c, p);
@@ -47,60 +55,69 @@ impl Exchange {
             }
         }
     }
+
+    fn modal(
+        &mut self,
+        ctx: &egui::Context,
+        page: Page,
+        contents: impl FnOnce(&mut Self, &mut Ui),
+    ) -> egui::ModalResponse<egui::Response> {
+        egui::Modal::new(egui::Id::new("studio-exchange")).show(ctx, |ui| {
+            let title = t(match page {
+                Page::Upload => "发送文件到 Mac",
+                Page::Download => "从 Mac 接收文件",
+                Page::Clipboard => "剪贴板",
+            });
+            theme::modal_body(ui, 520., title, |ui| {
+                self.feedback(ui);
+                ui.add_enabled_ui(!self.busy() && self.writable && self.focused, |ui| {
+                    contents(self, ui);
+                });
+            });
+            theme::modal_actions(ui, |ui| {
+                let label = if self.busy() { "取消" } else { "关闭" };
+                theme::button(ui, t(label), false)
+            })
+        })
+    }
+
     pub fn panel(&mut self, ctx: &egui::Context, c: &SessionControl) {
         let Some(page) = self.page else {
             return;
         };
-        let mut close = false;
-        let response = egui::Modal::new(egui::Id::new("studio-exchange")).show(ctx, |ui| {
-            let area = ctx.content_rect().size();
-            let width = (area.x - 60.0).clamp(260.0, 520.0);
-            ui.set_width(width);
-            ui.heading(t(match page {
-                Page::Upload => "发送文件到 Mac",
-                Page::Download => "从 Mac 接收文件",
-                Page::Clipboard => "剪贴板",
-            }));
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .max_height((area.y - 172.0).max(100.0))
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.add_enabled_ui(!self.busy() && self.writable && self.focused, |ui| {
-                        match page {
-                            Page::Upload => self.upload_ui(ui, c),
-                            Page::Download => self.download_ui(ui, c),
-                            Page::Clipboard => self.clipboard_ui(ui, c),
-                        }
-                        if self.receipt.is_some() {
-                            self.receipt_ui(ui, c);
-                        }
-                    });
-                });
-            ui.separator();
-            if let Some(p) = &self.progress {
-                p.show(ui, self.uploaded.len(), self.selected.len());
-            } else {
-                if self.busy() {
-                    ui.spinner();
-                }
-                if !self.message.is_empty() {
-                    egui::ScrollArea::vertical()
-                        .id_salt("feedback")
-                        .max_height(58.0)
-                        .show(ui, |ui| {
-                            ui.label(&self.message);
-                        });
-                }
+        let response = self.modal(ctx, page, |panel, ui| {
+            if panel.receipt.is_some() {
+                ui.push_id("receipt", |ui| panel.receipt_ui(ui, c));
+                ui.separator();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close = ui
-                    .button(t(if self.busy() { "取消" } else { "关闭" }))
-                    .clicked();
-            });
+            match page {
+                Page::Upload => panel.upload_ui(ui, c),
+                Page::Download => panel.download_ui(ui, c),
+                Page::Clipboard => panel.clipboard_ui(ui, c),
+            }
         });
-        if close || response.should_close() {
+        if response.inner.clicked() || response.should_close() {
             self.close(c);
+        }
+    }
+
+    fn feedback(&mut self, ui: &mut Ui) {
+        // Reveal a new message or transfer once. Repeated progress updates
+        // must not take the scroll position away from the user.
+        if std::mem::take(&mut self.reveal_feedback) {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        if let Some(p) = &self.progress {
+            p.show(ui, self.uploaded.len(), self.selected.len());
+            ui.separator();
+        } else {
+            if self.busy() {
+                ui.spinner();
+            }
+            if !self.message.is_empty() {
+                ui.label(&self.message);
+                ui.separator();
+            }
         }
     }
 
@@ -128,7 +145,7 @@ impl Exchange {
             ui.label(format!("{} · {}", self.selected.len(), names));
         }
         if let Some(home) = &self.home {
-            ui.horizontal_wrapped(|ui| {
+            actions(ui, |ui| {
                 for (label, folder) in [
                     ("下载", "Downloads"),
                     ("桌面", "Desktop"),
@@ -185,7 +202,7 @@ impl Exchange {
 
     fn clipboard_ui(&mut self, ui: &mut Ui, c: &SessionControl) {
         ui.label(t("图片剪贴板"));
-        ui.horizontal_wrapped(|ui| {
+        actions(ui, |ui| {
             if ui
                 .add_enabled(self.to_mac, Button::new(t("选择图片发送")))
                 .clicked()
@@ -220,7 +237,7 @@ impl Exchange {
         });
         ui.separator();
         ui.label(t("文本剪贴板"));
-        ui.horizontal_wrapped(|ui| {
+        actions(ui, |ui| {
             if ui
                 .add_enabled(self.to_mac, Button::new(t("发送 Windows 文本")))
                 .clicked()
@@ -250,7 +267,7 @@ impl Exchange {
             }
         });
         if self.to_mac {
-            ui.collapsing(t("输入要发送的文字"), |ui| {
+            theme::modal_section(ui, t("输入要发送的文字"), |ui| {
                 ui.add(
                     TextEdit::multiline(&mut *self.draft)
                         .desired_rows(4)
@@ -278,7 +295,6 @@ impl Exchange {
         let Some(r) = self.receipt.as_ref() else {
             return;
         };
-        ui.separator();
         ui.strong(format!("{} · {} KiB", r.name, r.bytes.len().div_ceil(1024)));
         if r.kind == Type::Text
             && let files::Content::Memory(bytes) = &r.bytes
@@ -303,7 +319,7 @@ impl Exchange {
         let mut save = false;
         let mut copy = false;
         let mut discard = false;
-        ui.horizontal_wrapped(|ui| {
+        actions(ui, |ui| {
             save = ui.button(t(label)).clicked();
             if r.kind == Type::Image {
                 copy = ui
@@ -354,11 +370,12 @@ impl Exchange {
 
 impl Progress {
     fn show(&self, ui: &mut Ui, sent: usize, remaining: usize) {
-        if self.upload {
-            ui.label(format!("{}/{} · {}", sent + 1, sent + remaining, self.name));
+        let name = if self.upload {
+            format!("{}/{} · {}", sent + 1, sent + remaining, self.name)
         } else {
-            ui.label(&self.name);
-        }
+            self.name.clone()
+        };
+        ui.add(egui::Label::new(name).truncate());
         let f = self.done as f32 / self.total.max(1) as f32;
         ui.add(egui::ProgressBar::new(f).show_percentage());
         let mib = 1048576.0;
@@ -380,5 +397,36 @@ impl Progress {
             self.total as f64 / mib
         ));
         ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn modal_exchange_keeps_cancel_visible_for_long_names_and_clipboard_actions() {
+    let mut exchange = Exchange::new(0);
+    let name = "长文件名_archive_".repeat(16);
+    for page in [Page::Upload, Page::Download, Page::Clipboard] {
+        exchange.reveal_feedback = true;
+        exchange.progress = (page != Page::Clipboard)
+            .then(|| Progress::new(page == Page::Upload, name.clone(), 134217728));
+        theme::modal_tests::check([true], |ctx| {
+            let panel = exchange.modal(ctx, page, |_, ui| {
+                if page == Page::Clipboard {
+                    actions(ui, |ui| {
+                        for label in [
+                            "选择图片发送",
+                            "发送 Windows 剪贴板图片",
+                            "读取 Mac 剪贴板图片",
+                        ] {
+                            ui.add(Button::new(t(label)));
+                        }
+                    });
+                    theme::modal_section(ui, t("输入要发送的文字"), |_| {});
+                } else {
+                    ui.label(name.repeat(12));
+                    ui.add(TextEdit::singleline(&mut "/Users/Test").desired_width(f32::INFINITY));
+                }
+            });
+            (panel.response.rect, [panel.inner])
+        });
     }
 }
