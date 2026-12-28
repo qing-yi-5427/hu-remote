@@ -31,7 +31,7 @@ def record(host, port, *, ssh=False):
     return Path("PerchDesk", "trusted-ssh-hosts" if ssh else "trusted-hosts", key)
 
 
-def stage(profile, host, port, *, ssh=False):
+def pinned_key(host, port, *, ssh=False):
     rel = record(host, port, ssh=ssh)
     try:
         with (Path(os.environ["LOCALAPPDATA"]) / rel).open("rb") as src:
@@ -41,6 +41,12 @@ def stage(profile, host, port, *, ssh=False):
     if len(fingerprint) != 32:
         kind = "SSH" if ssh else "ARD"
         raise ValueError(f"Missing or invalid {kind} host pin. Verify the Mac in the client first.")
+    return fingerprint
+
+
+def stage(profile, host, port, *, ssh=False):
+    rel = record(host, port, ssh=ssh)
+    fingerprint = pinned_key(host, port, ssh=ssh)
     path = Path(profile) / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("xb") as output:

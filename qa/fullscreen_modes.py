@@ -219,7 +219,7 @@ def windows_reader(hwnd=None):
     return read
 
 
-def mac_reader():
+def mac_reader(*, allow_inactive=False):
     # Kept self-contained so the same reader can run via a fresh SSH process.
     import ctypes as c
 
@@ -253,7 +253,7 @@ def mac_reader():
         code = cg.CGGetActiveDisplayList(len(ids), ids, c.byref(count))
         if code:
             unavailable(f"CGGetActiveDisplayList error {code}")
-        if not count.value:
+        if not count.value and not allow_inactive:
             unavailable("CGGetActiveDisplayList returned no active displays")
         for display in ids[:count.value]:
             mode = cg.CGDisplayCopyDisplayMode(display)
@@ -266,6 +266,12 @@ def mac_reader():
                 displays[str(display)] = result
             finally:
                 cg.CGDisplayModeRelease(mode)
+        if allow_inactive:
+            online = uid()
+            code = cg.CGGetOnlineDisplayList(len(ids), ids, c.byref(online))
+            if code:
+                unavailable(f"CGGetOnlineDisplayList error {code}")
+            return dict(displays=displays, online=online.value)
         return dict(displays=displays)
 
     return read
