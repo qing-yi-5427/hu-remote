@@ -113,6 +113,21 @@ class LowWater(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "rate-controlled"):
             project({**data, "drift": {}}, quarter=True)
 
+    def test_projection_reports_the_old_rate_when_a_low_watermark_forces_a_stop(self):
+        base = replay(burst(1200))
+        for i, b in enumerate(base["bins"]):
+            if 30 <= i < 42:
+                b.update(steady(2976, 5000))
+            if i == 42:
+                b.update(steady(1536, 4000))
+        trial = project(base, quarter=True)
+        self.assertEqual(trial["first_active_s"], 84)
+        self.assertEqual(trial["unverified_or_low_while_active"], 1)
+        self.assertEqual(trial["first_unsafe_intervals"], [{
+            "start_s": 84, "before_pairs": 1536, "projected_pairs": 1503,
+            "max_gap_us": 79999, "max_pull_us": 10012,
+        }])
+
     def test_discontinuous_or_incomplete_record_is_not_a_pattern(self):
         data = replay(burst(760))
         data["bins"][5]["missing_clock"] = 1

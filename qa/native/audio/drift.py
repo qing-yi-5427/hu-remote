@@ -23,6 +23,13 @@ def slope_ppm(time_s, value_s):
     return statistics.linear_regression(time_s, value_s).slope * 1e6
 
 
+def interval(window, start, end):
+    """Select a half-open interval on the original session clock."""
+    if not 0 <= start < end:
+        raise ValueError("invalid snapshot interval")
+    return {**window, "samples": [r for r in window["samples"] if start * 1000 <= r["t"] < end * 1000]}
+
+
 def analyze(window, seconds=180):
     """Fit trends only over a single continuous, fully muted generation."""
     if window.get("retries") != 0 or seconds <= 0:
@@ -110,10 +117,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("window", type=Path, help="muted QA window.json")
     parser.add_argument("--bin-seconds", type=int, default=180)
+    parser.add_argument("--interval", nargs=2, type=int, metavar=("START_S", "END_S"))
     args = parser.parse_args()
+    data = json.loads(args.window.read_text("utf-8"))
+    if args.interval:
+        data = interval(data, *args.interval)
     print(
         json.dumps(
-            analyze(json.loads(args.window.read_text("utf-8")), args.bin_seconds),
+            analyze(data, args.bin_seconds),
             indent=2,
         )
     )

@@ -98,18 +98,30 @@ def evidence(window, record):
     """Allowlist only numeric aggregate fields from one muted, continuous run."""
     from drift import analyze as drift
 
-    s = record["summary"]
-    clocks = s["clocks"]
-    if not clocks["continuous"]:
+    if not record["summary"]["clocks"]["continuous"]:
         raise ValueError("interrupted audio has no continuous clock evidence")
     snapshots = drift(window)
-    last = next(r["audio"] for r in reversed(window["samples"])
-                if r.get("audio", {}).get("decoded", 0))
-    if (s["authorized_audio"] * 480 != s["played"] + last["queue"]
-            or s["authorized_audio"] != last["decoded"]
-            or s["rendered"] != last["silent"]
-            or s["rendered"] - s["played"] != snapshots["mute_offset_samples"]):
+    last = last_audio(window)
+    if not closes(record["summary"], snapshots, last):
         raise ValueError("snapshot and journal do not close the same PCM ledger")
+    return aggregate(record, snapshots, last["queue"])
+
+
+def last_audio(window):
+    return next(r["audio"] for r in reversed(window["samples"])
+                if r.get("audio", {}).get("decoded", 0))
+
+
+def closes(s, snapshots, last):
+    return (s["authorized_audio"] * 480 == s["played"] + last["queue"]
+            and s["authorized_audio"] == last["decoded"]
+            and s["rendered"] == last["silent"]
+            and s["rendered"] - s["played"] == snapshots["mute_offset_samples"])
+
+
+def aggregate(record, snapshots, final_queue):
+    s = record["summary"]
+    clocks = s["clocks"]
     counts = (
         "rows", "prefix_rows", "device_events", "authorized_audio", "starts",
         "played", "rendered", "underflows", "lost", "interrupted_samples_after_start",
@@ -124,7 +136,7 @@ def evidence(window, record):
     return {
         "session": {
             **{k: integer(s[k]) for k in counts},
-            "final_queue_pairs": integer(last["queue"]),
+            "final_queue_pairs": integer(final_queue) if final_queue is not None else None,
             "csv_covers_full_session": record["prefix_covers_entire_session"],
         },
         "aggregate": {k: clocks[k] for k in trends + distributions},
@@ -132,10 +144,50 @@ def evidence(window, record):
     }
 
 
-def analyze(path, journal=None, *, include_evidence=False):
+def diagnostic(window, record, journal):
+    """Export a failed terminal comparison without claiming final closure."""
+    from drift import analyze as drift
+    from fixed_projection import project as single_hold
+    from low_water import project
+    from occupancy import analyze as occupancy
+
+    s = record["summary"]
+    if not s["clocks"]["continuous"]:
+        raise ValueError("interrupted clock")
+    buckets = occupancy(journal)
+    if "ledger" not in buckets:
+        raise ValueError("incomplete mixer ledger")
+    snapshots = drift(window)
+    last = last_audio(window)
+    verified = closes(s, snapshots, last)
+    report = aggregate(record, snapshots, last["queue"] if verified else None)
+    report["terminal_comparison"] = {
+        "same_pcm_ledger": verified,
+        "last_window_decoded": integer(last["decoded"]),
+        "last_window_silent": integer(last["silent"]),
+        "last_window_queue": integer(last["queue"]),
+        "authorized_minus_last_decoded": s["authorized_audio"] - last["decoded"],
+        "journal_pending_minus_last_queue_pairs": (
+            buckets["ledger"]["final_pending_pairs_including_unobserved_tail"] - last["queue"]
+        ),
+    }
+    h = s["water"]
+    report["mixer"] = {
+        "first_valid_us": integer(h["bins"][0]["from_us"]),
+        "partial_tail_us": integer(h["last_at_us"] - h["bins"][-1]["from_us"]),
+        **buckets,
+    }
+    report["quarter_hz_projection"] = project(s["water"], quarter=True)
+    report["single_hold_projection"] = single_hold(s["water"])
+    return report
+
+
+def analyze(path, journal=None, *, include_evidence=False, passive_diagnostic=False):
     window = json.loads(path.read_text(encoding="utf-8"))
     result = summarize(window)
-    if include_evidence and journal is None:
+    if include_evidence and passive_diagnostic:
+        raise ValueError("choose strict evidence or a passive diagnostic")
+    if (include_evidence or passive_diagnostic) and journal is None:
         raise ValueError("a complete journal is required for evidence")
     if journal is not None:
         from continuity import analyze as validate
@@ -156,6 +208,8 @@ def analyze(path, journal=None, *, include_evidence=False):
         }
         if include_evidence:
             result.update(evidence(window, record))
+        if passive_diagnostic:
+            result.update(diagnostic(window, record, journal))
     return result
 
 
@@ -164,6 +218,11 @@ if __name__ == "__main__":
     cli.add_argument("window", type=Path, help="QA window.json")
     cli.add_argument("--journal", type=Path, help="same run's continuity-N.json")
     cli.add_argument("--evidence", action="store_true", help="include verified muted PCM totals")
+    cli.add_argument("--passive-diagnostic", action="store_true",
+                     help="also report watermarks and projections, exit 1 on a terminal mismatch")
     args = cli.parse_args()
-    report = analyze(args.window, args.journal, include_evidence=args.evidence)
+    report = analyze(args.window, args.journal, include_evidence=args.evidence,
+                     passive_diagnostic=args.passive_diagnostic)
     print(json.dumps(report, indent=2, allow_nan=False))
+    if args.passive_diagnostic and not report["terminal_comparison"]["same_pcm_ledger"]:
+        raise SystemExit(1)

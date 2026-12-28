@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sources import analyze, evidence, summarize
+from sources import analyze, diagnostic, evidence, summarize
 
 
 def example():
@@ -90,6 +90,49 @@ class Sources(unittest.TestCase):
             summary["played"] += 1
             with self.assertRaisesRegex(ValueError, "ledger"):
                 evidence(sample, record)
+
+    def test_diagnostic_does_not_turn_the_unobserved_last_packet_into_a_pass(self):
+        from collections import defaultdict
+
+        window = example()
+        audio = {"decoded": 9, "queue": 480, "silent": 4320, "extra": "excluded"}
+        window["samples"][-1]["audio"] = audio
+        summary = defaultdict(int, {
+            "clocks": defaultdict(int, {"continuous": True}),
+            "authorized_audio": 10, "played": 3840, "rendered": 4320,
+            "water": {"bins": [{"from_us": 30}], "last_at_us": 300},
+        })
+        record = {"summary": summary, "prefix_covers_entire_session": False}
+        snapshots = defaultdict(int, {"mute_offset_samples": 480})
+        ledger = {"final_pending_pairs_including_unobserved_tail": 960}
+        with (patch("drift.analyze", return_value=snapshots),
+              patch("occupancy.analyze", return_value={"ledger": ledger}),
+              patch("fixed_projection.project", return_value={}),
+              patch("low_water.project", return_value={})):
+            with self.assertRaisesRegex(ValueError, "ledger"):
+                evidence(window, record)
+            data = diagnostic(window, record, Path("continuity-0.json"))
+            end = data["terminal_comparison"]
+            self.assertIsNone(data["session"]["final_queue_pairs"])
+            self.assertFalse(end["same_pcm_ledger"])
+            self.assertEqual(end["authorized_minus_last_decoded"], 1)
+            self.assertEqual(end["journal_pending_minus_last_queue_pairs"], 480)
+            self.assertNotIn("excluded", str(data))
+            audio.update(decoded=10, queue=960)
+            matched = diagnostic(window, record, Path("continuity-0.json"))
+            self.assertTrue(matched["terminal_comparison"]["same_pcm_ledger"])
+            self.assertEqual(matched["session"]["final_queue_pairs"], 960)
+
+    def test_equal_duration_snapshots_use_the_original_session_clock(self):
+        from drift import interval
+
+        data = example()
+        matched = interval(data, 1, 2)
+        self.assertEqual([r["t"] for r in matched["samples"]], [1000])
+        self.assertEqual(len(data["samples"]), 3)
+        self.assertEqual(matched["retries"], data["retries"])
+        with self.assertRaises(ValueError):
+            interval(data, 1, 1)
 
     def test_marker_and_valid_skew_use_own_denominator(self):
         import json

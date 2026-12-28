@@ -159,6 +159,7 @@ def project(water, *, seconds=None, source_ppm=None, quarter=False):
     scale = SCALE * (QuarterGuard.units_per_ppm if quarter else 1)
     consumed = paid = active = peak = unsafe = rejected = count = prefetch = 0
     first = minimum = over_limit = None
+    unsafe_intervals = []
     for b in buckets:
         growth = consumed * millippm // (1000 * SCALE * FRAME) * FRAME
         # Never extrapolate through a possible 250 ms software overflow.
@@ -181,12 +182,18 @@ def project(water, *, seconds=None, source_ppm=None, quarter=False):
                 first = count * SECOND
             active += 1
             peak = max(peak, applied)
-            if not regular(b):
-                unsafe += 1
-            else:
+            low = None
+            if regular(b):
                 low = b["min_pairs"] + change
                 minimum = low if minimum is None else min(minimum, low)
-                unsafe += int(low < guard.minimum)
+            if low is None or low < guard.minimum:
+                unsafe += 1
+                if len(unsafe_intervals) < 16:
+                    unsafe_intervals.append({
+                        "start_s": count * SECOND, "before_pairs": b["min_pairs"],
+                        "projected_pairs": low, "max_gap_us": b["max_gap_us"],
+                        "max_pull_us": b["max_pull_us"],
+                    })
         rejected += int(not regular(b))
         guard.observe(b, change)
         count += 1
@@ -200,6 +207,7 @@ def project(water, *, seconds=None, source_ppm=None, quarter=False):
         "step_unit": "250_millihz" if quarter else "2_ppm",
         "assumed_prefetch_pairs": prefetch,
         "minimum_active_pairs": minimum, "unverified_or_low_while_active": unsafe,
+        "first_unsafe_intervals": unsafe_intervals,
         "projected_extra_consumption_pairs": paid / scale,
         "additional_demand_ms": paid / scale / 48,
         "simulated_growth_ms": ((consumed * millippm / 1000 / SCALE - paid / scale) / 48
