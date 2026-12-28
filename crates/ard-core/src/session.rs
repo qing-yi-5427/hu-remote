@@ -593,11 +593,48 @@ impl Shared {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        match self.events.push(event) {
+        self.finish_event(self.events.push(event));
+    }
+
+    fn finish_event(&self, admission: Admission) {
+        match admission {
             Admission::Accepted => (),
             Admission::Full => self.stop(Some(Error::EventQueueFull)),
             Admission::Closed => self.stop(None),
         }
+    }
+
+    /// The UI's clipboard queue and the ARD wire queue must retire in the
+    /// same order. Serialize admission with the FIFO, never network I/O.
+    /// stop() acquires pending so it must run after dropping the reads lock.
+    pub(crate) fn retire_reads(&self, retire: impl FnOnce(&mut crate::exchange::Reads) -> usize) {
+        let mut reads = self.advanced.reads.lock().unwrap();
+        for _ in 0..retire(&mut reads) {
+            let admission = self.events.push(Event::ClipboardUnavailable);
+            if admission != Admission::Accepted {
+                drop(reads);
+                self.finish_event(admission);
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn complete_read(&self, tracked: bool, result: Option<(u32, Event)>) {
+        let mut reads = self.advanced.reads.lock().unwrap();
+        if tracked && reads.reply().is_none() {
+            return; // timeout/revocation already produced exactly one event
+        }
+        let event = match result {
+            Some((id, event)) if self.advanced.writable().is_ok() => {
+                self.clipboard_id.store(id, Ordering::Release);
+                event
+            }
+            _ if tracked => Event::ClipboardUnavailable,
+            _ => return,
+        };
+        let admission = self.events.push(event);
+        drop(reads);
+        self.finish_event(admission);
     }
 
     pub(crate) fn dimensions(&self) -> (u16, u16) {
@@ -1410,9 +1447,13 @@ mod tests {
                 message.extend_from_slice(&encoding.to_be_bytes());
                 message.extend_from_slice(payload);
             }
+            self.receive_encrypted(&message)
+        }
+
+        fn receive_encrypted(&mut self, message: &[u8]) -> Result<(), Error> {
             let mut encrypted = Vec::new();
             Tunnel::new(&[17; 16], [4; 16])
-                .write(&mut encrypted, &message)
+                .write(&mut encrypted, message)
                 .unwrap();
             let mut inbound = Inbound {
                 inner: encrypted.as_slice(),
@@ -1986,6 +2027,90 @@ mod tests {
             rfb.events.try_recv(),
             Ok(Event::Studio(crate::StudioEvent::TransferError(_)))
         ));
+    }
+
+    #[test]
+    fn clipboard_gate_denial_retires_only_the_slots_already_armed_by_the_caller() {
+        let (mut rfb, c) = advanced_rfb(false);
+        for image in [false, true] {
+            if image {
+                c.request_image().unwrap();
+            } else {
+                c.request_clipboard().unwrap();
+            }
+            let staged = rfb.next_transfer();
+            c.set_view_only(true).unwrap();
+            let before = rfb.outbound.lock().unwrap().inner.len();
+            rfb.write_input(staged);
+            assert_eq!(rfb.outbound.lock().unwrap().inner.len(), before);
+            assert!(matches!(
+                rfb.events.try_recv(),
+                Ok(Event::ClipboardUnavailable)
+            ));
+            assert!(!rfb.shared.advanced.reads.lock().unwrap().front().0);
+            rfb.write_input(rfb.next_transfer());
+            c.set_view_only(false).unwrap();
+            rfb.write_input(rfb.next_transfer());
+            assert!(rfb.events.try_recv().is_err());
+        }
+        c.request_clipboard().unwrap();
+        rfb.write_input(rfb.next_transfer());
+        c.set_view_only(true).unwrap();
+        // Body arrives after the permission change but before the mode packet.
+        rfb.receive_encrypted(&crate::exchange::text_message(17, "old").unwrap())
+            .unwrap();
+        assert!(matches!(
+            rfb.events.try_recv(),
+            Ok(Event::ClipboardUnavailable)
+        ));
+        assert_eq!(rfb.shared.clipboard_id.load(Ordering::Acquire), 0);
+        rfb.write_input(rfb.next_transfer());
+        assert!(rfb.events.try_recv().is_err());
+        c.set_view_only(false).unwrap();
+        rfb.write_input(rfb.next_transfer());
+        c.request_clipboard().unwrap();
+        rfb.write_input(rfb.next_transfer());
+        rfb.receive_encrypted(&crate::exchange::text_message(18, "now").unwrap())
+            .unwrap();
+        assert!(matches!(rfb.events.try_recv(), Ok(Event::Clipboard(text)) if text == "now"));
+        assert_eq!(rfb.shared.clipboard_id.load(Ordering::Acquire), 18);
+    }
+
+    #[test]
+    fn clipboard_revocation_during_decode_preserves_reply_order_after_resume() {
+        let (mut rfb, c) = advanced_rfb(false);
+        c.request_image().unwrap();
+        c.request_clipboard().unwrap();
+        for _ in 0..2 {
+            rfb.write_input(rfb.next_transfer());
+        }
+        let (tracked, kind) = rfb.shared.advanced.reads.lock().unwrap().front();
+        assert!(tracked && kind == Some(true));
+        c.set_view_only(true).unwrap();
+        rfb.write_input(rfb.next_transfer());
+        for _ in 0..2 {
+            assert!(matches!(
+                rfb.events.try_recv(),
+                Ok(Event::ClipboardUnavailable)
+            ));
+        }
+        c.set_view_only(false).unwrap();
+        rfb.write_input(rfb.next_transfer());
+        c.request_image().unwrap();
+        rfb.write_input(rfb.next_transfer());
+        rfb.shared
+            .complete_read(tracked, Some((4, Event::Clipboard("stale".into()))));
+        rfb.receive_encrypted(&crate::exchange::text_message(5, "old").unwrap())
+            .unwrap();
+        assert!(rfb.events.try_recv().is_err());
+        assert_eq!(rfb.shared.clipboard_id.load(Ordering::Acquire), 0);
+        let img = b"\x89PNG\r\n\x1a\nfixture";
+        let packet = crate::exchange::image_message(img).unwrap();
+        rfb.receive_encrypted(&packet).unwrap();
+        assert!(
+            matches!(rfb.events.try_recv(), Ok(Event::Studio(crate::StudioEvent::ClipboardImage {data,..})) if data == img)
+        );
+        assert!(rfb.events.try_recv().is_err());
     }
 
     #[test]

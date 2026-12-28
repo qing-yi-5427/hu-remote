@@ -63,25 +63,48 @@ impl Reads {
             _ => None,
         })
     }
-    pub fn expire(&mut self) -> bool {
-        if let Some(item) = self
-            .0
-            .iter_mut()
-            .find(|item| matches!(item,ReadKind::Image(deadline) if *deadline<=Instant::now()))
-        {
-            *item = ReadKind::Expired;
-            return true;
+    fn retire(&mut self, count: usize) -> usize {
+        let mut missed = 0;
+        for slot in self.0.iter_mut().take(count) {
+            if !matches!(slot, ReadKind::Expired) {
+                *slot = ReadKind::Expired;
+                missed += 1;
+            }
         }
-        false
+        missed
     }
-    /// ARD replies carry no request nonce. Leave a tombstone after an image
-    /// timeout so a late image cannot satisfy a new paste or text request.
-    pub fn reply(&mut self) -> Option<bool> {
-        match self.0.pop_front() {
+
+    pub fn cancel(&mut self) -> usize {
+        self.retire(self.0.len())
+    }
+
+    pub fn expire(&mut self) -> usize {
+        // UI replies are FIFO too. An earlier unanswered text request
+        // cannot consume the notification for a later timed-out image.
+        let first = self
+            .0
+            .iter()
+            .position(|item| matches!(item,ReadKind::Image(deadline) if *deadline<=Instant::now()));
+        first.map_or(0, |i| self.retire(i + 1))
+    }
+
+    /// Inspect without consuming while the reader drains the authenticated
+    /// body. A concurrent timeout or revocation may still retire this slot.
+    pub fn front(&self) -> (bool, Option<bool>) {
+        let image = match self.0.front() {
             Some(ReadKind::Expired) => None,
             Some(ReadKind::Image(_)) => Some(true),
             _ => Some(false),
-        }
+        };
+        (!self.0.is_empty(), image)
+    }
+
+    /// ARD replies carry no request nonce. Leave a tombstone after an image
+    /// timeout so a late image cannot satisfy a new paste or text request.
+    pub fn reply(&mut self) -> Option<bool> {
+        let (_, image) = self.front();
+        self.0.pop_front();
+        image
     }
 }
 
@@ -1005,9 +1028,19 @@ mod tests {
         reads.0.push_back(ReadKind::Image(Instant::now()));
         reads.push(false).unwrap();
         reads.push(true).unwrap();
-        assert!(reads.expire());
+        assert_eq!(reads.expire(), 1);
         assert_eq!(reads.reply(), None);
         assert_eq!(reads.reply(), Some(false));
         assert_eq!(reads.reply(), Some(true));
+        reads.push(false).unwrap();
+        reads.0.push_back(ReadKind::Image(Instant::now()));
+        reads.push(false).unwrap();
+        assert_eq!(reads.front(), (true, Some(false)));
+        assert_eq!(reads.expire(), 2);
+        assert_eq!(reads.expire(), 0);
+        assert_eq!(reads.reply(), None);
+        assert_eq!(reads.reply(), None);
+        assert_eq!(reads.reply(), Some(false));
+        assert_eq!(reads.front(), (false, Some(false)));
     }
 }

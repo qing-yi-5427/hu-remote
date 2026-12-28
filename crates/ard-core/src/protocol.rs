@@ -278,6 +278,8 @@ impl Input {
                         | Self::CancelTransfer(_)
                         | Self::TimeoutTransfer(..)
                         | Self::TimeoutImage
+                        | Self::RequestClipboard
+                        | Self::RequestImage
                 )
             {
                 return Ok(());
@@ -349,6 +351,7 @@ impl Input {
             }
             Self::ViewOnly(enabled) => {
                 if enabled {
+                    shared.retire_reads(crate::exchange::Reads::cancel);
                     for key in state.pressed.drain(..).rev() {
                         send(writer, &key_event(key, false))?;
                     }
@@ -461,6 +464,12 @@ impl Input {
             }
             Self::RequestClipboard | Self::RequestImage => {
                 if shared.advanced.enabled {
+                    if shared.advanced.writable().is_err() {
+                        // The caller already armed a slot. Previous reads are no longer
+                        // authorized. Retire them first, then this unsent request.
+                        shared.retire_reads(|reads| reads.cancel() + 1);
+                        return Ok(());
+                    }
                     shared
                         .advanced
                         .reads
@@ -473,11 +482,7 @@ impl Input {
                     &clipboard_request(shared.clipboard_id.load(Ordering::Acquire)),
                 )?;
             }
-            Self::TimeoutImage => {
-                if shared.advanced.reads.lock().unwrap().expire() {
-                    shared.send_event(Event::ClipboardUnavailable);
-                }
-            }
+            Self::TimeoutImage => shared.retire_reads(crate::exchange::Reads::expire),
             Self::ClipboardImage(mut data) => {
                 data[4..8]
                     .copy_from_slice(&shared.clipboard_id.load(Ordering::Acquire).to_be_bytes());
@@ -1037,16 +1042,15 @@ impl Protocol {
             return reader.skip(size);
         }
         let advanced = shared.advanced.enabled;
-        let image = if advanced {
-            let Some(image) = shared.advanced.reads.lock().unwrap().reply() else {
-                return reader.skip(size);
-            };
-            if shared.advanced.writable().is_err() {
-                return reader.skip(size);
-            }
-            image
+        let (tracked, image) = if advanced {
+            shared.advanced.reads.lock().unwrap().front()
         } else {
-            false
+            (false, Some(false))
+        };
+        let Some(image) = image.filter(|_| !advanced || shared.advanced.writable().is_ok()) else {
+            reader.skip(size)?;
+            shared.complete_read(tracked, None);
+            return Ok(());
         };
         let (plain_limit, packed_limit) = if advanced {
             (crate::exchange::MAX_PLAIN, crate::exchange::MAX_PACKED)
@@ -1083,12 +1087,15 @@ impl Protocol {
                 Event::ClipboardUnavailable
             }
         };
-        shared.clipboard_id.store(id, Ordering::Release);
-        if advanced
-            || matches!(reply, Event::Clipboard(_))
-            || shared.clipboard_caller_requests.load(Ordering::Acquire)
-        {
-            shared.send_event(reply);
+        if advanced {
+            shared.complete_read(tracked, Some((id, reply)));
+        } else {
+            shared.clipboard_id.store(id, Ordering::Release);
+            if matches!(reply, Event::Clipboard(_))
+                || shared.clipboard_caller_requests.load(Ordering::Acquire)
+            {
+                shared.send_event(reply);
+            }
         }
         Ok(())
     }
