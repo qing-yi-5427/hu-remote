@@ -38,6 +38,8 @@ internal object SessionNative {
     external fun upload(handle: Long, epoch: Int, textures: IntArray, limit: Int, stride: Boolean, previous: Long): Long
     external fun isDesktop(handle: Long, epoch: Int): Boolean
     external fun writable(handle: Long, epoch: Int): Boolean
+    external fun confirmTyping(handle: Long, epoch: Int): Long
+    external fun confirmedText(handle: Long, epoch: Int, serial: Long, value: ByteArray): Boolean
     external fun keys(handle: Long, epoch: Int, edges: IntArray): Boolean
     external fun pointer(handle: Long, epoch: Int, x: Int, y: Int, buttons: Int): Boolean
     external fun scroll(handle: Long, epoch: Int, x: Int, y: Int, dx: Float, dy: Float): Boolean

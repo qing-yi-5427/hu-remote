@@ -109,6 +109,7 @@ def details(reports):
             check("monitors" in samples and not native_startup.failures(samples), "startup verification failed")
             checked["startupCases"] = list(native_startup.CASES.values())
             checked["displaySelections"] = list(native_startup.Monitors.sequence)
+            checked["confirmedEdges"] = samples["monitors"][0]["confirmedEdges"]
         else:
             sample = data["sample"]
             check(not native_resize.failures(sample), "window verification failed")

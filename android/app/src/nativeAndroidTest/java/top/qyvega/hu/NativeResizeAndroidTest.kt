@@ -59,8 +59,10 @@ class NativeResizeAndroidTest {
 
     private fun ActivityScenario<MainActivity>.exercise() {
         val original = picture(1920, 1080, 0)
+        lateinit var initialApproval: (String) -> Boolean
         onActivity { a ->
             val view = checkNotNull(a.session?.web)
+            initialApproval = checkNotNull((view.pipe.target as Viewer).confirmTyping())
             view.pipe.move(.5f, .5f, false)
             view.pipe.button(1)
             view.layoutParams = FrameLayout.LayoutParams(1280, 720)
@@ -80,6 +82,7 @@ class NativeResizeAndroidTest {
             val view = checkNotNull(a.session?.web)
             assertTrue(view.acceptsInput)
             assertTrue(checkNotNull(a.session).exchange.permitted)
+            assertNull((view.pipe.target as Viewer).confirmTyping())
             view.pipe.move(.3f, .3f, false)
             view.pipe.button(1)
             view.pipe.wheel(0f, 3f)
@@ -92,12 +95,17 @@ class NativeResizeAndroidTest {
         val unchanged = picture(1920, 1080, original)
         onActivity { a ->
             val view = checkNotNull(a.session?.web)
+            // Same dimensions, new stream. Keep F8 working during resize,
+            // but do not transfer the old confirmation to this picture.
             view.pipe.move(.2f, .2f, false)
             view.pipe.button(0)
+            assertTrue(view.pipe.canTypeConfirmed)
+            assertFalse(initialApproval("stale"))
         }
         val replacement = picture(1280, 720, unchanged)
         onActivity { a ->
             val view = checkNotNull(a.session?.web)
+            assertNotNull((view.pipe.target as Viewer).confirmTyping())
             view.pipe.move(.5f, .5f, false)
             assertEquals(640, view.pipe.geometry.remoteX)
             assertEquals(360, view.pipe.geometry.remoteY)
@@ -115,6 +123,7 @@ class NativeResizeAndroidTest {
             assertFalse(state.getBoolean("geometryPending"))
             assertEquals(replacement, state.getLong("sinkGeneration"))
             assertTrue(checkNotNull(a.session).exchange.permitted)
+            assertNull((view.pipe.target as Viewer).confirmTyping())
         }
     }
 

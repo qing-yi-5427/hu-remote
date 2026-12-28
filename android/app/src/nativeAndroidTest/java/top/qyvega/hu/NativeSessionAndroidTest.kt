@@ -92,6 +92,8 @@ class NativeSessionAndroidTest {
             assertTrue(secret.all { it == 0.toByte() })
             assertTrue(SessionNative.isDesktop(id,7))
             assertFalse(SessionNative.isDesktop(id,6))
+            assertEquals(0L, SessionNative.confirmTyping(id,6))
+            assertFalse(SessionNative.confirmedText(id,6,1L,"x".toByteArray()))
             val edges = intArrayOf(97,-97)
             assertTrue(SessionNative.keys(id,7,edges))
             assertFalse(SessionNative.keys(id,6,edges))

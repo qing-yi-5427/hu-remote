@@ -59,6 +59,7 @@ struct Connection {
     read_only: bool,
     observing: AtomicBool,
     exchange: exchange::Transfers,
+    confirmation: Option<Mutex<input::Confirmation>>,
     media: Option<Arc<media::Sink>>,
 }
 
@@ -372,6 +373,7 @@ fn pump(
         read_only: o.read_only || o.auth == "observe",
         observing: AtomicBool::new(o.observing || o.read_only),
         exchange: exchange::Transfers::default(),
+        confirmation: (o.auth == "account").then(Mutex::default),
         media: playback.as_ref().map(|p| p.sink.clone()),
     });
     {

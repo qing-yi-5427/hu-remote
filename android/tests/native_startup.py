@@ -163,6 +163,28 @@ class Monitors(mac.Session):
         }
 
 
+class AndroidMonitors(Monitors):
+    """Only the fixed synthetic sample is allowed, on the first confirmed screen."""
+    SYMBOLS = (65, 0xE9, 0x100754C, 0x101F600, 0xFF0D, 0xFF09) + (46,) * 50
+    EDGES = len(SYMBOLS) * 2
+    typed = 0
+
+    def dispatch(self, message):
+        if message[0] in (4, 255):
+            mac.check(self.selections == [31] and self.typed < self.EDGES, "typing-target")
+            key = self.SYMBOLS[self.typed // 2]
+            expected = bytes((4, 1 - self.typed % 2, 0, 0)) + mac.u32(key)
+            mac.check(message == expected, "typing-order")
+            self.typed += 1
+            return
+        if message[0] == 13 and self.selections:
+            mac.check(self.typed == self.EDGES, "typing-incomplete")
+        super().dispatch(message)
+
+    def record(self, gap):
+        return dict(super().record(gap), confirmedEdges=self.typed)
+
+
 def failures(samples):
     problems = []
     for case in CASES.values():
@@ -201,6 +223,8 @@ def failures(samples):
             or rows[0]["selections"] != list(Monitors.sequence)
         ):
             problems.append("monitors/selection")
+        if len(rows) == 1 and rows[0].get("confirmedEdges") != AndroidMonitors.EDGES:
+            problems.append("monitors/typing")
     return problems
 
 
@@ -238,7 +262,7 @@ def fixture(tablet, report=None):
                             now = time.monotonic()
                             gap = round((now - finished[case]) * 1000) if case in finished else None
                             peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                            session = Monitors(peer, key) if case == "monitors" else Silent(peer, key, case)
+                            session = AndroidMonitors(peer, key) if case == "monitors" else Silent(peer, key, case)
                             session.run()
                             samples[case].append(session.record(gap))
                             finished[case] = time.monotonic()

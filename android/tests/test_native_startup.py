@@ -101,7 +101,7 @@ class StartupTests(unittest.TestCase):
             server.dispatch(b"\x02\0\0\x01\0\0\0\0")
 
     def test_monitor_sequence_rejects_stale_index_and_allows_all_displays(self):
-        session = startup.Monitors(Mock(), Mock())
+        session = startup.AndroidMonitors(Mock(), Mock())
         session.paint = Mock()
         session.send = Mock()
         session.stats["encrypted"] = True
@@ -110,7 +110,21 @@ class StartupTests(unittest.TestCase):
             return bytes([13, int(d is None), 0, 0]) + startup.mac.u32(d or 0)
 
         self.assertEqual(startup.Monitors.sequence, (31, 50, 150, 142, 231, None))
-        for selected in startup.Monitors.sequence[:-1]:
+        first_key = bytes((4, 1, 0, 0)) + startup.mac.u32(65)
+        with self.assertRaises(startup.mac.ProtocolError):
+            session.dispatch(first_key)
+        session.dispatch(select(31))
+        with self.assertRaises(startup.mac.ProtocolError):
+            session.dispatch(select(50))
+        with self.assertRaises(startup.mac.ProtocolError):
+            session.dispatch(bytes((4, 0, 0, 0)) + startup.mac.u32(65))
+        for key in (65, 233, 0x0100754C, 0x0101F600, 65293, 65289, *([46] * 50)):
+            for pressed in (1, 0):
+                session.dispatch(bytes((4, pressed, 0, 0)) + startup.mac.u32(key))
+        self.assertEqual(session.typed, 112)
+        with self.assertRaises(startup.mac.ProtocolError):
+            session.dispatch(first_key)
+        for selected in startup.Monitors.sequence[1:-1]:
             session.dispatch(select(selected))
         with self.assertRaises(startup.mac.ProtocolError):
             session.dispatch(select(242))
@@ -120,6 +134,8 @@ class StartupTests(unittest.TestCase):
         session.dispatch(select(None))
         rows["monitors"] = [session.record(None)]
         self.assertEqual(startup.failures(rows), [])
+        rows["monitors"][0].pop("confirmedEdges")
+        self.assertEqual(startup.failures(rows), ["monitors/typing"])
 
     def test_no_legacy_or_unscoped_host_route(self):
         tablet = Mock(native=False)

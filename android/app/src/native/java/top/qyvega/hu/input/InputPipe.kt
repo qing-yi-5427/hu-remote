@@ -43,6 +43,10 @@ internal class InputPipe(
     private val physical = mutableSetOf<Int>()
     private var pending: Deferred? = null
 
+    // A confirmed login must neither overtake a paste nor form a shortcut.
+    val canTypeConfirmed get() = active && target != null && pending == null &&
+        held.isEmpty() && physical.isEmpty() && !dragging && !zooming && !awaitingRaster
+
     private fun interface Action { fun send() }
     private class Deferred {
         var queued = 0

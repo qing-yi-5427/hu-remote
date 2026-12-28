@@ -35,6 +35,12 @@ internal class Viewer(
     private val benchmark = BuildConfig.DEBUG && testPage?.substringBefore('?')=="media-test.html"
     private val page = if (benchmark) base+testPage else url()
 
+    // Archived QA behavior. Only the native variant has a Rust session.
+    fun confirmTyping(): ((String) -> Boolean)? = { text ->
+        web.typeText(text)
+        true
+    }
+
     private fun url(): String {
         val p=s.route
         val prefix=Uri.parse(base).path!!.trimStart('/')

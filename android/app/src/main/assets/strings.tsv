@@ -241,6 +241,7 @@ SSH 主机指纹已更改，连接已阻止	SSH 主機指紋已變更，已阻�
 未知	未知	Unknown	不明	알 수 없음	Unbekannt	Inconnu	Desconocido
 最近 1 秒的桌面更新	最近 1 秒的桌面更新	Desktop updates (last 1 s)	直近 1 秒間のデスクトップ更新	최근 1초간 데스크탑 업데이트	Desktop-Aktualisierungen (letzte 1 s)	Mises à jour du bureau sur 1 s	Actualizaciones del escritorio en 1 s
 %d 次	%d 次	%d	%d 回	%d회	%d	%d	%d
+无法确认当前输入目标，请重新验证。	無法確認目前的輸入目標，請重新驗證。	Couldn’t confirm the input target. Verify again.	入力先を確認できません。もう一度認証してください。	입력 대상을 확인할 수 없습니다. 다시 인증하세요.	Eingabeziel konnte nicht bestätigt werden. Bitte erneut authentifizieren.	Impossible de confirmer la destination de la saisie. Authentifiez-vous à nouveau.	No se pudo confirmar el destino de la entrada. Vuelve a verificar tu identidad.
 解锁 Mac	解鎖 Mac	Unlock Mac	Mac のロックを解除	Mac 잠금 해제	Mac entsperren	Déverrouiller le Mac	Desbloquear Mac
 请确认焦点在 Mac 密码框。验证后将输入登录密码。	請確認游標位於 Mac 密碼欄位。驗證後將輸入登入密碼。	Make sure the Mac password field is focused. Hu will type your login password after verification.	Mac のパスワード欄が選択されていることを確認してください。認証後にログインパスワードを入力します。	Mac 암호 입력란에 커서가 있는지 확인하세요. 인증 후 로그인 암호가 입력됩니다.	Prüfe, ob das Passwortfeld auf dem Mac aktiv ist. Nach der Bestätigung gibt Hu dein Anmeldepasswort ein.	Vérifiez que le champ de mot de passe du Mac est actif. Après vérification, Hu saisira votre mot de passe.	Asegúrate de que el campo de contraseña del Mac esté activo. Tras la verificación, Hu escribirá tu contraseña de inicio de sesión.
 验证	驗證	Verify	認証	인증	Bestätigen	Vérifier	Verificar

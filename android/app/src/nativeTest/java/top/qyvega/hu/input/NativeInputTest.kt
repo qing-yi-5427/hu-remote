@@ -38,6 +38,27 @@ class NativeInputTest {
         begin()
     }
 
+    @Test fun confirmedTextNeverOvertakesPasteOrInheritsShortcutState() {
+        assertTrue(pipe.canTypeConfirmed)
+        pipe.keys(listOf(command))
+        assertFalse(pipe.canTypeConfirmed)
+        pipe.keys(listOf(118, -118, -command))
+        assertFalse(pipe.canTypeConfirmed)
+        checkNotNull(sink.resume)(true)
+        assertTrue(pipe.canTypeConfirmed)
+        assertEquals(listOf(command, 118, -118, -command), sink.edges)
+        pipe.resizing(true)
+        assertFalse(pipe.canTypeConfirmed)
+        pipe.resizing(false)
+        assertTrue(pipe.canTypeConfirmed)
+        pipe.button(1)
+        assertFalse(pipe.canTypeConfirmed)
+        pipe.button(0)
+        assertTrue(pipe.canTypeConfirmed)
+        pipe.release(deactivate = true)
+        assertFalse(pipe.canTypeConfirmed)
+    }
+
     @Test fun deferredImagePasteOrdersSubsequentEdges() {
         val chord = listOf(command,118,-118,99,-99,-command)
         pipe.keys(chord)

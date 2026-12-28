@@ -66,7 +66,7 @@ class Summary(TestCase):
 
     def test_extra_fields_never_leave_the_independent_fixture_reports(self):
         startup = test_native_startup.verified()
-        startup["monitors"] = [dict(error=False, encrypted=True,
+        startup["monitors"] = [dict(error=False, encrypted=True, confirmedEdges=112,
                                     selections=list(validation.native_startup.Monitors.sequence))]
         guest = list(map(test_native_guest.record, validation.native_guest.guest.CASES))
         resize = dict(authenticated=True, encrypted=True, virtualRequest=True, requestCount=2, offers=3,

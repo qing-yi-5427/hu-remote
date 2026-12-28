@@ -523,10 +523,15 @@ internal class RemoteSession(
                 body.add(line,gap=7)
             }
             if (authenticated && profile.auth=="account") option("lock",t("解锁 Mac")) {
+                val owner=viewer
+                fun unavailable() = a.notice(t("无法确认当前输入目标，请重新验证。"))
+                val send=owner?.confirmTyping()
+                if (send==null) return@option unavailable()
                 ask(t("解锁 Mac"),t("请确认焦点在 Mac 密码框。验证后将输入登录密码。"),t("验证")) {
                     a.verify(t("解锁 Mac")) {
                         afterFocus {
-                            if (a.session===this@RemoteSession && ready && !observing) web?.typeText(login.password)
+                            if (a.session===this@RemoteSession && ready && !observing &&
+                                (viewer!==owner || !send(login.password))) unavailable()
                         }
                     }
                 }

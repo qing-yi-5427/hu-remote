@@ -15,6 +15,96 @@ fn apply(id: jlong, epoch: jint, work: impl FnOnce(&Connection) -> bool) -> jboo
     .into()
 }
 
+/// At most one confirmation per authenticated account. A new dialog supersedes
+/// the previous one. Neither the permit nor the text lives in the Java token.
+#[derive(Default)]
+pub(super) struct Confirmation {
+    serial: jlong,
+    permit: Option<ard_core::TypingPermit>,
+}
+
+impl Confirmation {
+    fn issue(&mut self, connection: &Connection) -> jlong {
+        self.permit = None;
+        if !connection.writable() {
+            return 0;
+        }
+        let Some(serial) = self.serial.checked_add(1) else {
+            return 0;
+        };
+        self.serial = serial;
+        self.permit = connection.control.typing_permit();
+        if self.permit.is_some() { serial } else { 0 }
+    }
+
+    fn take(&mut self, serial: jlong) -> Option<ard_core::TypingPermit> {
+        if serial != self.serial || serial <= 0 {
+            return None;
+        }
+        self.permit.take()
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_confirmTyping(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+) -> jlong {
+    catch_unwind(|| {
+        let c = connection(id, epoch)?;
+        Some(c.confirmation.as_ref()?.lock().ok()?.issue(&c))
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+fn account_text(bytes: &[u8]) -> Option<&str> {
+    if !(1..=63).contains(&bytes.len()) || bytes.contains(&0) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_confirmedText(
+    env: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    serial: jlong,
+    input: JByteArray,
+) -> jboolean {
+    apply(id, epoch, |c| {
+        let Some(slot) = &c.confirmation else {
+            return false;
+        };
+        let Some(permit) = slot.lock().ok().and_then(|mut slot| slot.take(serial)) else {
+            return false;
+        };
+        if !c.writable() || !permit.valid_for(&c.control) {
+            return false;
+        }
+        let Ok(len @ 1..=63) = env.get_array_length(&input) else {
+            return false;
+        };
+        let Ok(bytes) = env.convert_byte_array(&input) else {
+            return false;
+        };
+        let bytes = Zeroizing::new(bytes);
+        if env
+            .set_byte_array_region(&input, 0, &[0; 63][..len as usize])
+            .is_err()
+        {
+            return false;
+        }
+        account_text(&bytes)
+            .is_some_and(|text| c.control.type_text_with_permit(text, &permit).is_ok())
+    })
+}
+
 fn point(x: jint, y: jint) -> Option<(u16, u16)> {
     Some((x.try_into().ok()?, y.try_into().ok()?))
 }
@@ -359,6 +449,16 @@ mod tests {
         assert_eq!(followed_size(exact, 3), Err(()));
         assert_eq!(followed_size(exact, old | 3), Err(()));
         assert_eq!(followed_size(exact, -1), Err(()));
+    }
+
+    #[test]
+    fn account_text_matches_the_login_byte_limit_and_rejects_malformed_input() {
+        let sample = format!("A\u{e9}\u{754c}\u{1f600}\r\n\t{}", ".".repeat(50));
+        assert_eq!(sample.len(), 63);
+        assert_eq!(account_text(sample.as_bytes()), Some(sample.as_str()));
+        for invalid in [&[][..], &[0], b"x\0z", &[0xc0, 0x80], &[b'X'; 64]] {
+            assert!(account_text(invalid).is_none());
+        }
     }
 
     #[test]

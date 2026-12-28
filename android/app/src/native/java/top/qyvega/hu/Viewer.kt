@@ -460,6 +460,21 @@ internal class Viewer(
 
     val writable get() = SessionNative.writable(handle, epoch)
 
+    /** Snapshot before opening either confirmation prompt. The modal dialog
+     * can own focus now. The input overlay must own it again at submission. */
+    fun confirmTyping(): ((String) -> Boolean)? {
+        val attempt = epoch
+        fun available() = current && attempt == epoch && profile.auth == "account" &&
+            s.ready && !s.observing && !videoHidden && !resizing && a.canInteract && web.remoteInput
+        if (!available()) return null
+        val token = SessionNative.confirmTyping(handle, attempt)
+        if (token <= 0L) return null
+        return ConfirmedTyping(token, { available() && web.acceptsInput && web.pipe.canTypeConfirmed }) { serial, bytes ->
+            playback?.input()
+            SessionNative.confirmedText(handle, attempt, serial, bytes)
+        }
+    }
+
     override fun keys(edges: IntArray): Boolean {
         playback?.input()
         return SessionNative.keys(handle, epoch, edges)

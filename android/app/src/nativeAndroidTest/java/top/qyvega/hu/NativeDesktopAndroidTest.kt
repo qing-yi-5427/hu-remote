@@ -170,6 +170,25 @@ class NativeDesktopAndroidTest {
 
             // Main is first on the wire and second in framebuffer order.
             acknowledged(1)
+            lateinit var earlier: (String) -> Boolean
+            input { view ->
+                val owner = view.pipe.target as Viewer
+                val session = checkNotNull((view.context as MainActivity).session)
+                val revoked = checkNotNull(owner.confirmTyping())
+                assertTrue(session.observe(true))
+                assertNull(owner.confirmTyping())
+                assertTrue(session.observe(false))
+                assertTrue(view.pipe.canTypeConfirmed)
+                assertFalse(revoked("revoked"))
+                val replaced = checkNotNull(owner.confirmTyping())
+                val accepted = checkNotNull(owner.confirmTyping())
+                assertFalse(replaced("stale"))
+                // Synthetic text only. Verify all 112 encrypted edges at the peer.
+                val fixture = "Aé界😀\r\n\t" + ".".repeat(50)
+                assertTrue(accepted(fixture))
+                assertFalse(accepted(fixture))
+                earlier = checkNotNull(owner.confirmTyping())
+            }
             menu()
             onActivity { a ->
                 assertNotNull(a.option("2   ·   384 × 600"))
@@ -177,6 +196,18 @@ class NativeDesktopAndroidTest {
                 assertTrue(checkNotNull(a.option("1   ·   312 × 600")).performClick())
             }
             acknowledged(2) // selected physical peer follows renumbering
+            await("interactive after display selection") {
+                var focused = false
+                input { focused = it.acceptsInput && it.pipe.canTypeConfirmed }
+                focused
+            }
+            // The raster is still 960x600. Changing the monitor must revoke
+            // the earlier grant even if no backing-size change occurred.
+            input { view ->
+                assertFalse(earlier("other"))
+                val owner = view.pipe.target as Viewer
+                assertNotNull(owner.confirmTyping())
+            }
             menu()
             onActivity { a ->
                 // Keep this menu open while the old left display disappears.
