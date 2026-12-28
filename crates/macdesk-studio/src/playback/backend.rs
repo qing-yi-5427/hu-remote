@@ -68,6 +68,13 @@ impl Backend {
         }
     }
 
+    pub fn refresh_display(&mut self) -> Result<()> {
+        match self {
+            Self::Nvdec(gpu) => gpu.refresh_display(),
+            Self::Avc(gpu) => gpu.refresh_display(),
+        }
+    }
+
     pub fn pointer(&mut self, next: Option<&crate::native_video::LocalPointer>) -> Result<()> {
         match self {
             Self::Nvdec(gpu) => gpu.pointer(next),

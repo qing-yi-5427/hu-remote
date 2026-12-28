@@ -7,6 +7,45 @@ use windows::Win32::{
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow},
 };
 
+/// The legacy bridge negotiates a fixed format and needs an error if that
+/// format is lost. A native window can retain the same YUV atlas and change
+/// just the presentation format when moving between monitors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Policy {
+    Sdr,
+    LegacyWide,
+    FollowDisplay,
+}
+
+impl Policy {
+    pub(super) fn new(native: bool, wide: bool) -> Self {
+        match (native, wide) {
+            (_, false) => Self::Sdr,
+            (false, true) => Self::LegacyWide,
+            (true, true) => Self::FollowDisplay,
+        }
+    }
+
+    pub(super) fn read(self, hwnd: isize) -> super::Report<Option<f32>> {
+        self.select(|| {
+            display_white(
+                HWND(hwnd as *mut std::ffi::c_void),
+                self == Self::FollowDisplay,
+            )
+        })
+    }
+
+    fn select(self, read: impl FnOnce() -> Option<f32>) -> super::Report<Option<f32>> {
+        match self {
+            Self::Sdr => Ok(None),
+            Self::LegacyWide => read()
+                .map(Some)
+                .ok_or("Windows Advanced Color is inactive on the video display"),
+            Self::FollowDisplay => Ok(read()),
+        }
+    }
+}
+
 // The installed bindings predate this packet. Its source is wingdi.h in
 // the Microsoft Windows SDK. The anonymous union is backed by one UINT32.
 #[repr(C)]
@@ -23,7 +62,7 @@ const WCG: i32 = 1;
 const HDR: i32 = 2;
 const ADVANCED_COLOR_ACTIVE: u32 = 1 << 1;
 
-pub(super) fn display_white(hwnd: HWND) -> Option<f32> {
+fn display_white(hwnd: HWND, allow_v1: bool) -> Option<f32> {
     // SAFETY: Studio owns the HWND. All Win32 requests are read-only and
     // each output array is sized for the previous buffer-size result.
     unsafe {
@@ -75,10 +114,10 @@ pub(super) fn display_white(hwnd: HWND) -> Option<f32> {
                 {
                     continue;
                 }
-                let next = target_white(&path.targetInfo)?;
+                let next = target_white(&path.targetInfo, allow_v1)?;
                 if white.is_some_and(|previous| previous != next) {
-                    // A clone driving different output modes is safer on the
-                    // browser's display-managed path.
+                    // A clone driving different output modes cannot have
+                    // one correct scene-referred SDR reference white.
                     return None;
                 }
                 white = Some(next);
@@ -89,7 +128,22 @@ pub(super) fn display_white(hwnd: HWND) -> Option<f32> {
     }
 }
 
-unsafe fn target_white(target: &DISPLAYCONFIG_PATH_TARGET_INFO) -> Option<f32> {
+fn v1_mode(flags: u32) -> Option<i32> {
+    const WIDE_ENFORCED: u32 = 1 << 2;
+    const FORCE_DISABLED: u32 = 1 << 3;
+    if flags & (ADVANCED_COLOR_ACTIVE | FORCE_DISABLED) != ADVANCED_COLOR_ACTIVE {
+        return None;
+    }
+    Some(if flags & WIDE_ENFORCED != 0 { WCG } else { HDR })
+}
+
+fn sdr_multiplier(level: u32) -> Option<f32> {
+    (1..=125000)
+        .contains(&level)
+        .then_some(level as f32 / 1000.0)
+}
+
+unsafe fn target_white(target: &DISPLAYCONFIG_PATH_TARGET_INFO, allow_v1: bool) -> Option<f32> {
     let mut color = AdvancedColorInfo2 {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: ADVANCED_COLOR_INFO_2,
@@ -103,12 +157,33 @@ unsafe fn target_white(target: &DISPLAYCONFIG_PATH_TARGET_INFO) -> Option<f32> {
         mode: 0,
     };
     // SAFETY: The header describes the whole stack-allocated SDK packet.
-    if unsafe { DisplayConfigGetDeviceInfo(&mut color.header) } != 0
-        || color.flags & ADVANCED_COLOR_ACTIVE == 0
-    {
+    let mode = if unsafe { DisplayConfigGetDeviceInfo(&mut color.header) } == 0 {
+        if color.flags & ADVANCED_COLOR_ACTIVE == 0 {
+            return None;
+        }
+        color.mode
+    } else if allow_v1 {
+        // Windows 10 exposes only the first packet. An active non-WCG
+        // path still requires a valid target SDR white measurement below.
+        let mut old = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                size: size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                ..color.header
+            },
+            ..Default::default()
+        };
+        // SAFETY: The OS initializes the union on a successful query.
+        unsafe {
+            if DisplayConfigGetDeviceInfo(&mut old.header) != 0 {
+                return None;
+            }
+            v1_mode(old.Anonymous.value)?
+        }
+    } else {
         return None;
-    }
-    match color.mode {
+    };
+    match mode {
         WCG => Some(1.0),
         HDR => {
             let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
@@ -121,10 +196,44 @@ unsafe fn target_white(target: &DISPLAYCONFIG_PATH_TARGET_INFO) -> Option<f32> {
             };
             // SAFETY: The HDR path reads the selected target's white level
             // in thousandths of the 80-nit scRGB reference white.
-            (unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == 0
-                && (1..=125000).contains(&white.SDRWhiteLevel))
-            .then_some(white.SDRWhiteLevel as f32 / 1000.0)
+            if unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == 0 {
+                sdr_multiplier(white.SDRWhiteLevel)
+            } else {
+                None
+            }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_display_follows_sdr_wcg_and_hdr_without_changing_legacy_contract() {
+        for native in [false, true] {
+            assert_eq!(Policy::new(native, false).select(|| panic!()), Ok(None));
+        }
+        let old = Policy::new(false, true);
+        assert!(old.select(|| None).is_err());
+        assert_eq!(old.select(|| Some(3.25)), Ok(Some(3.25)));
+        let native = Policy::new(true, true);
+        for white in [None, Some(1.0), Some(3.25), Some(2.5), None] {
+            assert_eq!(native.select(|| white), Ok(white));
+        }
+    }
+
+    #[test]
+    fn old_packet_requires_active_color_and_a_bounded_hdr_white_level() {
+        assert_eq!(v1_mode(1), None);
+        assert_eq!(v1_mode(5), None);
+        assert_eq!(v1_mode(3), Some(HDR));
+        assert_eq!(v1_mode(7), Some(WCG));
+        assert_eq!(v1_mode(11), None);
+        assert_eq!(sdr_multiplier(0), None);
+        assert_eq!(sdr_multiplier(1_000), Some(1.0));
+        assert_eq!(sdr_multiplier(3_250), Some(3.25));
+        assert_eq!(sdr_multiplier(125_001), None);
     }
 }

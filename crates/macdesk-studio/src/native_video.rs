@@ -91,7 +91,7 @@ impl VideoSurface {
         if hwnd == 0 {
             return Err("missing video window");
         }
-        let window = gpu::WindowSurface::new(hwnd);
+        let window = gpu::WindowSurface::for_native(hwnd);
         let lifetime = window.begin_media().ok_or("video window lifetime")?;
         Ok(Self {
             window,
@@ -278,6 +278,14 @@ impl GpuDecoder {
             .pointer(next)
     }
 
+    pub(crate) fn refresh_display(&mut self) -> Report<()> {
+        let flow = &mut self.decoder.flow;
+        flow.gpu
+            .as_mut()
+            .expect("GPU decoder")
+            .check_output_mode(&mut flow.gpu_perf)
+    }
+
     pub fn sample(&mut self, x: u16, y: u16) {
         self.decoder
             .flow
@@ -301,6 +309,14 @@ impl GpuDecoder {
 
 #[cfg(test)]
 impl GpuDecoder {
+    pub(crate) fn check_display_switch(&mut self) {
+        let flow = &mut self.decoder.flow;
+        flow.gpu
+            .as_mut()
+            .unwrap()
+            .check_display_switch(&mut flow.gpu_perf);
+    }
+
     pub(crate) fn staged_pixels(&self, token: i64) -> Vec<u8> {
         self.decoder.flow.gpu.as_ref().unwrap().staged_pixels(token)
     }

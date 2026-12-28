@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "profiles.rs"]
+mod profiles;
 use windows_core::Interface;
 
 use crate::native_video::GpuDecoder;
@@ -126,6 +129,9 @@ macro_rules! call {
     }
 }
 
+#[path = "recovery.rs"]
+mod recovery;
+
 impl TestDecoder {
     fn name(&self) -> &'static str {
         match self {
@@ -185,16 +191,29 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
     stream.answer.video.stripes = stripes;
     let window = Window::new();
     let surface = VideoSurface::new(window.0 as isize).unwrap();
-    let mut d = if mode == "nvdec" {
-        TestDecoder::Nvidia(Box::new(GpuDecoder::new(&surface, stream, false).unwrap()))
-    } else {
-        let hardware = matches!(mode, "hardware" | "auto");
-        let warp = mode == "warp";
-        let device = graphics::device(adapter, hardware, warp).unwrap();
-        TestDecoder::Direct(Box::new(
-            AvcDecoder::with_device(&surface, stream, false, device, hardware, warp).unwrap(),
-        ))
-    };
+    let switch = env::var("HU_QA_DISPLAY_SWITCH").as_deref() == Ok("1");
+    if env::var("HU_QA_AVC_RECOVER").is_ok_and(|s| s != "0") {
+        recovery::verify(
+            &surface,
+            stream,
+            mode,
+            adapter,
+            data,
+            oracle.as_mut().unwrap(),
+            expected.len(),
+        );
+    }
+    let mut d = TestDecoder::open(&surface, stream, mode, adapter, switch);
+    let fallback = env::var("HU_QA_MF_FALLBACK").as_deref() == Ok("1");
+    if fallback {
+        let TestDecoder::Direct(d) = &mut d else {
+            panic!("need MF")
+        };
+        let Engine::Hardware(hw) = &mut d.engine else {
+            panic!("MF unavailable")
+        };
+        hw.reject_token = Some(5);
+    }
     let mut queue = CaptureQueue::<Layer>::new(stream).unwrap();
     let start = Instant::now();
     let gate = AssemblyGate::new(start);
@@ -242,6 +261,7 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
                     match &mut decoder.engine {
                         Engine::Hardware(hw) => hw.finish_clip(flow).unwrap(),
                         Engine::Software(sw) => sw.finish_clip(flow).unwrap(),
+                        Engine::TestHevc(_) => panic!("delayed HEVC output"),
                     }
                     assert!(flow.pending.is_empty());
                 }
@@ -270,10 +290,7 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
             );
             total_outputs += 1;
             if oracle.is_some() || don == 0 {
-                let pixels = match &d {
-                    TestDecoder::Direct(decoder) => decoder.flow.target.staged_pixels(layer.token),
-                    TestDecoder::Nvidia(decoder) => decoder.staged_pixels(layer.token),
-                };
+                let pixels = d.pixels(layer.token);
                 if let Some(oracle) = &mut oracle {
                     let mut packed = vec![0u8; expected.len()];
                     oracle
@@ -317,6 +334,12 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
                     .copied()
                     .collect();
                 verify_pixels(&cursor, &luma);
+                if switch {
+                    match &mut d {
+                        TestDecoder::Nvidia(decoder) => decoder.check_display_switch(),
+                        TestDecoder::Direct(decoder) => decoder.flow.target.check_display_switch(),
+                    }
+                }
             }
             assert!(queue.acknowledge(capture.source, Instant::now()));
             presented += 1;
@@ -343,10 +366,13 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
         p(99)
     );
     assert_eq!(presented, frames);
-    if mode == "hardware" {
+    if fallback {
+        assert_eq!(d.name(), "openh264-d3d11");
+    } else if mode == "hardware" {
         assert_eq!(d.name(), "mf-d3d11");
     }
     assert!(!call!(d, place(None)).unwrap());
+    assert!(!surface.window.has_attached_video());
     surface.revoke();
 }
 

@@ -34,7 +34,10 @@ impl NativePresenter {
         let peer = window.peer();
         let lifetime = peer.socket_lifetime();
         let binding = GpuTarget {
-            kind: NativeFormat::Avc420,
+            kind: match stream.codec {
+                ard_core::hp_media::VideoCodec::H264 => NativeFormat::Avc420,
+                ard_core::hp_media::VideoCodec::Hevc => NativeFormat::Hevc444,
+            },
             window,
             peer,
             width: video.width,
@@ -87,6 +90,10 @@ impl NativePresenter {
         next: Option<&crate::native_video::LocalPointer>,
     ) -> Report<()> {
         self.target.pointer(next)
+    }
+
+    pub(crate) fn refresh_display(&mut self) -> Report<()> {
+        self.target.check_output_mode(&mut self.perf)
     }
 
     pub(crate) fn sample(&mut self, x: u16, y: u16) {

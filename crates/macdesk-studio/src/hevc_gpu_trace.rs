@@ -91,6 +91,8 @@ impl PerfTrace {
                     start: Instant::now(),
                     phases: std::array::from_fn(|_| Samples::default()),
                     decode_batch_sizes: [0; 4],
+                    display_modes: Vec::new(),
+                    color_replays: 0,
                     next_dxgi_ms: 0.0,
                     dxgi_presentation: Vec::new(),
                     full: std::env::var_os("HU_QA_ALL_GPU_CALLS").is_some(),
@@ -148,6 +150,18 @@ impl PerfTrace {
         }
     }
 
+    pub(crate) fn color_output(&mut self, white: Option<f32>, replay: bool) {
+        let _ = (white, replay);
+        #[cfg(feature = "qa")]
+        if let Some(output) = &mut self.output {
+            output.color_replays += u64::from(replay);
+            if output.display_modes.len() < 64 {
+                let ms = output.start.elapsed().as_secs_f64() * 1000.0;
+                output.display_modes.push((ms, white));
+            }
+        }
+    }
+
     #[cfg(feature = "qa")]
     pub(crate) fn dxgi_presentation(&mut self, query: impl FnOnce() -> Option<(u32, i32)>) {
         let Some(output) = &mut self.output else {
@@ -183,6 +197,8 @@ impl Drop for PerfTrace {
                     "allCalls": ["displayColorRefresh"],
                     "workerLifetimeMs": output.start.elapsed().as_secs_f64() * 1000.0,
                     "decodeAheadBatchCountsForSizes1To4": output.decode_batch_sizes,
+                    "displayModes": output.display_modes,
+                    "colorReplays": output.color_replays,
                     "dxgiPresentationSamples": output.dxgi_presentation,
                     "parserSubmitIncludesCallbacks": true,
                     "phases": phases,
@@ -223,6 +239,8 @@ struct PerfOutput {
     start: Instant,
     phases: [Samples; PHASE_NAMES.len()],
     decode_batch_sizes: [u64; 4],
+    display_modes: Vec<(f64, Option<f32>)>,
+    color_replays: u64,
     next_dxgi_ms: f64,
     dxgi_presentation: Vec<(f64, Option<(u32, i32)>)>,
     full: bool,

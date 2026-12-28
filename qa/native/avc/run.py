@@ -7,6 +7,7 @@ import json
 import msvcrt
 import os
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -155,6 +156,9 @@ def private_run(binary, work, args, *, test=TEST):
         env = dict(os.environ, HU_QA_AVC_DESKTOP=desktop, HU_QA_AVC_PATH=str(work),
                    HU_QA_AVC_MODE=args.mode, HU_QA_AVC_ADAPTER=args.adapter,
                    HU_QA_AVC_WORKERS=str(getattr(args, "workers", 0)),
+                   HU_QA_DISPLAY_SWITCH="1" if getattr(args, "display_switch", False) else "0",
+                   HU_QA_AVC_RECOVER=str(getattr(args, "recover", 0)),
+                   HU_QA_MF_FALLBACK="1" if getattr(args, "mf_fallback", False) else "0",
                    HU_QA_AVC_HEVC="1" if args.hevc else "0",
                    HU_QA_AVC_APPLE="1" if args.apple else "0",
                    HU_QA_AVC_ORDERED="1" if args.ordered else "0")
@@ -192,12 +196,22 @@ if __name__ == "__main__":
     parser.add_argument("--target-dir", type=Path)
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--adapter", default="", help="case-insensitive adapter name fragment")
-    parser.add_argument("--mode", choices=["software", "hardware", "auto", "warp", "nvdec"],
+    parser.add_argument("--mode", choices=["software", "hardware", "auto", "warp", "nvdec", "hevc-cpu"],
                         default="auto")
     parser.add_argument("--frames", type=int, default=24)
+    parser.add_argument("--profiles", action="store_true",
+                        help="query D3D11 and in-box HEVC output profiles without clips")
+    parser.add_argument("--display-switch", action="store_true",
+                        help="test SDR/WCG/HDR swap-chain transitions without changing system settings")
+    parser.add_argument("--recover", type=int, default=0,
+                        help="repeat 1..8 synthetic IDR loss recovery and teardown cycles")
+    parser.add_argument("--mf-fallback", action="store_true",
+                        help="reject the fifth buffered MF input to check exact software startup replay")
     parser.add_argument("--workers", type=int, choices=[0, 2, 3], default=0,
                         help="test pre-initialization OpenH264 workers with a finite synthetic clip")
-    parser.add_argument("--hevc", action="store_true", help="NVDEC HEVC 4:4:4 synthetic stripes")
+    parser.add_argument("--hevc", action="store_true", help="8-bit HEVC 4:4:4 synthetic stripes")
+    parser.add_argument("--dll", type=Path,
+                        help="test a trusted optional --hevc library in an isolated folder")
     parser.add_argument("--apple", action="store_true", help="generate 16-reference High 5.2 POC0 stripes")
     parser.add_argument("--ordered", action="store_true",
                         help="signal zero reorder on synthetic Apple-like sequence only")
@@ -213,16 +227,37 @@ if __name__ == "__main__":
         parser.error("--ordered requires --apple")
     if args.workers and (args.mode != "software" or not args.small or not args.all_pixels):
         parser.error("--workers needs --mode software --small --all-pixels")
-    if args.hevc and (args.mode != "nvdec" or args.apple or args.small):
-        parser.error("--hevc needs --mode nvdec and cannot be used with --apple or --small")
+    if args.hevc and (args.mode not in {"nvdec", "hevc-cpu"} or args.apple or args.small):
+        parser.error("--hevc needs --mode nvdec or hevc-cpu and excludes --apple and --small")
+    if args.mode == "hevc-cpu":
+        if not args.hevc or not args.dll or not args.dll.is_file() or args.profiles:
+            parser.error("--mode hevc-cpu needs --hevc --dll PATH and excludes --profiles")
+    elif args.dll:
+        parser.error("--dll needs --mode hevc-cpu")
     if args.all_pixels and args.frames > 24:
         parser.error("--all-pixels needs <=24 captures")
+    if args.display_switch and (not args.all_pixels or args.profiles):
+        parser.error("--display-switch requires full pixel verification and an input clip")
+    if not 0 <= args.recover <= 8:
+        parser.error("--recover must be in [0, 8]")
+    if args.recover and (args.apple or args.workers or not args.all_pixels or args.profiles):
+        parser.error("--recover needs ordinary low-delay clips and --all-pixels")
+    if args.mf_fallback and (args.mode != "hardware" or not args.apple or not args.all_pixels
+                             or args.ordered or args.profiles):
+        parser.error("--mf-fallback needs --mode hardware --apple --all-pixels without --ordered")
     if args.mode in {"nvdec", "warp"} and args.adapter:
         parser.error("these modes do not select an adapter")
     binary = build(args)
     with tempfile.TemporaryDirectory(prefix="hu-avc-") as tmp:
         work = Path(tmp)
-        if args.mode != "nvdec" and not args.apple:
+        if args.profiles:
+            private_run(binary, work, args, test="avc_native::tests::profiles::private_profiles")
+            raise SystemExit(0)
+        if args.mode == "hevc-cpu":
+            shutil.copyfile(binary, work / "test.exe")
+            shutil.copyfile(args.dll, work / "hu-avcodec-aac.dll")
+            binary = str(work / "test.exe")
+        if args.mode not in {"nvdec", "hevc-cpu"} and not args.apple:
             fixture(work, "cropped", 1366, 768, 1, 768, args.frames, False, verify=args.all_pixels)
             if not args.small:
                 fixture(work, "fullhd", 1920, 1080, 1, 1080, args.frames, True, verify=args.all_pixels)

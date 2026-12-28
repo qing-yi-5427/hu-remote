@@ -187,6 +187,8 @@ pub(super) struct Hardware {
     _com: Apartment,
     started: bool,
     duration: i64,
+    #[cfg(test)]
+    pub(super) reject_token: Option<i64>,
 }
 
 impl Hardware {
@@ -237,6 +239,8 @@ impl Hardware {
                 _com: com,
                 started: false,
                 duration: 10_000_000 / (60 * i64::from(stripes.max(1))),
+                #[cfg(test)]
+                reject_token: None,
             })
         }
     }
@@ -331,6 +335,12 @@ impl Hardware {
             .get(&token)
             .and_then(|m| m.geometry)
             .ok_or("missing active AVC geometry")?;
+        #[cfg(test)]
+        if self.reject_token == Some(token) {
+            assert!(self.started && !flow.started);
+            assert_eq!(flow.pending.len(), 5);
+            return Err("test rejected fifth MF input");
+        }
         let first = !self.started;
         if first {
             self.configure(geometry)?;
@@ -442,5 +452,67 @@ impl Drop for Hardware {
                 .transform
                 .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
         }
+    }
+}
+
+/// Query the installed H.265 transform without submitting media. No GPU
+/// profile or successful SetInputType is evidence of 4:4:4 output on its own.
+#[cfg(test)]
+pub(super) fn hevc_outputs(device: &ID3D11Device) -> Report<Vec<windows_core::GUID>> {
+    let _com = Apartment::enter()?;
+    let platform = Platform::open()?;
+    // SAFETY: The device and MFT are owned by this dedicated test thread.
+    unsafe {
+        let mut reset = 0;
+        let manager: IMFDXGIDeviceManager = create(
+            |out| (platform.manager)(&mut reset, out),
+            "MF probe manager",
+        )?;
+        manager
+            .ResetDevice(device, reset)
+            .map_err(failed("MF probe reset"))?;
+        let transform: IMFTransform =
+            CoCreateInstance(&CLSID_MSH265DecoderMFT, None, CLSCTX_INPROC_SERVER)
+                .map_err(failed("Microsoft HEVC MFT unavailable"))?;
+        if transform
+            .GetAttributes()
+            .ok()
+            .and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).ok())
+            .unwrap_or(0)
+            != 0
+        {
+            transform
+                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+                .map_err(failed("MF HEVC manager"))?;
+        }
+        let input: IMFMediaType = create(|out| (platform.media_type)(out), "MF HEVC probe type")?;
+        input
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(failed("MF probe video"))?;
+        input
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_HEVC)
+            .map_err(failed("MF probe HEVC"))?;
+        input
+            .SetUINT64(&MF_MT_FRAME_SIZE, (3840u64 << 32) | 544)
+            .map_err(failed("MF probe dimensions"))?;
+        input
+            .SetUINT64(&MF_MT_FRAME_RATE, (240u64 << 32) | 1)
+            .map_err(failed("MF probe rate"))?;
+        transform
+            .SetInputType(0, &input, 0)
+            .map_err(failed("MF HEVC input"))?;
+        let mut subtypes = Vec::new();
+        for index in 0..32 {
+            let Ok(media) = transform.GetOutputAvailableType(0, index) else {
+                break;
+            };
+            subtypes.push(
+                media
+                    .GetGUID(&MF_MT_SUBTYPE)
+                    .map_err(failed("MF probe output"))?,
+            );
+        }
+        let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+        Ok(subtypes)
     }
 }

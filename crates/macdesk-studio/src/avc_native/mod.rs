@@ -3,6 +3,8 @@
 
 mod foundation;
 mod graphics;
+#[cfg(test)]
+mod hevc_compat;
 mod software;
 
 use ard_core::hp_media::{AvcColor, AvcMetadata, StreamConfig, VideoCodec, VideoPicture};
@@ -90,6 +92,8 @@ impl Flow {
 enum Engine {
     Hardware(Box<foundation::Hardware>),
     Software(software::Software),
+    #[cfg(test)]
+    TestHevc(hevc_compat::Decoder),
 }
 
 impl Engine {
@@ -136,7 +140,17 @@ impl AvcDecoder {
             return Err("invalid AVC stream");
         }
         let target = NativePresenter::new(surface, stream, wide, &device)?;
-        Ok(Self {
+        let engine = Engine::open(&device, stream.answer.video.stripes, video)?;
+        Ok(Self::with_engine(stream, target, engine, warp))
+    }
+
+    fn with_engine(
+        stream: StreamConfig,
+        target: NativePresenter,
+        engine: Engine,
+        warp: bool,
+    ) -> Self {
+        Self {
             stream,
             flow: Flow {
                 owner: Rc::new(Release(RefCell::new(Vec::with_capacity(BATCH)))),
@@ -146,15 +160,17 @@ impl AvcDecoder {
                 metadata: AvcColor::default(),
                 started: false,
             },
-            engine: Engine::open(&device, stream.answer.video.stripes, video)?,
+            engine,
             startup: Vec::new(),
             warp,
-        })
+        }
     }
 
     pub fn backend(&self) -> &'static str {
         match self.engine {
             Engine::Hardware(_) => "mf-d3d11",
+            #[cfg(test)]
+            Engine::TestHevc(_) => "ffmpeg-hevc444-d3d11",
             Engine::Software(_) if self.warp => "openh264-warp",
             Engine::Software(_) => "openh264-d3d11",
         }
@@ -164,6 +180,8 @@ impl AvcDecoder {
         let hardware = match &mut self.engine {
             Engine::Software(sw) => return sw.submit(token, &pic.data, &mut self.flow),
             Engine::Hardware(hw) => hw,
+            #[cfg(test)]
+            Engine::TestHevc(sw) => return sw.submit(token, &pic.data, &mut self.flow),
         };
         let result = hardware.submit(token, &pic.data, pic.random_access, &mut self.flow);
         if self.flow.started {
@@ -213,7 +231,7 @@ impl AvcDecoder {
         self.flow.collect();
         for pic in pictures {
             if pic.generation != self.stream.generation
-                || pic.codec != VideoCodec::H264
+                || pic.codec != self.stream.codec
                 || pic.stripe >= self.stream.answer.video.stripes
                 || pic.data.len() > i32::MAX as usize
                 || (!pic.data.starts_with(&[0, 0, 1]) && !pic.data.starts_with(&[0, 0, 0, 1]))
@@ -224,11 +242,14 @@ impl AvcDecoder {
                 .ok()
                 .and_then(|n| n.checked_add(1))
                 .ok_or("invalid AVC DON")?;
-            let meta = self
-                .flow
-                .metadata
-                .metadata_for_picture(&pic.data)
-                .unwrap_or_default();
+            let meta = if pic.codec == VideoCodec::H264 {
+                self.flow
+                    .metadata
+                    .metadata_for_picture(&pic.data)
+                    .unwrap_or_default()
+            } else {
+                AvcMetadata::default()
+            };
             if self.flow.pending.len() >= MAX_PENDING
                 || self.flow.pending.insert(token, meta).is_some()
             {
@@ -275,6 +296,10 @@ impl AvcDecoder {
         next: Option<&crate::native_video::LocalPointer>,
     ) -> Report<()> {
         self.flow.target.pointer(next)
+    }
+
+    pub(crate) fn refresh_display(&mut self) -> Report<()> {
+        self.flow.target.refresh_display()
     }
 
     pub fn sample(&mut self, x: u16, y: u16) {

@@ -353,14 +353,25 @@ impl WindowState {
 
 pub(crate) struct WindowSurface {
     hwnd: isize,
+    native: bool,
     state: Mutex<Option<WindowState>>,
     media: Mutex<Weak<Mutex<bool>>>,
 }
 
 impl WindowSurface {
+    #[cfg(any(feature = "legacy", test))]
     pub(crate) fn new(hwnd: isize) -> Arc<Self> {
+        Self::create(hwnd, false)
+    }
+
+    pub(crate) fn for_native(hwnd: isize) -> Arc<Self> {
+        Self::create(hwnd, true)
+    }
+
+    fn create(hwnd: isize, native: bool) -> Arc<Self> {
         Arc::new(Self {
             hwnd,
+            native,
             state: Mutex::new(None),
             media: Mutex::new(Weak::new()),
         })
@@ -1075,12 +1086,13 @@ pub(super) struct Presenter {
     context: ID3D11DeviceContext,
     visuals: Visuals,
     chain: IDXGISwapChain1,
-    target: ID3D11RenderTargetView,
+    target: Option<ID3D11RenderTargetView>,
     constants: ID3D11Buffer,
     atlas: Atlas,
     placement: Option<Placement>,
     regions_visible: bool,
     color: Option<[u8; 4]>,
+    color_policy: display_color::Policy,
     wide_white: Option<f32>,
     check_color_at: Instant,
     width: u16,
@@ -1132,20 +1144,15 @@ impl Presenter {
         {
             return Err("invalid native video dimensions");
         }
-        let wide_white = if wide {
-            Some(
-                display_color::display_white(HWND(window.hwnd as *mut c_void))
-                    .ok_or("Windows Advanced Color is inactive on the video display")?,
-            )
-        } else {
-            None
-        };
+        let color_policy = display_color::Policy::new(window.native, wide);
+        let wide_white = color_policy.read(window.hwnd)?;
         trace.point("display-color");
         let (generation, visuals) = window.reserve()?;
         trace.point("dcomp-target");
         let (api, device, context) = open()?;
         trace.point("d3d-device");
-        let (chain, target, constants) = init_graphics(&device, &context, width, height, wide)?;
+        let (chain, target, constants) =
+            init_graphics(&device, &context, width, height, wide_white.is_some())?;
         trace.point("swap-chain-shader");
         // Allocate encoder-aligned rows from the negotiated extent before
         // advertising ready. A short edge stripe can still arrive first.
@@ -1173,12 +1180,13 @@ impl Presenter {
             context,
             visuals,
             chain,
-            target,
+            target: Some(target),
             constants,
             atlas,
             placement: None,
             regions_visible: false,
             color: None,
+            color_policy,
             wide_white,
             check_color_at: Instant::now() + Duration::from_secs(1),
             width,
@@ -1197,7 +1205,9 @@ impl Presenter {
         placement: Option<Placement>,
         perf: &mut PerfTrace,
     ) -> Report<bool> {
-        self.check_output_mode(perf)?;
+        if placement.is_some() || self.color_policy == display_color::Policy::LegacyWide {
+            self.check_output_mode(perf)?;
+        }
         let window = self.window.clone();
         window.update(|state| {
             if self.generation < state.root.active {
@@ -1234,16 +1244,69 @@ impl Presenter {
         Ok(())
     }
 
-    fn check_output_mode(&mut self, perf: &mut PerfTrace) -> Report<()> {
+    pub(super) fn check_output_mode(&mut self, perf: &mut PerfTrace) -> Report<()> {
+        self.refresh_mode(perf, true)
+    }
+
+    fn refresh_mode(&mut self, perf: &mut PerfTrace, replay_visible: bool) -> Report<()> {
+        if self.color_policy == display_color::Policy::Sdr {
+            return Ok(());
+        }
         let now = Instant::now();
-        if self.wide_white.is_some() && now >= self.check_color_at {
-            self.check_color_at = now + Duration::from_secs(1);
-            self.wide_white = Some(
-                perf.time(Phase::DisplayColorRefresh, || {
-                    display_color::display_white(HWND(self.window.hwnd as *mut c_void))
-                })
-                .ok_or("Windows Advanced Color is inactive on the video display")?,
-            );
+        if now < self.check_color_at {
+            return Ok(());
+        }
+        self.check_color_at = now + Duration::from_secs(1);
+        let next = perf.time(Phase::DisplayColorRefresh, || {
+            self.color_policy.read(self.window.hwnd)
+        })?;
+        if self.color_policy == display_color::Policy::LegacyWide {
+            // Preserve the legacy bridge's fixed scRGB negotiation.
+            self.wide_white = next;
+            return Ok(());
+        }
+        self.apply_display(next, perf, replay_visible)
+    }
+
+    fn apply_display(
+        &mut self,
+        next: Option<f32>,
+        perf: &mut PerfTrace,
+        replay_visible: bool,
+    ) -> Report<()> {
+        if self.wide_white == next {
+            return Ok(());
+        }
+        if next.is_some() != self.wide_white.is_some() {
+            // The flip chain is shared by every clip. Keep that identity,
+            // the separate cursor, decoder surfaces, staging tokens, YUV
+            // atlas, shader, viewport and reference frames.
+            // SAFETY: The only back-buffer reference we own is the RTV.
+            // Unbind any indirect context reference, then release that RTV
+            // before resizing. Composition chains require explicit extents.
+            unsafe {
+                let device = self.context.GetDevice().map_err(|_| "display D3D device")?;
+                self.context.OMSetRenderTargets(None, None);
+                self.target = None;
+                self.chain
+                    .ResizeBuffers(
+                        0,
+                        self.width.into(),
+                        self.height.into(),
+                        output_format(next.is_some()),
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )
+                    .map_err(|_| "resize video color buffers")?;
+                self.target = Some(output_view(&device, &self.chain, next.is_some())?);
+            }
+        }
+        self.wide_white = next;
+        let replay = replay_visible && self.stride.is_some() && self.regions_visible;
+        if replay {
+            self.replay_after_attachment(perf)?;
+        }
+        if self.stride.is_some() {
+            perf.color_output(next, replay);
         }
         Ok(())
     }
@@ -1317,7 +1380,8 @@ impl Presenter {
         stripes: &[(u8, i64)],
         perf: &mut PerfTrace,
     ) -> Report<()> {
-        self.check_output_mode(perf)?;
+        // The fresh picture below replaces any need to replay the old one.
+        self.refresh_mode(perf, false)?;
         let stride = usize::from(stripe_rows);
         if self.stride.is_some_and(|old| old != stripe_rows) {
             return Err("changed native video stripe stride");
@@ -1331,6 +1395,9 @@ impl Presenter {
             stripes,
         )?;
         self.render(stride, &next, perf)?;
+        if self.stride.is_none() {
+            perf.color_output(self.wide_white, false);
+        }
         self.active = next;
         // Active layers are pinned by self.active. A successful commit
         // consumes the staging tokens in the same FIFO command, so there
@@ -1520,13 +1587,14 @@ impl Presenter {
                 constants[12 + index] = frame.rows as u32;
             }
         }
+        let target = self.target.as_ref().ok_or("missing native video target")?;
         perf.time(Phase::D3dDraw, || {
             draw_picture(
                 &self.context,
                 &self.constants,
                 &constants,
                 &atlas.view,
-                &self.target,
+                target,
             )
         });
         // SAFETY: The worker owns its chain and submitted the final draw.
@@ -1593,11 +1661,7 @@ fn init_graphics(
                 &DXGI_SWAP_CHAIN_DESC1 {
                     Width: u32::from(width),
                     Height: u32::from(height),
-                    Format: if wide {
-                        DXGI_FORMAT_R16G16B16A16_FLOAT
-                    } else {
-                        DXGI_FORMAT_R8G8B8A8_UNORM
-                    },
+                    Format: output_format(wide),
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
                         Quality: 0,
@@ -1614,6 +1678,30 @@ fn init_graphics(
                 None::<&IDXGIOutput>,
             )
             .map_err(|_| "DXGI native video swap chain")?;
+        let target = output_view(device, &chain, wide)?;
+        Ok((
+            chain,
+            target,
+            install_shader(device, context, width, height)?,
+        ))
+    }
+}
+
+fn output_format(wide: bool) -> DXGI_FORMAT {
+    if wide {
+        DXGI_FORMAT_R16G16B16A16_FLOAT
+    } else {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+    }
+}
+
+fn output_view(
+    device: &ID3D11Device,
+    chain: &IDXGISwapChain1,
+    wide: bool,
+) -> Report<ID3D11RenderTargetView> {
+    // SAFETY: The chain and its buffer are on the worker's D3D device.
+    unsafe {
         let space = if wide {
             DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
         } else {
@@ -1636,11 +1724,7 @@ fn init_graphics(
         device
             .CreateRenderTargetView(&frame, None, Some(&mut target))
             .map_err(|_| "native video render target")?;
-        Ok((
-            chain,
-            target.ok_or("missing native video render target")?,
-            install_shader(device, context, width, height)?,
-        ))
+        target.ok_or("missing native video render target")
     }
 }
 
@@ -1707,8 +1791,23 @@ fn draw_picture(
 }
 
 #[cfg(test)]
+#[path = "avc_native/display_test.rs"]
+mod display_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn half(value: u16) -> f32 {
+        let sign = if value & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let exponent = i32::from((value >> 10) & 31);
+        let fraction = f32::from(value & 1023) / 1024.0;
+        assert_ne!(exponent, 31, "non-finite shader output");
+        if exponent == 0 {
+            return sign * fraction * 2_f32.powi(-14);
+        }
+        sign * (1.0 + fraction) * 2_f32.powi(exponent - 15)
+    }
 
     #[test]
     #[ignore = "requires a local Direct3D hardware device"]
@@ -2127,17 +2226,6 @@ mod tests {
     #[ignore = "requires a local Direct3D hardware device"]
     fn shader_bounds_sdr_source_p3_before_retaining_wide_scrgb_in_real_fp16_texture() {
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-
-        fn half(value: u16) -> f32 {
-            let sign = if value & 0x8000 != 0 { -1.0 } else { 1.0 };
-            let exponent = i32::from((value >> 10) & 31);
-            let fraction = f32::from(value & 1023) / 1024.0;
-            assert_ne!(exponent, 31, "non-finite shader output");
-            if exponent == 0 {
-                return sign * fraction * 2_f32.powi(-14);
-            }
-            sign * (1.0 + fraction) * 2_f32.powi(exponent - 15)
-        }
 
         // SAFETY: This isolated test owns its hardware device and all
         // tiny initialized synthetic textures, with no window or source.

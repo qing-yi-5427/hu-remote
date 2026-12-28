@@ -567,6 +567,11 @@ fn run(
                 active.decode(&control, &batch)?;
             }
             active.pump(&control, position.as_ref(), dirty, waiting, &observe)?;
+            if batch.is_empty() && !dirty && active.attached && control.before_present(generation) {
+                // A static desktop can move to another monitor without
+                // producing a new capture or changing the client geometry.
+                active.gpu.refresh_display()?;
+            }
             active.sample_cursor(
                 &control,
                 pointer,
