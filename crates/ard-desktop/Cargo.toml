@@ -25,6 +25,7 @@ eframe = { version = "0.33.3", default-features = false, features = ["accesskit"
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 macdesk-studio = { path = "../macdesk-studio", default-features = false }
 raw-window-handle = "0.6"
+rfd = "0.15"
 semver = "1"
 sha2 = "0.10"
 tempfile = "3"
