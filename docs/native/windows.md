@@ -381,6 +381,30 @@ python -B qa/native/resize_windows.py --build native --exe target/release/hu-rem
 
 默认仍为 720p、60 Hz、同位置、22 像素微调、旧时序。`--motion` 让等待期间的组合键分别偏离中心 5 和 9 个设备像素，最后仍须精确点击中心。每次使用新目录。第 1、2 组旧文件无新字段，不能直接送入新版判定器。
 
+### 对端何时收到旧反馈
+
+`c4f4414` 的 `--trace-handover` 仅供本机回环诊断，要求带 QA 特性的原生程序、独立测试桌面和回环地址。Windows 进程和测试端使用同一台主机的 QueryPerformanceCounter。每代两路套接字各保留成功发包数和最后一次 send 调用前后计数，不采集报文、地址、键值或视频。诊断另存完整读入控制消息、分派它和实际启用新媒体时刻。RFB 写入返回前，另一进程可能已经完整读到应答。各次区间只按可证明的先后归类，边界相交均不下结论。
+
+[十次诊断的 20 次切换](windows-resize-clock-01.csv)分别覆盖同坐标及移动组合、60/120 Hz、18/22 像素变化。两种接收时序分别执行五次。每次都完成首次请求、原尺寸应答、再次请求、新尺寸点击，没有等待期间的指针或手势。逐代核对的 16 条音频反馈均正常处理，2,603 条视频反馈中 2,599 条通过，4 条按旧时序被拒。未在原始失败上改判。下表仅列有拒收的切换。单位 µs。
+
+| 次序 | 新应答序号 | 旧视频最后一次发完至开始写应答 | 写完应答至处理旧包 | 拒收数 |
+|---|---:|---:|---:|---:|
+| 6 | 2 | 6,434.6 | 397.7 | 1 |
+| 6 | 3 | 8,500.7 | 409.6 | 1 |
+| 7 | 3 | 7,943.2 | 309.7 | 1 |
+| 9 | 3 | 6,341.6 | 469.0 | 1 |
+
+发送由一个线程串行完成，最后一次发送调用已在新应答写入前返回。由此可排除这些旧反馈是在客户端收到新应答后才发出的解释。无法用此证据区分内核转发耗时与测试端收到后等待处理的时间。20 次应答写入耗时 43.0 至 98.2 µs，测试端写入返回到客户端工作线程激活的中位数为 75.4 µs。两路都按上一代成功发包数等于正常处理、应答前检查及拒收的总和逐代核对。最后一代仍在使用，没有纳入跨代核算。没有给旧反馈追加宽限期，没有暂停客户端对仍有效媒体的确认。这些时序不用于热路径性能比较，也不代替 ADB 或 LAN 的证据。
+
+```powershell
+cargo build --release --no-default-features --features qa -p ard-desktop --bin hu-remote --locked
+python -X utf8 -B qa/native/resize_windows.py --build native --exe target/release/hu-remote.exe --target 864p --step 18 --hz 120 --motion --trace-handover --output .work/clock-raw
+python -X utf8 -B qa/native/resize_windows.py --build native --exe target/release/hu-remote.exe --target 864p --step 18 --hz 120 --motion --trace-handover --drain-before-answer --output .work/clock-queue
+python -X utf8 -B -m unittest discover -s qa/native -p "test_resize*.py"
+```
+
+两条运行命令都需要把解码 DLL 放在程序旁边，按前述步骤生成两个尺寸的数据。带 `diagnosticClock` 的结果单独存放。缺读数、跨代包数不守恒、时间顺序不符或错误的启用顺序均使计时检查失败。
+
 ### 会话面板在缩放切换时的交互
 
 输入设置、显示与音频、会话诊断、文件与剪贴板、密码确认共用一套原生面板布局。较小窗口中标题可以随正文滚动，主要操作保持在正文外，极窄时按钮上下排列。文本输入、音量数值编辑和默认值恢复仍可用。文件传输在状态变更时定位到反馈，连续进度更新保留用户当前的滚动位置。密码确认依然需要显式点击和 Windows Hello。
