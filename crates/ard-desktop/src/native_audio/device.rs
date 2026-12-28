@@ -37,7 +37,6 @@ pub(super) struct Signal(OwnedHandle);
 
 #[derive(Clone, Copy)]
 pub(super) enum Wake {
-    #[cfg(feature = "qa")]
     Deadline,
     Control,
     Render,
@@ -61,23 +60,19 @@ impl Signal {
     }
 
     pub fn wait(&self, output: Option<&Device>, millis: u32) -> Result<Wake> {
-        #[cfg(feature = "qa")]
         let timer = output.and_then(Device::deadline);
         let events = [
             self.handle(),
             output.map_or_else(HANDLE::default, |d| d.ready.handle()),
-            #[cfg(feature = "qa")]
             timer.unwrap_or_default(),
         ];
         let count = if output.is_some() { 2 } else { 1 };
-        #[cfg(feature = "qa")]
         let count = count + usize::from(timer.is_some());
         // SAFETY: No event can be closed while borrowed by this method.
         match unsafe { WaitForMultipleObjects(&events[..count], false, millis) } {
             WAIT_OBJECT_0 => Ok(Wake::Control),
             WAIT_TIMEOUT => Ok(Wake::Timeout),
             WAIT_FAILED => Err(Error::from_thread()),
-            #[cfg(feature = "qa")]
             other if other.0 == WAIT_OBJECT_0.0 + 2 => Ok(Wake::Deadline),
             _ => Ok(Wake::Render),
         }
@@ -163,9 +158,7 @@ pub(super) struct Device {
     pub last_event: Instant,
     #[cfg(feature = "qa")]
     initial_qpc: Option<u64>,
-    #[cfg(feature = "qa")]
     deferral: Option<super::deferral::Deferral>,
-    #[cfg(feature = "qa")]
     _audio_thread: Option<super::preparation::AudioThread>,
 }
 
@@ -216,7 +209,6 @@ impl Device {
                 startup.initialize_us = initialization.elapsed().as_micros() as u64;
                 Instant::now()
             };
-            #[cfg(feature = "qa")]
             let registration = super::preparation::AudioThread::register();
             // Prime with silence before starting. The decoder reserve remains
             // independent of endpoint-specific sample counts.
@@ -229,9 +221,7 @@ impl Device {
                 startup.mmcss = registration.is_some();
             }
             Ok(Self {
-                #[cfg(feature = "qa")]
                 _audio_thread: registration,
-                #[cfg(feature = "qa")]
                 deferral: super::deferral::Deferral::open(&client, size),
                 render,
                 clock,
@@ -247,14 +237,13 @@ impl Device {
         }
     }
 
-    #[cfg(feature = "qa")]
     pub fn deadline(&self) -> Option<HANDLE> {
         self.deferral.as_ref()?.timer()
     }
 
     pub fn render(
         &mut self,
-        #[cfg(feature = "qa")] wake: Wake,
+        wake: Wake,
         pcm: &mut Playout,
         gain: f32,
         stats: &mut AudioDiagnostics,
@@ -263,11 +252,7 @@ impl Device {
         // returns a writable stereo f32 buffer until its matching ReleaseBuffer.
         unsafe {
             let now = Instant::now();
-            #[cfg(feature = "qa")]
-            let event = matches!(wake, Wake::Render);
-            #[cfg(not(feature = "qa"))]
-            let event = true;
-            if event {
+            if matches!(wake, Wake::Render) {
                 self.last_event = now;
             }
             let mut pos = 0;
@@ -288,7 +273,6 @@ impl Device {
             stats.device_buffer_samples = self.size;
             stats.device_padding_samples = padding;
             stats.device_position_samples = position;
-            #[cfg(feature = "qa")]
             if let Some(strategy) = &mut self.deferral
                 && strategy.hold(
                     super::deferral::Read {

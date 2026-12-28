@@ -1,22 +1,26 @@
-//! Optional QA probes. The preparation step has no access to the audio
+//! Per-endpoint scheduling and optional QA preparation. No access to the audio
 //! inbox, decoder context, output stream, endpoint identifiers or peer data.
 use std::{marker::PhantomData, rc::Rc};
 
+#[cfg(feature = "qa")]
 use libloading::os::windows::Library;
 use windows::{
     Win32::{
         Foundation::HANDLE,
-        Media::Audio::{IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender},
-        System::{
-            Com::{CLSCTX_ALL, CoCreateInstance},
-            Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW},
-        },
+        System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW},
     },
     core::w,
 };
 
+#[cfg(feature = "qa")]
 use super::Decoder;
+#[cfg(feature = "qa")]
+use windows::Win32::{
+    Media::Audio::{IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender},
+    System::Com::{CLSCTX_ALL, CoCreateInstance},
+};
 
+#[cfg(feature = "qa")]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Startup {
     pub prepare_us: u64,
@@ -29,12 +33,14 @@ pub struct Startup {
 
 /// Pin local libraries and uninitialized COM objects through the first
 /// normal open. Re-resolve the default endpoint then, as it may change.
+#[cfg(feature = "qa")]
 pub(super) struct Prepared {
     _library: Option<Library>,
     _enumerator: Option<IMMDeviceEnumerator>,
     _inactive: Option<IAudioClient>,
 }
 
+#[cfg(feature = "qa")]
 impl Prepared {
     pub fn new() -> Option<Self> {
         if std::env::var("HU_QA_AUDIO_PREPARE").as_deref() != Ok("1") {
@@ -67,7 +73,8 @@ pub(super) struct AudioThread(HANDLE, PhantomData<Rc<()>>);
 
 impl AudioThread {
     pub fn register() -> Option<Self> {
-        if std::env::var("HU_QA_AUDIO_MMCSS").as_deref() != Ok("1") {
+        #[cfg(feature = "qa")]
+        if std::env::var("HU_QA_AUDIO_MMCSS").as_deref() == Ok("0") {
             return None;
         }
         let mut index = 0;

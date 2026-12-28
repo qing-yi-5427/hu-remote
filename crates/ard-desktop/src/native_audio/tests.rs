@@ -216,6 +216,48 @@ fn muted_wasapi_output_reset_and_clock() {
     assert!(stop.elapsed() < Duration::from_millis(500));
 }
 
+#[test]
+#[ignore = "uses a muted real endpoint with an injected device-invalidated result"]
+fn muted_wasapi_device_invalidation_and_reopen() {
+    use windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_INVALIDATED;
+
+    let _apartment = Apartment::enter().unwrap();
+    let time = Instant::now();
+    let mut playback = Playback {
+        decoder: None,
+        device: None,
+        pcm: Playout::default(),
+        stats: AudioDiagnostics::default(),
+        retry: time,
+        last_input: time,
+    };
+    playback.input(silent(time, 1, 0));
+    assert!(playback.stats.active && playback.device.is_some());
+    // Exercise the same failure path as a failed WASAPI write. Do not
+    // unplug, disable or change anything on the user's output endpoint.
+    let invalid = AudioError::Device(AUDCLNT_E_DEVICE_INVALIDATED.0);
+    playback.fail(invalid);
+    assert_eq!(playback.stats.last_error, Some(invalid));
+    assert!(playback.device.is_none() && playback.decoder.is_none());
+    assert!(!playback.stats.active);
+    playback.pcm.stats(Instant::now(), &mut playback.stats);
+    assert_eq!(playback.stats.queued_samples, 0);
+    playback.input(silent(time, 1, 1));
+    assert_eq!(playback.stats.unavailable, 1);
+    assert!(playback.device.is_none());
+    thread::sleep(
+        playback.retry.saturating_duration_since(Instant::now()) + Duration::from_millis(2),
+    );
+    playback.input(silent(time, 1, 52));
+    assert!(playback.stats.active && playback.device.is_some());
+    assert_eq!(playback.stats.device_starts, 2);
+    assert_eq!(playback.stats.last_error, None);
+    assert_eq!(playback.stats.errors, 1);
+    playback.pcm.stats(Instant::now(), &mut playback.stats);
+    assert_eq!(playback.stats.queued_samples, AUDIO_SAMPLES);
+    playback.reset();
+}
+
 #[cfg(feature = "qa")]
 #[test]
 #[ignore = "requires HU_QA_AUDIO_DEFER and a 10 ms Windows endpoint, always muted"]
@@ -258,7 +300,26 @@ fn muted_wasapi_late_packet_then_expiry() {
     );
     assert_eq!(expired.played_samples, 28 * 480);
     assert_eq!(expired.silent_samples, expired.rendered_samples);
+    // Reset with a live timer, then stop during another outstanding wait.
+    for generation in 2..=3 {
+        audio.reset();
+        let start = Instant::now();
+        for i in 0..14 {
+            assert!(audio.submit(silent(start, generation, i)));
+        }
+        if generation == 2 {
+            until(|s| s.wait.attempts >= 3);
+        } else {
+            until(|s| s.wait.attempts >= 4);
+        }
+    }
     audio.shutdown();
+    let final_stats = audio.stats();
+    assert_eq!(final_stats.last_error, None);
+    assert_eq!(final_stats.underflows, 1);
+    assert_eq!(final_stats.silent_samples, final_stats.rendered_samples);
+    assert!(!final_stats.active);
+    assert_eq!(final_stats.queued_samples, 0);
 }
 
 #[test]

@@ -57,7 +57,7 @@ python -B -m unittest discover -s qa/native/audio -v
 
 ### Windows 音频 QA 开关
 
-下列环境变量仅在受控 QA 进程中设为 `1`。各项默认关闭。命令可以与下面的静音脚本组合。
+当前原生开发版在满足条件的 Windows 端点上默认使用持续播放时的有界补写和 MMCSS Audio。QA 构建可分别用 `HU_QA_AUDIO_DEFER=0`、`HU_QA_AUDIO_MMCSS=0` 回到立即填满和普通线程类别，设为 `1` 则运行相应实测。正常构建忽略这些环境变量。预准备只在 QA 显式开启。
 
 - `HU_QA_AUDIO_DEFER` 只在 [设备周期](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getdeviceperiod) 为 10 ms、余量超过一个完整周期且实际多次观察到相同周期时生效。若正在播放的 PCM 暂时不够填满空闲区域，则等数据到达时立即补写，或由本地高精度定时器在最早观测相位后的 16.5 ms 唤醒。下一次混音已取走一周期时仍须有正余量。超时、余量异常、计时器不可用或节奏不稳定时走原有读取与欠载处理。记录实际等待上界、超时、余量见底和距预期第二次混音不足 1 ms 的事件。定时目标不保证等同操作系统实际唤醒时间。
 - `HU_QA_AUDIO_MMCSS` 只在活跃音频工作线程使用 Windows [Audio 调度类别](https://learn.microsoft.com/en-us/windows/win32/api/avrt/nf-avrt-avsetmmthreadcharacteristicsw)，停用端点后由[同一线程注销](https://learn.microsoft.com/en-us/windows/win32/api/avrt/nf-avrt-avrevertmmthreadcharacteristics)。注册失败保持原调度。
@@ -82,9 +82,31 @@ python -B -m unittest discover -s qa/native/audio -v
 
 第 40 轮开头约 2 秒和本机构造的 GPU 回读用例重合，排除出性能基线。第 41 轮起始多个包集中到达，累计音频量很快达到 80 ms。设备随后一次回调间隔达到 33.355 ms，空缓冲会影响其后播放头估计，不能计作连续性通过。第 42 轮三次补写后仍有一次欠载。第 43 轮 37 次全部补写成功，最长等待 12.874 ms。第 45 轮首包处理积压约 127 ms，仍需按阶段计时复查。尝试在队列未达到储备时设定固定起播时限，在 92 ms 以上的模拟停顿中引入额外欠载，已排除此方案。未把模拟结果视作实机通过。
 
+### 设备调度复测
+
+第二版补写使用最近五次事件覆盖的四个周期。混音器须逐次取走准确数量的样本，向当前事件投影的相位总跨度不超过 2 ms，按其中最早的预期时刻设置期限。回调短暂变慢再赶回时不会延长等候。2026-12-28 另做 47–54 共八次约 24 秒的 4K 实机测试，均开启补写和 MMCSS Audio，第 49–52 轮另开启预准备。
+
+| 批次 | 起播档 ms | 首包到播放头 ms | 有效音画差中位 ms | 成功补写 | 立即填满模型欠载 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 47 | 80 | 158.9 | −148.0 | 0 | 0 |
+| 48 | 80 | 134.6 | −86.6 | 0 | 0 |
+| 49 | 60 | 97.1 | −88.2 | 41 | 1 |
+| 50 | 80 | 122.5 | −68.7 | 0 | 0 |
+| 51 | 60 | 96.9 | −82.1 | 41 | 1 |
+| 52 | 60 | 102.8 | −52.0 | 34 | 2 |
+| 53 | 60 | 97.7 | −83.3 | 43 | 1 |
+| 54 | 80 | 96.1 | −108.6 | 0 | 0 |
+
+共 17,367 个获准音频单元。159 次补写均成功，最长等待 15.858 ms，未发现设备空队列、软件欠载或等待越过 19 ms。逐次重放与实际提交完全吻合。八次首个写入位置相对立即填满模型的时间差均为 0，首个有效输出之后新增的无 PCM 输出时隙均为 0，补写未额外插入排队等待。物理端到端延时仍未测量。声卡共享流初始化 32.694–41.178 ms，预准备另需 7.926–9.679 ms，只减少了几毫秒的库加载及激活时间，未设为默认。第 47 轮仍出现接近 148 ms 的声画偏差，不能把短期连续性结果当作音画同步通过。
+
+静音设备脚本增补了端点使用中重置、定时器待触发时关闭、超时缺包，以及实际打开端点后向统一故障处理注入 `AUDCLNT_E_DEVICE_INVALIDATED`，等冷却结束再获取默认设备。启用补写时通过 12 项和 DLL 搜索隔离检查，关闭补写和 MMCSS 后通过 11 项和隔离检查。故障注入没有更改任何真实端点，仍需物理拔线和系统默认设备切换验证。
+
 ## 复测与边界
 
 ```powershell
+# 在工作副本的 QA 子进程环境中运行，专用补写测试需要 10 ms 共享端点
+$env:HU_QA_AUDIO_DEFER = "1"
+$env:HU_QA_AUDIO_MMCSS = "1"
 python qa/native/audio/run.py --dll target/release/hu-avcodec-aac.dll --features qa
 python qa/native/audio/run.py --dll target/release/hu-avcodec-aac.dll --features qa --no-default-features
 ```

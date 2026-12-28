@@ -2,11 +2,9 @@
 //! reserve and WASAPI apartment. Packet callbacks never call FFmpeg or COM.
 
 mod decoder;
-#[cfg(feature = "qa")]
 mod deferral;
 mod device;
 mod playout;
-#[cfg(feature = "qa")]
 mod preparation;
 #[cfg(feature = "qa")]
 mod trace;
@@ -66,7 +64,6 @@ pub struct AudioDiagnostics {
     pub device_position_samples: u64,
     #[cfg(feature = "qa")]
     pub device_elapsed_us: u64,
-    #[cfg(feature = "qa")]
     pub wait: deferral::WaitStats,
     #[cfg(feature = "qa")]
     pub startup: preparation::Startup,
@@ -463,9 +460,7 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
             continue;
         }
         let now = Instant::now();
-        let render = matches!(wake, Wake::Render);
-        #[cfg(feature = "qa")]
-        let render = render
+        let render = matches!(wake, Wake::Render)
             || playback
                 .device
                 .as_ref()
@@ -474,13 +469,9 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
             if now.duration_since(playback.last_input) > SILENCE_LIMIT {
                 playback.reset();
             } else if render {
-                if let Err(e) = device.render(
-                    #[cfg(feature = "qa")]
-                    wake,
-                    &mut playback.pcm,
-                    shared.level(),
-                    &mut playback.stats,
-                ) {
+                if let Err(e) =
+                    device.render(wake, &mut playback.pcm, shared.level(), &mut playback.stats)
+                {
                     playback.fail(e.into());
                 }
             } else if now.duration_since(device.last_event) > Duration::from_secs(1) {

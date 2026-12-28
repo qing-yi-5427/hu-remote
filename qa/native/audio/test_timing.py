@@ -1,7 +1,14 @@
 import unittest
 
 from jitter import schedule
-from timing import control, first_stream_clock, immediate_pulls, replay, reserve
+from timing import (
+    control,
+    first_stream_clock,
+    immediate_pulls,
+    interrupted_samples,
+    replay,
+    reserve,
+)
 
 
 class PullTiming(unittest.TestCase):
@@ -54,6 +61,16 @@ class PullTiming(unittest.TestCase):
         rows[3]["rendered"] = 1920
         with self.assertRaises(ValueError):
             immediate_pulls(rows)
+
+    def test_releasing_two_periods_together_preserves_the_pcm_timeline(self):
+        rows = [{"rendered": written, "played": played, "revision": revision}
+                for revision, written, played in [
+                    (1, 480, 0), (1, 960, 480), (1, 960, 480), (1, 1920, 1440),
+                    (2, 2400, 1440), (2, 2880, 1920),
+                ]]
+        self.assertEqual(interrupted_samples(rows), 0)
+        rows.append({"rendered": 3360, "played": 1920, "revision": 2})
+        self.assertEqual(interrupted_samples(rows), 480)
 
     def test_device_uses_written_sample_sequence(self):
         rows = [{"revision": 1, "at_us": i * 10000, "padding": 576, "position": pos,

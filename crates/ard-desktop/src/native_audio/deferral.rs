@@ -1,4 +1,4 @@
-//! QA-only measurement of late arrivals that can still be placed in an
+//! Deliver late arrivals that can still be placed in an
 //! already running shared WASAPI stream. No endpoint or system clock changes.
 //! A short read that reaches its deadline goes through normal underrun handling.
 
@@ -46,11 +46,14 @@ pub(super) struct Read {
 
 impl Deferral {
     pub fn open(client: &IAudioClient, size: u32) -> Option<Self> {
-        if std::env::var("HU_QA_AUDIO_DEFER").as_deref() != Ok("1") || size < PERIOD * 2 + MIN_SPARE
-        {
+        #[cfg(feature = "qa")]
+        if std::env::var("HU_QA_AUDIO_DEFER").as_deref() == Ok("0") {
             return None;
         }
-        // SAFETY: Query the configured shared engine. This opt-in path is
+        if size < PERIOD * 2 + MIN_SPARE {
+            return None;
+        }
+        // SAFETY: Query the configured shared engine. This path is
         // limited to endpoints with an observed ten-millisecond cadence.
         let mut period = 0;
         unsafe { client.GetDevicePeriod(Some(&mut period), None) }.ok()?;

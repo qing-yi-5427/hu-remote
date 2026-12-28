@@ -133,6 +133,27 @@ def immediate_pulls(rows):
     return result
 
 
+def interrupted_samples(renders):
+    """Measure output slots not backed by PCM after media has started."""
+    playing = False
+    skipped = previous_written = previous_played = 0
+    revision = None
+    for entry in renders:
+        if revision != entry["revision"] or entry.get("decoder_us") is not None:
+            playing = False
+            revision = entry["revision"]
+        written = entry["rendered"] - previous_written
+        played = entry["played"] - previous_played
+        if not 0 <= played <= written:
+            raise ValueError("invalid output timeline")
+        if playing:
+            skipped += written - played
+        playing |= played > 0
+        previous_written = entry["rendered"]
+        previous_played = entry["played"]
+    return skipped
+
+
 def first_stream_clock(renders):
     """Estimate first queued media on the device clock, including prefill."""
     first = renders[0]
@@ -182,6 +203,7 @@ def estimate(rows):
         "dispatch_us": summary([r["at_us"] - r["reference_us"] for r in audio]),
         "device_padding": summary([r["padding"] for r in renders]),
         "zero_padding_events": sum(r["padding"] == 0 for r in renders),
+        "interrupted_samples_after_start": interrupted_samples(renders),
         "clock_step_us": summary([b["clock_us"] - a["clock_us"] for a, b in itertools.pairwise(events)
                                   if a["revision"] == b["revision"]]),
         "skew_us": summary([r["skew_us"] for r in renders if r["skew_us"] is not None]),
@@ -222,4 +244,8 @@ if __name__ == "__main__":
         info["replay_at_ms"] = {n: replay(baseline, n * 48, args.legacy and n == 60) for n in (60, 80, 100)}
         info["adaptive_immediate"] = replay(baseline, adaptive=True)
         info["adaptive_recorded"] = replay(rows, match=args.adaptive, adaptive=True)
+        first_written = info["adaptive_recorded"]["first_submit_us"]
+        immediate = info["adaptive_immediate"]["first_submit_us"]
+        if first_written is not None and immediate is not None:
+            info["first_submit_shift_us"] = first_written - immediate
         print(path.name, json.dumps(info, ensure_ascii=False, indent=2))
