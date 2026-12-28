@@ -1,0 +1,62 @@
+"""Bind uninstrumented smoke results to a packaged binary and decoder.
+
+Run tools/package_native.py --verify on the complete delivery separately.
+Here we only need the identity and features of the two files being run.
+"""
+
+import hashlib
+import json
+from pathlib import Path
+
+EXE = "hu-remote.exe"
+DLL = "hu-avcodec-aac.dll"
+
+
+def identity(exe: Path) -> dict:
+    directory = exe.parent
+    info = json.loads((directory / "build-info.json").read_bytes())
+    hevc = info["hevc_compatibility_dll"]
+    if (
+        exe.name != EXE
+        or info["channel"] != "native-development"
+        or info["target"] != "x86_64-pc-windows-msvc"
+        or info["profile"] != "release"
+        or info["cargo_features"] != []
+        or info["native_aac"] is not True
+        or type(hevc) is not bool
+    ):
+        raise ValueError("Expected an x64 native preview without QA features")
+    result = {"hevc_compatibility_dll": hevc}
+    for name in [EXE, DLL]:
+        with (directory / name).open("rb") as file:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+        if digest != info["files"][name]["sha256"]:
+            raise ValueError(f"Unexpected preview file: {name}")
+        result[name] = digest
+    return result
+
+
+def observations(rows, directory, *, hp=False, no_nvdec=False):
+    """Inspect runtime module snapshots, never infer a presented frame from them."""
+    summary = {
+        "samples": len(rows),
+        "complete": sum(
+            row.get("processes", 0) > 0
+            and row.get("module_pids") == row["processes"]
+            and "web_runtime" in row
+            for row in rows
+        ),
+        **{k: sum(bool(r.get(k)) for r in rows) for k in ("web_runtime", "native_aac", "nvdec")},
+    }
+    errors = []
+    if summary["complete"] < 2:
+        errors.append("insufficient process tree samples")
+    if summary["web_runtime"]:
+        errors.append("web module in preview")
+    if hp and not summary["native_aac"]:
+        errors.append("packaged audio module not observed")
+    if no_nvdec and summary["nvdec"]:
+        errors.append("NVDEC module loaded with driver disabled")
+    if any((directory / p).exists() for p in ["present.bin", "window.json"]):
+        errors.append("unexpected QA output from preview")
+    return summary, errors

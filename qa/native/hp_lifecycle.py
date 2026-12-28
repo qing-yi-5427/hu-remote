@@ -17,6 +17,7 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
+import preview
 from lan import ROOT
 from lifecycle import Peer
 from process_tree import run
@@ -258,6 +259,9 @@ def exercise(exe, build, case, out):
         finally:
             peer.shutdown(server)
     result = peer.report(proc, rows)
+    if build == "package":
+        result["runtime"], errors = preview.observations(rows, out)
+        result["errors"].extend(errors)
     if build == "native":
         path = out / "window.json"
         report = json.loads(path.read_bytes()) if path.is_file() else {}
@@ -288,6 +292,8 @@ def main():
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     data = {"build": args.build, "sha256": sha, "cases": []}
+    if args.build == "package":
+        data["package"] = preview.identity(exe)
     for case in args.case or startup.CASES.values():
         result = exercise(exe, args.build, case, out / case)
         print(json.dumps(result), flush=True)

@@ -145,6 +145,19 @@ python -B tools/package_native.py --verify dist/native/preview-x64
 
 `Windows-x64` 与 `Hu-Remote-native-Windows-x64.zip` 逐项核对。可替换解码库的完整源代码同包附带，`Hu-Remote-native-source.zip` 包含本次构建源码、所有标有 MPL 的派生文件和用于迁移对照的旧版代码。原生运行目录没有 JS、HTML、WASM 或额外浏览器运行时。源码归档从 Git 跟踪清单读取，解压后从 `native-source-files.txt` 重建，构建过程中源文件有变动即停止出包。另检验 x64 PE 普通导入和延迟导入、解码库导出、依赖图和嵌入标记。这些静态检查与实际进程树检查分开记录。
 
+在同一 Windows 主机核对便携目录的运行时。先按上文准备测试素材。以下用合成加密回环，媒体是静音，限只读，不连接用户的 Mac。每次开始前比对程序和动态库与 `build-info.json` 的摘要、架构、配置和特性。需要至少两次完整进程树模块样本，另外保留采样不全的次数。任意一次发现浏览器模块、意外 QA 输出，或在媒体会话中从未采到解码库，均报告失败。启动超时场景没有媒体包，故不要求加载音频库。
+
+```powershell
+$exe = 'dist/native/preview-x64/Windows-x64/hu-remote.exe'
+python -B qa/native/windows_ab.py --build package --exe $exe --mode share --monitors auto --seconds 5 --output .work/preview-monitors
+python -B qa/native/windows_ab.py --build package --exe $exe --mode h264 --seconds 8 --output .work/preview-avc
+python -B qa/native/windows_ab.py --build package --exe $exe --mode hevc --seconds 8 --output .work/preview-hevc
+python -B qa/native/windows_ab.py --build package --exe $exe --mode hevc --no-nvdec --seconds 8 --output .work/preview-hevc-compat
+python -B qa/native/hp_lifecycle.py --build package --exe $exe --output .work/preview-startup
+```
+
+最后一个 HEVC 兼容测试需要含 HEVC 的动态库。便携版没有逐帧探针，结果只能说明连接、加载模块、协议确认和退出行为，不能由此断言视频已提交、声音已播放或每帧使用了某个解码器。
+
 ### 高性能会话的解码器选择
 
 会话设置和登录后选屏使用同一策略。只有当前选择需要 HEVC 时才启动能力检查。硬件和软件分别用无账户参数、无标准输入的子进程检查，每项限时 6 秒。自动模式只有在 HEVC 4:4:4 硬解可用时才优先选择 HEVC，显式 H.264 无需等待任一检查。驱动明确报告不支持 4:4:4 时仍可使用 H.264 硬解。检查进程异常退出时自动模式避免重复进入 CUDA 驱动。

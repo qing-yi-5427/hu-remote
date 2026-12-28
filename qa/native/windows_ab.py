@@ -21,6 +21,7 @@ import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
+import preview
 from lan import ROOT, resolve, summarize
 from process_tree import run
 from submissions import native_samples, source_errors
@@ -223,7 +224,7 @@ def check(result, rows, state, args):
     if not any("web_runtime" in row for row in rows):
         errors.append("loaded modules unavailable")
     web = any(row.get("web_runtime") for row in rows)
-    if web != (args.build != "native"):
+    if web != (args.build in ("release", "reference")):
         errors.append("unexpected runtime")
     if signals.count("LOGIN") != 1 or signals.count("AUTHENTICATED") != 1:
         errors.append("login not confirmed exactly once")
@@ -252,7 +253,7 @@ def check(result, rows, state, args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--build", choices=("native", "release", "reference"), required=True)
+    ap.add_argument("--build", choices=("native", "release", "reference", "package"), required=True)
     ap.add_argument("--exe", type=Path)
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--host")
@@ -304,6 +305,8 @@ def main():
     ap.add_argument("--theme", choices=["light", "dark", "system"], default="system")
     ap.add_argument("--no-nvdec", action="store_true")
     args = ap.parse_args()
+    if args.build == "package" and (not args.exe or args.host or args.account):
+        ap.error("--build package requires --exe and the silent loopback peer")
     if args.monitors and (
         args.host
         or args.account
@@ -359,6 +362,7 @@ def main():
     }
     exe = (args.exe or (ROOT / defaults[args.build])).resolve(strict=True)
     digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+    package = preview.identity(exe) if args.build == "package" else None
     if args.build == "release" and digest != BASELINE:
         ap.error("published v0.3.5 hash mismatch")
     out = args.output.resolve()
@@ -508,10 +512,14 @@ def main():
             errors.extend(problems)
     if (
         hp
-        and args.build != "release"
+        and args.build in ("native", "reference")
         and (not (out / "present.bin").exists() or not (out / "present.bin").stat().st_size)
     ):
         errors.append("no DXGI submission log")
+    if package is not None:
+        runtime, problems = preview.observations(rows, out, hp=hp, no_nvdec=args.no_nvdec)
+        result.update(package=package, runtime=runtime)
+        errors.extend(problems)
     result.update(
         build=args.build,
         mode=args.mode,
