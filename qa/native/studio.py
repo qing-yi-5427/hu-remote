@@ -30,6 +30,9 @@ def main():
     parser.add_argument("--language", default="zh-CN", choices=("zh-CN", "en"))
     parser.add_argument("--content", type=int, nargs=2, default=[2560, 1440])
     parser.add_argument("--no-nvdec", action="store_true")
+    parser.add_argument("--theme", choices=("light", "dark", "system"), default="system")
+    parser.add_argument("--account-form", action="store_true")
+    parser.add_argument("--form-end", action="store_true")
     parser.add_argument("--exe", type=Path, default=ROOT / "target/release/hu-remote.exe")
     args = parser.parse_args()
     if not 2 <= args.seconds <= 86400:
@@ -88,6 +91,9 @@ def main():
                 pass  # Production .local resolver can still discover the ARD endpoint.
             if hp:
                 argv.extend(["--codec", args.mode])
+        appearance = Path(temp) / "PerchDesk/appearance.json"
+        appearance.parent.mkdir(exist_ok=True)
+        appearance.write_text(json.dumps(args.theme), encoding="utf-8")
         env = dict(
             os.environ,
             LOCALAPPDATA=temp,
@@ -97,6 +103,12 @@ def main():
             HU_QA_PRESENT_LOG=str(out / "present.bin"),
             PERCHDESK_QA_HEVC_TIMINGS=str(out / "gpu.jsonl"),
         )
+        env.pop("HU_QA_ACCOUNT_FORM", None)
+        env.pop("HU_QA_FORM_END", None)
+        if form and args.form_end:
+            env["HU_QA_FORM_END"] = "1"
+        if form and args.account_form:
+            env["HU_QA_ACCOUNT_FORM"] = "1"
         child, rows = run(argv, env, cred, args.seconds + 22, out / "process.log")
     resources = summarize([], rows)["resources"]
     data = json.loads((out / "window.json").read_text()) if (out / "window.json").exists() else {}

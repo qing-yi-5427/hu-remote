@@ -17,7 +17,7 @@ enum FormAction {
     Studio,
 }
 
-const VIRTUAL_DISPLAY_OPTIONS: [(VirtualResolution, &str, &str); 6] = [
+pub(crate) const VIRTUAL_DISPLAY_OPTIONS: [(VirtualResolution, &str, &str); 6] = [
     (
         VirtualResolution::Auto,
         "清晰优先（自动）",

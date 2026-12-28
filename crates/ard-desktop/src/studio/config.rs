@@ -219,7 +219,19 @@ impl Config {
         }
     }
 
+    pub fn validate_size(&mut self) -> Result<(), String> {
+        if self.login == Login::Account
+            && self.session != Session::Share
+            && self.profile.virtual_resolution == VirtualResolution::FixedWindow
+        {
+            self.profile.fixed_window = FixedWindowSize::parse(&self.fixed)
+                .ok_or(t("请输入 640 × 480 至 16384 × 16384 像素的内容区尺寸。"))?;
+        }
+        Ok(())
+    }
+
     pub fn plan(&mut self) -> Result<Plan, String> {
+        self.validate_size()?;
         self.resolve_fixed_session();
         let mut profile = self.profile.clone();
         profile.virtual_display = self.is_virtual();
@@ -231,11 +243,6 @@ impl Config {
         profile.read_only |= self.login == Login::Observe;
         if profile.read_only {
             profile.clipboard = false;
-        }
-        if profile.virtual_display && profile.virtual_resolution == VirtualResolution::FixedWindow {
-            profile.fixed_window = FixedWindowSize::parse(&self.fixed)
-                .ok_or(t("请输入 640 × 480 至 16384 × 16384 像素的内容区尺寸。"))?;
-            self.profile.fixed_window = profile.fixed_window;
         }
         let mut plan = match self.login {
             Login::Account => Plan::new(&profile, &self.password)?,

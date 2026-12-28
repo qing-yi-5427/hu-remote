@@ -3,6 +3,7 @@
 mod config;
 mod controls;
 pub(crate) mod exchange;
+mod form;
 mod layout;
 pub(crate) mod media;
 #[cfg(feature = "qa")]
@@ -81,7 +82,7 @@ struct Studio {
     local_cursor: bool,
     paused_control: bool,
     licenses: Option<licenses::Page>,
-    show_password: bool,
+    form: form::Form,
     probe: Option<Receiver<bool>>,
     hevc: bool,
     first_update: bool,
@@ -249,7 +250,7 @@ impl Studio {
             local_cursor: true,
             paused_control: false,
             licenses: None,
-            show_password: false,
+            form: form::Form::default(),
             probe,
             hevc: false,
             first_update: true,
@@ -312,7 +313,7 @@ impl Studio {
             self.config.autostart = true;
             return Ok(());
         }
-        self.show_password = false;
+        self.form.hide(ctx);
         let mut plan = self.config.plan()?;
         let req = self.config.request(ctx, self.content(ctx));
         if self.config.is_virtual() && req.is_none() {
@@ -477,6 +478,7 @@ impl Studio {
                     self.message = format!("{} {label}", t("正在连接 Mac…"))
                 }
                 Update::Connected(info, control) => {
+                    self.form = form::Form::default();
                     self.config.signal("AUTHENTICATED");
                     self.connected = Some(Instant::now());
                     self.message.clear();

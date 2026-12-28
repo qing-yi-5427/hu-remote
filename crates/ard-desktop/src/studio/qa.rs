@@ -8,6 +8,8 @@ pub(super) struct Probe {
     started: Instant,
     duration: Duration,
     shot: bool,
+    account_form: bool,
+    form_end: bool,
     answer: Option<config::Session>,
     answered: Vec<&'static str>,
     pub(super) quiet: bool,
@@ -19,6 +21,17 @@ pub(super) struct Probe {
 }
 
 impl Probe {
+    fn disconnected_fixture(config: &Config) -> bool {
+        config.profile.host == "qa.invalid"
+            && !config.autostart
+            && config.profile.username.is_empty()
+            && config.password.is_empty()
+            && config.requester.is_empty()
+            && config.profile.fallback.is_empty()
+            && config.discovery.is_none()
+            && !config.profile.ssh
+    }
+
     pub(super) fn new(config: &Config) -> Option<Self> {
         let root = PathBuf::from(std::env::var_os("HU_QA_NATIVE_OUTPUT")?);
         if !root.is_dir() {
@@ -29,16 +42,14 @@ impl Probe {
             .parse::<u64>()
             .ok()?;
         let now = Instant::now();
-        let shot = config.profile.host == "qa.invalid"
-            && !config.autostart
-            && config.profile.username.is_empty()
-            && config.password.is_empty()
-            && config.requester.is_empty();
+        let shot = Self::disconnected_fixture(config);
         Some(Self {
             root,
             started: now,
             duration: Duration::from_secs(duration.clamp(2, 86400)),
             shot,
+            form_end: shot && std::env::var_os("HU_QA_FORM_END").is_some(),
+            account_form: shot && std::env::var_os("HU_QA_ACCOUNT_FORM").is_some(),
             answer: if config.profile.host == "127.0.0.1"
                 && config.profile.username == "fixture"
                 && config.profile.fallback.is_empty()
@@ -66,8 +77,24 @@ impl Probe {
         })
     }
 
+    pub(super) fn scroll_to_end(&self) -> bool {
+        self.shot && self.form_end
+    }
+
     pub(super) fn tick(&mut self, app: &mut Studio, ctx: &egui::Context) {
         let elapsed = self.started.elapsed();
+        // A prompt may be edited or submitted between the capture request
+        // and the returned frame. Permanently disarm both triggers on input.
+        self.shot &= Self::disconnected_fixture(&app.config)
+            && app.viewer.is_none()
+            && app.task.is_none()
+            && app.selection.question.is_none()
+            && app.message.is_empty();
+        if self.shot && std::mem::take(&mut self.account_form) {
+            app.form.sign_in();
+            ctx.request_repaint();
+            return;
+        }
         if let Some(session) = self.answer
             && let Some(q) = &mut app.selection.question
             && (session != config::Session::HighPerformance || app.probe.is_none())
@@ -87,12 +114,7 @@ impl Probe {
             };
             self.answered.push(result);
         }
-        if self.shot
-            && !self.captured
-            && app.viewer.is_none()
-            && app.task.is_none()
-            && elapsed > Duration::from_millis(450)
-        {
+        if self.shot && !self.captured && elapsed > Duration::from_millis(850) {
             let image = ctx.input(|i| {
                 i.raw.events.iter().find_map(|e| match e {
                     egui::Event::Screenshot { image, .. } => Some(image.clone()),

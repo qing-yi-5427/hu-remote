@@ -64,3 +64,15 @@ python -X utf8 -B qa/native/windows_ab.py --build native --interactive --mode vi
 python -X utf8 -B qa/native/windows_ab.py --build native --interactive --seconds 5 --output .work/choose-hp
 python -X utf8 -B qa/native/windows_ab.py --build native --interactive --media-only-route --seconds 5 --output .work/choose-deferred
 ```
+
+### 原生手动登录
+
+Studio 分开显示会话设置、账户、连接进度和已登录后的显示器选择，保留凭据管道、自动登录与来宾请求。手动登录页的第一个回车把焦点移至密码，第二个提交。返回时丢弃手输密码和编辑器撤销记录。启动器保存的账户没有改动。单测 `studio::form` 在 egui 输入帧中验证回车、已填用户名、返回以及再次进入后撤销。
+
+```powershell
+python -X utf8 -B qa/native/studio.py --mode form --density fixed-window --content 640 480 --language en --theme light --form-end --output .work/form-small
+python -X utf8 -B qa/native/studio.py --mode form --density fixed-window --content 640 480 --language en --theme dark --account-form --form-end --output .work/login-small
+python -X utf8 -B qa/native/studio.py --mode form --density fixed-window --content 1280 720 --language en --theme dark --output .work/form-medium
+```
+
+在私有 Windows 桌面以 150% 缩放核对以上三种截图。小窗滚至末尾后，两页均显示完整按钮。中等窗口无需滚动即可见自定义尺寸、说明和连接按钮。截图限定未连接、空白的 `qa.invalid` 表单，状态改变即停止采集。另用 120 Hz 回环同伴经已认证选择进入共享屏，5 秒内同伴发送 601 次更新。这里的选择由测试钩子回答，尚未覆盖实体键鼠遍历整条路径。
