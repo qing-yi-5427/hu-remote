@@ -9,6 +9,7 @@ import json
 import select
 import socket
 import threading
+import time
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
@@ -33,6 +34,51 @@ class WindowPeer(resize.ResizePeer):
                     viewportHeight=self.stats.get("viewportHeight", 0))
 
 
+class TimedPeer(WindowPeer):
+    """Optional same-clock diagnostics, with no new socket reads or waits.
+
+    Offsets describe the host's dispatch of feedback after its RFB answer.
+    They cannot time the Android UDP send or the arrival at the bridge.
+    """
+    _next_answer = False
+    _last_answer = None
+
+    def before_answer(self):
+        super().before_answer()
+        self._next_answer = True
+
+    def send(self, data):
+        if not self._next_answer:
+            return super().send(data)
+        self._next_answer = False
+        begin = time.monotonic_ns()
+        super().send(data)
+        self._last_answer = time.monotonic_ns()
+        self.stats.setdefault("handover", []).append({
+            "offer": self.stats["offers"],
+            "sendUs": (self._last_answer - begin) // 1000,
+            "rejectedOld": 0,
+        })
+
+    def rejected_feedback(self, channel, packet, before_media):
+        observed = time.monotonic_ns()
+        prior = self.stats["rejectedPriorFeedback"]
+        super().rejected_feedback(channel, packet, before_media)
+        if self._last_answer is not None and self.stats["rejectedPriorFeedback"] > prior:
+            point = self.stats["handover"][-1]
+            delta = (observed - self._last_answer) // 1000
+            point["rejectedOld"] += 1
+            point.setdefault("firstObservedUs", delta)
+            point["lastObservedUs"] = delta
+
+    def diagnostic(self):
+        labels = {"resize-order", "resize-geometry", "resize-during-drag", "unexpected-reoffer",
+                  "resize-record", "resize-scale", "media-state", "media-worker-timeout"}
+        problem = self.stats.get("error")
+        return dict(handover=self.stats.get("handover", []),
+                    reason=problem if problem in labels else "other" if problem else None)
+
+
 def failures(row):
     issues = resize.failures(row)
     size = row.get("viewportWidth"), row.get("viewportHeight")
@@ -48,7 +94,7 @@ def failures(row):
 
 
 @contextmanager
-def fixture(device, report=None, *, drain_before_answer=True):
+def fixture(device, report=None, *, drain_before_answer=True, trace=False):
     if not device.native:
         raise ValueError("This diagnostic needs the native QA build")
     media = resize.streams()
@@ -96,9 +142,10 @@ def fixture(device, report=None, *, drain_before_answer=True):
                     link = hp.Link(proxy)
                     try:
                         with take(screen) as client:
-                            peer = WindowPeer(client, key, lambda: None, link, media,
-                                              require_drag=True, require_click=True,
-                                              drain_before_answer=drain_before_answer)
+                            kind = TimedPeer if trace else WindowPeer
+                            peer = kind(client, key, lambda: None, link, media,
+                                        require_drag=True, require_click=True,
+                                        drain_before_answer=drain_before_answer)
                             peer.run()
                     finally:
                         link.close()
@@ -126,6 +173,8 @@ def fixture(device, report=None, *, drain_before_answer=True):
             if report:
                 data = dict(complete=complete, emulator=True, passed=complete and not errors,
                             sample=row, failures=errors)
+                if isinstance(peer, TimedPeer):
+                    data["timing"] = peer.diagnostic()
                 with report.open("x", encoding="utf-8") as out:
                     json.dump(data, out, indent=2)
                     out.write("\n")
@@ -139,12 +188,15 @@ def main():
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--legacy-feedback-cutoff", action="store_true",
                         help="Skip checking the pending feedback queue immediately before each new answer")
+    parser.add_argument("--trace-handover", action="store_true",
+                        help="Measure host rejection dispatch relative to the answer send, on one monotonic clock")
     args = parser.parse_args()
     if args.report.exists():
         raise FileExistsError("An unused report path is required")
     args.report.parent.mkdir(exist_ok=True, parents=True)
     device = tablet.Tablet(args.disposable_emulator, native=True)
-    with fixture(device, args.report, drain_before_answer=not args.legacy_feedback_cutoff):
+    with fixture(device, args.report, drain_before_answer=not args.legacy_feedback_cutoff,
+                 trace=args.trace_handover):
         device.test(["-e", "huResizeFixture", "true", "-e", "class", TEST], 1, timeout=80)
 
 

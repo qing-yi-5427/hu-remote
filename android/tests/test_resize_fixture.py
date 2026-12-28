@@ -158,6 +158,39 @@ class ResizeFixtureTest(unittest.TestCase):
         with self.assertRaises(resize.hp.ProtocolError):
             peer.virtual_request(request((2160, 1440)))
 
+    def test_trace_export_requires_consistent_old_counts_and_offsets(self):
+        point = dict(offer=1, sendUs=45, rejectedOld=1, firstObservedUs=100, lastObservedUs=100, private="text")
+        raw = dict(timing=dict(handover=[point]), sample=dict(offers=2, rejectedPriorFeedback=1), passed=False)
+        clean = resize_summary.trace(raw)
+        self.assertNotIn("text", str(clean))
+        self.assertEqual(clean["offer1_sendUs"], 45)
+        self.assertIsNone(clean["offer2_sendUs"])
+        for values in (dict(rejectedOld=2), dict(sendUs="text"), dict(lastObservedUs=101),
+                       dict(firstObservedUs=201), dict(offer=2), dict(firstObservedUs=False)):
+            with self.assertRaises(ValueError):
+                resize_summary.trace(dict(raw, timing=dict(handover=[dict(point, **values)])))
+
+    def test_optional_trace_records_only_old_feedback_relative_to_the_answer(self):
+        peer = native_resize.TimedPeer(None, None, lambda: None, None, {resize.INITIAL: [1], resize.TARGET: [2]})
+        peer.stats["offers"] = 2
+        peer._prior = (lambda _: False, lambda value: value == b"old")
+        with patch.object(resize.hp.Session, "send") as send, patch.object(
+                native_resize.time, "monotonic_ns", side_effect=[1000, 6000, 7000, 8000, 16000]):
+            peer.send(b"other")
+            peer.before_answer()
+            peer.send(b"answer")
+            peer.rejected_feedback(1, b"unknown", True)
+            peer.rejected_feedback(1, b"old", True)
+            peer.rejected_feedback(1, b"old", False)
+            self.assertEqual(send.call_count, 2)
+        self.assertEqual(peer.diagnostic()["handover"], [
+            dict(offer=2, sendUs=5, rejectedOld=2, firstObservedUs=2, lastObservedUs=10)
+        ])
+        peer.stats["error"] = "private"
+        self.assertEqual(peer.diagnostic()["reason"], "other")
+        peer.stats["error"] = "resize-during-drag"
+        self.assertEqual(peer.diagnostic()["reason"], "resize-during-drag")
+
     def test_only_one_preanswer_poll_with_verified_packets_and_no_silent_drops(self):
         peer = self.peer
         peer._prior = (lambda payload: payload == b"sound", lambda payload: payload == b"picture")
