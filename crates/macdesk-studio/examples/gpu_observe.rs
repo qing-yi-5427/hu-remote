@@ -185,7 +185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         while let Ok(event) = rx.try_recv() {
             match event {
-                Notice::CursorHidden(_) => (),
+                Notice::CursorHidden(_) | Notice::Surface(_) => (),
                 Notice::Waiting(reason) => println!("waiting={reason}"),
                 Notice::Failed { generation, detail } => {
                     eprintln!("decoder_failure={detail} generation={generation}");

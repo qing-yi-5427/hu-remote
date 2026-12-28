@@ -20,6 +20,7 @@ use std::{
 #[derive(Default)]
 pub struct Status {
     pub last: Option<Presented>,
+    visible: Option<u64>,
     pub cursor_hidden: bool,
     pub network: Option<Box<MediaStats>>,
     pub failed: Option<&'static str>,
@@ -31,6 +32,22 @@ pub struct Status {
 }
 
 impl Status {
+    /// Timing samples outlive their composition target. Only the actual
+    /// root reported by the decoder thread may enable local interaction.
+    pub fn has_frame(&self) -> bool {
+        self.last
+            .is_some_and(|p| self.visible == Some(p.stream.generation))
+    }
+
+    fn surface(&mut self, visible: Option<u64>) {
+        self.visible = visible;
+        if self.has_frame() {
+            self.waiting_for = None;
+        } else {
+            self.cursor_hidden = false;
+        }
+    }
+
     #[cfg(feature = "qa")]
     pub fn quantiles(&self) -> Option<[f64; 3]> {
         sampling::quantiles(self.times.iter().copied())
@@ -163,6 +180,7 @@ impl Pending {
         let observer = Arc::new(move |event| {
             let mut state = events.lock().unwrap();
             match event {
+                Notice::Surface(visible) => state.surface(visible),
                 Notice::CursorHidden(hidden) => state.cursor_hidden = hidden,
                 Notice::Waiting(reason) => state.waiting_for = Some(reason),
                 Notice::Presented(shown) => {
@@ -196,7 +214,7 @@ impl Pending {
                         return;
                     }
                 }
-                Notice::Failed { detail, .. } => {
+                Notice::Failed { generation, detail } => {
                     // Only a predefined &'static str. Failures may close the
                     // stream before the next one-second sample is taken.
                     #[cfg(feature = "qa")]
@@ -204,7 +222,12 @@ impl Pending {
                     output.reset();
                     state.cursor_hidden = false;
                     state.failed = Some(detail);
-                    state.last = None;
+                    // A failed replacement can leave an older acknowledged
+                    // root on screen during bounded recovery.
+                    if state.visible == Some(generation) || !state.has_frame() {
+                        state.last = None;
+                        state.visible = None;
+                    }
                 }
             }
             drop(state);
@@ -285,4 +308,47 @@ pub fn composite(
         }
     }
     player.playback.position(view);
+}
+
+#[test]
+fn hidden_surfaces_disallow_input_until_an_acknowledged_picture_is_visible() {
+    let now = Instant::now();
+    let capture = |generation| Presented {
+        stream: ard_core::hp_control::StreamConfig {
+            generation,
+            ..Default::default()
+        }
+        .into(),
+        backend: "fixture",
+        source: 1,
+        first_at: now,
+        stamp: ard_core::hp_media::MediaStamp::arrival(now),
+        shown_at: now,
+        queue: Default::default(),
+        waiting: 0,
+        backlog: 0,
+        queue_ms: 0,
+    };
+    let mut state = Status::default();
+    state.surface(Some(1));
+    assert!(!state.has_frame());
+    state.last = Some(capture(1));
+    state.times.push_back(now);
+    assert!(state.has_frame());
+    state.cursor_hidden = true;
+    state.waiting_for = Some("window");
+    state.surface(None);
+    assert!(!state.has_frame() && !state.cursor_hidden);
+    assert_eq!(state.waiting_for, Some("window"));
+    state.surface(Some(1));
+    assert!(state.has_frame() && state.waiting_for.is_none());
+    assert_eq!(state.times.len(), 1);
+    state.surface(None);
+    assert!(!state.has_frame());
+    state.surface(Some(2));
+    assert!(!state.has_frame());
+    state.last = Some(capture(2));
+    assert!(state.has_frame());
+    state.surface(None);
+    assert!(!state.has_frame());
 }

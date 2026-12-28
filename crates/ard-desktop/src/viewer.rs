@@ -297,7 +297,7 @@ impl Viewer {
         // An older RFB texture cannot stand in for a failed HP presentation.
         self.player.as_ref().map_or_else(
             || self.texture.is_some() && self.control.rfb_active(),
-            |player| player.status.lock().unwrap().last.is_some(),
+            |player| player.status.lock().unwrap().has_frame(),
         )
     }
     pub fn set_clipboard(&mut self, active: bool) {

@@ -143,6 +143,20 @@ pub(super) fn verify(
                 drop(previous);
             }
             assert!(surface.window.has_attached_video());
+            if !replacing && attempt == 1 {
+                // A quiet Mac will not necessarily send another capture
+                // after a minimize or a popup that covers the entire image.
+                let position = Position::full(960, 540);
+                let mut covered = Position::full(960, 540);
+                covered.exclusions.push(covered.clip);
+                for hidden in [None, Some(&covered)] {
+                    assert!(!call!(d, place(hidden)).unwrap());
+                    assert!(!surface.window.has_attached_video());
+                    assert!(call!(d, freeze()).unwrap().is_none());
+                    assert!(call!(d, place(Some(&position))).unwrap());
+                    assert!(surface.window.has_attached_video());
+                }
+            }
         }
         if mode == "hardware" {
             assert_eq!(d.name(), "mf-d3d11");
@@ -180,5 +194,7 @@ pub(super) fn verify(
         stale = Some(layer);
     }
     assert_eq!(checked, 2 * (repetitions + 1) * u64::from(stripes));
-    eprintln!("recovery cycles={repetitions} handoff=1 checked={checked} longest_drop={longest:?}");
+    eprintln!(
+        "recovery cycles={repetitions} handoff=1 checked={checked} longest_drop={longest:?} static_reattach=2"
+    );
 }

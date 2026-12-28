@@ -75,6 +75,9 @@ const _: () = assert!(size_of::<Notice>() <= 256);
     reason = "Boxing Presented would allocate for every committed frame"
 )]
 pub enum Notice {
+    /// Generation actually covering the viewport, including a retained
+    /// root. Hiding or restoring a static picture is not a new capture.
+    Surface(Option<u64>),
     Waiting(&'static str),
     CursorHidden(bool),
     Presented(Presented),
@@ -85,6 +88,19 @@ pub enum Notice {
 }
 
 pub type Observer = Arc<dyn Fn(Notice) + Send + Sync>;
+
+#[derive(Default)]
+struct Coverage(Option<u64>);
+
+impl Coverage {
+    fn update(&mut self, live: Option<u64>, retained: Option<u64>, observe: &Observer) {
+        let visible = live.or(retained);
+        if self.0 != visible {
+            self.0 = visible;
+            observe(Notice::Surface(visible));
+        }
+    }
+}
 
 #[derive(Default)]
 struct Pending {
@@ -357,6 +373,7 @@ struct Stream {
     gpu: Backend,
     cursor: CursorOverlay,
     attached: bool,
+    acknowledged: bool,
     waiting_for: Option<&'static str>,
     prepared: Option<Presented>,
 }
@@ -380,9 +397,15 @@ impl Stream {
             gpu,
             cursor: CursorOverlay::default(),
             attached: false,
+            acknowledged: false,
             waiting_for: None,
             prepared: None,
         })
+    }
+
+    fn visible(&self) -> Option<u64> {
+        (self.attached && self.acknowledged && self.waiting_for.is_none())
+            .then_some(self.config.generation)
     }
 
     fn sample_cursor(
@@ -486,10 +509,21 @@ impl Stream {
         {
             present.shown_at = Instant::now();
             if control.presented(generation) {
+                self.acknowledged = true;
                 self.waiting_for = None;
                 observe(Notice::Presented(present));
             } else {
                 // A hold / replacement can arrive during the driver call.
+                self.gpu.place(None)?;
+                self.attached = false;
+                self.acknowledged = false;
+            }
+        } else if self.attached && self.acknowledged && self.waiting_for.is_some() {
+            // The compositing backend replayed the last complete picture
+            // when its target was reattached. Do not acknowledge it twice.
+            if control.before_present(generation) {
+                self.waiting_for = None;
+            } else {
                 self.gpu.place(None)?;
                 self.attached = false;
             }
@@ -505,7 +539,7 @@ impl Stream {
         (waiting, queue_ms): (usize, u32),
         observe: &Observer,
     ) -> Result<()> {
-        if dirty && (self.prepared.is_some() || self.attached) {
+        if dirty && (self.prepared.is_some() || self.attached || self.acknowledged) {
             self.publish(control, position, true, observe)?;
         }
         while let Some(mut frame) = self.queue.poll(Instant::now()) {
@@ -561,6 +595,7 @@ fn run(
     let mut position = None;
     let mut stream: Option<Stream> = None;
     let mut retained = None;
+    let mut coverage = Coverage::default();
     loop {
         batch.clear();
         let now = Instant::now();
@@ -648,6 +683,13 @@ fn run(
         {
             retained = None;
         }
+        // Losing a still must reach the UI even if no replacement has
+        // arrived yet, or opening the next decoder takes a long time.
+        coverage.update(
+            stream.as_ref().and_then(Stream::visible),
+            retained.as_ref().map(|(generation, _)| *generation),
+            &observe,
+        );
         let Some(config) = config else {
             continue;
         };
@@ -706,6 +748,11 @@ fn run(
             observe(Notice::Failed { generation, detail });
             let _ = control.decoder_failed(generation);
         }
+        coverage.update(
+            stream.as_ref().and_then(Stream::visible),
+            retained.as_ref().map(|(generation, _)| *generation),
+            &observe,
+        );
     }
 }
 
@@ -713,6 +760,34 @@ fn run(
 mod tests {
     use super::*;
     use ard_core::hp_media::VideoCodec;
+
+    #[test]
+    fn coverage_tracks_visible_roots_through_recovery_and_static_reattachment() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observe: Observer = Arc::new(move |notice| {
+            let Notice::Surface(visible) = notice else {
+                panic!("unexpected media event")
+            };
+            tx.send(visible).unwrap();
+        });
+        let mut coverage = Coverage::default();
+        coverage.update(None, None, &observe);
+        coverage.update(Some(1), None, &observe);
+        coverage.update(None, Some(1), &observe);
+        coverage.update(None, Some(1), &observe);
+        coverage.update(None, None, &observe); // hidden viewport drops the still
+        coverage.update(None, None, &observe); // restored without new video
+        coverage.update(Some(2), None, &observe);
+        coverage.update(None, None, &observe); // hide the live stream
+        coverage.update(Some(2), None, &observe); // same static picture
+        coverage.update(None, Some(2), &observe);
+        coverage.update(Some(3), Some(2), &observe);
+        coverage.update(Some(3), None, &observe);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [Some(1), None, Some(2), None, Some(2), Some(3)]
+        );
+    }
 
     #[test]
     fn cancelling_a_standby_unblocks_the_credential_wait_without_a_device() {
