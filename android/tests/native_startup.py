@@ -119,7 +119,7 @@ class Monitors(mac.Session):
     selection fails the test even if the Android menu looked correct.
     """
 
-    sequence = (31, 50, 150, 142, 242, None)
+    sequence = (31, 50, 150, 142, 231, None)
 
     def __init__(self, peer, key):
         super().__init__(peer, key, lambda: None)

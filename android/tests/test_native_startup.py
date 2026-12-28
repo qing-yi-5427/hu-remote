@@ -106,11 +106,11 @@ class StartupTests(unittest.TestCase):
         def select(d):
             return bytes([13, int(d is None), 0, 0]) + startup.mac.u32(d or 0)
 
-        self.assertEqual(startup.Monitors.sequence, (31, 50, 150, 142, 242, None))
+        self.assertEqual(startup.Monitors.sequence, (31, 50, 150, 142, 231, None))
         for selected in startup.Monitors.sequence[:-1]:
             session.dispatch(select(selected))
         with self.assertRaises(startup.mac.ProtocolError):
-            session.dispatch(select(231))
+            session.dispatch(select(242))
         rows = verified()
         rows["monitors"] = [session.record(None)]
         self.assertEqual(startup.failures(rows), ["monitors/selection"])

@@ -182,9 +182,11 @@ class NativeDesktopAndroidTest {
                 // Keep this menu open while the old left display disappears.
                 checkNotNull(a.session).command("display", JSONObject().put("index", 2))
             }
+            // With no second secondary, the reference returns to main 231.
+            // The old main row at index 1 would now target the right screen.
             acknowledged(3)
             onActivity { a ->
-                assertTrue(checkNotNull(a.option("1   ·   312 × 600")).performClick())
+                assertTrue(checkNotNull(a.option("2   ·   384 × 600")).performClick())
             }
             menu()
             onActivity { a ->
