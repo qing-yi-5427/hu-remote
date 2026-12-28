@@ -46,7 +46,8 @@ AUDIO = (
     "concealed",
     "unavailable",
 )
-VIDEO = ("late", "superseded")
+VIDEO = ("late", "superseded", "retired")
+NETWORK = ("malformed", "assembly_malformed", "skipped", "discarded", "audio_late", "audio_lost")
 
 
 def describe(data):
@@ -175,7 +176,7 @@ def summarize(path):
         errors.append("session terminated")
     if any(s.get("failure") for s in frames):
         errors.append("player failure")
-    if any(s.get("network", {}).get(k) for k in ["malformed", "skipped"] for s in frames):
+    if any(s.get("network", {}).get(k) for k in NETWORK for s in frames):
         errors.append("media parser or assembler")
     if any(any(s.get("network", {}).get("rejected", [])) for s in frames):
         errors.append("media rejected")
@@ -202,6 +203,7 @@ def summarize(path):
         "lease_samples": dict(Counter(s.get("awake", "unknown") for s in frames)),
         "audio_changes": changes(frames, "audio", AUDIO),
         "video_changes": changes(frames, "video", VIDEO),
+        "network_changes": changes(frames, "network", NETWORK),
         "av_clock_ms": describe(skew),
         "audio_windows": audio_windows(frames, data["seconds"]),
         "resources": active,

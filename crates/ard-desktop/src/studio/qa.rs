@@ -1,6 +1,8 @@
 //! QA screenshots require a disconnected dummy form or the isolated loopback chrome test.
 pub(super) mod chrome;
+mod samples;
 use super::*;
+use samples::Samples;
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -18,7 +20,7 @@ pub(super) struct Probe {
     first: Option<Duration>,
     connected: Option<Duration>,
     captured: bool,
-    samples: Vec<serde_json::Value>,
+    samples: Option<Samples>,
     endings: Vec<(u128, &'static str)>,
     closing: bool,
     next: Instant,
@@ -48,6 +50,7 @@ impl Probe {
         let now = Instant::now();
         let shot = Self::disconnected_fixture(config);
         Some(Self {
+            samples: Samples::start(&root).ok(),
             root,
             started: now,
             duration: Duration::from_secs(duration.clamp(2, 86400)),
@@ -77,7 +80,6 @@ impl Probe {
             quiet: true,
             connected: None,
             captured: false,
-            samples: vec![],
             endings: vec![],
             closing: false,
             next: now,
@@ -203,7 +205,14 @@ impl Probe {
                         "queue":a.queued_samples,"reserve":a.reserve_samples,"dropped":a.dropped_samples});
                     if let Some(n) = s.network.as_ref() {
                         sample["network"] = json!({"packets":n.packets,"rejected":n.rejected,"malformed":n.malformed,
-                            "skipped":n.assembly.skipped,"bytes":n.bytes});
+                            "skipped":n.assembly.skipped,"bytes":n.bytes,
+                            "discarded":n.assembly.discarded,"pictures":n.assembly.pictures,
+                            "assembly_malformed":n.assembly.malformed,"duplicates":n.assembly.duplicates,
+                            "audio_late":n.audio.late,"audio_lost":n.audio.lost,
+                            "audio_duplicates":n.audio.duplicates,"rtcp":n.rtcp,
+                            "retries":n.retries,"feedback":n.feedback_sent,
+                            "sender_reports":n.sender_reports,"media_units":n.media_units,
+                            "correlated_units":n.correlated_units});
                     }
                     if let Some(last) = s.last {
                         let video = last.stream.answer.video;
@@ -211,13 +220,22 @@ impl Probe {
                             "pixels":[video.width,video.height],"stripes":video.stripes,
                             "submitted":last.queue.submitted,"decoded":last.queue.decoded,
                             "late":last.queue.late,"superseded":last.queue.superseded,
-                            "commits":last.queue.commits,"quantiles_ms":s.quantiles()});
+                            "retired":last.queue.retired,"catch_ups":last.queue.catch_ups,
+                            "presented":last.queue.presented,
+                            "commits":last.queue.commits,"quantiles_ms":s.quantiles(),
+                            "correlated_commits":last.queue.correlated_commits,
+                            "first_correlated_commits":last.queue.first_correlated_commits});
                     }
                     if let Some(e) = s.failed {
                         sample["failure"] = json!(e);
                     }
                 }
-                self.samples.push(sample);
+                if let Some(dst) = &mut self.samples
+                    && dst.push(&sample).is_err()
+                {
+                    // A truncated file must never appear as a complete run.
+                    self.samples = None;
+                }
             }
         }
         if done {
@@ -227,11 +245,10 @@ impl Probe {
                 "chrome": self.chrome.as_ref().map(chrome::Chrome::report),
                 "connected_ms":self.connected.map(|t|t.as_millis()),"first_ready_ms":self.first.map(|t|t.as_millis()),
                 "ended":app.viewer.is_none(),"retries":app.failures,
-                "samples":self.samples, "display_answers":self.answered, "endings": self.endings});
-            let _ = std::fs::write(
-                self.root.join("window.json"),
-                serde_json::to_vec_pretty(&result).unwrap(),
-            );
+                "display_answers":self.answered, "endings": self.endings});
+            if let Some(stream) = self.samples.take() {
+                let _ = stream.finish(&self.root, result);
+            }
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         ctx.request_repaint_after(if self.first.is_none() {
