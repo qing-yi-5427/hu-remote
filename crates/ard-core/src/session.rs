@@ -622,7 +622,22 @@ impl Shared {
     pub(crate) fn complete_read(&self, tracked: bool, result: Option<(u32, Event)>) {
         let mut reads = self.advanced.reads.lock().unwrap();
         if tracked && reads.reply().is_none() {
-            return; // timeout/revocation already produced exactly one event
+            // Timeout or revocation already emitted its terminal event.
+            // A discarded body with another read outstanding may be that
+            // read's answer. Do not infer consent to send another request.
+            // A body already decoding before revocation belongs to the old
+            // read and is unambiguous.
+            if result.is_none()
+                && self.advanced.writable().is_ok()
+                && reads.has_live(Instant::now())
+            {
+                let admission = self
+                    .events
+                    .push(Event::Studio(crate::StudioEvent::ClipboardAmbiguous));
+                drop(reads);
+                self.finish_event(admission);
+            }
+            return;
         }
         let event = match result {
             Some((id, event)) if self.advanced.writable().is_ok() => {
@@ -2077,6 +2092,40 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_retired_slot_without_a_writable_successor_has_no_followup() {
+        for blocked in [false, true] {
+            let (mut rfb, c) = advanced_rfb(false);
+            c.request_clipboard().unwrap();
+            rfb.write_input(rfb.next_transfer());
+            c.set_view_only(true).unwrap();
+            rfb.write_input(rfb.next_transfer());
+            assert!(matches!(
+                rfb.events.try_recv(),
+                Ok(Event::ClipboardUnavailable)
+            ));
+            c.set_view_only(false).unwrap();
+            rfb.write_input(rfb.next_transfer());
+            if blocked {
+                c.request_image().unwrap();
+                rfb.write_input(rfb.next_transfer());
+                c.set_view_only(true).unwrap(); // before the mode packet arrives
+            }
+            rfb.receive_encrypted(&crate::exchange::text_message(8, "old").unwrap())
+                .unwrap();
+            assert!(rfb.events.try_recv().is_err());
+            assert_eq!(rfb.shared.clipboard_id.load(Ordering::Acquire), 0);
+            if blocked {
+                rfb.write_input(rfb.next_transfer());
+                assert!(matches!(
+                    rfb.events.try_recv(),
+                    Ok(Event::ClipboardUnavailable)
+                ));
+                assert!(rfb.events.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
     fn clipboard_missing_revoked_reply_cannot_relabel_an_ambiguous_body_as_current() {
         let (mut rfb, c) = advanced_rfb(false);
         c.request_image().unwrap();
@@ -2093,9 +2142,15 @@ mod tests {
         rfb.write_input(rfb.next_transfer());
         // The image request never replied. On the wire a response to our
         // new request cannot be distinguished from a late image response.
+        let before = rfb.outbound.lock().unwrap().inner.len();
         rfb.receive_encrypted(&crate::exchange::text_message(23, "ambiguous").unwrap())
             .unwrap();
+        assert!(matches!(
+            rfb.events.try_recv(),
+            Ok(Event::Studio(crate::StudioEvent::ClipboardAmbiguous))
+        ));
         assert!(rfb.events.try_recv().is_err());
+        assert_eq!(rfb.outbound.lock().unwrap().inner.len(), before);
         assert_eq!(rfb.shared.clipboard_id.load(Ordering::Acquire), 0);
         assert_eq!(
             rfb.shared.advanced.reads.lock().unwrap().front(),
@@ -2132,8 +2187,13 @@ mod tests {
         rfb.write_input(rfb.next_transfer());
         rfb.shared
             .complete_read(tracked, Some((4, Event::Clipboard("stale".into()))));
+        assert!(rfb.events.try_recv().is_err()); // decoding began before revocation
         rfb.receive_encrypted(&crate::exchange::text_message(5, "old").unwrap())
             .unwrap();
+        assert!(matches!(
+            rfb.events.try_recv(),
+            Ok(Event::Studio(crate::StudioEvent::ClipboardAmbiguous))
+        ));
         assert!(rfb.events.try_recv().is_err());
         assert_eq!(rfb.shared.clipboard_id.load(Ordering::Acquire), 0);
         let img = b"\x89PNG\r\n\x1a\nfixture";

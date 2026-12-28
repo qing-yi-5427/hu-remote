@@ -50,6 +50,11 @@ pub enum StudioEvent {
         displays: Vec<RemoteDisplay>,
         selected: Option<u32>,
     },
+    /// A body for an expired or revoked pasteboard slot was discarded
+    /// while another read remains live. This is neither data nor a terminal
+    /// response. Never pop a read from the UI queue for this notification.
+    /// Only the owner may choose to recheck a still-authorized request.
+    ClipboardAmbiguous,
     ClipboardImage {
         mime: &'static str,
         data: Vec<u8>,

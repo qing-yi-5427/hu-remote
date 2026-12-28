@@ -57,6 +57,16 @@ impl Reads {
         });
         Ok(())
     }
+    /// Image and text requests have identical ARD wire records. A discarded
+    /// body could belong to any later live pasteboard read.
+    pub fn has_live(&self, now: Instant) -> bool {
+        self.0.iter().any(|slot| match slot {
+            ReadKind::Automatic => true,
+            ReadKind::Image(deadline) => now < *deadline,
+            ReadKind::Expired => false,
+        })
+    }
+
     pub fn next_expiry(&self, now: Instant) -> Option<Duration> {
         self.0.iter().find_map(|item| match item {
             ReadKind::Image(end) => Some(end.saturating_duration_since(now)),
@@ -1009,8 +1019,11 @@ mod tests {
     fn missing_image_reply_leaves_the_live_request_waiting_for_a_distinct_response() {
         let mut reads = Reads::default();
         reads.0.push_back(ReadKind::Image(Instant::now()));
+        assert!(!reads.has_live(Instant::now()));
         assert_eq!(reads.expire(), 1);
+        assert!(!reads.has_live(Instant::now()));
         reads.push(false).unwrap();
+        assert!(reads.has_live(Instant::now()));
         // The peer skipped the image reply. Reject the ambiguous reply,
         // preserving the live text slot and its original position.
         assert_eq!(reads.reply(), None);

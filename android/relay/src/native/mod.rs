@@ -369,6 +369,8 @@ fn pump(
                     None,
                 )?;
             }
+            // Non-terminal hint. Keep the original read at the front.
+            Event::Studio(StudioEvent::ClipboardAmbiguous) => {}
             Event::Studio(StudioEvent::ClipboardImage { mime, data }) => {
                 conn.exchange.publish(env, listener, true, mime, data)?;
             }
