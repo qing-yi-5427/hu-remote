@@ -19,13 +19,13 @@ import java.util.concurrent.atomic.AtomicInteger
  * owns a fresh codec and output reserve, never the previous session's PCM. */
 internal class AacPlayback(
     context: Context,
-    private val fetch: (Int, ByteBuffer?) -> Int,
+    private val fetch: (Int, ByteBuffer?, Int) -> Int,
     private val report: (String) -> Unit,
     interrupted: () -> Unit,
+    audio: PcmOutput? = null,
     private val software: ((Int, ByteArray) -> Int)? = null,
 ) : MediaCodec.Callback(), Closeable {
     private class UnitIn(val token: Int, val size: Int, val concealed: Int, val epoch: Int)
-    private class UnitOut(val concealed: Int, val epoch: Int)
     private val session = AtomicInteger()
     private val closed = AtomicBoolean()
     private val count = AtomicInteger()
@@ -33,8 +33,10 @@ internal class AacPlayback(
     private val worker = Handler(thread.looper)
     private val input = ArrayDeque<Int>()
     private val queued = ArrayDeque<UnitIn>()
-    private val waiting = ArrayDeque<UnitOut>()
-    private val audio = RemoteAudio(context.applicationContext, report, interrupted)
+    private val waiting = ArrayDeque<UnitIn>()
+    private val retried = HashSet<String>()
+    private var completed = 0
+    private val audio = audio ?: RemoteAudio(context.applicationContext, report, interrupted)
     private val silence = ByteArray(PcmClock.HEADER + PcmClock.BYTES)
     private var codec: MediaCodec? = null
     private var ticks = 0L
@@ -48,6 +50,10 @@ internal class AacPlayback(
     @Volatile var dropped = 0L
         private set
     @Volatile var backend = "starting"
+        private set
+    @Volatile var restarts = 0
+        private set
+    @Volatile var lastCodecFailure = 0
         private set
     @Volatile var hardware = false
         private set
@@ -148,12 +154,18 @@ internal class AacPlayback(
         }
     }
 
-    private fun releaseDecoder() {
+    private fun releaseDecoder(retry: Boolean = false) {
         val previous = codec
         codec = null
         input.clear()
-        dropped += waiting.size
-        waiting.clear()
+        // Keep each original token until the decoder returns its PCM. If
+        // an OEM codec disappears mid-session the replacement must receive
+        // unconfirmed packets first, in their original order, exactly once.
+        if (retry) {
+            while (waiting.isNotEmpty()) queued.addFirst(waiting.removeLast())
+        } else {
+            while (waiting.isNotEmpty()) discard(waiting.removeFirst().token)
+        }
         runCatching { previous?.release() }
     }
 
@@ -161,29 +173,34 @@ internal class AacPlayback(
     fun submit(token: Int, concealed: Int, size: Int) {
         val epoch = session.get()
         if (failed || closed.get() || muted) {
-            fetch(token, null)
+            fetch(token, null, 0)
             return
         }
         if (count.incrementAndGet() > 64 || !worker.post {
                 if (closed.get() || failed || session.get() != epoch) discard(token)
                 else {
                     queued.addLast(UnitIn(token, size, concealed, epoch))
-                    guard { pump() }
+                    guard(1) { pump() }
                 }
             }) discard(token)
     }
 
     private fun discard(token: Int) {
         count.decrementAndGet()
-        fetch(token, null)
+        fetch(token, null, 0)
         dropped++
     }
 
-    private inline fun guard(block: () -> Unit) {
+    private inline fun guard(stage: Int, block: () -> Unit) {
         if (closed.get() || failed) return
         try { block() } catch (_: Exception) {
-            releaseDecoder()
-            audio.flush()
+            lastCodecFailure = stage
+            val name = runCatching { codec?.name }.getOrNull()
+            if (stage in 1..2 && name != null && retried.add(name)) {
+                candidates.addFirst(name)
+            }
+            restarts++
+            releaseDecoder(retry = true)
             start()
         }
     }
@@ -195,31 +212,30 @@ internal class AacPlayback(
             return
         }
         while (input.isNotEmpty() && queued.isNotEmpty()) {
-            val packet = queued.removeFirst()
+            val packet = queued.first()
             if (packet.epoch != session.get()) {
-                discard(packet.token)
+                discard(queued.removeFirst().token)
                 continue
             }
             val index = input.removeFirst()
-            count.decrementAndGet()
-            val bytes = runCatching { current.getInputBuffer(index)?.apply { clear() } }.getOrNull()
-            if (bytes == null || !bytes.isDirect || bytes.isReadOnly || bytes.remaining() < packet.size) {
-                fetch(packet.token, null)
-                error("Unusable AAC input buffer")
-            }
-            val copied = fetch(packet.token, bytes)
+            val bytes = checkNotNull(current.getInputBuffer(index)).apply { clear() }
+            check(bytes.isDirect && !bytes.isReadOnly && bytes.remaining() >= packet.size)
+            // Acknowledge prior output with the next direct input fill. No
+            // extra JNI call and no second copy of the compressed payload.
+            val copied = fetch(packet.token, bytes, completed)
             if (copied == 0) return close()
-            check(copied == packet.size)
-            check(waiting.size < 64)
-            waiting.addLast(UnitOut(packet.concealed, packet.epoch))
-            ticks += packet.concealed / PcmClock.SAMPLES
+            check(copied == packet.size && waiting.size < 64)
+            // Decoder timestamps describe the contiguous compressed input.
+            // PCM output owns the loss interval. A second gap here can
+            // trigger the platform's own concealment and unpair access units.
             current.queueInputBuffer(index,0,packet.size,ticks++ * 10_000L,0)
+            waiting.addLast(queued.removeFirst())
         }
     }
 
     override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
         if (codec !== this.codec) return
-        guard {
+        guard(2) {
             input.addLast(index)
             pump()
         }
@@ -227,7 +243,7 @@ internal class AacPlayback(
 
     override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
         if (codec !== this.codec) return
-        guard {
+        guard(3) {
             check(format.getInteger(MediaFormat.KEY_SAMPLE_RATE) == 48_000)
             check(format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) == 2)
             check(format.getInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT) ==
@@ -237,7 +253,7 @@ internal class AacPlayback(
 
     override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
         if (codec !== this.codec) return
-        guard {
+        guard(4) {
             try {
                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0 || info.size <= 0) return@guard
                 val bytes = checkNotNull(codec.getOutputBuffer(index))
@@ -246,6 +262,8 @@ internal class AacPlayback(
                 require(info.size % PcmClock.BYTES == 0)
                 while (bytes.hasRemaining()) {
                     val source = waiting.removeFirst()
+                    completed = source.token
+                    count.decrementAndGet()
                     if (source.epoch == session.get() && !muted) {
                         val pcm = ByteArray(PcmClock.HEADER + PcmClock.BYTES)
                         bytes.get(pcm, PcmClock.HEADER, PcmClock.BYTES)
@@ -259,7 +277,7 @@ internal class AacPlayback(
     }
 
     override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) {
-        if (codec === this.codec) guard { throw error }
+        if (codec === this.codec) guard(5) { throw error }
     }
 
     fun mute(value: Boolean) {

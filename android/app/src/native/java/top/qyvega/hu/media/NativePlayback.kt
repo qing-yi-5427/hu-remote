@@ -1,11 +1,11 @@
 package top.qyvega.hu.media
 
+import android.app.Activity
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.widget.FrameLayout
 import org.json.JSONObject
-import top.qyvega.hu.MainActivity
 import top.qyvega.hu.SessionNative
 import top.qyvega.hu.input.DesktopBounds
 import java.io.Closeable
@@ -20,7 +20,7 @@ import kotlin.math.roundToInt
  * visibility and diagnostics touch the Activity thread.
  */
 internal class NativePlayback(
-    private val activity: MainActivity,
+    private val activity: Activity,
     private val parent: FrameLayout,
     private val handle: Long,
     private val epoch: Int,
@@ -28,6 +28,7 @@ internal class NativePlayback(
     private val onShown: (Int, Int, Boolean) -> Unit,
     private val onHidden: () -> Unit,
     private val interrupted: () -> Unit,
+    private val audioOutput: (() -> PcmOutput)? = null,
 ) : Closeable {
     private val ui = Handler(Looper.getMainLooper())
     @Volatile private var active: Generation? = null
@@ -80,14 +81,15 @@ internal class NativePlayback(
             require(width in 16..7680 && height in 16..4320 && width * height <= 8_388_608)
             require(stripes == 1 || stripes == 4)
             val mode = if (activity.window.isWideColorGamut) flags or 1 else flags
-            audio = AacPlayback(activity, ::fetch, ::audioStatus, { main { interrupted() } }) { token, pcm ->
+            audio = AacPlayback(activity, ::fetch, ::audioStatus, { main { interrupted() } },
+                audioOutput?.invoke()) { token, pcm ->
                 SessionNative.decodeEld(handle, epoch, id, token, pcm)
             }.also { it.mute(true) }
             layer = VideoLayer(parent,width,height,stripes,mode,previous?.layer,::status,this)
         }
 
-        private fun fetch(token: Int, buffer: ByteBuffer?): Int =
-            SessionNative.fill(handle, epoch, id, token, buffer)
+        private fun fetch(token: Int, buffer: ByteBuffer?, completedAudio: Int = 0): Int =
+            SessionNative.fill(handle, epoch, id, token, buffer, completedAudio)
         override fun fill(token: Int, input: ByteBuffer) = fetch(token, input)
 
         private fun reply(kind: Int, token: Int = 0, a: Int = 0, b: Int = 0) {
@@ -206,6 +208,7 @@ internal class NativePlayback(
                 .put("audioFrames",playback?.decoded).put("audioConcealed",playback?.silenceFrames)
                 .put("audioHardware",playback?.hardware).put("audioErrors",audioErrors)
                 .put("audioBackend",playback?.backend).put("audioQueueDrops",playback?.dropped)
+                .put("audioRestarts",playback?.restarts).put("audioFailure",playback?.lastCodecFailure)
                 .put("decoderErrors",decoderErrors).put("generationAgeMs",now-started)
             if (reported > 0) record.put("relaySample",sample).put("relayRequestedAt",reported)
                 .put("relayAgeMs",now-reported)

@@ -108,7 +108,7 @@ class CodecAndroidTest {
             val silence = byteArrayOf(0, 0x68, 0x34, 0)
             val status = AtomicInteger()
             val playing = CountDownLatch(1)
-            AacPlayback(instrument.targetContext, { _, input ->
+            AacPlayback(instrument.targetContext, { _, input, _ ->
                 input?.put(silence)
                 silence.size
             }, { event ->

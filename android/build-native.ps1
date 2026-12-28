@@ -5,7 +5,8 @@ param(
     [switch]$Offline,
     [string]$MakePackage,
     [switch]$ReuseAac,
-    [switch]$IncludeTests
+    [switch]$IncludeTests,
+    [switch]$IncludeProbe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,15 +55,27 @@ try {
     }
     $gradle = @('--no-daemon', '--console=plain', '-PhuNative=true', ':app:noticeInputs', ':app:assemblePreview')
     if ($Offline) { $gradle += '--offline' }
-    if ($IncludeTests) {
+    if ($IncludeProbe -or $IncludeTests) {
         & python -B tests/media-fixtures.py --tablet
         Confirm-BuildStep 'Local media samples'
+    }
+    if ($IncludeProbe) {
+        & python -B tests/media-fixtures.py --uhd
+        Confirm-BuildStep 'UHD media samples'
+    }
+    if ($IncludeTests) {
         $gradle += @(':app:testDebugUnitTest', ':app:assembleDebug', ':app:assembleDebugAndroidTest')
     }
     & ./gradlew.bat @gradle
     Confirm-BuildStep 'Native Android APK'
     & python -B tools/verify_native.py $apk $companion
     Confirm-BuildStep 'Packaged runtime and license verification'
+    if ($IncludeProbe) {
+        $probeBuild = @('--no-daemon', '--console=plain', '-PhuNative=true', '-PhuProbe=true', ':app:assembleDebug')
+        if ($Offline) { $probeBuild += '--offline' }
+        & ./gradlew.bat @probeBuild
+        Confirm-BuildStep 'Offline diagnostics APK'
+    }
     Get-FileHash -Algorithm SHA256 -LiteralPath $apk, $companion |
         ForEach-Object { Write-Output "$($_.Hash)  $($_.Path)" }
 }

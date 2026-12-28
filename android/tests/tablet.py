@@ -52,7 +52,7 @@ MEDIA = POINT + GAP_DELTAS + [key + "Delta" for key in RELAY] + list(MINIMUM) + 
     peakPollRoundTripMs audioStartupTrimMs audioClockAdjustedMs width height stripes dropped surfaceP95Ms inputP95Ms
     packetToCommitP50Ms packetToCommitP95Ms packetToCommitP99Ms decoderErrors audioQueueDrops
     assemblySkipped assemblyMalformed keyPictures burstReferenceOnly peakPending decoderP95Ms assemblyP95Ms
-    lateStripes beforeKey adaptiveLevel
+    lateStripes beforeKey adaptiveLevel audioRestarts audioFailure
     submitToCommitP95Ms peakBatchPackets relayAudioPackets relayVideoPackets rendererSwitches
     invalidWindows maxRejected maxRelayErrors maxAudioErrors finalRelaySample finalRelayAfterMs""".split()
 TUNNEL_VIDEO = "packets packetsPerSecond durationMs gapsGe25ms gapsGt50ms peakGapUs".split()

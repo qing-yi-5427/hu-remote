@@ -17,8 +17,15 @@ if (huCode < 1 || huCode > 2100000000L) throw new GradleException('Android versi
 // A separate classpath and assets directory keep the comparison build from
 // leaking its browser, loopback viewer or generated scripts into the native APK.
 def nativeViewer = providers.gradleProperty('huNative').map { it.toBoolean() }.getOrElse(false)
+// Self-instrumenting, offline diagnostics APK. It uses the same compiled JNI
+// objects as the native preview but has no launcher or application permissions.
+def probe = providers.gradleProperty('huProbe').map { it.toBoolean() }.getOrElse(false)
+if (probe && !nativeViewer) throw new GradleException('huProbe requires huNative')
 def engine = nativeViewer ? 'native' : 'legacy'
-if (nativeViewer) layout.buildDirectory.set(layout.projectDirectory.dir('build/native'))
+if (nativeViewer) {
+    def variant = probe ? 'probe' : 'native'
+    layout.buildDirectory.set(layout.projectDirectory.dir("build/$variant"))
+}
 
 def viewer = tasks.register('bundleViewer', Sync) {
     from('../../vendor/viewer') {
@@ -44,7 +51,7 @@ android {
     namespace 'top.qyvega.hu'
     compileSdk 35
     defaultConfig {
-        applicationId (nativeViewer ? 'top.qyvega.hu.nativeqa' : 'top.qyvega.hu')
+        applicationId (probe ? 'top.qyvega.hu.nativeqa.probe' : nativeViewer ? 'top.qyvega.hu.nativeqa' : 'top.qyvega.hu')
         manifestPlaceholders.huDebugPackage = nativeViewer ? 'top.qyvega.hu.nativeqa.debug' : 'top.qyvega.hu.debug'
         minSdk 30
         targetSdk 35
@@ -60,8 +67,15 @@ android {
         androidTest.java.srcDir "src/${engine}AndroidTest/java"
         if (nativeViewer) {
             main.assets.setSrcDirs(['src/native/assets', layout.buildDirectory.dir('generated/common')])
-            main.jniLibs.srcDir layout.buildDirectory.dir('generated/nativeJni')
-            androidTest.assets.srcDir layout.buildDirectory.dir('generated/testMedia')
+            main.jniLibs.srcDir layout.projectDirectory.dir('build/native/generated/nativeJni')
+            if (probe) {
+                main.manifest.srcFile 'src/probe/AndroidManifest.xml'
+                debug.manifest.srcFile 'src/probe/debug.xml'
+                debug.java.srcDir 'src/probe/java'
+                debug.assets.srcDir layout.buildDirectory.dir('generated/testMedia')
+            } else {
+                androidTest.assets.srcDir layout.buildDirectory.dir('generated/testMedia')
+            }
         } else {
             main.assets.srcDir layout.buildDirectory.dir('generated/viewer')
             main.jniLibs.srcDir layout.buildDirectory.dir('generated/relayJni')
@@ -122,10 +136,14 @@ if (nativeViewer) {
     def testMedia = tasks.register('copyNativeTestMedia', Sync) {
         from('build/generated/mediaFixtures') {
             include 'media-full.bin', 'media-p3.bin', 'media-stripes.bin'
+            if (probe) {
+                include 'media-full-3840x2160.bin', 'media-stripes-3840x2160.bin'
+                include 'media-full-3408x2272.bin', 'media-stripes-3408x2272.bin'
+            }
         }
         into layout.buildDirectory.dir('generated/testMedia')
     }
-    tasks.matching { it.name == 'mergeDebugAndroidTestAssets' }.configureEach { dependsOn testMedia }
+    tasks.matching { it.name == (probe ? 'mergeDebugAssets' : 'mergeDebugAndroidTestAssets') }.configureEach { dependsOn testMedia }
 }
 tasks.named('preBuild').configure { dependsOn(nativeViewer ? commonAssets : viewer) }
 tasks.register('noticeInputs') {

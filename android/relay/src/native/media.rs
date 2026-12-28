@@ -62,6 +62,30 @@ impl Packets {
         Ok(())
     }
 
+    /// AAC uses decreasing negative tokens. Leave compressed input in the
+    /// bounded generation mailbox until actual PCM output confirms delivery.
+    /// A replacement decoder can then re-read the outstanding suffix in order.
+    fn audio(&mut self, generation: u64, token: jint, completed: jint) -> Option<&[u8]> {
+        if self.generation != generation
+            || token >= 0
+            || completed > 0
+            || completed <= token
+            || !self.units.contains_key(&token)
+        {
+            return None;
+        }
+        if completed < 0 {
+            self.units.retain(|&index, bytes| {
+                if index < 0 && index >= completed {
+                    self.bytes -= bytes.len();
+                    return false;
+                }
+                true
+            });
+        }
+        self.units.get(&token).map(Vec::as_slice)
+    }
+
     fn take(&mut self, generation: u64, token: jint) -> Option<Vec<u8>> {
         if self.generation != generation {
             return None;
@@ -886,30 +910,40 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_fill(
     generation: jlong,
     token: jint,
     target: JByteBuffer,
+    completed_audio: jint,
 ) -> jint {
     jni_result(env, "Invalid codec input", |env| {
         let Some(sink) = sink(id, epoch) else {
             return Ok(0);
         };
-        let Some(packet) = sink.packets.lock().unwrap().take(generation as u64, token) else {
-            return Ok(0);
-        };
+        let generation = generation as u64;
         if target.is_null() {
+            sink.packets.lock().unwrap().take(generation, token);
             return Ok(0);
         }
         let capacity = env.get_direct_buffer_capacity(&target).map_err(|_| ())?;
-        if capacity < packet.len() {
-            return Ok(-1);
-        }
         let address = env.get_direct_buffer_address(&target).map_err(|_| ())?;
-        // SAFETY: Kotlin passes the writable, cleared MediaCodec input
-        // buffer from its own codec callback thread and retains exclusive
-        // ownership until this synchronous call returns. Bounds were checked
-        // against JNI, and the source Vec is independent and alive here.
-        unsafe {
-            std::ptr::copy_nonoverlapping(packet.as_ptr(), address, packet.len());
+        let copy = |packet: &[u8]| {
+            if capacity < packet.len() {
+                return -1;
+            }
+            // SAFETY: Kotlin passes an exclusively owned, writable and
+            // cleared codec input buffer. JNI supplied the destination
+            // capacity. The independent source stays live until return.
+            unsafe {
+                std::ptr::copy_nonoverlapping(packet.as_ptr(), address, packet.len());
+            }
+            packet.len() as jint
+        };
+        if token < 0 {
+            let mut units = sink.packets.lock().unwrap();
+            return Ok(units
+                .audio(generation, token, completed_audio)
+                .map_or(0, copy));
         }
-        Ok(packet.len() as jint)
+        // Never keep the mailbox locked while copying a large picture.
+        let packet = sink.packets.lock().unwrap().take(generation, token);
+        Ok(packet.as_deref().map_or(0, copy))
     })
 }
 
@@ -1021,6 +1055,35 @@ mod tests {
             p.put(i as jint, vec![1]).unwrap();
         }
         assert!(p.put(-1, vec![5]).is_err());
+    }
+
+    #[test]
+    fn audio_retries_only_unconfirmed_units_without_touching_video_or_other_generations() {
+        let mut packets = Packets {
+            generation: 9,
+            ..Default::default()
+        };
+        packets.put(1, vec![88]).unwrap();
+        for token in 1..=5 {
+            packets.put(-token, vec![token as u8; 2]).unwrap();
+        }
+        assert_eq!(packets.audio(9, -1, 0), Some(&[1, 1][..]));
+        assert_eq!(packets.audio(9, -2, 0), Some(&[2, 2][..]));
+        assert_eq!(packets.audio(9, -1, 0), Some(&[1, 1][..]));
+        assert_eq!(packets.audio(9, -2, -2), None);
+        assert_eq!(packets.audio(8, -5, -4), None);
+        assert_eq!(packets.audio(9, -6, -5), None);
+        assert_eq!(packets.audio(9, 1, 0), None);
+        assert_eq!(packets.bytes, 11);
+        assert_eq!(packets.audio(9, -3, -1), Some(&[3, 3][..]));
+        assert_eq!(packets.audio(9, -1, 0), None);
+        assert_eq!(packets.audio(9, -2, -1), Some(&[2, 2][..]));
+        assert_eq!(packets.audio(9, -5, -3), Some(&[5, 5][..]));
+        assert_eq!(packets.bytes, 5);
+        assert_eq!(packets.take(9, 1), Some(vec![88]));
+        assert_eq!(packets.take(9, -4), Some(vec![4, 4]));
+        assert_eq!(packets.take(9, -5), Some(vec![5, 5]));
+        assert_eq!(packets.bytes, 0);
     }
 
     #[test]

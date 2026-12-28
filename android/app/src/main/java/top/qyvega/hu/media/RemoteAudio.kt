@@ -17,12 +17,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 
+/** Decoder output boundary. A codec-only test can consume PCM in memory
+ * without constructing an AudioTrack or requesting audio focus. */
+internal interface PcmOutput : Closeable {
+    fun pcm(packet: ByteArray)
+    fun mute(value: Boolean)
+    fun flush()
+}
+
 /** 48 kHz stereo, one ten-millisecond AAC-ELD frame per binary message. */
 internal class RemoteAudio(
     context: Context,
     private val reply: (String) -> Unit,
     private val interrupted: () -> Unit,
-) : Closeable {
+) : PcmOutput {
     private val manager = context.getSystemService(AudioManager::class.java)
     private val closed = AtomicBoolean()
     private val queue = AtomicInteger()
@@ -140,7 +148,7 @@ internal class RemoteAudio(
         if (!closed.get()) worker.post { guarded(action) }
     }
 
-    fun pcm(packet: ByteArray) {
+    override fun pcm(packet: ByteArray) {
         if (closed.get()) return
         val epoch = generation.current
         val focusId = generation.focusId
@@ -278,7 +286,7 @@ internal class RemoteAudio(
         if (request != null) manager.abandonAudioFocusRequest(request)
     }
 
-    fun mute(value: Boolean) {
+    override fun mute(value: Boolean) {
         generation.invalidate(abandonFocus = value)
         run {
             if (muted == value) return@run
@@ -290,7 +298,7 @@ internal class RemoteAudio(
         }
     }
 
-    fun flush() {
+    override fun flush() {
         generation.invalidate()
         run { reset() }
     }
