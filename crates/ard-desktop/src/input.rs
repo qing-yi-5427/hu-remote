@@ -8,6 +8,7 @@ use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2}
 #[path = "clipboard_keys.rs"]
 mod clipboard_keys;
 mod controls;
+mod keys;
 mod studio;
 #[cfg(test)]
 mod studio_tests;
@@ -26,6 +27,8 @@ struct MacModifiers {
     control: bool,
     command: bool,
     option: bool,
+    right: u8,
+    altgr: bool,
 }
 
 impl MacModifiers {
@@ -47,7 +50,18 @@ impl MacModifiers {
     }
 
     fn command_only(self) -> bool {
-        self.command && !self.shift && !self.control && !self.option
+        self.command_held()
+            && !self.shift
+            && !self.control
+            && !self.option
+            && self.right & !4 == 0
+            && !self.altgr
+    }
+    fn command_held(self) -> bool {
+        self.command || self.right & 4 != 0
+    }
+    fn control_held(self) -> bool {
+        self.control || self.right & 2 != 0
     }
 }
 
@@ -152,6 +166,11 @@ impl RemoteInput {
             (self.mods.control, next.control, CONTROL),
             (self.mods.command, next.command, COMMAND),
             (self.mods.option, next.option, OPTION),
+            (self.mods.right & 1 != 0, next.right & 1 != 0, SHIFT + 1),
+            (self.mods.right & 2 != 0, next.right & 2 != 0, CONTROL + 1),
+            (self.mods.right & 4 != 0, next.right & 4 != 0, COMMAND + 1),
+            (self.mods.right & 8 != 0, next.right & 8 != 0, OPTION + 1),
+            (self.mods.altgr, next.altgr, 0xfe03),
         ];
         for down in [false, true] {
             for (before, after, symbol) in keys {
@@ -282,10 +301,11 @@ impl RemoteInput {
         sync: &mut impl FnMut(ClipboardAction) -> bool,
     ) {
         let mut win = self.win_held();
-        let mapped = |mut local: Modifiers, win| {
-            local.mac_cmd |= win;
-            MacModifiers::mapped(options.layout, local)
-        };
+        let mut native = self
+            .studio
+            .as_ref()
+            .map(|s| s.keys.capture.drain())
+            .unwrap_or_default();
         let mut pointer_motion = None;
         let mut ignore_text = None;
         let mut pointer = None;
@@ -324,6 +344,18 @@ impl RemoteInput {
             if let Some(position) = pointer_motion.take() {
                 self.set_pointer(send, position, false);
             }
+            if self.captured && self.studio.is_some() {
+                let boundary = match event {
+                    Event::Key { pressed, .. } => Some(*pressed),
+                    Event::Copy | Event::Cut | Event::Paste(_) => Some(true),
+                    _ => None,
+                };
+                if boundary.is_some() {
+                    self.native_keys(&mut native, boundary, options, send);
+                }
+            }
+            let side = native.side;
+            let mapped = |local, win| side.mapped(options.layout, local, win);
             match event {
                 Event::PointerButton {
                     pos,
@@ -427,6 +459,25 @@ impl RemoteInput {
                     modifiers,
                     repeat,
                 } if self.captured => {
+                    if self.studio.as_ref().is_some_and(|s| {
+                        s.keys.composing
+                            || *pressed
+                                && matches!(
+                                    events.get(index + 1),
+                                    Some(Event::Ime(
+                                        egui::ImeEvent::Enabled
+                                            | egui::ImeEvent::Preedit(_)
+                                            | egui::ImeEvent::Commit(_)
+                                    ))
+                                )
+                    }) {
+                        if !*pressed
+                            && let Some(symbol) = self.pressed.remove(&physical_key.unwrap_or(*key))
+                        {
+                            send(Output::Key(symbol, false));
+                        }
+                        continue;
+                    }
                     if *pressed && *key == Key::Escape && self.pointer_locked() {
                         self.release_with(send);
                         win = false;
@@ -475,7 +526,7 @@ impl RemoteInput {
                         });
                         // Win/Alt can produce a Text event even when the Mac
                         // receives a shortcut. Use its actual key, exactly once.
-                        let shortcut = if self.mods.command || self.mods.control {
+                        let shortcut = if self.mods.command_held() || self.mods.control_held() {
                             keysym(*key, modifiers.shift)
                         } else {
                             None
@@ -489,6 +540,18 @@ impl RemoteInput {
                             None => keysym(*key, modifiers.shift),
                         });
                         if let Some(symbol) = symbol {
+                            let symbol = if let Some(s) = self.studio.as_ref() {
+                                self.pressed.get(&identity).copied().unwrap_or_else(|| {
+                                    side.normalize(
+                                        symbol,
+                                        identity,
+                                        modifiers.shift,
+                                        s.config.caps_lock_passthrough,
+                                    )
+                                })
+                            } else {
+                                symbol
+                            };
                             if *key == Key::V {
                                 self.paste_pending_release = true;
                             }
@@ -514,10 +577,42 @@ impl RemoteInput {
                     }
                 }
                 Event::Text(text) if self.captured && ignore_text != Some(index) => {
-                    send(Output::Text(text));
+                    if let Some(s) = self.studio.as_ref() {
+                        if !s.keys.composing {
+                            keys::text_chunks(text, send);
+                        }
+                    } else {
+                        send(Output::Text(text));
+                    }
                 }
-                Event::Ime(egui::ImeEvent::Commit(text)) if self.captured => {
-                    send(Output::Text(text));
+                Event::Ime(ime) if self.captured => {
+                    if let Some(s) = self.studio.as_mut() {
+                        match ime {
+                            egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_) => {
+                                s.keys.composing = true;
+                                for symbol in std::mem::take(&mut self.pressed).into_values() {
+                                    send(Output::Key(symbol, false));
+                                }
+                                self.modifiers(send, MacModifiers::default());
+                            }
+                            egui::ImeEvent::Commit(text) => {
+                                s.keys.composing = false;
+                                keys::text_chunks(text, send);
+                                let next = index
+                                    + 1
+                                    + usize::from(matches!(
+                                        events.get(index + 1),
+                                        Some(Event::Ime(egui::ImeEvent::Disabled))
+                                    ));
+                                if matches!(events.get(next),Some(Event::Text(t)) if t==text) {
+                                    ignore_text = Some(next);
+                                }
+                            }
+                            egui::ImeEvent::Disabled => s.keys.composing = false,
+                        }
+                    } else if let egui::ImeEvent::Commit(text) = ime {
+                        send(Output::Text(text));
+                    }
                 }
                 Event::Copy | Event::Cut | Event::Paste(_) if self.captured => {
                     let letter = match event {
@@ -567,8 +662,14 @@ impl RemoteInput {
         if let Some(position) = pointer_motion {
             self.set_pointer(send, position, false);
         }
-        if self.captured && options.send_modifiers {
-            self.modifiers(send, mapped(current_mods, win));
+        if self.captured && self.studio.is_some() {
+            self.native_keys(&mut native, None, options, send);
+        }
+        if self.captured
+            && options.send_modifiers
+            && !self.studio.as_ref().is_some_and(|s| s.keys.composing)
+        {
+            self.modifiers(send, native.side.mapped(options.layout, current_mods, win));
         }
     }
 

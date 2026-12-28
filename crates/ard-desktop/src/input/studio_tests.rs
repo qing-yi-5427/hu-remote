@@ -133,15 +133,17 @@ fn fractional_wheel_units_keep_each_axis_order_and_natural_direction() {
 #[test]
 fn locked_device_deltas_are_not_replayed_as_absolute_click_positions() {
     use Output::{Pixels, Pointer};
-    let mut h = Harness::default();
-    h.screen = Screen::place_zoomed(
-        Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)),
-        [800, 600],
-        2.0,
-        0.5,
-        &mut Vec2::default(),
-    )
-    .unwrap();
+    let mut h = Harness {
+        screen: Screen::place_zoomed(
+            Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)),
+            [800, 600],
+            2.0,
+            0.5,
+            &mut Vec2::default(),
+        )
+        .unwrap(),
+        ..Harness::default()
+    };
     h.state().locked = true;
     let events = [
         Event::MouseMoved(vec2(2.5, -4.0)),
@@ -473,4 +475,50 @@ fn direct_two_finger_timeout_selects_pinch_and_uses_capability_or_ctrl_fallback(
             assert!(end.is_empty());
         }
     }
+}
+
+#[test]
+fn ime_preedit_never_types_physical_keys_and_a_commit_is_forwarded_once() {
+    use egui::ImeEvent::*;
+    let mut h = Harness::default();
+    let mut out = Vec::new();
+    let events = [
+        key(Key::N, true),
+        Event::Ime(Enabled),
+        Event::Ime(Preedit("ni".to_owned())),
+        key(Key::I, true),
+        Event::Text("i".into()),
+        key(Key::I, false),
+        key(Key::Enter, true),
+        Event::Ime(Commit("你🙂".to_owned())),
+        Event::Ime(Disabled),
+        Event::Text("你🙂".to_owned()),
+        key(Key::Enter, false),
+    ];
+    h.input.process_events(
+        (&events, (Modifiers::NONE, Some(h.hover))),
+        clipboard_keys::Frame::default(),
+        &h.screen,
+        &h.options,
+        &mut |e| {
+            let Output::Text(text) = e else {
+                panic!("composition key escaped: {e:?}");
+            };
+            out.push(text.to_owned());
+            true
+        },
+        &mut |_| panic!("IME cannot trigger clipboard sync"),
+    );
+    assert_eq!(out, ["你🙂"]);
+    assert_eq!(
+        h.frame(
+            0.2,
+            &[
+                key(Key::A, true),
+                Event::Text("a".into()),
+                key(Key::A, false)
+            ]
+        ),
+        [Output::Key(97, true), Output::Key(97, false)]
+    );
 }

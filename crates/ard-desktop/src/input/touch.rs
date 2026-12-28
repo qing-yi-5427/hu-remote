@@ -503,11 +503,11 @@ impl RemoteInput {
                 if s.magnify {
                     s.pinch((x, y), ratio, true, send);
                 } else if ticks != 0 {
-                    if !self.mods.control {
+                    if !self.mods.control_held() {
                         send(Output::Key(CONTROL, true));
                     }
                     send(Output::Scroll(x, y, 0, -ticks));
-                    if !self.mods.control {
+                    if !self.mods.control_held() {
                         send(Output::Key(CONTROL, false));
                     }
                 }

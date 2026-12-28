@@ -1,0 +1,627 @@
+// SPDX-License-Identifier: MPL-2.0
+// Ported from vendor/viewer/ard. See vendor/viewer/LICENSE.
+
+//! egui's logical key set omits CapsLock, right/left identity, modifier
+//! taps and several non-text keys. Observe only the captured HWND on its
+//! own thread. No printable keys or text are stored by this observer.
+use super::{
+    CONTROL, InputOptions, Key, MacModifiers, ModifierLayout, Modifiers, Output, RemoteInput,
+    keysym, studio,
+};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, VecDeque},
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    UI::{
+        Input::KeyboardAndMouse::*,
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{
+            GetForegroundWindow, GetMessageTime, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_NCDESTROY,
+            WM_SYSKEYDOWN, WM_SYSKEYUP,
+        },
+    },
+};
+
+const CAPS: u32 = 0xffe5;
+const MAX_EVENTS: usize = 128;
+const SHIFT_BIT: u8 = 1;
+const CTRL_BIT: u8 = 2;
+const WIN_BIT: u8 = 4;
+const ALT_BIT: u8 = 8;
+
+#[derive(Default, Debug, Clone, Copy)]
+pub(super) struct Side {
+    left: u8,
+    right: u8,
+    altgr: bool,
+    caps: bool,
+}
+
+impl Side {
+    fn read() -> Self {
+        // SAFETY: bounded queries on the foreground viewer thread's key queue.
+        let held = |vk: u16| unsafe { GetKeyState(i32::from(vk)) < 0 };
+        let mask = |s, c, w, a| {
+            u8::from(held(s))
+                | (u8::from(held(c)) << 1)
+                | (u8::from(held(w)) << 2)
+                | (u8::from(held(a)) << 3)
+        };
+        Self {
+            left: mask(VK_LSHIFT, VK_LCONTROL, VK_LWIN, VK_LMENU),
+            right: mask(VK_RSHIFT, VK_RCONTROL, VK_RWIN, VK_RMENU),
+            altgr: false,
+            // SAFETY: read the initial Caps LED state, not another window's input.
+            caps: unsafe { GetKeyState(i32::from(VK_CAPITAL)) & 1 != 0 },
+        }
+    }
+
+    fn local(self) -> Modifiers {
+        let all = self.left | self.right;
+        Modifiers {
+            shift: all & SHIFT_BIT != 0,
+            ctrl: all & CTRL_BIT != 0,
+            mac_cmd: all & WIN_BIT != 0,
+            alt: all & ALT_BIT != 0,
+            command: false,
+        }
+    }
+
+    pub fn mapped(self, layout: ModifierLayout, mut local: Modifiers, win: bool) -> MacModifiers {
+        local.mac_cmd |= win;
+        if self.altgr {
+            local.ctrl = false;
+            local.alt = false;
+        }
+        let mut m = MacModifiers::mapped(layout, local);
+        m.altgr = self.altgr;
+        if self.right == 0 {
+            return m;
+        }
+        let mut assign = |bit, role, held: &mut bool| {
+            if *held && self.right & bit != 0 {
+                m.right |= role;
+                *held = self.left & bit != 0;
+            }
+        };
+        assign(SHIFT_BIT, 1, &mut m.shift);
+        for (physical, role) in [CTRL_BIT, WIN_BIT, ALT_BIT]
+            .into_iter()
+            .zip(layout.as_str().bytes())
+        {
+            match role {
+                b'c' => assign(physical, 2, &mut m.control),
+                b'm' => assign(physical, 4, &mut m.command),
+                b'o' => assign(physical, 8, &mut m.option),
+                _ => {}
+            }
+        }
+        m
+    }
+
+    pub fn normalize(self, symbol: u32, key: Key, shift: bool, pass_caps: bool) -> u32 {
+        if !self.caps
+            || pass_caps
+            || !keysym(key, false).is_some_and(|n| (97..=122).contains(&n))
+            || !matches!(symbol,65..=90 | 97..=122)
+        {
+            return symbol;
+        }
+        if shift { symbol & !32 } else { symbol | 32 }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Modifier,
+    Special { symbol: u32, down: bool, solo: bool },
+    // Anonymous ordering boundary before egui's ordinary key event.
+    Boundary(bool),
+}
+#[derive(Clone, Copy)]
+struct Step(Side, Change);
+
+#[derive(Default)]
+pub(super) struct Frame {
+    steps: VecDeque<Step>,
+    pub side: Side,
+    overflow: bool,
+}
+
+#[derive(Default)]
+struct Pending {
+    owner: isize,
+    frame: Frame,
+    current: Side,
+    ctrl_since: Option<u32>,
+}
+
+impl Pending {
+    fn push(&mut self, change: Change) {
+        if self.frame.steps.len() >= MAX_EVENTS {
+            // Recover by releasing all transient state; never leave a key down.
+            self.frame.overflow = true;
+        } else {
+            self.frame.steps.push_back(Step(self.current, change));
+        }
+    }
+
+    fn observe(&mut self, vk: u16, down: bool, flags: isize, time: u32) {
+        let extended = flags & (1 << 24) != 0;
+        let repeat = down && flags & (1 << 30) != 0;
+        let ctrl_since = self.ctrl_since.take();
+        let side = match vk {
+            VK_SHIFT | VK_LSHIFT | VK_RSHIFT => {
+                Some((SHIFT_BIT, vk == VK_RSHIFT || flags >> 16 & 0xff == 0x36))
+            }
+            VK_CONTROL | VK_LCONTROL | VK_RCONTROL => {
+                Some((CTRL_BIT, vk == VK_RCONTROL || extended))
+            }
+            VK_LWIN | VK_RWIN => Some((WIN_BIT, vk == VK_RWIN)),
+            VK_MENU | VK_LMENU | VK_RMENU => Some((ALT_BIT, vk == VK_RMENU || extended)),
+            _ => None,
+        };
+        if let Some((bit, right)) = side {
+            if repeat {
+                return;
+            }
+            if bit == CTRL_BIT && !right && down {
+                self.ctrl_since = Some(time);
+            }
+            if bit == ALT_BIT && right {
+                self.current.altgr = down && ctrl_since.is_some_and(|t| time.wrapping_sub(t) < 50);
+                if self.current.altgr {
+                    // Windows sends a fake LCtrl just before RAlt on AltGr.
+                    self.current.left &= !CTRL_BIT;
+                    if matches!(self.frame.steps.back(), Some(Step(_, Change::Modifier))) {
+                        self.frame.steps.pop_back();
+                    }
+                }
+            }
+            let bits = if right {
+                &mut self.current.right
+            } else {
+                &mut self.current.left
+            };
+            if down {
+                *bits |= bit;
+            } else {
+                *bits &= !bit;
+            }
+            self.push(Change::Modifier);
+            return;
+        }
+        let symbol = match vk {
+            VK_CAPITAL => CAPS,
+            VK_SCROLL => 0xff14,
+            VK_NUMLOCK => 0xff7f,
+            VK_APPS => 0xff67,
+            VK_HELP => 0xff6a,
+            VK_SNAPSHOT => 0xff61,
+            VK_PAUSE => 0xff13,
+            VK_CLEAR => 0xff9d,
+            VK_CANCEL => 0xff69,
+            VK_VOLUME_MUTE => 0x1008ff12,
+            VK_VOLUME_DOWN => 0x1008ff11,
+            VK_VOLUME_UP => 0x1008ff13,
+            VK_MEDIA_PREV_TRACK => 0x1008ff16,
+            VK_MEDIA_NEXT_TRACK => 0x1008ff17,
+            VK_MEDIA_STOP => 0x1008ff15,
+            _ => {
+                self.push(Change::Boundary(down));
+                return;
+            }
+        };
+        if repeat {
+            return;
+        }
+        if symbol == CAPS && down {
+            self.current.caps = !self.current.caps;
+        }
+        self.push(Change::Special {
+            symbol,
+            down,
+            solo: self.current.left | self.current.right == 0,
+        });
+    }
+
+    fn drain(&mut self) -> Frame {
+        std::mem::replace(
+            &mut self.frame,
+            Frame {
+                side: self.current,
+                ..Frame::default()
+            },
+        )
+    }
+}
+
+thread_local! {
+    static PENDING:RefCell<Pending>=RefCell::new(Pending::default());
+}
+
+#[derive(Default)]
+pub(super) struct Capture(isize);
+
+fn focused(hwnd: HWND) -> bool {
+    // SAFETY: query handles only. A child control is not the captured viewer.
+    unsafe { GetForegroundWindow() == hwnd && GetFocus() == hwnd }
+}
+
+impl Capture {
+    pub fn start(hwnd: isize) -> Self {
+        // SAFETY: this HWND belongs to the UI thread calling start.
+        if hwnd != 0
+            && focused(hwnd as _)
+            && unsafe { SetWindowSubclass(hwnd as _, Some(observer), 2, 0) != 0 }
+        {
+            let current = Side::read();
+            PENDING.with(|slot| {
+                *slot.borrow_mut() = Pending {
+                    owner: hwnd,
+                    current,
+                    frame: Frame {
+                        side: current,
+                        ..Frame::default()
+                    },
+                    ..Pending::default()
+                }
+            });
+            return Self(hwnd);
+        }
+        Self::default()
+    }
+    pub fn drain(&self) -> Frame {
+        if self.0 == 0 || !focused(self.0 as _) {
+            return Frame::default();
+        }
+        PENDING.with(|slot| {
+            let mut pending = slot.borrow_mut();
+            if pending.owner == self.0 {
+                pending.drain()
+            } else {
+                Frame::default()
+            }
+        })
+    }
+}
+
+fn clear(owner: isize) {
+    let _ = PENDING.try_with(|slot| {
+        if let Ok(mut pending) = slot.try_borrow_mut()
+            && pending.owner == owner
+        {
+            *pending = Pending::default();
+        }
+    });
+}
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            clear(self.0);
+            // SAFETY: removing an observer already detached at focus loss is a no-op.
+            unsafe {
+                RemoveWindowSubclass(self.0 as _, Some(observer), 2);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn observer(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: window-thread callback, no application pointers or global
+    // interception. Always pass every message to the previous procedure.
+    unsafe {
+        if matches!(msg, WM_KILLFOCUS | WM_NCDESTROY) {
+            clear(hwnd as isize);
+            RemoveWindowSubclass(hwnd, Some(observer), id);
+        } else if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
+            && focused(hwnd)
+        {
+            let _ = PENDING.try_with(|slot| {
+                if let Ok(mut state) = slot.try_borrow_mut()
+                    && state.owner == hwnd as isize
+                {
+                    state.observe(
+                        wparam as u16,
+                        matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN),
+                        lparam,
+                        GetMessageTime() as u32,
+                    );
+                }
+            });
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SpecialKeys {
+    pub capture: Capture,
+    pub composing: bool,
+    held: BTreeSet<u32>,
+}
+
+impl SpecialKeys {
+    pub fn release(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
+        for symbol in std::mem::take(&mut self.held) {
+            send(Output::Key(symbol, false));
+        }
+        self.capture = Capture::default();
+        self.composing = false;
+    }
+}
+
+impl RemoteInput {
+    pub(super) fn native_keys(
+        &mut self,
+        frame: &mut Frame,
+        before: Option<bool>,
+        options: &InputOptions,
+        send: &mut impl FnMut(Output<'_>) -> bool,
+    ) {
+        if frame.overflow {
+            *frame = Frame::default();
+            self.release_with(send);
+            return;
+        }
+        while let Some(Step(side, change)) = frame.steps.pop_front() {
+            frame.side = side;
+            if let Change::Boundary(down) = change {
+                if Some(down) == before {
+                    break;
+                }
+                continue;
+            }
+            if !self.captured || self.studio.as_ref().is_none_or(|s| s.keys.composing) {
+                continue;
+            }
+            if options.send_modifiers {
+                self.modifiers(send, side.mapped(options.layout, side.local(), false));
+            }
+            let Some(s) = self.studio.as_mut() else {
+                continue;
+            };
+            if let Change::Special { symbol, down, solo } = change {
+                if down {
+                    if s.keys.held.contains(&symbol) {
+                        continue;
+                    }
+                    if symbol == CAPS && !s.config.caps_lock_passthrough {
+                        if solo && self.pressed.is_empty() && s.keys.held.is_empty() {
+                            studio::send_chord(&[CONTROL, 32], send);
+                        }
+                    } else {
+                        s.keys.held.insert(symbol);
+                        send(Output::Key(symbol, true));
+                    }
+                } else if s.keys.held.remove(&symbol) {
+                    send(Output::Key(symbol, false));
+                }
+            }
+        }
+    }
+}
+
+// Core queues bounded strings. Keep UTF-8, surrogate-sized codepoints and
+// CRLF pairs intact, and stop on the first failed enqueue.
+pub(super) fn text_chunks(mut text: &str, send: &mut impl FnMut(Output<'_>) -> bool) {
+    while !text.is_empty() {
+        let mut end = text.char_indices().nth(4096).map_or(text.len(), |(i, _)| i);
+        if text[..end].ends_with('\r') && text[end..].starts_with('\n') {
+            end -= 1;
+        }
+        if !send(Output::Text(&text[..end])) {
+            break;
+        }
+        text = &text[end..];
+    }
+}
+
+#[cfg(test)]
+pub(super) fn fixture(vk: u16, right: bool) -> Frame {
+    let mut pending = Pending::default();
+    let flags = if right { 1 << 24 } else { 0 };
+    pending.observe(vk, true, flags, 0);
+    pending.observe(vk, true, flags | (1 << 30), 35);
+    pending.observe(vk, false, flags, 50);
+    pending.drain()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{COMMAND, OPTION, SHIFT, StudioControls};
+    fn input(pass: bool) -> RemoteInput {
+        let mut input = RemoteInput {
+            captured: true,
+            ..RemoteInput::default()
+        };
+        input.set_studio(StudioControls {
+            caps_lock_passthrough: pass,
+            ..StudioControls::default()
+        });
+        input
+    }
+    fn events(
+        input: &mut RemoteInput,
+        frame: &mut Frame,
+        layout: ModifierLayout,
+    ) -> Vec<(u32, bool)> {
+        let mut result = Vec::new();
+        input.native_keys(
+            frame,
+            None,
+            &InputOptions {
+                read_only: false,
+                blocked: false,
+                layout,
+                reverse_scroll: false,
+                sync_clipboard: true,
+                send_modifiers: true,
+                fullscreen: false,
+            },
+            &mut |event| {
+                let Output::Key(key, down) = event else {
+                    panic!("unexpected event");
+                };
+                result.push((key, down));
+                true
+            },
+        );
+        result
+    }
+
+    #[test]
+    fn every_layout_preserves_both_sides_and_dual_shift_releases() {
+        for layout in ModifierLayout::MAPPINGS {
+            let mut input = input(false);
+            for (vk, role) in [VK_CONTROL, VK_LWIN, VK_MENU]
+                .into_iter()
+                .zip(layout.as_str().bytes())
+            {
+                let mut p = Pending::default();
+                let right = if vk == VK_LWIN { VK_RWIN } else { vk };
+                p.observe(vk, true, 0, 0);
+                p.observe(right, true, 1 << 24, 55);
+                p.observe(vk, false, 0, 65);
+                p.observe(right, false, 1 << 24, 75);
+                let k = match role {
+                    b'c' => CONTROL,
+                    b'm' => COMMAND,
+                    _ => OPTION,
+                };
+                assert_eq!(
+                    events(&mut input, &mut p.drain(), layout),
+                    [(k, true), (k + 1, true), (k, false), (k + 1, false)]
+                );
+            }
+            let mut p = Pending::default();
+            p.observe(VK_SHIFT, true, 0x36 << 16, 0);
+            p.observe(VK_SHIFT, false, 0x36 << 16, 20);
+            assert_eq!(
+                events(&mut input, &mut p.drain(), layout),
+                [(SHIFT + 1, true), (SHIFT + 1, false)]
+            );
+        }
+    }
+
+    #[test]
+    fn altgr_merges_only_immediately_adjacent_ctrl_and_right_alt_under_fifty_ms() {
+        for gap in [0_u32, 49, 50, 51] {
+            let mut p = Pending::default();
+            let mut input = input(false);
+            p.observe(VK_CONTROL, true, 0, u32::MAX - 10);
+            p.observe(VK_MENU, true, 1 << 24, (u32::MAX - 10).wrapping_add(gap));
+            p.observe(VK_MENU, false, 1 << 24, 100);
+            p.observe(VK_CONTROL, false, 0, 120);
+            let out = events(&mut input, &mut p.drain(), ModifierLayout::WINDOWS);
+            if gap < 50 {
+                assert_eq!(out, [(0xfe03, true), (0xfe03, false)]);
+            } else {
+                assert_eq!(
+                    out,
+                    [
+                        (COMMAND, true),
+                        (OPTION + 1, true),
+                        (OPTION + 1, false),
+                        (COMMAND, false)
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn caps_lock_maps_only_a_solo_first_down_and_normalizes_the_local_led() {
+        for pass in [true, false] {
+            let mut input = input(pass);
+            let mut p = Pending::default();
+            p.observe(VK_CAPITAL, true, 0, 0);
+            p.observe(VK_CAPITAL, true, 1 << 30, 100);
+            p.observe(VK_CAPITAL, false, 0, 200);
+            let out = events(&mut input, &mut p.drain(), ModifierLayout::WINDOWS);
+            if pass {
+                assert_eq!(out, [(CAPS, true), (CAPS, false)]);
+            } else {
+                assert_eq!(
+                    out,
+                    [(CONTROL, true), (32, true), (32, false), (CONTROL, false)]
+                );
+            }
+            assert_eq!(
+                p.current.normalize(65, Key::A, false, pass),
+                if pass { 65 } else { 97 }
+            );
+            assert_eq!(
+                p.current.normalize(97, Key::A, true, pass),
+                if pass { 97 } else { 65 }
+            );
+            assert_eq!(p.current.normalize(65, Key::Num1, false, pass), 65);
+        }
+        let mut p = Pending::default();
+        p.observe(VK_SHIFT, true, 0, 0);
+        p.observe(VK_CAPITAL, true, 0, 50);
+        p.observe(VK_CAPITAL, false, 0, 100);
+        p.observe(VK_SHIFT, false, 0, 150);
+        assert_eq!(
+            events(&mut input(false), &mut p.drain(), ModifierLayout::WINDOWS),
+            [(SHIFT, true), (SHIFT, false)]
+        );
+    }
+
+    #[test]
+    fn special_keys_remember_the_down_mapping_and_overflow_releases() {
+        let mut input = input(true);
+        let mut p = Pending::default();
+        p.observe(VK_CAPITAL, true, 0, 0);
+        p.observe(VK_APPS, true, 0, 1);
+        assert_eq!(
+            events(&mut input, &mut p.drain(), ModifierLayout::WINDOWS),
+            [(CAPS, true), (0xff67, true)]
+        );
+        input.set_studio(StudioControls::default());
+        p.observe(VK_CAPITAL, false, 0, 5);
+        assert_eq!(
+            events(&mut input, &mut p.drain(), ModifierLayout::WINDOWS),
+            [(CAPS, false)]
+        );
+        for n in 0..150 {
+            p.observe(VK_F6, true, 0, n);
+        }
+        assert_eq!(
+            events(&mut input, &mut p.drain(), ModifierLayout::WINDOWS),
+            [(0xff67, false)]
+        );
+        assert!(!input.captured);
+    }
+
+    #[test]
+    fn composition_chunks_never_split_newlines_or_utf8_scalars_and_stop_on_error() {
+        let text = format!("{}\r\n🙂{}", "汉".repeat(4095), "ä".repeat(5000));
+        let mut chunks = Vec::new();
+        text_chunks(&text, &mut |event| {
+            let Output::Text(s) = event else { panic!() };
+            chunks.push(s.to_owned());
+            true
+        });
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks.iter().all(|s| s.chars().count() <= 4096));
+        assert!(chunks[1].starts_with("\r\n🙂"));
+        assert_eq!(chunks.concat(), text);
+        let mut count = 0;
+        text_chunks(&text, &mut |_| {
+            count += 1;
+            false
+        });
+        assert_eq!(count, 1);
+    }
+}

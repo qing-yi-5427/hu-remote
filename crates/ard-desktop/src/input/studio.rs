@@ -24,6 +24,7 @@ pub(super) struct Studio {
     pub magnify: bool,
     pinch: Option<Pinch>,
     pub touch: super::touch::Touch,
+    pub keys: super::keys::SpecialKeys,
 }
 
 struct Pinch {
@@ -83,6 +84,7 @@ impl Studio {
         self.virtual_active = false;
         self.enter = None;
         self.touch = Default::default();
+        self.keys.release(send);
         self.end_pinch(true, send);
     }
 
@@ -253,6 +255,9 @@ impl RemoteInput {
         if !self.captured {
             self.captured = true;
             self.shortcuts = clipboard_keys::Capture::start(self.hwnd);
+            if let Some(s) = self.studio.as_mut() {
+                s.keys.capture = super::keys::Capture::start(self.hwnd);
+            }
         }
     }
 
