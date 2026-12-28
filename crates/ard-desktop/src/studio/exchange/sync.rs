@@ -38,6 +38,7 @@ impl Read {
     }
     pub fn timeout(self) -> Duration {
         match self {
+            Self::Copy => COPY_WINDOW,
             Self::Image => Duration::from_secs(10),
             Self::Finder => Duration::from_secs(3),
             _ => Duration::from_millis(1300),
@@ -47,6 +48,7 @@ impl Read {
 
 const MAX_READS: usize = 48;
 pub(crate) const COPY_DELAY: Duration = Duration::from_millis(160);
+pub(crate) const COPY_WINDOW: Duration = Duration::from_millis(1800);
 
 #[derive(Clone, Copy)]
 pub(super) struct Ticket {
@@ -365,7 +367,10 @@ impl ImageSync {
     }
 
     pub(crate) fn text(&self, reply: ClipboardReply) -> Option<ClipboardReply> {
-        self.0.borrow_mut().text(reply, Instant::now())
+        self.text_at(reply, Instant::now())
+    }
+    pub(super) fn text_at(&self, reply: ClipboardReply, now: Instant) -> Option<ClipboardReply> {
+        self.0.borrow_mut().text(reply, now)
     }
 
     pub(crate) fn completed(&self) -> bool {

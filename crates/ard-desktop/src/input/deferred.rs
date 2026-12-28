@@ -27,7 +27,7 @@ enum Action {
     Paste { held: bool },
     Key(u32, bool),
     Text(Zeroizing<String>),
-    Copied,
+    Copied(Instant),
 }
 
 pub(super) struct Pending {
@@ -78,7 +78,7 @@ impl Pending {
         self,
         paste: bool,
         mut output: impl FnMut(Output<'_>) -> bool,
-        mut on_copy: impl FnMut(u32),
+        mut on_copy: impl FnMut(u32, Instant),
     ) {
         let mut ok = true;
         for action in self.actions {
@@ -94,7 +94,7 @@ impl Pending {
                     ok &= output(Output::Key(symbol, down));
                 }
                 Action::Text(text) if ok => ok = output(Output::Text(&text)),
-                Action::Copied if ok => on_copy(self.sequence),
+                Action::Copied(started) if ok => on_copy(self.sequence, started),
                 _ => {}
             }
         }
@@ -174,8 +174,9 @@ impl Route<'_> {
             wait.replay(
                 paste,
                 |event| event.send(control),
-                |sequence| {
-                    self.clipboard.copied_if_current(ctx, control, sequence);
+                |sequence, started| {
+                    self.clipboard
+                        .copied_if_current(ctx, control, sequence, started);
                 },
             );
         }
@@ -216,7 +217,7 @@ impl Route<'_> {
                         return false;
                     }
                     ClipboardAction::AfterCopy => {
-                        wait.actions.push(Action::Copied);
+                        wait.actions.push(Action::Copied(Instant::now()));
                         return true;
                     }
                 }
@@ -282,7 +283,7 @@ pub(crate) fn queued_image_fixture(
             assert!(event.send(control));
             true
         },
-        |_| unreachable!(),
+        |_, _| unreachable!(),
     );
 }
 
@@ -374,7 +375,7 @@ pub(super) fn vector(success: bool, right: bool, hold: bool, letter: u32) -> Vec
             result.push((k, down));
             true
         },
-        |_| panic!("unexpected copy"),
+        |_, _| panic!("unexpected copy"),
     );
     result
 }
@@ -465,7 +466,7 @@ mod tests {
         let text = "测".repeat(MAX_TEXT / 3);
         assert!(pending.push(&Output::Text(&text), now));
         assert!(!pending.push(&Output::Text("abc"), now));
-        pending.actions.push(Action::Copied);
+        pending.actions.push(Action::Copied(now));
         let mut sent = Vec::new();
         let mut copied = None;
         pending.replay(
@@ -478,10 +479,10 @@ mod tests {
                 }
                 true
             },
-            |seq| copied = Some(seq),
+            |seq, started| copied = Some((seq, started)),
         );
         assert_eq!(sent, ["release", "text"]);
-        assert_eq!(copied, Some(32));
+        assert_eq!(copied, Some((32, now)));
         let mut pending = Pending::new(33, origin(), now);
         for _ in 1..MAX_ACTIONS {
             assert!(pending.push(&Output::Key(32, true), now));
@@ -509,7 +510,7 @@ mod tests {
                     sent.push((key, down));
                     key != V || down
                 },
-                |_| unreachable!(),
+                |_, _| unreachable!(),
             );
             let mut expected = Vec::new();
             if success {

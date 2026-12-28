@@ -8,6 +8,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {systemImages} from '../../../vendor/viewer/ard/studio-images.js';
+import {copyRechecks} from './recheck.mjs';
 
 const rows=[];
 const blobs=Array.from({length:3},(_,i)=>new Blob([Buffer.from('89504e470d0a1a0a'+('0'+i),'hex')],{type:'image/png'}));
@@ -42,10 +43,12 @@ const root=fileURLToPath(new URL('../../../',import.meta.url));
 const temp=mkdtempSync(join(tmpdir(),'hu-exchange-'));
 try {
     const file=join(temp,'vectors.ndjson');
+    const copies=join(temp,'copies.json');
+    writeFileSync(copies,JSON.stringify(copyRechecks()));
     writeFileSync(file,rows.join('\n')+'\n');
     const run=spawnSync('cargo',['test','--locked','-p','ard-desktop','--no-default-features',
         'studio::exchange::tests::js_v035','--','--ignored','--exact','--nocapture'],{
-        cwd:root,env:{...process.env,HU_EXCHANGE_VECTORS:file},encoding:'utf8',stdio:['ignore','pipe','inherit'],
+        cwd:root,env:{...process.env,HU_EXCHANGE_VECTORS:file,HU_COPY_VECTORS:copies},encoding:'utf8',stdio:['ignore','pipe','inherit'],
     });
     if(run.error)throw run.error;
     process.stdout.write(run.stdout);

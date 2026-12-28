@@ -2,7 +2,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::{NonZeroIsize, NonZeroU32};
 use std::time::{Duration, Instant};
 
-use crate::studio::exchange::{COPY_DELAY, ImageSync, Read as ImageRead};
+use crate::studio::exchange::{COPY_DELAY, COPY_WINDOW, ImageSync, Read as ImageRead};
 use ard_core::{Error, SessionControl};
 use clipboard_win::{Clipboard as WindowsClipboard, formats::Unicode, raw};
 use eframe::egui;
@@ -74,6 +74,7 @@ struct State {
     active: bool,
     seen_windows: Sequence,
     prefer_mac: Sequence,
+    copy_started: Option<Instant>,
     seen_mac: Option<Option<u64>>,
     sent_windows: Option<(Sequence, u64)>,
     requested: Option<Request>,
@@ -88,6 +89,7 @@ impl State {
             active: false,
             seen_windows: None,
             prefer_mac: None,
+            copy_started: None,
             seen_mac: None,
             sent_windows: None,
             requested: None,
@@ -108,13 +110,13 @@ impl State {
     fn finishing_copy(&self, now: Instant) -> bool {
         self.enabled
             && self.prefer_mac.is_some()
-            && (matches!(self.deliberate, Some((RequestKind::Copy, due)) if now < due + REQUEST_TIMEOUT)
-                || self.requested.as_ref().is_some_and(|request| {
-                    request.kind == RequestKind::Copy && !request.stale && now < request.deadline
-                })
-                || self.incoming.as_ref().is_some_and(|candidate| {
-                    candidate.kind == RequestKind::Copy && now < candidate.deadline
-                }))
+            && (self.deliberate.is_some_and(|(kind, due)| {
+                kind == RequestKind::Copy && now < self.deadline(kind, due + REQUEST_TIMEOUT)
+            }) || self.requested.as_ref().is_some_and(|request| {
+                request.kind == RequestKind::Copy && !request.stale && now < request.deadline
+            }) || self.incoming.as_ref().is_some_and(|candidate| {
+                candidate.kind == RequestKind::Copy && now < candidate.deadline
+            }))
     }
 
     fn update(&mut self, enabled: bool, focused: bool, sequence: Sequence) -> bool {
@@ -122,6 +124,7 @@ impl State {
         if !enabled {
             self.seen_windows = None;
             self.prefer_mac = None;
+            self.copy_started = None;
             self.seen_mac = None;
             self.sent_windows = None;
             self.deliberate = None;
@@ -149,11 +152,21 @@ impl State {
         sequence.is_some() && self.seen_windows.is_some() && sequence != self.seen_windows
     }
 
+    fn deadline(&self, kind: RequestKind, fallback: Instant) -> Instant {
+        if kind == RequestKind::Copy
+            && let Some(start) = self.copy_started
+        {
+            start + COPY_WINDOW
+        } else {
+            fallback
+        }
+    }
+
     fn begin_request(&mut self, kind: RequestKind, sequence: Sequence, now: Instant) {
         self.requested = Some(Request {
             kind,
             sequence,
-            deadline: now + REQUEST_TIMEOUT,
+            deadline: self.deadline(kind, now + REQUEST_TIMEOUT),
             stale: false,
         });
     }
@@ -161,6 +174,7 @@ impl State {
     fn local_handled(&mut self, sequence: Sequence, sent: Option<u64>) {
         self.seen_windows = sequence;
         self.prefer_mac = None;
+        self.copy_started = None;
         self.sent_windows = sent.map(|value| (sequence, value));
         self.deliberate = None;
         self.invalidate_receive();
@@ -171,10 +185,23 @@ impl State {
             return;
         }
         self.prefer_mac = sequence;
+        self.copy_started = None;
         self.seen_windows = sequence;
         self.sent_windows = None;
         self.invalidate_receive();
         self.deliberate = Some((RequestKind::Copy, due));
+    }
+
+    fn studio_copy(&mut self, sequence: Sequence, started: Instant, now: Instant) -> bool {
+        if !self.active || now >= started + COPY_WINDOW {
+            return false;
+        }
+        self.mac_copy(sequence, now + COPY_DELAY);
+        self.copy_started = Some(started);
+        // The Studio broker owns the old wire slot even when the sender
+        // is superseded. Do not hold a fresh Copy behind an older poll.
+        self.requested = None;
+        true
     }
 
     fn accept(
@@ -249,7 +276,7 @@ impl State {
         self.incoming = Some(Incoming {
             text,
             sequence: expected,
-            deadline: now + RETRY_WINDOW,
+            deadline: self.deadline(kind, now + RETRY_WINDOW),
             kind,
             previous,
         });
@@ -449,8 +476,8 @@ impl Clipboard {
     }
 
     pub fn copied_on_mac(&mut self, ctx: &egui::Context, control: &SessionControl) {
-        if self.to_windows && self.state.active {
-            self.record_copy(ctx, control, raw::seq_num());
+        if self.to_windows && self.accepts_local_keys(control) {
+            self.record_copy(ctx, control, raw::seq_num(), Instant::now());
         }
     }
 
@@ -461,6 +488,7 @@ impl Clipboard {
         ctx: &egui::Context,
         control: &SessionControl,
         sequence: u32,
+        started: Instant,
     ) {
         let expected = NonZeroU32::new(sequence);
         if self.to_windows
@@ -468,20 +496,27 @@ impl Clipboard {
             && expected.is_some()
             && raw::seq_num() == expected
         {
-            self.record_copy(ctx, control, expected);
+            self.record_copy(ctx, control, expected, started);
         }
     }
 
-    fn record_copy(&mut self, ctx: &egui::Context, control: &SessionControl, sequence: Sequence) {
+    fn record_copy(
+        &mut self,
+        ctx: &egui::Context,
+        control: &SessionControl,
+        sequence: Sequence,
+        started: Instant,
+    ) {
         let now = Instant::now();
-        self.note_activity(now);
-        self.state.mac_copy(sequence, now + COPY_DELAY);
         if let Some(images) = &self.images {
-            // The Studio broker keeps a distinct wire slot even when an
-            // older request is abandoned. Copy needn't await its timeout.
+            if !self.state.studio_copy(sequence, started, now) {
+                return;
+            }
             images.reserve_copy();
-            self.state.requested = None;
+        } else {
+            self.state.mac_copy(sequence, now + COPY_DELAY);
         }
+        self.note_activity(now);
         if control.supports_clipboard_requests() {
             ctx.request_repaint_after(COPY_DELAY);
         } else {
@@ -708,6 +743,14 @@ impl Clipboard {
                 notice = Some("Mac 未返回剪贴板文本。");
             }
         }
+        if matches!(self.state.deliberate, Some((RequestKind::Copy, _)))
+            && self
+                .state
+                .copy_started
+                .is_some_and(|start| now >= start + COPY_WINDOW)
+        {
+            self.state.deliberate = None;
+        }
         if self.to_windows
             && control.supports_clipboard_requests()
             && self.state.requested.is_none()
@@ -749,7 +792,12 @@ impl Clipboard {
                             RequestKind::Copy => ImageRead::Copy,
                             RequestKind::Manual => ImageRead::Text,
                         };
-                        images.request(request, expected.map_or(0, NonZeroU32::get), now);
+                        let started = if kind == RequestKind::Copy {
+                            self.state.copy_started.unwrap_or(now)
+                        } else {
+                            now
+                        };
+                        images.request(request, expected.map_or(0, NonZeroU32::get), started);
                     }
                 }
             }
@@ -1353,6 +1401,49 @@ mod tests {
         state.begin_request(RequestKind::Copy, clipboard, now);
         state.accept(text("new Mac copy"), true, clipboard, now);
         assert_eq!(&**state.incoming.unwrap().text, "new Mac copy");
+    }
+
+    #[test]
+    fn studio_copy_keeps_the_original_deadline_across_delayed_paste_and_blur() {
+        let start = Instant::now();
+        let seq = NonZeroU32::new(41);
+        let until = start + COPY_WINDOW;
+        let one = Duration::from_millis(1);
+        for delay in [Duration::ZERO, Duration::from_millis(1100)] {
+            let mut state = State::new();
+            state.update(true, true, seq);
+            state.begin_request(RequestKind::Automatic, seq, start);
+            assert!(state.studio_copy(seq, start, start + delay));
+            assert!(state.requested.is_none());
+            state.update(true, false, None);
+            assert!(state.finishing_copy(until - one));
+            assert!(!state.finishing_copy(until));
+            state.deliberate = None;
+            state.begin_request(RequestKind::Copy, seq, start + delay + COPY_DELAY);
+            assert_eq!(state.requested.as_ref().unwrap().deadline, until);
+            state.accept(text("current"), true, seq, until - one);
+            let candidate = state.incoming.as_ref().unwrap();
+            assert_eq!(candidate.deadline, until);
+            assert!(may_apply(candidate, seq, false, true, until - one));
+            assert!(!may_apply(candidate, seq, false, true, until));
+            assert!(!may_apply(candidate, seq, false, false, until - one));
+            assert!(!may_apply(
+                candidate,
+                NonZeroU32::new(42),
+                false,
+                true,
+                until - one
+            ));
+        }
+        let mut state = State::new();
+        state.update(true, true, seq);
+        assert!(!state.studio_copy(seq, start, until));
+        assert!(state.deliberate.is_none());
+        assert!(state.studio_copy(seq, start, start));
+        state.deliberate = None;
+        state.begin_request(RequestKind::Copy, seq, start + COPY_DELAY);
+        state.accept(text("late"), true, seq, until);
+        assert!(state.incoming.is_none());
     }
 
     #[test]

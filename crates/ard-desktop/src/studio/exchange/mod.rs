@@ -12,7 +12,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 mod worker;
-pub(crate) use sync::{COPY_DELAY, ImageSync, PASTE_TIMEOUT, PasteGuard, Read};
+pub(crate) use sync::{COPY_DELAY, COPY_WINDOW, ImageSync, PASTE_TIMEOUT, PasteGuard, Read};
 
 use crate::{i18n::t, profiles::Profile};
 use ard_core::{SessionControl, StudioEvent};

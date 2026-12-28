@@ -369,6 +369,65 @@ fn js_v035() {
     }
     assert_eq!(count, 192);
     println!("v0.3.5 image clipboard differential: {count} scenarios");
+    copy_vectors();
+}
+
+/// Both Copy and Cut have already been translated to the same action by
+/// the keyboard handler. Count requests and the accepted text at each phase.
+fn copy_vectors() {
+    let fixture = std::fs::read_to_string(std::env::var_os("HU_COPY_VECTORS").unwrap()).unwrap();
+    let cases: Vec<serde_json::Value> = serde_json::from_str(&fixture).unwrap();
+    assert_eq!(cases.len(), 224);
+    for r in &cases {
+        let now = Instant::now();
+        let x = ImageSync::default();
+        let mut pulls = 0;
+        let mut writes = Vec::new();
+        if r["previous"] != "none" {
+            let prior = if r["previous"] == "copy" {
+                Read::Copy
+            } else {
+                Read::Automatic
+            };
+            x.request(prior, 41, now);
+            pulls += 1;
+        }
+        x.reserve_copy();
+        x.request(Read::Copy, 41, now);
+        pulls += 1;
+        if r["blur"].as_bool().unwrap() {
+            x.pause();
+        }
+        match r["payload"].as_str().unwrap() {
+            "text" => assert!(x.text_at(text("ambiguous"), now).is_none()),
+            "image" => x.0.borrow_mut().image("image/png", vec![1], now),
+            "large" => assert!(x.text_at(ClipboardReply::TooLarge, now).is_none()),
+            "none" => (),
+            _ => unreachable!(),
+        }
+        let deadline = now + Duration::from_millis(r["delay"].as_u64().unwrap());
+        let recheck = |time: Instant, pulls: &mut i32| {
+            x.retry_text(time, |kind, seq| {
+                assert_eq!((kind, seq), (Read::Copy, 41));
+                *pulls += 1;
+                true
+            });
+        };
+        recheck(deadline.min(now + COPY_DELAY), &mut pulls);
+        if let Some(ClipboardReply::Text(s)) = x.text_at(text("verified"), deadline) {
+            writes.push(s.to_string());
+        }
+        if pulls > 2 {
+            assert!(x.text_at(text("late duplicate"), deadline).is_none());
+        }
+        recheck(deadline + COPY_DELAY + Duration::from_millis(1), &mut pulls);
+        assert_eq!(r["pulls"], pulls, "{r}");
+        assert_eq!(r["writes"], serde_json::json!(writes), "{r}");
+    }
+    println!(
+        "v0.3.5 copy recheck differential: {} scenarios",
+        cases.len()
+    );
 }
 
 mod limits;
