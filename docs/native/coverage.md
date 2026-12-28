@@ -24,4 +24,4 @@
 
 * [Windows 构建与实机](windows.md)、[Android 构建和 AVD](android.md)、[性能记录](performance.md)
 * [HP 控制通道](hp-control.md)、[媒体通道](hp-media.md)、[H.264 硬解和回退](windows-avc.md)、[Windows 音频](windows-audio.md)
-* [地址、重连、启动和多屏](windows-connection-01.json)、[访客与批准](windows-approval-01.json)、[解码选择首轮](windows-codecs-01.json)、[复测](windows-codecs-02.json)、[高刷与点击](windows-high-rate-01.json)、[光标判定](cursor.md)、[输入](input.md)、[Windows 文件与图片](../../qa/native/exchange_windows/README.md)、[文件边界和资源](../../qa/native/exchange_windows/files.md)、[4K 连续性首轮](windows-soak-01.json)、[一小时](windows-soak-02.json)、[90 分钟](windows-soak-03.json)
+* [地址、重连、启动和多屏](windows-connection-01.json)、[访客与批准](windows-approval-01.json)、[解码选择首轮](windows-codecs-01.json)、[复测](windows-codecs-02.json)、[高刷与点击](windows-high-rate-01.json)、[光标判定](cursor.md)、[输入](input.md)、[Windows 文件与图片](../../qa/native/exchange_windows/README.md)、[文件边界和资源](../../qa/native/exchange_windows/files.md)、[Mac 实连 HEVC 四轮](windows-lan-hevc-01.json)、[4K 连续性首轮](windows-soak-01.json)、[一小时](windows-soak-02.json)、[90 分钟](windows-soak-03.json)
