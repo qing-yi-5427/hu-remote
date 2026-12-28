@@ -79,6 +79,28 @@ class TimedPeer(WindowPeer):
                     reason=problem if problem in labels else "other" if problem else None)
 
 
+class ClockPeer(TimedPeer):
+    """Charge every accepted or late feedback packet to one previous epoch."""
+    def before_answer(self):
+        super().before_answer()
+        # Feed workers are stopped here. Include the separate, fully checked
+        # pre-answer drain. Its counters are not included in normal feedback.
+        self._valid = [self.stats[name + "Feedback"] + self.stats["queued" + name.title() + "Feedback"]
+                       for name in ("audio", "video")]
+
+    def send(self, data):
+        answer = self._next_answer
+        super().send(data)
+        if answer:
+            self.stats["handover"][-1].update(valid=list(self._valid), prior=[0, 0])
+
+    def rejected_feedback(self, channel, packet, before_media):
+        before = self.stats["rejectedPriorFeedback"]
+        super().rejected_feedback(channel, packet, before_media)
+        if self.stats["rejectedPriorFeedback"] > before:
+            self.stats["handover"][-1]["prior"][channel] += 1
+
+
 class QuietPeer(TimedPeer):
     """Separate synthetic pause, never counted as a passing candidate run."""
     def before_answer(self):
@@ -104,7 +126,9 @@ def failures(row):
 
 
 @contextmanager
-def fixture(device, report=None, *, drain_before_answer=True, trace=False, quiet=False):
+def fixture(device, report=None, *, drain_before_answer=True, trace=False, quiet=False, clock=None):
+    if clock is not None and (not trace or quiet or device.package != "top.qyvega.hu.nativeqa.resizeclock.debug"):
+        raise ValueError("A clock probe requires the isolated instrument and original timing")
     if quiet and not (trace and drain_before_answer):
         raise ValueError("An isolated pause requires tracing and the unchanged pre-answer feedback check")
     if not device.native:
@@ -155,7 +179,7 @@ def fixture(device, report=None, *, drain_before_answer=True, trace=False, quiet
                     link = hp.Link(proxy)
                     try:
                         with take(screen) as client:
-                            kind = QuietPeer if quiet else TimedPeer if trace else WindowPeer
+                            kind = ClockPeer if clock is not None else QuietPeer if quiet else TimedPeer if trace else WindowPeer
                             peer = kind(client, key, lambda: None, link, media,
                                         require_drag=True, require_click=True,
                                         drain_before_answer=drain_before_answer)
@@ -188,6 +212,9 @@ def fixture(device, report=None, *, drain_before_answer=True, trace=False, quiet
                             sample=row, failures=errors)
                 if isinstance(peer, TimedPeer):
                     data["timing"] = dict(peer.diagnostic(), androidUs=marks)
+                if clock is not None:
+                    data.update(eligible=False, observedChecksPassed=data["passed"], passed=False,
+                                diagnostic="guest-clock", guestNs=list(clock))
                 if quiet:
                     data.update(eligible=False, observedChecksPassed=data["passed"], passed=False,
                                 diagnostic="quiet40", quietUs=peer.stats.get("quietUs", []) if peer else [])

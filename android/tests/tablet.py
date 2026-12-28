@@ -602,6 +602,17 @@ def fixture(stack, name, media=None, *, motion=None, observe=None):
     return ready
 
 
+def feedback_clock(output):
+    """One three-generation response. Do not return any instrumentation text."""
+    rows = re.findall(r"^INSTRUMENTATION_STATUS: huFeedbackV1=([^\n]*)$", output, re.M)
+    if len(rows) != 1 or not re.fullmatch(r"[0-9]{1,19}(?:/[0-9]{1,19}){35}\r?", rows[0]):
+        raise RuntimeError("Missing or ambiguous guest feedback clock")
+    values = [int(value) for value in rows[0].split("/")]
+    if max(values) >= 2**63:
+        raise RuntimeError("Invalid feedback clock")
+    return values
+
+
 def resize_timeline(output, *, failed):
     """Accept only monotonic relative UI times, never instrumentation text."""
     rows = re.findall(r"^INSTRUMENTATION_STATUS: huResizeV1=([^\n]*)$", output, re.M)
@@ -625,10 +636,12 @@ class Tablet:
     observe_guest_clock = False
     udp_readback = False
 
-    def __init__(self, serial, native=False):
+    def __init__(self, serial, native=False, *, resize_clock=False):
         self.native = native
+        if resize_clock and not native:
+            raise ValueError("Use the isolated native clock build")
         if native:
-            self.package = NATIVE_PACKAGE
+            self.package = "top.qyvega.hu.nativeqa.resizeclock.debug" if resize_clock else NATIVE_PACKAGE
             self.runner = self.package + ".test/androidx.test.runner.AndroidJUnitRunner"
         if not re.fullmatch(r"emulator-\d{4,5}", serial):
             raise ValueError("Specify a disposable Android emulator, e.g. emulator-5574")
@@ -695,14 +708,15 @@ class Tablet:
         print("Dismissed Android's first-use full-screen hint.", flush=True)
         return True
 
-    def test(self, arguments, expected, timeout=240, *, exchange_metrics=False, key_metrics=False, resize_marks=None):
+    def test(self, arguments, expected, timeout=240, *, exchange_metrics=False, key_metrics=False,
+             resize_marks=None, resize_clock=None):
         cmd = self.adb + ["shell", "am", "instrument", "-w", "-r", *arguments, self.runner]
         with tempfile.TemporaryFile() as output:
             proc = subprocess.Popen(cmd, stdout=output, stderr=subprocess.STDOUT, creationflags=HIDDEN)
             try:
                 start = time.monotonic()
-                check_hint = self.run("shell", "settings", "get", "secure",
-                                      "immersive_mode_confirmations") != "confirmed"
+                check_hint = (resize_clock is None and self.run(
+                    "shell", "settings", "get", "secure", "immersive_mode_confirmations") != "confirmed")
                 while proc.poll() is None:
                     if check_hint and time.monotonic() - start < 20 and self.full_screen_tip():
                         check_hint = False
@@ -718,6 +732,8 @@ class Tablet:
         codes = [int(c) for c in re.findall(r"INSTRUMENTATION_STATUS_CODE: (-?\d+)", result)]
         if resize_marks is not None:
             resize_marks.extend(resize_timeline(result, failed=any(code < 0 for code in codes)))
+        if resize_clock is not None:
+            resize_clock.extend(feedback_clock(result))
         if proc.returncode or codes.count(0) != expected or any(code < 0 for code in codes):
             # Instrumentation output may contain arbitrary assertion text.
             print(f"Passed {codes.count(0)} of {expected}, non-successes {sum(c < 0 for c in codes)}", file=sys.stderr)
