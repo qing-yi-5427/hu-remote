@@ -43,6 +43,8 @@ impl Marker {
 
 pub(super) struct Playout {
     ring: PcmRing,
+    #[cfg(feature = "qa")]
+    cleared: u64,
     marks: VecDeque<Marker>,
     device: VecDeque<Marker>,
     sync: AvSync,
@@ -53,6 +55,8 @@ impl Default for Playout {
     fn default() -> Self {
         Self {
             ring: PcmRing::default(),
+            #[cfg(feature = "qa")]
+            cleared: 0,
             marks: VecDeque::with_capacity(32),
             device: VecDeque::with_capacity(32),
             sync: AvSync::default(),
@@ -62,7 +66,16 @@ impl Default for Playout {
 }
 
 impl Playout {
+    #[cfg(feature = "qa")]
+    pub(super) fn balance(&self) -> super::terminal::Pcm {
+        super::terminal::Pcm::new(&self.ring, self.cleared)
+    }
+
     pub fn reset(&mut self) {
+        #[cfg(feature = "qa")]
+        {
+            self.cleared += self.ring.queued() as u64;
+        }
         self.ring.reset();
         self.marks.clear();
         self.device.clear();

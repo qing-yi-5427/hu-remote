@@ -7,6 +7,8 @@ mod device;
 mod playout;
 mod preparation;
 #[cfg(feature = "qa")]
+mod terminal;
+#[cfg(feature = "qa")]
 mod trace;
 
 use std::{
@@ -88,6 +90,8 @@ struct Inbox {
     received: u64,
     rejected: u64,
     dropped: u64,
+    #[cfg(feature = "qa")]
+    boundary: terminal::Boundary,
     stats: AudioDiagnostics,
 }
 
@@ -100,6 +104,8 @@ impl Default for Inbox {
             received: 0,
             rejected: 0,
             dropped: 0,
+            #[cfg(feature = "qa")]
+            boundary: terminal::Boundary::default(),
             stats: AudioDiagnostics::default(),
         }
     }
@@ -117,6 +123,14 @@ struct Shared {
 
 impl Shared {
     fn change(&self, inbox: &mut Inbox, generation: Option<u64>) {
+        #[cfg(feature = "qa")]
+        if self.control_timing.is_some() {
+            inbox.changing(
+                generation,
+                self.revision.load(Ordering::Acquire),
+                self.closing.load(Ordering::Acquire),
+            );
+        }
         inbox.generation = generation;
         inbox.input.clear();
         inbox.shown = None;
@@ -458,16 +472,25 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
         }
         let (next, shown) = {
             let mut inbox = shared.inbox.lock().unwrap();
+            let next = shared.revision.load(Ordering::Acquire);
+            #[cfg(feature = "qa")]
+            if let Some(t) = &mut trace {
+                // The shutdown owner may have cleared the inbox while we
+                // waited for its lock. Do not reset the live ring to the
+                // shutdown revision before recording it.
+                if shared.closing.load(Ordering::Acquire) {
+                    break;
+                }
+                if next != revision {
+                    t.reset(next, inbox.generation);
+                }
+            }
             std::mem::swap(&mut batch, &mut inbox.input);
-            (shared.revision.load(Ordering::Acquire), inbox.shown.take())
+            (next, inbox.shown.take())
         };
         if next != revision {
             revision = next;
             playback.reset();
-            #[cfg(feature = "qa")]
-            if let Some(t) = &mut trace {
-                t.reset(revision);
-            }
         }
         #[cfg(feature = "qa")]
         if playback.experiment
@@ -488,12 +511,19 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
                 t.shown(stamp, at, &playback);
             }
         }
+        #[cfg(feature = "qa")]
+        let mut left = batch.len();
         for frame in batch.drain(..) {
             if !shared.current(revision) {
+                #[cfg(feature = "qa")]
+                if let Some(t) = &mut trace {
+                    t.abandon(left, shared.closing.load(Ordering::Acquire));
+                }
                 break;
             }
             #[cfg(feature = "qa")]
             if let Some(t) = &mut trace {
+                left -= 1;
                 t.packet(&frame, &playback);
             }
             playback.input(frame);
@@ -531,6 +561,16 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
         if shared.current(revision) {
             inbox.stats = playback.stats;
         }
+    }
+    #[cfg(feature = "qa")]
+    if let Some(t) = &mut trace {
+        // No more dispatch or render can occur on this worker. The inbox
+        // lock serializes a submit that passed its gate just before close.
+        let cut = {
+            let mut inbox = shared.inbox.lock().unwrap();
+            inbox.freeze(shared.revision.load(Ordering::Acquire))
+        };
+        t.finish(cut, &playback);
     }
     Ok(())
 }

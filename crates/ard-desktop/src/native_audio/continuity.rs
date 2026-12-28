@@ -161,7 +161,15 @@ impl Journal {
         Ok(())
     }
 
-    pub(super) fn finish(&self, path: &Path, complete: bool) -> Result<()> {
+    pub(super) fn finish(
+        &self,
+        path: &Path,
+        complete: bool,
+        terminal: Option<&super::Snapshot>,
+    ) -> Result<()> {
+        // A worker error or an early writer exit must never look like a
+        // complete pre-terminal log. The final cut is not another event.
+        let complete = complete && terminal.is_some();
         let mut file = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
         let wait = self.wait;
         let clocks = self.clocks.summary(
@@ -203,6 +211,7 @@ impl Journal {
             "windows": self.windows,
             "incident_rows": self.saved,
         });
+        data["terminal"] = serde_json::to_value(terminal)?;
         if let Some(water) = self.water.summary() {
             data["water"] = water;
         }

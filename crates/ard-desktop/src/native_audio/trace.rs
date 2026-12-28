@@ -9,14 +9,19 @@ mod trend;
 #[path = "water.rs"]
 mod water;
 
-use super::{AudioDiagnostics, AudioFrame, Playback, deferral::WaitStats, device::Wake};
+use super::{
+    AudioDiagnostics, AudioFrame, Playback,
+    deferral::WaitStats,
+    device::Wake,
+    terminal::{Admission, Snapshot, Worker},
+};
 use ard_core::hp_media::{ControlTiming, MediaStamp};
 use std::{
     fs::{File, OpenOptions},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
@@ -59,7 +64,8 @@ pub(super) struct Trace {
     complete: Arc<AtomicBool>,
     rows: Vec<Row>,
     origin: Instant,
-    revision: u64,
+    worker: Worker,
+    terminal: Arc<OnceLock<Snapshot>>,
     observed_starts: u64,
 }
 
@@ -87,10 +93,12 @@ impl Trace {
         let (tx, rx) = sync_channel::<Vec<Row>>(16);
         let complete = Arc::new(AtomicBool::new(true));
         let intact = complete.clone();
+        let terminal = Arc::new(OnceLock::new());
+        let cut = terminal.clone();
         let writer = thread::Builder::new()
             .name("hu-audio-qa".to_owned())
             .spawn(move || {
-                if write_rows(output, rx, &root, number, &intact).is_err() {
+                if write_rows(output, rx, &root, number, &intact, &cut).is_err() {
                     eprintln!("Audio timing log could not be saved");
                 }
                 if let Some(timing) = control
@@ -106,7 +114,8 @@ impl Trace {
             complete,
             rows: Vec::with_capacity(BATCH),
             origin: Instant::now(),
-            revision: 0,
+            worker: Worker::default(),
+            terminal,
             observed_starts: 0,
         })
     }
@@ -122,7 +131,7 @@ impl Trace {
             at: at.saturating_duration_since(origin).as_micros() as u64,
             reference: reference.saturating_duration_since(origin).as_micros() as i64
                 - origin.saturating_duration_since(reference).as_micros() as i64,
-            revision: self.revision,
+            revision: self.worker.revision,
             packets: 0,
             max_gap: 0,
             variation: 0,
@@ -148,6 +157,7 @@ impl Trace {
         if self.tx.is_none() {
             return;
         }
+        self.worker.dispatched += 1;
         let at = Instant::now();
         let mut stats = playback.stats;
         playback.pcm.stats(at, &mut stats);
@@ -173,8 +183,20 @@ impl Trace {
         self.push(r);
     }
 
-    pub fn reset(&mut self, revision: u64) {
-        self.revision = revision;
+    pub fn reset(&mut self, revision: u64, generation: Option<u64>) {
+        self.worker.revision = revision;
+        self.worker.generation = generation;
+    }
+
+    pub fn abandon(&mut self, count: usize, closing: bool) {
+        self.worker.abandon(count, closing);
+    }
+
+    pub fn finish(&mut self, cut: Admission, playback: &Playback) {
+        let snapshot = self.worker.finish(cut, &playback.pcm, &playback.stats);
+        if self.terminal.set(snapshot).is_err() {
+            self.complete.store(false, Ordering::Release);
+        }
     }
 
     pub fn render(&mut self, wake: Wake, at: Instant, stats: &AudioDiagnostics) {
@@ -273,6 +295,7 @@ fn write_rows(
     root: &Path,
     number: u32,
     complete: &AtomicBool,
+    terminal: &OnceLock<Snapshot>,
 ) -> std::io::Result<()> {
     let mut file = BufWriter::new(output);
     writeln!(file, "{HEADER}")?;
@@ -301,6 +324,7 @@ fn write_rows(
     journal.finish(
         &root.join(format!("continuity-{number}.json")),
         complete.load(Ordering::Acquire),
+        terminal.get(),
     )
 }
 
@@ -321,6 +345,119 @@ impl Drop for Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_dispatch_without_a_render_uses_the_live_ring_and_does_not_add_a_row() {
+        use crate::native_audio::{AUDIO_SAMPLES, Inbox, Playout};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let file = File::create(dir.join("audio-0.csv")).unwrap();
+        let (tx, rx) = sync_channel(1);
+        let complete = Arc::new(AtomicBool::new(true));
+        let terminal = Arc::new(OnceLock::new());
+        let now = Instant::now();
+        let mut trace = Trace {
+            tx: Some(tx),
+            writer: None,
+            complete: complete.clone(),
+            rows: Vec::new(),
+            origin: now,
+            worker: Worker::default(),
+            terminal: terminal.clone(),
+            observed_starts: 0,
+        };
+        let mut playback = Playback {
+            decoder: None,
+            device: None,
+            pcm: Playout::default(),
+            stats: AudioDiagnostics {
+                device_starts: 1,
+                active: true,
+                device_buffer_samples: 1056,
+                device_padding_samples: 576,
+                ..AudioDiagnostics::default()
+            },
+            retry: now,
+            last_input: now,
+            experiment: false,
+        };
+        let mut inbox = Inbox {
+            generation: Some(7),
+            received: 7,
+            ..Inbox::default()
+        };
+        trace.reset(1, Some(7));
+        let frame = AudioFrame {
+            generation: 7,
+            seq: 0,
+            timestamp: 0,
+            data: Vec::new(),
+            lost: 0,
+            first_at: now,
+            arrivals: Default::default(),
+            stamp: MediaStamp::arrival(now),
+        };
+        let mut block = [[0.0; 2]; AUDIO_SAMPLES];
+        for i in 0..7 {
+            trace.packet(&frame, &playback);
+            playback.pcm.write(&block, None);
+            playback.stats.decoded += 1;
+            if i == 5 {
+                assert!(!playback.pcm.read(&mut block, 0.0, 0));
+                playback.stats.silent_samples = 480;
+                playback.stats.rendered_samples = 480;
+                playback.pcm.stats(now, &mut playback.stats);
+                trace.render(Wake::Render, Instant::now(), &playback.stats);
+            }
+        }
+        assert_eq!(playback.stats.queued_samples, 2400);
+        trace.finish(inbox.freeze(1), &playback);
+        playback.reset();
+        drop(trace);
+        write_rows(file, rx, dir, 0, &complete, &terminal).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("continuity-0.json")).unwrap()).unwrap();
+        assert_eq!(summary["complete"], true);
+        assert_eq!(summary["authorized_audio"], 7);
+        assert_eq!(summary["rows"], 8);
+        assert_eq!(summary["device_events"], 1);
+        assert_eq!(summary["terminal"]["decoded"], 7);
+        assert_eq!(summary["terminal"]["pcm"]["queued"], 2880);
+        assert_eq!(summary["terminal"]["pcm"]["cleared"], 0);
+    }
+
+    #[test]
+    fn terminal_is_not_a_fake_render_and_missing_close_cannot_pass() {
+        use crate::native_audio::{Inbox, Playout};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let terminal = OnceLock::new();
+        for n in 0..2 {
+            if n == 1 {
+                let cut = Inbox::default().freeze(0);
+                let snapshot = Worker::default().finish(
+                    cut,
+                    &Playout::default(),
+                    &AudioDiagnostics::default(),
+                );
+                terminal.set(snapshot).unwrap();
+            }
+            let file = File::create(dir.join(format!("audio-{n}.csv"))).unwrap();
+            write_rows(file, [], dir, n, &AtomicBool::new(true), &terminal).unwrap();
+            let path = dir.join(format!("continuity-{n}.json"));
+            let summary: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(summary["rows"], 0);
+            assert_eq!(summary["complete"], n == 1);
+            assert_eq!(summary["terminal"].is_null(), n == 0);
+            if n == 1 {
+                assert_eq!(summary["terminal"]["version"], 1);
+                assert_eq!(summary["terminal"]["worker"]["dispatched"], 0);
+            }
+        }
+    }
 
     #[test]
     fn long_journal_keeps_an_exact_prefix_and_marks_a_slow_writer() {
@@ -345,7 +482,15 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         });
-        write_rows(file, batches, dir, 0, &AtomicBool::new(false)).unwrap();
+        write_rows(
+            file,
+            batches,
+            dir,
+            0,
+            &AtomicBool::new(false),
+            &OnceLock::new(),
+        )
+        .unwrap();
         let summary: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("continuity-0.json")).unwrap()).unwrap();
         assert_eq!(summary["complete"], false);
