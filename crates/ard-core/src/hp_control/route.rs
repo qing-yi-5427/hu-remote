@@ -166,6 +166,10 @@ impl VirtualGate {
             && (self.login_granted || self.awaiting_virtual)
     }
 
+    pub(crate) fn virtual_login_granted(&self) -> bool {
+        self.required && self.login_granted
+    }
+
     pub fn can_fallback_to_standard(&self) -> bool {
         !self.closed && self.route_deadline.is_none() && (!self.required || self.login_granted)
     }

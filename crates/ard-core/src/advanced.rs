@@ -158,12 +158,16 @@ impl AdvancedState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{VideoOptions, hp_control::VideoCodec, video::Route};
+    use crate::{
+        VideoOptions, VideoOutcome,
+        hp_control::{Failure, VideoCodec},
+        video::Route,
+    };
     use std::sync::Arc;
 
     #[test]
     fn granted_rfb_cannot_retire_hp_before_a_controlled_fallback() {
-        let video = VideoOptions::new(VideoCodec::Hevc, Arc::new(|_| {}));
+        let video = VideoOptions::new(VideoCodec::H264, Arc::new(|_| {}));
         let state = AdvancedState {
             enabled: true,
             route: Some(Route::new(true, Some(video), None).unwrap()),
@@ -173,7 +177,10 @@ mod tests {
         assert!(!state.rfb_allowed());
         route.encrypted();
         assert!(!state.rfb_allowed());
-        assert!(route.select_rfb());
+        assert_eq!(
+            route.finish_hp(Failure::NoMessage1, false),
+            VideoOutcome::Standard
+        );
         assert!(state.rfb_allowed());
         route.close();
         assert!(!state.rfb_allowed());

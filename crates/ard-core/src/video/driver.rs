@@ -1,6 +1,6 @@
 //! The RFB writer is the sole control-plane owner. UDP callbacks never take
 //! the writer lock or wait for a decoder. Tick samples their atomic counters.
-use super::{Route, Signal, publish_video};
+use super::{Route, Signal, VideoOutcome, publish_video};
 use crate::{
     Error, Event, StudioEvent,
     hp_control::{
@@ -106,6 +106,7 @@ impl<'a> Driver<'a> {
             return Ok(());
         };
         let actions = hp.handle(input, self.route.now());
+        let grace = hp.stats().message1_grace;
         self.route.quiet.store(hp.quiet(), Ordering::Release);
         for action in actions {
             match action {
@@ -145,17 +146,20 @@ impl<'a> Driver<'a> {
                         .send_event(Event::Studio(StudioEvent::Resizing(active)));
                 }
                 Action::State(state) => {
+                    let failure = match state {
+                        State::Failed(reason) => {
+                            Some((reason, self.route.finish_hp(reason, grace)))
+                        }
+                        _ => None,
+                    };
                     self.shared
                         .send_event(Event::Studio(StudioEvent::VideoState(state)));
-                    if let State::Failed(reason) = state {
+                    if let Some((reason, outcome)) = failure {
                         self.media.take();
-                        // A standard session remains usable only if the server
-                        // granted a virtual login and never started HP.
-                        if reason == Failure::NoMessage1 && self.route.select_rfb() {
-                            protocol::resume_rfb(self.writer, self.shared)?;
-                        } else {
+                        if outcome != VideoOutcome::Standard {
                             return Err(Error::Protocol(reason.code()));
                         }
+                        protocol::resume_rfb(self.writer, self.shared)?;
                     }
                 }
                 Action::ReopenMedia => self.bind()?,
@@ -174,7 +178,12 @@ impl<'a> Driver<'a> {
                 }
                 return Err(Error::RemoteEnded);
             }
-            GateAction::Reject => return Err(Error::Protocol("Mac 未确认虚拟显示画面。")),
+            GateAction::Reject => {
+                if self.route.hp() {
+                    self.route.finish_hp(Failure::NoVirtualDisplay, false);
+                }
+                return Err(Error::Protocol("Mac 未确认虚拟显示画面。"));
+            }
             GateAction::Hold => {
                 self.restore_control = true;
                 protocol::Input::ViewOnly(true).send(self.writer, self.shared, pointer)?;

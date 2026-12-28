@@ -37,6 +37,15 @@ node --test --test-concurrency=4 (Get-ChildItem vendor/viewer/ard/tests/*.js | W
 5. 调整窗口时保留上一幅画面和原逻辑尺寸。收到新尺寸后锁住指针直到新表面可见。没有得到新画面的尺寸请求最多追加一次同模式重试。HP 已接收媒体应答后停止像素请求，同时保留 AutoFBUpdate 以继续收到光标和布局。
 6. 调用方每轮更新等待虚拟屏资格、几何是否已变和实际接收进度，并送入 `Tick`。连接媒体最多 3 秒，首次 1110 等待 5 秒，仍在创建且已加密的虚拟屏可再等 5 秒。首次完整可见画面 5 秒，替换画面 2.5 秒，AVC 刷新 300 毫秒。30 秒内最多恢复三次，局部传输重开最多一次。自动 HEVC 才能启用兼容回退，GPU 队列压力重试保留原编码。备用呈现器必须由具备对应能力的平台显式启用。
 
+## 首次协商与会话结束
+
+旧版依据见 `vendor/viewer/ard/ard-patch.js` 的 `awaitingVirtualOffer`、`_ardHpOnState` 与 `vendor/viewer/ard.html` 的 `ardApplySessionChoice`、`ardOnHpState` 和断开处理。显式 HEVC 必须使用高性能通道。自动选中的 HEVC 可以按原协商流程改用 H.264。
+
+* `SessionControl::video_outcome()` 记录高性能通道的最终决定，在派发失败事件之前写入，连接关闭后仍可读取。历史原因不能用于授予输入或显示权限。
+* 已加密且尚在启动的虚拟屏经过 5 秒和一次 5 秒宽限仍无 Message 1，返回 `StartupTimeout`。开启重连、尚未重试且未开始流时，客户端可按原配置再试一次。
+* 只有 Mac 明确批准虚拟登录、没有开始协商、窗口仍允许普通虚拟像素且没有强制 HEVC 时，才可能进入 `Standard`，由同一连接重新请求 RFB。只有媒体确认的虚拟画面不能代替登录授权。其余情况报告 `Failed`，撤销原画面的输入、显示和延迟回调权限。新连接重新检查所有授权。
+* 以 `cargo test --locked -p ard-core --lib -- video::fallback_tests advanced::tests hp_control::route` 检查授权、编码、加密、宽限、显示器报告改变、既有代次、关闭和迟到激活。以上为核心测试，平台完整回环和真实 Mac 结果另列。
+
 ## 保留的边界
 
 上述用例无法验证真实 Mac 接受请求、两端 GPU 的实际可见回调、平台音画同步、输入到光子的延迟、网络损失率或长时间运行稳定性。旧端的 WebSocket、WebCodecs 和页面计时由同源原生传输、原生展示和显式事件替代，平台必须各自接入。旧端基线和对照工具保留到整体验收。涉及的移植源文件标注 MPL-2.0，原许可证为 `vendor/viewer/LICENSE`。本模块未新增第三方运行时依赖。

@@ -4,7 +4,7 @@
 pub(crate) mod driver;
 use crate::{
     Error, Event, SessionControl, StudioEvent,
-    hp_control::{DisplayRequest, GateAction, StreamConfig, VideoCodec, VirtualGate},
+    hp_control::{DisplayRequest, Failure, GateAction, StreamConfig, VideoCodec, VirtualGate},
     hp_cursor::Capture,
     hp_media::MediaEvent,
     protocol::Input,
@@ -20,6 +20,20 @@ use std::{
 
 pub type MediaDelivery = Arc<dyn Fn(MediaEvent) + Send + Sync>;
 
+/// Terminal HP decision. Set before the failed-state event and preserved
+/// through socket teardown. This is diagnostic history, never a permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoOutcome {
+    /// The additional Message 1 grace interval elapsed on a provisioning
+    /// virtual screen. A caller may retry this startup once, with the same HP options.
+    StartupTimeout,
+    /// The server granted a dedicated login and did not start HP negotiation.
+    /// The existing encrypted session can continue on the ordinary framebuffer.
+    Standard,
+    /// No standard framebuffer has been selected.
+    Failed(Failure),
+}
+
 #[derive(Clone)]
 pub struct VideoOptions {
     pub codec: VideoCodec,
@@ -28,6 +42,8 @@ pub struct VideoOptions {
     /// Android decoders generally use a single surface, Windows may accept
     /// a four-stripe stream. This selects negotiation, not a resize.
     pub single_stream: bool,
+    /// Only an automatically selected HEVC codec can change to another
+    /// codec or standard RFB. Explicit HEVC never permits either change.
     pub auto_hevc_fallback: bool,
     pub allow_stripe_fallback: bool,
     /// Optional read-only timing diagnostics for this connection's handshake.
@@ -120,6 +136,7 @@ impl Progress {
 
 struct Ownership {
     gate: VirtualGate,
+    outcome: Option<VideoOutcome>,
     active: Option<StreamConfig>,
     visible: bool,
     acknowledged: u64,
@@ -194,6 +211,7 @@ impl Route {
             pending_cursor: Mutex::new(None),
             inner: Mutex::new(Ownership {
                 gate,
+                outcome: None,
                 active: None,
                 visible: false,
                 acknowledged: 0,
@@ -298,6 +316,9 @@ impl Route {
 
     pub fn activated(&self, stream: StreamConfig) {
         let mut state = self.inner.lock().unwrap();
+        if state.outcome.is_some() {
+            return;
+        }
         state.gate.activated(stream.answer.video);
         state.active = Some(stream);
         state.permitted = false;
@@ -362,20 +383,47 @@ impl Route {
         state.gate.resize_done(shown);
         self.sync(&state);
     }
-    pub fn select_rfb(&self) -> bool {
+    pub fn finish_hp(&self, reason: Failure, grace: bool) -> VideoOutcome {
         let mut state = self.inner.lock().unwrap();
-        if !state.gate.can_fallback_to_standard() {
-            return false;
+        if let Some(outcome) = state.outcome {
+            return outcome;
         }
-        state.active = None;
-        state.capture = Capture::default();
-        state.visible = false;
-        state.held = false;
-        self.fallback.store(true, Ordering::Release);
-        self.quiet.store(false, Ordering::Release);
+        // Keep the decision and the ownership transition under the same lock
+        // as display reports. No stale timeout can expose a later picture.
+        let initial = reason == Failure::NoMessage1
+            && self.hp()
+            && state.active.is_none()
+            && !state.held
+            && state.acknowledged == 0;
+        let fallback_allowed = self
+            .options
+            .as_ref()
+            .is_some_and(|opts| opts.codec != VideoCodec::Hevc || opts.auto_hevc_fallback);
+        let outcome = if initial && grace && state.gate.can_wait_for_virtual() {
+            VideoOutcome::StartupTimeout
+        } else if initial
+            && fallback_allowed
+            && state.gate.can_fallback_to_standard()
+            && state.gate.allow_rfb_pixels()
+        {
+            state.capture = Capture::default();
+            self.fallback.store(true, Ordering::Release);
+            self.quiet.store(false, Ordering::Release);
+            VideoOutcome::Standard
+        } else {
+            VideoOutcome::Failed(reason)
+        };
+        if outcome != VideoOutcome::Standard {
+            // Stop admitting input or a late decoded picture before posting
+            // the failure event, even if the UI takes time to drain its queue.
+            state.held = true;
+            state.permitted = false;
+            state.active = None;
+        }
         self.progress.generation.store(0, Ordering::Release);
         self.sync(&state);
-        true
+        state.outcome = Some(outcome);
+        outcome
     }
 }
 
@@ -393,8 +441,32 @@ impl SessionControl {
         self.shared.dimensions()
     }
 
+    /// Final high-performance decision, including a controlled switch to RFB.
+    /// This remains available after the terminal event has been drained.
+    pub fn video_outcome(&self) -> Option<VideoOutcome> {
+        self.shared
+            .advanced
+            .route
+            .as_ref()?
+            .inner
+            .lock()
+            .unwrap()
+            .outcome
+    }
+
+    /// Only the server's login grant counts here. Presenting an HP virtual
+    /// screen can never authorize an ordinary RFB retry on a console login.
+    pub fn virtual_login_granted(&self) -> bool {
+        self.shared
+            .advanced
+            .route
+            .as_ref()
+            .is_some_and(|route| route.inner.lock().unwrap().gate.virtual_login_granted())
+    }
+
     /// Whether the session received a virtual login or actually presented
-    /// its confirmed virtual display. Only used to classify remote shutdown.
+    /// its confirmed virtual display. Historical evidence for recovery and
+    /// remote shutdown only, never proof of a standard virtual login.
     pub fn had_virtual_display(&self) -> bool {
         self.shared
             .advanced
@@ -560,4 +632,114 @@ fn cursor_changes_only_after_the_permitted_generation_is_visible() {
     }
     route.close();
     assert_eq!(route.cursor_capture(), Capture::default());
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use Failure::NoMessage1;
+    use VideoCodec::{H264, Hevc};
+    use VideoOutcome::{Failed, Standard, StartupTimeout};
+
+    fn route(granted: bool, codec: VideoCodec, auto: bool) -> Route {
+        let mut opts = VideoOptions::new(codec, Arc::new(|_| {}));
+        opts.auto_hevc_fallback = auto;
+        Route::new(granted, Some(opts), None).unwrap()
+    }
+
+    #[test]
+    fn only_a_non_strict_granted_ordinary_login_can_accept_standard_pixels() {
+        for (codec, auto) in [(H264, false), (Hevc, false), (Hevc, true)] {
+            for granted in [false, true] {
+                for encrypted in [false, true] {
+                    for grace in [false, true] {
+                        let r = route(granted, codec, auto);
+                        if encrypted {
+                            r.encrypted();
+                        }
+                        let expected = if grace && encrypted {
+                            StartupTimeout
+                        } else if granted && encrypted && (codec != Hevc || auto) {
+                            Standard
+                        } else {
+                            Failed(NoMessage1)
+                        };
+                        let outcome = r.finish_hp(NoMessage1, grace);
+                        assert_eq!(
+                            outcome, expected,
+                            "{codec:?} {auto} {granted} {encrypted} {grace}"
+                        );
+                        assert_eq!(!r.hp() && r.pixels(), expected == Standard);
+                        assert_eq!(r.exchange(), expected == Standard);
+                        assert_eq!(r.input(), expected == Standard);
+                        assert_eq!(
+                            r.inner.lock().unwrap().gate.virtual_login_granted(),
+                            granted
+                        );
+                        // A late failure or teardown cannot change history.
+                        assert_eq!(r.finish_hp(Failure::BadAnswer, false), expected);
+                        r.close();
+                        assert_eq!(r.inner.lock().unwrap().outcome, Some(expected));
+                        assert!(!r.pixels());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn message_grace_does_not_authorize_an_ungranted_console() {
+        for granted in [false, true] {
+            let r = route(granted, H264, false);
+            r.encrypted();
+            // The current report no longer describes a provisioning screen.
+            r.inner
+                .lock()
+                .unwrap()
+                .gate
+                .display_info(5, 6, 1920, 1080, 0, 0, 1);
+            assert!(!r.can_wait());
+            let expected = if granted {
+                Standard
+            } else {
+                Failed(NoMessage1)
+            };
+            assert_eq!(r.finish_hp(NoMessage1, true), expected);
+            assert_eq!(r.pixels() && !r.hp(), granted);
+        }
+    }
+
+    #[test]
+    fn later_failures_and_closed_or_active_routes_never_enter_standard() {
+        for reason in [
+            Failure::NoPicture,
+            Failure::BadMessage1,
+            Failure::MediaClosed,
+            Failure::Decoder,
+        ] {
+            let r = route(true, H264, false);
+            r.encrypted();
+            assert_eq!(r.finish_hp(reason, false), Failed(reason));
+            assert!(r.hp());
+        }
+        let r = route(true, H264, false);
+        r.encrypted();
+        r.close();
+        assert_eq!(r.finish_hp(NoMessage1, false), Failed(NoMessage1));
+        let r = route(true, H264, false);
+        r.encrypted();
+        let mut stream = StreamConfig {
+            generation: 1,
+            ..StreamConfig::default()
+        };
+        stream.answer.video.width = 1280;
+        stream.answer.video.height = 720;
+        r.activated(stream);
+        assert_eq!(r.finish_hp(NoMessage1, true), Failed(NoMessage1));
+        assert!(r.hp());
+        assert!(r.active().is_none());
+        r.activated(stream);
+        assert!(r.active().is_none());
+        assert!(!r.input() && !r.exchange());
+    }
 }
