@@ -1,12 +1,13 @@
 use crate::{native_audio::WindowsAudio, profiles::VideoCodec as Preference};
 use ard_core::{
     SessionControl, VideoOptions,
+    hp_control::DisplayRequest,
     hp_media::{MediaEvent, MediaStats, VideoCodec},
 };
 use eframe::egui;
 use macdesk_studio::{
     native_video::VideoSurface,
-    playback::{Notice, Playback, Presented, VideoInput},
+    playback::{Notice, Playback, Presented, Standby, VideoInput},
 };
 use std::{
     collections::VecDeque,
@@ -41,8 +42,15 @@ impl Status {
     }
 }
 
+pub struct Output {
+    pub surface: VideoSurface,
+    pub wide: bool,
+    pub nvdec: bool,
+    pub request: DisplayRequest,
+}
+
 pub struct Pending {
-    input: VideoInput,
+    input: Standby,
     audio: Arc<WindowsAudio>,
     status: Arc<Mutex<Status>>,
 }
@@ -61,6 +69,7 @@ impl Pending {
         local_cursor: bool,
         muted: bool,
         volume: f32,
+        graphics: Output,
     ) -> Result<(Self, VideoOptions), String> {
         let codec = match preference {
             Preference::Auto if hevc => VideoCodec::Hevc,
@@ -82,6 +91,14 @@ impl Pending {
         let mut video = VideoOptions::new(codec, delivery);
         video.auto_hevc_fallback = preference == Preference::Auto && hevc;
         video.local_cursor = local_cursor && !read_only;
+        let input = input
+            .prepare(
+                graphics.surface,
+                graphics.wide,
+                graphics.nvdec,
+                Some((&mut video, graphics.request)),
+            )
+            .map_err(|e| e.to_string())?;
         Ok((
             Self {
                 input,
@@ -92,14 +109,7 @@ impl Pending {
         ))
     }
 
-    pub fn start(
-        self,
-        ctx: &egui::Context,
-        control: SessionControl,
-        surface: VideoSurface,
-        wide: bool,
-        nvdec: bool,
-    ) -> Result<Player, String> {
+    pub fn start(self, ctx: &egui::Context, control: SessionControl) -> Result<Player, String> {
         let ctx = ctx.clone();
         let events = self.status.clone();
         let output = self.audio.clone();
@@ -146,7 +156,7 @@ impl Pending {
         });
         let playback = self
             .input
-            .start(control, surface, wide, nvdec, observer)
+            .start(control, observer)
             .map_err(|e| e.to_string())?;
         Ok(Player {
             playback,

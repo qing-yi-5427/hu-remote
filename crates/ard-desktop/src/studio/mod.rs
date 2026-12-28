@@ -291,6 +291,12 @@ impl Studio {
                 self.local_cursor,
                 self.muted,
                 self.volume,
+                media::Output {
+                    surface: self.surface.clone().unwrap(),
+                    nvdec: self.config.direct_gpu,
+                    wide: false,
+                    request: req.ok_or(t("虚拟屏幕尺寸无效。"))?,
+                },
             )?;
             self.pending = Some(pending);
             Some(video)
@@ -437,13 +443,7 @@ impl Studio {
                         .input
                         .set_studio(crate::input::StudioControls::load());
                     if let Some(pending) = self.pending.take() {
-                        match pending.start(
-                            ctx,
-                            viewer.control.clone(),
-                            self.surface.clone().unwrap(),
-                            false,
-                            self.config.direct_gpu,
-                        ) {
+                        match pending.start(ctx, viewer.control.clone()) {
                             Ok(player) => viewer.player = Some(player),
                             Err(error) => {
                                 viewer.stop();

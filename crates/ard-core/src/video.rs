@@ -30,6 +30,7 @@ pub struct VideoOptions {
     pub single_stream: bool,
     pub auto_hevc_fallback: bool,
     pub allow_stripe_fallback: bool,
+    readiness: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
 }
 
 impl VideoOptions {
@@ -41,6 +42,27 @@ impl VideoOptions {
             single_stream: cfg!(target_os = "android"),
             auto_hevc_fallback: false,
             allow_stripe_fallback: true,
+            readiness: None,
+        }
+    }
+
+    /// Let the platform initialize its decoder in parallel with dial and
+    /// authentication. Completing or dropping the sender releases the initial
+    /// media offer. No session state or secret is sent through this channel.
+    pub fn prepare_decoder(&mut self) -> std::sync::mpsc::SyncSender<()> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.readiness = Some(Arc::new(Mutex::new(rx)));
+        tx
+    }
+
+    fn wait_for_decoder(&self) {
+        // The writer has already finished authentication. Do not wait under
+        // an I/O or route lock, and never extend the session's deadlines.
+        if let Some(rx) = &self.readiness {
+            let _ = rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_millis(350));
         }
     }
 }

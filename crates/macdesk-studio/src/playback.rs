@@ -3,9 +3,10 @@
 //! Android. The window never sees a video buffer or calls into CUDA.
 
 mod backend;
-use crate::native_video::{BATCH, Layer, Output, Position, VideoSurface};
+use crate::native_video::{BATCH, GpuDecoder, Layer, Output, Position, VideoSurface};
 use ard_core::{
-    MediaDelivery, SessionControl,
+    MediaDelivery, SessionControl, VideoOptions,
+    hp_control::{Config, DisplayRequest},
     hp_cursor::{Capture, CursorOverlay},
     hp_media::{CaptureQueue, CaptureStats, MediaEvent, MediaStamp, StreamConfig, VideoPicture},
 };
@@ -13,7 +14,7 @@ use backend::Backend;
 use std::{
     collections::VecDeque,
     io,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -67,6 +68,22 @@ struct Inbox {
 #[derive(Clone, Default)]
 pub struct VideoInput(Arc<Inbox>);
 
+/// Owns the waiting thread until credentials have been accepted. Dropping
+/// Standby on cancel or error closes the channel and releases GPU resources.
+pub struct Standby {
+    send: mpsc::SyncSender<(SessionControl, Observer)>,
+    playback: Playback,
+}
+
+impl Standby {
+    pub fn start(self, control: SessionControl, observe: Observer) -> io::Result<Playback> {
+        self.send
+            .send((control, observe))
+            .map_err(|_| io::Error::other("video worker stopped"))?;
+        Ok(self.playback)
+    }
+}
+
 pub struct Playback {
     input: VideoInput,
     worker: Option<thread::JoinHandle<()>>,
@@ -117,17 +134,68 @@ impl VideoInput {
         nvdec: bool,
         observe: Observer,
     ) -> io::Result<Playback> {
+        self.prepare(surface, wide, nvdec, None)?
+            .start(control, observe)
+    }
+
+    pub fn prepare(
+        self,
+        surface: VideoSurface,
+        wide: bool,
+        nvdec: bool,
+        initial: Option<(&mut VideoOptions, DisplayRequest)>,
+    ) -> io::Result<Standby> {
         let inbox = self.0.clone();
+        let (send, receive) = mpsc::sync_channel(1);
+        let warm = initial.and_then(|(video, request)| {
+            let hint = predict(video, request, nvdec)?;
+            Some((hint, video.prepare_decoder()))
+        });
         let worker = thread::Builder::new()
             .name("hu-video".into())
             .spawn(move || {
-                run(inbox, control, surface, wide, nvdec, observe);
+                let prepared = warm.and_then(|(hint, ready)| {
+                    let result = GpuDecoder::new(&surface, hint, wide).ok();
+                    let _ = ready.send(());
+                    result
+                });
+                if let Ok((control, observe)) = receive.recv() {
+                    run(inbox, control, surface, wide, nvdec, observe, prepared);
+                }
             })?;
-        Ok(Playback {
-            input: self,
-            worker: Some(worker),
+        Ok(Standby {
+            send,
+            playback: Playback {
+                input: self,
+                worker: Some(worker),
+            },
         })
     }
+}
+
+/// Predict only the output resources. No speculative generation can decode
+/// a picture, change the composition tree or authorize a display.
+fn predict(video: &VideoOptions, request: DisplayRequest, nvdec: bool) -> Option<StreamConfig> {
+    if !nvdec {
+        return None;
+    }
+    let stripes =
+        Config::for_display(video.codec, Some(request), video.single_stream).requested_stripes;
+    if stripes != 4 {
+        return None;
+    }
+    let (width, height) = request.mode().ok()?.pixels();
+    let mut stream = StreamConfig {
+        codec: video.codec,
+        ..StreamConfig::default()
+    };
+    stream.answer.video = ard_core::hp_control::Video {
+        width,
+        height,
+        stripes,
+        ssrc: 0,
+    };
+    Some(stream)
 }
 
 impl Playback {
@@ -197,9 +265,18 @@ struct Stream {
 }
 
 impl Stream {
-    fn open(config: StreamConfig, surface: &VideoSurface, wide: bool, nvdec: bool) -> Result<Self> {
+    fn open(
+        config: StreamConfig,
+        surface: &VideoSurface,
+        wide: bool,
+        nvdec: bool,
+        prepared: Option<GpuDecoder>,
+    ) -> Result<Self> {
         let queue = CaptureQueue::new(config).map_err(|_| "invalid negotiated geometry")?;
-        let gpu = Backend::open(surface, config, wide, nvdec)?;
+        let gpu = match prepared.and_then(|decoder| decoder.activate(config)) {
+            Some(gpu) => Backend::Nvdec(Box::new(gpu)),
+            None => Backend::open(surface, config, wide, nvdec)?,
+        };
         Ok(Self {
             config,
             queue,
@@ -362,6 +439,7 @@ fn run(
     wide: bool,
     nvdec: bool,
     observe: Observer,
+    mut prepared: Option<GpuDecoder>,
 ) {
     let mut batch = Vec::with_capacity(BATCH);
     let started = Instant::now();
@@ -437,7 +515,13 @@ fn run(
                 // Destruction pops the old CUDA context. Do this before
                 // creating the new context on this same worker thread.
                 drop(stream.take());
-                stream = Some(Stream::open(config, &surface, wide, nvdec)?);
+                stream = Some(Stream::open(
+                    config,
+                    &surface,
+                    wide,
+                    nvdec,
+                    prepared.take(),
+                )?);
             }
             let active = stream.as_mut().unwrap();
             if let Some(input) = input {
@@ -461,5 +545,36 @@ fn run(
             observe(Notice::Failed { generation, detail });
             let _ = control.decoder_failed(generation);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ard_core::hp_media::VideoCodec;
+
+    #[test]
+    fn only_preallocate_matching_four_stripe_geometry() {
+        let video = VideoOptions::new(VideoCodec::H264, Arc::new(|_| {}));
+        let retina = DisplayRequest::new(1920, 1080, 2);
+        let small = DisplayRequest::new(1920, 1080, 1);
+        assert!(predict(&video, retina, false).is_none());
+        assert!(predict(&video, small, true).is_none());
+        assert!(predict(&video, DisplayRequest::new(0, 0, 1), true).is_none());
+        let hint = predict(&video, retina, true).unwrap();
+        assert_eq!(hint.generation, 0);
+        assert_eq!(hint.answer.video.width, 3840);
+        assert_eq!(hint.answer.video.height, 2160);
+        assert_eq!(hint.answer.video.stripes, 4);
+    }
+
+    #[test]
+    fn hevc_uses_four_stripes_at_smaller_sizes_too() {
+        let video = VideoOptions::new(VideoCodec::Hevc, Arc::new(|_| {}));
+        let request = DisplayRequest::new(1280, 720, 1);
+        let hint = predict(&video, request, true).unwrap();
+        assert_eq!(hint.codec, VideoCodec::Hevc);
+        assert_eq!(hint.answer.video.stripes, 4);
+        assert_eq!(hint.answer.video.width, 1280);
     }
 }

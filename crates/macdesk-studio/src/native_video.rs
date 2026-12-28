@@ -140,6 +140,27 @@ impl GpuDecoder {
         })
     }
 
+    /// Only an unused decoder created on this worker for generation zero
+    /// may take the first negotiated stream. Never reuse a parser across
+    /// streams, even with identical dimensions.
+    pub(crate) fn activate(mut self, stream: StreamConfig) -> Option<Self> {
+        let initial = self.stream;
+        let before = initial.answer.video;
+        let video = stream.answer.video;
+        if initial.generation != 0
+            || stream.generation == 0
+            || initial.codec != stream.codec
+            || before.width != video.width
+            || before.height != video.height
+            || before.stripes != video.stripes
+            || self.decoder.last_gpu_token != 0
+        {
+            return None;
+        }
+        self.stream = stream;
+        Some(self)
+    }
+
     fn collect(&mut self) {
         let gpu = self.decoder.flow.gpu.as_mut().expect("GPU decoder");
         for token in self.owner.0.borrow_mut().drain(..) {

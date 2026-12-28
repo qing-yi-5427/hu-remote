@@ -64,6 +64,7 @@ impl<'a> Driver<'a> {
             cfg.allow_stripe_fallback &= opts.allow_stripe_fallback;
             driver.hp = Some(HpSession::new(cfg, route.now()));
             driver.bind()?;
+            opts.wait_for_decoder();
             driver.feed(Input::Encrypted)?;
         }
         Ok(driver)
