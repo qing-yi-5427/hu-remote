@@ -31,6 +31,7 @@ BANNER = b"RFB 003.889\n"
 SIZE = (960, 600)
 COLORS = ((239, 76, 89), (40, 184, 134), (64, 130, 234), (249, 192, 63))
 PIXEL_FORMAT = struct.pack(">BBBB3H3B3x", 32, 24, 0, 1, 255, 255, 255, 0, 8, 16)
+BGRX = struct.pack(">BBBB3H3B3x", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
 TEXT = "Hu·回环 📋".encode()
 EXPECTED_TEXT = "Hu→Mac".encode()
 COPY_SEED = "Hu·copy-seed".encode()
@@ -102,11 +103,13 @@ def update(*rectangles):
     return struct.pack(">BBH", 0, 0, len(rectangles)) + b"".join(rectangles)
 
 
-def raw(x, y, w, h, rgb):
+def raw(x, y, w, h, rgb, fmt=PIXEL_FORMAT):
+    if fmt == BGRX:
+        rgb = rgb[::-1]
     return struct.pack(">HHHHi", x, y, w, h, 0) + (bytes(rgb) + b"\xff") * (w * h)
 
 
-def motion_tile(slot, grid):
+def motion_tile(slot, grid, fmt=PIXEL_FORMAT):
     """Single RAW tile. Nine disjoint regions also exercise the lazy backfill limit."""
     cell = slot % 9 if grid else 4
     x, y = 32 + (cell % 3) * 320, 4 + (cell // 3) * 200
@@ -115,10 +118,10 @@ def motion_tile(slot, grid):
     half, third = cycle // 2, cycle // 3
     return update(raw(x, y, 256, 192, (
         80 + abs(half - slot) * 2, 60 + abs(half - ((slot + third) % cycle)) * 3,
-        60 + abs(half - ((slot + 2 * third) % cycle)) * 3)))
+        60 + abs(half - ((slot + 2 * third) % cycle)) * 3), fmt))
 
 
-def numbered_motion(index):
+def numbered_motion(index, fmt=PIXEL_FORMAT):
     """One 256x192 RAW rectangle. The lower band inverts all 16 cells."""
     bits = [1, 0] + [(index >> i) & 1 for i in range(7)] + [1, 0, 1, 0, 1, 0, 1]
     rows = []
@@ -129,15 +132,19 @@ def numbered_motion(index):
         else:
             row = b"".join(bytes(((23*x+t) % 220 + 20, (55*y+t) % 200 + 40,
                                   (23*x+3*y+t) % 190 + 50, 255)) * 16 for x in range(16))
+        if fmt == BGRX:
+            swapped = bytearray(row)
+            swapped[0::4], swapped[2::4] = row[2::4], row[0::4]
+            row = bytes(swapped)
         rows.append(row * 16)
     return update(struct.pack(">HHHHi", 352, 204, 256, 192, 0) + b"".join(rows))
 
 
-def picture():
+def picture(fmt=PIXEL_FORMAT):
     w, h = (v // 2 for v in SIZE)
     display = (struct.pack(">HHHHi4HIHHI", 0, 0, 0, 0, 1101, *SIZE, 1, 0, 1, *SIZE, 0)
-               + PIXEL_FORMAT)
-    return update(display, *(raw(i % 2 * w, i // 2 * h, w, h, color)
+               + fmt)
+    return update(display, *(raw(i % 2 * w, i // 2 * h, w, h, color, fmt)
                              for i, color in enumerate(COLORS)))
 
 
@@ -225,6 +232,7 @@ class Session:
         self.data = bytearray()
         self.last_input = time.monotonic()
         self.last_picture = 0
+        self.pixel_format = PIXEL_FORMAT
 
     def receive(self, size):
         out = bytearray()
@@ -341,7 +349,11 @@ class Session:
             elif tag == 10:
                 self.stats["control"] = message[3]
             elif tag == 0:
-                check(message[4:] == PIXEL_FORMAT, "pixel-format")
+                # Only the two supported 32-bit little-endian true-color formats.
+                # Preserve the logical colors, including numbered motion markers.
+                check(message[4:] in (PIXEL_FORMAT, BGRX), "pixel-format")
+                self.pixel_format = message[4:]
+                self.stats["pixelOrder"] = "BGRX" if self.pixel_format == BGRX else "RGBX"
         check(offered, "encryption-not-offered")
         key, iv = os.urandom(16), os.urandom(16)
         rekey = auth.encryptor().update(key + iv)
@@ -359,7 +371,7 @@ class Session:
         self.report()
 
     def frame(self):
-        self.send(picture())
+        self.send(picture(self.pixel_format))
         self.last_picture = time.monotonic()
         self.stats["frames"] += 1
 
@@ -411,7 +423,7 @@ class Session:
             if changed & (1 << bit):
                 self.stats[name] += 1
         if changed and not self.high_performance:
-            self.send(update(raw(min(x, SIZE[0]-10), min(y, SIZE[1]-10), 10, 10, (244, 244, 244))))
+            self.send(update(raw(min(x, SIZE[0]-10), min(y, SIZE[1]-10), 10, 10, (244, 244, 244), self.pixel_format)))
             self.stats["frames"] += 1
 
     def transfer(self, message):
@@ -552,9 +564,9 @@ class Session:
                           motionGrid=grid, motionKeyEcho=echo_keys)
         # Keep the regular four-quadrant image visible as a reference behind it.
         if numbered or echo_keys:
-            frames = [numbered_motion(n) for n in range(128)]
+            frames = [numbered_motion(n, self.pixel_format) for n in range(128)]
         else:
-            frames = [motion_tile(n, grid) for n in range(126 if grid else 120)]
+            frames = [motion_tile(n, grid, self.pixel_format) for n in range(126 if grid else 120)]
         start = time.perf_counter()
         if timing is not None:
             timing.update(fps=fps, startNs=round(start * 1e9), tape=[])
