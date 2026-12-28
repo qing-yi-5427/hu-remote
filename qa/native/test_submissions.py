@@ -72,6 +72,60 @@ class Measurements(unittest.TestCase):
                 self.assertTrue(source_errors({**session, k: bad}, peer, 1))
         self.assertTrue(source_errors(session, {**peer, "sent_ns": [1]}, 1))
 
+    def test_picture_rate_controls_steady_interval_and_feedback_counts(self):
+        for rate in (30, 60, 90, 120, 144):
+            sent = [i * 1_000_000_000 // rate for i in range(2 * rate)]
+            rows = [(t + 1_000_000, i + 1, 0, 0, 0) for i, t in enumerate(sent)]
+            result = inspect_rows(rows, sent, 1, 1_000_000_000, None, rate)
+            self.assertEqual(result["after_first_second"]["interval_ms"]["n"], rate - 1)
+            self.assertAlmostEqual(result["actual_send_hz"], rate, places=5)
+            self.assertEqual(result["source_gaps_over_two_periods"], 0)
+            self.assertEqual(result["all"]["submit_gaps_over_two_periods"], 0)
+            session = {
+                "offers": 1,
+                "stripes": 4,
+                "width": 3840,
+                "height": 2160,
+                "frames": 2 * rate,
+                "acks": 8 * rate,
+                "phase": "media-complete",
+                "workerStopped": True,
+                "videoHz": rate,
+                "videoClockHz": 24000,
+                "audioPackets": 200,
+                "audioSenderReports": 2,
+                "videoSenderReports": 8,
+            }
+            peer = {
+                "size": (3840, 2160),
+                "stripes": 4,
+                "sent_ns": sent,
+                "video_hz": rate,
+                "sender_reports": True,
+            }
+            self.assertEqual(source_errors(session, peer, 2), [])
+            for field in (
+                "videoHz",
+                "videoClockHz",
+                "audioPackets",
+                "audioSenderReports",
+                "videoSenderReports",
+            ):
+                self.assertTrue(source_errors({**session, field: session[field] - 1}, peer, 2))
+            self.assertTrue(source_errors(session, {**peer, "sender_reports": False}, 2))
+            with self.assertRaises(ValueError):
+                source_errors(session, {**peer, "video_hz": 0}, 2)
+
+    def test_source_and_consumer_stalls_are_not_conflated(self):
+        sent = [0, 10_000_000, 43_000_000, 44_000_000]
+        rows = [
+            (50_000_000 + t, i + 1, 0, 0, 0)
+            for i, t in enumerate([0, 8_000_000, 16_000_000, 24_000_000])
+        ]
+        result = inspect_rows(rows, sent, 1, 1_000_000_000, None, 120)
+        self.assertEqual(result["source_gaps_over_two_periods"], 1)
+        self.assertEqual(result["all"]["submit_gaps_over_two_periods"], 0)
+
     def test_native_samples_match_negotiation_and_requested_backend_policy(self):
         video = {"backend": "nvdec-d3d11", "codec": "Hevc", "stripes": 4, "pixels": [3840, 2160]}
         window = {"samples": [{}, {"video": video}], "retries": 0, "endings": []}

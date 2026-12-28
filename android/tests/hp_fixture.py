@@ -327,18 +327,25 @@ class Link:
             sock.close()
 
 
+VIDEO_RATES = (30, 60, 90, 120, 144)
+
+
 class HighPerformance(Session):
     high_performance = True
     payload_type = 123
     sender_reports = False
+    video_hz = 60
     pack = staticmethod(payloads)
 
     def __init__(self, client, key, report, link, size, streams, seconds, stripes, pause_ms=0, *,
-                 hevc=False, sender_reports=False):
+                 hevc=False, sender_reports=False, video_hz=60):
         super().__init__(client, key, report)
         self.size, self.streams, self.link, self.seconds = size, streams, link, seconds
         self.stripes = stripes
+        check(type(video_hz) is int and video_hz in VIDEO_RATES, "unsupported-video-rate")
+        self.video_hz = video_hz
         self.sender_reports = sender_reports
+        self.stats.update(videoHz=video_hz, videoClockHz=24000 if sender_reports else 90000)
         if sender_reports:
             self.stats.update(audioSenderReports=0, videoSenderReports=0)
         if hevc:
@@ -430,7 +437,10 @@ class HighPerformance(Session):
             stream = self.streams[stripes]
             # Preserve the historical fixture's 90 kHz RTP clock unless the
             # caller asks to exercise the Mac's SR-correlated 24 kHz clock.
-            video_step = 400 if self.sender_reports else 1500
+            # Derive each timestamp from the frame number. Rounding a fixed
+            # step would lose time at 90/144 Hz on the 24 kHz clock.
+            clock = 24000 if self.sender_reports else 90000
+            rate = self.video_hz
             origin = time.monotonic() + .12
             a, v = 0, 0
             last_audio = last_frame = None
@@ -456,7 +466,7 @@ class HighPerformance(Session):
                         continue
                     origin += delay
                 elapsed = time.monotonic() - origin
-                if elapsed > self.seconds:
+                if elapsed >= self.seconds:
                     self.stats["phase"] = "media-complete"
                     break
                 if elapsed >= a / 100:
@@ -467,16 +477,16 @@ class HighPerformance(Session):
                     last_audio = self.sent_at("peakAudioSendGapUs", last_audio)
                     a += 1
                     self.stats["audioPackets"] += 1
-                if elapsed >= v / 60:
+                if elapsed >= v / rate:
                     for stripe in range(stripes):
-                        if self.sender_reports and v % 60 == 0:
-                            sr = channels[1].sender_report(VIDEO + base + stripe, v // 60, 24000)
+                        if self.sender_reports and v % rate == 0:
+                            sr = channels[1].sender_report(VIDEO + base + stripe, v // rate, clock)
                             self.link.send(1, [sr])
                             self.stats["videoSenderReports"] += 1
                         don = v * stripes + stripe
                         parts = list(self.pack(stream[don % len(stream)], don & 65535))
                         ext = struct.pack(">HHHH", 0x9311, 1, len(parts), v & 65535)
-                        packets = [channels[1].packet(VIDEO+base+stripe, v*video_step,
+                        packets = [channels[1].packet(VIDEO+base+stripe, v * clock // rate,
                                                        self.payload_type | (128 if i == len(parts)-1 else 0), part, ext)
                                    for i, part in enumerate(parts)]
                         self.link.send(1, packets)
@@ -486,9 +496,9 @@ class HighPerformance(Session):
                         self.stats["videoBytes"] += sum(map(len, packets))
                     v += 1
                     self.stats["frames"] += 1
-                    if v % 60 == 0:
+                    if v % rate == 0:
                         self.report()
-                due = origin + min(a/100, v/60)
+                due = origin + min(a/100, v/rate)
                 # On Windows a timed Event.wait can turn a 60 Hz fixture into
                 # pairs of frames ~31 ms apart. Bound stop latency to one
                 # audio interval while using the same timer as the RAW peer.
@@ -574,7 +584,7 @@ def serve(options):
                             client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                             session = HighPerformance(client, key, report, link, size, streams,
                                                       options.seconds, options.stripes, options.pause_ms,
-                                                      sender_reports=options.sender_reports)
+                                                      sender_reports=options.sender_reports, video_hz=options.hz)
                             session.stats["session"] = len(results["sessions"]) + 1
                             if options.numbered:
                                 session.stats["numbered"] = True
@@ -604,6 +614,8 @@ def main():
     parser.add_argument("--size", choices=("1920x1080", "2728x1818", "3408x2272", "3840x2160"),
                         default="1920x1080")
     parser.add_argument("--stripes", type=int, choices=(1, 4), help="Require this H.264 stream count")
+    parser.add_argument("--hz", type=int, choices=VIDEO_RATES, default=60,
+                        help="Encoded picture rate on the loopback transport")
     parser.add_argument("--sender-reports", action="store_true",
                         help="Use correlated 48/24 kHz media clocks and SRTCP Sender Reports")
     parser.add_argument("--numbered", action="store_true", help="Use the numbered 1080p single stream")

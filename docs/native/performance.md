@@ -154,3 +154,15 @@ python -B qa/native/submissions.py .work/hevc-native .work/hevc-reference --outp
 | 50，禁用 NVDEC | FFmpeg HEVC 4:4:4 + D3D11 | 300 / 300 | 16.68 / 17.56 / 19.41 | 6.51 / 7.26 / 25.45 | 1.43 / 6 |
 
 48–50 用 QA 程序 `fecd3bff48a284ed5144fcc9568dd9479ceec1e2b47037494e9ec5212a40f81a` 与含软件 HEVC 的动态库 `6022a365bd65b7dbe7ad2f35e289a855a893c8295deffdd121019f4148327d79`。复现时指定 `--exe` 到含同一动态库的目录，省略 `--hevc-vui p3`，第 49 和 50 次分别加 `--interactive` 和 `--no-nvdec` 并改为 5 秒。登录后选择由 QA 驱动批准，未实测人工鼠标点击。短时 CPU 样本只供定位。
+
+### 高刷新率输入和发送节奏
+
+`qa/native/windows_ab.py` 和 `android/tests/hp_fixture.py` 的本地 HP 端支持 `--hz 30|60|90|120|144`。默认 60。画面内容仍来自同一组压缩访问单元，按指定节奏重放，音频固定每秒 100 包。旧对照使用 90 kHz 视频 RTP 时钟。可选 `--sender-reports` 使用视频 24 kHz、音频 48 kHz 和每个源每秒一条 SR。按图像序号计算每个时间戳，避免 24 kHz 在 90 或 144 Hz 下按固定整数递增的累积误差。两种时钟单独配对。
+
+```powershell
+python -B qa/native/windows_ab.py --build reference --mode h264 --hz 120 --seconds 30 --output .work/hp120-a
+python -B qa/native/windows_ab.py --build native --mode h264 --hz 120 --seconds 30 --output .work/hp120-b
+python -B qa/native/submissions.py .work/hp120-a .work/hp120-b --output .work/hp120.json
+```
+
+报告核对编码输入摘要、几何、条带、时钟、输入帧数、音频包数、SR 和 ACK 数。发送间隔、提交间隔和最后一包发出至 DXGI 接受的时间各自统计，保留全部样本和略过首秒的结果。略过的帧数按输入速率计算。发送端与接收端超过两个标称周期的间隔分别计数，保留发送不均匀、重绘和掉帧，不能由平均速率推断稳定性。这里测试解码、合成与传输压力，未改变实际 Mac 或 Windows 的屏幕刷新设置，亦不确认物理显示器的可见刷新次数。

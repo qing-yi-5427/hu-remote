@@ -1,4 +1,4 @@
-"""Check GPU submissions against 60 Hz loopback AVC or HEVC fixture send times.
+"""Check GPU submissions against fixed-rate loopback AVC or HEVC fixture send times.
 
 The sender timestamps the last packet of each frame. The receiver records
 successful D3D submissions, which do not establish monitor scanout.
@@ -28,9 +28,29 @@ def intervals_ns(points):
     return quantiles((b - a) / 1e6 for a, b in itertools.pairwise(points))
 
 
+def picture_rate(peer):
+    # Older captures used the original 60 Hz sender without SRs.
+    rate = peer.get("video_hz", 60)
+    if type(rate) is not int or rate not in (30, 60, 90, 120, 144):
+        raise ValueError("unsupported picture rate")
+    return rate
+
+
 def source_errors(session, peer, seconds):
-    count = 60 * seconds
+    rate = picture_rate(peer)
+    count = rate * seconds
     problems = []
+    if "video_hz" in peer:
+        sr = peer.get("sender_reports")
+        if (
+            type(sr) is not bool
+            or rate != session.get("videoHz")
+            or session.get("videoClockHz") != (24000 if sr else 90000)
+            or session.get("audioPackets") != seconds * 100
+            or session.get("audioSenderReports", 0) != (seconds if sr else 0)
+            or session.get("videoSenderReports", 0) != (seconds * peer["stripes"] if sr else 0)
+        ):
+            problems.append("missing or inconsistent source clocks")
     if (
         session["offers"] != 1
         or session.get("stripes") != peer["stripes"]
@@ -49,9 +69,9 @@ def source_errors(session, peer, seconds):
     return problems
 
 
-def inspect_rows(rows, sent, stripes, hz, launch):
+def inspect_rows(rows, sent, stripes, hz, launch, video_hz=60):
     """This fixture emits consecutive tokens starting at one, with no sparse frames."""
-    if stripes not in (1, 4) or hz <= 0 or not sent:
+    if video_hz <= 0 or stripes not in (1, 4) or hz <= 0 or not sent:
         raise ValueError("missing clock or unsupported stripe geometry")
     seen = {}
     mixed = duplicates = out_of_order = 0
@@ -76,7 +96,12 @@ def inspect_rows(rows, sent, stripes, hz, launch):
         seen[index] = ticks * 1_000_000_000 // hz
     first = next(iter(seen.values()), None)
     result = {
+        "video_hz": video_hz,
         "sent": len(sent),
+        "actual_send_hz": (len(sent) - 1) * 1e9 / (sent[-1] - sent[0]) if len(sent) > 1 else None,
+        "source_gaps_over_two_periods": sum(
+            (b - a) * video_hz > 2_000_000_000 for a, b in itertools.pairwise(sent)
+        ),
         "unique": len(seen),
         "repeated": duplicates,
         "invalid": mixed,
@@ -88,10 +113,13 @@ def inspect_rows(rows, sent, stripes, hz, launch):
     }
     # Keep startup in the full population. Separately show the same steady
     # slice on both sides, indexed by the source sequence, including gaps.
-    for label, start in [("all", 0), ("after_first_second", 60)]:
+    for label, start in [("all", 0), ("after_first_second", video_hz)]:
         pairs = [(n, t) for n, t in seen.items() if n >= start]
         result[label] = {
             "interval_ms": intervals_ns([t for _, t in pairs]),
+            "submit_gaps_over_two_periods": sum(
+                (b - a) * video_hz > 2_000_000_000 for (_, a), (_, b) in itertools.pairwise(pairs)
+            ),
             "sent_to_submit_ms": quantiles((t - sent[n]) / 1e6 for n, t in pairs),
         }
     return result
@@ -145,11 +173,18 @@ def report(path, hz=None):
         errors.extend(e for e in problems if e not in errors)
         if raw.get("backends", backends) != backends:
             errors.append("backend report mismatch")
+    video_hz = picture_rate(peer)
+    if raw.get("video_hz", 60) != video_hz or raw.get("sender_reports", False) != peer.get(
+        "sender_reports", False
+    ):
+        errors.append("report does not match sender clocks")
     rate = raw.get("qpc_hz") or hz
     if not rate:
         raise ValueError("missing QPC frequency")
     rows = struct.iter_unpack("<5q", (path / "present.bin").read_bytes())
-    value = inspect_rows(rows, peer["sent_ns"], peer["stripes"], rate, raw.get("started_ns"))
+    value = inspect_rows(
+        rows, peer["sent_ns"], peer["stripes"], rate, raw.get("started_ns"), video_hz
+    )
     if any(value[k] for k in ("reversed", "invalid", "missing")):
         errors.append("incomplete or out-of-order stripe sets")
     if value["launch_to_submit_ms"] is not None and value["launch_to_submit_ms"] < 0:
@@ -162,6 +197,7 @@ def report(path, hz=None):
         media_sha256=peer["media_sha256"],
         hevc_vui=peer.get("hevc_vui"),
         acks=peer["sessions"][0].get("acks"),
+        sender_reports=peer.get("sender_reports", False),
         driver_enabled=raw.get("driver_enabled"),
         backends=backends,
         interactive=raw.get("interactive"),
@@ -191,6 +227,8 @@ def main():
                     r["stripes"],
                     tuple(r["size"]),
                     r["sent"],
+                    r["video_hz"],
+                    r["sender_reports"],
                     json.dumps(r["hevc_vui"], sort_keys=True),
                 )
                 for r in runs
@@ -198,7 +236,7 @@ def main():
         )
         != 1
     ):
-        ap.error("unequal source dimensions, count, stripes or media content")
+        ap.error("unequal source dimensions, count, clocks, stripes or media content")
     data = json.dumps(runs, indent=2) + "\n"
     if args.output:
         args.output.write_text(data, encoding="utf8")

@@ -74,7 +74,13 @@ def peer(args, out, temp):
             for data in units:
                 digest.update(len(data).to_bytes(4, "big"))
                 digest.update(data)
-        state.update(media_sha256=digest.hexdigest(), size=size, stripes=args.stripes)
+        state.update(
+            media_sha256=digest.hexdigest(),
+            size=size,
+            stripes=args.stripes,
+            video_hz=args.hz,
+            sender_reports=args.sender_reports,
+        )
 
     class ChromeFixture(Session):
         def frame(self):
@@ -168,6 +174,8 @@ def peer(args, out, temp):
                         args.stripes,
                         args.pause_ms,
                         hevc=args.mode == "hevc",
+                        video_hz=args.hz,
+                        sender_reports=args.sender_reports,
                     )
                 else:
                     link = None
@@ -249,6 +257,11 @@ def main():
     ap.add_argument("--stripes", type=int, default=4, choices=(1, 4))
     ap.add_argument("--pause-ms", type=int, default=0)
     ap.add_argument("--hz", type=int, default=60, choices=(30, 60, 90, 120, 144))
+    ap.add_argument(
+        "--sender-reports",
+        action="store_true",
+        help="use synthetic per-source SRs and 48/24 kHz audio/video clocks on HP loopback",
+    )
     ap.add_argument("--numbered", action="store_true")
     ap.add_argument(
         "--hevc-vui",
@@ -306,8 +319,10 @@ def main():
         ap.error("--hevc-vui applies only to the synthetic HEVC peer")
     if not args.host and args.mode == "hevc" and (args.numbered or args.stripes != 4):
         ap.error("HEVC uses four full-chroma stripes")
-    if args.mode in ("h264", "hevc") and args.hz != 60:
-        ap.error("--hz sets the RAW fixture rate. The encoded HP fixture runs at 60 Hz.")
+    if args.host and args.hz != 60:
+        ap.error("--hz controls only loopback peers")
+    if args.sender_reports and (args.host or not hp):
+        ap.error("--sender-reports requires a loopback HP session")
     if args.numbered and (
         args.host or args.mode != "h264" or args.stripes != 1 or args.size != "1920x1080"
     ):
@@ -474,6 +489,8 @@ def main():
         requested_size=args.size if hp else None,
         hevc_vui=state.get("hevc_vui") if state else None,
         requested_motion_hz=args.hz if not hp and not args.host else None,
+        video_hz=state.get("video_hz") if state else None,
+        sender_reports=state.get("sender_reports") if state else None,
         media_only_route=args.media_only_route,
         interactive=args.interactive,
         initial_codec=initial_codec,
