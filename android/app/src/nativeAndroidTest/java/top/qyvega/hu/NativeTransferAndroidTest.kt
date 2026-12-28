@@ -1,0 +1,140 @@
+package top.qyvega.hu
+
+import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketTimeoutException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+/** Check the actual JNI reader and encrypted wire against private synthetic content. */
+class NativeTransferAndroidTest {
+    private val context = InstrumentationRegistry.getInstrumentation().targetContext
+    private val options get() = JSONObject().put("user","fixture").put("auth","account")
+        .put("mode","share").put("codec","h264").put("reduced",false)
+        .put("readOnly",false).put("observing",false)
+
+    @Before fun verify() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("huMacFixture") == "true")
+        assertTrue(BuildConfig.DEBUG && isTestEmulator())
+    }
+
+    private class Events : NativeEvents {
+        val ready = CountDownLatch(1)
+        val transfers = LinkedBlockingQueue<Pair<Int,Long>>()
+        override fun frame() = ready.countDown()
+        override fun media(generation: Long, kind: Int, first: Int, second: Int, third: Int, words: IntArray?) =
+            error("unexpected media")
+        override fun event(kind: Int, number: Long, text: String?, bytes: ByteArray?) {
+            if (kind in 11..13) transfers.add(kind to number)
+        }
+
+        fun take(kind: Int): Long {
+            val reply = checkNotNull(transfers.poll(10,TimeUnit.SECONDS))
+            assertEquals(kind,reply.first)
+            return reply.second
+        }
+    }
+
+    @Test fun unavailableExplicitHevcNeverSendsLoginOrOffersAvc() {
+        val local = InetAddress.getByName("127.0.0.1")
+        ServerSocket(0,1,local).use { listener ->
+            listener.soTimeout = 400
+            Relay.start(context,"127.0.0.1",listener.localPort).use { route ->
+                val request = options.put("mode","highperf").put("codec","hevc").put("videoFormats",1)
+                val secret = "fixture-pass".toByteArray()
+                val pool = Executors.newSingleThreadExecutor()
+                try {
+                    val worker = pool.submit<Int> { SessionNative.run(route.handle,1,request.toString(),secret,Events()) }
+                    assertEquals(7,worker.get(3,TimeUnit.SECONDS))
+                    assertTrue(secret.all { it == 0.toByte() })
+                    try { listener.accept().use { fail("connected before checking decoder") } }
+                    catch (_: SocketTimeoutException) {}
+                } finally { pool.shutdownNow() }
+            }
+        }
+    }
+
+    @Test fun partialReadsRoundTripAndChangedOrCancelledProvidersNeverFinish() {
+        Relay.forget(context,"127.0.0.1",15900)
+        val pool = Executors.newFixedThreadPool(2)
+        val events = Events()
+        val route = Relay.start(context,"127.0.0.1",15900)
+        val id = route.handle
+        val gate = CountDownLatch(1)
+        fun send(size: Int, input: InputStream): Boolean {
+            val ticket = SessionNative.invalidate(id,1,false)
+            return input.use {
+                SessionNative.source(id,1,false,ticket,"native.dat","/Users/fixture/Downloads",size.toLong(),it)
+            }
+        }
+        try {
+            val worker = pool.submit<Int> {
+                SessionNative.run(id,1,options.toString(),"fixture-pass".toByteArray(),events)
+            }
+            assertTrue(events.ready.await(10,TimeUnit.SECONDS))
+            val contents = ByteArray(1024 * 1024 + 37) { ((it * 31 + it / 73) and 255).toByte() }
+            val reads = AtomicInteger()
+            val partial = object : ByteArrayInputStream(contents) {
+                override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                    reads.incrementAndGet()
+                    check(length <= 131072)
+                    return super.read(bytes,offset,minOf(length,16381))
+                }
+            }
+            assertTrue(send(contents.size,partial))
+            assertTrue(reads.get() > 64)
+            events.take(11)
+            assertTrue(SessionNative.download(id,1,"/Users/fixture/Downloads/native.dat"))
+            val file = events.take(12)
+            val output = ByteArrayOutputStream()
+            assertEquals(contents.size,file.toInt())
+            assertTrue(SessionNative.destination(id,1,(file ushr 32).toInt(),output))
+            assertArrayEquals(contents,output.toByteArray())
+
+            for (length in listOf(13,15)) {
+                assertFalse(send(14,ByteArrayInputStream(ByteArray(length))))
+                events.take(13)
+            }
+            assertFalse(send(10,object : InputStream() {
+                override fun read(): Int = throw IOException("synthetic")
+            }))
+            events.take(13)
+
+            val opened = CountDownLatch(1)
+            val pending = pool.submit<Boolean> {
+                send(10,object : InputStream() {
+                    override fun read(): Int {
+                        opened.countDown()
+                        check(gate.await(6,TimeUnit.SECONDS))
+                        return -1
+                    }
+                })
+            }
+            assertTrue(opened.await(3,TimeUnit.SECONDS))
+            SessionNative.invalidate(id,1,false)
+            assertFalse(pending.get(2,TimeUnit.SECONDS))
+            gate.countDown()
+            assertFalse(events.transfers.any { it.first == 11 })
+            route.close()
+            worker.get(5,TimeUnit.SECONDS)
+        } finally {
+            gate.countDown()
+            route.close()
+            pool.shutdownNow()
+            Relay.forget(context,"127.0.0.1",15900)
+        }
+    }
+}
