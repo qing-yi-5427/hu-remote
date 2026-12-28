@@ -30,6 +30,18 @@ python -X utf8 -B qa/native/studio.py --mode hevc --density 4k --seconds 60 --ho
 
 如果系统解析不稳定，`lan.py`、`windows_ab.py` 与 `studio.py` 支持在已信任的 `.local` 主机名之外提供 `--discovery-ip`。只使用最近成功连接确认过的同一 Mac 私网 IPv4 地址。它仅作为候选地址。每次实测先按原主机名和端口从本地配置暂存已有的 32 字节 ARD 记录。保活另核对 SSH 记录。记录缺失或长度错误时不会启动会话。数字 IP、IPv6 格式和 UTF-8 主机名使用与 Rust 客户端一致的端点规范化规则。测试目录不回写现有配置，结果不保存候选地址。
 
+### Mac 当前显示模式
+
+`qa/native/mac_modes.py` 用已有的 SSH 身份记录校验 Mac，之后才从专用账户文件读取登录信息。它把仓库中的 `qa/fullscreen_modes.py` 的只读 CoreGraphics 查询经标准输入交给 Mac 自带开发工具中的 Python 3，禁止写字节码。Mac 端需要已经可以运行系统 Python。没有工具时不主动安装。5 秒内共 51 次查询，只在本机保存显示器数量、逻辑与像素尺寸、刷新率及变化时刻。报告中的显示器编号仅在该次采样有效，不能跨进程配对。在线但未激活与未读到模式分开，系统返回刷新率为零时按未知处理。空闲和退出阶段允许无活动屏幕，活动阶段指定 `--require-active`。
+
+```powershell
+python -X utf8 -B qa/native/mac_modes.py --host $env:HU_TEST_HOST --account $env:HU_TEST_ACCOUNT_FILE --output .work/mac-pre.json
+python -X utf8 -B qa/native/mac_modes.py --host $env:HU_TEST_HOST --account $env:HU_TEST_ACCOUNT_FILE --require-active --output .work/mac-live.json
+python -X utf8 -B qa/native/mac_modes.py --host $env:HU_TEST_HOST --account $env:HU_TEST_ACCOUNT_FILE --output .work/mac-post.json
+```
+
+三个阶段分别启动上述命令，活动时需在会话已出图后新建 SSH 进程。Windows 端需 Paramiko。脚本只接受局域网 IPv4，可对已核验的 `.local` 名称加 `--discovery-ip`。与原有双屏回归脚本共用读取代码，双屏脚本默认保持必须看到活动显示器的严格要求。
+
 ## 同源回放
 
 `qa/native/reference.py` 使用已验证的基线提交创建一次性源码快照，添加和候选版完全相同的 GPU 计时模块及一次提交后的调用。基线发布文件和独立检出保持原样。测试时不要并行占用回环 UDP 5900/5901。依赖 Python 3.12+、pywin32、cryptography、FFmpeg 和 Windows WebView2（仅对照版）。
@@ -53,6 +65,16 @@ python -X utf8 -B qa/native/test_submissions.py
 `d3ea8af` 使登录取消、正常关闭、重连复用同一套释放流程。先撤去显示资格，用户输入释放后断开连接。音频设备显式停止，视频退出时保留线程所有权，窗口继续处理消息，等待上一代退出后才允许新连接。故障驱动超时或线程异常发出的 `HU:WORKER_FAILED` 会让两种自动化都失败。
 
 实际 LAN 会话用 `python -X utf8 -B qa/native/lan_present.py .work/session --output .work/session-summary.json` 查看 DXGI 时间。每次成功提交均计入，另列条带编号相对前次有变化的提交。稀疏场景无需重新发送所有条带，缺少源帧编号时不推算丢帧率。为对照版设置的浏览器静音参数只传给 LAN 测试子进程。它不能充分说明设备实际发声或两端音频开销一致。
+
+### 启动器与原屏
+
+`qa/native/desktop_suite.py` 在私有 Windows 桌面交替启动基线和原生 QA。Pillow 读取合成测试画面。7 组启动器场景覆盖空配置、旧版逐 Mac 外观导入、全局优先级、冲突配置、语言回退和许可页，比较启动前后配置文件的原始内容。所有配置均为合成数据，不记忆密码。6 组原屏沿用 `qa/native_loopback.py` 的 4K RFB 3.3 测试端和原有像素断言，覆盖 125% 至 175% 的程序内缩放、1∶1、局部更新及尺寸变化。测试端仅核对 VNC 应答长度，独立 Rust 协议单测核对应答内容。此处没有真实 Mac VNC 密码认证或实体多显示器切换。
+
+```powershell
+python -X utf8 -B qa/native/desktop_suite.py --reference .work/reference/hu-remote.exe --native $qaExe --output .work/launcher-01
+```
+
+每项输出窗口回读、控件或应答检查、进程树模块样本数和同尺寸图片的逐像素差异。原屏的采样颜色、分辨率和应答次数需匹配。整个窗口像素差异单独报告，需再检查标题栏、许可内容及抗锯齿等因素。
 
 ### 登录后选择会话及受控显示
 
@@ -91,6 +113,13 @@ python -X utf8 -B qa/native/consent.py --build native --exe $qaExe --output .wor
 ```
 
 [同伴记录和版本摘要](windows-approval-01.json)含确认加密前后的全部控制模式。v0.3.5 正式二进制 6/7 通过，原生 QA 7/7 通过。四个获准场景原生首帧准备耗时 616–629 ms，含上述等待。指定控制申请及本机只读时，正式版先发送模式 1，随后改为 0。原生版只发送 0。两版观看均只发送 0，正常控制均只发送 1。没有注入键鼠、读取真实剪贴板或触发真实 Mac 审批，消息顺序不足以证明出现过实际控制。原生访客名按 UTF-8 校验 1–63 字节，修剪空白前拒绝 ASCII 控制字符。
+
+访客会话显示为共享当前屏幕。切回账户时保留先前的虚拟屏及自定义尺寸。选择控制请求同时启用只读时提示实际权限，名称校验使用和连接计划相同的规则。空白表单可用下列命令检查，真实姓名或会话开始后禁用截图。
+
+```powershell
+python -X utf8 -B qa/native/studio.py --mode form --guest-form observe --theme light --output .work/form-observe
+python -X utf8 -B qa/native/studio.py --mode form --guest-form control-readonly --theme dark --language en --output .work/form-control
+```
 
 ### 会话关闭和重连
 

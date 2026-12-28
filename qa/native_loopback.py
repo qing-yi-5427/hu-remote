@@ -107,7 +107,7 @@ def serve(listener, initial_pixels, resize):
         return 12
 
 
-def run_case(executable, output, initial_pixels, dpi, window, mode):
+def run_case(executable, output, initial_pixels, dpi, window, mode, *, launch=None):
     late = mode in ('damage', 'resize')
     with (tempfile.TemporaryDirectory(prefix='hu-native-render-') as data,
           socket.socket() as listener, ThreadPoolExecutor(1) as threads):
@@ -123,9 +123,12 @@ def run_case(executable, output, initial_pixels, dpi, window, mode):
                    MACDESK_QA_CAPTURE_AFTER_MS='2600' if late else '0')
         if mode == 'actual':
             env['MACDESK_QA_NATIVE_ACTUAL'] = '1'
-        subprocess.run([str(executable), '--host', '127.0.0.1',
-                        '--port', str(listener.getsockname()[1]), '--qa-dir', str(output)],
-                       env=env, check=True, timeout=15)
+        command = [str(executable), '--host', '127.0.0.1',
+                   '--port', str(listener.getsockname()[1]), '--qa-dir', str(output)]
+        if launch is None:
+            subprocess.run(command, env=env, check=True, timeout=15)
+        else:
+            launch(command, env)
         acknowledged = exchange.result(timeout=8)
 
     metrics = json.loads((output / 'metrics.json').read_text(encoding='utf-8'))
