@@ -22,8 +22,24 @@ else:
 TEST = "top.qyvega.hu.NativeResizeAndroidTest"
 
 
+class WindowPeer(resize.ResizePeer):
+    def virtual_request(self, message):
+        width, height = resize.request_size(message)
+        hp.check("viewportWidth" not in self.stats, "duplicate-initial-display")
+        self.stats.update(viewportWidth=width, viewportHeight=height)
+
+    def sample(self):
+        return dict(resize.result(self.stats), viewportWidth=self.stats.get("viewportWidth", 0),
+                    viewportHeight=self.stats.get("viewportHeight", 0))
+
+
 def failures(row):
     issues = resize.failures(row)
+    size = row.get("viewportWidth"), row.get("viewportHeight")
+    if (not all(type(n) is int and 0 < n <= 7680 for n in size)
+            or size[0] * size[1] > 3840 * 2160
+            or all(abs(a - b) < 24 for a, b in zip(size, resize.TARGET))):
+        issues.append("initial-display")
     if row.get("requireDrag") is not True or row.get("requireClick") is not True:
         issues.append("scenario")
     if row.get("centerClick") is not True:
@@ -80,8 +96,8 @@ def fixture(device, report=None):
                     link = hp.Link(proxy)
                     try:
                         with take(screen) as client:
-                            peer = resize.ResizePeer(client, key, lambda: None, link, media,
-                                                     require_drag=True, require_click=True)
+                            peer = WindowPeer(client, key, lambda: None, link, media,
+                                              require_drag=True, require_click=True)
                             peer.run()
                     finally:
                         link.close()
@@ -104,7 +120,7 @@ def fixture(device, report=None):
             worker.join(6)
             if worker.is_alive() or active or select.select([screen, tunnel], [], [], 0)[0]:
                 errors.append("unexpected-connection")
-            row = resize.result(peer.stats) if peer else {}
+            row = peer.sample() if peer else {}
             errors.extend(failures(row))
             if report:
                 data = dict(complete=complete, emulator=True, passed=complete and not errors,

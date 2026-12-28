@@ -85,7 +85,10 @@ class ResizeFixtureTest(unittest.TestCase):
     def test_pending_keyboard_unchanged_answer_and_retry(self):
         row = self.proceed(self.first())
         self.assertEqual(resize.failures(row), [])
+        self.assertIn("initial-display", native_resize.failures(row))
+        row.update(viewportWidth=2160, viewportHeight=1440)
         self.assertEqual(native_resize.failures(row), [])
+        self.assertIn("initial-display", native_resize.failures(dict(row, viewportWidth=1302, viewportHeight=720)))
         self.assertIn("coordinates", native_resize.failures(dict(row, centerClick=False)))
         self.assertIn("scenario", native_resize.failures(dict(row, requireClick=False)))
         self.assertTrue(row["centerClick"])
@@ -123,6 +126,14 @@ class ResizeFixtureTest(unittest.TestCase):
         self.first()
         with self.assertRaises(resize.hp.ProtocolError):
             peer.dispatch(b"\x1c")
+
+    def test_android_keeps_only_the_initial_virtual_request_dimensions(self):
+        peer = native_resize.WindowPeer(None, None, lambda: None, None, {resize.INITIAL: [1], resize.TARGET: [2]})
+        peer.virtual_request(request((2160, 1440)))
+        row = peer.sample()
+        self.assertEqual((row["viewportWidth"], row["viewportHeight"]), (2160, 1440))
+        with self.assertRaises(resize.hp.ProtocolError):
+            peer.virtual_request(request((2160, 1440)))
 
     def test_saved_original_introduction_before_extracting_display_info(self):
         # Same dimensions and ports as a byte comparison with fcec700.
