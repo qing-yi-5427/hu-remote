@@ -117,7 +117,7 @@ internal class InputPipe(
         }
     }
 
-    fun release() {
+    fun release(@Suppress("UNUSED_PARAMETER") deactivate: Boolean = false) {
         chord.clear()
         pending = null
         generation++

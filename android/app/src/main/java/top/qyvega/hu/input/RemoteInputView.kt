@@ -22,15 +22,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
-import android.webkit.WebView
 
 /** Connected, controllable viewer only. All public input methods run on the Android UI thread. */
-open class RemoteWebView(context: Context) : WebView(context) {
-    private val pipe = InputPipe { script, done ->
-        if (gestureTest) done?.invoke()
-        else if (done == null) evaluateJavascript(script, null)
-        else evaluateJavascript(script) { done() }
-    }
+open class RemoteInputView(context: Context) : PlatformInputView(context) {
+    internal val pipe = createInputPipe { gestureTest }
     private val keyboard = MacKeyboard(pipe::keys, KeyCharacterMap::getDeadChar)
     private val localKeys = LocalKeys()
     private val pointer = RemotePointer(this, pipe)
@@ -180,7 +175,7 @@ open class RemoteWebView(context: Context) : WebView(context) {
         override fun onInputDeviceRemoved(deviceId: Int) {
             if (active) {
                 resetDevices()
-                if (keyboardRequested) ime?.restartInput(this@RemoteWebView)
+                if (keyboardRequested) ime?.restartInput(this@RemoteInputView)
             }
             else if (gestureTest) pointer.cancel()
             refreshCapture()
@@ -250,7 +245,7 @@ open class RemoteWebView(context: Context) : WebView(context) {
         captureExitKey = -1
         pointer.cancel()
         keyboard.release()
-        pipe.release()
+        pipe.release(deactivate = !active)
         onInputReset()
     }
 

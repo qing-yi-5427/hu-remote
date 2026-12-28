@@ -11,7 +11,7 @@ import android.view.*
 import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
-import top.qyvega.hu.input.RemoteWebView
+import top.qyvega.hu.input.RemoteInputView
 import java.util.UUID
 
 internal class RemoteSession(
@@ -25,7 +25,7 @@ internal class RemoteSession(
     private var ssh: Tunnel?=null
     private var viewer: Viewer?=null
     private val handler=Handler(Looper.getMainLooper())
-    val web: RemoteWebView? get()=viewer?.web
+    val web: RemoteInputView? get()=viewer?.web
     var exchange=Exchange(a,this)
         private set
     var route=profile
@@ -141,7 +141,7 @@ internal class RemoteSession(
                     relay=connection
                     ssh=tunnel
                     runCatching {
-                        viewer=Viewer(a,this,screen,connection.baseUrl,testPage)
+                        viewer=Viewer(a,this,screen,connection,testPage)
                         web?.apply {
                             onInputReset={ clearModifiers() }
                             onToolbarConsumed={ clearModifiers() }
@@ -156,7 +156,7 @@ internal class RemoteSession(
                         if (testPage!=null) handler.removeCallbacks(timeout)
                     }.onFailure {
                         if (BuildConfig.DEBUG) android.util.Log.w("HuViewer","Viewer creation "+it.javaClass.simpleName)
-                        fail(t("请更新 Android 系统 WebView"))
+                        fail(t(viewerCreationError))
                     }
                 }
             } catch (e: Throwable) {
@@ -183,6 +183,13 @@ internal class RemoteSession(
                 }
             }
         }
+    }
+
+    /** Only the currently attached session may obtain a transient credential.
+     * Explicitly clear the UTF-8 staging buffer after native consumption. */
+    internal fun accountPassword(owner: Viewer): ByteArray {
+        check(!ended && viewer === owner && a.session === this)
+        return if (profile.auth == "account") login.password.toByteArray() else ByteArray(0)
     }
 
     fun command(name: String, data: JSONObject = JSONObject()) { viewer?.command(name,data) }
@@ -222,6 +229,7 @@ internal class RemoteSession(
         when (kind) {
             "loaded" -> label.text=t("正在连接")
             "status" -> when(data.optString("event")) {
+                "authenticating" -> label.text=t("正在验证账户")
                 "signin" -> if (profile.auth=="account" && !authFailed) {
                     label.text=t("正在验证账户")
                     command("login",JSONObject().put("user",profile.user).put("password",login.password))

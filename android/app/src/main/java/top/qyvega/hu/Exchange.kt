@@ -7,7 +7,6 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.*
-import android.webkit.WebResourceResponse
 import android.widget.*
 import androidx.core.content.FileProvider
 import org.json.JSONArray
@@ -246,14 +245,11 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         }
     }
 
-    fun openInbox(token: String): WebResourceResponse? {
+    fun openInbox(token: String): InputStream? {
         val (uri,limit) = incoming.remove(token) ?: return null
         if (!active) return null
         val input = resolver.openInputStream(uri) ?: return null
-        return WebResourceResponse("application/octet-stream",null,Limited(input,limit)).apply {
-            responseHeaders=mapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
-                "Content-Disposition" to "attachment")
-        }
+        return Limited(input,limit)
     }
 
     fun files() {
@@ -410,6 +406,16 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
             a.runOnUiThread {
                 if (active) s.command("ack",JSONObject().put("id",id).put("ok",ok))
             }
+        }
+    }
+
+    /** Write directly from native storage on the serialized content worker.
+     * The same destination checks, final byte count and publication apply. */
+    fun writeNative(id: Int, size: Int, write: (OutputStream) -> Boolean) {
+        if (!trusted()) return
+        ack(id) {
+            require(size == remaining && write(checkNotNull(output)))
+            remaining = 0
         }
     }
 

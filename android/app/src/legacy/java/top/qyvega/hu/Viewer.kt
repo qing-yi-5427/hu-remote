@@ -15,10 +15,16 @@ import top.qyvega.hu.media.AndroidMedia
 import java.io.ByteArrayInputStream
 import java.io.Closeable
 
+internal const val viewerCreationError = "请更新 Android 系统 WebView"
+internal fun viewerDiagnostics(out: JSONObject) {
+    out.put("webview", WebView.getCurrentWebViewPackage()?.versionName)
+}
+
 internal class Viewer(
     private val a: MainActivity, private val s: RemoteSession, parent: FrameLayout,
-    private val base: String, testPage: String?
+    connection: Relay, testPage: String?
 ) : Closeable {
+    private val base = connection.baseUrl
     val web = RemoteWebView(a)
     private val origin = base.substring(0,base.indexOf('/',8))
     private val media: AndroidMedia
@@ -156,7 +162,12 @@ internal class Viewer(
             return null
         if (req.method!="GET" || !path.matches(Regex("[A-Za-z0-9_./-]+")) || ".." in path) return denied()
         if (path.startsWith("inbox/") && !req.isForMainFrame)
-            return s.exchange.openInbox(path.removePrefix("inbox/")) ?: denied()
+            return s.exchange.openInbox(path.removePrefix("inbox/"))?.let { stream ->
+                WebResourceResponse("application/octet-stream",null,stream).apply {
+                    responseHeaders=mapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
+                        "Content-Disposition" to "attachment")
+                }
+            } ?: denied()
         val type=when(path.substringAfterLast('.')) {
             "js","mjs" -> "text/javascript"
             "css" -> "text/css"

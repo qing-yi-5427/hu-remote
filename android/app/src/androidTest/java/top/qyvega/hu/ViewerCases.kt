@@ -18,12 +18,17 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /** Explicit loopback arguments only, neither discovery nor a real Mac is involved. */
-class ViewerAndroidTest {
-    private val app = InstrumentationRegistry.getInstrumentation().targetContext
-    private val args = InstrumentationRegistry.getArguments()
-    private val host = Profile(host="127.0.0.1",port=15900,user="fixture",mode="share",label="Hu Loopback")
+abstract class ViewerCases {
+    protected abstract fun standardProfile(variant: String)
+    protected abstract fun pointerTest(web: top.qyvega.hu.input.RemoteInputView)
+    protected abstract fun checkRemoteMode(web: top.qyvega.hu.input.RemoteInputView, reply: (String) -> Unit)
+    protected open fun desktop(scenario: ActivityScenario<MainActivity>) = scenario.capture("loopback")
 
-    private fun waitUntil(ms:Long=15000,condition:()->Boolean) {
+    protected val app = InstrumentationRegistry.getInstrumentation().targetContext
+    protected val args = InstrumentationRegistry.getArguments()
+    protected val host = Profile(host="127.0.0.1",port=15900,user="fixture",mode="share",label="Hu Loopback")
+
+    protected fun waitUntil(ms:Long=15000,condition:()->Boolean) {
         val deadline = SystemClock.elapsedRealtime()+ms
         do {
             if (condition()) return
@@ -32,7 +37,7 @@ class ViewerAndroidTest {
         fail("Timed out after $ms ms")
     }
 
-    private fun ActivityScenario<MainActivity>.capture(name: String): Bitmap {
+    protected fun ActivityScenario<MainActivity>.capture(name: String): Bitmap {
         val done=CountDownLatch(1)
         lateinit var image: Bitmap
         var status=-1
@@ -167,80 +172,6 @@ class ViewerAndroidTest {
         }
     }
 
-    // Only for the local motion fixture. No clipboard or synthetic input.
-    private fun standardProfile(variant: String) {
-        assertTrue(BuildConfig.DEBUG && isTestEmulator())
-        require(variant == "A" || variant == "B")
-        val seconds = (args.getString("huStandardSeconds") ?: "120").toInt()
-        require(seconds in 10..120)
-        val file = app.filesDir.resolve("standard-profile.json")
-        if (file.exists()) check(file.delete())
-        val prefs = Preferences(app)
-        val sync = prefs.flag("sync", true)
-        val nativeRaw = prefs.flag("nativeRaw", true)
-        Relay.forget(app, host.host, host.port)
-        try {
-            prefs.set("sync", false)
-            prefs.set("nativeRaw", false)
-            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-                fun evaluate(script: String): String {
-                    val done = CountDownLatch(1)
-                    var result = ""
-                    scenario.onActivity {
-                        check(it.session?.ready == true && it.hasWindowFocus())
-                        it.session!!.web!!.evaluateJavascript(script) { value ->
-                            result = value
-                            done.countDown()
-                        }
-                    }
-                    check(done.await(5, TimeUnit.SECONDS))
-                    return result
-                }
-                scenario.onActivity { it.open(host, Login("fixture-pass")) }
-                waitUntil {
-                    var ready = false
-                    scenario.onActivity { ready = it.session?.ready == true && it.hasWindowFocus() }
-                    ready
-                }
-                evaluate("""
-                    void Promise.all(['noVNC/app/ui.js', 'standard-profile.js'].map(path =>
-                        import(new URL(path, location.href).href)))
-                        .then(([ui,p]) => {
-                            window.huProfileFailed = -2;
-                            window.huProfile = p.profile(ui.default.rfb, '$variant');
-                            window.huProfileFailed = 0;
-                        })
-                        .catch(() => { window.huProfileFailed ||= -1; })
-                """.trimIndent())
-                waitUntil(5000) {
-                    val state = evaluate("window.huProfileFailed || (window.huProfile ? 1 : 0)")
-                    check(state != "-1") { "WebView profile modules unavailable" }
-                    check(state != "-2") { "Expected encrypted standard WebView fixture" }
-                    state == "1"
-                }
-                SystemClock.sleep(5000)
-                if (args.getString("huStandardAuto") == "true") {
-                    // Let the independent host sampler start just before JS timing,
-                    // so sorting the JS histograms stays outside its SF window.
-                    file.writeText(JSONObject().put("armed", variant).toString())
-                    SystemClock.sleep(1200)
-                }
-                assertEquals("true", evaluate("window.huProfile.start()"))
-                SystemClock.sleep(seconds * 1000L)
-                val report = JSONObject(evaluate("window.huProfile.stop()"))
-                assertEquals(variant, report.getString("variant"))
-                assertFalse(report.getBoolean("overflow"))
-                assertTrue(report.getInt("frames") > 1)
-                assertTrue(if (variant == "A") report.getInt("direct") == 0 else report.getInt("direct") > 0)
-                file.writeText(report.toString())
-                scenario.onActivity { it.session!!.end() }
-            }
-        } finally {
-            prefs.set("sync", sync)
-            prefs.set("nativeRaw", nativeRaw)
-        }
-    }
-
     @Test fun encryptedDesktop() {
         assumeTrue(args.getString("huMacFixture")=="true")
         args.getString("huStandardProfile")?.let {
@@ -262,7 +193,7 @@ class ViewerAndroidTest {
                 ready
             }
             SystemClock.sleep(1100)
-            val bmp=scenario.capture("loopback")
+            val bmp=desktop(scenario)
             val expected=listOf(Color.rgb(239,76,89),Color.rgb(40,184,134),Color.rgb(64,130,234),Color.rgb(249,192,63))
             for ((i,rgb) in expected.withIndex()) {
                 val sample=bmp.getPixel(bmp.width*(if(i%2==0) 3 else 5)/8,bmp.height*(if(i<2) 3 else 5)/8)
@@ -275,7 +206,7 @@ class ViewerAndroidTest {
                 assertTrue(web.remoteInput)
                 assertTrue(web.shortcut("Cmd+Tab"))
                 web.typeText("互🎹")
-                web.evaluateJavascript("window.huInput('move',0.3,0.2,false);window.huInput('button',4);window.huInput('button',0);window.huInput('wheel',1,2)",null)
+                pointerTest(web)
             }
             SystemClock.sleep(350)
             if (testClipboard) {
@@ -309,9 +240,7 @@ class ViewerAndroidTest {
                     val session=a.session!!
                     assertEquals(expected,session.observing)
                     assertEquals(!expected,session.web!!.remoteInput)
-                    session.web!!.evaluateJavascript(
-                        "document.getElementById('noVNC_setting_view_only').checked"
-                    ) { result=it; latch.countDown() }
+                    checkRemoteMode(session.web!!) { result=it; latch.countDown() }
                 }
                 assertTrue(latch.await(5,TimeUnit.SECONDS))
                 assertEquals(expected.toString(),result)
@@ -349,31 +278,6 @@ class ViewerAndroidTest {
                 }
             }
             scenario.onActivity { it.prefs.set("sync",true) }
-        }
-    }
-
-    @Test fun mediaThroughProductionWebView() {
-        assumeTrue(args.getString("huMedia")=="true")
-        val report=app.filesDir.resolve("benchmark.json")
-        report.delete()
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            val query=android.net.Uri.Builder().path("media-test.html")
-            if (args.getString("huWeb")=="true") query.appendQueryParameter("mode","web")
-            args.getString("huSize")?.let { query.appendQueryParameter("size",it) }
-            scenario.onActivity { it.open(host,Login(),query.build().toString()) }
-            waitUntil(65000) { report.isFile && report.length()>10 }
-            val json=JSONObject(report.readText())
-            assertFalse(json.has("error"))
-            val trials=json.getJSONArray("video")
-            assertEquals(3,trials.length())
-            for (i in 0 until trials.length()) {
-                val trial=trials.getJSONObject(i)
-                assertFalse(trial.optString("failure"),trial.has("failure"))
-                assertTrue(trial.getDouble("sampleMs")>=5000)
-                assertTrue(trial.getInt("commits")>0)
-            }
-            assertTrue(json.getJSONObject("audio").getInt("decoded")>0)
-            scenario.onActivity { it.session?.end() }
         }
     }
 

@@ -4,7 +4,8 @@
 param(
     [ValidateSet('arm64-v8a', 'armeabi-v7a', 'x86_64')]
     [string[]]$Abi = @('arm64-v8a', 'armeabi-v7a', 'x86_64'),
-    [switch]$Offline
+    [switch]$Offline,
+    [switch]$Native
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,7 +22,8 @@ if (-not $ndk) {
     $ndk = $installed.FullName
 }
 
-$out = Join-Path $PSScriptRoot 'app/build/generated/relayJni'
+$out = if ($Native) { Join-Path $PSScriptRoot 'app/build/native/generated/nativeJni' }
+       else { Join-Path $PSScriptRoot 'app/build/generated/relayJni' }
 $previousNdk = $env:ANDROID_NDK_HOME
 Push-Location (Join-Path $PSScriptRoot 'relay')
 try {
@@ -30,6 +32,7 @@ try {
     $arguments = @('-P', '30', '-o', $out)
     foreach ($arch in $Abi) { $arguments += @('-t', $arch) }
     $arguments += @('build', '--release', '--locked')
+    if ($Native) { $arguments += '--no-default-features' }
     if ($Offline) { $arguments += '--offline' }
     & python -B (Join-Path $PSScriptRoot '../tools/native_build.py') @arguments
     if ($LASTEXITCODE -ne 0) { throw 'Could not build Android relay.' }

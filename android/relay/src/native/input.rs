@@ -1,0 +1,295 @@
+//! Typed, ordered input. No text command parser on the pointer or keyboard
+//! path. The shared writer coalesces motion and retains every button edge.
+use super::*;
+use jni::{
+    objects::JIntArray,
+    sys::{jdouble, jfloat},
+};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+fn apply(id: jlong, epoch: jint, work: impl FnOnce(&Connection) -> bool) -> jboolean {
+    catch_unwind(AssertUnwindSafe(|| {
+        connection(id, epoch).is_some_and(|c| work(&c))
+    }))
+    .unwrap_or(false)
+    .into()
+}
+
+fn point(x: jint, y: jint) -> Option<(u16, u16)> {
+    Some((x.try_into().ok()?, y.try_into().ok()?))
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_pointer(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    x: jint,
+    y: jint,
+    mask: jint,
+) -> jboolean {
+    apply(id, epoch, |c| {
+        let Some((x, y)) = point(x, y) else {
+            return false;
+        };
+        c.writable() && (0..=7).contains(&mask) && c.control.pointer(x, y, mask as u8).is_ok()
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_scroll(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    x: jint,
+    y: jint,
+    dx: jfloat,
+    dy: jfloat,
+) -> jboolean {
+    apply(id, epoch, |c| {
+        let Some((x, y)) = point(x, y) else {
+            return false;
+        };
+        c.writable() && c.control.scroll_pixels(x, y, dx, dy).is_ok()
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_magnify(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    x: jint,
+    y: jint,
+    phase: jint,
+    ratio: jdouble,
+) -> jboolean {
+    apply(id, epoch, |c| {
+        let Some((x, y)) = point(x, y) else {
+            return false;
+        };
+        let Ok(phase) = phase.try_into() else {
+            return false;
+        };
+        c.writable() && c.control.magnify(x, y, phase, ratio).is_ok()
+    })
+}
+
+fn valid_keys(edges: &[jint]) -> bool {
+    !edges.is_empty()
+        && edges.len() <= 1024
+        && edges
+            .iter()
+            .all(|k| (1..=0x0110_ffff).contains(&k.unsigned_abs()))
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_keys(
+    env: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    array: JIntArray,
+) -> jboolean {
+    apply(id, epoch, |c| {
+        if !c.writable() {
+            return false;
+        }
+        let Ok(len @ 1..=1024) = env.get_array_length(&array) else {
+            return false;
+        };
+        let mut buf = Zeroizing::new([0i32; 1024]);
+        let edges = &mut buf[..len as usize];
+        if env.get_int_array_region(&array, 0, edges).is_err() || !valid_keys(edges) {
+            return false;
+        }
+        for &key in edges.iter() {
+            if c.control.key(key.unsigned_abs(), key > 0).is_err() {
+                // A lost release is unsafe. The protocol writer closes on
+                // queue overflow; enforce this even on other write failures.
+                c.control.disconnect();
+                return false;
+            }
+        }
+        true
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_clipboard(
+    mut env: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    value: JString,
+    automatic: jboolean,
+) -> jboolean {
+    apply(id, epoch, |c| {
+        if !c.writable() {
+            return false;
+        }
+        let Ok(value) = read(&mut env, &value) else {
+            return false;
+        };
+        let text = Zeroizing::new(value);
+        if text.encode_utf16().count() > 262_144 || text.contains('\0') {
+            return false;
+        }
+        if automatic != 0 {
+            c.control.sync_clipboard_text(&text).is_ok()
+        } else {
+            c.control.clipboard(&text).is_ok()
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_observe(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    enabled: jboolean,
+) -> jboolean {
+    apply(id, epoch, |c| {
+        let on = enabled != 0;
+        if c.read_only || c.control.set_view_only(on).is_err() {
+            return false;
+        }
+        c.observing.store(on, Ordering::Release);
+        true
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_selectDisplay(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    display: jlong,
+) -> jboolean {
+    apply(id, epoch, |c| {
+        if !(-1..=i64::from(u32::MAX)).contains(&display) {
+            return false;
+        }
+        c.control
+            .select_display(u32::try_from(display).ok())
+            .is_ok()
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_refresh(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+) -> jboolean {
+    apply(id, epoch, |c| c.control.refresh().is_ok())
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_requestText(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+) -> jboolean {
+    apply(id, epoch, |c| {
+        c.writable() && c.control.request_clipboard().is_ok()
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_sync(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    enabled: jboolean,
+) -> jboolean {
+    apply(id, epoch, |c| {
+        (enabled == 0 || c.writable())
+            && c.control.set_clipboard_notifications(enabled != 0).is_ok()
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_updates(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+) -> jlong {
+    catch_unwind(|| {
+        connection(id, epoch).map_or(-1, |c| c.control.stats().decoded_updates as jlong)
+    })
+    .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_displaySize(
+    env: JNIEnv,
+    _: JObject,
+    preset: JString,
+    width: jint,
+    height: jint,
+    density: jdouble,
+    screen_width: jint,
+    screen_height: jint,
+) -> jlong {
+    use ard_core::hp_control::{Viewport, parse_display_request};
+    jni_result(env, "Invalid display size", |env| {
+        if width < 1 || height < 1 || !density.is_finite() || density <= 0.0 {
+            return Err(());
+        }
+        let resolution = read(env, &preset)?;
+        let view = Viewport {
+            width: f64::from(width) / density,
+            height: f64::from(height) / density,
+            dpr: density,
+            screen_width: f64::from(screen_width) / density,
+            screen_height: f64::from(screen_height) / density,
+            physical: resolution == "window",
+        };
+        let request = parse_display_request(&resolution, Some(view)).ok_or(())?;
+        let mode = request.mode().map_err(|_| ())?;
+        Ok(
+            (i64::from(mode.width) << 24)
+                | (i64::from(mode.height) << 8)
+                | i64::from(request.scale),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_writable(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+) -> jboolean {
+    apply(id, epoch, Connection::writable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_ranges_before_any_writes() {
+        assert_eq!(point(-1, 0), None);
+        assert_eq!(point(0, 65536), None);
+        assert_eq!(point(65535, 0), Some((65535, 0)));
+        assert!(valid_keys(&[0xffeb, 99, -99, -0xffeb]));
+        assert!(valid_keys(&[0x0110_ffff, -0x0110_ffff]));
+        assert!(!valid_keys(&[]));
+        assert!(!valid_keys(&[0xffeb, 0, -0xffeb]));
+        assert!(!valid_keys(&[i32::MIN]));
+        assert!(!valid_keys(&[42; 1025]));
+    }
+}

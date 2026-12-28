@@ -1,0 +1,35 @@
+package top.qyvega.hu
+
+/** One listener per connection epoch. Frame pixels stay in the native mailbox. */
+internal interface NativeEvents {
+    fun frame()
+    fun event(kind: Int, number: Long, text: String?, bytes: ByteArray?)
+}
+
+/** Typed entry points. The long is a process-local token rather than a pointer.
+ * Calls from late UI, decoder and GL callbacks must also match the epoch. */
+internal object SessionNative {
+    init { System.loadLibrary("hurelay") }
+
+    external fun run(handle: Long, epoch: Int, settings: String, secret: ByteArray, events: NativeEvents): Int
+    external fun displaySize(resolution: String, width: Int, height: Int, density: Double,
+                             screenWidth: Int, screenHeight: Int): Long
+    external fun refresh(handle: Long, epoch: Int): Boolean
+    external fun observe(handle: Long, epoch: Int, on: Boolean): Boolean
+    external fun selectDisplay(handle: Long, epoch: Int, id: Long): Boolean
+    external fun updates(handle: Long, epoch: Int): Long
+    external fun upload(handle: Long, epoch: Int, textures: IntArray, limit: Int, stride: Boolean, previous: Long): Long
+    external fun writable(handle: Long, epoch: Int): Boolean
+    external fun keys(handle: Long, epoch: Int, edges: IntArray): Boolean
+    external fun pointer(handle: Long, epoch: Int, x: Int, y: Int, buttons: Int): Boolean
+    external fun scroll(handle: Long, epoch: Int, x: Int, y: Int, dx: Float, dy: Float): Boolean
+    external fun magnify(handle: Long, epoch: Int, x: Int, y: Int, phase: Int, ratio: Double): Boolean
+    external fun sync(handle: Long, epoch: Int, enabled: Boolean): Boolean
+    external fun requestText(handle: Long, epoch: Int): Boolean
+    external fun source(handle: Long, epoch: Int, image: Boolean, ticket: Long, name: String,
+                        folder: String, expected: Long, input: java.io.InputStream): Boolean
+    external fun invalidate(handle: Long, epoch: Int, image: Boolean): Long
+    external fun destination(handle: Long, epoch: Int, token: Int, output: java.io.OutputStream?): Boolean
+    external fun download(handle: Long, epoch: Int, path: String): Boolean
+    external fun clipboard(handle: Long, epoch: Int, text: String, automatic: Boolean): Boolean
+}

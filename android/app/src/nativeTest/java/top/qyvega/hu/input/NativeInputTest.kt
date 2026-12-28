@@ -1,0 +1,94 @@
+package top.qyvega.hu.input
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class NativeInputTest {
+    private class Recorder : InputTarget {
+        val edges = mutableListOf<Int>()
+        val clicks = mutableListOf<Int>()
+        val copies = mutableListOf<Long>()
+        val gestures = mutableListOf<Triple<Int, Int, Int>>()
+        var resume: ((Boolean) -> Unit)? = null
+        override fun keys(edges: IntArray): Boolean { this.edges.addAll(edges.toList()); return true }
+        override fun pointer(x: Int, y: Int, buttons: Int) { clicks.add(buttons) }
+        override fun scroll(x: Int, y: Int, dx: Float, dy: Float) = Unit
+        override fun magnify(x: Int, y: Int, phase: Int, ratio: Double) { gestures.add(Triple(x,y,phase)) }
+        override fun copy(id: Long, accepted: Boolean) { copies.add(if (accepted) id else -id) }
+        override fun beforePaste(resume: (Boolean) -> Unit) { this.resume = resume }
+        override fun checkKeyboard() = Unit
+        override fun cancelKeyboardCheck() = Unit
+        override fun cursorMoved() = Unit
+    }
+
+    private val command = 0xffeb
+    private val sink = Recorder()
+    private val pipe = InputPipe({ false }).apply {
+        geometry.viewport(2160,1440,1.5f)
+        geometry.raster(3840,2160)
+        target = sink
+        onCopy = { 33L }
+        begin()
+    }
+
+    @Test fun deferredImagePasteOrdersSubsequentEdges() {
+        val chord = listOf(command,118,-118,99,-99,-command)
+        pipe.keys(chord)
+        pipe.button(1)
+        pipe.button(0)
+        assertEquals(listOf(command),sink.edges)
+        assertTrue(sink.clicks.isEmpty())
+        checkNotNull(sink.resume)(true)
+        assertEquals(chord,sink.edges)
+        assertEquals(listOf(33L),sink.copies)
+        assertEquals(listOf(1,0),sink.clicks)
+    }
+
+    @Test fun focusLossCancelsOldPastesAndReleasesKeys() {
+        pipe.keys(listOf(command,118,-118,99,-99,-command))
+        pipe.release(deactivate = true)
+        pipe.keys(listOf(44,-44))
+        pipe.begin()
+        checkNotNull(sink.resume)(true)
+        assertEquals(listOf(command,-command),sink.edges)
+        assertEquals(listOf(-33L),sink.copies)
+    }
+
+    @Test fun letterboxingClampingAndImePan() {
+        val geometry = pipe.geometry
+        pipe.move(.5f,0f,false)
+        pipe.button(1)
+        assertTrue(sink.clicks.all { it == 0 })
+        pipe.move(1f,.92f,false)
+        assertEquals(3839,geometry.remoteX)
+        val y = geometry.remoteY
+        pipe.inset(.42f)
+        assertEquals(y,geometry.remoteY)
+        assertTrue(geometry.localY < 1440 * .58f)
+        pipe.inset(0f)
+        pipe.move(.5f,.5f,false)
+        pipe.zoomAtPointer(2f)
+        assertEquals(1080f,geometry.localX,.001f)
+        assertEquals(720f,geometry.localY,.001f)
+        assertEquals(1920,geometry.remoteX)
+        assertEquals(1080,geometry.remoteY)
+    }
+
+    @Test fun anchoredGesturesEndOnceOnRotation() {
+        pipe.magnify(MagnifyPhase.BEGIN,1.12f)
+        pipe.move(.05f,.05f,true)
+        pipe.magnify(MagnifyPhase.CHANGE,1.02f)
+        pipe.resized()
+        pipe.magnify(MagnifyPhase.END,1f)
+        assertEquals(listOf(1,2,8),sink.gestures.map { it.third })
+        assertTrue(sink.gestures.all { it.first == 1920 && it.second == 1080 })
+    }
+
+    @Test fun overflowReleasesKeysAndDropsOldActions() {
+        pipe.keys(listOf(command,118))
+        val paste = checkNotNull(sink.resume)
+        repeat(5) { pipe.keys(List(1024) { if (it % 2 == 0) 65 else -65 }) }
+        paste(true)
+        assertEquals(listOf(command,-command),sink.edges)
+    }
+}

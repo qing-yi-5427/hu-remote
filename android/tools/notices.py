@@ -70,12 +70,24 @@ def clean(text):
     return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").split("\n")).strip("\n")
 
 
-def viewer_pages():
+# The native implementation retains credits for the protocol ports. The
+# browser, JavaScript libraries, fonts, artwork and FFmpeg are not packaged.
+NATIVE_GROUPS = {
+    "ARD · Mirra · protocol sources": VIEWER_GROUPS["noVNC-ARD · Mirra"],
+    "Independent JPEG Group": VIEWER_GROUPS["Independent JPEG Group"],
+    "OpenScreens · rootshell-vnc": {
+        key: VIEWER_GROUPS["noVNC DES · pako · OpenScreens · rootshell-vnc"][key]
+        for key in ("OpenScreens", "rootshell-vnc")
+    },
+}
+
+
+def viewer_pages(groups=VIEWER_GROUPS):
     records = {e["name"]: e for e in json.loads(read(LICENSES / "catalog.json"))}
     for name, path in (("noVNC", "noVNC/package.json"), ("noVNC-ARD", "package.json")):
         if records[name]["version"].split()[0] != json.loads(read(VIEWER / path))["version"]:
             raise ValueError(f"Stale shared credits for {name}")
-    for title, components in VIEWER_GROUPS.items():
+    for title, components in groups.items():
         descriptions, texts = [], {}
         for name, asset in components.items():
             if not (VIEWER / asset).is_file():
@@ -86,7 +98,9 @@ def viewer_pages():
             note = record["notice"].split("Use the source archive distributed")[0]
             note = note.split("Matching FFmpeg and libav.js source archives")[0].strip()
             if name in ("Mirra H.264 RTP adaptation", "noVNC-ARD"):
-                note += f"\nHu source and patches · {PROJECT}\nvendor/viewer/ · android/viewer/"
+                directories = ("crates/ard-core/ · android/relay/ · android/app/src/native/"
+                               if groups is NATIVE_GROUPS else "vendor/viewer/ · android/viewer/")
+                note += f"\nHu source and patches · {PROJECT}\n{directories}"
             if name in ("libav.js", "FFmpeg AAC / AAC-ELD decoder"):
                 note += (f"\nHu source · {PROJECT}\nvendor/viewer/ard/hp/vendor/libav/sources/\n"
                          "vendor/viewer/tools/build-libav.sh")
@@ -96,12 +110,13 @@ def viewer_pages():
         yield page(title, *descriptions, *texts)
 
 
-def runtime_crates():
+def runtime_crates(native=False):
     packages = {}
     for target in TARGETS.values():
         def cargo(command, *args):
             return subprocess.check_output(
-                ["cargo", command, "--locked", "--offline", *args], cwd=ANDROID / "relay")
+                ["cargo", command, "--locked", "--offline",
+                 *(["--no-default-features"] if native else []), *args], cwd=ANDROID / "relay")
 
         # metadata includes build- and dev-only edges. Use the actual target
         # library graph to exclude tests, proc macros and host tools.
@@ -205,12 +220,13 @@ def bouncy_castle(jar):
     return text
 
 
-def java_pages(apache):
-    if not MAVEN.is_file():
+def java_pages(apache, native=False):
+    maven = (APP / "build/native/generated/notices/maven.tsv") if native else MAVEN
+    if not maven.is_file():
         raise ValueError("Run Gradle :app:noticeInputs first.")
     apache_ids, ssh, crypto = [], [], []
     resolved = set()
-    for row in sorted(read(MAVEN).splitlines()):
+    for row in sorted(read(maven).splitlines()):
         group, name, version, file = row.split("\t")
         jar = Path(file)
         key = f"{group}:{name}:{version}"
@@ -234,6 +250,11 @@ def java_pages(apache):
         else:
             raise ValueError(f"Review new runtime dependency {key}")
     declared = set(re.findall(r"^\s*implementation\s+['\"]([^'\"]+)['\"]", read(APP / "build.gradle"), re.M))
+    webkit = {key for key in resolved if key.startswith("androidx.webkit:")}
+    if native:
+        declared = {key for key in declared if not key.startswith("androidx.webkit:")}
+    if native == bool(webkit):
+        raise ValueError("Unexpected WebKit classpath. Check the selected engine.")
     if not declared or not declared <= resolved:
         raise ValueError("Release classpath is stale. Run Gradle :app:noticeInputs.")
     pages = []
@@ -248,14 +269,15 @@ def java_pages(apache):
     return pages, len(resolved)
 
 
-def build():
+def build(native=False):
     name = ET.parse(APP / "src/main/res/values/styles.xml").findtext(".//string[@name='app_name']")
     if not name:
         raise ValueError("Missing Android application name")
-    crates = runtime_crates()
+    crates = runtime_crates(native)
     rust, apache = rust_pages(crates)
-    android, count = java_pages(apache)
-    chapters = [*android, *viewer_pages(), *rust]
+    android, count = java_pages(apache, native)
+    groups = NATIVE_GROUPS if native else VIEWER_GROUPS
+    chapters = [*android, *viewer_pages(groups), *rust]
     titles = "\n".join(chapter.split("\n", 1)[0] for chapter in chapters)
     first = page(f"{name} · Android", "开源许可 · Open source notices", PROJECT, titles)
     pages = [clean(chapter) for chapter in [first, *chapters]]
@@ -265,13 +287,22 @@ def build():
     if "Windows release" in data or "ThirdParty.zip" in data:
         raise ValueError("Unexpected desktop release instructions")
     print(f"{count} Gradle artifacts, {len(crates)} Rust crates, "
-          f"{sum(map(len, VIEWER_GROUPS.values()))} viewer credits, {len(pages)} sections.")
+          f"{sum(map(len, groups.values()))} viewer credits, {len(pages)} sections.")
     return data
 
 
-def check_apk(apk, data):
+def check_apk(apk, data, native=False):
     with ZipFile(apk) as archive:
         expected = {"assets/" + asset for group in VIEWER_GROUPS.values() for asset in group.values()}
+        if native:
+            expected = {"assets/strings.tsv", "assets/notices.txt"}
+            extra = {item for item in archive.namelist() if item.startswith("assets/")} - expected
+            if extra:
+                raise ValueError(f"Unexpected native assets: {sorted(extra)}")
+            for abi in TARGETS:
+                so = archive.read(f"lib/{abi}/libhurelay.so")
+                if b"_SessionNative_run" not in so or any(route in so for route in (b"/media-stats", b"/route-info", b"/host-identity")):
+                    raise ValueError(f"Unexpected session backend: {abi}")
         expected.update("lib/" + abi + "/libhurelay.so" for abi in TARGETS)
         missing = expected.difference(archive.namelist())
         if missing:
@@ -284,16 +315,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Check the tracked text instead of updating")
     parser.add_argument("--apk", type=Path, help="Check the packaged universal Android APK")
+    parser.add_argument("--native", action="store_true", help="Use native runtime dependencies")
     args = parser.parse_args()
-    data = build()
+    out = APP / "src/native/assets/notices.txt" if args.native else OUT
+    data = build(args.native)
     if args.apk:
-        check_apk(args.apk, data)
+        check_apk(args.apk, data, args.native)
     if args.check or args.apk:
-        if not OUT.is_file() or read(OUT) != data:
+        if not out.is_file() or read(out) != data:
             parser.exit(1, "Android notices are stale. Regenerate with android/tools/notices.py.\n")
     else:
-        OUT.parent.mkdir(parents=True, exist_ok=True)
-        OUT.write_text(data, encoding="utf-8", newline="\n")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(data, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

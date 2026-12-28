@@ -96,6 +96,7 @@ impl SshFallback {
 #[derive(Clone, Copy)]
 pub(crate) struct Peer {
     pub remote: SocketAddr,
+    #[cfg(feature = "legacy")]
     pub local: SocketAddr,
     pub fallback: bool,
     pub ssh: bool,
@@ -215,6 +216,11 @@ impl TryFrom<Config> for Target {
 }
 
 impl Target {
+    #[cfg(not(feature = "legacy"))]
+    pub(crate) fn primary(&self) -> &(String, u16) {
+        &self.primary
+    }
+
     pub async fn connect(&self) -> io::Result<(TcpStream, Peer)> {
         self.ssh_fallback.begin()?;
         let mut tcp_failed = false;
@@ -234,6 +240,7 @@ impl Target {
         let _ = tcp.set_nodelay(true);
         let peer = Peer {
             remote: tcp.peer_addr()?,
+            #[cfg(feature = "legacy")]
             local: tcp.local_addr()?,
             fallback,
             ssh: self.identity.is_none(),

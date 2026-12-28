@@ -1,0 +1,473 @@
+//! Direct, cancellable Android sessions. No HTTP server, loopback port, or
+//! browser worker. Java receives opaque ids and monotonically increasing
+//! connection epochs; neither a stale callback nor a recycled address can
+//! redirect input to a subsequent desktop.
+
+mod exchange;
+mod input;
+#[cfg(any(test, target_os = "android"))]
+mod texture;
+
+use crate::{
+    jni_result, read,
+    route::{Config, Target},
+};
+use ard_core::{
+    AdvancedOptions, Authentication, ConnectCancellation, ConnectionOptions, DisplayMode, Error,
+    Event, FrameQuality, Session, SessionControl, StudioEvent, identity,
+};
+use jni::{
+    JNIEnv,
+    objects::{JByteArray, JObject, JString, JValue},
+    sys::{jboolean, jint, jlong},
+};
+use serde::Deserialize;
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+    },
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Options {
+    user: String,
+    auth: String,
+    mode: String,
+    reduced: bool,
+    read_only: bool,
+    observing: bool,
+    #[serde(default)]
+    virtual_size: Option<(u32, u32, u8)>,
+}
+
+struct Connection {
+    epoch: jint,
+    control: SessionControl,
+    read_only: bool,
+    observing: AtomicBool,
+    exchange: exchange::Transfers,
+}
+
+impl Connection {
+    fn writable(&self) -> bool {
+        !self.read_only && !self.observing.load(Ordering::Acquire)
+    }
+}
+
+struct Route {
+    target: Target,
+    cancel: ConnectCancellation,
+    live: Mutex<Option<Arc<Connection>>>,
+    running: AtomicBool,
+}
+
+static ROUTES: LazyLock<Mutex<HashMap<jlong, Arc<Route>>>> = LazyLock::new(Mutex::default);
+static NEXT: AtomicI64 = AtomicI64::new(1);
+
+fn register(config: Config) -> Result<jlong, ()> {
+    let target = Target::try_from(config).map_err(|_| ())?;
+    let id = NEXT
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| ())?;
+    ROUTES.lock().unwrap().insert(
+        id,
+        Arc::new(Route {
+            target,
+            cancel: ConnectCancellation::default(),
+            live: Mutex::default(),
+            running: AtomicBool::new(false),
+        }),
+    );
+    Ok(id)
+}
+
+fn route(id: jlong) -> Option<Arc<Route>> {
+    ROUTES.lock().unwrap().get(&id).cloned()
+}
+
+fn connection(id: jlong, epoch: jint) -> Option<Arc<Connection>> {
+    route(id)?
+        .live
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|c| c.epoch == epoch)
+        .cloned()
+}
+
+fn close(id: jlong) {
+    let dropped = ROUTES.lock().unwrap().remove(&id);
+    if let Some(route) = dropped {
+        route.cancel.cancel();
+        if let Some(conn) = route.live.lock().unwrap().take() {
+            conn.control.disconnect();
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_RelayNative_start(
+    env: JNIEnv,
+    _: JObject,
+    json: JString,
+) -> jlong {
+    jni_result(env, "Invalid connection settings", |env| {
+        register(serde_json::from_str(&read(env, &json)?).map_err(|_| ())?)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_RelayNative_close(env: JNIEnv, _: JObject, id: jlong) {
+    jni_result(env, "Unable to close session", |_| {
+        close(id);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_RelayNative_claimSshFallback(
+    env: JNIEnv,
+    _: JObject,
+    id: jlong,
+) -> jboolean {
+    jni_result(env, "Unable to check connection", |_| {
+        Ok(route(id)
+            .is_some_and(|r| r.target.ssh_fallback.claim())
+            .into())
+    })
+}
+
+impl Route {
+    fn connect(&self, options: &Options, password: String) -> Result<(Session, bool), Error> {
+        let auth = match options.auth.as_str() {
+            "account" => Authentication::MacAccount {
+                username: options.user.clone(),
+                password,
+            },
+            "control" | "observe" if options.mode == "share" && password.is_empty() => {
+                Authentication::Consent {
+                    name: options.user.clone(),
+                    observe: options.auth == "observe",
+                }
+            }
+            _ => return Err(Error::Input("Invalid authentication mode")),
+        };
+        let display = match options.mode.as_str() {
+            "share" => DisplayMode::Shared,
+            "virtual" => DisplayMode::Virtual,
+            _ => return Err(Error::Input("Invalid session mode")),
+        };
+        let (host, port) = self.target.primary();
+        let details = ConnectionOptions {
+            host: host.clone(),
+            port: *port,
+            auth,
+            identity: self.target.identity.clone(),
+        };
+        let reduced = Cell::new(options.reduced);
+        let session = ard_core::connect_advanced(
+            details,
+            &self.cancel,
+            display,
+            |_| {
+                if reduced.get() {
+                    FrameQuality::ReducedColor
+                } else {
+                    FrameQuality::FullColor
+                }
+            },
+            |_, _, deadline, cancel| {
+                // Keep exactly the same NSD, IPv6, fallback, ARD/SSH identity
+                // and peer-quality rules used by the Android comparison build.
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let result = rt.block_on(async {
+                    tokio::select! {
+                        tcp = self.target.connect() => tcp.map_err(Error::Address),
+                        _ = async { while !cancel.is_cancelled() { tokio::time::sleep(Duration::from_millis(50)).await; } } => Err(Error::Cancelled),
+                        _ = tokio::time::sleep_until(deadline.into()) => Err(Error::Address(std::io::ErrorKind::TimedOut.into())),
+                    }
+                });
+                rt.shutdown_background();
+                let (socket, peer) = result?;
+                reduced.set(reduced.get() || peer.reduced_color());
+                let socket = socket.into_std()?;
+                socket.set_nonblocking(false)?;
+                Ok(socket)
+            },
+            AdvancedOptions {
+                view_only: options.read_only || options.auth == "observe",
+                prefer_main: false,
+                virtual_size: options.virtual_size,
+                ..Default::default()
+            },
+        )?;
+        if options.observing && !options.read_only {
+            session.control.set_view_only(true)?;
+        }
+        Ok((session, reduced.get()))
+    }
+}
+
+// Returned directly to the caller, never a translated server message.
+const CLOSED: jint = 0;
+const NETWORK: jint = 1;
+const AUTH: jint = 2;
+const HOST: jint = 3;
+const ENDED: jint = 4;
+const REFUSED: jint = 5;
+
+fn failure(error: Error) -> jint {
+    match error {
+        Error::Cancelled => CLOSED,
+        Error::RemoteEnded => ENDED,
+        Error::Authentication(
+            identity::CHANGED | identity::NO_IDENTITY | identity::INVALID | identity::UNAVAILABLE,
+        ) => HOST,
+        Error::Authentication(_) => AUTH,
+        Error::Input(_) | Error::Protocol(_) => REFUSED,
+        _ => NETWORK,
+    }
+}
+
+// Match NativeEvents in SessionNative.kt. Only low-rate control and clipboard
+// events use Java strings. Frame-ready callbacks never own the framebuffer.
+fn notify(
+    env: &mut JNIEnv,
+    listener: &JObject,
+    kind: jint,
+    value: jlong,
+    text: Option<&str>,
+    bytes: Option<&[u8]>,
+) -> Result<(), ()> {
+    env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+        let s: JObject = match text {
+            Some(s) => env.new_string(s)?.into(),
+            None => JObject::null(),
+        };
+        let b: JObject = match bytes {
+            Some(b) => env.byte_array_from_slice(b)?.into(),
+            None => JObject::null(),
+        };
+        env.call_method(
+            listener,
+            "event",
+            "(IJLjava/lang/String;[B)V",
+            &[
+                JValue::Int(kind),
+                JValue::Long(value),
+                JValue::Object(&s),
+                JValue::Object(&b),
+            ],
+        )?;
+        Ok(())
+    })
+    .map_err(|_| ())
+}
+
+fn pump(
+    env: &mut JNIEnv,
+    listener: &JObject,
+    route: &Route,
+    epoch: jint,
+    o: Options,
+    password: String,
+) -> Result<jint, ()> {
+    struct Guard<'a>(&'a Route);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if let Some(conn) = self.0.live.lock().unwrap().take() {
+                conn.control.disconnect();
+            }
+            self.0.running.store(false, Ordering::Release);
+        }
+    }
+    if route.running.swap(true, Ordering::AcqRel) {
+        return Ok(REFUSED);
+    }
+    let _guard = Guard(route);
+    let (session, reduced) = match route.connect(&o, password) {
+        Ok(s) => s,
+        Err(e) => return Ok(failure(e)),
+    };
+    let conn = Arc::new(Connection {
+        epoch,
+        control: session.control.clone(),
+        read_only: o.read_only || o.auth == "observe",
+        observing: AtomicBool::new(o.observing || o.read_only),
+        exchange: exchange::Transfers::default(),
+    });
+    {
+        let mut slot = route.live.lock().unwrap();
+        if route.cancel.is_cancelled() {
+            return Ok(CLOSED);
+        }
+        *slot = Some(conn.clone());
+    }
+    let size = (i64::from(session.info.width) << 16) | i64::from(session.info.height);
+    let flags = i64::from(reduced) | (i64::from(session.control.supports_magnify()) << 1);
+    notify(env, listener, 1, (size << 8) | flags, None, None)?;
+    while !route.cancel.is_cancelled() {
+        let Ok(event) = session.events.recv() else {
+            return Ok(NETWORK);
+        };
+        match event {
+            Event::Studio(StudioEvent::Displays { displays, selected }) => {
+                let data: Vec<_> = displays.iter().map(|display|
+                    serde_json::json!({ "id":display.id, "w":display.width, "h":display.height })
+                ).collect();
+                let json = serde_json::to_string(&data).map_err(|_| ())?;
+                notify(
+                    env,
+                    listener,
+                    8,
+                    selected.map_or(-1, i64::from),
+                    Some(&json),
+                    None,
+                )?;
+            }
+            Event::Studio(StudioEvent::ClipboardImage { mime, data }) => {
+                conn.exchange.publish(env, listener, true, mime, data)?;
+            }
+            Event::Studio(StudioEvent::TransferProgress { done, total }) => {
+                notify(
+                    env,
+                    listener,
+                    10,
+                    ((done as i64) << 32) | (total as i64),
+                    None,
+                    None,
+                )?;
+            }
+            Event::Studio(StudioEvent::Uploaded(_)) => notify(env, listener, 11, 0, None, None)?,
+            Event::Studio(StudioEvent::Downloaded { name, data }) => {
+                conn.exchange.publish(env, listener, false, &name, data)?;
+            }
+            Event::Studio(StudioEvent::TransferError(_)) => {
+                notify(env, listener, 13, 0, None, None)?
+            }
+            Event::Studio(StudioEvent::Video(_)) => return Ok(REFUSED),
+            Event::Studio(
+                StudioEvent::VideoState(_)
+                | StudioEvent::VideoHeld
+                | StudioEvent::VideoReady(_)
+                | StudioEvent::Resizing(_),
+            ) => (),
+            Event::FrameReady => {
+                env.call_method(listener, "frame", "()V", &[])
+                    .map_err(|_| ())?;
+            }
+            Event::Clipboard(value) => notify(env, listener, 2, 0, Some(&value), None)?,
+            Event::ClipboardChanged => notify(env, listener, 3, 0, None, None)?,
+            Event::ClipboardTooLarge => notify(env, listener, 14, 0, None, None)?,
+            Event::ClipboardUnavailable => notify(env, listener, 4, 0, None, None)?,
+            Event::Cursor(cursor) => {
+                let fields = [
+                    cursor.width,
+                    cursor.height,
+                    cursor.hotspot_x,
+                    cursor.hotspot_y,
+                ];
+                let value = fields
+                    .into_iter()
+                    .fold(0i64, |bits, n| bits << 16 | i64::from(n));
+                notify(env, listener, 5, value, None, Some(&cursor.bgra))?;
+            }
+            Event::SystemCursor(id) => notify(env, listener, 6, i64::from(id), None, None)?,
+            Event::Bell => notify(env, listener, 7, 0, None, None)?,
+            Event::RemoteEnded => return Ok(ENDED),
+            Event::Disconnected(_) => return Ok(NETWORK),
+        }
+    }
+    Ok(CLOSED)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_run(
+    env: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    options: JString,
+    secret: JByteArray,
+    listener: JObject,
+) -> jint {
+    jni_result(env, "Native session failed", |env| {
+        let Some(route) = route(id) else {
+            return Ok(CLOSED);
+        };
+        let o = serde_json::from_str(&read(env, &options)?).map_err(|_| ())?;
+        let len = env.get_array_length(&secret).map_err(|_| ())?;
+        if len > 63 || epoch < 1 {
+            return Ok(REFUSED);
+        }
+        let mut bytes = Zeroizing::new(env.convert_byte_array(&secret).map_err(|_| ())?);
+        env.set_byte_array_region(&secret, 0, &[0; 63][..len as usize])
+            .map_err(|_| ())?;
+        let password = std::str::from_utf8(&bytes).map_err(|_| ())?.to_owned();
+        bytes.fill(0);
+        pump(env, &listener, &route, epoch, o, password)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn register_endpoint(port: u16, allow: bool) -> jlong {
+        let config = serde_json::json!({
+            "identityDir": std::env::temp_dir(), "host": "127.0.0.1",
+            "port": port, "allowSshFallback": allow
+        });
+        register(serde_json::from_value(config).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn handles_cannot_close_later_routes() {
+        let first = register_endpoint(5900, false);
+        let old = route(first).unwrap();
+        close(first);
+        let second = register_endpoint(5900, false);
+        assert_ne!(first, second);
+        close(first);
+        assert!(old.cancel.is_cancelled());
+        assert!(route(first).is_none());
+        assert!(!route(second).unwrap().cancel.is_cancelled());
+        close(second);
+    }
+
+    #[test]
+    fn close_interrupts_a_silent_rfb_banner_and_never_enables_fallback() {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let id = register_endpoint(tcp.local_addr().unwrap().port(), true);
+        let active = route(id).unwrap();
+        std::thread::scope(|scope| {
+            let connect = scope.spawn(|| {
+                active.connect(
+                    &Options {
+                        user: "fixture".into(),
+                        auth: "account".into(),
+                        mode: "share".into(),
+                        read_only: false,
+                        observing: false,
+                        reduced: false,
+                        virtual_size: None,
+                    },
+                    "fixture-pass".into(),
+                )
+            });
+            let _peer = tcp.accept().unwrap();
+            close(id);
+            assert!(matches!(connect.join().unwrap(), Err(Error::Cancelled)));
+        });
+        assert!(!active.target.ssh_fallback.claim());
+    }
+}

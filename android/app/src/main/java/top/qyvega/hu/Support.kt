@@ -8,7 +8,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.webkit.WebView
 import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
@@ -48,7 +47,7 @@ internal class Support(a: MainActivity) : Design(a) {
         return sample
     }
     internal fun report() = JSONObject().put("app", BuildConfig.VERSION_NAME)
-        .put("android",Build.VERSION.SDK_INT).put("webview",WebView.getCurrentWebViewPackage()?.versionName)
+        .put("android",Build.VERSION.SDK_INT).apply { viewerDiagnostics(this) }
         .put("abi",Build.SUPPORTED_ABIS.firstOrNull()).put("lastExit", lastExit).put("video",stats)
         .put("id",java.util.UUID.randomUUID().toString()).toString(2)
 

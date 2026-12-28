@@ -70,12 +70,12 @@ class ShortcutService : AccessibilityService() {
 
     companion object {
         private var instance: WeakReference<ShortcutService>? = null
-        private var target: WeakReference<RemoteWebView>? = null
+        private var target: WeakReference<RemoteInputView>? = null
         val enabled: Boolean get() = instance?.get() != null
         fun nativeAvailable(context: Context): Boolean = KeyboardCapture.available(context)
 
         /** Called by Android view lifecycle callbacks on the main thread. */
-        internal fun refresh(view: RemoteWebView) {
+        internal fun refresh(view: RemoteInputView) {
             val permitted = view.acceptsShortcuts
             val native = view.keyboardCapture.setEnabled(permitted)
             if (permitted && !native) {

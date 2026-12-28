@@ -222,19 +222,6 @@ class MainActivity : Activity() {
                     if (!foreground || locked || session!=null) return@post
                     when(mode) {
                         "lab" -> GestureLab(this).open(true)
-                        "hp" -> Class.forName("top.qyvega.hu.HpLoopback")
-                            .getMethod("start",MainActivity::class.java).invoke(null,this)
-                        "hp3" -> Class.forName("top.qyvega.hu.HpLoopback")
-                            .getMethod("startCycles",MainActivity::class.java,Int::class.javaPrimitiveType)
-                            .invoke(null,this,3)
-                        "bench","bench2728","bench3408" -> {
-                            val query = when(mode) {
-                                "bench2728" -> "?size=2728x1818"
-                                "bench3408" -> "?size=3408x2272"
-                                else -> ""
-                            }
-                            open(Profile(host="127.0.0.1",port=15900),Login(),"media-test.html"+query)
-                        }
                         "fixture" -> {
                             val previous=prefs.flag("sync",true)
                             prefs.set("sync",false)
@@ -244,6 +231,9 @@ class MainActivity : Activity() {
                                 prefs.set("sync",previous)
                             }
                         }
+                        else -> Class.forName("top.qyvega.hu.DebugViewer")
+                            .getMethod("run",MainActivity::class.java,String::class.java)
+                            .invoke(null,this,mode)
                     }
                 }
             }

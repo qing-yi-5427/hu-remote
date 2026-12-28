@@ -1,0 +1,304 @@
+package top.qyvega.hu
+
+import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.View
+import android.widget.FrameLayout
+import org.json.JSONArray
+import org.json.JSONObject
+import top.qyvega.hu.input.InputTarget
+import top.qyvega.hu.input.RemoteInputView
+import top.qyvega.hu.media.DesktopSurface
+import java.io.Closeable
+import java.util.concurrent.Semaphore
+
+internal const val viewerCreationError = "无法载入查看器"
+internal fun viewerDiagnostics(@Suppress("UNUSED_PARAMETER") out: JSONObject) = Unit
+
+/** A plain Android input overlay, a native presentation plane and a single
+ * cancellable Rust session. No local web origin or viewer resource loading. */
+internal class Viewer(
+    private val a: MainActivity,
+    private val s: RemoteSession,
+    private val parent: FrameLayout,
+    private val connection: Relay,
+    testPage: String?,
+) : Closeable, InputTarget {
+    val web = RemoteInputView(a)
+    private val display = FrameLayout(a)
+    private val handle = connection.handle
+    private val ui = Handler(Looper.getMainLooper())
+    private val profile = s.route
+    private val geometry = web.pipe.geometry
+    @Volatile private var closed = false
+    @Volatile private var epoch = 0
+    @Volatile private var surface: DesktopSurface? = null
+    private var exchange: NativeExchange? = null
+    private var displays = JSONArray()
+    private var reduced = false
+    private var readyAt = 0L
+    private var retry = 0
+    private var lastUpdates = 0L
+    private var sampled = 0L
+    private var desktopWidth = 0
+    private var desktopHeight = 0
+    private var hiddenCursor = false
+    private val keyboard = Runnable {
+        if (current && web.acceptsInput) web.setKeyboard(web.remoteCursor.text, true)
+    }
+    private val current get() = !closed && a.session === s
+    private fun status(name: String) = s.event("status", JSONObject().put("event", name))
+    private fun state(value: String) = s.event("state", JSONObject().put("value", value))
+
+    init {
+        require(testPage == null)
+        display.setBackgroundColor(Color.BLACK)
+        web.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        web.isSaveEnabled = false
+        web.inputOptions = a.prefs.inputs()
+        web.inputForeground = a.foreground
+        web.onRemoteMenu = { s.showTools() }
+        web.onCopy = s.exchange::beginCopy
+        web.setOnFocusChangeListener { _, focused -> if (focused) s.exchange.viewerReady() }
+        web.setOnDragListener { _, event -> s.exchange.drag(event) }
+        web.pipe.target = this
+        geometry.present = {
+            surface?.place(it)
+            cursorMoved()
+        }
+        web.addOnLayoutChangeListener { _, l,t,r,b, ol,ot,or,ob ->
+            if (r-l != or-ol || b-t != ob-ot) web.pipe.resized()
+            geometry.viewport(r-l,b-t,a.resources.displayMetrics.density)
+        }
+        parent.addView(display,MATCH,MATCH)
+        parent.addView(web,MATCH,MATCH)
+        web.post { if (current) begin() }
+    }
+
+    private fun begin() {
+        if (!current) return
+        if (web.width <= 0 || web.height <= 0) {
+            ui.postDelayed({ begin() }, 16)
+            return
+        }
+        val attempt = ++epoch
+        val options = JSONObject().put("user", profile.user).put("auth", profile.auth)
+            .put("mode", profile.session).put("reduced", profile.reduced || profile.ssh)
+            .put("readOnly", profile.observe).put("observing", s.observing)
+        if (profile.session != "share") {
+            val screen = a.windowManager.maximumWindowMetrics.bounds
+            val size = runCatching { SessionNative.displaySize(profile.resolution, web.width, web.height,
+                a.resources.displayMetrics.density.toDouble(), screen.width(), screen.height()) }.getOrDefault(0)
+            if (size <= 0L) return state("disconnected")
+            options.put("virtualSize", JSONArray().put((size ushr 24).toInt())
+                .put((size ushr 8).toInt() and 65535).put(size.toInt() and 255))
+        }
+        val credentials = s.accountPassword(this)
+        val settings = options.toString()
+        val events = Listener(attempt)
+        if (profile.auth == "account") status("authenticating")
+        else s.event("consent", JSONObject().put("value", "waiting"))
+        a.io.execute {
+            val result = try {
+                SessionNative.run(handle, attempt, settings, credentials, events)
+            } catch (_: Exception) {
+                5
+            } finally {
+                credentials.fill(0)
+            }
+            ui.post { if (current && epoch == attempt) stopped(result) }
+        }
+    }
+
+    private inner class Listener(private val generation: Int) : NativeEvents {
+        // Keep clipboard/cursor callbacks bounded even if Android stops drawing.
+        private val capacity = Semaphore(24)
+        override fun frame() {
+            if (closed || generation != epoch) return
+            // requestRender is thread-safe and the mailbox already coalesces.
+            surface?.requestRender() ?: ui.post {
+                if (current && generation == epoch) surface?.requestRender()
+            }
+        }
+        override fun event(kind: Int, number: Long, text: String?, bytes: ByteArray?) {
+            if (closed || generation != epoch) return
+            capacity.acquire()
+            if (!ui.post {
+                try {
+                    if (current && generation == epoch) handleEvent(kind, number, text, bytes)
+                } finally { capacity.release() }
+            }) capacity.release()
+        }
+    }
+
+    private fun handleEvent(kind: Int, number: Long, text: String?, bytes: ByteArray?) {
+        when (kind) {
+            1 -> {
+                reduced = number and 1L != 0L
+                web.nativeMagnifyAvailable = number and 2L != 0L
+                if (profile.auth == "account") status("login-confirmed")
+                if (profile.session != "share") status("virtual-display-requested")
+                exchange = NativeExchange(a, s, handle, epoch)
+                val attempt = epoch
+                surface = DesktopSurface(a, handle, attempt,
+                    { w, h -> if (current && attempt == epoch) rendered(w, h) },
+                    { if (current && attempt == epoch) s.fail(a.t("查看器已停止")) })
+                    .also { display.addView(it, MATCH, MATCH) }
+            }
+            2 -> exchange?.reply(text)
+            3 -> exchange?.changed()
+            4 -> exchange?.reply(null)
+            5 -> {
+                val w = (number ushr 48).toInt()
+                val h = (number ushr 32).toInt() and 65535
+                hiddenCursor = w == 0 || h == 0
+                if (!hiddenCursor && bytes != null)
+                    web.remoteCursor.custom(w, h, (number ushr 16).toInt() and 65535, number.toInt() and 65535, bytes)
+                syncCursor()
+            }
+            6 -> {
+                hiddenCursor = false
+                web.remoteCursor.system(number.toInt())
+                syncCursor()
+            }
+            7 -> web.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+            8 -> {
+                displays = JSONArray(text ?: "[]")
+                s.event("displays", JSONObject().put("items", displays))
+            }
+            9, 12 -> exchange?.incoming(kind == 9, number, text.orEmpty())
+            10 -> exchange?.progress(number)
+            11 -> exchange?.uploaded()
+            13 -> exchange?.transferError()
+            14 -> exchange?.reply(null, true)
+        }
+    }
+
+    private fun rendered(width: Int, height: Int) {
+        desktopWidth = width
+        desktopHeight = height
+        web.pipe.resized()
+        geometry.raster(width, height)
+        cursorMoved()
+        if (readyAt == 0L) {
+            readyAt = SystemClock.elapsedRealtime()
+            sampled = readyAt
+            lastUpdates = SessionNative.updates(handle, epoch)
+            status("mirraWin:ready")
+            exchange?.start()
+        }
+        syncCursor()
+    }
+
+    private fun syncCursor() {
+        web.remoteCursor.visible = current && s.ready && !s.observing && !hiddenCursor
+    }
+
+    private fun detach() {
+        exchange?.close()
+        exchange = null
+        surface?.stop()
+        surface = null
+        display.removeAllViews()
+        geometry.raster(0, 0)
+        web.nativeMagnifyAvailable = false
+        web.remoteCursor.visible = false
+        web.remoteCursor.system(0)
+        hiddenCursor = false
+        displays = JSONArray()
+        readyAt = 0
+    }
+
+    private fun stopped(result: Int) {
+        val since = readyAt
+        detach()
+        if (result == 4) return s.end()
+        if (result == 2) s.event("authError", JSONObject())
+        if (result == 3) s.event("hostError", JSONObject())
+        if (result == 1 && profile.auth == "account" && a.prefs.flag("reconnect", true) &&
+            (since != 0L || retry > 0)) {
+            if (since != 0L && SystemClock.elapsedRealtime() - since >= 60_000) retry = 0
+            if (++retry <= 10) {
+                state("reconnecting")
+                val delay = when (retry) { 1 -> 500L; 2 -> 1000L; 3 -> 2000L; 4 -> 5000L; else -> 10000L }
+                ui.postDelayed({ begin() }, if (profile.session == "share") delay else maxOf(6000L, delay))
+                return
+            }
+        }
+        state("disconnected")
+    }
+
+    fun command(name: String, data: JSONObject) {
+        if (!current) return
+        when (name) {
+            "display" -> {
+                val index = data.optInt("index", -2)
+                val id = if (index == -1) -1L else displays.optJSONObject(index)?.optLong("id") ?: return
+                SessionNative.selectDisplay(handle, epoch, id)
+            }
+            "observe" -> {
+                if (!SessionNative.observe(handle, epoch, s.observing)) {
+                    s.fail(a.t("连接已断开，请检查网络和屏幕共享设置"))
+                    return
+                }
+                exchange?.command(name,data)
+                syncCursor()
+            }
+            "stats" -> if (s.ready) {
+                val sample = JSONObject().put("width", desktopWidth).put("height", desktopHeight)
+                    .put("codec", "standard").put("encrypted", true).put("reduced", reduced)
+                    .put("nativeRaw", true).put("audio", false)
+                val now = SystemClock.elapsedRealtime()
+                if (now - sampled >= 970) {
+                    val count = SessionNative.updates(handle, epoch)
+                    if (count >= lastUpdates && now - sampled <= 1100) sample.put("standardUpdates", count - lastUpdates)
+                    sampled = now
+                    lastUpdates = count
+                }
+                s.event("stats", sample)
+            }
+            "disconnect" -> connection.close()
+            else -> exchange?.command(name, data)
+        }
+    }
+
+    fun measureStandard(sample: ((Long, Long, Long) -> Unit)?) {
+        check(BuildConfig.DEBUG)
+        checkNotNull(surface).measure = sample
+    }
+
+    val writable get() = SessionNative.writable(handle, epoch)
+
+    override fun keys(edges: IntArray) = SessionNative.keys(handle, epoch, edges)
+    override fun pointer(x: Int, y: Int, buttons: Int) { SessionNative.pointer(handle, epoch, x, y, buttons) }
+    override fun scroll(x: Int, y: Int, dx: Float, dy: Float) {
+        // Natural scrolling is enabled in the Android viewer.
+        SessionNative.scroll(handle, epoch, x, y, if (dx == 0f) 0f else -dx, if (dy == 0f) 0f else -dy)
+    }
+    override fun magnify(x: Int, y: Int, phase: Int, ratio: Double) {
+        if (web.nativeMagnifyAvailable) SessionNative.magnify(handle, epoch, x, y, phase, ratio)
+    }
+    override fun copy(id: Long, accepted: Boolean) { exchange?.beginCopy(id, accepted) }
+    override fun beforePaste(resume: (Boolean) -> Unit) { exchange?.beforePaste(resume) ?: resume(false) }
+    override fun checkKeyboard() {
+        cancelKeyboardCheck()
+        ui.postDelayed(keyboard, 180)
+    }
+    override fun cancelKeyboardCheck() { ui.removeCallbacks(keyboard) }
+    override fun cursorMoved() { web.remoteCursor.move(geometry) }
+
+    override fun close() {
+        if (closed) return
+        web.remoteInput = false
+        web.pipe.target = null
+        closed = true
+        connection.close()
+        detach()
+        // A posted callback owns a permit. Let it drain behind the generation
+        // guard so a worker cannot be stranded waiting on a closed Activity.
+        parent.removeView(web)
+        parent.removeView(display)
+    }
+}

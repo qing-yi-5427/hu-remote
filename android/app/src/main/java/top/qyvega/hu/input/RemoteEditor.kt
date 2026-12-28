@@ -15,7 +15,7 @@ import android.view.inputmethod.TextAttribute
  * wire. Never read Mac fields or keep committed text for suggestion/history requests.
  */
 internal open class RemoteEditor(
-    private val view: RemoteWebView,
+    private val view: RemoteInputView,
     private val current: () -> Boolean,
 ) : BaseInputConnection(view, true) {
     private val composing = SpannableStringBuilder().apply { Selection.setSelection(this, 0) }
@@ -115,14 +115,14 @@ internal open class RemoteEditor(
     }
 
     companion object {
-        fun create(view: RemoteWebView, current: () -> Boolean): RemoteEditor =
+        fun create(view: RemoteInputView, current: () -> Boolean): RemoteEditor =
             if (Build.VERSION.SDK_INT >= 34) RemoteEditor34(view, current) else RemoteEditor(view, current)
     }
 }
 
 /** Android 14's BaseInputConnection.replaceText only edits its private Editable. */
 @TargetApi(34)
-private class RemoteEditor34(view: RemoteWebView, current: () -> Boolean) : RemoteEditor(view, current) {
+private class RemoteEditor34(view: RemoteInputView, current: () -> Boolean) : RemoteEditor(view, current) {
     override fun replaceText(
         start: Int, end: Int, text: CharSequence, newCursorPosition: Int, textAttribute: TextAttribute?,
     ): Boolean {
