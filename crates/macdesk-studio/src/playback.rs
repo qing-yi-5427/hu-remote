@@ -2,11 +2,14 @@
 //! GPU or a window message. Supersession and capture timing are shared with
 //! Android. The window never sees a video buffer or calls into CUDA.
 
-use crate::native_video::{BATCH, GpuDecoder, Layer, Output, Position, VideoSurface};
+mod backend;
+use crate::native_video::{BATCH, Layer, Output, Position, VideoSurface};
 use ard_core::{
     MediaDelivery, SessionControl,
+    hp_cursor::{Capture, CursorOverlay},
     hp_media::{CaptureQueue, CaptureStats, MediaEvent, MediaStamp, StreamConfig, VideoPicture},
 };
+use backend::Backend;
 use std::{
     collections::VecDeque,
     io,
@@ -21,6 +24,7 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Clone, Copy, Debug)]
 pub struct Presented {
     pub stream: StreamConfig,
+    pub backend: &'static str,
     pub source: i64,
     pub first_at: Instant,
     pub stamp: MediaStamp,
@@ -31,6 +35,7 @@ pub struct Presented {
 
 pub enum Notice {
     Waiting(&'static str),
+    CursorHidden(bool),
     Presented(Presented),
     Failed {
         generation: u64,
@@ -45,6 +50,8 @@ struct Pending {
     stop: bool,
     dirty: bool,
     input: Option<Instant>,
+    pointer: Option<(u16, u16, bool)>,
+    moved: bool,
     position: Option<Position>,
     pictures: VecDeque<VideoPicture>,
     bytes: usize,
@@ -107,13 +114,14 @@ impl VideoInput {
         control: SessionControl,
         surface: VideoSurface,
         wide: bool,
+        nvdec: bool,
         observe: Observer,
     ) -> io::Result<Playback> {
         let inbox = self.0.clone();
         let worker = thread::Builder::new()
             .name("hu-video".into())
             .spawn(move || {
-                run(inbox, control, surface, wide, observe);
+                run(inbox, control, surface, wide, nvdec, observe);
             })?;
         Ok(Playback {
             input: self,
@@ -131,6 +139,18 @@ impl Playback {
             state.position = position;
             state.dirty = true;
             drop(state);
+            self.input.0.wake.notify_one();
+        }
+    }
+
+    /// Coalesce UI motion without queuing GPU work on every mouse packet.
+    /// None also invalidates a previous decision upon focus/authority loss.
+    pub fn pointer(&self, next: Option<(u16, u16, bool)>) {
+        let mut pending = self.input.0.pending.lock().unwrap();
+        if pending.pointer != next {
+            pending.pointer = next;
+            pending.moved = true;
+            drop(pending);
             self.input.0.wake.notify_one();
         }
     }
@@ -169,24 +189,55 @@ type Result<T> = std::result::Result<T, &'static str>;
 struct Stream {
     config: StreamConfig,
     queue: CaptureQueue<Layer>,
-    gpu: GpuDecoder,
+    gpu: Backend,
+    cursor: CursorOverlay,
     attached: bool,
     waiting_for: Option<&'static str>,
     prepared: Option<Presented>,
 }
 
 impl Stream {
-    fn open(config: StreamConfig, surface: &VideoSurface, wide: bool) -> Result<Self> {
+    fn open(config: StreamConfig, surface: &VideoSurface, wide: bool, nvdec: bool) -> Result<Self> {
         let queue = CaptureQueue::new(config).map_err(|_| "invalid negotiated geometry")?;
-        let gpu = GpuDecoder::new(surface, config, wide)?;
+        let gpu = Backend::open(surface, config, wide, nvdec)?;
         Ok(Self {
             config,
             queue,
             gpu,
+            cursor: CursorOverlay::default(),
             attached: false,
             waiting_for: None,
             prepared: None,
         })
+    }
+
+    fn sample_cursor(
+        &mut self,
+        control: &SessionControl,
+        pointer: Option<(u16, u16, bool)>,
+        now_ms: u64,
+        observe: &Observer,
+    ) {
+        let video = self.config.answer.video;
+        let size = (video.width, video.height);
+        let Some((x, y, dragging)) = pointer.filter(|&(x, y, _)| {
+            self.attached
+                && self.waiting_for.is_none()
+                && x < size.0
+                && y < size.1
+                && Capture::from(&self.config).overlay_enabled()
+                && control.accepts_input()
+        }) else {
+            if self.cursor.hidden() {
+                observe(Notice::CursorHidden(false));
+            }
+            self.cursor.reset();
+            return;
+        };
+        self.cursor.moved(x, y, dragging, now_ms);
+        if self.cursor.poll(now_ms, size, true, &mut self.gpu) {
+            observe(Notice::CursorHidden(self.cursor.hidden()));
+        }
     }
 
     fn decode(&mut self, control: &SessionControl, pictures: &[VideoPicture]) -> Result<()> {
@@ -289,6 +340,7 @@ impl Stream {
             }
             self.prepared = Some(Presented {
                 stream: self.config,
+                backend: self.gpu.name(),
                 source: frame.source,
                 first_at: frame.first_at,
                 stamp: frame.stamp,
@@ -308,9 +360,11 @@ fn run(
     control: SessionControl,
     surface: VideoSurface,
     wide: bool,
+    nvdec: bool,
     observe: Observer,
 ) {
     let mut batch = Vec::with_capacity(BATCH);
+    let started = Instant::now();
     let mut failed = None;
     let mut position = None;
     let mut stream: Option<Stream> = None;
@@ -319,7 +373,13 @@ fn run(
         let now = Instant::now();
         let timeout = stream
             .as_ref()
-            .and_then(|s| s.queue.deadline(now))
+            .and_then(|s| {
+                let sample = s
+                    .cursor
+                    .deadline()
+                    .and_then(|ms| started.checked_add(Duration::from_millis(ms)));
+                s.queue.deadline(now).into_iter().chain(sample).min()
+            })
             .map_or(Duration::from_millis(250), |at| {
                 at.saturating_duration_since(now)
             });
@@ -328,7 +388,7 @@ fn run(
             inbox
                 .wake
                 .wait_timeout_while(state, timeout, |s| {
-                    !s.stop && !s.dirty && s.pictures.is_empty() && s.overflow.is_none()
+                    !s.stop && !s.dirty && !s.moved && s.pictures.is_empty() && s.overflow.is_none()
                 })
                 .unwrap()
                 .0
@@ -346,6 +406,8 @@ fn run(
         }
         let overflow = pending.overflow.take();
         let input = pending.input.take();
+        pending.moved = false;
+        let pointer = pending.pointer;
         while batch.len() < BATCH {
             let Some(picture) = pending.pictures.pop_front() else {
                 break;
@@ -375,7 +437,7 @@ fn run(
                 // Destruction pops the old CUDA context. Do this before
                 // creating the new context on this same worker thread.
                 drop(stream.take());
-                stream = Some(Stream::open(config, &surface, wide)?);
+                stream = Some(Stream::open(config, &surface, wide, nvdec)?);
             }
             let active = stream.as_mut().unwrap();
             if let Some(input) = input {
@@ -384,7 +446,14 @@ fn run(
             if !batch.is_empty() {
                 active.decode(&control, &batch)?;
             }
-            active.pump(&control, position.as_ref(), dirty, waiting, &observe)
+            active.pump(&control, position.as_ref(), dirty, waiting, &observe)?;
+            active.sample_cursor(
+                &control,
+                pointer,
+                started.elapsed().as_millis() as u64,
+                &observe,
+            );
+            Ok(())
         })();
         if let Err(detail) = result {
             stream = None;

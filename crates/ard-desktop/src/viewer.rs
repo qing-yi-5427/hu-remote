@@ -37,7 +37,8 @@ pub struct Viewer {
     texture: Option<DesktopTexture>,
     cursor: Option<CursorImage>,
     cursor_icon: egui::CursorIcon,
-    input: RemoteInput,
+    pub(crate) input: RemoteInput,
+    zoom: Option<f32>,
     clipboard: Clipboard,
     actual_size: bool,
     full_toolbar: FullscreenToolbar,
@@ -124,6 +125,7 @@ impl Viewer {
             cursor: None,
             cursor_icon: egui::CursorIcon::Default,
             input: RemoteInput::new(hwnd),
+            zoom: None,
             actual_size: false,
             pan: Pan::default(),
             full_toolbar: FullscreenToolbar::default(),
@@ -238,6 +240,7 @@ impl Viewer {
     }
 
     pub(crate) fn toggle_actual(&mut self) {
+        self.zoom = None;
         self.actual_size = !self.actual_size;
         self.pan = Pan::default();
     }
@@ -562,13 +565,18 @@ impl Viewer {
                 let dimensions = [self.info.width, self.info.height];
                 let pixels_per_point = ctx.pixels_per_point();
                 let place = |pan_px: &mut Vec2| {
-                    let screen = Screen::place(
-                        fullscreen_extent.unwrap_or(rect),
-                        dimensions,
-                        pixels_per_point,
-                        self.actual_size,
-                        pan_px,
-                    )?;
+                    let canvas = fullscreen_extent.unwrap_or(rect);
+                    let screen = if let Some(zoom) = self.zoom {
+                        Screen::place_zoomed(canvas, dimensions, pixels_per_point, zoom, pan_px)
+                    } else {
+                        Screen::place(
+                            canvas,
+                            dimensions,
+                            pixels_per_point,
+                            self.actual_size,
+                            pan_px,
+                        )
+                    }?;
                     if fullscreen_extent.is_some() {
                         screen.clipped_to(rect)
                     } else {
@@ -586,7 +594,8 @@ impl Viewer {
                     return;
                 };
                 let shortcut = Pan::shortcut(&self.profile);
-                let pannable = self.actual_size && screen.clip.size() != screen.image.size();
+                let pannable = (self.actual_size || self.zoom.is_some())
+                    && screen.clip.size() != screen.image.size();
                 let mut panning = false;
                 if pannable && !blocked {
                     panning = ctx
@@ -626,23 +635,25 @@ impl Viewer {
                     return;
                 }
                 let blocked = blocked || panning;
-                if let Some(pos) = pointer
-                    .filter(|&pos| !blocked && !self.profile.read_only && screen.contains(pos))
-                {
-                    if self.player.is_some() {
+                let synthetic = self.input.ui_pointer(&screen);
+                let hovered = synthetic
+                    .or(pointer)
+                    .filter(|&pos| !blocked && !self.profile.read_only && screen.contains(pos));
+                let server_visible = self.cursor.as_ref().is_none_or(|c| c.texture.is_some());
+                if let Some(pos) = hovered {
+                    if let Some(player) = &self.player {
                         // The hardware layer is above Glow. Use the OS cursor
                         // here and the RFB shape for the ordinary texture path.
-                        ctx.set_cursor_icon(
-                            if self
-                                .control
-                                .video_config()
-                                .is_some_and(|c| c.capture_without_cursor)
-                            {
-                                self.cursor_icon
-                            } else {
-                                egui::CursorIcon::None
-                            },
-                        );
+                        let hidden = player.status.lock().unwrap().cursor_hidden;
+                        let hide = self
+                            .control
+                            .cursor_capture()
+                            .hide_local(server_visible, hidden);
+                        ctx.set_cursor_icon(if hide || synthetic.is_some() {
+                            egui::CursorIcon::None
+                        } else {
+                            self.cursor_icon
+                        });
                     } else if let Some(cursor) = &self.cursor {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
                         if let Some(texture) = &cursor.texture {
@@ -672,6 +683,19 @@ impl Viewer {
                     },
                     &mut self.clipboard,
                 );
+                if let Some(player) = &self.player {
+                    let readable = server_visible && hovered.is_some() && ctx.input(|i| i.focused);
+                    player.playback.pointer(if readable {
+                        self.input.local_pointer()
+                    } else {
+                        None
+                    });
+                }
+                if let Some(scale) = self.input.take_zoom() {
+                    self.zoom = Some(scale);
+                    self.actual_size = false;
+                    ctx.request_repaint();
+                }
             });
     }
 

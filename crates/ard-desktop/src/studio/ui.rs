@@ -343,8 +343,9 @@ impl Studio {
                         let cfg = p.stream;
                         let video = cfg.answer.video;
                         ui.label(format!(
-                            "{:?} · {} × {} · {} {}",
+                            "{:?} · {} · {} × {} · {} {}",
                             cfg.codec,
+                            p.backend,
                             video.width,
                             video.height,
                             video.stripes,

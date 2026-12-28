@@ -106,7 +106,7 @@ impl Probe {
                     }
                     if let Some(last) = s.last {
                         let video = last.stream.answer.video;
-                        sample["video"] = json!({"gen":last.stream.generation,"codec":format!("{:?}",last.stream.codec),
+                        sample["video"] = json!({"gen":last.stream.generation,"backend":last.backend,"codec":format!("{:?}",last.stream.codec),
                             "pixels":[video.width,video.height],"stripes":video.stripes,
                             "submitted":last.queue.submitted,"decoded":last.queue.decoded,
                             "late":last.queue.late,"superseded":last.queue.superseded,

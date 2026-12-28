@@ -421,12 +421,16 @@ impl Studio {
                         self.hwnd,
                     );
                     viewer.studio = true;
+                    viewer
+                        .input
+                        .set_studio(crate::input::StudioControls::load());
                     if let Some(pending) = self.pending.take() {
                         match pending.start(
                             ctx,
                             viewer.control.clone(),
                             self.surface.clone().unwrap(),
                             false,
+                            self.config.direct_gpu,
                         ) {
                             Ok(player) => viewer.player = Some(player),
                             Err(error) => {

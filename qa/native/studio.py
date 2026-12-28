@@ -20,6 +20,7 @@ def main():
     parser.add_argument("--mode", choices=("form", "share", "virtual", "hevc", "h264", "auto"), default="form")
     parser.add_argument("--density", default="4k", choices=("auto", "logical", "physical", "retina", "fixed-window", "4k"))
     parser.add_argument("--language", default="zh-CN", choices=("zh-CN", "en"))
+    parser.add_argument("--no-nvdec", action="store_true")
     parser.add_argument("--exe", type=Path, default=ROOT / "target/release/hu-remote.exe")
     args = parser.parse_args()
     if not 2 <= args.seconds <= 86400:
@@ -31,6 +32,8 @@ def main():
     hp = args.mode in ("h264", "hevc", "auto")
     argv = [str(exe), "--studio", "--login-report", "1", "--clipboard", "0",
             "--port", str(args.port), "--density", args.density]
+    if args.no_nvdec:
+        argv.extend(["--native-gpu", "0"])
     with tempfile.TemporaryDirectory(prefix="hu-window-") as temp:
         if form:
             cred = b""
@@ -74,6 +77,8 @@ def main():
             errors.append("no frame or session closed unexpectedly")
         if hp:
             video = last.get("video", {})
+            if args.no_nvdec and str(video.get("backend","")).startswith("nvdec"):
+                errors.append("disabled driver used")
             if not video.get("commits") or last.get("rfb"):
                 errors.append("no native HP commitment")
             if args.density == "4k" and video.get("pixels") != [3840, 2160]:

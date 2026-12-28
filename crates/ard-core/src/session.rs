@@ -139,6 +139,19 @@ impl SessionControl {
         }
     }
 
+    /// The visible surface may accept local interactions. This is a snapshot
+    /// for the UI and the cursor sampler. The writer checks the gate again.
+    pub fn accepts_input(&self) -> bool {
+        !self.shared.closed.load(Ordering::Acquire)
+            && self.shared.advanced.writable().is_ok()
+            && self
+                .shared
+                .advanced
+                .route
+                .as_ref()
+                .is_none_or(|r| r.input())
+    }
+
     pub fn pointer(&self, x: u16, y: u16, buttons: u8) -> Result<(), Error> {
         self.shared.queue(Input::Pointer {
             x,
@@ -1285,6 +1298,7 @@ mod tests {
     #[test]
     fn view_only_is_a_session_boundary_and_cannot_be_promoted() {
         let (rfb, control) = advanced_rfb(true);
+        assert!(!control.accepts_input());
         assert!(control.set_view_only(false).is_err());
         assert!(control.clipboard("ignored").is_err());
         assert!(control.key(120, true).is_err());
@@ -1304,8 +1318,10 @@ mod tests {
         control.key(120, true).unwrap();
         control.magnify(1, 0, 1, 1.25).unwrap();
         control.set_view_only(true).unwrap();
+        assert!(!control.accepts_input());
         assert!(control.key(122, true).is_err());
         control.set_view_only(false).unwrap();
+        assert!(control.accepts_input());
         control.key(121, true).unwrap();
         let mut pointer = PointerState::default();
         let mut geometry = rfb.shared.geometry().2;

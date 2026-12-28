@@ -168,6 +168,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         session.control.clone(),
         surface,
         false,
+        true,
         Arc::new(move |event| {
             let _ = tx.send(event);
         }),
@@ -184,6 +185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         while let Ok(event) = rx.try_recv() {
             match event {
+                Notice::CursorHidden(_) => (),
                 Notice::Waiting(reason) => println!("waiting={reason}"),
                 Notice::Failed { generation, detail } => {
                     eprintln!("decoder_failure={detail} generation={generation}");

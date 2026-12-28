@@ -17,6 +17,7 @@ use std::{
 #[derive(Default)]
 pub struct Status {
     pub last: Option<Presented>,
+    pub cursor_hidden: bool,
     pub network: Option<Box<MediaStats>>,
     pub failed: Option<&'static str>,
     pub waiting_for: Option<&'static str>,
@@ -97,6 +98,7 @@ impl Pending {
         control: SessionControl,
         surface: VideoSurface,
         wide: bool,
+        nvdec: bool,
     ) -> Result<Player, String> {
         let ctx = ctx.clone();
         let events = self.status.clone();
@@ -104,6 +106,7 @@ impl Pending {
         let observer = Arc::new(move |event| {
             let mut state = events.lock().unwrap();
             match event {
+                Notice::CursorHidden(hidden) => state.cursor_hidden = hidden,
                 Notice::Waiting(reason) => state.waiting_for = Some(reason),
                 Notice::Presented(shown) => {
                     state.waiting_for = None;
@@ -112,6 +115,7 @@ impl Pending {
                         .is_none_or(|last| last.stream.generation != shown.stream.generation);
                     output.shown(shown.stream.generation, shown.stamp, shown.shown_at);
                     if fresh {
+                        state.cursor_hidden = false;
                         state.times.clear();
                     }
                     while state.times.len() >= 4096
@@ -130,6 +134,7 @@ impl Pending {
                 }
                 Notice::Failed { detail, .. } => {
                     output.reset();
+                    state.cursor_hidden = false;
                     state.failed = Some(detail);
                     state.last = None;
                 }
@@ -141,7 +146,7 @@ impl Pending {
         });
         let playback = self
             .input
-            .start(control, surface, wide, observer)
+            .start(control, surface, wide, nvdec, observer)
             .map_err(|e| e.to_string())?;
         Ok(Player {
             playback,
