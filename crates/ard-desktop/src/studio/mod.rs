@@ -627,6 +627,8 @@ impl Studio {
         let hp = viewer.player.is_some();
         if !self.config.is_virtual()
             || self.mode.mini
+            // F11 over a mini preview is temporary and returns to mini.
+            || self.mini.is_some()
             || self.minimized
             || self.resizing
             || hp && self.state != State::Streaming

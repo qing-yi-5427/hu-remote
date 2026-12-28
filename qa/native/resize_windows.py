@@ -1,0 +1,442 @@
+"""Exercise HP window following against a loopback-only resize peer.
+
+Use the same saved window, drag, pending keyboard and pointer events for
+the v0.3.5 Windows binary and a native build. No OS input injection,
+desktop activation, remote addresses or real accounts are accepted.
+"""
+
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import pywintypes
+import win32api
+import win32con as con
+import win32gui as gui
+from cryptography.hazmat.primitives.asymmetric import rsa
+from hp_clicks.driver import select_window, validate
+from lan import ROOT
+from process_tree import run
+from windows_ab import BASELINE, write
+
+sys.path.insert(0, str(ROOT / "android/tests"))
+import hp_fixture as hp
+import resize_fixture as rx
+
+
+class Peer(rx.ResizePeer):
+    def virtual_request(self, message):
+        self.stats.setdefault("launchModes", []).append(rx.request_size(message))
+
+
+@contextmanager
+def dpi_context():
+    set_thread = ctypes.windll.user32.SetThreadDpiAwarenessContext
+    set_thread.argtypes = [ctypes.c_void_p]
+    set_thread.restype = ctypes.c_void_p
+    before = set_thread(-4)
+    if not before:
+        raise OSError("thread DPI")
+    try:
+        yield
+    finally:
+        set_thread(before)
+
+
+def caption(dpi):
+    return (38 * dpi + 48) // 96
+
+
+def stage(directory, port):
+    """Create a throwaway saved layout in the child's LOCALAPPDATA."""
+    with dpi_context():
+        monitor = win32api.GetMonitorInfo(win32api.MonitorFromPoint((0, 0), 1))
+        dpi = ctypes.windll.user32.GetDpiForSystem()
+    if not 48 <= dpi <= 960:
+        raise RuntimeError("invalid system DPI")
+    width, height = rx.INITIAL
+    client = [width, height + caption(dpi)]
+    work = monitor["Work"]
+    bounds = monitor["Monitor"]
+    area = [work[2] - work[0], work[3] - work[1]]
+    if any(w < n + 12 for w, n in zip(area, client)):
+        raise RuntimeError("the 1080p test window does not fit on the primary display")
+    layout = {
+        "client": client,
+        "maximized": False,
+        "dpi": dpi,
+        "display": monitor["Device"],
+        "offset": [12, 12],
+        "work": area,
+        "desktop": [bounds[2] - bounds[0], bounds[3] - bounds[1]],
+    }
+    digest = hashlib.sha256(f"127.0.0.1\0{port}".encode()).hexdigest()
+    folder = Path(directory) / "PerchDesk/window-sizes"
+    folder.mkdir(parents=True)
+    write(folder / f"{digest}.json", layout)
+    return client, dpi
+
+
+def event_point(x, y):
+    return (y & 0xFFFF) << 16 | (x & 0xFFFF)
+
+
+class Driver:
+    def __init__(self, fixture, legacy, client, dpi):
+        self.fixture, self.legacy = fixture, legacy
+        self.client = tuple(client)
+        self.dpi = dpi
+        self.done = threading.Event()
+        self.stop = threading.Event()
+        self.thread = None
+        self.errors = []
+        self.bounds = []
+        self.phase = "login"
+
+    def observe(self, desktop, group, pid, signals):
+        if self.thread is not None or "AUTHENTICATED" not in signals:
+            return
+        handles = [int(s[7:]) for s in signals if s.startswith("WINDOW:")]
+        if len(handles) != 1 or self.fixture.peer is None:
+            return
+        self.thread = threading.Thread(
+            target=self.drive, args=(desktop, group, pid, handles[0]), daemon=True
+        )
+        self.thread.start()
+
+    def finish(self):
+        self.stop.set()
+        if self.thread:
+            self.thread.join(2)
+            if self.thread.is_alive():
+                self.errors.append("driver timeout")
+
+    def until(self, phase, condition, limit=5):
+        self.phase = phase
+        deadline = time.monotonic() + limit
+        while not condition():
+            if self.stop.wait(0.01) or self.fixture.ended.is_set() or time.monotonic() >= deadline:
+                raise TimeoutError(phase)
+
+    def wait(self, duration):
+        if self.stop.wait(duration) or self.fixture.ended.is_set():
+            raise TimeoutError(self.phase)
+
+    def drive(self, desktop, group, pid, root):
+        try:
+            desktop.SetThreadDesktop()
+            with dpi_context():
+                self.sequence(group, pid, root)
+        except (ValueError, RuntimeError, OSError, pywintypes.error) as exc:
+            self.errors.append(f"{self.phase}/{type(exc).__name__}")
+        finally:
+            self.done.set()
+
+    def sequence(self, group, pid, root):
+        peer = self.fixture.peer
+        s = peer.stats
+        self.until("initial-picture", lambda: s["frames"] >= 90)
+        target = select_window(group, pid, root, self.legacy)
+        get_dpi = ctypes.windll.user32.GetDpiForWindow
+        get_dpi.argtypes = [ctypes.c_void_p]
+        if get_dpi(root) != self.dpi:
+            raise ValueError("DPI mismatch")
+
+        def check():
+            validate(group, pid, root, target)
+
+        def post(event, flags, pos):
+            check()
+            gui.PostMessage(target, event, flags, pos)
+
+        def client():
+            check()
+            return tuple(gui.GetClientRect(root)[2:])
+
+        def center(width, height):
+            check()
+            x, y = gui.ClientToScreen(root, (width // 2, caption(self.dpi) + height // 2))
+            return event_point(*gui.ScreenToClient(target, (x, y)))
+
+        def resize(width, height):
+            size = width, height + caption(self.dpi)
+            current = client()
+            left, top, right, bottom = gui.GetWindowRect(root)
+            gui.SetWindowPos(
+                root,
+                0,
+                0,
+                0,
+                size[0] + right - left - current[0],
+                size[1] + bottom - top - current[1],
+                con.SWP_NOACTIVATE | con.SWP_NOMOVE | con.SWP_NOZORDER | 0x4000,  # ASYNCWINDOWPOS
+            )
+            self.until("window-size", lambda: client() == size)
+            self.bounds.append(client())
+
+        self.bounds.append(client())
+        if self.bounds[0] != self.client:
+            raise ValueError("saved layout not restored")
+        if not self.legacy:
+            # winit processes pointer and key events only when its window
+            # has received both notifications. Do not activate the desktop.
+            post(con.WM_NCACTIVATE, 1, -1)
+            post(con.WM_SETFOCUS, 0, 0)
+
+        old = center(*rx.INITIAL)
+        post(con.WM_MOUSEMOVE, 0, old)
+        post(con.WM_LBUTTONDOWN, con.MK_LBUTTON, old)
+        self.until("drag-start", lambda: s["dragDown"] == 1)
+        resize(*rx.TARGET)
+        self.wait(0.42)
+        point = center(*rx.TARGET)
+        post(con.WM_LBUTTONUP, 0, point)
+        self.until("first-reoffer", peer.pending.is_set)
+
+        # Negatives come before F8, the only event that releases the peer's
+        # unchanged answer. Keep a button down until that stream is running.
+        post(con.WM_MOUSEMOVE, 0, point)
+        post(con.WM_LBUTTONDOWN, con.MK_LBUTTON, point)
+        wheel = gui.ClientToScreen(root, (640, 360 + caption(self.dpi)))
+        post(con.WM_MOUSEWHEEL, 120 << 16 | con.MK_LBUTTON, event_point(*wheel))
+        self.wait(0.1)
+        key = (win32api.MapVirtualKey(con.VK_F8, 0) << 16) | 1
+        post(con.WM_KEYDOWN, con.VK_F8, key)
+        self.wait(0.04)
+        post(con.WM_KEYUP, con.VK_F8, key | 0xC0000000)
+        self.until(
+            "unchanged-picture",
+            lambda: (
+                s["f8WhilePending"] and s["offers"] == 2 and s["frames"] >= s["initialFrames"] + 24
+            ),
+        )
+        post(con.WM_RBUTTONDOWN, con.MK_LBUTTON | con.MK_RBUTTON, point)
+        post(con.WM_LBUTTONUP, con.MK_RBUTTON, point)
+        post(con.WM_RBUTTONUP, 0, point)
+        self.until("second-reoffer", peer.resized.is_set)
+        before = s["frames"]
+        self.until("resized-picture", lambda: s["frames"] >= before + 90)
+        self.phase = "center-click"
+        point = center(*rx.TARGET)
+        post(con.WM_MOUSEMOVE, 0, point)
+        post(con.WM_LBUTTONDOWN, con.MK_LBUTTON, point)
+        post(con.WM_LBUTTONUP, 0, point)
+        self.until("click-release", peer.clicked.is_set)
+        # 22 physical points must not trigger an extra request on window@1.
+        resize(1302, 720)
+        self.wait(0.65)
+        self.phase = "complete"
+
+
+class Fixture:
+    def __init__(self):
+        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.media = rx.streams()
+        self.peer = None
+        self.ended = threading.Event()
+        self.stop = threading.Event()
+        self.errors = []
+
+    @contextmanager
+    def listen(self):
+        with hp.listen(0) as listener:
+            listener.settimeout(0.2)
+            worker = threading.Thread(target=self.serve, args=(listener,), daemon=True)
+            worker.start()
+            try:
+                yield listener.getsockname()[1]
+            finally:
+                self.stop.set()
+                worker.join(6)
+                if worker.is_alive():
+                    self.errors.append("peer cleanup")
+
+    def serve(self, listener):
+        try:
+            while not self.stop.is_set():
+                try:
+                    client, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with client:
+                    client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    link = hp.Link(None)
+                    try:
+                        self.peer = Peer(
+                            client,
+                            self.key,
+                            lambda: None,
+                            link,
+                            self.media,
+                            require_drag=True,
+                            require_click=True,
+                        )
+                        self.peer.run()
+                    finally:
+                        link.close()
+                    return
+        except (hp.ProtocolError, OSError, ValueError, RuntimeError, EOFError) as exc:
+            self.errors.append(type(exc).__name__)
+        finally:
+            self.ended.set()
+
+
+def verify(row):
+    errors = list(row["errors"])
+    peer, driver, process = row["peer"], row["driver"], row["process"]
+    errors.extend(rx.failures(peer))
+    if row["launchModes"] != [list(rx.INITIAL)]:
+        errors.append("launch mode")
+    if driver["phase"] != "complete":
+        errors.append("window sequence")
+    margin = caption(row["dpi"])
+    if driver["bounds"] != [[w, h + margin] for w, h in (rx.INITIAL, rx.TARGET, (1302, 720))]:
+        errors.append("window bounds")
+    if peer.get("requireDrag") is not True or peer.get("requireClick") is not True:
+        errors.append("disabled interaction")
+    if peer.get("centerClick") is not True:
+        errors.append("center coordinates")
+    if row["exchange"] is not False:
+        errors.append("exchange")
+    legacy = row["build"] == "release"
+    if legacy != (row["sha256"] == BASELINE):
+        errors.append("baseline identity")
+    if process.get("web") is not legacy:
+        errors.append("runtime")
+    if not process.get("requested") or any(
+        process[k] for k in ("code", "timed_out", "children_left", "worker_failed", "forced")
+    ):
+        errors.append("shutdown")
+    if any(process["events"].count(k) != 1 for k in ("LOGIN", "AUTHENTICATED", "WINDOW")):
+        errors.append("login")
+    return sorted(set(errors))
+
+
+def execute(exe, sha, build, out):
+    fixture = Fixture()
+    with tempfile.TemporaryDirectory() as directory, fixture.listen() as port:
+        client, dpi = stage(directory, port)
+        driver = Driver(fixture, build == "release", client, dpi)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.upper().startswith(("HU_QA_", "PERCHDESK_QA_"))
+        }
+        env.update(LOCALAPPDATA=directory, PERCHDESK_LANGUAGE="zh-CN")
+        if build == "release":
+            env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--mute-audio"
+        argv = [
+            str(exe),
+            "--studio",
+            "--login-report",
+            "1",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--session",
+            "highperf",
+            "--density",
+            "physical",
+            "--native-gpu",
+            "1",
+            "--codec",
+            "h264",
+            "--credentials-stdin",
+            "1",
+            "--autostart",
+            "1",
+            "--reconnect",
+            "0",
+            "--clipboard",
+            "0",
+            "--clipboard-to-mac",
+            "0",
+            "--clipboard-to-windows",
+            "0",
+            "--view-only",
+            "0",
+        ]
+        cred = json.dumps({"username": "fixture", "password": "fixture-pass"}).encode()
+
+        def finished(events, _elapsed):
+            return (
+                driver.done.is_set()
+                or fixture.ended.is_set()
+                or any(name == "MANUAL" for name, _ in events)
+            )
+
+        result, rows = run(
+            argv,
+            env,
+            cred,
+            30,
+            Path(directory) / "process.log",
+            finished,
+            sample_ms=200,
+            private_driver=driver,
+        )
+
+    stats = fixture.peer.stats if fixture.peer else {}
+    observed = [r["web_runtime"] for r in rows if "web_runtime" in r]
+    process = {
+        k: result[k]
+        for k in (
+            "code",
+            "timed_out",
+            "requested",
+            "children_left",
+            "worker_failed",
+            "forced",
+        )
+    }
+    process.update(
+        events=[s for s, _ in result["events"]],
+        web=any(observed) if observed else None,
+    )
+    row = {
+        "build": build,
+        "sha256": sha,
+        "dpi": dpi,
+        "peer": rx.result(stats),
+        "process": process,
+        "driver": {"phase": driver.phase, "bounds": [list(b) for b in driver.bounds]},
+        "launchModes": [list(m) for m in stats.get("launchModes", [])],
+        "errors": driver.errors + fixture.errors,
+        "exchange": any(
+            stats.get(k) for k in ("uploads", "downloads", "imageFromMac", "imageToMac")
+        ),
+    }
+    row["failures"] = verify(row)
+    write(out / "resize.json", row)
+    return row
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build", choices=("release", "native"), required=True)
+    parser.add_argument("--exe", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    exe = args.exe.resolve(strict=True)
+    sha = hashlib.sha256(exe.read_bytes()).hexdigest()
+    if (sha == BASELINE) != (args.build == "release"):
+        parser.error("wrong build identity")
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    row = execute(exe, sha, args.build, out)
+    print(json.dumps(row))
+    return int(bool(row["failures"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

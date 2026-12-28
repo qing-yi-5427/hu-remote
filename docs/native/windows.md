@@ -309,3 +309,14 @@ cargo test -p ard-desktop --no-default-features --bin hu-remote studio::follow
 ```
 
 在 v0.3.5 独立源码树上首条命令对应的三个文件合计 101 项通过。独立编译窗口跟随与显示模式模块通过 9 项。完整客户端、真实窗口和换屏协商按单独的运行记录判定。
+
+Windows 配对回环在临时配置中按测试端口保存普通窗口的位置和大小，使用 `physical` 跟随，在 150% 缩放时给 1920×1080 画面另留 57 个标题栏像素。先核对首条 0x1d 的逻辑和实际尺寸。再按住左键，改变窗口到 1280×720，超过 250 毫秒后松开。对端等 F8 按下和松开后才回复原尺寸，第二次请求才答复目标尺寸。客户端还要在重协商期间拦截滚轮和按键组合，在最终画面上发出一次坐标为 (640,360) 的左键点击，之后 22 点宽度变化不应触发协商。
+
+```powershell
+python -B android/tests/media-fixtures.py
+python -B android/tests/media-fixtures.py --resize
+python -B qa/native/resize_windows.py --build release --exe .work/stable/hu-remote.exe --output .work/resize-reference
+python -B qa/native/resize_windows.py --build native --exe target/release/hu-remote.exe --output .work/resize-native
+```
+
+两台客户端依次使用同一组合成媒体，在不切换到前台的独立桌面运行。只向测试进程及其作业对象内的子窗口投递消息。此测试覆盖加密对端收到的事件与内容区域的物理像素换算，不判断物理显示器的扫描延时、声音或真实鼠标手感。

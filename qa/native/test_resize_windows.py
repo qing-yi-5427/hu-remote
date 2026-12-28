@@ -1,0 +1,106 @@
+"""Acceptance logic only. Never creates a window or a media session."""
+
+import unittest
+from copy import deepcopy
+
+from resize_windows import BASELINE, caption, event_point, verify
+
+
+class WindowsResize(unittest.TestCase):
+    def setUp(self):
+        self.row = {
+            "build": "native",
+            "sha256": "0" * 64,
+            "dpi": 144,
+            "errors": [],
+            "launchModes": [[1920, 1080]],
+            "exchange": False,
+            "driver": {"phase": "complete", "bounds": [[1920, 1137], [1280, 777], [1302, 777]]},
+            "process": {
+                "events": ["WINDOW", "LOGIN", "AUTHENTICATED"],
+                "web": False,
+                "requested": True,
+                "code": 0,
+                "worker_failed": False,
+                "timed_out": False,
+                "forced": False,
+                "children_left": 0,
+            },
+            "peer": {
+                "authenticated": True,
+                "encrypted": True,
+                "virtualRequest": True,
+                "requestCount": 2,
+                "offers": 3,
+                "retryAnswered": True,
+                "initialFrames": 120,
+                "unchangedFrames": 50,
+                "finalFrames": 120,
+                "videoFeedback": 200,
+                "audioFeedback": 33,
+                "rejectedFeedback": 0,
+                "f8WhilePending": True,
+                "keyDown": 1,
+                "keyUp": 1,
+                "otherKeys": 0,
+                "held": 0,
+                "pendingPointers": 0,
+                "gestures": 0,
+                "outOfBounds": 0,
+                "buttons": 0,
+                "otherButtons": 0,
+                "requireDrag": True,
+                "dragDown": 1,
+                "dragUp": 1,
+                "heldMs": 430,
+                "requireClick": True,
+                "clickDown": 1,
+                "clickUp": 1,
+                "centerClick": True,
+                "clipboardToMac": 0,
+                "clipboardFromMac": 0,
+                "closed": True,
+                "workerStopped": True,
+                "workerStopTimeouts": 0,
+            },
+        }
+
+    def test_physical_caption_and_signed_screen_coordinates(self):
+        self.assertEqual([caption(dpi) for dpi in [96, 120, 144, 168, 192]], [38, 48, 57, 67, 76])
+        self.assertEqual(event_point(-2, -1), 0xFFFFFFFE)
+        self.assertEqual(verify(self.row), [])
+
+    def test_same_window_and_input_contract_for_webview_and_native(self):
+        self.row.update(build="release", sha256=BASELINE)
+        self.assertIn("runtime", verify(self.row))
+        self.row["process"]["web"] = True
+        self.assertEqual(verify(self.row), [])
+        self.row.update(build="native")
+        self.assertIn("baseline identity", verify(self.row))
+
+    def test_rejection_of_unconfirmed_click_or_extra_request(self):
+        for key, wrong in [
+            ("pendingPointers", 1),
+            ("gestures", 1),
+            ("otherKeys", 1),
+            ("heldMs", 220),
+            ("requireDrag", False),
+            ("requireClick", False),
+            ("centerClick", False),
+            ("requestCount", 3),
+            ("unchangedFrames", 0),
+            ("workerStopped", False),
+            ("buttons", 1),
+            ("keyDown", 2),
+            ("clipboardFromMac", 1),
+        ]:
+            with self.subTest(key=key):
+                row = deepcopy(self.row)
+                row["peer"][key] = wrong
+                self.assertTrue(verify(row))
+
+    def test_restored_size_and_process_ownership_are_independent(self):
+        self.row["launchModes"] = [[1680, 1024]]
+        self.row["driver"]["bounds"].pop()
+        self.row["process"].update(web=None, children_left=1)
+        self.assertEqual(verify(self.row), ["launch mode", "runtime", "shutdown", "window bounds"])

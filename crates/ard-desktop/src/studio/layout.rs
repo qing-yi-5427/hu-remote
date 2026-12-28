@@ -1,7 +1,7 @@
 //! A fixed-content viewport is measured in physical pixels. Only the title
 //! strip follows DPI. A fixed 4K *remote desktop* still uses normal sizing.
 use super::{BAR, Config, MIN, Studio, VirtualResolution};
-use ard_links::window_size::{Display, FixedWindowSize, MachineKey};
+use ard_links::window_size::{Display, FixedWindowSize, MachineKey, WindowSize};
 use eframe::egui::{Context, Vec2, ViewportCommand, vec2};
 
 #[derive(Default)]
@@ -30,7 +30,30 @@ impl Config {
 
     pub fn window_sizes(&self) -> (Vec2, Vec2) {
         let Some(size) = self.fixed_size() else {
-            return (vec2(1120., 720.), MIN);
+            // The first update can submit the login before winit has applied
+            // the restored HWND bounds. Start with the same fitted client
+            // size as the original Studio to avoid a spurious HP re-offer.
+            let key = self.key();
+            let saved = key.as_ref().and_then(MachineKey::load);
+            let previous = if saved.is_none() {
+                key.as_ref().and_then(MachineKey::legacy_size)
+            } else {
+                None
+            };
+            let display = Display::target(saved.as_ref(), 0);
+            let initial = previous.unwrap_or(WindowSize {
+                width: 1120,
+                height: 720,
+            });
+            let minimum = WindowSize {
+                width: MIN.x as u32,
+                height: MIN.y as u32,
+            };
+            let [width, height] = display
+                .geometry(saved.as_ref(), initial, minimum, None)
+                .client;
+            let points = vec2(width as f32, height as f32) / display.scale() as f32;
+            return (points, MIN);
         };
         let saved = self
             .key()
