@@ -1,0 +1,26 @@
+# 互 · Android 原生开发预览
+
+这个目录供本机验证。候选编号、源码提交、APK 与库文件摘要见 `manifest.json`。应用沿用原项目版本号，使用独立包名 `top.qyvega.hu.nativeqa.preview` 和本地开发签名，关闭调试。此包未发布，尚未通过真机与性能验收。
+
+## 安装前检查
+
+支持 Android 11 及以上，包含 arm64-v8a、armeabi-v7a、x86_64。安装文件为 `Hu-Remote-native.apk`。请把 `hu-android-aac-source.zip` 和其余校验文件一并保留。
+
+从交付记录取得 `SHA256SUMS` 的 SHA-256，在此目录运行下列命令。先核对第一条命令的输出，再执行本地脚本。完整校验需要 Python 3.11 或更高版本、JDK、Android SDK Build Tools 及指向 SDK 的 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT`。
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath ./SHA256SUMS
+python -B ./verify/check_delivery.py --expected $trustedDigest
+```
+
+`$trustedDigest` 使用从交付记录取得的 64 位十六进制摘要。只想核对文件、源码和 APK 内容时，可以给第二条命令加 `--archives-only`。该选项跳过 SDK 的签名及清单复核。校验脚本不联网、不安装程序、不访问设备或签名密钥。
+
+## 启动和回滚
+
+核对成功后，在目标设备的系统安装器中打开 APK，启动“互”。首次使用时添加 Mac。Mac 端仍使用系统屏幕共享，无需安装附加服务。正式版和预览版的数据相互隔离，本包不会读取正式版保存的账户。需要输入登录密码的操作仍需确认 Mac 焦点并完成本机验证。
+
+上一预览包和当前包具有相同签名、包名和版本码，旧包摘要见 `manifest.json` 的 `previousApkSha256`。只有核对相同来源的签名与摘要后，才建议在原预览上保留数据覆盖安装。需要回退时，按原方式覆盖安装已保留的上一预览包。专用模拟器可使用显式指定设备的 `adb -s <序列号> install -r <已核对的旧包>`。遇到签名冲突，请停止安装并保留原有数据，勿清除应用或卸载正式版。回退不能撤销远端操作。
+
+## 许可与可替换解码器
+
+APK 中的 `assets/notices.txt` 随包提供第三方许可。授权为 LGPL 2.1 或更高版本的独立动态库 `libhuaac.so` 包含 FFmpeg 9.0 和 AAC-ELD、HEVC 解码适配器。可以修改、更换该库，也可以为调试修改而逆向分析。对应完整源码、上游归档、适配器、许可证、构建及替换步骤见同目录源码包的 `AAC-NOTICE.txt`。修改后的库请用另行签名的测试包验证。应用运行时不锁定库摘要。
