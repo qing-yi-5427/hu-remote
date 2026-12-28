@@ -702,8 +702,7 @@ impl Codecs {
     pub(crate) fn release_peak(&mut self) {
         self.compressed = Vec::new();
         for inflater in [&mut self.zlib, &mut self.zrle, &mut self.reduced_color] {
-            inflater.output = Vec::new();
-            inflater.written = 0;
+            inflater.release_peak();
         }
     }
 }
@@ -715,6 +714,11 @@ pub(crate) struct Inflate {
 }
 
 impl Inflate {
+    pub(crate) fn release_peak(&mut self) {
+        self.output = Vec::new();
+        self.written = 0;
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             decoder: Decompress::new(true),

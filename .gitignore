@@ -17,6 +17,8 @@
 /tools/*
 !/tools/package.py
 !/tools/native_build.py
+!/tools/build_native_audio.py
+!/tools/build_native_audio/
 !/tools/generate_license_catalog.py
 !/qa/
 /qa/*
