@@ -84,6 +84,10 @@ class CodecProbe : Instrumentation() {
                 "tablet4" -> video(3408, 2272, 4)
                 "uhd" -> video(3840, 2160, 1)
                 "uhd4" -> video(3840, 2160, 4)
+                "matrix-legacy", "matrix-avc", "matrix-hevc420", "matrix-hevc444" -> {
+                    stage = "matrix"
+                    MatrixProbe(mode, targetContext.assets, result) { guard() }.run()
+                }
                 "hevc420" -> video(1920, 1080, 4, hevc = 420)
                 "hardware444" -> video(1920, 1080, 4, hevc = 444)
                 "hardware444-uhd" -> video(3840, 2160, 4, hevc = 444)

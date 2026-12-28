@@ -19,6 +19,11 @@ import time
 from pathlib import Path
 from zipfile import BadZipFile
 
+if __package__:
+    from . import media_colors
+else:
+    import media_colors
+
 ANDROID = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ANDROID / "tools"))
 import native_libraries
@@ -67,6 +72,7 @@ STAGES = {
     "decode",
     "drain",
     "markers",
+    "matrix",
     "release",
     "done",
 }
@@ -103,6 +109,7 @@ COUNTERS = {
     "commitsHz",
     "drained",
     "p3Pictures",
+    "matrixSets",
     "markerMask",
     "codecError",
     "releaseErrors",
@@ -162,7 +169,8 @@ def verify_manifest(text):
     check(re.search(r'(?m)^\s*A: package="' + re.escape(PACKAGE) + '"', text), "wrong package")
     for field, value in (("name", CLASS), ("targetPackage", PACKAGE)):
         check(
-            re.search(r":" + field + r'\(0x[0-9a-f]+\)="' + re.escape(value) + '"', text), "wrong instrumentation"
+            re.search(r":" + field + r'\(0x[0-9a-f]+\)="' + re.escape(value) + '"', text),
+            "wrong instrumentation",
         )
     check(re.search(r":debuggable\(0x[0-9a-f]+\)=true", text), "debug only")
 
@@ -219,7 +227,11 @@ def sample(raw, case, emulator):
             or key in BOOL
             and type(value) is bool
             or (key in COUNTERS or key in TIMES)
-            and number(value),
+            and number(value)
+            or case in media_colors.CASES
+            and key in media_colors.KEYS
+            and type(value) is int
+            and 0 <= value <= 0xFFFFFF,
             "unexpected probe metric",
         )
     if row.get("passed") is not True:
@@ -233,6 +245,18 @@ def sample(raw, case, emulator):
         and "hardware" in row,
         "incomplete probe",
     )
+    if case in media_colors.CASES:
+        check(
+            row.get("matrixSets") == 6
+            and row.get("releaseErrors") == 0
+            and row.get("codecError") == 0
+            and row.get("planarHevc") is (case == "matrix-hevc444")
+            and (not row["planarHevc"] or row.get("hardware") is False)
+            and media_colors.KEYS.issubset(row),
+            "incomplete color readback",
+        )
+        details = media_colors.assess(row)
+        return {**row, "case": case, "colors": details, "passed": all(v["matches"] for v in details.values())}
     if case in AUDIO:
         check(
             row.get("decoded", 0) == 150
@@ -262,7 +286,9 @@ def sample(raw, case, emulator):
                 )
             if case.startswith("hardware"):
                 check(row["hardware"] is True and row.get("planarHevc") is False, "expected hardware HEVC")
-        check(tuple(row.get(key) for key in ("width", "height", "stripes")) == SIZES[case], "wrong video mode")
+        check(
+            tuple(row.get(key) for key in ("width", "height", "stripes")) == SIZES[case], "wrong video mode"
+        )
         check(
             row.get("markerMask") == (1 << row["stripes"]) - 1
             and row.get("codecError") == 0
@@ -343,7 +369,9 @@ class Device:
             self.verify_digest(digest)
             for case in cases:
                 self.verify()
-                raw = self.adb("shell", "am", "instrument", "-w", "-r", "-e", "case", case, RUNNER, timeout=35)
+                raw = self.adb(
+                    "shell", "am", "instrument", "-w", "-r", "-e", "case", case, RUNNER, timeout=35
+                )
                 row = sample(raw, case, self.emulator)
                 report["samples"].append(row)
                 print(case, row["stage"], row.get("commitsHz", row.get("pcmFrames", "-")), flush=True)
@@ -365,7 +393,7 @@ def main():
     select = parser.add_mutually_exclusive_group(required=True)
     select.add_argument("--idle-model", help="exact model of the sole authorized, locked and sleeping tablet")
     select.add_argument("--disposable-emulator", help="serial of the dedicated HuNativeQA emulator")
-    parser.add_argument("--cases", nargs="+", choices=[*AUDIO, *SIZES], default=CASES)
+    parser.add_argument("--cases", nargs="+", choices=[*AUDIO, *SIZES, *media_colors.CASES], default=CASES)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     if len(set(args.cases)) != len(args.cases):

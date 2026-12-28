@@ -70,6 +70,8 @@ try {
         Confirm-BuildStep 'UHD media samples'
         & python -B tests/media-fixtures.py --hevc
         Confirm-BuildStep 'HEVC media samples'
+        & python -B tests/media_colors.py
+        Confirm-BuildStep 'Matrix and range media samples'
     } elseif ($IncludeTests) {
         & python -B tests/media-fixtures.py --hevc-p3
         Confirm-BuildStep 'HEVC lifecycle test sample'

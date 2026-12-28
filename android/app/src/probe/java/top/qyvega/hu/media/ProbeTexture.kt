@@ -71,7 +71,10 @@ internal class ProbeTexture : Closeable {
 
     /** Read just one pixel per band, after the timed sample, from the colored
      * left edge in media-fixtures.py. A complete frame has every bit set. */
-    fun markerMask(width: Int, stripes: Int, verify444: Boolean, verifyP3: Boolean): Int {
+    fun markerMask(
+        width: Int, stripes: Int, verify444: Boolean, verifyP3: Boolean,
+        patch: ((row: Int, rgb: Int) -> Unit)? = null,
+    ): Int {
         val program = GL.glCreateProgram()
         val ok = IntArray(1)
         fun compile(type: Int, source: String) {
@@ -143,7 +146,7 @@ internal class ProbeTexture : Closeable {
                 }
             }
         }
-        if (verifyP3) {
+        if (verifyP3 || patch != null) {
             // TV-range BT.709 YUV (140,125,100) decodes to Display P3
             // (94,160,138). Linearize, transform and re-encode to SDR sRGB.
             val srgb = intArrayOf(69, 162, 137)
@@ -152,10 +155,13 @@ internal class ProbeTexture : Closeable {
             GL.glReadPixels(0, 0, 1, stripes, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, pixels)
             check(GL.glGetError() == GL.GL_NO_ERROR)
             repeat(stripes) { row ->
+                var rgb = 0
                 for (c in srgb.indices) {
                     val actual = pixels.get(4 * row + c).toInt() and 255
-                    check(kotlin.math.abs(actual - srgb[c]) <= 3)
+                    if (verifyP3) check(kotlin.math.abs(actual - srgb[c]) <= 3)
+                    rgb = (rgb shl 8) or actual
                 }
+                patch?.invoke(row, rgb)
             }
         }
         GL.glDeleteProgram(program)
