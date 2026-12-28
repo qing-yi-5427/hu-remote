@@ -70,6 +70,8 @@ pub(super) struct Transport {
     ports: [u16; 2],
     receiver: MediaReceiver,
     outgoing: VecDeque<Sealed>,
+    #[cfg(all(windows, feature = "qa"))]
+    clock: Option<super::feedback_clock::FeedbackClock>,
     pub sent: u64,
     pub rejected: [u64; 2],
     pub rejected_port: [u64; 2],
@@ -87,8 +89,14 @@ impl Transport {
     }
 
     fn send(&mut self, packet: &Sealed) -> io::Result<bool> {
+        #[cfg(all(windows, feature = "qa"))]
+        let start = self.clock.as_ref().map(|_| super::feedback_clock::ticks());
         match self.udp[packet.channel].send_to(&packet.data[..packet.size], packet.addr) {
             Ok(sent) if sent == packet.size => {
+                #[cfg(all(windows, feature = "qa"))]
+                if let (Some(clock), Some(start)) = (&mut self.clock, start) {
+                    clock.sent(packet.channel, start);
+                }
                 self.sent += 1;
                 Ok(true)
             }
@@ -209,6 +217,8 @@ impl MediaSession {
             ports: remote,
             receiver: MediaReceiver::default(),
             outgoing: VecDeque::new(),
+            #[cfg(all(windows, feature = "qa"))]
+            clock: super::feedback_clock::FeedbackClock::for_peer(peer),
             sent: 0,
             rejected: [0; 2],
             rejected_port: [0; 2],
@@ -276,6 +286,10 @@ impl MediaSession {
         self.ready = pending.queue;
         stream.startup_overflow = pending.overflow;
         self.stream = Some(stream);
+        #[cfg(all(windows, feature = "qa"))]
+        if let Some(clock) = &mut self.transport.clock {
+            clock.activated(config.generation);
+        }
         Ok(())
     }
 

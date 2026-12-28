@@ -10,6 +10,8 @@ mod color;
 mod control_timing;
 #[cfg(test)]
 mod differential;
+#[cfg(all(windows, feature = "qa"))]
+pub(crate) mod feedback_clock;
 mod nal;
 mod rtp;
 pub mod srtp;

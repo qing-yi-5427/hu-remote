@@ -888,6 +888,8 @@ impl Protocol {
                         shared
                             .signal(Signal::Negotiation {
                                 message1: encoding == 1110,
+                                #[cfg(all(windows, feature = "qa"))]
+                                read: crate::hp_media::feedback_clock::ticks(),
                                 bytes,
                             })
                             .map_err(io::Error::other)?;

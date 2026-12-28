@@ -182,7 +182,12 @@ pub(crate) struct Route {
 }
 
 pub(crate) enum Signal {
-    Negotiation { message1: bool, bytes: Vec<u8> },
+    Negotiation {
+        message1: bool,
+        bytes: Vec<u8>,
+        #[cfg(all(windows, feature = "qa"))]
+        read: i64,
+    },
     Gate(GateAction),
     Presented(u64),
     Resize(DisplayRequest),

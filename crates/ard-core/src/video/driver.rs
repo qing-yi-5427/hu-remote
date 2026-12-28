@@ -320,7 +320,14 @@ impl<'a> Driver<'a> {
     pub fn handle(&mut self, signal: Signal, pointer: &mut PointerState) -> Result<(), Error> {
         self.configure_cursor()?;
         match signal {
-            Signal::Negotiation { message1, bytes } => {
+            Signal::Negotiation {
+                message1,
+                bytes,
+                #[cfg(all(windows, feature = "qa"))]
+                read,
+            } => {
+                #[cfg(all(windows, feature = "qa"))]
+                let (before, dispatch) = (self.committed, crate::hp_media::feedback_clock::ticks());
                 if !self.route.hp() {
                     return Ok(());
                 }
@@ -330,6 +337,14 @@ impl<'a> Driver<'a> {
                 } else {
                     Input::Answer(&bytes)
                 })?;
+                #[cfg(all(windows, feature = "qa"))]
+                if !message1
+                    && before != self.committed
+                    && let Some(generation) = self.committed
+                    && let Ok((_, peer)) = self.shared.media_addresses()
+                {
+                    crate::hp_media::feedback_clock::received(peer, generation, read, dispatch);
+                }
             }
             Signal::Gate(action) => self.gate(action, pointer)?,
             Signal::Tick => self.tick(pointer)?,

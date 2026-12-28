@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pywintypes
+import resize_clock
 import win32api
 import win32con as con
 import win32gui as gui
@@ -48,6 +49,40 @@ class Peer(rx.ResizePeer):
 
     def virtual_request(self, message):
         self.stats.setdefault("launchModes", []).append(rx.request_size(message))
+
+
+class TimedPeer(Peer):
+    """Observe only existing sends and rejected events, with no extra reads or waits."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.answers = []
+        self.next_answer = False
+
+    def before_answer(self):
+        super().before_answer()
+        self.next_answer = True
+
+    def send(self, data):
+        if not self.next_answer:
+            return super().send(data)
+        self.next_answer = False
+        stats = self.stats
+        valid = (
+            stats["audioFeedback"] + stats["queuedAudioFeedback"],
+            stats["videoFeedback"] + stats["queuedVideoFeedback"],
+        )
+        start = resize_clock.counter()
+        super().send(data)
+        end = resize_clock.counter()
+        self.answers.append(resize_clock.Answer(start, end, valid))
+
+    def rejected_feedback(self, channel, packet, before_media):
+        observed = resize_clock.counter()
+        prior = self.stats["rejectedPriorFeedback"]
+        super().rejected_feedback(channel, packet, before_media)
+        if self.stats["rejectedPriorFeedback"] > prior:
+            self.answers[-1].rejected(channel, observed)
 
 
 @contextmanager
@@ -259,7 +294,10 @@ class Driver:
 
 
 class Fixture:
-    def __init__(self, *, drain_before_answer=False, target="720p", hz=60, motion=False, step=22):
+    def __init__(
+        self, *, drain_before_answer=False, target="720p", hz=60, motion=False, step=22, trace=False
+    ):
+        self.peer_class = TimedPeer if trace else Peer
         self.drain_before_answer = drain_before_answer
         self.target = TARGETS[target]
         self.hz = hz
@@ -297,7 +335,7 @@ class Fixture:
                     client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     link = hp.Link(None)
                     try:
-                        self.peer = Peer(
+                        self.peer = self.peer_class(
                             client,
                             self.key,
                             lambda: None,
@@ -389,10 +427,27 @@ def verify(row):
 
 
 def execute(
-    exe, sha, build, out, *, drain_before_answer=False, target="720p", hz=60, motion=False, step=22
+    exe,
+    sha,
+    build,
+    out,
+    *,
+    drain_before_answer=False,
+    target="720p",
+    hz=60,
+    motion=False,
+    step=22,
+    trace=False,
 ):
+    if trace and build != "native":
+        raise ValueError("native QA client required")
     fixture = Fixture(
-        drain_before_answer=drain_before_answer, target=target, hz=hz, motion=motion, step=step
+        trace=trace,
+        drain_before_answer=drain_before_answer,
+        target=target,
+        hz=hz,
+        motion=motion,
+        step=step,
     )
     with tempfile.TemporaryDirectory() as directory, fixture.listen() as port:
         client, dpi = stage(directory, port)
@@ -403,6 +458,8 @@ def execute(
             if not k.upper().startswith(("HU_QA_", "PERCHDESK_QA_"))
         }
         env.update(LOCALAPPDATA=directory, PERCHDESK_LANGUAGE="zh-CN")
+        if trace:
+            env["HU_QA_RESIZE_CLOCK"] = "1"
         if build == "release":
             env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--mute-audio"
         argv = [
@@ -456,6 +513,18 @@ def execute(
             sample_ms=200,
             private_driver=driver,
         )
+        if trace:
+            log = (Path(directory) / "process.log").read_bytes()
+            try:
+                timing = resize_clock.summarize(
+                    log,
+                    getattr(fixture.peer, "answers", []),
+                    fixture.peer.stats if fixture.peer else {},
+                    resize_clock.counter("QueryPerformanceFrequency"),
+                )
+            except (KeyError, ValueError) as exc:
+                timing = []
+                fixture.errors.append("clock/" + str(exc))
 
     stats = fixture.peer.stats if fixture.peer else {}
     observed = [r["web_runtime"] for r in rows if "web_runtime" in r]
@@ -492,6 +561,8 @@ def execute(
             stats.get(k) for k in ("uploads", "downloads", "imageFromMac", "imageToMac")
         ),
     }
+    if trace:
+        row["diagnosticClock"] = timing
     row["failures"] = verify(row)
     write(out / "resize.json", row)
     return row
@@ -522,7 +593,14 @@ def main():
         action="store_true",
         help="Move across the pending button chord, and return to the center after resize.",
     )
+    parser.add_argument(
+        "--trace-handover",
+        action="store_true",
+        help="Separate diagnostic only. Compare the native QA feedback socket and peer clock.",
+    )
     args = parser.parse_args()
+    if args.trace_handover and args.build != "native":
+        parser.error("handover diagnostics require the native QA build")
     exe = args.exe.resolve(strict=True)
     sha = hashlib.sha256(exe.read_bytes()).hexdigest()
     if (sha == BASELINE) != (args.build == "release"):
@@ -539,6 +617,7 @@ def main():
         hz=args.hz,
         motion=args.motion,
         step=args.step,
+        trace=args.trace_handover,
     )
     print(json.dumps(row))
     return int(bool(row["failures"]))
