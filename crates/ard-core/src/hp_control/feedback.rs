@@ -229,7 +229,7 @@ impl VideoRateFeedback {
         }
         let mut out = [0; 32];
         let words = [0x80cc0007, ssrc, 0x5243544c, 0x85000004];
-        for (chunk, word) in out[..16].chunks_exact_mut(4).zip(words) {
+        for (chunk, word) in out[..16].as_chunks_mut::<4>().0.iter_mut().zip(words) {
             chunk.copy_from_slice(&word.to_be_bytes());
         }
         let fields = [
@@ -242,7 +242,7 @@ impl VideoRateFeedback {
             self.received,
             60_000,
         ];
-        for (chunk, field) in out[16..].chunks_exact_mut(2).zip(fields) {
+        for (chunk, field) in out[16..].as_chunks_mut::<2>().0.iter_mut().zip(fields) {
             chunk.copy_from_slice(&field.to_be_bytes());
         }
         Some(out)

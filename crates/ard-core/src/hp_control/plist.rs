@@ -113,8 +113,11 @@ fn string(bytes: &[u8], budget: &mut usize) -> Result<Vec<u16>, Error> {
         0x60 => {
             let bytes = rest.get(..units.checked_mul(2).ok_or(BAD)?).ok_or(BAD)?;
             Ok(bytes
-                .chunks_exact(2)
-                .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_be_bytes)
                 .collect())
         }
         _ => Err(BAD),

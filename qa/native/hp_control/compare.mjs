@@ -81,6 +81,8 @@ import { negotiationVectors, verifyOffers } from './negotiation.mjs';
 feedbackVectors();
 displayVectors();
 await negotiationVectors(row,hex);
+import { sessionVectors } from './session.mjs';
+await sessionVectors(row);
 
 const temp = mkdtempSync(join(tmpdir(),'hu-control-'));
 try {

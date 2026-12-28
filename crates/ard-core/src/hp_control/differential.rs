@@ -36,11 +36,14 @@ fn js_v035() {
     let mut rate = VideoRateFeedback::default();
     let mut offers = Vec::new();
     let mut previous = None;
+    let mut replay = None;
     let mut counts = std::collections::BTreeMap::new();
     for line in vectors.lines() {
         let v = line.split('\t').collect::<Vec<_>>();
         *counts.entry(v[0]).or_insert(0usize) += 1;
         match v[0] {
+            "session" => replay = Some(session::replay::Replay::new(&v)),
+            "event" => replay.as_mut().unwrap().step(&v),
             "hello" => {
                 let actual =
                     parse_message1(&bytes(v[1])).map_or_else(|_| "-".to_string(), |s| s.join("|"));
