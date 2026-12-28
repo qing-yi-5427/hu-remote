@@ -329,13 +329,29 @@ fn settings(ui: &mut Ui, cfg: &mut Config, message: &str, codecs: &mut Capabilit
         submit = enter(ui, &name);
     }
     ui.add_space(2.);
+    let mut session = cfg.effective_session();
     ui.add_enabled_ui(account, |ui| {
         let count = if cfg.profile.ssh { 3 } else { 4 };
-        choices(ui, "会话", &mut cfg.session, &SESSIONS[..count]);
+        choices(ui, "会话", &mut session, &SESSIONS[..count]);
     });
-    ui.add_space(2.);
-    dimensions(ui, cfg, account && cfg.session != Session::Share);
-    let ready = !cfg.hp() || video_choice(ui, cfg, codecs);
+    if account {
+        cfg.session = session;
+        ui.add_space(2.);
+        dimensions(ui, cfg, session != Session::Share);
+    } else if cfg.login == Login::Control && cfg.profile.read_only {
+        theme::hint(
+            ui,
+            t("已启用仅查看。即使对方允许控制，本次连接也只能观看。"),
+        );
+    }
+    let invalid_guest = !account && crate::connection::guest_name(&cfg.requester).is_err();
+    if invalid_guest && !cfg.requester.is_empty() {
+        error(
+            ui,
+            t("请填写请求者名称，最多 63 个 UTF-8 字节，不含控制字符。"),
+        );
+    }
+    let ready = !invalid_guest && (!cfg.hp() || video_choice(ui, cfg, codecs));
     // A failed autostart may have returned to this page. The inline status
     // follows the current selection, even after switching to another codec.
     if ![Decision::Unavailable, Decision::Inconclusive]

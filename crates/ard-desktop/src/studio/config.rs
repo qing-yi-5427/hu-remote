@@ -195,13 +195,24 @@ impl Config {
         signal(self.report, value);
     }
 
+    // A guest always shares the current screen. Keep the account choice
+    // intact so switching back does not discard a custom virtual setup.
+    pub(super) fn effective_session(&self) -> Session {
+        match self.login {
+            Login::Account => self.session,
+            Login::Observe | Login::Control => Session::Share,
+        }
+    }
+
     pub fn is_virtual(&self) -> bool {
-        self.login == Login::Account
-            && matches!(self.session, Session::Virtual | Session::HighPerformance)
+        matches!(
+            self.effective_session(),
+            Session::Virtual | Session::HighPerformance
+        )
     }
 
     pub fn hp(&self) -> bool {
-        self.is_virtual() && self.session == Session::HighPerformance && !self.profile.ssh
+        self.effective_session() == Session::HighPerformance && !self.profile.ssh
     }
 
     // Resolve this before creating the viewport as well as after any
@@ -220,8 +231,7 @@ impl Config {
     }
 
     pub fn validate_size(&mut self) -> Result<(), String> {
-        if self.login == Login::Account
-            && self.session != Session::Share
+        if self.effective_session() != Session::Share
             && self.profile.virtual_resolution == VirtualResolution::FixedWindow
         {
             self.profile.fixed_window = FixedWindowSize::parse(&self.fixed)
@@ -335,6 +345,28 @@ mod tests {
         let explicit = load(&format!("{args} --session share"), &[]).unwrap();
         assert!(explicit.fixed_size().is_none());
         assert_eq!(load("--density 4k", &[]).unwrap().session, Session::Ask);
+    }
+
+    #[test]
+    fn guest_form_displays_the_route_it_will_use_and_preserves_the_account_choice() {
+        let mut cfg = load(
+            "--session highperf --density fixed-window --requester Guest",
+            &[],
+        )
+        .unwrap();
+        cfg.fixed = String::from("incomplete");
+        for guest in [Login::Control, Login::Observe] {
+            cfg.login = guest;
+            assert_eq!(cfg.effective_session(), Session::Share);
+            assert_eq!(cfg.session, Session::HighPerformance);
+            assert!(!cfg.hp() && !cfg.is_virtual());
+            let plan = cfg.plan().unwrap();
+            assert!(!plan.profile.virtual_display && plan.password.is_empty());
+            assert_eq!(plan.profile.read_only, guest == Login::Observe);
+        }
+        cfg.login = Login::Account;
+        assert!(cfg.hp() && cfg.validate_size().is_err());
+        assert_eq!(cfg.fixed, "incomplete");
     }
 
     #[test]

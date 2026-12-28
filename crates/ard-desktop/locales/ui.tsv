@@ -457,6 +457,7 @@ Windows 文件	Windows file
 请先选择一个文件。	Choose a file first.
 请对方允许控制	Ask to control
 请对方允许观看	Ask to observe
+已启用仅查看。即使对方允许控制，本次连接也只能观看。	View only is on. Even with approval, you can only watch this session.
 等待 Mac 前的人点按允许…	Waiting for the person at the Mac to approve…
 请填写请求者名称，最多 63 个 UTF-8 字节，不含控制字符。	Enter a name of up to 63 UTF-8 bytes with no control characters.
 Mac 不接受此次屏幕共享请求。	This Mac does not accept this screen sharing request.

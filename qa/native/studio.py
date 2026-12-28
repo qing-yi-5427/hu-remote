@@ -38,6 +38,7 @@ def main():
     )
     parser.add_argument("--theme", choices=("light", "dark", "system"), default="system")
     parser.add_argument("--account-form", action="store_true")
+    parser.add_argument("--guest-form", choices=("control", "observe", "control-readonly"))
     parser.add_argument("--form-end", action="store_true")
     parser.add_argument("--exe", type=Path, default=ROOT / "target/release/hu-remote.exe")
     parser.add_argument(
@@ -54,6 +55,8 @@ def main():
     exe = args.exe.resolve(strict=True)
     form = args.mode == "form"
     hp = args.mode in ("h264", "hevc", "auto")
+    if args.guest_form and (not form or args.account_form or args.density == "fixed-window"):
+        parser.error("--guest-form requires a disconnected guest form without virtual dimensions")
     if form and args.discovery_ip:
         parser.error("--discovery-ip requires a live session")
     if args.keep_awake and not (hp or args.mode == "virtual"):
@@ -80,6 +83,10 @@ def main():
         if form:
             cred = b""
             argv += ["--host", "qa.invalid", "--session", "highperf"]
+            if args.guest_form:
+                argv += ["--consent", args.guest_form.split("-")[0]]
+                if args.guest_form == "control-readonly":
+                    argv += ["--view-only", "1"]
         else:
             if args.account is None or not args.host:
                 parser.error("live sessions need --host and --account")

@@ -179,18 +179,23 @@ pub struct Plan {
     consent: Option<(String, bool)>,
 }
 
+pub(crate) fn guest_name(name: &str) -> Result<&str, &'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 63 || name.chars().any(|c| c.is_ascii_control()) {
+        return Err(t("请填写请求者名称，最多 63 个 UTF-8 字节，不含控制字符。"));
+    }
+    Ok(trimmed)
+}
+
 impl Plan {
     pub fn new(profile: &Profile, password: &str) -> Result<Self, String> {
         Self::prepare(profile, password, None)
     }
 
     pub fn ask(profile: &Profile, name: &str, observe: bool) -> Result<Self, String> {
-        if name.chars().any(|c| c.is_ascii_control()) {
-            return Err(t("请填写请求者名称，最多 63 个 UTF-8 字节，不含控制字符。").to_owned());
-        }
-        let name = name.trim();
-        if name.is_empty() || name.len() > 63 || profile.virtual_display {
-            return Err(t("请输入 1 至 63 字节的姓名").to_owned());
+        let name = guest_name(name)?;
+        if profile.virtual_display {
+            return Err(t("共享请求需要原屏和有效的请求者名称。").to_owned());
         }
         Self::prepare(profile, "", Some((name.to_owned(), observe)))
     }
