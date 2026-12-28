@@ -48,21 +48,33 @@ impl Default for Harness {
 /// Exercise the production input gate with a real session queue and no
 /// window. No branch below can reach the Windows clipboard backend.
 pub(crate) fn interrupted_image_fixture(c: &SessionControl, mut barrier: impl FnMut()) {
-    use crate::studio::exchange::ImageSync;
+    use crate::studio::exchange::Exchange;
     #[derive(Clone, Copy, PartialEq)]
     enum Exit {
         Blur,
         Blocked,
         Unsynced,
+        NoFrame,
+        ZeroArea,
         Teardown,
         ReadOnly,
         Disconnected,
     }
     use Exit::*;
-    for reason in [Blur, Blocked, Unsynced, Teardown, ReadOnly, Disconnected] {
+    for reason in [
+        Blur,
+        Blocked,
+        Unsynced,
+        NoFrame,
+        ZeroArea,
+        Teardown,
+        ReadOnly,
+        Disconnected,
+    ] {
         let mut h = Harness::default();
         let mut clip = Clipboard::new(0);
-        let images = ImageSync::default();
+        let exchange = Exchange::new(0);
+        let images = exchange.images();
         assert!(!images.paste(12));
         clip.bind_images(images.clone());
         deferred::pending_fixture(&mut h.input, &mut clip);
@@ -72,12 +84,63 @@ pub(crate) fn interrupted_image_fixture(c: &SessionControl, mut barrier: impl Fn
             assert!(!c.accepts_input());
         } else {
             c.key(COMMAND, true).unwrap();
+            if matches!(reason, NoFrame | ZeroArea) {
+                c.pointer(5, 7, 1).unwrap();
+                h.input.position = Some((5, 7));
+                h.input.buttons = 1;
+                h.state().locked = true; // synthetic, no OS grab
+                h.state().virtual_active = true;
+            }
             // Ensure the key has already reached the wire when the control
             // permission is revoked. A queued key may simply be dropped.
             barrier();
         }
         if reason == Teardown {
             h.input.release(c);
+        } else if matches!(reason, NoFrame | ZeroArea) {
+            use crate::profiles::Profile;
+            use crate::viewer::{Mode, Viewer};
+            // The peer replies to a click with a small synthetic rectangle.
+            // Lose the frame in one case. In the other the decoded frame
+            // is available, but the canvas has no usable area.
+            if reason == NoFrame {
+                c.recycle_frame(c.take_frame().expect("click frame"));
+            }
+            let mut v = Viewer::new(
+                ard_core::DesktopInfo {
+                    name: "fixture".to_owned(),
+                    width: 400,
+                    height: 300,
+                },
+                c.clone(),
+                Profile {
+                    clipboard: false,
+                    clipboard_to_windows: false,
+                    clipboard_to_mac: false,
+                    ..Profile::default()
+                },
+                0,
+            );
+            v.studio = true;
+            v.bind_exchange(&exchange);
+            v.input = std::mem::take(&mut h.input);
+            assert!(!v.has_frame());
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2(if reason == ZeroArea { 0.0 } else { 400.0 }, 300.0),
+                )),
+                ..Default::default()
+            };
+            let _ = egui::Context::default().run(raw, |ctx| {
+                assert_eq!(ctx.content_rect().width() == 0.0, reason == ZeroArea);
+                let _ = v.ui(ctx, Mode::default(), false);
+            });
+            assert_eq!(v.has_frame(), reason == ZeroArea);
+            h.input = std::mem::take(&mut v.input);
+            assert!(!h.input.pointer_locked());
+            assert!(!h.state().virtual_active);
+            assert_eq!(h.input.buttons, 0);
         } else {
             h.options.blocked = reason == Blocked;
             h.options.read_only = reason == ReadOnly;

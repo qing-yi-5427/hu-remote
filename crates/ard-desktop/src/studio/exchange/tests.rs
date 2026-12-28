@@ -474,13 +474,14 @@ fn encrypted_loopback() {
         ..Profile::default()
     };
     let deadline = Instant::now() + Duration::from_secs(30);
+    let keep_frame = std::cell::Cell::new(false);
     let next = || loop {
         assert!(
             Instant::now() < deadline,
             "timed out waiting for the synthetic peer"
         );
         match session.recv_event(Duration::from_secs(3)).unwrap() {
-            Event::FrameReady => {
+            Event::FrameReady if !keep_frame.get() => {
                 if let Some(frame) = c.take_frame() {
                     c.recycle_frame(frame);
                 }
@@ -634,6 +635,7 @@ fn encrypted_loopback() {
             .is_err()
     );
     c.set_view_only(false).unwrap();
+    keep_frame.set(true);
     crate::input::interrupted_image_fixture(c, || {
         c.request_clipboard().unwrap();
         assert!(matches!(next(), Event::Clipboard(_)));

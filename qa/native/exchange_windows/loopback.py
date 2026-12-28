@@ -37,6 +37,15 @@ class ExchangePeer(Session):
             return
         super().transfer(message)
 
+    def pointer(self, message):
+        index = self.stats["pointers"]
+        check(
+            index < 4
+            and struct.unpack_from(">BHH", message, 1) == (1 - index % 2, 5, 7),
+            "lost-frame-pointer",
+        )
+        super().pointer(message)
+
     def key_event(self, message):
         expected = [(0xFFEB, 1), (118, 1), (118, 0), (0xFFEB, 0), (98, 1), (98, 0)]
         index = self.stats["keys"]
@@ -111,7 +120,8 @@ def main():
     ), stats
     assert stats["imagePaste"] and stats["finderCopies"] == 1, stats
     assert stats["cancelRequested"] and stats["cancelled"], stats
-    assert stats["keys"] == 22 and stats["held"] == 0, stats
+    assert stats["keys"] == 26 and stats["held"] == 0, stats
+    assert stats["pointers"] == 4 and stats["buttons"] == 0, stats
     assert stats["horizontal"] == stats["vertical"] == 1, stats
     assert stats["pinch"]["closed"] == 1, stats
     assert [u["bytes"] for u in stats["uploads"]] == [0, 32769, 2097153], stats
@@ -137,6 +147,8 @@ def main():
                     "pinch",
                     "keys",
                     "held",
+                    "pointers",
+                    "buttons",
                 )
             },
             sort_keys=True,
