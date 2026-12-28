@@ -573,3 +573,20 @@ q31 使用 `9986cc8` 时的 Android 代码，专用 API 35 x86_64 模拟器，�
 python -B android/tests/audio_compare.py --disposable-emulator emulator-5588 --refresh 120 --pairs 2 --windows 2 --start-ms 40 --output android/.qa/audio-40.json
 python -B android/tests/tablet.py --disposable-emulator emulator-5588 --native --media-only --media-cycles 1 --media-windows 2 --sender-reports --require-output-timestamps --audio-start-ms 100 --report android/.qa/track-100.json
 ```
+
+### 延迟复制按键与前台切换
+
+`copy_order.py` 只在专用离线模拟器运行，开始前和结束时分别核对受测应用与测试 APK 的摘要。沿用十种合成剪贴板场景，对端仅记录事件类型、复制命令序号与相对时间。每轮分别检查命令计数、较新的本地内容是否晚于复制键发出、对端读回结果以及最终是否释放按键。冻结版本只运行原场景。
+
+```powershell
+python -B android/tests/copy_order.py --disposable-emulator emulator-5588 --legacy --rounds 2 --report android/.qa/copy-a.json
+python -B android/tests/copy_order.py --disposable-emulator emulator-5588 --rounds 2 --report android/.qa/copy-b.json
+python -B android/tests/copy_order.py --disposable-emulator emulator-5588 --late-key --report android/.qa/copy-delayed.json
+python -B android/tests/copy_order.py --disposable-emulator emulator-5588 --late-key --notify --report android/.qa/copy-notified.json
+```
+
+`--late-key` 在重新获得焦点后再额外阻塞一次尚未发往 JNI 的复制快捷键，确保超过 1800 ms 回复期限。该期限只授权接收远端内容。新版将等待输入派发的顺序号单独保存，直至同一按键获准派发或被取消，期间不会让更新的本地自动同步越过排队中的复制按键。不会延长远端读取期限，也不在等待中保存新的本地内容。还覆盖了图片粘贴失败、输入焦点丢失或连接替换时积压复制请求的撤销。`--notify` 同步模拟远端剪贴板变更通知，用于检查有通知与无通知两类 Mac 行为。
+
+在同一台 HuNativeQA AVD 上测试。未修复 q32 的一次冷启动在检测初始本地剪贴板时失败。重新安装指纹完全一致的 q32 后成功复现覆盖，命令 7 前 1144 ms 已发送本地新内容，随后读回了旧内容。修复后的 q33 先发送命令 7，再于 81 ms 后发送更新并验证读回，开启远端通知分支也通过，间隔 82 ms。对照使用相同的测试 APK。另跑原有十种场景时，0dfb136 全部通过，q33 有一轮在第一次本地剪贴板监听前失败，重试通过。保留初始剪贴板通知与本地写入竞态的调查项。原场景测试与独立安装包的 Gradle 构建并行，只比较功能及事件顺序。
+
+[记录的 7 次完整及中断事件序列](../../android/tests/results/avd-copy-q33.json) 包含两版 APK 和测试包的摘要，可用 `copy_order.audit` 复核。调试版构建通过 Kotlin 246 项、Python 271 项。这些结果未覆盖真机厂商剪贴板或真实 Mac。

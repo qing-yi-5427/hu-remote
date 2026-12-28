@@ -79,6 +79,14 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     private val marker = UUID.randomUUID().toString()
     private val pendingCopy = PendingTextCopy()
     private var lastCopyId = 0L
+    // Native input explicitly completes or cancels every queued copy.
+    // Its ordering fence is independent of the deadline for *reading*
+    // remote content. Only the sequence number survives that deadline.
+    private var queuedNativeCopy = 0L
+    internal val localCopyPending get() = queuedNativeCopy != 0L ||
+        waitingForViewer || a.main.hasCallbacks(retryCopy)
+    private fun waitingForKey() = queuedNativeCopy != 0L ||
+        pendingCopy.awaitingDispatch(SystemClock.elapsedRealtime())
     private var waitingForViewer = false
     private var retries = 0
     private val retryCopy = Runnable {
@@ -101,6 +109,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     private val dataClass get() = clip.primaryClipDescription
 
     fun start() {
+        queuedNativeCopy = 0L
         waitingForViewer = false
         pendingCopy.cancel()
         a.main.removeCallbacks(retryCopy)
@@ -129,14 +138,15 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     }
 
     fun viewerReady() {
-        if (!waitingForViewer || !focused() || s.web?.hasFocus() != true ||
-            pendingCopy.awaitingDispatch(SystemClock.elapsedRealtime())) return
+        if (!waitingForViewer || !focused() || s.web?.hasFocus() != true || waitingForKey()) return
         waitingForViewer = false
         // Let the renderer finish its own focus change. Recheck the current
         // clipboard on the activity thread instead of retaining a payload.
         retries = 0
         retrySync()
     }
+
+    internal fun beginNativeCopy() = beginCopy().also { if (it > 0L) queuedNativeCopy = it }
 
     fun beginCopy(): Long {
         if (!syncing || !focused()) return 0L
@@ -193,8 +203,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
             // Window focus can precede both WebView focus and the original
             // key batch. If a newer local send overtakes that key, Cmd+C would
             // replace the user's newer text on the Mac.
-            waitingForViewer = !force && (s.web?.hasFocus() != true ||
-                pendingCopy.awaitingDispatch(SystemClock.elapsedRealtime()))
+            waitingForViewer = !force && (s.web?.hasFocus() != true || waitingForKey())
             if (waitingForViewer) return
             val data = clip.primaryClip
             if (data == null || data.description.timestamp != desc.timestamp) {
@@ -237,6 +246,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         panel(t("剪贴板")) {
             body.add(switch("自动同步剪贴板",syncing) {
                 syncing=it
+                queuedNativeCopy=0L
                 pendingCopy.cancel()
                 a.prefs.set("sync",it)
                 s.command("sync")
@@ -436,12 +446,14 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         if (!trusted()) return
         val id=data.optInt("id")
         when(kind) {
-            "copyStarted" -> if (syncing && (!a.lockedByDefault || focused())) {
-                pendingCopy.confirm(data.optLong("id"), SystemClock.elapsedRealtime())
-                viewerReady()
-            }
-            "copyCanceled" -> {
-                pendingCopy.cancel(data.optLong("id"))
+            "copyStarted", "copyCanceled" -> {
+                val ticket = data.optLong("id")
+                if (ticket == queuedNativeCopy) queuedNativeCopy = 0L
+                if (kind == "copyCanceled") {
+                    pendingCopy.cancel(ticket)
+                } else if (syncing && (!a.lockedByDefault || focused())) {
+                    pendingCopy.confirm(ticket, SystemClock.elapsedRealtime())
+                }
                 viewerReady()
             }
             "clipRead" -> syncLocal(true)
@@ -532,6 +544,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
 
     override fun close() {
         active=false
+        queuedNativeCopy=0L
         waitingForViewer=false
         pendingCopy.cancel()
         a.main.removeCallbacks(retryCopy)

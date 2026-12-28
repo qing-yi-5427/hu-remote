@@ -23,7 +23,7 @@ internal class NativeExchange(
     private val exchange = s.exchange
     private val trusted get() = !closed && s.ready && !s.observing && a.session === s && s.exchange === exchange
     private val active get() = trusted && a.canInteract && a.hasWindowFocus()
-    private val automatic get() = active && exchange.syncing
+    private val automatic get() = active && exchange.syncing && !exchange.localCopyPending
     private var closed = false
     private fun now() = SystemClock.elapsedRealtime()
     private fun fire(kind: String, data: JSONObject = JSONObject()) {
@@ -296,7 +296,8 @@ internal class NativeExchange(
         val size = meta.toInt()
         val read = if (image) reads.take(true) else null
         val job = if (image) null else batch
-        val valid = if (image) read != null && active && read.purpose != Purpose.FINDER
+        val valid = if (image) read != null && active && read.purpose != Purpose.FINDER &&
+            (read.purpose == Purpose.MANUAL || !exchange.localCopyPending)
             else job != null && job.folder == null && trusted
         if (!valid || write != null) {
             SessionNative.destination(handle, epoch, token, null)

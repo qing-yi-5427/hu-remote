@@ -10,7 +10,12 @@ class NativeInputTest {
         val copies = mutableListOf<Long>()
         val gestures = mutableListOf<Triple<Int, Int, Int>>()
         var resume: ((Boolean) -> Unit)? = null
-        override fun keys(edges: IntArray): Boolean { this.edges.addAll(edges.toList()); return true }
+        var failOn: Int? = null
+        override fun keys(edges: IntArray): Boolean {
+            if (edges.any { it == failOn }) return false
+            this.edges.addAll(edges.toList())
+            return true
+        }
         override fun pointer(x: Int, y: Int, buttons: Int) { clicks.add(buttons) }
         override fun scroll(x: Int, y: Int, dx: Float, dy: Float) = Unit
         override fun magnify(x: Int, y: Int, phase: Int, ratio: Double) { gestures.add(Triple(x,y,phase)) }
@@ -52,6 +57,41 @@ class NativeInputTest {
         checkNotNull(sink.resume)(true)
         assertEquals(listOf(command,-command),sink.edges)
         assertEquals(listOf(-33L),sink.copies)
+    }
+
+    @Test fun failedPastePrefixCancelsEveryUndispatchedCopy() {
+        sink.failOn = command
+        pipe.keys(listOf(command, 118, -118, 99, -99, -command))
+        assertNull(sink.resume)
+        assertEquals(listOf(-33L), sink.copies)
+        assertFalse(99 in sink.edges)
+    }
+
+    @Test fun pasteRejectedByTransportReleasesFollowingCopyTickets() {
+        pipe.keys(listOf(command, 118))
+        pipe.keys(listOf(-118, 99, -99, -command))
+        sink.failOn = 118
+        val paste = checkNotNull(sink.resume)
+        paste(true)
+        paste(true)
+        assertEquals(listOf(-33L), sink.copies)
+        assertFalse(99 in sink.edges)
+    }
+
+    @Test fun obsoletePasteCannotSendCopiesToAnotherConnection() {
+        pipe.keys(listOf(command, 118, -118, 99, -99, -command))
+        val replacement = Recorder()
+        pipe.target = replacement
+        checkNotNull(sink.resume)(true)
+        assertEquals(listOf(-33L), sink.copies)
+        assertTrue(replacement.copies.isEmpty())
+        assertTrue(replacement.edges.isEmpty())
+    }
+
+    @Test fun noTicketCanBeIssuedWithoutAReceiver() {
+        pipe.target = null
+        pipe.onCopy = { error("unexpected copy") }
+        pipe.keys(listOf(command, 99, -99, -command))
     }
 
     @Test fun letterboxingClampingAndImePan() {

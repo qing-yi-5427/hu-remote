@@ -59,7 +59,7 @@ internal class InputPipe(
     }
 
     fun keys(keys: List<Int>) {
-        if (!active || keys.isEmpty() || keys.size > 1024 ||
+        if (!active || target == null || keys.isEmpty() || keys.size > 1024 ||
             keys.any { abs(it) !in 1..0x0110ffff }) return
         var copy = 0L
         for (key in keys) {
@@ -72,7 +72,10 @@ internal class InputPipe(
 
     private fun send(edges: IntArray, issued: Long) {
         val out = target ?: return
-        if (!active) return
+        if (!active) {
+            if (issued > 0) out.copy(issued, false)
+            return
+        }
         pending?.let { return defer(it, edges.size, issued) { send(edges, issued) } }
         var copy = issued
         var count = 0
@@ -87,7 +90,10 @@ internal class InputPipe(
                 if (!matches) continue
             }
             if (key == 118 && command) {
-                if (count > 0 && !out.keys(edges.copyOf(count))) return release()
+                if (count > 0 && !out.keys(edges.copyOf(count))) {
+                    if (copy > 0) out.copy(copy, false)
+                    return release()
+                }
                 val queue = Deferred()
                 pending = queue
                 if (i < edges.lastIndex) {
@@ -96,12 +102,19 @@ internal class InputPipe(
                     defer(queue, rest.size, later) { send(rest, later) }
                 } else if (copy > 0) out.copy(copy, false)
                 out.beforePaste { ok ->
-                    if (pending !== queue || !active || target !== out) return@beforePaste
-                    pending = null
+                    if (pending !== queue) return@beforePaste
+                    if (!active || target !== out) {
+                        pending = null
+                        queue.copies.forEach { out.copy(it, false) }
+                        return@beforePaste
+                    }
                     if (ok) {
                         held.add(key)
+                        // Keep the queue attached until the key is accepted.
+                        // release() must also cancel any later copy tickets.
                         if (!out.keys(intArrayOf(key))) return@beforePaste release()
                     }
+                    pending = null
                     for (action in queue.actions) action.send()
                 }
                 return
