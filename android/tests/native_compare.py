@@ -10,51 +10,18 @@ from contextlib import ExitStack
 import json
 import math
 from pathlib import Path
-import re
-import subprocess
 from tempfile import TemporaryDirectory
 import threading
 import time
 
 if __package__:
     from . import hp_surface, standard_compare as standard, tablet
+    from .process_metrics import cpu, pss, task_time
 else:
+    from process_metrics import cpu, pss, task_time
     import hp_surface
     import standard_compare as standard
     import tablet
-
-
-def pss(report):
-    """Use App Summary PSS KiB only. Graphics PSS is not physical GPU memory."""
-    result = {}
-    for name, field in (("TOTAL PSS", "totalPssKiB"), ("Native Heap", "nativePssKiB"),
-                        ("Java Heap", "javaPssKiB"), ("Graphics", "graphicsPssKiB")):
-        match = re.search(r"(?m)^\s*" + name + r":\s*(\d+)\b", report)
-        if match:
-            result[field] = int(match[1])
-    return result
-
-
-def task_time(dev, package, pid):
-    if not re.fullmatch(r"[0-9]{1,9}", pid):
-        raise ValueError("Expected one application PID")
-    try:
-        raw = dev.shell("run-as", package, "cat", "/proc/" + pid + "/stat")
-        now = time.monotonic()
-        if not raw.startswith(pid + " ("):
-            return None
-        stats = raw.rsplit(")", 1)[1].split()
-        return int(stats[19]), now, int(stats[11]) + int(stats[12])
-    except (IndexError, ValueError, subprocess.CalledProcessError):
-        return None
-
-
-def cpu(start, end, hz):
-    if not start or not end or hz <= 0:
-        return None
-    if end[0] != start[0] or end[1] <= start[1] or end[2] < start[2]:
-        raise ValueError("Application process changed during measurement")
-    return round(100 * (end[2] - start[2]) / hz / (end[1] - start[1]), 3)
 
 
 def native_stages(raw, seconds):

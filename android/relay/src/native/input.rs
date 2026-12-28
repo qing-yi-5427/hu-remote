@@ -253,6 +253,7 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_displaySize(
     density: jdouble,
     screen_width: jint,
     screen_height: jint,
+    level: jint,
 ) -> jlong {
     use ard_core::hp_control::{Viewport, parse_display_request};
     jni_result(env, "Invalid display size", |env| {
@@ -269,6 +270,8 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_displaySize(
             physical: resolution == "window",
         };
         let request = parse_display_request(&resolution, Some(view)).ok_or(())?;
+        let request =
+            super::media::quality::adjusted(request, level.try_into().map_err(|_| ())?).ok_or(())?;
         let mode = request.mode().map_err(|_| ())?;
         Ok(
             (i64::from(mode.width) << 24)

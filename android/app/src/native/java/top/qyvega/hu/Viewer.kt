@@ -40,6 +40,7 @@ internal class Viewer(
     private var requested = 0L
     private var originalCursor = true
     private var resizing = false
+    private var adaptiveLevel = 0
     private var videoHidden = false
     private val resize = Runnable {
         if (!current || !s.ready || resizing || a.isInPictureInPictureMode ||
@@ -95,10 +96,25 @@ internal class Viewer(
         web.post { if (current) begin() }
     }
 
-    private fun displaySize(): Long {
+    private fun displaySize(level: Int = adaptiveLevel): Long {
         val screen = a.windowManager.maximumWindowMetrics.bounds
         return runCatching { SessionNative.displaySize(profile.resolution, web.width, web.height,
-            a.resources.displayMetrics.density.toDouble(), screen.width(), screen.height()) }.getOrDefault(0)
+            a.resources.displayMetrics.density.toDouble(), screen.width(), screen.height(), level) }.getOrDefault(0)
+    }
+
+    private fun adapt(generation: Long): Int {
+        if (!current || !s.ready || !a.foreground || resizing || videoHidden || a.isInPictureInPictureMode ||
+            !profile.resolution.equals("window@auto", ignoreCase = true) ||
+            web.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true) return adaptiveLevel
+        val original = displaySize(0)
+        if (original > 0) {
+            val level = SessionNative.adaptiveLevel(handle, epoch, generation, original)
+            if (level in 0..2 && level != adaptiveLevel) {
+                adaptiveLevel = level
+                requested = displaySize()
+            }
+        }
+        return adaptiveLevel
     }
 
     private fun scheduleResize() {
@@ -123,6 +139,7 @@ internal class Viewer(
         }
         val attempt = ++epoch
         hpStartupTimeout = false
+        adaptiveLevel = 0
         val options = JSONObject().put("user", profile.user).put("auth", profile.auth)
             .put("mode", profile.session).put("codec", profile.codec).put("reduced", profile.reduced || profile.ssh)
             .put("readOnly", profile.observe).put("observing", s.observing)
@@ -135,7 +152,7 @@ internal class Viewer(
         }
         if (profile.session == "highperf") {
             videoHidden = true
-            playback = NativePlayback(a, display, handle, attempt, { w, h, local ->
+            playback = NativePlayback(a, display, handle, attempt, ::adapt, { w, h, local ->
                 if (current && attempt == epoch) {
                     originalCursor = local
                     videoHidden = false

@@ -24,6 +24,7 @@ internal class NativePlayback(
     private val parent: FrameLayout,
     private val handle: Long,
     private val epoch: Int,
+    private val adapt: (Long) -> Int,
     private val onShown: (Int, Int, Boolean) -> Unit,
     private val onHidden: () -> Unit,
     private val interrupted: () -> Unit,
@@ -62,10 +63,10 @@ internal class NativePlayback(
         private var viewVisible = false
         private var hidden = false
         private var disposed = false
-        private var lastSerial = 0
+        @Volatile private var lastSerial = 0
         private val stats = JSONObject().put("width", width).put("height", height).put("stripes", stripes)
             .put("codec", if (flags and 16 == 0) "h264" else "hevc")
-            .put("encrypted", true).put("nativeSrtp", true).put("hpGeneration", id)
+            .put("encrypted", true).put("nativeSrtp", true).put("hpGeneration", epoch)
             .put("sinkGeneration", id).put("audioGeneration", id).put("reofferGeneration", id - 1)
             .put("sampleVisible", false).put("stage","waiting").put("audio",false)
 
@@ -103,7 +104,11 @@ internal class NativePlayback(
             reply(3,serial)
         }
 
-        override fun retired(token: Int) { reply(13,token) }
+        override fun retired(token: Int) {
+            // An omitted output is still a completed reference decode.
+            ready.incrementAndGet()
+            reply(13,token)
+        }
 
         private fun status(message: String) {
             // Startup and telemetry from the existing shared Android layer.
@@ -121,7 +126,7 @@ internal class NativePlayback(
                                 else -> "TextureView"
                             })
                     }
-                    reply(1)
+                    reply(1,n(5))
                 }
                 4 -> if (n(1) == lastSerial) reply(4,n(1),n(2))
                 5 -> {
@@ -170,7 +175,15 @@ internal class NativePlayback(
                     .put("relayErrors",values[16]).put("feedback",values[17])
                     .put("audioRejected",values[18]).put("videoRejected",values[19])
                     .put("rejectedOtherPort",values[20]).put("pictures",values[21])
-                    .put("assemblyStalls",values[22])
+                    .put("assemblyStalls",values[22]).put("assemblySkipped",values[23])
+                    .put("assemblyMalformed",values[24]).put("keyPictures",values[25])
+                    .put("burstReferenceOnly",values[26]).put("peakPending",values[27])
+                    .put("decoderP95Ms",values[28]/1000.0).put("assemblyP95Ms",values[29]/1000.0)
+                    .put("displayPriority",values[30] == 1).put("catchUps",values[31])
+                    .put("lateStripes",values[11]).put("beforeKey",values[13])
+                if (stage == 3 && viewVisible && !hidden && parent.isShown) {
+                    stats.put("adaptiveLevel",adapt(id))
+                }
             }
         }
 
@@ -188,7 +201,7 @@ internal class NativePlayback(
                 .put("virtual",viewVisible && !hidden).put("reoffering",stage == 1 || stage == 2).put("commits",commits)
                 .put("submitted",inputs).put("decoded",decoded).put("batches",deliveries.get())
                 .put("pendingCommits",maxOf(0,outgoing-commits))
-                .put("processingQueueSize",maxOf(0,inputs-decoded-stats.optInt("referenceOnly")))
+                .put("processingQueueSize",maxOf(0,inputs-decoded))
                 .put("videoChanges",videoChanges).put("audioChanges",audioChanges)
                 .put("audioFrames",playback?.decoded).put("audioConcealed",playback?.silenceFrames)
                 .put("audioHardware",playback?.hardware).put("audioErrors",audioErrors)
@@ -230,7 +243,13 @@ internal class NativePlayback(
                     audio?.mute(muted)
                     onShown(first,second,third != 0)
                 }
-                9 -> main { hide() }
+                9 -> {
+                    // A new placement can already be queued when the UI
+                    // processes this hold. Reset the latch here, in order
+                    // with the presenter's next commit, never in hide().
+                    placement.set(false)
+                    ui.post { if (!closed && active === this) hide() }
+                }
                 10 -> main { hold() }
             }
         }
@@ -247,6 +266,7 @@ internal class NativePlayback(
             val x = r?.left ?: (vw - w) / 2f
             val y = r?.top ?: (vh - h) / 2f
             lastSerial = ++serial
+            reply(14,lastSerial)
             layer?.place(lastSerial,intArrayOf(x.roundToInt(), y.roundToInt(),
                 maxOf(1,(x+w).roundToInt()-x.roundToInt()), maxOf(1,(y+h).roundToInt()-y.roundToInt()),
                 0,0,vw,vh))
@@ -256,7 +276,8 @@ internal class NativePlayback(
 
         private fun hide() {
             hidden = true
-            placement.set(false)
+            previous?.close()
+            previous = null
             viewVisible = false
             lastSerial = ++serial
             layer?.place(lastSerial, null)
@@ -286,10 +307,13 @@ internal class NativePlayback(
             ui.post {
                 if (closed || (active?.id ?: -1) >= generation) return@post
                 val old = active
-                previous?.close()
-                // A failed warm-up can leave a hidden SurfaceView. It has
-                // no visible desktop to preserve during the next handoff.
-                previous = old?.takeIf { it.keepImage }
+                // A failed warm-up has no visible desktop. Preserve the
+                // last authorized layer through retries until a new picture
+                // is visible, or an explicit hold hides every generation.
+                if (old?.keepImage == true) {
+                    previous?.close()
+                    previous = old
+                }
                 if (old != null) {
                     videoChanges++
                     audioChanges++

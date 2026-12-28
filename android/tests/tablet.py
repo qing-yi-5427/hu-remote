@@ -51,6 +51,8 @@ MEDIA = POINT + GAP_DELTAS + [key + "Delta" for key in RELAY] + list(MINIMUM) + 
     audioFramesHz audioUnderruns audioConcealed audioQueueMs audioWorkerMs audioDroppedSamples
     peakPollRoundTripMs audioStartupTrimMs audioClockAdjustedMs width height stripes dropped surfaceP95Ms inputP95Ms
     packetToCommitP50Ms packetToCommitP95Ms packetToCommitP99Ms decoderErrors audioQueueDrops
+    assemblySkipped assemblyMalformed keyPictures burstReferenceOnly peakPending decoderP95Ms assemblyP95Ms
+    lateStripes beforeKey adaptiveLevel
     submitToCommitP95Ms peakBatchPackets relayAudioPackets relayVideoPackets rendererSwitches
     invalidWindows maxRejected maxRelayErrors maxAudioErrors finalRelaySample finalRelayAfterMs""".split()
 TUNNEL_VIDEO = "packets packetsPerSecond durationMs gapsGe25ms gapsGt50ms peakGapUs".split()
@@ -119,7 +121,7 @@ def fixture_counts(source):
 def android_counts(source, point=False):
     flags = ("streaming", "reoffering", "deltaValid") if point else (
         "streaming", "reoffering", "encrypted", "virtual", "nativeSrtp", "audioRunning", "audioCorrecting",
-        "hardware", "audioHardware", "lowLatency",
+        "hardware", "audioHardware", "lowLatency", "displayPriority",
         "sampleValid", "released")
     result = counters(source, POINT if point else MEDIA, flags + ("rendererConfirmed", "sampleVisible"))
     if source.get("rendererConfirmed") is True and source.get("renderer") in RENDERERS:
@@ -352,6 +354,7 @@ class MediaLog:
         self.udp_total = 0
         self.fixtures = {}
         self.sessions = []
+        self.resources = []
 
     def observe(self, line):
         try:
@@ -401,6 +404,8 @@ class MediaLog:
         # all requested connections have independently passed.
         final = complete and (not self.fresh_cycles or len(self.sessions) == self.fresh_cycles)
         report = dict(sessions=self.sessions, complete=final, passed=final and not failed)
+        if self.resources:
+            report["resourceRuns"] = self.resources
         if self.windows > 1:
             report["requestedWindows"] = self.windows
         if self.fresh_cycles:
@@ -506,6 +511,7 @@ class Tablet:
     runner = RUNNER
     native = False
     software_audio = False
+    observe_process = False
 
     def __init__(self, serial, native=False):
         self.native = native
@@ -624,6 +630,13 @@ class Tablet:
             args.extend(("-e", "huHpFixture", "true", "-e", "huHpCycles", str(cycles),
                          "-e", "huHpWindows", str(log.windows),
                          "-e", "class", "top.qyvega.hu.HpLoopbackAndroidTest"))
+        resources = nullcontext()
+        if self.observe_process:
+            if __package__:
+                from .process_metrics import ProcessSampler
+            else:
+                from process_metrics import ProcessSampler
+            resources = ProcessSampler(self.adb[-1], self.package)
         monitor = nullcontext()
         if measure_surface:
             if __package__:
@@ -635,7 +648,7 @@ class Tablet:
         surface = None
         udp_delta = None
         try:
-            with monitor as surface:
+            with resources, monitor as surface:
                 before = self.vm_udp_errors() if measure_udp else None
                 try:
                     expected = 1
@@ -664,6 +677,8 @@ class Tablet:
             except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
                 samples = []
             try:
+                if self.observe_process:
+                    log.resources.append(resources.report())
                 log.record(samples, cycles, failed, udp_delta)
             except Exception:
                 if not failed:
@@ -685,6 +700,8 @@ def main():
     group.add_argument("--media-only", action="store_true", help="Only run media sessions")
     parser.add_argument("--measure-surface", action="store_true",
                         help="Media-only. Sample the matching debug SurfaceFlinger layer for each stable window")
+    parser.add_argument("--measure-process", action="store_true",
+                        help="Also collect main-process CPU/PSS and optional host-wide CPU/GPU counters")
     parser.add_argument("--measure-udp", action="store_true",
                         help="Media-only. Report one VM-wide UDP RcvbufErrors delta across all cycles if readable")
     parser.add_argument("--min-commit-hz", type=float, help="Minimum whole-picture commits/s per stable sample")
@@ -710,6 +727,8 @@ def main():
         parser.error("--media-cycles needs --media-only or --repeat-media")
     if (args.media_windows or args.fresh_process) and not args.media_only:
         parser.error("--media-windows and --fresh-process need --media-only")
+    if args.measure_process and not args.media_only:
+        parser.error("--measure-process requires --media-only")
     if (args.measure_surface or args.measure_udp) and not args.media_only:
         parser.error("--measure-surface and --measure-udp need --media-only")
     if args.media_pause_ms and (not args.media_only or not 50 <= args.media_pause_ms <= 5000):
@@ -740,6 +759,7 @@ def main():
                    args.media_size, args.media_stripes)
     tablet = Tablet(args.disposable_emulator, args.native)
     tablet.software_audio = args.force_software_audio
+    tablet.observe_process = args.measure_process
     with ExitStack() as stack:
         services = [("hp", 15910)]
         if not args.media_only:

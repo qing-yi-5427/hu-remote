@@ -3,6 +3,8 @@
 //! bytes remain in Rust until an actual codec input buffer is available.
 
 mod aac;
+mod burst;
+pub(super) mod quality;
 
 use super::{connection, jni_result};
 use ard_core::{
@@ -29,6 +31,14 @@ use std::{
 
 const MAX_BYTES: usize = 16 << 20;
 const MAX_UNITS: usize = 192;
+
+// Match Android's THREAD_PRIORITY_DISPLAY. Neither the main/UI thread nor
+// any other process is modified. Sandboxed devices can deny a negative nice.
+#[cfg(target_os = "android")]
+fn display_priority() -> bool {
+    // SAFETY: zero selects the calling Linux thread only, no pointer inputs.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -4) == 0 }
+}
 
 #[derive(Default)]
 struct Packets {
@@ -92,6 +102,9 @@ pub(super) struct Sink {
     stopped: AtomicBool,
     input: AtomicBool,
     packets: Mutex<Packets>,
+    quality: Mutex<quality::Adaptive>,
+    priority: std::sync::OnceLock<bool>,
+    foreground: AtomicBool,
     #[cfg(target_os = "android")]
     software: Mutex<Option<aac::Decoder>>,
 }
@@ -112,6 +125,9 @@ impl Sink {
     }
 
     fn receive(&self, event: MediaEvent) {
+        #[cfg(target_os = "android")]
+        self.priority
+            .get_or_init(|| thread::current().name() == Some("hu-media") && display_priority());
         let (generation, bytes) = match &event {
             MediaEvent::Video(v) => (v.generation, v.data.len()),
             MediaEvent::Audio(a) => (a.generation, a.data.len()),
@@ -168,6 +184,9 @@ impl Setup {
                 stopped: AtomicBool::new(false),
                 input: AtomicBool::new(false),
                 packets: Mutex::default(),
+                quality: Mutex::default(),
+                priority: std::sync::OnceLock::new(),
+                foreground: AtomicBool::new(true),
                 #[cfg(target_os = "android")]
                 software: Mutex::default(),
             }),
@@ -194,6 +213,8 @@ impl Setup {
             .name("hu-present".into())
             .spawn(move || {
                 if let Ok(mut env) = self.vm.attach_current_thread() {
+                    #[cfg(target_os = "android")]
+                    display_priority();
                     let mut worker = Presenter {
                         control: &control,
                         sink: &self.sink,
@@ -283,6 +304,7 @@ impl Drop for Slot {
 struct Pending {
     don: u64,
     omitted: bool,
+    burst: bool,
     submitted: Instant,
 }
 
@@ -297,6 +319,10 @@ struct Commit {
 struct Samples {
     last: Option<Instant>,
     accepted: u64,
+    burst: u64,
+    peak_pending: usize,
+    decoder_us: VecDeque<jint>,
+    assembly_us: VecDeque<jint>,
     decode_to_commit_us: VecDeque<jint>,
     packet_to_commit_us: VecDeque<jint>,
     network: Option<Box<MediaStats>>,
@@ -335,6 +361,9 @@ struct Stream {
     video_token: jint,
     audio_token: jint,
     started: bool,
+    recovery: burst::Recovery,
+    direct: bool,
+    placement: Option<jint>,
     ready: bool,
     visible: bool,
     blocked: bool,
@@ -356,6 +385,9 @@ impl Stream {
             video_token: 0,
             audio_token: 0,
             started: false,
+            recovery: burst::Recovery::default(),
+            direct: false,
+            placement: None,
             ready: false,
             visible: false,
             blocked: false,
@@ -367,6 +399,7 @@ impl Stream {
 
     fn event(&mut self, output: &mut Output, sink: &Sink, event: MediaEvent) -> Result<(), ()> {
         let generation = self.config.generation;
+        let mut burst_pair = None;
         let (kind, token, flags, data) = match event {
             MediaEvent::Video(video) => {
                 if !self.started {
@@ -382,16 +415,38 @@ impl Stream {
                         &[flags, jint::from(self.config.capture_without_cursor)],
                     )?;
                 }
+                let now = Instant::now();
+                remember(
+                    &mut self.samples.assembly_us,
+                    interval_us(video.first_at, now),
+                );
                 self.queue.submit(&video).map_err(|_| ())?;
+                self.samples.peak_pending = self.samples.peak_pending.max(self.pending.len() + 1);
                 self.video_token = self.video_token.checked_add(1).ok_or(())?;
                 self.pending.insert(
                     self.video_token,
                     Pending {
                         don: video.don,
                         omitted: false,
-                        submitted: Instant::now(),
+                        burst: false,
+                        submitted: now,
                     },
                 );
+                if self.direct && self.config.answer.video.stripes == 1 {
+                    let stable = self.visible
+                        && !self.blocked
+                        && !self.queue.catching_up()
+                        && self.queue.stats.commits > 0
+                        && self.commits.len() < 3
+                        && sink.foreground.load(Ordering::Acquire);
+                    burst_pair = self.recovery.picture(
+                        now,
+                        if stable { self.placement } else { None },
+                        video.frame,
+                        video.don,
+                        self.video_token,
+                    );
+                }
                 (2, self.video_token, jint::from(video.key), video.data)
             }
             MediaEvent::Audio(audio) => {
@@ -410,7 +465,7 @@ impl Stream {
             }
             MediaEvent::Stats(stats) => {
                 self.samples.network = Some(stats);
-                return self.report(output, Instant::now(), sink.stalls.load(Ordering::Relaxed));
+                return self.report(output, Instant::now(), sink);
             }
             _ => return Ok(()),
         };
@@ -421,23 +476,41 @@ impl Stream {
             return Ok(());
         }
         output.call(generation, kind, args, &[])?;
+        if let Some(tokens) = burst_pair
+            && !self.queue.catching_up()
+            && tokens
+                .iter()
+                .all(|id| self.pending.get(id).is_some_and(|p| !p.omitted))
+        {
+            for id in tokens {
+                let frame = self.pending.get_mut(&id).unwrap();
+                frame.omitted = true;
+                frame.burst = true;
+            }
+            output.call(generation, 6, [0; 3], &tokens)?;
+        }
         if kind == 2 && self.pending.len() >= 5 {
-            let omit = self.queue.reference_only(Instant::now(), true);
+            let now = Instant::now();
+            let omit = self.queue.reference_only(now, true);
             if !omit.is_empty() {
-                let tokens: Vec<_> = self
+                let (tokens, dons): (Vec<_>, Vec<_>) = self
                     .pending
                     .iter_mut()
                     .filter_map(|(&id, p)| {
                         if !p.omitted && omit.contains(&p.don) {
                             p.omitted = true;
-                            Some(id)
+                            Some((id, p.don))
                         } else {
                             None
                         }
                     })
-                    .collect();
+                    .unzip();
                 if !tokens.is_empty() {
                     output.call(generation, 6, [0; 3], &tokens)?;
+                    // Protect the selected complete picture until its ACK.
+                    // Otherwise each following stripe can move the target
+                    // again, starving a busy decoder of visible frames.
+                    self.queue.commit_reference_only(now, true, &dons);
                 }
             }
         }
@@ -456,6 +529,7 @@ impl Stream {
         match kind {
             1 => {
                 self.ready = true;
+                self.direct = token == 1;
                 while let Some((command, args)) = self.startup.pop_front() {
                     output.call(generation, command, args, &[])?;
                 }
@@ -465,8 +539,14 @@ impl Stream {
                     return Ok(());
                 };
                 control.decoded(generation);
+                remember(
+                    &mut self.samples.decoder_us,
+                    interval_us(picture.submitted, now),
+                );
                 if picture.omitted || kind == 13 {
-                    self.queue.retire(picture.don);
+                    if self.queue.retire(picture.don) && picture.burst {
+                        self.samples.burst += 1;
+                    }
                 } else {
                     let slot = Slot {
                         token,
@@ -497,6 +577,7 @@ impl Stream {
                 }
             }
             4 => {
+                self.placement = (width != 0).then_some(token);
                 if width == 0 {
                     self.visible = false;
                 } else if control.presented(generation) {
@@ -510,6 +591,7 @@ impl Stream {
                 }
             }
             5 => return Err(()),
+            14 => self.placement = None,
             _ => (),
         }
         Ok(())
@@ -558,12 +640,26 @@ impl Stream {
         Ok(())
     }
 
-    fn report(&mut self, output: &mut Output, now: Instant, stalls: u64) -> Result<(), ()> {
+    fn report(&mut self, output: &mut Output, now: Instant, sink: &Sink) -> Result<(), ()> {
         let samples = &mut self.samples;
         let Some(network) = &samples.network else {
             return Ok(());
         };
         let stats = &self.queue.stats;
+        let pending = self.queue.backlog();
+        let counts = quality::Counts {
+            submitted: stats.submitted,
+            decoded: stats.decoded + stats.retired,
+            references: stats.retired,
+            burst: samples.burst,
+        };
+        sink.quality.lock().unwrap().record(
+            network,
+            counts,
+            pending,
+            self.config.answer.video.stripes,
+            now,
+        );
         let count = |n: u64| n.min(jint::MAX as u64) as jint;
         let elapsed = samples
             .last
@@ -604,7 +700,16 @@ impl Stream {
                 count(network.rejected[1]),
                 count(network.rejected_port.iter().sum()),
                 count(network.assembly.pictures),
-                count(stalls),
+                count(sink.stalls.load(Ordering::Relaxed)),
+                count(network.assembly.skipped),
+                count(network.assembly.malformed),
+                count(network.assembly.keys),
+                count(samples.burst),
+                count(samples.peak_pending as u64),
+                percentile(&samples.decoder_us, 95),
+                percentile(&samples.assembly_us, 95),
+                jint::from(sink.priority.get().copied().unwrap_or(false)),
+                count(stats.catch_ups),
             ],
         )
     }
@@ -630,6 +735,11 @@ impl Presenter<'_, '_> {
             generation: config.generation,
             ..Packets::default()
         };
+        self.sink
+            .quality
+            .lock()
+            .unwrap()
+            .begin(config.generation, Instant::now());
         self.stream = Some(Stream::new(config)?);
         Ok(())
     }
@@ -804,6 +914,49 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_fill(
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_adaptiveLevel(
+    env: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    generation: jlong,
+    original: jlong,
+) -> jint {
+    jni_result(env, "Invalid automatic display", |_| {
+        let Some(c) = connection(id, epoch) else {
+            return Ok(-1);
+        };
+        let Some(sink) = c.media.as_ref() else {
+            return Ok(-1);
+        };
+        let Some(config) = c.control.video_config() else {
+            return Ok(-1);
+        };
+        if config.generation != generation as u64 || original <= 0 {
+            return Ok(-1);
+        }
+        let video = config.answer.video;
+        let base = ard_core::hp_control::DisplayRequest::new(
+            (original >> 24) as u32,
+            ((original >> 8) & 65535) as u32,
+            original as u8,
+        );
+        let level = sink.quality.lock().unwrap().consider(
+            config.generation,
+            base,
+            (video.width, video.height),
+            Instant::now(),
+            |request| {
+                c.control
+                    .resize_virtual(request.width, request.height, request.scale)
+                    .is_ok()
+            },
+        );
+        Ok(level.into())
+    })
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_top_qyvega_hu_SessionNative_resize(
     _: JNIEnv,
     _: JObject,
@@ -836,6 +989,9 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_videoVisible(
     visible: jboolean,
 ) {
     if let Some(c) = connection(id, epoch) {
+        if let Some(sink) = c.media.as_ref() {
+            sink.foreground.store(visible != 0, Ordering::Release);
+        }
         let _ = c.control.video_visible(visible != 0);
     }
 }

@@ -4,9 +4,10 @@ from unittest import TestCase
 from unittest.mock import Mock
 
 if __package__:
-    from . import native_compare as comparison
+    from . import native_compare as comparison, process_metrics
 else:
     import native_compare as comparison
+    import process_metrics
 
 
 class NativeReports(TestCase):
@@ -22,6 +23,14 @@ class NativeReports(TestCase):
         self.assertEqual(comparison.pss(sample), {
             "totalPssKiB": 9503, "javaPssKiB": 1500, "nativePssKiB": 2501, "graphicsPssKiB": 3600})
         self.assertEqual(comparison.pss("TOTAL RSS: 55000"), {})
+
+    def test_gpu_telemetry_is_optional_and_not_attributed_to_the_app(self):
+        self.assertEqual(process_metrics.gpu_metrics("6, 1834\n"), {"hostGpuPct": 6, "hostUsedVRAMMiB": 1834})
+        for ambiguous in ("N/A, 100", "120, 0", "9, 12\n1, 13", ""):
+            self.assertEqual(process_metrics.gpu_metrics(ambiguous), {})
+        self.assertEqual(process_metrics.aggregate([{}, dict(mainCpuPct=75), dict(mainCpuPct=125)]),
+                         {"mainCpuPct": {"n": 2, "median": 100, "max": 125}})
+        self.assertEqual(process_metrics.aggregate([]), {})
 
     def test_main_cpu_uses_clock_ticks_and_rejects_restarts(self):
         self.assertEqual(comparison.cpu((10, 1, 100), (10, 4, 550), 100), 150)

@@ -14,7 +14,8 @@ internal object SessionNative {
 
     external fun run(handle: Long, epoch: Int, settings: String, secret: ByteArray, events: NativeEvents): Int
     external fun displaySize(resolution: String, width: Int, height: Int, density: Double,
-                             screenWidth: Int, screenHeight: Int): Long
+                             screenWidth: Int, screenHeight: Int, level: Int): Long
+    external fun adaptiveLevel(handle: Long, epoch: Int, generation: Long, original: Long): Int
     external fun feedback(handle: Long, epoch: Int, generation: Long, kind: Int, token: Int, a: Int, b: Int)
     external fun fill(handle: Long, epoch: Int, generation: Long, token: Int, buffer: java.nio.ByteBuffer?): Int
     external fun decodeEld(handle: Long, epoch: Int, generation: Long, token: Int, pcm: ByteArray): Int
