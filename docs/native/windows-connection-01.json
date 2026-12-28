@@ -1,0 +1,825 @@
+{
+  "source": "local Windows private desktop, encrypted loopback, synthetic users only",
+  "limits": [
+    "Connection policy checks only. No physical panels, LAN or scanout in this file.",
+    "Timing figures are single observations. Other build jobs overlapped part of the session.",
+    "Published v0.3.5 has no native frame probe."
+  ],
+  "lifecycle": [
+    {
+      "build": "release",
+      "sha256": "afe4b018d4af2e4be7384762237f56ed6b0652a63a936007cc94b94a381aa8d8",
+      "cases": [
+        {
+          "case": "drop",
+          "sessions": 2,
+          "authenticated": 2,
+          "redial_ms": 510.128,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "virtual-drop",
+          "sessions": 2,
+          "authenticated": 2,
+          "redial_ms": 6005.913,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "disabled",
+          "sessions": 1,
+          "authenticated": 1,
+          "redial_ms": null,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "loop",
+          "sessions": 2,
+          "authenticated": 2,
+          "redial_ms": 504.133,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "changed-identity",
+          "sessions": 2,
+          "authenticated": 1,
+          "redial_ms": 504.521,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "virtual-end",
+          "sessions": 1,
+          "authenticated": 1,
+          "redial_ms": null,
+          "closed": true,
+          "errors": []
+        },
+        {
+          "case": "virtual-sleep",
+          "sessions": 1,
+          "authenticated": 1,
+          "redial_ms": null,
+          "closed": true,
+          "errors": []
+        },
+        {
+          "case": "virtual-wake",
+          "sessions": 1,
+          "authenticated": 1,
+          "redial_ms": null,
+          "closed": false,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "build": "native",
+      "sha256": "ab08b042c337823d13e4197bf6264f29eb41ca00f2c60a0a0affe69a527813fd",
+      "cases": [
+        {
+          "case": "drop",
+          "sessions": 2,
+          "authenticated": 2,
+          "redial_ms": 503.273,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "virtual-drop",
+          "sessions": 2,
+          "authenticated": 2,
+          "redial_ms": 6003.838,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "disabled",
+          "sessions": 1,
+          "authenticated": 1,
+          "redial_ms": null,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "loop",
+          "sessions": 2,
+          "authenticated": 2,
+          "redial_ms": 509.142,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "changed-identity",
+          "sessions": 2,
+          "authenticated": 1,
+          "redial_ms": 506.993,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "virtual-end",
+          "sessions": 1,
+          "authenticated": 1,
+          "redial_ms": null,
+          "closed": true,
+          "errors": []
+        },
+        {
+          "case": "virtual-sleep",
+          "sessions": 1,
+          "authenticated": 1,
+          "redial_ms": null,
+          "closed": true,
+          "errors": []
+        },
+        {
+          "case": "virtual-wake",
+          "sessions": 1,
+          "authenticated": 1,
+          "redial_ms": null,
+          "closed": false,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "build": "native",
+      "sha256": "83c192df8c1260f3c2b83fadf463361feefa2d1e90a9d6753825ececd5922046",
+      "cases": [
+        {
+          "case": "drop",
+          "sessions": 2,
+          "authenticated": 2,
+          "redial_ms": 502.458,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "virtual-drop",
+          "sessions": 2,
+          "authenticated": 2,
+          "redial_ms": 6002.329,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "disabled",
+          "sessions": 1,
+          "authenticated": 1,
+          "redial_ms": null,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "loop",
+          "sessions": 2,
+          "authenticated": 2,
+          "redial_ms": 502.882,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "changed-identity",
+          "sessions": 2,
+          "authenticated": 1,
+          "redial_ms": 516.315,
+          "closed": false,
+          "errors": []
+        },
+        {
+          "case": "virtual-end",
+          "sessions": 1,
+          "authenticated": 1,
+          "redial_ms": null,
+          "closed": true,
+          "errors": []
+        },
+        {
+          "case": "virtual-sleep",
+          "sessions": 1,
+          "authenticated": 1,
+          "redial_ms": null,
+          "closed": true,
+          "errors": []
+        },
+        {
+          "case": "virtual-wake",
+          "sessions": 1,
+          "authenticated": 1,
+          "redial_ms": null,
+          "closed": false,
+          "errors": []
+        }
+      ]
+    }
+  ],
+  "hp_startup": [
+    {
+      "build": "release",
+      "sha256": "afe4b018d4af2e4be7384762237f56ed6b0652a63a936007cc94b94a381aa8d8",
+      "cases": [
+        {
+          "case": "hevc-timeout",
+          "sessions": [
+            {
+              "encrypted": true,
+              "grant": true,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 9996,
+              "redialGapMs": null,
+              "switchMs": null,
+              "encryptedVirtual": false
+            },
+            {
+              "encrypted": true,
+              "grant": true,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 10000,
+              "redialGapMs": 6004,
+              "switchMs": null,
+              "encryptedVirtual": false
+            }
+          ],
+          "web_runtime": true,
+          "window_probe": null,
+          "errors": []
+        },
+        {
+          "case": "auto-pending",
+          "sessions": [
+            {
+              "encrypted": true,
+              "grant": false,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 9992,
+              "redialGapMs": null,
+              "switchMs": null,
+              "encryptedVirtual": false
+            }
+          ],
+          "web_runtime": true,
+          "window_probe": null,
+          "errors": []
+        },
+        {
+          "case": "h264-denied",
+          "sessions": [
+            {
+              "encrypted": true,
+              "grant": false,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 4996,
+              "redialGapMs": null,
+              "switchMs": null,
+              "encryptedVirtual": false
+            }
+          ],
+          "web_runtime": true,
+          "window_probe": null,
+          "errors": []
+        },
+        {
+          "case": "hevc-denied",
+          "sessions": [
+            {
+              "encrypted": true,
+              "grant": true,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 4991,
+              "redialGapMs": null,
+              "switchMs": null,
+              "encryptedVirtual": false
+            }
+          ],
+          "web_runtime": true,
+          "window_probe": null,
+          "errors": []
+        },
+        {
+          "case": "auto-in-place",
+          "sessions": [
+            {
+              "encrypted": true,
+              "grant": true,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 7299,
+              "redialGapMs": null,
+              "switchMs": 4993,
+              "encryptedVirtual": false
+            }
+          ],
+          "web_runtime": true,
+          "window_probe": null,
+          "errors": []
+        },
+        {
+          "case": "h264-reconnect",
+          "sessions": [
+            {
+              "encrypted": true,
+              "grant": true,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 501,
+              "redialGapMs": null,
+              "switchMs": null,
+              "encryptedVirtual": false
+            },
+            {
+              "encrypted": true,
+              "grant": true,
+              "highPerformance": false,
+              "error": false,
+              "durationMs": 2341,
+              "redialGapMs": 6008,
+              "switchMs": null,
+              "encryptedVirtual": false
+            }
+          ],
+          "web_runtime": true,
+          "window_probe": null,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "build": "native",
+      "sha256": "83c192df8c1260f3c2b83fadf463361feefa2d1e90a9d6753825ececd5922046",
+      "cases": [
+        {
+          "case": "hevc-timeout",
+          "sessions": [
+            {
+              "encrypted": true,
+              "grant": true,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 10033,
+              "redialGapMs": null,
+              "switchMs": null,
+              "encryptedVirtual": false
+            },
+            {
+              "encrypted": true,
+              "grant": true,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 10035,
+              "redialGapMs": 6016,
+              "switchMs": null,
+              "encryptedVirtual": false
+            }
+          ],
+          "web_runtime": false,
+          "window_probe": {
+            "actions": [
+              "Some(StartupTimeout):Same",
+              "Some(StartupTimeout):TimedOut"
+            ],
+            "first_ready_ms": null,
+            "first_route": null,
+            "retired": 2,
+            "endings": [
+              "interrupted",
+              "interrupted"
+            ]
+          },
+          "errors": []
+        },
+        {
+          "case": "auto-pending",
+          "sessions": [
+            {
+              "encrypted": true,
+              "grant": false,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 10031,
+              "redialGapMs": null,
+              "switchMs": null,
+              "encryptedVirtual": true
+            }
+          ],
+          "web_runtime": false,
+          "window_probe": {
+            "actions": [
+              "Some(StartupTimeout):Same"
+            ],
+            "first_ready_ms": null,
+            "first_route": null,
+            "retired": 1,
+            "endings": [
+              "interrupted"
+            ]
+          },
+          "errors": []
+        },
+        {
+          "case": "h264-denied",
+          "sessions": [
+            {
+              "encrypted": true,
+              "grant": false,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 5035,
+              "redialGapMs": null,
+              "switchMs": null,
+              "encryptedVirtual": true
+            }
+          ],
+          "web_runtime": false,
+          "window_probe": {
+            "actions": [
+              "Some(Failed(NoMessage1)):Unconfirmed"
+            ],
+            "first_ready_ms": null,
+            "first_route": null,
+            "retired": 1,
+            "endings": [
+              "interrupted"
+            ]
+          },
+          "errors": []
+        },
+        {
+          "case": "hevc-denied",
+          "sessions": [
+            {
+              "encrypted": true,
+              "grant": true,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 5041,
+              "redialGapMs": null,
+              "switchMs": null,
+              "encryptedVirtual": false
+            }
+          ],
+          "web_runtime": false,
+          "window_probe": {
+            "actions": [
+              "Some(Failed(NoMessage1)):RequireHevc"
+            ],
+            "first_ready_ms": null,
+            "first_route": null,
+            "retired": 1,
+            "endings": [
+              "interrupted"
+            ]
+          },
+          "errors": []
+        },
+        {
+          "case": "auto-in-place",
+          "sessions": [
+            {
+              "encrypted": true,
+              "grant": true,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 7422,
+              "redialGapMs": null,
+              "switchMs": 5046,
+              "encryptedVirtual": false
+            }
+          ],
+          "web_runtime": false,
+          "window_probe": {
+            "actions": [],
+            "first_ready_ms": 5376,
+            "first_route": "standard-granted",
+            "retired": 1,
+            "endings": []
+          },
+          "errors": []
+        },
+        {
+          "case": "h264-reconnect",
+          "sessions": [
+            {
+              "encrypted": true,
+              "grant": true,
+              "highPerformance": true,
+              "error": false,
+              "durationMs": 500,
+              "redialGapMs": null,
+              "switchMs": null,
+              "encryptedVirtual": false
+            },
+            {
+              "encrypted": true,
+              "grant": true,
+              "highPerformance": false,
+              "error": false,
+              "durationMs": 2349,
+              "redialGapMs": 6005,
+              "switchMs": null,
+              "encryptedVirtual": false
+            }
+          ],
+          "web_runtime": false,
+          "window_probe": {
+            "actions": [
+              "None:Standard"
+            ],
+            "first_ready_ms": 6532,
+            "first_route": "standard-granted",
+            "retired": 1,
+            "endings": [
+              "interrupted"
+            ]
+          },
+          "errors": []
+        }
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "build": "release",
+      "sha256": "afe4b018d4af2e4be7384762237f56ed6b0652a63a936007cc94b94a381aa8d8",
+      "cases": [
+        {
+          "case": "direct-v6",
+          "phase": "encrypted",
+          "sessions": 1,
+          "authenticated": true,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW",
+            "LOGIN",
+            "AUTHENTICATED"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "errors": []
+        },
+        {
+          "case": "alternate-v6",
+          "phase": "encrypted",
+          "sessions": 1,
+          "authenticated": true,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW",
+            "LOGIN",
+            "AUTHENTICATED"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "errors": []
+        },
+        {
+          "case": "alternate-v4",
+          "phase": "encrypted",
+          "sessions": 1,
+          "authenticated": true,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW",
+            "LOGIN",
+            "AUTHENTICATED"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "errors": []
+        },
+        {
+          "case": "primary-identity",
+          "phase": "identity-refused",
+          "sessions": 1,
+          "authenticated": false,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW",
+            "MANUAL"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "errors": []
+        },
+        {
+          "case": "alternate-identity",
+          "phase": "identity-refused",
+          "sessions": 1,
+          "authenticated": false,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW",
+            "MANUAL"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "errors": []
+        },
+        {
+          "case": "login-refused",
+          "phase": "login-refused",
+          "sessions": 1,
+          "authenticated": false,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW",
+            "LOGIN",
+            "MANUAL"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "errors": []
+        },
+        {
+          "case": "cancel-greeting",
+          "phase": "cancelled",
+          "sessions": 1,
+          "authenticated": false,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "build": "native",
+      "sha256": "d5d2e0d56eb10bd12ff13446ef861c0c16bac0acb173bb463a66edfefb4fb0b2",
+      "cases": [
+        {
+          "case": "direct-v6",
+          "phase": "encrypted",
+          "sessions": 1,
+          "authenticated": true,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW",
+            "LOGIN",
+            "AUTHENTICATED"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": 24,
+          "errors": []
+        },
+        {
+          "case": "alternate-v6",
+          "phase": "encrypted",
+          "sessions": 1,
+          "authenticated": true,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW",
+            "LOGIN",
+            "AUTHENTICATED"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": 2089,
+          "errors": []
+        },
+        {
+          "case": "alternate-v4",
+          "phase": "encrypted",
+          "sessions": 1,
+          "authenticated": true,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW",
+            "LOGIN",
+            "AUTHENTICATED"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": 2069,
+          "errors": []
+        },
+        {
+          "case": "primary-identity",
+          "phase": "identity-refused",
+          "sessions": 1,
+          "authenticated": false,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW",
+            "MANUAL"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": null,
+          "errors": []
+        },
+        {
+          "case": "alternate-identity",
+          "phase": "identity-refused",
+          "sessions": 1,
+          "authenticated": false,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW",
+            "MANUAL"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": null,
+          "errors": []
+        },
+        {
+          "case": "login-refused",
+          "phase": "login-refused",
+          "sessions": 1,
+          "authenticated": false,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW",
+            "LOGIN",
+            "MANUAL"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": null,
+          "errors": []
+        },
+        {
+          "case": "cancel-greeting",
+          "phase": "cancelled",
+          "sessions": 1,
+          "authenticated": false,
+          "pin_ok": true,
+          "signals": [
+            "WINDOW"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": null,
+          "errors": []
+        }
+      ]
+    }
+  ],
+  "monitors": [
+    {
+      "build": "release",
+      "sha256": "afe4b018d4af2e4be7384762237f56ed6b0652a63a936007cc94b94a381aa8d8",
+      "monitors": "auto",
+      "errors": [],
+      "selections": [
+        31,
+        131,
+        231,
+        331
+      ],
+      "control": 0,
+      "keys": 0,
+      "pointers": 0,
+      "clipboardToMac": 0,
+      "clipboardFromMac": 0,
+      "encrypted": true,
+      "closed": true
+    },
+    {
+      "build": "native",
+      "sha256": "83c192df8c1260f3c2b83fadf463361feefa2d1e90a9d6753825ececd5922046",
+      "monitors": "auto",
+      "errors": [],
+      "selections": [
+        31,
+        131,
+        231,
+        331
+      ],
+      "control": 0,
+      "keys": 0,
+      "pointers": 0,
+      "clipboardToMac": 0,
+      "clipboardFromMac": 0,
+      "encrypted": true,
+      "closed": true
+    },
+    {
+      "build": "native",
+      "sha256": "83c192df8c1260f3c2b83fadf463361feefa2d1e90a9d6753825ececd5922046",
+      "monitors": "menu",
+      "errors": [],
+      "selections": [
+        31,
+        50,
+        150,
+        142,
+        231,
+        null
+      ],
+      "control": 0,
+      "keys": 0,
+      "pointers": 0,
+      "clipboardToMac": 0,
+      "clipboardFromMac": 0,
+      "encrypted": true,
+      "closed": true
+    }
+  ]
+}
