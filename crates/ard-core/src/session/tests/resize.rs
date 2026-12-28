@@ -2,7 +2,8 @@
 //! transport. Reference bytes come from qa/native/wire-reference.mjs.
 use super::*;
 use crate::{
-    hp_control::{DisplayRequest, StreamConfig, VideoCodec},
+    display::DisplayInfo,
+    hp_control::{DisplayRequest, GateAction, StreamConfig, VideoCodec},
     video::{Route, VideoOptions},
 };
 
@@ -12,11 +13,22 @@ const NEXT: DisplayRequest = DisplayRequest {
     ..DisplayRequest::new(1280, 720, 1)
 };
 
-fn presented() -> (MemoryRfb, SessionControl) {
+fn display(flags: u32) -> DisplayInfo {
+    DisplayInfo {
+        flags,
+        version: 5,
+        current: 1,
+        width: 1920,
+        height: 1080,
+        displays: vec![],
+    }
+}
+
+fn activated(granted: bool) -> (MemoryRfb, SessionControl) {
     let mut rfb = MemoryRfb::new();
     let video = VideoOptions::new(VideoCodec::H264, Arc::new(|_| {}));
     Arc::get_mut(&mut rfb.shared).unwrap().advanced.route =
-        Some(Route::new(true, Some(video), Some(CURRENT)).unwrap());
+        Some(Route::new(granted, Some(video), Some(CURRENT)).unwrap());
     let shared = &rfb.shared;
     let route = shared.advanced.route.as_ref().unwrap();
     let control = SessionControl {
@@ -33,11 +45,84 @@ fn presented() -> (MemoryRfb, SessionControl) {
     stream.answer.video.width = 1920;
     stream.answer.video.height = 1080;
     route.activated(stream);
+    (rfb, control)
+}
+
+fn presented() -> (MemoryRfb, SessionControl) {
+    let (rfb, control) = activated(true);
+    let shared = &rfb.shared;
     assert!(control.before_present(1) && control.presented(1));
     assert!(control.accepts_input());
     assert_eq!(control.hp_requested_display(), Some(CURRENT));
     shared.pending.lock().unwrap().queue.clear(); // presentation notification
     (rfb, control)
+}
+
+#[test]
+fn frozen_capture_rejects_late_outputs_until_a_replacement_is_acknowledged() {
+    let (rfb, control) = presented();
+    let route = rfb.shared.advanced.route.as_ref().unwrap();
+    let mut next = control.video_config().unwrap();
+    assert!(!control.video_frozen(1));
+    route.retire_picture();
+    route.retire_picture(); // two reasons for the same recovery
+    assert!(control.video_config().is_none());
+    assert!(control.video_frozen(1));
+    assert!(!control.before_present(1));
+    assert!(!control.presented(1));
+    for generation in [2, 3] {
+        next.generation = generation;
+        route.activated(next);
+        assert!(control.before_present(generation));
+        assert!(control.video_frozen(1));
+        assert!(!control.video_frozen(generation));
+        assert!(!control.before_present(1) && !control.presented(1));
+        if generation == 2 {
+            // The replacement itself fails before its first visible frame.
+            route.retire_picture();
+            assert!(!control.video_frozen(generation));
+            assert!(!control.presented(generation));
+        }
+    }
+    assert!(control.presented(3));
+    assert!(!control.video_frozen(1));
+    assert!(!control.video_frozen(2));
+    route.retire_picture();
+    assert!(control.video_frozen(3));
+    route.close();
+    assert!(!control.video_frozen(3));
+}
+
+#[test]
+fn display_hold_can_release_the_same_generation_but_revokes_a_frozen_picture() {
+    let (rfb, control) = activated(false);
+    let route = rfb.shared.advanced.route.as_ref().unwrap();
+    // No command 2 grant. A delayed DisplayInfo2 may release this picture
+    // without resetting the decoder or requesting a new stream.
+    assert!(!control.before_present(1));
+    assert!(!control.video_frozen(1));
+    assert_eq!(route.display_info(&display(5), (0, 0)), GateAction::Reveal);
+    assert!(control.before_present(1) && control.presented(1));
+    assert!(control.accepts_input());
+    route.retire_picture();
+    assert!(control.video_frozen(1));
+    assert_eq!(route.display_info(&display(4), (0, 0)), GateAction::Hold);
+    assert!(!control.video_frozen(1));
+    assert!(!control.before_present(1));
+    assert!(!control.accepts_keyboard_input());
+    assert_eq!(route.display_info(&display(5), (0, 0)), GateAction::Restart);
+    assert!(!control.video_frozen(1));
+    assert!(!control.presented(1));
+}
+
+#[test]
+fn frozen_never_promotes_an_unacknowledged_first_picture() {
+    let (rfb, control) = activated(true);
+    let route = rfb.shared.advanced.route.as_ref().unwrap();
+    assert!(control.before_present(1));
+    route.retire_picture();
+    assert!(!control.video_frozen(1));
+    assert!(!control.presented(1));
 }
 
 #[test]

@@ -277,6 +277,27 @@ impl Route {
     pub fn active(&self) -> Option<StreamConfig> {
         self.inner.lock().unwrap().active
     }
+    /// A broken prediction chain can never resume. Drop admission for that
+    /// decoder, but keep the last acknowledged surface until its replacement.
+    /// A virtual-display hold is different: the same stream can be revealed
+    /// when the missing display metadata arrives.
+    pub(crate) fn retire_picture(&self) {
+        let mut state = self.inner.lock().unwrap();
+        state.active = None;
+        state.permitted = false;
+        self.progress.generation.store(0, Ordering::Release);
+    }
+
+    fn video_frozen(&self, generation: u64) -> bool {
+        let state = self.inner.lock().unwrap();
+        state.visible
+            && state.acknowledged == generation
+            && !state.held
+            && state.outcome.is_none()
+            && state.gate.allow_exchange()
+            && state.active.is_none_or(|s| s.generation != generation)
+    }
+
     pub fn rfb_presented(&self) {
         self.inner.lock().unwrap().gate.rfb_presented();
     }
@@ -482,6 +503,17 @@ impl SessionControl {
 
     pub fn video_config(&self) -> Option<StreamConfig> {
         self.shared.advanced.route.as_ref().and_then(Route::active)
+    }
+
+    /// True only for the last acknowledged surface during recovery or
+    /// replacement. It may stay visible, but must never take another frame.
+    /// Recheck on every hold: losing display authority also revokes the still.
+    pub fn video_frozen(&self, generation: u64) -> bool {
+        self.shared
+            .advanced
+            .route
+            .as_ref()
+            .is_some_and(|route| route.video_frozen(generation))
     }
 
     /// Cursor policy of the visible picture, including during a handoff.

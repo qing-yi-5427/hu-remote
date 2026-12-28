@@ -105,6 +105,7 @@ impl<'a> Driver<'a> {
         let Some(hp) = &mut self.hp else {
             return Ok(());
         };
+        let display_hold = matches!(input, Input::Hold);
         let actions = hp.handle(input, self.route.now());
         let grace = hp.stats().message1_grace;
         self.route.quiet.store(hp.quiet(), Ordering::Release);
@@ -135,9 +136,13 @@ impl<'a> Driver<'a> {
                         let _ = worker.silence_feedback(generation);
                     }
                 }
-                Action::HoldPicture => self
-                    .shared
-                    .send_event(Event::Studio(StudioEvent::VideoHeld)),
+                Action::HoldPicture => {
+                    if !display_hold {
+                        self.route.retire_picture();
+                    }
+                    self.shared
+                        .send_event(Event::Studio(StudioEvent::VideoHeld));
+                }
                 Action::Resize { active, presented } => {
                     if !active {
                         self.route.resize_done(presented);
