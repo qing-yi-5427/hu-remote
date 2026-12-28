@@ -44,7 +44,7 @@ impl StudioLaunch {
         let mut handle = None;
         let mut closing = None;
         // A driver may pass the isolated probe and fault on the first real
-        // decode surface. Retry a startup access violation once in H.264.
+        // decode surface. Retry a startup access violation once without NVDEC.
         // A normal close (including a cancelled login) must never reconnect.
         let window = if self.local_video {
             Duration::from_secs(5)
@@ -106,12 +106,14 @@ impl StudioLaunch {
                 }
                 if self.local_video && status.code().map(|n| n as u32) == Some(0xc0000005) {
                     self.local_video = false;
-                    self.command.env("HU_REMOTE_DISABLE_NVDEC", "1").args([
-                        "--codec",
-                        "h264",
-                        "--native-gpu",
-                        "0",
-                    ]);
+                    // Preserve v0.3.5's fallback in the comparison build. Native
+                    // Auto chooses AVC without NVDEC. Explicit HEVC must use
+                    // software 4:4:4 or ask the user before changing codec.
+                    #[cfg(feature = "legacy")]
+                    self.command.args(["--codec", "h264"]);
+                    self.command
+                        .env("HU_REMOTE_DISABLE_NVDEC", "1")
+                        .args(["--native-gpu", "0"]);
                     child = self.spawn()?;
                     handle = None;
                     signals = studio_signals(&mut child);

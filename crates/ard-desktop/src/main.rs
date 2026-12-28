@@ -685,7 +685,11 @@ impl App {
             command,
             host: destination.host,
             credentials,
-            local_video: high_performance && direct,
+            local_video: high_performance
+                && direct
+                && (cfg!(feature = "legacy")
+                    || (self.native_gpu != Some(false)
+                        && std::env::var_os("HU_REMOTE_DISABLE_NVDEC").is_none())),
         })
     }
 
@@ -1498,7 +1502,7 @@ mod launcher_tests {
         launcher_at(path, startup)
     }
 
-    fn launcher_at(path: std::path::PathBuf, startup: Startup) -> (App, egui::Context) {
+    pub(super) fn launcher_at(path: std::path::PathBuf, startup: Startup) -> (App, egui::Context) {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let icon = egui::IconData {
@@ -2945,7 +2949,9 @@ mod studio_launch_tests {
         assert_eq!(runs[0].args, args);
         assert!(!runs[0].nvdec_disabled);
         if count == 2 {
-            args.extend(["--codec", "h264", "--native-gpu", "0"]);
+            #[cfg(feature = "legacy")]
+            args.extend(["--codec", "h264"]);
+            args.extend(["--native-gpu", "0"]);
             assert_eq!(runs[1].args, args);
             assert_ne!(runs[0].pid, runs[1].pid);
             assert!(runs[1].nvdec_disabled);
@@ -2991,7 +2997,7 @@ mod studio_launch_tests {
     }
 
     #[test]
-    fn restarts_one_early_av_with_h264_and_the_same_credentials() {
+    fn restarts_one_early_av_without_nvdec_and_with_the_same_credentials() {
         exercise("recover", 2, true);
     }
 

@@ -8,6 +8,8 @@ mod diagnostics;
 mod display;
 pub(crate) mod exchange;
 mod form;
+#[cfg(test)]
+mod launch_tests;
 mod layout;
 pub(crate) mod media;
 #[cfg(feature = "qa")]
