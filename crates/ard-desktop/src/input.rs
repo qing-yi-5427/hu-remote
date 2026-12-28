@@ -14,6 +14,7 @@ pub(crate) use deferred::queued_image_fixture;
 mod keys;
 #[cfg(test)]
 mod loopback;
+mod releases;
 mod studio;
 #[cfg(test)]
 mod studio_tests;
@@ -114,6 +115,8 @@ pub struct RemoteInput {
     scroll: Vec2,
     captured: bool,
     shortcuts: clipboard_keys::Capture,
+    releases: releases::Observer,
+    suspended: releases::Suspended,
     paste_pending_release: bool,
     deferred: Option<deferred::Pending>,
     studio: Option<Box<studio::Studio>>,
@@ -123,8 +126,18 @@ impl RemoteInput {
     pub fn new(hwnd: isize) -> Self {
         Self {
             hwnd,
+            releases: releases::Observer::new(hwnd),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn reconcile_buttons(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.suspended.refresh(ctx);
+        self.releases.reconcile(ctx, input);
+    }
+
+    pub(crate) fn suspend_buttons(&mut self, ctx: &egui::Context) {
+        self.suspended.capture(ctx);
     }
 
     // egui-winit sets mac_cmd only on macOS. Query only the two Win keys,
@@ -225,6 +238,7 @@ impl RemoteInput {
         {
             clipboard.cancel_image_paste();
             self.release(control);
+            self.suspend_buttons(ctx);
             return;
         }
         let send = &mut |event: Output<'_>| event.send(control);
@@ -444,7 +458,7 @@ impl RemoteInput {
         let mut skip_before = 0;
         // Collapse sequential motion without moving a press, release, or wheel event out of order.
         for (index, event) in events.iter().enumerate() {
-            if index < skip_before {
+            if index < skip_before || self.suspended.consume(event) {
                 continue;
             }
             if let Some(s) = self.studio.as_mut()

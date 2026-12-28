@@ -326,6 +326,7 @@ impl Viewer {
         // These paths do not reach RemoteInput::process. A pending paste or
         // held button must not be replayed against a replacement picture.
         self.prepare_dialog();
+        self.input.suspend_buttons(ctx);
         self.clipboard.update_focus(ctx, &self.control, false);
     }
 
