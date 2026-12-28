@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MPL-2.0
+// No live window, Windows clipboard, credentials or network. Feed the
+// same synthetic events to the unmodified v0.3.5 handlers and Rust egui.
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {spawnSync} from 'node:child_process';
+import assert from 'node:assert/strict';
+
+const rows=[];
+const row=(...v)=>rows.push(JSON.stringify(v));
+Object.assign(globalThis,{
+    window:globalThis,ipc:{},location:new URL('http://127.0.0.1/viewer/'),
+    addEventListener(){},MutationObserver:class {},
+    document:{
+        hidden:false,documentElement:{},hasFocus:()=>true,addEventListener(){},
+        body:{appendChild(item){item.parentNode=this;},removeChild(){}},
+        createElement(){return {style:{},appendChild(){},offsetWidth:1};},
+        getElementById(){return null;},
+    },
+});
+const {default:RFB}=await import('../../../vendor/viewer/noVNC/core/rfb.js');
+await import('../../../vendor/viewer/ard/ard-patch.js');
+const {installStudioText}=await import('../../../vendor/viewer/ard/studio-text.js');
+const {controls,parseShortcut}=await import('../../../vendor/viewer/ard/desk-controls.js');
+
+const modifiers=['Cmd','Ctrl','Opt','Shift'];
+const labels=['Space','Tab','Enter','Esc','Up','Down','Left','Right','Backspace','Delete','Home','End',
+    ...Array.from({length:24},(_,i)=>'F'+(i+1)),
+    ...Array.from({length:94},(_,i)=>String.fromCharCode(33+i))];
+for(let mask=0;mask<16;mask++)for(const key of labels){
+    const label=[...modifiers.filter((_,i)=>mask&(1<<i)),key].join('+');
+    row('label',label,parseShortcut(label));
+}
+for(const label of ['F0','F25','Cmd+Cmd+X','Ctrl+','⌘+K',' Shift + Ctrl + X ','Ctrl++A','Keyboard','cmd+a']){
+    row('label',label,parseShortcut(label));
+}
+
+for(const layout of ['cmo','com','mco','moc','ocm','omc'])for(const pass of [false,true]){
+    const keys=[];
+    globalThis.window=Object.assign(new EventTarget(),{macdeskSettings:{capsLockPassthrough:pass}});
+    const record=(sym,code,down)=>keys.push([sym,down]);
+    const rfb=Object.assign(new EventTarget(),{
+        _rfbAppleARD:true,_ardEncryptionEnabled:true,_rfbConnectionState:'connected',
+        _asyncClipboard:{},_keyboard:{onkeyevent:record},sendKey:record,requestRemoteClipboard(){},
+    });
+    const clip=installStudioText({current:()=>rfb,sync:()=>false,modifierLayout:layout,notify(){}});
+    clip.attach(rfb);
+    const key=rfb._keyboard.onkeyevent;
+    for(const [prefix,vk] of [['Control',17],['Meta',91],['Alt',18]])for(const right of [false,true]){
+        const code=prefix+(right?'Right':'Left');
+        key(0,code,true);key(0,code,true);key(0,code,false);
+        row('native',layout,pass,vk===91&&right?92:vk,right,keys.splice(0));
+    }
+    key(0xffe5,'CapsLock',true);key(0xffe5,'CapsLock',false);
+    row('native',layout,pass,20,false,keys.splice(0));
+    window.dispatchEvent(new Event('pagehide'));
+}
+
+globalThis.window=globalThis;
+const wheel={_rfbAppleARD:true,_rfbConnectionState:'connected',_pointerOffset:()=>({x:50,y:80}),_pointerPosition:(x,y)=>({x,y})};
+let normalized;
+RFB.messages.ardGestureCompactScroll=(_,x,y)=>normalized=[Math.fround(x*45),Math.fround(y*45)];
+RFB.messages.ardGestureScrollWheel=()=>{};
+for(const reverse of [false,true])for(const mode of [0,1,2]){
+    document.getElementById=()=>({checked:reverse});
+    for(let i=1;i<=128;i++){
+        const dx=((i*13)%61-30)/8,dy=((i*43)%71-35)/4;
+        RFB.prototype._handleWheel.call(wheel,{deltaX:dx,deltaY:dy,deltaMode:mode,stopPropagation(){},preventDefault(){}});
+        row('wheel',mode,reverse,dx,dy,normalized);
+    }
+}
+
+let now=0,raf;
+Object.defineProperty(globalThis,'performance',{value:{now:()=>now},configurable:true});
+globalThis.requestAnimationFrame=f=>{raf=f;return 1;};
+globalThis.cancelAnimationFrame=()=>{raf=undefined;};
+globalThis.WheelEvent=class {constructor(_,fields){Object.assign(this,fields);}};
+function scene(locked=false) {
+    const events={},log=[],touches=new Map();
+    row('scene',locked);
+    const canvas={getBoundingClientRect:()=>({left:0,top:0,width:400,height:300})};
+    const rfb={
+        _canvas:canvas,_display:{scale:1},sendKey:(k,_,d)=>log.push(['k',k,d]),
+        _handleMouseButton:(x,y,b)=>log.push(['p',x,y,b]),_handleMouseMove:(x,y)=>log.push(['p',x,y,0]),
+        _handleWheel:({clientX,clientY,deltaX,deltaY})=>log.push(['w',clientX,clientY,deltaX,deltaY]),
+    };
+    window.addEventListener=(k,f)=>events[k]=f;
+    window.ipc={postMessage:message=>log.push([message])};
+    window.macdeskSettings={trackpad:true,keyboardPointer:true};
+    document.pointerLockElement=locked?canvas:null;
+    const config=controls({rfb,connected:true}).config;
+    row('settings',config);
+    return (dt,kind,...args)=>{
+        now+=dt;
+        const [a,b,c]=args;
+        const payload={preventDefault(){},stopImmediatePropagation(){},target:{closest:()=>true}};
+        if(kind.startsWith('touch')){
+            if(kind==='touchend'||kind==='touchcancel')touches.delete(a);
+            else touches.set(a,{clientX:b,clientY:c});
+            Object.assign(payload,{type:kind,touches:Array.from(touches.values())});
+        } else if(kind.startsWith('mouse')){
+            Object.assign(payload,{movementX:a,movementY:b,buttons:a});
+        } else if(kind.startsWith('key')){
+            Object.assign(payload,{key:a,repeat:!!b});
+        }
+        const before=rfb._display.scale;
+        if(kind==='tick')raf?.();else events[kind](payload);
+        if(before!==rfb._display.scale)log.push(['z',rfb._display.scale]);
+        row('frame',now,kind,args,log.splice(0));
+    };
+}
+let fire=scene(true);
+fire(10,'mousemove',3,-7);fire(10,'mousedown',1);fire(10,'mouseup',0);
+fire(10,'mousemove',1200,-500);fire(10,'mousedown',2);fire(10,'mouseup',0);
+fire=scene();
+for(const key of ['ArrowDown','ArrowRight','ArrowUp','ArrowLeft']){
+    fire(20,'keydown',key);fire(20,'keyup',key);
+}
+for(const ms of [120,565]){
+    fire(30,'keydown','Enter');fire(50,'keydown','Enter',true);fire(ms-50,'keyup','Enter');
+}
+for(const [dx,dy] of [[0,0],[30,0],[-30,0],[0,-30],[0,30],[24,24]]){
+    fire=scene();
+    for(let i=1;i<=3;i++)fire(10,'touchstart',i,60*i,100);
+    if(dx||dy)for(let i=1;i<=3;i++)fire(10,'touchmove',i,60*i+dx,100+dy);
+    for(let i=1;i<=3;i++)fire(10,'touchend',i);
+}
+fire=scene();
+fire(30,'touchstart',1,50,50);fire(10,'touchmove',1,53,52);fire(10,'touchend',1);
+fire(30,'touchstart',1,50,50);fire(10,'touchmove',1,170,95);fire(10,'touchend',1);
+fire=scene();
+fire(30,'touchstart',1,50,50);fire(10,'touchstart',2,250,50);
+fire(10,'touchend',1);fire(10,'touchend',2);
+fire(30,'touchstart',1,50,50);fire(10,'touchstart',2,250,50);
+fire(10,'touchmove',1,50,70);fire(10,'touchmove',2,250,70);
+fire(10,'touchend',1);fire(10,'touchend',2);
+for(let i=0;i<11;i++)fire(18,'tick');
+fire(30,'touchstart',1,50,50);fire(10,'touchstart',2,250,50);
+fire(10,'touchmove',2,300,50);fire(10,'touchmove',2,350,50);
+fire(10,'touchend',2);fire(10,'touchend',1);
+
+const root=fileURLToPath(new URL('../../../',import.meta.url));
+const temp=mkdtempSync(join(tmpdir(),'hu-input-'));
+try {
+    const file=join(temp,'input.ndjson');
+    writeFileSync(file,rows.join('\n')+'\n');
+    const run=spawnSync('cargo',['test','--locked','-p','ard-desktop','--no-default-features',
+        'input::studio_tests::js_v035','--','--ignored','--exact','--nocapture'],{
+        cwd:root,env:{...process.env,HU_INPUT_VECTORS:file},encoding:'utf8',stdio:['ignore','pipe','inherit'],
+    });
+    if(run.error)throw run.error;
+    process.stdout.write(run.stdout);
+    assert.equal(run.status,0);
+    assert.match(run.stdout,/1 passed/);
+} finally {
+    rmSync(temp,{recursive:true,force:true});
+}

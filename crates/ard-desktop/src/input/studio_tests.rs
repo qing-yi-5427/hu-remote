@@ -522,3 +522,140 @@ fn ime_preedit_never_types_physical_keys_and_a_commit_is_forwarded_once() {
         [Output::Key(97, true), Output::Key(97, false)]
     );
 }
+
+#[test]
+#[ignore = "run node qa/native/input/compare.mjs for the JS vectors"]
+fn js_v035() {
+    use egui::TouchPhase;
+    use serde_json::{Value, json};
+    let data = std::fs::read_to_string(std::env::var_os("HU_INPUT_VECTORS").expect("fixture path"))
+        .unwrap();
+    let mut h = Harness::default();
+    let mut counts = std::collections::BTreeMap::new();
+    for (i, line) in data.lines().enumerate() {
+        let r: Value = serde_json::from_str(line).unwrap();
+        let n = |v: &Value| v.as_f64().unwrap() as f32;
+        let kind = r[0].as_str().unwrap();
+        *counts.entry(kind.to_string()).or_insert(0usize) += 1;
+        match kind {
+            "label" => assert_eq!(
+                json!(controls::parse_shortcut(r[1].as_str().unwrap())),
+                r[2],
+                "{line}"
+            ),
+            "native" => {
+                let mut h = Harness::default();
+                h.options.layout = ModifierLayout::from_code(r[1].as_str().unwrap()).unwrap();
+                h.state().config.caps_lock_passthrough = r[2].as_bool().unwrap();
+                let mut f = keys::fixture(r[3].as_u64().unwrap() as u16, r[4].as_bool().unwrap());
+                let mut out = Vec::new();
+                h.input.native_keys(&mut f, None, &h.options, &mut |e| {
+                    let Output::Key(k, d) = e else { panic!() };
+                    out.push(json!([k, d]));
+                    true
+                });
+                assert_eq!(json!(out), r[5], "{line}");
+            }
+            "wheel" => {
+                let unit = [Unit::Point, Unit::Line, Unit::Page][r[1].as_u64().unwrap() as usize];
+                let delta = vec2(-n(&r[3]), -n(&r[4]));
+                h.options.reverse_scroll = r[2].as_bool().unwrap();
+                let out = h.frame(0.0, &[wheel(unit, delta)]);
+                assert_eq!(
+                    out,
+                    [Output::Pixels(50, 80, n(&r[5][0]), n(&r[5][1]))],
+                    "{line}"
+                );
+            }
+            "scene" => {
+                h = Harness::default();
+                h.state().locked = r[1].as_bool().unwrap();
+                h.state().config.trackpad = true;
+                h.state().config.keyboard_pointer = true;
+            }
+            "settings" => assert_eq!(json!(h.input.studio().unwrap()), r[1]),
+            "frame" => {
+                let action = r[2].as_str().unwrap();
+                let args = &r[3];
+                let ev = match action {
+                    "tick" => vec![],
+                    "keydown" | "keyup" => {
+                        let key = Key::from_name(args[0].as_str().unwrap()).unwrap();
+                        vec![Event::Key {
+                            key,
+                            pressed: action == "keydown",
+                            physical_key: Some(key),
+                            repeat: args[1].as_bool().unwrap_or(false),
+                            modifiers: Modifiers::NONE,
+                        }]
+                    }
+                    "mousemove" => vec![Event::MouseMoved(vec2(n(&args[0]), n(&args[1])))],
+                    "mousedown" | "mouseup" => {
+                        let right = args[0] == 2 || h.input.buttons == 4;
+                        vec![Event::PointerButton {
+                            pos: Pos2::ZERO,
+                            button: if right {
+                                PointerButton::Secondary
+                            } else {
+                                PointerButton::Primary
+                            },
+                            pressed: action == "mousedown",
+                            modifiers: Modifiers::NONE,
+                        }]
+                    }
+                    _ => {
+                        let phase = match action {
+                            "touchstart" => TouchPhase::Start,
+                            "touchmove" => TouchPhase::Move,
+                            "touchend" => TouchPhase::End,
+                            "touchcancel" => TouchPhase::Cancel,
+                            _ => panic!("{action}"),
+                        };
+                        let point = |v: &Value| v.as_f64().unwrap_or(0.0) as f32;
+                        vec![finger(
+                            args[0].as_u64().unwrap(),
+                            phase,
+                            point(&args[1]),
+                            point(&args[2]),
+                        )]
+                    }
+                };
+                let mut out = Vec::new();
+                for e in h.frame(r[1].as_f64().unwrap() / 1000.0, &ev) {
+                    out.push(match e {
+                        Output::Pointer(x, y, b) => json!(["p", x, y, b]),
+                        Output::Key(k, d) => json!(["k", k, d]),
+                        Output::Pixels(x, y, dx, dy) => json!(["w", x, y, dx, dy]),
+                        _ => panic!("{line}: {e:?}"),
+                    });
+                }
+                if h.input.take_keyboard_request() {
+                    out.push(json!(["keyboard"]));
+                }
+                if let Some(zoom) = h.input.take_zoom() {
+                    out.push(json!(["z", zoom]));
+                }
+                let expected = r[4].as_array().unwrap();
+                assert_eq!(out.len(), expected.len(), "line {i}: {line}, got {out:?}");
+                for (a, b) in out.iter().zip(expected) {
+                    let a = a.as_array().unwrap();
+                    let b = b.as_array().unwrap();
+                    assert_eq!(a.len(), b.len());
+                    for (a, b) in a.iter().zip(b) {
+                        if a.is_number() {
+                            assert!(
+                                (n(a) - n(b)).abs() < 0.00001,
+                                "line {i}: {line}, got {out:?}"
+                            );
+                        } else {
+                            assert_eq!(a, b, "line {i}: {line}, got {out:?}");
+                        }
+                    }
+                }
+            }
+            _ => panic!("{line}"),
+        }
+    }
+    assert!(counts["frame"] >= 90 && counts["wheel"] >= 768 && counts["native"] == 84);
+    println!("v0.3.5 input differential: {counts:?}");
+}
