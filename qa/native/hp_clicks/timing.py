@@ -74,5 +74,7 @@ def pairs(data, sent, submitted, expected, quantiles):
         "pressed": len(down),
         "released": len(up),
         "matched": len(timings["posted_to_submit"]),
-        "intervals_ms": {k: quantiles(v) for k, v in timings.items()},
+        # Missing edges shift ordinal pairing. Counts still diagnose lost
+        # clicks, but partial or corrupt samples cannot establish latency.
+        "intervals_ms": {k: None if problems else quantiles(v) for k, v in timings.items()},
     }, problems

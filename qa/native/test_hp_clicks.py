@@ -75,6 +75,12 @@ class ClickTest(unittest.TestCase):
         self.assertEqual(result["clicks"]["matched"], 1)
         self.assertEqual(result["missing"], 1)
 
+    def test_missing_early_click_cannot_shift_later_latency_distributions(self):
+        result = measured({"down_ns": [6500], "up_ns": [6600], "markers": [0, 0, 0, 1, 1]})
+        self.assertIn("incomplete press or release sequence", result["click_errors"])
+        self.assertEqual(result["clicks"]["matched"], 1)
+        self.assertTrue(all(q is None for q in result["clicks"]["intervals_ms"].values()))
+
     def test_fails_on_stale_markers_bad_order_or_missing_edges(self):
         for k, bad in (
             ("expected", 1),

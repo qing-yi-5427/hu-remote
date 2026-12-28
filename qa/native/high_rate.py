@@ -5,6 +5,7 @@ new directory. Per-run timing distributions are never averaged together.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from high_rate_markdown import render
-from paired import ORDER, compare, read_run
+from paired import ORDER, SCHEDULE, compare, read_run
 
 SECONDS = 12
 HERE = Path(__file__).resolve().parent
@@ -85,16 +86,56 @@ def check_case(case, row):
     return None
 
 
-def audit(folder, first, read=read_run):
+def read_capture(path):
+    """Preserve recovery evidence without pairing tokens from different streams."""
+    raw = json.loads((path / "result.json").read_text(encoding="utf8"))
+    if raw["errors"] and raw["source"] == "loopback":
+        peer = json.loads((path / "peer.json").read_text(encoding="utf8"))
+        if len(peer["sessions"]) == 1 and (s := peer["sessions"][0])["offers"] > 1:
+            return {
+                **{k: raw[k] for k in ("build", "mode", "probe", "sha256", "video_hz", "backends")},
+                "unmatched_offers": s["offers"],
+                "errors": [*raw["errors"], "ambiguous token sequence across negotiations"],
+                "capture_ns": (raw["started_ns"], peer["sent_ns"][-1]),
+                "sent": len(peer["sent_ns"]),
+                "acks": s["acks"],
+                "schedule": {
+                    **{k: raw[k] for k in SCHEDULE if k != "pause_ms"},
+                    "pause_ms": s["pauseMs"],
+                    "separate_sampler": raw["separate_sampler"],
+                },
+                "steady_resources": raw["steady_resources"],
+            }
+    return read_run(path)
+
+
+def audit(folder, first, read=read_capture):
     result = {}
     pinned = {}
     previous = 0
     for case, ids in sequence(first):
         rows = [read(folder / f"ab-{i}") for i in ids]
-        group = compare(rows)
+        if any("unmatched_offers" in row for row in rows):
+            group = {
+                "order": list(ORDER),
+                "errors": [
+                    f"{i} failed media checks"
+                    for i, row in zip(ids, rows, strict=True)
+                    if row["errors"]
+                ],
+                "runs": [
+                    {k: v for k, v in row.items() if k not in ("capture_ns", "resources")}
+                    for row in rows
+                ],
+            }
+        else:
+            group = compare(rows)
         group["ids"] = ids
         for i, row in zip(ids, rows, strict=True):
-            issue = check_case(case, row)
+            if "unmatched_offers" in row:
+                issue = f"{row['unmatched_offers']} offers, no unique timing mapping"
+            else:
+                issue = check_case(case, row)
             if issue:
                 group["errors"].append(f"{i} {issue}")
             start, last = row["capture_ns"]
@@ -116,12 +157,44 @@ def audit(folder, first, read=read_run):
     return result
 
 
-def capture(folder, first, builds):
+def verify_previous(path, case, build, digest):
+    """Keep a failed measurement, but never step past a failed runner."""
+    raw = json.loads((path / "result.json").read_text(encoding="utf8"))
+    if (
+        raw["build"] != build
+        or raw["sha256"] != digest
+        or raw["mode"] != case.mode
+        or raw["video_hz"] != case.hz
+        or raw["seconds"] != SECONDS
+        or raw["clicks"] != case.clicks
+        or raw["sender_reports"] is not (not case.clicks)
+        or raw["separate_sampler"] is not True
+        or raw["source"] != "loopback"
+        or raw["theme"] != "system"
+        or raw["language"] != "zh-CN"
+        or raw["requested_size"] != "3840x2160"
+        or raw["requested"] is not True
+        or any(raw[k] for k in ("code", "timed_out", "forced", "worker_failed", "children_left"))
+    ):
+        raise ValueError(f"unexpected run or unclean exit in {path}")
+    row = read_capture(path)
+    if raw["errors"] and not row["errors"]:
+        raise ValueError(f"unreported runner errors in {path}")
+    return raw["errors"]
+
+
+def capture(folder, first, builds, resume=False):
     jobs = [
         (case, i, build, folder / f"ab-{i}")
         for case, ids in sequence(first)
         for i, build in zip(ids, ORDER, strict=True)
     ]
+    if resume:
+        digests = {k: hashlib.sha256(path.read_bytes()).hexdigest() for k, path in builds.items()}
+        while jobs and jobs[0][-1].exists():
+            case, i, build, path = jobs.pop(0)
+            errors = verify_previous(path, case, build, digests[build])
+            print(i, "retained", errors, flush=True)
     if any(path.exists() for *_, path in jobs):
         raise FileExistsError("capture paths must be new")
     env = {
@@ -131,7 +204,7 @@ def capture(folder, first, builds):
     }
     for case, i, build, path in jobs:
         print(i, case.name, build, flush=True)
-        subprocess.run(
+        proc = subprocess.run(
             [
                 sys.executable,
                 "-X",
@@ -148,10 +221,17 @@ def capture(folder, first, builds):
                 str(path),
                 *case.flags(),
             ],
-            check=True,
+            check=False,
             env=env,
             stdout=subprocess.DEVNULL,
         )
+        if proc.returncode == 1 and (path / "result.json").is_file():
+            digest = hashlib.sha256(builds[build].read_bytes()).hexdigest()
+            errors = verify_previous(path, case, build, digest)
+            if errors:
+                print(i, "rejected", errors, flush=True)
+                continue
+        proc.check_returncode()
 
 
 def main():
@@ -163,6 +243,9 @@ def main():
         "--markdown", type=Path, help="also write a new per-run timing and resource report"
     )
     parser.add_argument("--capture", action="store_true")
+    parser.add_argument(
+        "--resume", action="store_true", help="retain a contiguous prefix from the same executables"
+    )
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--native", type=Path)
     args = parser.parse_args()
@@ -182,9 +265,9 @@ def main():
             b"HU_QA_PRESENT_LOG" not in exe.read_bytes() for exe in builds.values()
         ):
             parser.error("use distinct executables with the submission hook")
-        capture(args.root, args.first, builds)
-    elif args.native or args.reference:
-        parser.error("executable paths only apply with --capture")
+        capture(args.root, args.first, builds, args.resume)
+    elif args.native or args.reference or args.resume:
+        parser.error("executable paths and --resume only apply with --capture")
     result = audit(args.root, args.first)
     with args.output.open("x", encoding="utf8", newline="\n") as stream:
         json.dump(result, stream, allow_nan=False, ensure_ascii=False, indent=2)

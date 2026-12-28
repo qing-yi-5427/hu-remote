@@ -60,6 +60,22 @@ class HighRateReport(unittest.TestCase):
         self.assertIn("| 96 A | 143.90 | 6912 | 1 | 0 | 0 | 0 | 2 |", text)
         self.assertIn("| hevc120 A |", text)
 
+    def test_restarts_and_incomplete_edges_do_not_create_latency_estimates(self):
+        rows = fixture()
+        rows[Path("ab-109")]["clicks"]["pressed"] = 63
+        rows[Path("ab-109")]["errors"] = ["missing edge"]
+        failed = rows[Path("ab-113")]
+        failed.update(unmatched_offers=4, sent=1395, errors=["restarted"])
+        for k in ("all", "unique", "missing_pct", "actual_send_hz"):
+            del failed[k]
+        groups = audit(Path("."), 96, rows.__getitem__)
+        self.assertNotIn("resource_means", groups["avc90"])
+        text = render(groups)
+        self.assertIn("| 109 B | 64/64 | — | — | — |", text)
+        self.assertIn("| 113 B | —/1395 | — | — | 协商 4 次 | — |", text)
+        self.assertIn("| 114 B | 1080/1080 |", text)
+        self.assertNotIn("| avc90 B |", text)
+
     def test_do_not_capture_when_a_report_destination_is_invalid(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

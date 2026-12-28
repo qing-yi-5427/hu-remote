@@ -37,6 +37,10 @@ def render(groups):
         status.append([name, f"{ids[0]}–{ids[-1]}", "、".join(errors) if errors else "通过"])
         for index, run in zip(ids, group["runs"], strict=True):
             label = run_id(index, run)
+            if attempts := run.get("unmatched_offers"):
+                timing.append([label, f"—/{run['sent']}", "—", "—", f"协商 {attempts} 次", "—"])
+                pacing.append([label, "—", run["acks"], "—", "—", "—", "—", "—"])
+                continue
             all_frames = run["all"]
             timing.append(
                 [
@@ -61,7 +65,13 @@ def render(groups):
                 ]
             )
             if c := run.get("clicks"):
-                spans = c.get("intervals_ms") or {}
+                # A missed input shifts ordinal pairing for every following
+                # response. Preserve raw counts, but suppress those percentiles.
+                complete = all(
+                    c.get(k, c["matched"]) == c["requested"]
+                    for k in ("posted", "pressed", "released", "matched")
+                )
+                spans = (c.get("intervals_ms") or {}) if complete else {}
                 clicks.append(
                     [
                         label,
