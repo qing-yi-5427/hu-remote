@@ -50,6 +50,8 @@ internal object SessionNative {
         .resolve("hu-stage-" + java.util.UUID.randomUUID()).absolutePath
     external fun source(handle: Long, epoch: Int, image: Boolean, ticket: Long, name: String,
                         folder: String, expected: Long, input: java.io.InputStream, stage: String?): Boolean
+    /** 0 issues a permit, -1 revokes it, a positive serial only checks validity. */
+    external fun exchangePermit(handle: Long, epoch: Int, serial: Long): Long
     external fun invalidate(handle: Long, epoch: Int, image: Boolean): Long
     external fun destination(handle: Long, epoch: Int, token: Int, output: java.io.OutputStream?): Boolean
     external fun download(handle: Long, epoch: Int, ticket: Long, path: String, stage: String): Boolean

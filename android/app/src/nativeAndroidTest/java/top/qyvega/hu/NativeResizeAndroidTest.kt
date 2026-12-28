@@ -79,6 +79,7 @@ class NativeResizeAndroidTest {
         onActivity { a ->
             val view = checkNotNull(a.session?.web)
             assertTrue(view.acceptsInput)
+            assertTrue(checkNotNull(a.session).exchange.permitted)
             view.pipe.move(.3f, .3f, false)
             view.pipe.button(1)
             view.pipe.wheel(0f, 3f)
@@ -113,6 +114,7 @@ class NativeResizeAndroidTest {
             assertTrue(state.getBoolean("streaming"))
             assertFalse(state.getBoolean("geometryPending"))
             assertEquals(replacement, state.getLong("sinkGeneration"))
+            assertTrue(checkNotNull(a.session).exchange.permitted)
         }
     }
 

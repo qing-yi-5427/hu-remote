@@ -21,7 +21,8 @@ internal class NativeExchange(
 ) : Closeable {
     private val ui = Handler(Looper.getMainLooper())
     private val exchange = s.exchange
-    private val trusted get() = !closed && s.ready && !s.observing && a.session === s && s.exchange === exchange
+    private val attached get() = !closed && a.session === s && s.exchange === exchange
+    private val trusted get() = attached && s.ready && !s.observing && exchange.permitted
     private val active get() = trusted && a.canInteract && a.hasWindowFocus()
     private val automatic get() = active && exchange.syncing && !exchange.localCopyPending
     private var closed = false
@@ -46,9 +47,53 @@ internal class NativeExchange(
     private var paste: ((Boolean) -> Unit)? = null
     private val pasteTimeout = Runnable { settlePaste(false) }
 
-    fun start() {
-        if (!trusted) return
-        SessionNative.sync(handle, epoch, exchange.syncing)
+    // Session.ready can outlive the confirmed virtual picture and a
+    // reconnect can reuse the same Android Exchange. Start closed until a
+    // frame from this connection has actually been shown.
+    private var shown = false
+    private var issued = false
+    init { exchange.setContentPermit(null) }
+
+    private fun start() {
+        if (trusted) SessionNative.sync(handle, epoch, exchange.syncing)
+    }
+
+    fun presented() {
+        if (!attached) return
+        shown = true
+        grant()
+    }
+
+    private fun grant() {
+        if (!shown || !attached || !s.ready || s.observing) return
+        if (issued) {
+            // A short revocation can precede a replacement picture while the
+            // UI thread is busy. Retire the old FIFO owners before rearming.
+            if (exchange.permitted) return
+            revoke()
+        }
+        val serial = SessionNative.exchangePermit(handle, epoch, 0)
+        if (serial <= 0) return
+        issued = true
+        exchange.setContentPermit { SessionNative.exchangePermit(handle, epoch, serial) == serial }
+        start()
+    }
+
+    private fun revoke() {
+        issued = false
+        if (batch != null || finder) cancel("canceled")
+        write?.let { SessionNative.destination(handle, epoch, it.token, null) }
+        write = null
+        invalidate()
+        SessionNative.exchangePermit(handle, epoch, -1)
+        exchange.setContentPermit(null)
+    }
+
+    fun hidden() {
+        if (!shown || !attached) return
+        shown = false
+        revoke()
+        SessionNative.sync(handle, epoch, false)
     }
 
     private fun cancelCopy() {
@@ -352,7 +397,8 @@ internal class NativeExchange(
 
     fun command(name: String, data: JSONObject) {
         when (name) {
-            "observe", "sync" -> {
+            "observe" -> if (s.observing) revoke() else grant()
+            "sync" -> {
                 invalidate()
                 start()
             }
@@ -366,10 +412,7 @@ internal class NativeExchange(
 
     override fun close() {
         if (closed) return
-        if (batch != null || finder) cancel("canceled")
-        if (write != null) fire("discard")
-        write = null
-        invalidate()
+        revoke()
         closed = true
         reads.clear()
         ui.removeCallbacksAndMessages(null)

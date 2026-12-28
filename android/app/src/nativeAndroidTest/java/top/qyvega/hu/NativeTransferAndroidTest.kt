@@ -106,12 +106,44 @@ class NativeTransferAndroidTest {
                 SessionNative.run(id,1,options.toString(),"fixture-pass".toByteArray(),events)
             }
             assertTrue(events.ready.await(10,TimeUnit.SECONDS))
+            val original = SessionNative.exchangePermit(id,1,0)
+            assertTrue(original > 0)
+            assertEquals(original,SessionNative.exchangePermit(id,1,original))
+            assertEquals(0L,SessionNative.exchangePermit(id,2,original))
             if (InstrumentationRegistry.getArguments().getString("huLargeExchange") == "true") {
                 largeExchange(context, id, ::send) { events.take(it, 90) }
                 route.close()
                 worker.get(5,TimeUnit.SECONDS)
                 return
             }
+            // Block an unknown-size provider before admission. Returning to
+            // control in the same connection must not restore the old read.
+            val requested = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val revoked = pool.submit<Boolean> {
+                send(-1,object : ByteArrayInputStream(byteArrayOf(3,2,1)) {
+                    override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                        requested.countDown()
+                        check(resume.await(5,TimeUnit.SECONDS))
+                        return super.read(bytes,offset,length)
+                    }
+                })
+            }
+            try {
+                assertTrue(requested.await(3,TimeUnit.SECONDS))
+                assertTrue(SessionNative.observe(id,1,true))
+                assertEquals(0L,SessionNative.exchangePermit(id,1,original))
+                assertTrue(SessionNative.observe(id,1,false))
+                assertEquals(0L,SessionNative.exchangePermit(id,1,original))
+            } finally { resume.countDown() }
+            assertFalse(revoked.get(3,TimeUnit.SECONDS))
+            val replacementPermit = SessionNative.exchangePermit(id,1,0)
+            assertTrue(replacementPermit > original)
+            assertEquals(0L,SessionNative.exchangePermit(id,1,-1))
+            assertEquals(0L,SessionNative.exchangePermit(id,1,replacementPermit))
+            assertTrue(SessionNative.exchangePermit(id,1,0) > replacementPermit)
+            assertTrue(events.transfers.isEmpty())
+
             val contents = ByteArray(1024 * 1024 + 37) { ((it * 31 + it / 73) and 255).toByte() }
             val reads = AtomicInteger()
             val partial = object : ByteArrayInputStream(contents) {

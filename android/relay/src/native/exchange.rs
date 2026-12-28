@@ -4,7 +4,7 @@
 mod payload;
 
 use super::*;
-use ard_core::{DownloadReceipt, DownloadToken};
+use ard_core::{DownloadReceipt, DownloadToken, ExchangePermit};
 use jni::{JavaVM, objects::GlobalRef};
 use payload::{Payload, private_stage};
 use std::{
@@ -41,8 +41,23 @@ impl Transfer {
     }
 }
 
+/// One opaque serial per connection grant. Java may retain a serial in
+/// pending provider work, never a pointer or a strong session reference.
+#[derive(Default)]
+struct Access {
+    serial: jlong,
+    permit: Option<ExchangePermit>,
+}
+
+impl Access {
+    fn valid(&self) -> bool {
+        self.permit.as_ref().is_some_and(ExchangePermit::valid)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Transfers {
+    access: Mutex<Access>,
     tokens: AtomicI32,
     // The first slot is for files and the second one for clipboard images.
     tickets: [AtomicI64; 2],
@@ -54,6 +69,10 @@ pub(super) struct Transfers {
 }
 
 impl Transfers {
+    fn permitted(&self) -> bool {
+        self.access.lock().unwrap().valid()
+    }
+
     fn limit(image: bool) -> usize {
         if image { MAX_IMAGE } else { MAX_FILE }
     }
@@ -125,6 +144,9 @@ impl Transfers {
         let Some(mut job) = self.reserve(ticket) else {
             return false;
         };
+        if !self.permitted() {
+            return false;
+        }
         if control
             .upload_reader(name, folder, size, modified_now(), source)
             .is_err()
@@ -267,6 +289,48 @@ impl Transfers {
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_exchangePermit(
+    env: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    serial: jlong,
+) -> jlong {
+    jni_result(env, "Invalid content permission", |_| {
+        let Some(c) = connection(id, epoch) else {
+            return Ok(0);
+        };
+        let access = &c.exchange.access;
+        if serial > 0 {
+            let active = access.lock().unwrap();
+            return Ok(
+                if active.serial == serial && c.writable() && active.valid() {
+                    serial
+                } else {
+                    0
+                },
+            );
+        }
+
+        // Only the UI issues or revokes grants. Never hold access across
+        // invalidate, as file workers recheck under the admission lock.
+        access.lock().unwrap().permit = None;
+        c.exchange.invalidate(true);
+        c.exchange.invalidate(false);
+        if serial != 0 || !c.writable() {
+            return Ok(0);
+        }
+        let Some(permit) = c.control.exchange_permit() else {
+            return Ok(0);
+        };
+        let mut active = access.lock().unwrap();
+        active.serial = active.serial.checked_add(1).ok_or(())?;
+        active.permit = Some(permit);
+        Ok(active.serial)
+    })
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_top_qyvega_hu_SessionNative_invalidate(
     env: JNIEnv,
     _: JObject,
@@ -300,7 +364,11 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_download(
         let Some(c) = connection(id, epoch) else {
             return Ok(0);
         };
-        if !c.writable() || ticket <= 0 || c.exchange.ticket(false) != ticket {
+        if !c.writable()
+            || !c.exchange.permitted()
+            || ticket <= 0
+            || c.exchange.ticket(false) != ticket
+        {
             return Ok(0);
         }
         let path = read(env, &path)?;
@@ -312,7 +380,7 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_download(
         let Some(mut slot) = c.exchange.reserve(ticket) else {
             return Ok(0);
         };
-        if !c.writable() {
+        if !c.writable() || !c.exchange.permitted() {
             return Ok(0);
         }
         let Ok(receipt) = c.control.download_writer(path, file) else {
@@ -436,7 +504,10 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_source(
             return Ok(0);
         }
         let valid = || {
-            c.writable() && ticket == c.exchange.ticket(image) && connection(id, epoch).is_some()
+            c.writable()
+                && c.exchange.permitted()
+                && ticket == c.exchange.ticket(image)
+                && connection(id, epoch).is_some()
         };
         if !valid() {
             return Ok(0);
@@ -568,6 +639,7 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_destination(
         }
         let valid = || {
             c.writable()
+                && c.exchange.permitted()
                 && c.exchange.ticket(image) == blob.ticket
                 && connection(id, epoch).is_some()
         };

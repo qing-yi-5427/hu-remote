@@ -196,6 +196,7 @@ internal class Viewer(
             }, {
                 if (current && attempt == epoch) {
                     videoHidden = true
+                    exchange?.hidden()
                     updateInput()
                 }
             }, { if (current && attempt == epoch) s.audioInterrupted(this) })
@@ -331,8 +332,8 @@ internal class Viewer(
             sampled = readyAt
             lastUpdates = SessionNative.updates(handle, epoch)
             status("mirraWin:ready")
-            exchange?.start()
         }
+        exchange?.presented()
         syncCursor()
     }
 

@@ -108,7 +108,9 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     private val listener = ClipboardManager.OnPrimaryClipChangedListener { syncLocal(false) }
     var syncing = a.prefs.flag("sync",true)
         private set
-    private fun trusted() = active && s.ready && !s.observing && a.session===s
+    private val access = ContentAccess()
+    internal val permitted get() = active && access.snapshot()!=null
+    private fun trusted() = s.ready && !s.observing && a.session===s && permitted
     private fun focused() = trusted() && a.canInteract && a.hasWindowFocus()
     private val dataClass get() = clip.primaryClipDescription
 
@@ -124,7 +126,17 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
             clip.addPrimaryClipChangedListener(listener)
         }
     }
+    fun setContentPermit(allowed: (() -> Boolean)?) {
+        if (!active) return
+        access.replace(allowed)
+        if (allowed==null) complete(null)
+        resetContent()
+    }
     fun controlChanged() {
+        access.rotate()
+        resetContent()
+    }
+    private fun resetContent() {
         clipSequence++
         incoming.clear()
         writes.execute { discard() }
@@ -259,6 +271,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     }
 
     fun clipboard() {
+        val grant=access.snapshot() ?: return
         panel(t("剪贴板")) {
             body.add(switch("自动同步剪贴板",syncing) {
                 syncing=it
@@ -268,26 +281,31 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                 s.command("sync")
                 s.afterFocus { start() }
             })
-            option("send",t("发送本机剪贴板")) { s.afterFocus { syncLocal(true) } }
-            option("down",t("读取 Mac 剪贴板")) { s.afterFocus { s.command("remote") } }
+            option("send",t("发送本机剪贴板")) { s.afterFocus { if (access.valid(grant)) syncLocal(true) } }
+            option("down",t("读取 Mac 剪贴板")) { s.afterFocus { if (access.valid(grant)) s.command("remote") } }
             body.add(hint(t("同步会话中的文字、PNG 和 JPEG 图片，单张不超过 8 MiB。")).apply { pad(9) })
         }
     }
 
     fun openInbox(token: String): InputStream? {
         val (uri,limit) = incoming.remove(token) ?: return null
-        if (!active) return null
+        val grant = access.snapshot() ?: return null
         val input = resolver.openInputStream(uri) ?: return null
+        if (!access.valid(grant)) {
+            input.close()
+            return null
+        }
         return Limited(input,limit)
     }
 
     fun files() {
         if (progress!=null) return
+        val grant=access.snapshot() ?: return
         panel(t("文件传输")) {
-            option("send",t("发送文件"),t("也可以拖放文件到远程桌面")) { upload() }
+            option("send",t("发送文件"),t("也可以拖放文件到远程桌面")) { if (access.valid(grant)) upload() }
             option("down",t("接收 Finder 选中项")) {
                 s.afterFocus {
-                    if (!trusted() || progress!=null) return@afterFocus
+                    if (!access.valid(grant) || !trusted() || progress!=null) return@afterFocus
                     begin()
                     s.command("transfer",JSONObject().put("finder",true))
                 }
@@ -299,7 +317,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                     done(t("接收")) {
                         val path=field.text.toString()
                         if (!path.startsWith("/") || !safeFileName(path.substringAfterLast('/'))) a.notice(t("请检查文件路径"))
-                        else { close(); receive(listOf(path)) }
+                        else { close(); if (access.valid(grant)) receive(listOf(path)) }
                     }
                 }
             }
@@ -326,6 +344,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     }
 
     private fun upload(dropped: List<Uri>? = null) {
+        val grant=access.snapshot() ?: return releaseDrag()
         val user = s.profile.user
         val base = if (s.profile.auth=="account" && user.matches(Regex("[a-zA-Z0-9_-][a-zA-Z0-9._-]*"))) "/Users/$user" else "/Users/"
         var sent=false
@@ -345,7 +364,8 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                 }
                 sent=true
                 close()
-                if (dropped==null) a.pick(true) { uris -> send(uris,path) }
+                if (!access.valid(grant)) return@done releaseDrag()
+                if (dropped==null) a.pick(true) { uris -> if (access.valid(grant)) send(uris,path) }
                 else send(dropped,path)
             }
         }
@@ -437,13 +457,16 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         image?.delete()
         output=null; remaining=0; target=null; image=null; writing=null
     }
-    private fun ack(id: Int, writer: () -> Unit) {
-        if (!active) return
+    private fun ack(id: Int, writer: (ContentAccess.Grant) -> Unit) {
+        val grant=access.snapshot() ?: return
         writes.execute {
-            val ok=runCatching { check(active); writer() }.isSuccess
+            val ok=runCatching {
+                check(access.valid(grant))
+                writer(grant)
+            }.isSuccess
             if (!ok) discard()
             a.runOnUiThread {
-                if (active) s.command("ack",JSONObject().put("id",id).put("ok",ok))
+                if (access.valid(grant)) s.command("ack",JSONObject().put("id",id).put("ok",ok))
             }
         }
     }
@@ -532,7 +555,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                     remaining=size
                 }
             }
-            "finish" -> ack(id) {
+            "finish" -> ack(id) { grant ->
                 check(remaining==0 && output!=null)
                 output!!.close()
                 val file=image
@@ -541,14 +564,14 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                     val explicit=manual
                     val seq=imageSequence
                     a.runOnUiThread {
-                        if (seq==clipSequence && focused() && (explicit || automaticWriteAllowed())) {
+                        if (seq==clipSequence && access.valid(grant) && focused() && (explicit || automaticWriteAllowed())) {
                             publish(ClipData.newUri(resolver,marker,uri),explicit)
                         } else file.delete()
                     }
                     image=null
                 } else {
                     val owner = checkNotNull(writing)
-                    target!!.commit { active && owner.active }
+                    target!!.commit { active && owner.active && access.valid(grant) }
                 }
                 discard()
             }
@@ -556,9 +579,10 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
             "selection" -> {
                 if (progress==null) return
                 complete(null)
+                val grant=access.snapshot() ?: return
                 val items=data.getJSONArray("paths")
                 val paths=(0 until minOf(MAX_RECEIVED_FILES,items.length())).map { items.getString(it) }
-                ask(t("接收文件"),paths.joinToString("\n"),t("接收")) { receive(paths) }
+                ask(t("接收文件"),paths.joinToString("\n"),t("接收")) { if (access.valid(grant)) receive(paths) }
             }
             "progress" -> {
                 val percent=(data.optLong("n")*100 / data.optLong("total").coerceAtLeast(1)).coerceIn(0,100)
@@ -574,6 +598,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
 
     override fun close() {
         active=false
+        access.replace(null)
         queuedNativeCopy=0L
         waitingForViewer=false
         pendingCopy.cancel()
