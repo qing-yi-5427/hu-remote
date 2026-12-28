@@ -4,20 +4,21 @@ Use the project's ephemeral encrypted ARD peer on 127.0.0.1. The child
 test creates and removes every local file it selects. Only counters from
 the in-memory peer survive the test; no Windows clipboard is opened.
 """
+
 import json
 import os
-from pathlib import Path
 import socket
 import struct
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "android" / "tests"))
-from mac_fixture import Session, check, number  # noqa: E402
+from mac_fixture import Session, check, number
 
 
 class ExchangePeer(Session):
@@ -64,28 +65,69 @@ def main():
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
         env = dict(os.environ, HU_EXCHANGE_PEER_PORT=str(listener.getsockname()[1]))
-        result = subprocess.run([
-            "cargo", "test", "--locked", "-p", "ard-desktop", "--no-default-features",
-            "studio::exchange::tests::encrypted_loopback", "--", "--ignored", "--exact", "--nocapture",
-        ], cwd=ROOT, env=env, timeout=300, check=False)
+        result = subprocess.run(
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "ard-desktop",
+                "--no-default-features",
+                "studio::exchange::tests::encrypted_loopback",
+                "--",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+            ],
+            cwd=ROOT,
+            env=env,
+            timeout=300,
+            check=False,
+        )
         if result.returncode:
             raise SystemExit(result.returncode)
         thread.join(8)
         assert not thread.is_alive(), "peer teardown"
-    assert stats.get("authenticated") and stats["encrypted"] and not stats.get("error"), stats
-    assert stats["matchingText"] == 1 and stats["imageToMac"] == 1 and stats["imageFromMac"] >= 1, stats
+    assert (
+        stats.get("authenticated") and stats["encrypted"] and not stats.get("error")
+    ), stats
+    assert (
+        stats["matchingText"] == 1
+        and stats["imageToMac"] == 1
+        and stats["imageFromMac"] >= 1
+    ), stats
     assert stats["imagePaste"] and stats["finderCopies"] == 1, stats
     assert stats["cancelRequested"] and stats["cancelled"], stats
     assert stats["keys"] == 10 and stats["held"] == 0, stats
     assert stats["horizontal"] == stats["vertical"] == 1, stats
     assert stats["pinch"]["closed"] == 1, stats
     assert [u["bytes"] for u in stats["uploads"]] == [0, 32769, 2097153], stats
-    assert stats["downloads"][-1]["echoed"] and stats["downloads"][-1]["bytes"] == 2097153, stats
+    assert (
+        stats["downloads"][-1]["echoed"] and stats["downloads"][-1]["bytes"] == 2097153
+    ), stats
     stats["upload_sizes"] = [item["bytes"] for item in stats["uploads"]]
-    print(json.dumps({k: stats[k] for k in (
-        "encrypted", "encryptedRecords", "matchingText", "imageToMac", "imageFromMac", "imagePaste",
-        "finderCopies", "upload_sizes", "downloads", "cancelled", "pinch", "held"
-    )}, sort_keys=True))
+    print(
+        json.dumps(
+            {
+                k: stats[k]
+                for k in (
+                    "encrypted",
+                    "encryptedRecords",
+                    "matchingText",
+                    "imageToMac",
+                    "imageFromMac",
+                    "imagePaste",
+                    "finderCopies",
+                    "upload_sizes",
+                    "downloads",
+                    "cancelled",
+                    "pinch",
+                    "held",
+                )
+            },
+            sort_keys=True,
+        )
+    )
 
 
 if __name__ == "__main__":
