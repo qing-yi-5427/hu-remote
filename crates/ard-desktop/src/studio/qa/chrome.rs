@@ -11,6 +11,8 @@ use std::{
 enum Step {
     Capture(&'static str),
     Click(&'static str),
+    Hover(&'static str),
+    Screens(usize, Option<u32>),
     Scroll,
     Key(Key),
     End,
@@ -44,8 +46,33 @@ const STEPS: &[Step] = &[
     Step::End,
 ];
 
+// Same encrypted display and selection sequence as native_startup.Monitors.
+// Select by visible position. The peer independently checks wire IDs.
+const MONITORS: &[Step] = &[
+    Step::Screens(3, Some(31)),
+    Step::Click("tools"),
+    Step::Hover("monitors"),
+    Step::Capture("screens-initial"),
+    Step::Click("monitor-left"),
+    Step::Screens(3, Some(150)),
+    Step::Click("tools"),
+    Step::Hover("monitors"),
+    Step::Capture("screens-replaced"),
+    Step::Click("monitor-right"),
+    Step::Screens(2, Some(231)),
+    Step::Click("tools"),
+    Step::Hover("monitors"),
+    Step::Capture("screens-unplugged"),
+    Step::Click("monitor-all"),
+    Step::Screens(1, None),
+    Step::Click("tools"),
+    Step::Capture("screens-single"),
+    Step::End,
+];
+
 #[derive(Default)]
 pub(super) struct Chrome {
+    steps: &'static [Step],
     targets: HashMap<&'static str, (egui::Rect, bool)>,
     pending: Vec<Event>,
     up: Option<Event>,
@@ -69,7 +96,8 @@ fn fixture(config: &Config) -> bool {
         && !config.profile.clipboard
         && !config.profile.clipboard_to_mac
         && !config.profile.clipboard_to_windows
-        && config.session == Session::Virtual
+        && (config.session == Session::Virtual
+            || (config.session == Session::Share && config.profile.read_only))
 }
 
 pub(in crate::studio) fn target(
@@ -93,18 +121,27 @@ impl Chrome {
     pub(super) fn new(cfg: &Config) -> Option<Self> {
         let desktop = std::env::var("HU_QA_PRIVATE_DESKTOP").ok()?;
         let tag = desktop.strip_prefix("HuAB_")?;
-        (std::env::var("HU_QA_CHROME").as_deref() == Ok("1")
-            && tag.len() == 32
-            && tag.bytes().all(|ch| ch.is_ascii_hexdigit())
-            && fixture(cfg))
-        .then(Self::default)
+        let steps = match (std::env::var("HU_QA_CHROME").as_deref(), cfg.session) {
+            (Ok("1"), Session::Virtual) => STEPS,
+            (Ok("monitors"), Session::Share) => MONITORS,
+            _ => return None,
+        };
+        (tag.len() == 32 && tag.bytes().all(|ch| ch.is_ascii_hexdigit()) && fixture(cfg)).then(
+            || Self {
+                steps,
+                ..Default::default()
+            },
+        )
     }
 
     pub(super) fn report(&self) -> serde_json::Value {
-        json!({"done":matches!(STEPS[self.step],Step::End), "step":self.step, "samples":self.report, "wheel":self.scrolls, "wheel_targets":self.wheel_targets})
+        json!({"done":matches!(self.steps[self.step],Step::End), "step":self.step, "samples":self.report, "wheel":self.scrolls, "wheel_targets":self.wheel_targets})
     }
 
     pub(super) fn input(&mut self, raw: &mut RawInput) {
+        if matches!(self.steps.first(), Some(Step::Screens(..))) {
+            self.targets.clear();
+        }
         if self.pending.is_empty() {
             raw.events.extend(self.up.take());
         } else {
@@ -119,7 +156,7 @@ impl Chrome {
                     && v.control.display_size() == (960, 600)
                     && v.control.peer_addr().is_ok_and(|p| p.ip().is_loopback())
             })
-            || matches!(STEPS[self.step], Step::End)
+            || matches!(self.steps[self.step], Step::End)
         {
             return;
         }
@@ -129,9 +166,20 @@ impl Chrome {
         if *after > now {
             return;
         }
-        match STEPS[self.step] {
+        match self.steps[self.step] {
+            Step::Screens(count, selected) => {
+                if app.monitors.len() != count || app.selected != selected {
+                    return;
+                }
+            }
+            Step::Hover(name) => {
+                let Some((rect, true)) = self.targets.get(name) else {
+                    return;
+                };
+                self.pending.push(Event::PointerMoved(rect.center()));
+            }
             Step::Click(_) | Step::Scroll => {
-                let (name, scroll_only) = match STEPS[self.step] {
+                let (name, scroll_only) = match self.steps[self.step] {
                     Step::Click(name) => (name, false),
                     _ => ("display", true),
                 };
@@ -214,10 +262,11 @@ impl Chrome {
                     return;
                 }
                 let Some(shot) = image else { return };
-                let h = if matches!(
-                    label,
-                    "settings" | "menu" | "menu-end" | "diagnostics" | "reopened"
-                ) {
+                let h = if label.starts_with("screens-")
+                    || matches!(
+                        label,
+                        "settings" | "menu" | "menu-end" | "diagnostics" | "reopened"
+                    ) {
                     shot.height()
                 } else {
                     ((BAR * ctx.pixels_per_point()).round() as usize).min(shot.height())
@@ -239,9 +288,15 @@ impl Chrome {
                     "popup":egui::Popup::is_any_open(ctx),"display":app.display.is_some(),
                     "diagnostics":app.diagnostics.is_some(),"avatar":app.diagnostics.as_ref().is_some_and(|panel| panel.has_icon()),
                     "mini":app.mode.mini,"full":app.mode.fullscreen,"pin":app.bar_pinned,
+                    "monitors":app.monitors.iter().map(|d|d.id).collect::<Vec<_>>(),
+                    "selected":app.selected,
+                    "monitor_menu":self.targets.contains_key("monitors"),
+                    "monitor_rows":self.targets.contains_key("monitor-all"),
                     "drag":self.drag}));
                 self.sent = false;
-                self.pending.push(Event::PointerMoved(Pos2::new(3., 3.)));
+                if !label.starts_with("screens-") {
+                    self.pending.push(Event::PointerMoved(Pos2::new(3., 3.)));
+                }
             }
             Step::End => return,
         }

@@ -179,7 +179,14 @@ def peer(args, out, temp):
                     )
                 else:
                     link = None
-                    session = (ChromeFixture if args.chrome else Session)(client, key, lambda: None)
+                    if args.monitors:
+                        from monitor_fixture import WindowsMonitors
+
+                        session = WindowsMonitors(client, key, args.monitors)
+                    else:
+                        session = (ChromeFixture if args.chrome else Session)(
+                            client, key, lambda: None
+                        )
                 state["sessions"].append(session.stats)
                 try:
                     if streams:
@@ -288,10 +295,26 @@ def main():
         metavar=("WIDTH", "HEIGHT"),
         help="Drive native Studio menus in a disposable synthetic virtual session",
     )
+    ap.add_argument(
+        "--monitors",
+        choices=("auto", "menu"),
+        help="Compare screen hot-plug behavior or drive the native monitor menu in a shared loopback",
+    )
     ap.add_argument("--language", choices=["zh-CN", "en"], default="zh-CN")
     ap.add_argument("--theme", choices=["light", "dark", "system"], default="system")
     ap.add_argument("--no-nvdec", action="store_true")
     args = ap.parse_args()
+    if args.monitors and (
+        args.host
+        or args.account
+        or args.interactive
+        or args.mode != "share"
+        or args.chrome
+        or (args.monitors == "menu" and (args.build != "native" or args.seconds < 9))
+    ):
+        ap.error(
+            "--monitors needs --mode share on loopback. Menu QA needs the native build and >=9 s"
+        )
     if args.chrome and (
         args.host
         or args.account
@@ -383,6 +406,8 @@ def main():
                     "0",
                 ]
             )
+        if args.monitors:
+            argv.extend(["--clipboard-to-mac", "0", "--clipboard-to-windows", "0"])
         if hp:
             argv.extend(["--codec", initial_codec, "--native-gpu", "0" if args.no_nvdec else "1"])
         if args.host:
@@ -402,6 +427,8 @@ def main():
         env.pop("HU_QA_CHROME", None)
         if args.chrome:
             env["HU_QA_CHROME"] = "1"
+        elif args.monitors == "menu":
+            env["HU_QA_CHROME"] = "monitors"
         env.pop("HU_QA_DISPLAY_ANSWER", None)
         if args.interactive:
             env["HU_QA_DISPLAY_ANSWER"] = requested_codec or args.mode
@@ -426,6 +453,10 @@ def main():
             argv, env, cred, args.seconds + 22 + args.pause_ms / 1000, out / "process.log", finished
         )
     errors = check(result, rows, state, args)
+    if args.monitors:
+        from monitor_fixture import problems
+
+        errors.extend(problems(args.monitors, state["sessions"], out))
     if args.chrome:
         report = out / "window.json"
         ui = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else {}
@@ -497,6 +528,7 @@ def main():
         requested_codec=requested_codec,
         backends=backends,
         chrome=args.chrome,
+        monitors=args.monitors,
         language=args.language,
         theme=args.theme,
         driver_enabled=not args.no_nvdec,

@@ -90,9 +90,14 @@ fn menu_uses_framebuffer_positions_but_lock_screen_recovery_uses_logical_roles()
     );
     assert_eq!(next(&rfb), (vec![150, 131, 142], Some(142)));
     assert_eq!(drain(&rfb, &mut state), select_message(Some(142)));
+    // The old second secondary screen has no equivalent after unplug.
+    // v0.3.5 chooses the only main display, not the first secondary.
+    detail(&mut rfb, &[(242, 1, 1, false), (231, 0, 0, true)]);
+    assert_eq!(next(&rfb), (vec![231, 242], Some(231)));
+    assert_eq!(drain(&rfb, &mut state), select_message(Some(231)));
     control.select_display(None).unwrap();
     assert_eq!(drain(&rfb, &mut state), select_message(None));
-    detail(&mut rfb, &[(242, 1, 1, false), (231, 0, 0, true)]);
+    detail(&mut rfb, &[(442, 1, 1, false), (431, 0, 0, true)]);
     assert!(drain(&rfb, &mut state).is_empty());
 }
 

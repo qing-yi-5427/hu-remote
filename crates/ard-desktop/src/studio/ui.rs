@@ -130,33 +130,49 @@ impl Studio {
                         };
                         ui.close();
                     }
-                    if !self.config.is_virtual() && !self.monitors.is_empty() {
-                        ui.menu_button(t("显示器"), |ui| {
-                            if ui
-                                .selectable_label(self.selected.is_none(), t("所有显示器"))
-                                .clicked()
-                            {
+                    if !self.config.is_virtual() && self.monitors.len() > 1 {
+                        let _monitors = ui.menu_button(t("显示器"), |ui| {
+                            let all = ui.selectable_label(self.selected.is_none(), t("所有显示器"));
+                            #[cfg(feature = "qa")]
+                            qa::chrome::target(&mut self.qa, "monitor-all", &all);
+                            if all.clicked() {
                                 let _ = v.control.select_display(None);
                                 ui.close();
                             }
                             for (i, monitor) in self.monitors.iter().enumerate() {
                                 let name = format!(
-                                    "{} {} · {} × {} {}",
+                                    "{} {} · {} × {}{}",
                                     t("显示器"),
                                     i + 1,
                                     monitor.width,
                                     monitor.height,
-                                    if monitor.main { t("主显示器") } else { "" }
+                                    if monitor.main {
+                                        format!(" · {}", t("主显示器"))
+                                    } else {
+                                        String::new()
+                                    }
                                 );
-                                if ui
-                                    .selectable_label(self.selected == Some(monitor.id), name)
-                                    .clicked()
+                                // A hot-plug can replace a row between pointer down
+                                // and pointer up. Keep the widget bound to its ID.
+                                let row = ui
+                                    .push_id(("monitor", monitor.id), |ui| {
+                                        ui.selectable_label(self.selected == Some(monitor.id), name)
+                                    })
+                                    .inner;
+                                #[cfg(feature = "qa")]
+                                if let Some(name) =
+                                    ["monitor-left", "monitor-main", "monitor-right"].get(i)
                                 {
+                                    qa::chrome::target(&mut self.qa, name, &row);
+                                }
+                                if row.clicked() {
                                     let _ = v.control.select_display(Some(monitor.id));
                                     ui.close();
                                 }
                             }
                         });
+                        #[cfg(feature = "qa")]
+                        qa::chrome::target(&mut self.qa, "monitors", &_monitors.response);
                     }
                     if self.config.is_virtual() && {
                         let display = ui.button(t("显示与音频设置"));

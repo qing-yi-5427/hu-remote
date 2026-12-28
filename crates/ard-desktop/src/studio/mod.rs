@@ -296,7 +296,7 @@ impl Studio {
         plan.advanced = Some(AdvancedOptions {
             view_only: plan.profile.read_only,
             resume_as_viewer: self.paused_control,
-            prefer_main: false,
+            prefer_main: true,
             virtual_size: req.map(|r| (r.width, r.height, r.scale)),
             video,
             choose_display: self.selection.handler(&self.config, ctx),

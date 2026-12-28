@@ -170,3 +170,16 @@ python -B qa/native/hp_lifecycle.py --build release --output .work/hp-startup-re
 python -B qa/native/hp_lifecycle.py --build native --output .work/hp-startup-native
 python -B qa/native/hp_lifecycle.py --build package --exe $nativeExe --output .work/hp-startup-package
 ```
+
+### 共享桌面的显示器菜单
+
+Windows Studio 与 Android 的共享桌面都从唯一主屏开始。首次收到多个显示器且主屏标记不唯一时，保留合并视图。旧式 1101 列表只含编号和尺寸，按原顺序显示，收到非空 DisplayInfo2 后忽略旧式列表。多屏菜单按合并画面的 X、Y 排序。用户选择后如锁屏导致全部编号更换，按逻辑坐标、主副屏属性和同类屏幕中的次序恢复。明确选择全部时保持合并。只剩一个屏幕时不提供切换菜单。
+
+```powershell
+python -B -m unittest discover -s qa/native -p test_monitor_fixture.py
+python -B qa/native/windows_ab.py --build release --mode share --monitors auto --seconds 5 --output .work/monitors-release
+python -B qa/native/windows_ab.py --build native --mode share --monitors auto --seconds 5 --output .work/monitors-native
+python -B qa/native/windows_ab.py --build native --mode share --monitors menu --seconds 12 --output .work/monitors-menu
+```
+
+离线测试直接运行 v0.3.5 的 `display-info.js`，检查 SetDisplay 字节和菜单排序。自动组依次请求主屏 31、131、231、331。菜单组与 Android 共用加密回环服务端，预期为 31、50、150、142、231、全部。原来的第二块副屏消失时，剩余的第一块副屏无法匹配该位置，会重新选择主屏 231。窗口捕获限于 QA 版的只读合成账户、无剪贴板、私有桌面和本地回环。固定 960×600 的合成图用于分离选择和尺寸变化，真实多显示器、不同缩放及切换中的几何变化还需实测。
