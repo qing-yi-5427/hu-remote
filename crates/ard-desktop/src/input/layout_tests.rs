@@ -298,3 +298,148 @@ fn process_is_not_a_remote_shortcut_or_unlock_but_still_releases_a_real_down() {
     assert!(h.frame(0.03, &[key(Key::Escape, true)]).is_empty());
     assert!(!h.input.pointer_locked());
 }
+
+pub(super) fn conversion(r: &Value) -> Value {
+    let mut h = Harness::default();
+    let vk = r[1].as_u64().unwrap() as u16;
+    let initial = r[2].as_u64().unwrap() as u16;
+    let current = r[3].as_u64().unwrap() as u16;
+    let repeat = r[4].as_bool().unwrap();
+    let split = r[5].as_bool().unwrap();
+    let mut output = vec![];
+    h.state().keys.capture.simulate_layout(vk, true, 0, initial);
+    if split {
+        output.extend(h.frame(0., &[]));
+    }
+    if repeat {
+        h.state()
+            .keys
+            .capture
+            .simulate_layout(vk, true, 1 << 30, initial);
+    }
+    h.state()
+        .keys
+        .capture
+        .simulate_layout(vk, false, 0, current);
+    output.extend(h.frame(0.01, &[]));
+    assert!(h.state().keys.is_empty());
+    wire(output)
+}
+
+#[test]
+fn aliases_follow_the_active_layout_only_and_japanese_pulses_need_no_keyup() {
+    let mut h = Harness::default();
+    for (vk, symbol) in [(VK_KANA, 0xff24), (VK_OEM_FINISH, 0xff26)] {
+        h.state().keys.capture.simulate_layout(vk, true, 0, 0x0411);
+        assert_eq!(
+            h.frame(0., &[]),
+            [Output::Key(symbol, true), Output::Key(symbol, false)]
+        );
+        assert!(h.state().keys.is_empty());
+    }
+    // An ordinary non-Japanese key sharing a virtual-key alias still
+    // reaches the remote. An unknown layout cannot select a language.
+    for unknown in [0, 0x0409, 0x0804] {
+        for vk in [VK_KANA, VK_KANJI, VK_OEM_FINISH] {
+            h.state()
+                .keys
+                .capture
+                .simulate_layout(vk, true, 0x1e << 16, unknown);
+            h.state()
+                .keys
+                .capture
+                .simulate_layout(vk, false, 0x1e << 16, unknown);
+            assert_eq!(
+                h.frame(
+                    0.01,
+                    &[
+                        key(Key::A, true),
+                        Event::Text("a".into()),
+                        key(Key::A, false)
+                    ]
+                ),
+                [Output::Key(97, true), Output::Key(97, false)]
+            );
+        }
+    }
+    // If a named Japanese key has a winit physical fallback, there is
+    // still exactly one logical key. The next real key remains intact.
+    let c = &mut h.state().keys.capture;
+    c.simulate_layout(VK_KANJI, true, 0x29 << 16, 0x0411);
+    c.simulate_layout(VK_KANJI, false, 0x29 << 16, 0x0412);
+    c.simulate_flags(VK_A, true, 0x1e << 16, 1);
+    c.simulate_flags(VK_A, false, 0x1e << 16, 2);
+    assert_eq!(
+        h.frame(
+            0.02,
+            &[
+                key(Key::Backtick, true),
+                key(Key::Backtick, false),
+                key(Key::A, true),
+                Event::Text("a".into()),
+                key(Key::A, false)
+            ]
+        ),
+        [
+            Output::Key(0xff21, true),
+            Output::Key(0xff21, false),
+            Output::Key(97, true),
+            Output::Key(97, false)
+        ]
+    );
+}
+
+#[test]
+fn language_key_releases_on_blur_and_does_not_cancel_an_ime_commit() {
+    let mut h = Harness::default();
+    let hangul = 0xff31;
+    h.state()
+        .keys
+        .capture
+        .simulate_layout(VK_HANGUL, true, 0, 0x0812);
+    assert_eq!(h.frame(0., &[]), [Output::Key(hangul, true)]);
+    assert_eq!(
+        h.frame(0.01, &[Event::WindowFocused(false)]),
+        [Output::Key(hangul, false)]
+    );
+    h.input.captured = true;
+    h.state()
+        .keys
+        .capture
+        .simulate_layout(VK_KANA, false, 0, 0x0411);
+    assert!(
+        h.frame(0.02, &[Event::Ime(egui::ImeEvent::Enabled)])
+            .is_empty()
+    );
+    for vk in [VK_CONVERT, VK_NONCONVERT, VK_HANJA, VK_HANGUL, VK_JUNJA] {
+        let capture = &mut h.state().keys.capture;
+        capture.simulate_layout(vk, true, 0, 0x0412);
+        capture.simulate_layout(vk, false, 0, 0x0412);
+    }
+    assert!(
+        h.frame(0.03, &[Event::Ime(egui::ImeEvent::Preedit("ㅎ".into()))])
+            .is_empty()
+    );
+    let events = [
+        Event::Ime(egui::ImeEvent::Commit("한글".into())),
+        Event::Ime(egui::ImeEvent::Disabled),
+        Event::Text("한글".into()),
+    ];
+    let mut committed = Vec::new();
+    h.input.process_events(
+        (&events, (Modifiers::NONE, Some(h.hover))),
+        clipboard_keys::Frame::default(),
+        &h.screen,
+        &h.options,
+        &mut |event| {
+            let Output::Text(s) = event else {
+                panic!("unexpected key {event:?}")
+            };
+            committed.push(s.to_owned());
+            true
+        },
+        &mut |_| panic!("unexpected clipboard action"),
+    );
+    assert_eq!(committed, ["한글"]);
+    assert!(h.state().keys.is_empty());
+}

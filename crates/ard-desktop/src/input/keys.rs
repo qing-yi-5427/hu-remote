@@ -26,6 +26,9 @@ use windows_sys::Win32::{
     },
 };
 
+#[path = "language_keys.rs"]
+mod language;
+
 const CAPS: u32 = 0xffe5;
 const KP_MULTIPLY: u32 = 0xffaa;
 const MAX_EVENTS: usize = 128;
@@ -307,6 +310,7 @@ struct Pending {
     frame: Frame,
     current: Side,
     ctrl_since: Option<u32>,
+    layout_keys: language::LayoutKeys,
     // A WM_(SYS)KEYDOWN and the corresponding WM_(SYS)DEADCHAR can
     // straddle a repaint. Keep no identity or text across that boundary.
     awaiting_translation: bool,
@@ -337,6 +341,7 @@ impl Pending {
             };
             self.ctrl_since = None;
             self.awaiting_translation = false;
+            self.layout_keys = Default::default();
             self.current = Side::default();
         }
     }
@@ -347,12 +352,9 @@ impl Pending {
             // translated accent, scan code or message flags.
             self.dead();
         } else {
-            self.observe(
-                wparam as u16,
-                matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN),
-                lparam,
-                time,
-            );
+            let vk = wparam as u16;
+            let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            self.observe_layout(vk, down, lparam, time, language::current(vk, down));
         }
     }
 
@@ -378,7 +380,12 @@ impl Pending {
         }
     }
 
+    #[cfg(test)]
     fn observe(&mut self, vk: u16, down: bool, flags: isize, time: u32) {
+        self.observe_layout(vk, down, flags, time, 0);
+    }
+
+    fn observe_layout(&mut self, vk: u16, down: bool, flags: isize, time: u32, language: u16) {
         self.awaiting_translation = false;
         let extended = flags & (1 << 24) != 0;
         let repeat = down && flags & (1 << 30) != 0;
@@ -436,6 +443,9 @@ impl Pending {
                 self.current.released_shifts = true;
                 self.push(Change::Modifier);
             }
+            return;
+        }
+        if self.conversion(vk, down, flags, language) {
             return;
         }
         let symbol = match vk {
@@ -610,6 +620,13 @@ impl Capture {
         pending.observe(vk, down, flags, time);
         pending.current.local()
     }
+    #[cfg(test)]
+    pub(super) fn simulate_layout(&mut self, vk: u16, down: bool, flags: isize, language: u16) {
+        assert_eq!(self.0, 0);
+        let mut pending = self.1.get_or_insert_with(Default::default).borrow_mut();
+        pending.observe_layout(vk, down, flags, 0, language);
+    }
+
     #[cfg(test)]
     pub(super) fn simulate_dead(&mut self, system: bool) {
         assert_eq!(self.0, 0);
@@ -845,7 +862,10 @@ impl RemoteInput {
             };
             if let Change::Special { symbol, down, solo } = change {
                 if down {
-                    if s.keys.held.contains(&symbol) && symbol != KP_MULTIPLY {
+                    if s.keys.held.contains(&symbol)
+                        && symbol != KP_MULTIPLY
+                        && !language::repeats(symbol)
+                    {
                         continue;
                     }
                     if symbol == CAPS && !s.config.caps_lock_passthrough {

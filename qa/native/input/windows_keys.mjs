@@ -90,4 +90,20 @@ function vectors(emit) {
         const strokes = [[code, 'Process', true], [code, 'Process', false]];
         emit(['imeProcess', slot, scan, extended, split, trace(strokes)]);
     }
+
+    // Dedicated Japanese and Korean keys are absent from egui's logical
+    // set. Keep the original physical code on keyup across a layout change.
+    for (const [code, key, vk, layout] of [
+        ['Convert', 'Convert', 0x1c, 0x0411], ['NonConvert', 'NonConvert', 0x1d, 0x0411],
+        ['KanaMode', 'KanaMode', 0x15, 0x0411], ['Lang2', 'KanjiMode', 0x19, 0x0411],
+        ['Lang3', 'Katakana', 0xf1, 0x0411], ['Lang1', 'HangulMode', 0x15, 0x0412],
+        ['Lang2', 'HanjaMode', 0x19, 0x0412], ['Lang1', 'JunjaMode', 0x17, 0x0412],
+    ]) for (const changed of [false, true]) for (const repeat of [false, true])
+    for (const split of [false, true]) {
+        const other = layout === 0x0411 ? 0x0412 : 0x0411;
+        const strokes = [[code, key, true]];
+        if (repeat) strokes.push([code, key, true]);
+        strokes.push([code, changed ? 'Unidentified' : key, false]);
+        emit(['conversion', vk, layout, changed ? other : layout, repeat, split, trace(strokes)]);
+    }
 }
