@@ -7,6 +7,11 @@ use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2}
 
 #[path = "clipboard_keys.rs"]
 mod clipboard_keys;
+mod controls;
+mod studio;
+#[cfg(test)]
+mod studio_tests;
+pub use controls::StudioControls;
 
 pub const SHIFT: u32 = 0xffe1;
 pub const CONTROL: u32 = 0xffe3;
@@ -45,11 +50,13 @@ impl MacModifiers {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Output<'a> {
     Key(u32, bool),
     Pointer(u16, u16, u8),
     Scroll(u16, u16, i16, i16),
+    Pixels(u16, u16, f32, f32),
+    Magnify(u16, u16, u8, f64),
     Text(&'a str),
 }
 
@@ -59,6 +66,8 @@ impl Output<'_> {
             Self::Key(symbol, down) => control.key(symbol, down),
             Self::Pointer(x, y, buttons) => control.pointer(x, y, buttons),
             Self::Scroll(x, y, dx, dy) => control.scroll(x, y, dx, dy),
+            Self::Pixels(x, y, dx, dy) => control.scroll_pixels(x, y, dx, dy),
+            Self::Magnify(x, y, phase, ratio) => control.magnify(x, y, phase, ratio),
             Self::Text(text) => control.type_text(text),
         }
         .is_ok()
@@ -82,6 +91,7 @@ pub struct RemoteInput {
     captured: bool,
     shortcuts: clipboard_keys::Capture,
     paste_pending_release: bool,
+    studio: Option<Box<studio::Studio>>,
 }
 
 impl RemoteInput {
@@ -110,6 +120,9 @@ impl RemoteInput {
 
     pub fn release(&mut self, control: &SessionControl) {
         self.release_with(&mut |event| event.send(control));
+        if let Some(s) = self.studio.as_mut() {
+            s.unlock_os();
+        }
     }
 
     fn release_with(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
@@ -127,6 +140,9 @@ impl RemoteInput {
         self.shortcuts = clipboard_keys::Capture::default();
         self.paste_pending_release = false;
         self.scroll = Vec2::ZERO;
+        if let Some(s) = self.studio.as_mut() {
+            s.cancel(send);
+        }
     }
 
     fn modifiers(&mut self, send: &mut impl FnMut(Output<'_>) -> bool, next: MacModifiers) {
@@ -180,11 +196,15 @@ impl RemoteInput {
         };
         let clipboard_frame = ctx.input(|input| {
             if !input.focused {
-                self.release(control);
+                self.release_with(send);
                 return None;
             }
             // Native clipboard access and copy-triggered repaint must run outside
             // the Context lock. Leave the ordinary input burst borrowed.
+            if let Some(s) = self.studio.as_mut() {
+                s.now = input.time;
+                s.magnify = control.supports_magnify();
+            }
             let state = (input.modifiers, input.pointer.hover_pos());
             let events = &input.raw.events;
             if options.sync_clipboard
@@ -219,6 +239,7 @@ impl RemoteInput {
         if let Some((events, state)) = clipboard_frame {
             self.process_events((&events, state), shortcuts, screen, options, send, sync);
         }
+        self.finish_studio(ctx, screen);
     }
 
     // An ordinary keydown owns its key until release. egui has already
@@ -267,9 +288,27 @@ impl RemoteInput {
         let mut pointer_motion = None;
         let mut ignore_text = None;
         let mut pointer = None;
+        if let Some(s) = self.studio.as_mut() {
+            s.tick(send);
+        }
         // Collapse sequential motion without moving a press, release, or wheel event out of order.
         for (index, event) in events.iter().enumerate() {
+            if let Some(s) = self.studio.as_mut()
+                && s.locked
+            {
+                match event {
+                    Event::PointerMoved(_) => continue,
+                    Event::MouseMoved(delta) if delta.is_finite() => {
+                        pointer_motion = Some(s.offset(screen, *delta / screen.pixels_per_point));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if let Event::PointerMoved(pos) = event {
+                if let Some(s) = self.studio.as_mut() {
+                    s.virtual_active = false;
+                }
                 pointer = Some(*pos);
                 if screen.contains(*pos) || self.buttons != 0 {
                     pointer_motion = Some(screen.map(*pos));
@@ -286,6 +325,14 @@ impl RemoteInput {
                     pressed,
                     modifiers,
                 } => {
+                    let position = if let Some(s) = self.studio.as_mut()
+                        && s.locked
+                    {
+                        s.pointer(screen)
+                    } else {
+                        *pos
+                    };
+                    let pos = &position;
                     pointer = Some(*pos);
                     let bit = match button {
                         PointerButton::Primary => 1,
@@ -296,9 +343,8 @@ impl RemoteInput {
                     };
                     if *pressed && screen.contains(*pos) {
                         if !self.captured {
-                            self.captured = true;
+                            self.capture();
                             shortcuts = clipboard_keys::Frame::default();
-                            self.shortcuts = clipboard_keys::Capture::start(self.hwnd);
                             win = self.win_held();
                         }
                         self.modifiers(send, mapped(*modifiers, win));
@@ -318,16 +364,49 @@ impl RemoteInput {
                     delta,
                     modifiers,
                 } => {
-                    if let Some(pos) = pointer.or(hover).filter(|&pos| screen.contains(pos)) {
+                    if let Some(pos) = self
+                        .ui_pointer(screen)
+                        .or(pointer)
+                        .or(hover)
+                        .filter(|&pos| screen.contains(pos))
+                    {
                         self.modifiers(send, mapped(*modifiers, win));
-                        let (x, y) =
-                            wheel_steps(&mut self.scroll, *unit, *delta, options.reverse_scroll);
-                        if x != 0 || y != 0 {
-                            let (px, py) = screen.map(pos);
-                            send(Output::Scroll(px, py, x, y));
+                        let (px, py) = screen.map(pos);
+                        if self.studio.is_some() {
+                            let p = studio::pixels(*unit, *delta, options.reverse_scroll);
+                            if p != Vec2::ZERO {
+                                send(Output::Pixels(px, py, p.x, p.y));
+                            }
+                        } else {
+                            let (x, y) = wheel_steps(
+                                &mut self.scroll,
+                                *unit,
+                                *delta,
+                                options.reverse_scroll,
+                            );
+                            if x != 0 || y != 0 {
+                                send(Output::Scroll(px, py, x, y));
+                            }
                         }
                         if !self.captured {
                             self.modifiers(send, MacModifiers::default());
+                        }
+                    }
+                }
+                Event::Zoom(ratio) if self.studio.is_some() => {
+                    if let Some(pos) = self
+                        .ui_pointer(screen)
+                        .or(pointer)
+                        .or(hover)
+                        .filter(|&pos| screen.contains(pos))
+                    {
+                        let s = self.studio.as_mut().unwrap();
+                        if s.magnify && !s.config.trackpad {
+                            s.pinch(screen.map(pos), *ratio, false, send);
+                        } else if ratio.is_finite() && *ratio > 0.0 {
+                            s.zoom = Some(
+                                (s.zoom.unwrap_or(screen.scale().x) * *ratio).clamp(0.25, 6.0),
+                            );
                         }
                     }
                 }
@@ -336,8 +415,16 @@ impl RemoteInput {
                     physical_key,
                     pressed,
                     modifiers,
-                    ..
+                    repeat,
                 } if self.captured => {
+                    if *pressed && *key == Key::Escape && self.pointer_locked() {
+                        self.release_with(send);
+                        win = false;
+                        continue;
+                    }
+                    if self.keyboard_pointer(screen, *key, *pressed, *repeat, send) {
+                        continue;
+                    }
                     if *pressed
                         && (*key == Key::F11 || (*key == Key::F10 && options.fullscreen))
                         && modifiers.is_none()
@@ -533,6 +620,45 @@ impl Screen {
         actual_size: bool,
         pan_px: &mut Vec2,
     ) -> Option<Self> {
+        Self::place_inner(
+            canvas,
+            [width, height],
+            pixels_per_point,
+            actual_size.then_some(1.0),
+            pan_px,
+        )
+    }
+
+    /// Trackpad zoom is an absolute CSS scale. Pan is in physical pixels.
+    pub fn place_zoomed(
+        canvas: Rect,
+        source: [u16; 2],
+        pixels_per_point: f32,
+        scale: f32,
+        pan_px: &mut Vec2,
+    ) -> Option<Self> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        Self::place_inner(
+            canvas,
+            source,
+            pixels_per_point,
+            Some(scale.clamp(0.25, 6.0) * pixels_per_point),
+            pan_px,
+        )
+    }
+
+    fn place_inner(
+        canvas: Rect,
+        [width, height]: [u16; 2],
+        pixels_per_point: f32,
+        scale_px: Option<f32>,
+        pan_px: &mut Vec2,
+    ) -> Option<Self> {
+        if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+            return None;
+        }
         // Glow rounds its clip edges to device pixels. Fit and hit-test the same area.
         let origin_px = (canvas.min.to_vec2() * pixels_per_point).round();
         let end_px = (canvas.max.to_vec2() * pixels_per_point).round();
@@ -541,8 +667,8 @@ impl Screen {
             return None;
         }
         let source = egui::vec2(f32::from(width), f32::from(height));
-        let size_px = if actual_size {
-            source
+        let size_px = if let Some(scale) = scale_px {
+            (source * scale).round().max(Vec2::splat(1.0))
         } else {
             let fit = (available_px.x / source.x).min(available_px.y / source.y);
             (source * fit).round().clamp(Vec2::splat(1.0), available_px)
@@ -788,7 +914,7 @@ mod keyboard_tests {
                     Output::Key(symbol, true) => Down(symbol),
                     Output::Key(symbol, false) => Up(symbol),
                     Output::Pointer(_, _, buttons) => Buttons(buttons),
-                    Output::Scroll(..) => Wheel,
+                    Output::Scroll(..) | Output::Pixels(..) | Output::Magnify(..) => Wheel,
                     Output::Text(_) => panic!("shortcut text leaked"),
                 });
                 true
