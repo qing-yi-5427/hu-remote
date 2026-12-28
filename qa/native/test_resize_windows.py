@@ -19,6 +19,7 @@ class WindowsResize(unittest.TestCase):
             "target": "720p",
             "videoHz": 60,
             "motion": False,
+            "step": 22,
             "exchange": False,
             "driver": {"phase": "complete", "bounds": [[1920, 1137], [1280, 777], [1302, 777]]},
             "process": {
@@ -173,6 +174,14 @@ class WindowsResize(unittest.TestCase):
         self.row["requestModes"][0][0] = 1538
         self.assertIn("requested size", verify(self.row))
 
+    def test_even_css_step_still_requires_exact_bounds_and_exactly_two_requests(self):
+        self.row.update(step=18)
+        self.assertIn("window bounds", verify(self.row))
+        self.row["driver"]["bounds"][2][0] = 1298
+        self.assertFalse(verify(self.row))
+        self.row["peer"]["requestCount"] = 3
+        self.assertIn("resize-order", verify(self.row))
+
     def test_partial_traces_and_missing_phases_cannot_pass(self):
         for key, wrong in (
             ("requestModes", [[1280, 720]]),
@@ -181,6 +190,9 @@ class WindowsResize(unittest.TestCase):
             ("motion", 1),
             ("videoHz", None),
             ("videoHz", 60.0),
+            ("step", 0),
+            ("step", 24),
+            ("step", None),
         ):
             with self.subTest(key=key):
                 self.assertTrue(verify(dict(self.row, **{key: wrong})))

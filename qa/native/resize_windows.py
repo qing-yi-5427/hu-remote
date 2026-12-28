@@ -36,6 +36,7 @@ import resize_fixture as rx
 # Keep 1280 x 720 as the default stress case for fractional layout.
 TARGETS = {"720p": rx.TARGET, "864p": (1536, 864)}
 RATES = (60, 120)
+STEPS = (22, 18)
 
 
 class Peer(rx.ResizePeer):
@@ -250,18 +251,20 @@ class Driver:
         post(con.WM_LBUTTONDOWN, con.MK_LBUTTON, point)
         post(con.WM_LBUTTONUP, 0, point)
         self.until("click-release", peer.clicked.is_set)
-        # 22 physical points must not trigger an extra request on window@1.
-        resize(width + 22, height)
+        # Both changes are below the 24-device-pixel threshold. Only
+        # 18 maps to an even number of CSS pixels at 150% scaling.
+        resize(width + self.fixture.step, height)
         self.wait(0.65)
         self.phase = "complete"
 
 
 class Fixture:
-    def __init__(self, *, drain_before_answer=False, target="720p", hz=60, motion=False):
+    def __init__(self, *, drain_before_answer=False, target="720p", hz=60, motion=False, step=22):
         self.drain_before_answer = drain_before_answer
         self.target = TARGETS[target]
         self.hz = hz
         self.motion = motion
+        self.step = step
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.media = rx.streams(self.target)
         self.peer = None
@@ -359,7 +362,11 @@ def verify(row):
         errors.append("incomplete driver metadata")
     if peer.get("unchangedFrames", 0) < 24 or peer.get("finalFrames", 0) < 90:
         errors.append("short video phase")
-    if driver["bounds"] != [[x, y + margin] for x, y in (rx.INITIAL, target, (w + 22, h))]:
+    step = row.get("step")
+    if type(step) is not int or step not in STEPS:
+        errors.append("incomplete driver metadata")
+        step = 22
+    if driver["bounds"] != [[x, y + margin] for x, y in (rx.INITIAL, target, (w + step, h))]:
         errors.append("window bounds")
     if peer.get("requireDrag") is not True or peer.get("requireClick") is not True:
         errors.append("disabled interaction")
@@ -381,8 +388,12 @@ def verify(row):
     return sorted(set(errors))
 
 
-def execute(exe, sha, build, out, *, drain_before_answer=False, target="720p", hz=60, motion=False):
-    fixture = Fixture(drain_before_answer=drain_before_answer, target=target, hz=hz, motion=motion)
+def execute(
+    exe, sha, build, out, *, drain_before_answer=False, target="720p", hz=60, motion=False, step=22
+):
+    fixture = Fixture(
+        drain_before_answer=drain_before_answer, target=target, hz=hz, motion=motion, step=step
+    )
     with tempfile.TemporaryDirectory() as directory, fixture.listen() as port:
         client, dpi = stage(directory, port)
         driver = Driver(fixture, build == "release", client, dpi)
@@ -474,6 +485,7 @@ def execute(exe, sha, build, out, *, drain_before_answer=False, target="720p", h
         "requestModes": [list(m) for m in stats.get("requestModes", [])],
         "target": target,
         "motion": motion,
+        "step": step,
         "videoHz": stats.get("videoHz"),
         "errors": driver.errors + fixture.errors,
         "exchange": any(
@@ -499,6 +511,13 @@ def main():
     parser.add_argument("--target", choices=TARGETS, default="720p")
     parser.add_argument("--hz", type=int, choices=RATES, default=60)
     parser.add_argument(
+        "--step",
+        type=int,
+        choices=STEPS,
+        default=22,
+        help="Last width change in physical pixels. Keep 22 for stress, add 18 for exact 150%% scaling.",
+    )
+    parser.add_argument(
         "--motion",
         action="store_true",
         help="Move across the pending button chord, and return to the center after resize.",
@@ -519,6 +538,7 @@ def main():
         target=args.target,
         hz=args.hz,
         motion=args.motion,
+        step=args.step,
     )
     print(json.dumps(row))
     return int(bool(row["failures"]))
