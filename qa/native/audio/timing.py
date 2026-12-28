@@ -5,6 +5,7 @@ Replaying consumption requests does not model a different WASAPI driver.
 """
 import argparse
 import csv
+import itertools
 import json
 import math
 from pathlib import Path
@@ -66,8 +67,32 @@ def replay(rows, initial=2880, match=False):
         if match and (queue, played, errors) != (r["queued"], r["played"], r["underflows"]):
             raise ValueError(f"Playback diverged at {r['at_us']} us, "
                              f"expected queue={queue} played={played} underruns={errors}")
-    return dict(underflows=errors, dropped=discarded,
-                first_submit_us=first["at_us"] - first_packet["reference_us"] if first else None)
+    return {"underflows": errors, "dropped": discarded,
+            "first_submit_us": first["at_us"] - first_packet["reference_us"] if first else None}
+
+
+def first_stream_clock(renders):
+    """Estimate first queued media on the device clock, including prefill."""
+    first = renders[0]
+    cursor = first["buffer"]
+    submitted = 0
+    marker = None
+    latency = []
+    heard = None
+    for r in renders:
+        if r["revision"] != first["revision"]:
+            break
+        device_queue = r["position"] + r["padding"]
+        cursor = max(cursor, device_queue)
+        if r["played"] and marker is None:
+            marker = cursor
+        if marker is not None and r["position"] >= marker and heard is None:
+            heard = r["at_us"] - round((r["position"] - marker) * 1_000_000 / 48_000)
+        if r["position"]:
+            latency.append(round((cursor - device_queue) * 1_000_000 / 48_000))
+        cursor += r["rendered"] - submitted
+        submitted = r["rendered"]
+    return heard, summary(latency)
 
 
 def estimate(rows):
@@ -79,23 +104,26 @@ def estimate(rows):
     played = next((r for r in renders if r["played"]), None)
     before = [r for r in audio if played and r["at_us"] <= played["at_us"]]
     first = audio[0]["reference_us"]
-    gaps = [b["reference_us"] - a["reference_us"] for a, b in zip(audio, audio[1:])
+    heard, mixer = first_stream_clock(renders)
+    gaps = [b["reference_us"] - a["reference_us"] for a, b in itertools.pairwise(audio)
             if a["revision"] == b["revision"]]
     data = {
         "arrivals": len(audio), "renders": len(renders),
         "first_audio_minus_video_us": first - video[0]["at_us"] if video else None,
         "before_gate_packets": max(0, audio[0]["packets"] - 1),
-        "first_play_after_arrival_us": played["at_us"] - first if played else None,
+        "first_submit_after_arrival_us": played["at_us"] - first if played else None,
+        "first_device_play_after_arrival_us": heard - first if heard is not None else None,
+        "lead_beyond_padding_us": mixer,
         "before_play": {k: before[-1][k] for k in ("packets", "max_gap_us", "variation_us")} if before else None,
         "gap_us": summary(gaps),
         "dispatch_us": summary([r["at_us"] - r["reference_us"] for r in audio]),
         "device_padding": summary([r["padding"] for r in renders]),
-        "clock_step_us": summary([b["clock_us"] - a["clock_us"] for a, b in zip(renders, renders[1:])
+        "clock_step_us": summary([b["clock_us"] - a["clock_us"] for a, b in itertools.pairwise(renders)
                                   if a["revision"] == b["revision"]]),
         "skew_us": summary([r["skew_us"] for r in renders if r["skew_us"] is not None]),
-        "underflows_us": [b["at_us"] - first for a, b in zip(renders, renders[1:])
+        "underflows_us": [b["at_us"] - first for a, b in itertools.pairwise(renders)
                           if a["underflows"] < b["underflows"]],
-        "reserve_ms": sorted(set(r["reserve"] // 48 for r in renders)),
+        "reserve_ms": sorted({r["reserve"] // 48 for r in renders}),
     }
     return data
 

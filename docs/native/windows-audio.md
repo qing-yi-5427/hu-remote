@@ -24,9 +24,25 @@ python tools/build_native_audio.py --output target/release --make-package C:\cac
 
 ## 接线与时钟
 
-`WindowsAudio::new(muted, volume)` 为每个会话创建独立工作线程。收到第一帧才加载解码器并打开默认渲染设备。回调 submit 只交付帧，不等待设备。队列容量 25 帧，超限丢弃最旧待处理帧并计数。断线 reset 或收到更新的代次会清空旧输入、重建解码器及 PCM 储备，停止并重置旧端点。设备丢失后下一次音频输入触发重试，最短间隔 500 ms。空闲 2 秒释放设备。
+`WindowsAudio::new(muted, volume)` 为每个会话创建独立工作线程。收到第一帧才加载解码器并打开默认渲染设备。回调 submit 只交付帧，不等待设备。队列容量 25 帧，超限丢弃最旧待处理帧并计数。断线 reset 或收到更新的代次会清空旧输入、重建解码器及 PCM 储备，停止并重置旧端点。设备丢失后下一次音频输入触发重试，最短间隔 500 ms。空闲 2 秒释放设备。会话最终退出时显式调用幂等的 `shutdown()`。即使回调仍持有引用，后续输入也会被拒绝，设备与诊断线程开始收尾。故障驱动拖延超过 150 ms 时记录超时并允许窗口退出。
 
 硬件输出使用 [WASAPI 共享模式事件驱动](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)，48 kHz 立体声浮点，端点按需转换。音量只影响应用内 PCM。静音仍按播放速率消费数据，并提交 SILENT。实际显示后传入 `shown(generation, stamp, shown_at)`。[IAudioClock](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition) 到达对应样本后才估计声画时间差，正值表示视频更晚。缺任一路真实 SR 时不显示同步估计，硬件队列时间不能代替扬声器和屏幕的物理测量。
+
+### 设备时钟校正
+
+初始版本用设备位置加 [GetCurrentPadding](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getcurrentpadding) 推算新数据的位置。混音器已从应用缓冲取走的帧仍可能排在实际播放头之前，旧算法会提前报告已听到音频。现在用初始化静音帧总量和每次成功提交的帧数确定流内序号。设备时钟赶过写入位置时才按当前位置与剩余缓冲重新对齐。用 [IAudioClock::GetPosition](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition) 的 100 ns QPC 观测时间对齐本机单调时钟，等播放头实际越过对应帧才更新估计。播放内容、设备格式和播放速率均未变更。
+
+本机一次静音测试的端点缓冲为 1056 对样本。已交付两组各 480 对静音后，第一对媒体样本序号为 2016。旧算法以位置 490 加当前缓冲 576 得到 1066，相差 950 对或约 19.8 ms。不同启动相位和设备的差值会变化。旧公式的偏差不能用固定常量修正。这个估计是音频设备时钟与视频提交时钟的差值，声画物理延迟仍需同源标记与独立采集设备验证。
+
+### 可重放的计时记录
+
+仅 QA 构建可在已有私有桌面测试进程的环境中设置 `HU_QA_AUDIO_TIMING=1` 和已有本地目录 `HU_QA_NATIVE_OUTPUT`。启动时只新建 `audio-0.csv` 至 `audio-7.csv` 内的空闲文件。每个工作线程最多记录 16,384 个事件，诊断写盘线程每 32 个事件异步写一次。若磁盘停滞则保留完整前缀，音频回调不会等待写盘。A 记录已获准的音频输入，V 记录窗口已提交画面的时刻，R 记录设备读取。统计中没有媒体内容、绝对 NTP、地址、RTP 时间戳或账户信息。门开启前仅在认证通过的同一代 RTP 上累计到包间隔与传输时间变化范围，不向解码器交付内容。
+
+```powershell
+python -B qa/native/audio/timing.py --legacy path/to/audio-0.csv
+```
+
+`--legacy` 逐次要求旧 60 ms 起播、欠载加 20 ms 到 100 ms 的模型与日志中的已提交样本、队列余量和欠载次数完全一致。60、80、100 ms 的重放只改变初始档位，使用同一批到包和设备读取时序。它无法代替物理声卡和网络测试。若仅有 CSV 表头，说明该实例未记录到音频，不能作为通过样本。
 
 ## 复测与边界
 

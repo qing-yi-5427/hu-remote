@@ -3,7 +3,7 @@
 
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use ard_core::hp_media::{AUDIO_CHANNELS, AUDIO_RATE, AUDIO_SAMPLES};
@@ -24,6 +24,7 @@ use windows::{
             Com::{
                 CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
             },
+            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
             Threading::{CreateEventW, SetEvent, WaitForMultipleObjects},
         },
     },
@@ -91,6 +92,55 @@ impl Drop for Apartment {
     }
 }
 
+/// Stream sample numbers include the silent prefill. GetCurrentPadding
+/// describes just the frames still in the shared client buffer. Frames that
+/// the mixer has already taken can still be ahead of the device clock.
+struct StreamCursor {
+    next: u64,
+    timer_hz: u64,
+}
+
+impl StreamCursor {
+    fn new(prefill: u32) -> Self {
+        let mut timer = 0;
+        // SAFETY: The output is a caller-owned LARGE_INTEGER.
+        let _ = unsafe { QueryPerformanceFrequency(&mut timer) };
+        Self {
+            next: prefill.into(),
+            timer_hz: timer.max(0) as u64,
+        }
+    }
+
+    fn location(&mut self, position: u64, padding: u32) -> u64 {
+        // When the endpoint really has starved, its clock may have crossed
+        // the write cursor. Never mark new media as already heard.
+        self.next = self.next.max(position.saturating_add(padding.into()));
+        self.next
+    }
+
+    fn submitted(&mut self, count: u32) {
+        self.next = self.next.saturating_add(count.into());
+    }
+
+    fn sample_time(&self, qpc_100ns: u64) -> Instant {
+        let mut ticks = 0;
+        // SAFETY: As above. IAudioClock reports QPC converted to 100 ns
+        // units, unlike the raw counter tick count from kernel32.
+        let counter = unsafe { QueryPerformanceCounter(&mut ticks) };
+        let now = Instant::now();
+        if counter.is_err() || ticks <= 0 || self.timer_hz == 0 || qpc_100ns == 0 {
+            return now;
+        }
+        let observed = u128::from(ticks as u64) * 10_000_000 / u128::from(self.timer_hz);
+        let lag = observed.saturating_sub(u128::from(qpc_100ns));
+        if lag > 10_000_000 {
+            return now;
+        }
+        now.checked_sub(Duration::from_nanos(lag as u64 * 100))
+            .unwrap_or(now)
+    }
+}
+
 pub(super) struct Device {
     render: IAudioRenderClient,
     clock: IAudioClock,
@@ -98,6 +148,7 @@ pub(super) struct Device {
     ready: Signal,
     size: u32,
     frequency: u64,
+    cursor: StreamCursor,
     pub last_event: Instant,
     #[cfg(feature = "qa")]
     initial_qpc: Option<u64>,
@@ -150,6 +201,7 @@ impl Device {
                 ready,
                 size,
                 frequency,
+                cursor: StreamCursor::new(size),
                 last_event: Instant::now(),
                 #[cfg(feature = "qa")]
                 initial_qpc: None,
@@ -168,23 +220,20 @@ impl Device {
         unsafe {
             self.last_event = Instant::now();
             let mut pos = 0;
+            let mut qpc = 0;
+            self.clock.GetPosition(&mut pos, Some(&mut qpc))?;
+            let observed = self.cursor.sample_time(qpc);
             #[cfg(feature = "qa")]
-            {
-                let mut qpc = 0;
-                self.clock.GetPosition(&mut pos, Some(&mut qpc))?;
-                if qpc != 0 {
-                    stats.device_elapsed_us =
-                        qpc.saturating_sub(*self.initial_qpc.get_or_insert(qpc)) / 10;
-                }
+            if qpc != 0 {
+                stats.device_elapsed_us =
+                    qpc.saturating_sub(*self.initial_qpc.get_or_insert(qpc)) / 10;
             }
-            #[cfg(not(feature = "qa"))]
-            self.clock.GetPosition(&mut pos, None)?;
             let position =
                 ((u128::from(pos) * u128::from(AUDIO_RATE)) / u128::from(self.frequency)) as u64;
-            pcm.played(position, self.last_event);
+            pcm.played(position, observed);
             let padding = self.client.GetCurrentPadding()?;
             let mut available = self.size.saturating_sub(padding);
-            let mut start = position.saturating_add(u64::from(padding));
+            self.cursor.location(position, padding);
             stats.device_buffer_samples = self.size;
             stats.device_padding_samples = padding;
             stats.device_position_samples = position;
@@ -193,7 +242,7 @@ impl Device {
                 let dest = self.render.GetBuffer(count)?;
                 let mut scratch = [[0.0; 2]; AUDIO_SAMPLES];
                 let block = &mut scratch[..count as usize];
-                let signal = pcm.read(block, gain, start);
+                let signal = pcm.read(block, gain, self.cursor.next);
                 let flags = if signal {
                     std::ptr::copy_nonoverlapping(
                         block.as_ptr().cast::<u8>(),
@@ -208,7 +257,7 @@ impl Device {
                 self.render.ReleaseBuffer(count, flags)?;
                 stats.rendered_samples += u64::from(count);
                 available -= count;
-                start = start.saturating_add(u64::from(count));
+                self.cursor.submitted(count);
             }
         }
         Ok(())
@@ -229,5 +278,25 @@ impl Drop for Device {
 impl From<Error> for AudioError {
     fn from(value: Error) -> Self {
         AudioError::Device(value.code().0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixer_tail_does_not_move_the_write_cursor_back_to_padding() {
+        let mut cursor = StreamCursor::new(1056);
+        assert_eq!(cursor.location(0, 576), 1056);
+        cursor.submitted(480);
+        assert_eq!(cursor.location(5, 576), 1536);
+        cursor.submitted(480);
+        // Position + padding is only 1066. The first audible frame really
+        // follows 1056 prefill frames and 960 released silent frames.
+        assert_eq!(cursor.location(490, 576), 2016);
+        cursor.submitted(240);
+        assert_eq!(cursor.location(973, 816), 2256);
+        assert_eq!(cursor.location(2400, 0), 2400);
     }
 }
