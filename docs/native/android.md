@@ -156,3 +156,21 @@ R8 调试构建复测于本轮通过 30 项模拟器测试，0 跳过，93.0 s�
 现在把压缩音频保存在有上限且按会话代号隔离的 Rust 队列中，交给平台时直接拷入可写输入缓冲。下一次填充顺带确认上一次已生成 PCM 的最后一个序号。若输入异常，恢复同一解码器一次，失败后切换其他平台解码器或可替换的原生兼容库。未确认的尾部按原顺序重交。静音补偿仅在 PCM 输出阶段执行。解码器持续使用连续输入时间戳。
 
 新诊断包分别在真机与 AVD 运行 `--cases audio audio-clean audio-bursts audio-restart`。两端各 4 项通过，所有 150 帧样本均得到 150 个正常 PCM 帧，额外补偿分别 1、0、58、1 帧。第四项在输入第 40 个单元时主动触发异常，确认恰好一次恢复，PCM 数量准确，零丢弃、零终止错误。真机这 4 项实际经过 7.178、8.311、7.056、3.808 秒。除注入故障外本轮未自然重现平台异常，后续仍需运行中抽测。每轮均确认移除了本次临时诊断包。
+
+## 阶段七，仅供专用 AVD 的只读联测
+
+使用 `android/build-native.ps1 -Offline -ReuseAac -IncludeTests -IncludeProbe -IncludeObserver` 可一起构建。AGP 在切换源集时可能清理前一组同名任务的输出，脚本先保存两件独立工具到 `android/app/build/native/outputs/`，分别为 `hu-offline-probe-debug.apk` 和 `hu-lan-observer-debug.apk`，随后重建常规调试、回归和预览包。只有前者是上一阶段的无权限真机诊断程序。
+
+在无网络、无快照、独占的 HuNativeQA 模拟器安装匹配的原生调试包和 `hu-lan-observer-debug.apk`，按顺序演练。Python 检查 AVD 名称、网络隔离、独占映射、运行状态、APK 散列和仪器包名。第二行的成功含义是按预期拒绝错误的主机身份，禁止用任何其他失败替代。
+
+```powershell
+python -B android/tests/lan_observe.py --disposable-emulator emulator-5588 --fixture --mode original --report android/.qa/rehearse-original.json
+python -B android/tests/lan_observe.py --disposable-emulator emulator-5588 --fixture --mode original --mismatch-pin --report android/.qa/rehearse-mismatch.json
+python -B android/tests/lan_observe.py --disposable-emulator emulator-5588 --fixture --mode h264 --report android/.qa/rehearse-video.json
+```
+
+真实测试仅用于已获授权、Windows 正常客户端已固定身份的指定内网 Mac。将 `--fixture` 换成 `--host $hostName --account $accountPath`，使用仓库外的 UTF-8 双行账号文件。仪器仅接收短期票号、测试模式、尺寸、时长。登录数据经独占的 adb run-as 标准输入，写入已验证类型和归属的私有 FIFO，不进入参数、日志、界面、配置文件或报告。公钥指纹仅用于临时的受信记录，身份变化必须中止认证。只读模式不提供输入、剪贴板、声音外放、文件传输或截图。临时映射、FIFO 和临时受信记录在结束或异常时核对清理。
+
+媒体桥只允许指定网络地址，固定音频和视频源端口后拒绝变化，拒绝第三方数据包。通过受限的转发将未解密数据送到设备本地 127.0.0.2，应用仍在 127.0.0.1 接收端完成 SRTP 鉴别、解码和提交。该途径包括 adb 开销，不用来估算真实无线链路性能。
+
+实测演练原屏为 960×600，5 秒只读回环，首帧 491 ms。H.264 1920×1080、3840×2160 两个 5 秒窗口均通过，提交累计 318、317，零媒体拒包，分别一次协商，视频反馈 427、434。两轮均未产生按键、指针、手势或剪贴板事件。初次错误身份演练阻止了登录，但归类为通用错误；共享认证层修正后复测返回专用身份错误，零画面、未认证。所有演练均清理完毕。以上数据只代表隔离回环演练。

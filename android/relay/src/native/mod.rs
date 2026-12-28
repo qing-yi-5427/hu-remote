@@ -483,6 +483,20 @@ mod tests {
     }
 
     #[test]
+    fn pinned_identity_failures_are_distinct_from_network_or_account_errors() {
+        for cause in [
+            identity::CHANGED,
+            identity::NO_IDENTITY,
+            identity::INVALID,
+            identity::UNAVAILABLE,
+        ] {
+            assert_eq!(failure(Error::Authentication(cause)), HOST);
+        }
+        assert_eq!(failure(Error::Io(std::io::Error::other("other"))), REFUSED);
+        assert_eq!(failure(Error::Authentication("account")), AUTH);
+    }
+
+    #[test]
     fn handles_cannot_close_later_routes() {
         let first = register_endpoint(5900, false);
         let old = route(first).unwrap();

@@ -1,0 +1,132 @@
+"""Simulated packets and metadata only. No ADB, network, account or host-key access."""
+
+import json
+from unittest import TestCase
+from unittest.mock import Mock
+
+if __package__:
+    from . import lan_forward, lan_observe, probe
+else:
+    import lan_forward
+    import lan_observe
+    import probe
+
+
+class LanSafety(TestCase):
+    def test_exact_payload_layout_rejects_truncation(self):
+        pin = bytes(range(32))
+        data = lan_observe.block(pin, b"fixture\r\nfixture-pass\r\n")
+        self.assertEqual(len(data), 160)
+        self.assertEqual(data[:2], b"\x07\x0c")
+        self.assertEqual(data[2:34], pin)
+        self.assertEqual(data[34:41], b"fixture")
+        self.assertEqual(data[97:109], b"fixture-pass")
+        for invalid in (
+            b"",
+            b"text\n",
+            b"\ntest",
+            b"x\ny\nextra",
+            b"x\0y\nz",
+            b"a" * 64 + b"\ntest",
+        ):
+            with self.assertRaises(probe.ProbeError):
+                lan_observe.block(pin, invalid)
+        with self.assertRaises(probe.ProbeError):
+            lan_observe.block(b"bad", b"x\ny")
+
+    def test_only_private_lan_addresses_on_live_path(self):
+        for allowed in ("192.168.0.1", "10.1.2.3", "172.31.1.2"):
+            self.assertEqual(lan_observe.private_v4(allowed), allowed)
+        for denied in (
+            "127.0.0.1",
+            "169.254.1.1",
+            "192.0.2.1",
+            "172.32.0.1",
+            "0.0.0.0",
+            "224.0.0.251",
+        ):
+            with self.assertRaises(probe.ProbeError):
+                lan_observe.private_v4(denied)
+
+    def test_media_ingress_cannot_change_feedback_target(self):
+        peer = "192.168.10.8"
+        bridge = lan_forward.Forward((peer, 5900), True)
+        bridge.udp = [Mock(), Mock()]
+        data = b"x" * 50
+        for address in (("127.0.0.1", 5900), (peer, 80)):
+            self.assertIsNone(bridge.packet(0, data, address))
+        self.assertIsNone(bridge.packet(0, b"short", (peer, 5000)))
+        self.assertIsNone(bridge.packet(0, b"x" * 4097, (peer, 5000)))
+        bridge.feedback(0, b"demo")
+        bridge.udp[0].sendto.assert_not_called()
+        self.assertEqual(
+            bridge.packet(1, data, (peer, 5901)), b"\x01\x17\x0d\x00\x32" + data
+        )
+        self.assertIsNone(bridge.packet(1, data, (peer, 5931)))
+        bridge.feedback(1, b"demo")
+        bridge.udp[1].sendto.assert_called_once_with(b"demo", (peer, 5901))
+
+    def test_report_has_no_untrusted_fields(self):
+        def show(row, code=-1):
+            return (
+                f"INSTRUMENTATION_RESULT: huLan={json.dumps(row)}\nINSTRUMENTATION_CODE: {code}"
+            ).encode()
+
+        summary = {
+            "passed": True,
+            "stage": "done",
+            "authMs": 41,
+            "sessionCode": -1,
+            "sampleMs": 5002,
+        }
+        self.assertEqual(lan_observe.observation(show(summary)), summary)
+        for invalid in (
+            {"secret": "demo"},
+            {"authMs": "x"},
+            {"authMs": float("nan")},
+            {"stage": "other"},
+        ):
+            with self.assertRaises(probe.ProbeError):
+                lan_observe.observation(show({**summary, **invalid}))
+        with self.assertRaises(probe.ProbeError):
+            lan_observe.observation(show(summary, 0))
+
+    def test_identity_mismatch_needs_exact_host_error_and_no_login(self):
+        bridge = lan_forward.Forward(("127.0.0.1", 5900), False)
+        bridge.counters["tcpAccepted"] = 1
+        report = {
+            "forward": bridge.counters,
+            "mismatchPin": True,
+            "fixtureStats": {"authenticated": False},
+            "android": {"passed": False, "sessionCode": 3},
+        }
+        self.assertTrue(lan_observe.assess(report))
+        for code in (1, 2, 4, 5, -1):
+            self.assertFalse(
+                lan_observe.assess(
+                    dict(report, android={"passed": False, "sessionCode": code})
+                )
+            )
+        report["fixtureStats"]["authenticated"] = True
+        self.assertFalse(lan_observe.assess(report))
+
+    def test_fixture_interactions_and_dropped_packets_fail_the_run(self):
+        bridge = lan_forward.Forward(("127.0.0.1", 5900), True)
+        bridge.counters.update(tcpAccepted=1, video=10, videoFeedback=2)
+        stats = {"authenticated": True, "encrypted": True}
+        report = {
+            "forward": bridge.counters,
+            "android": {"passed": True, "sampleMs": 5100, "commits": 1},
+            "mismatchPin": False,
+            "fixtureStats": stats,
+            "mode": "h264",
+            "seconds": 5,
+            "synthetic": True,
+        }
+        self.assertTrue(lan_observe.assess(report))
+        for key in ("keys", "pointers", "clipboardToMac", "rejectedFeedback"):
+            self.assertFalse(
+                lan_observe.assess(dict(report, fixtureStats={**stats, key: 1}))
+            )
+        bridge.counters["unmatched"] = 1
+        self.assertFalse(lan_observe.assess(report))

@@ -6,7 +6,8 @@ param(
     [string]$MakePackage,
     [switch]$ReuseAac,
     [switch]$IncludeTests,
-    [switch]$IncludeProbe
+    [switch]$IncludeProbe,
+    [switch]$IncludeObserver
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,19 +64,34 @@ try {
         & python -B tests/media-fixtures.py --uhd
         Confirm-BuildStep 'UHD media samples'
     }
-    if ($IncludeTests) {
-        $gradle += @(':app:testDebugUnitTest', ':app:assembleDebug', ':app:assembleDebugAndroidTest')
-    }
-    & ./gradlew.bat @gradle
-    Confirm-BuildStep 'Native Android APK'
-    & python -B tools/verify_native.py $apk $companion
-    Confirm-BuildStep 'Packaged runtime and license verification'
+    # AGP can clean the previous :app:packageDebug output when switching
+    # variant roots. Stage each optional instrument before building the app.
     if ($IncludeProbe) {
         $probeBuild = @('--no-daemon', '--console=plain', '-PhuNative=true', '-PhuProbe=true', ':app:assembleDebug')
         if ($Offline) { $probeBuild += '--offline' }
         & ./gradlew.bat @probeBuild
         Confirm-BuildStep 'Offline diagnostics APK'
+        Copy-Item -LiteralPath 'app/build/probe/outputs/apk/debug/app-debug.apk' `
+            -Destination (Join-Path $base 'outputs/hu-offline-probe-debug.apk')
     }
+    if ($IncludeObserver) {
+        $observer = @('--no-daemon', '--console=plain', '-PhuNative=true', '-PhuObserve=true',
+                      ':app:assembleDebugAndroidTest')
+        if ($Offline) { $observer += '--offline' }
+        & ./gradlew.bat @observer
+        Confirm-BuildStep 'Read-only Android observer'
+        Copy-Item -LiteralPath 'app/build/observe/outputs/apk/androidTest/debug/app-debug-androidTest.apk' `
+            -Destination (Join-Path $base 'outputs/hu-lan-observer-debug.apk')
+    }
+    if ($IncludeTests) {
+        $gradle += @(':app:testDebugUnitTest', ':app:assembleDebug', ':app:assembleDebugAndroidTest')
+    } elseif ($IncludeObserver) {
+        $gradle += ':app:assembleDebug'
+    }
+    & ./gradlew.bat @gradle
+    Confirm-BuildStep 'Native Android APK'
+    & python -B tools/verify_native.py $apk $companion
+    Confirm-BuildStep 'Packaged runtime and license verification'
     Get-FileHash -Algorithm SHA256 -LiteralPath $apk, $companion |
         ForEach-Object { Write-Output "$($_.Hash)  $($_.Path)" }
 }

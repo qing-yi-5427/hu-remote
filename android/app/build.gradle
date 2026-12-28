@@ -20,10 +20,13 @@ def nativeViewer = providers.gradleProperty('huNative').map { it.toBoolean() }.g
 // Self-instrumenting, offline diagnostics APK. It uses the same compiled JNI
 // objects as the native preview but has no launcher or application permissions.
 def probe = providers.gradleProperty('huProbe').map { it.toBoolean() }.getOrElse(false)
-if (probe && !nativeViewer) throw new GradleException('huProbe requires huNative')
+def observe = providers.gradleProperty('huObserve').map { it.toBoolean() }.getOrElse(false)
+if ((probe || observe) && !nativeViewer || probe && observe) {
+    throw new GradleException('Select at most one QA instrument with huNative')
+}
 def engine = nativeViewer ? 'native' : 'legacy'
 if (nativeViewer) {
-    def variant = probe ? 'probe' : 'native'
+    def variant = probe ? 'probe' : observe ? 'observe' : 'native'
     layout.buildDirectory.set(layout.projectDirectory.dir("build/$variant"))
 }
 
@@ -57,7 +60,12 @@ android {
         targetSdk 35
         versionCode huCode.toInteger()
         versionName huVersion
-        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        if (observe) {
+            testApplicationId 'top.qyvega.hu.nativeqa.debug.observe'
+            testInstrumentationRunner 'top.qyvega.hu.LanObserve'
+        } else {
+            testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        }
     }
     buildFeatures { buildConfig true }
     sourceSets {
@@ -73,6 +81,9 @@ android {
                 debug.manifest.srcFile 'src/probe/debug.xml'
                 debug.java.srcDir 'src/probe/java'
                 debug.assets.srcDir layout.buildDirectory.dir('generated/testMedia')
+            } else if (observe) {
+                androidTest.java.setSrcDirs(['src/observe/java'])
+                androidTest.manifest.srcFile 'src/observe/AndroidManifest.xml'
             } else {
                 androidTest.assets.srcDir layout.buildDirectory.dir('generated/testMedia')
             }
@@ -132,7 +143,7 @@ def commonAssets = tasks.register('copyNativeStrings', Sync) {
     from('src/main/assets') { include 'strings.tsv' }
     into layout.buildDirectory.dir('generated/common')
 }
-if (nativeViewer) {
+if (nativeViewer && !observe) {
     def testMedia = tasks.register('copyNativeTestMedia', Sync) {
         from('build/generated/mediaFixtures') {
             include 'media-full.bin', 'media-p3.bin', 'media-stripes.bin'
@@ -166,6 +177,8 @@ dependencies {
     implementation 'com.github.mwiede:jsch:2.28.9'
     implementation 'org.bouncycastle:bcprov-jdk18on:1.84'
     testImplementation 'junit:junit:4.13.2'
-    androidTestImplementation 'androidx.test:runner:1.5.2'
-    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    if (!observe) {
+        androidTestImplementation 'androidx.test:runner:1.5.2'
+        androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    }
 }

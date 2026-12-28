@@ -16,7 +16,10 @@ import shutil
 import subprocess
 import time
 
-APK = Path(__file__).resolve().parents[1] / "app/build/probe/outputs/apk/debug/app-debug.apk"
+BUILD = Path(__file__).resolve().parents[1] / "app/build"
+APK = BUILD / "probe/outputs/apk/debug/app-debug.apk"
+if not APK.exists():
+    APK = BUILD / "native/outputs/hu-offline-probe-debug.apk"
 PACKAGE = "top.qyvega.hu.nativeqa.probe.debug"
 CLASS = "top.qyvega.hu.media.CodecProbe"
 RUNNER = PACKAGE + "/" + CLASS
