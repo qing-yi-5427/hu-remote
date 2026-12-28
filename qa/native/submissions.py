@@ -69,7 +69,7 @@ def source_errors(session, peer, seconds):
     return problems
 
 
-def inspect_rows(rows, sent, stripes, hz, launch, video_hz=60, clicks=None):
+def inspect_rows(rows, sent, stripes, hz, launch, video_hz=60, clicks=None, *, sending=None):
     """This fixture emits consecutive tokens starting at one, with no sparse frames."""
     if video_hz <= 0 or stripes not in (1, 4) or hz <= 0 or not sent:
         raise ValueError("missing clock or unsupported stripe geometry")
@@ -77,6 +77,14 @@ def inspect_rows(rows, sent, stripes, hz, launch, video_hz=60, clicks=None):
     mixed = duplicates = out_of_order = 0
     if any(b <= a for a, b in itertools.pairwise(sent)):
         raise ValueError("non-increasing send clock")
+    if sending is not None and (
+        len(sending) != len(sent)
+        or any(
+            type(start) is not int or not (sent[i - 1] if i else launch or 0) <= start <= sent[i]
+            for i, start in enumerate(sending)
+        )
+    ):
+        raise ValueError("invalid or overlapping last-packet send brackets")
     previous = last_tick = -1
     for ticks, *tokens in rows:
         if ticks < last_tick:
@@ -111,6 +119,10 @@ def inspect_rows(rows, sent, stripes, hz, launch, video_hz=60, clicks=None):
         "launch_to_submit_ms": (first - launch) / 1e6 if first is not None and launch else None,
         "send_interval_ms": intervals_ns(sent),
     }
+    if sending is not None:
+        result["send_duration_ms"] = quantiles(
+            (end - start) / 1e6 for start, end in zip(sending, sent)
+        )
     if clicks is not None:
         from hp_clicks.timing import pairs
 
@@ -126,8 +138,25 @@ def inspect_rows(rows, sent, stripes, hz, launch, video_hz=60, clicks=None):
                 (b - a) * video_hz > 2_000_000_000 for (_, a), (_, b) in itertools.pairwise(pairs)
             ),
             "sent_to_submit_ms": quantiles((t - sent[n]) / 1e6 for n, t in pairs),
+            "early_submission_count": sum(t < sent[n] for n, t in pairs),
         }
+        if sending is not None:
+            result[label].update(
+                sending_to_submit_ms=quantiles((t - sending[n]) / 1e6 for n, t in pairs),
+                submitted_during_send=sum(sending[n] <= t < sent[n] for n, t in pairs),
+                submitted_before_send=sum(t < sending[n] for n, t in pairs),
+            )
     return result
+
+
+def timing_errors(result):
+    summary = result["all"]
+    problems = []
+    if summary.get("submitted_before_send"):
+        problems.append("submission precedes last-packet send start")
+    if summary["early_submission_count"] > summary.get("submitted_before_send", 0):
+        problems.append("submission precedes sender completion timestamp")
+    return problems
 
 
 def native_samples(window, peer, raw):
@@ -198,7 +227,9 @@ def report(path, hz=None):
         raw.get("started_ns"),
         video_hz,
         clicks=(peer["clicks"], count) if count else None,
+        sending=peer.get("sending_ns"),
     )
+    errors.extend(e for e in timing_errors(value) if e not in errors)
     errors.extend(value.pop("click_errors", []))
     if count and (
         raw["build"] not in ("reference", "native")
@@ -253,6 +284,7 @@ def main():
                     r["sent"],
                     r["video_hz"],
                     r["sender_reports"],
+                    "send_duration_ms" in r,
                     r.get("clicks", {}).get("requested", 0),
                     json.dumps(r["hevc_vui"], sort_keys=True),
                 )

@@ -84,6 +84,7 @@ def peer(args, out, temp, clicks=None):
         if clicks is not None:
             streams[args.stripes] = AdaptiveStream(streams[args.stripes], clicks)
         state.update(
+            sending_ns=[],
             media_sha256=digest.hexdigest(),
             size=size,
             stripes=args.stripes,
@@ -113,6 +114,21 @@ def peer(args, out, temp, clicks=None):
                 + avatar
             )
             self.send(update(profile, device, keyboard))
+
+    class TimedLink(Link):
+        # Capture a lower bound before the final sendto. Its completion can
+        # precede the Python sender regaining the GIL by several milliseconds.
+        # Only the last batch in the final stripe is consumed by sent_at.
+        before_ns = None
+
+        def send(self, channel, packets):
+            if channel != 1 or not packets:
+                return super().send(channel, packets)
+            if len(packets) > 1:
+                super().send(channel, packets[:-1])
+            last = packets[-1:]
+            self.before_ns = time.monotonic_ns()
+            return super().send(channel, last)
 
     class Measured(HighPerformance):
         preselected = args.media_only_route
@@ -162,7 +178,9 @@ def peer(args, out, temp, clicks=None):
         def sent_at(self, label, prior):
             now = super().sent_at(label, prior)
             if label == "peakFrameSendGapUs":
+                state["sending_ns"].append(self.link.before_ns)
                 state["sent_ns"].append(now)
+                self.link.before_ns = None
             return now
 
     def serve(listener):
@@ -176,7 +194,7 @@ def peer(args, out, temp, clicks=None):
             with client:
                 client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 if streams:
-                    link = Link(None)
+                    link = TimedLink(None)
                     session = Measured(
                         client,
                         key,

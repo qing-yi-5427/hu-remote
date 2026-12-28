@@ -1,7 +1,7 @@
 import unittest
 
 from lan_present import presentation
-from submissions import inspect_rows, native_samples, quantiles, source_errors
+from submissions import inspect_rows, native_samples, quantiles, source_errors, timing_errors
 
 
 class Measurements(unittest.TestCase):
@@ -26,6 +26,27 @@ class Measurements(unittest.TestCase):
         self.assertEqual(r["launch_to_submit_ms"], 10.5)
         self.assertEqual(r["all"]["interval_ms"]["p50"], 10)
         self.assertEqual(r["all"]["sent_to_submit_ms"]["max"], 1)
+
+    def test_last_packet_brackets_distinguish_interruption_and_invalid_clocks(self):
+        rows = [(tick, i + 1, 0, 0, 0) for i, tick in enumerate([10, 14, 27, 40])]
+        sent = [10, 20, 30, 40]
+        starts = [8, 15, 25, 34]
+        r = inspect_rows(rows, sent, 1, 1_000_000_000, 3, sending=starts)
+        self.assertEqual(r["all"]["early_submission_count"], 2)
+        self.assertEqual(r["all"]["submitted_before_send"], 1)
+        self.assertEqual(r["all"]["submitted_during_send"], 1)
+        self.assertEqual(r["all"]["sent_to_submit_ms"]["min"], -6 / 1e6)
+        self.assertEqual(r["all"]["sending_to_submit_ms"]["min"], -1 / 1e6)
+        self.assertEqual(r["send_duration_ms"]["max"], 6 / 1e6)
+        self.assertEqual(len(timing_errors(r)), 2)
+        old = inspect_rows(rows, sent, 1, 1_000_000_000, 3)
+        self.assertNotIn("send_duration_ms", old)
+        self.assertEqual(len(timing_errors(old)), 1)
+        valid = inspect_rows(rows[:1], sent[:1], 1, 1_000_000_000, 3, sending=starts[:1])
+        self.assertEqual(timing_errors(valid), [])
+        for bad in ([8, 15, 25], [2, 15, 25, 34], [8, 9, 25, 34], [11, 12, 25, 34], [None] * 4):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                inspect_rows(rows, sent, 1, 1_000_000_000, 3, sending=bad)
 
     def test_partial_stripes_and_reordering_cannot_pass(self):
         rows = [(11, 5, 6, 7, 8), (13, 1, 2, 3, 4), (18, 9, 10, 7, 8)]

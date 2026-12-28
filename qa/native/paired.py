@@ -177,6 +177,7 @@ def read_run(path):
     row["schedule"] = {key: raw[key] for key in SCHEDULE if key != "pause_ms"}
     row["schedule"]["pause_ms"] = peer["sessions"][0]["pauseMs"]
     row["schedule"]["separate_sampler"] = raw.get("separate_sampler", False)
+    row["schedule"]["send_brackets"] = "send_duration_ms" in row
     samples = json.loads((path / "resources.json").read_text(encoding="utf8"))
     row["gap_alignment"] = gap_alignment(
         peer["sent_ns"], [s["sampled_ns"] for s in samples], row["video_hz"]
