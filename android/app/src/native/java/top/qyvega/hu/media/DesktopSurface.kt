@@ -4,6 +4,9 @@ import android.app.ActivityManager
 import android.content.Context
 import android.opengl.GLES20.*
 import android.opengl.GLSurfaceView
+import android.os.Build
+import android.view.Surface
+import android.view.SurfaceHolder
 import android.widget.FrameLayout
 import top.qyvega.hu.SessionNative
 import top.qyvega.hu.input.DesktopBounds
@@ -48,11 +51,24 @@ internal class DesktopSurface(
         preserveEGLContextOnPause = true
         setRenderer(this@DesktopSurface)
         renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+        holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) = Unit
+            override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                // Android can assign an app a 60 Hz cadence on a faster
+                // display. Vote only for the current, already active mode.
+                val rate = display?.mode?.refreshRate ?: return
+                if (rate > 60.6f) runCatching {
+                    holder.surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+                }
+            }
+        })
     } else null
     val texture = if (direct) null else DesktopTexture(context, this, es3, failed)
 
     init {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        if (Build.VERSION.SDK_INT >= 35) requestedFrameRate = REQUESTED_FRAME_RATE_CATEGORY_HIGH
         addView(layer ?: checkNotNull(texture), LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
     }
 

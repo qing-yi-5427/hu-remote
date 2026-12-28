@@ -153,7 +153,10 @@ mod gl {
             if stride {
                 glPixelStorei(ROW_LENGTH, 0)
             }
-            glGetError() == 0
+            // The Kotlin owner checks GL errors immediately after drawing.
+            // Keep a separate allocation check, never a second synchronous
+            // driver query on the hot path for partial updates.
+            !full || glGetError() == 0
         }
     }
 
