@@ -49,6 +49,7 @@ pub(super) struct Journal {
     saved: u64,
     history: VecDeque<(u64, Row)>,
     clocks: super::trend::Clocks,
+    water: super::water::Monitor,
 }
 
 impl Journal {
@@ -128,6 +129,7 @@ impl Journal {
     }
 
     pub(super) fn observe(&mut self, r: Row, out: &mut impl Write) -> Result<()> {
+        self.water.observe(&r, self.played, self.rendered);
         let reason = self.measure(&r);
         self.clocks.observe(&r);
         if reason != 0 {
@@ -170,7 +172,7 @@ impl Journal {
                 && self.underflows == 0
                 && self.zero_padding == 0,
         );
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "schema": 1,
             "complete": complete,
             "rows": self.sequence,
@@ -201,6 +203,9 @@ impl Journal {
             "windows": self.windows,
             "incident_rows": self.saved,
         });
+        if let Some(water) = self.water.summary() {
+            data["water"] = water;
+        }
         serde_json::to_writer(&mut file, &data)?;
         file.flush()
     }

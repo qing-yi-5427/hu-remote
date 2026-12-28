@@ -6,6 +6,8 @@
 mod continuity;
 #[path = "trend.rs"]
 mod trend;
+#[path = "water.rs"]
+mod water;
 
 use super::{AudioDiagnostics, AudioFrame, Playback, deferral::WaitStats, device::Wake};
 use ard_core::hp_media::{ControlTiming, MediaStamp};
