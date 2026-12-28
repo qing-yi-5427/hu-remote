@@ -240,7 +240,8 @@ class Session:
             try:
                 part = self.client.recv(size - len(out))
             except TimeoutError:
-                if self.encoder is None or time.monotonic() - self.last_input > 180:
+                if (self.encoder is None or self.stats["phase"] == "encrypted-virtual-request"
+                        or time.monotonic() - self.last_input > 180):
                     raise
                 self.send(state(4))
                 continue
@@ -368,7 +369,19 @@ class Session:
         self.encoder, self.decoder = stream.encryptor(), stream.decryptor()
         self.client.settimeout(3)
         self.stats.update(encrypted=True, phase="streaming")
+        if self.preselected and self.high_performance and not self.stats.get("virtualRequest"):
+            # A console login does not authorize an ordinary desktop. New
+            # clients defer the display request until after the tunnel ACK.
+            self.stats["phase"] = "encrypted-virtual-request"
+            self.encrypted_virtual_request()
+            self.stats["phase"] = "streaming"
         self.report()
+
+    def encrypted_virtual_request(self):
+        message = client_message(self.read)
+        check(message[0] == 29 and len(message) >= 12 and message[4:6] == b"\0\1",
+              "missing-encrypted-virtual-request")
+        self.stats.update(virtualRequest=True, virtual=True, encryptedVirtual=1)
 
     def frame(self):
         self.send(picture(self.pixel_format))

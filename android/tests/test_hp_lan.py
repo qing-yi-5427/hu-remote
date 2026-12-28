@@ -134,7 +134,15 @@ class LoginTests(unittest.TestCase):
             for preselected in (False, True):
                 with self.subTest(missing=missing, preselected=preselected), \
                         self.peer(setup + ACK, preselected=preselected) as (session, _):
-                    session.login()
+                    if missing == "display" and preselected:
+                        # The client closed without the required first
+                        # encrypted request. No metadata may be sent yet.
+                        with self.assertRaises(EOFError):
+                            session.login()
+                        self.assertNotIn("encryptedVirtual", session.stats)
+                        self.assertFalse(session.stats["virtual"])
+                    else:
+                        session.login()
                     self.assertTrue(session.stats["encrypted"])
                     with self.assertRaisesRegex(mac.ProtocolError, "hp-not-selected"):
                         session.frame()

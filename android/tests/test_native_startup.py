@@ -1,6 +1,7 @@
 """Strict startup schedule tests. These run without a device."""
 
 import unittest
+from io import BytesIO
 from unittest.mock import Mock
 
 import native_startup as startup
@@ -63,6 +64,26 @@ class StartupTests(unittest.TestCase):
                 "auto-in-place/count",
             },
         )
+
+    def test_first_encrypted_request_is_consumed_exactly_once(self):
+        server = startup.Silent(Mock(), Mock(), "h264-denied")
+        data = BytesIO(b"\x1d\0\0\x08\0\x01" + bytes(6) + b"next")
+        server.read = data.read
+        server.encrypted_virtual_request()
+        self.assertTrue(server.stats["virtual"] and server.stats["virtualRequest"])
+        self.assertEqual(server.stats["encryptedVirtual"], 1)
+        self.assertEqual(data.read(), b"next")
+        with self.assertRaises(startup.mac.ProtocolError):
+            server.dispatch(b"\x1d\0\0\x08\0\x01" + bytes(6))
+
+    def test_malformed_or_misordered_encrypted_request_never_grants_a_route(self):
+        for packet in (bytes([10, 0, 0, 0]), b"\x1d\0\0\0", b"\x1d\0\0\x08" + bytes(8)):
+            server = startup.Silent(Mock(), Mock(), "h264-denied")
+            server.read = BytesIO(packet).read
+            with self.assertRaises(startup.mac.ProtocolError):
+                server.encrypted_virtual_request()
+            self.assertFalse(server.stats["virtual"])
+            self.assertNotIn("encryptedVirtual", server.stats)
 
     def test_preselected_route_forbids_control_and_payloads(self):
         server = startup.Silent(Mock(), Mock(), "h264-denied")

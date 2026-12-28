@@ -56,6 +56,12 @@ class Silent(mac.Session):
         self.started = None
         self.resume = None
 
+    def login(self):
+        super().login()
+        if self.preselected:
+            mac.check(self.stats.get("encryptedVirtual") == 1, "virtual-before-tunnel")
+            mac.check(self.stats.get("control") == 0, "unconfirmed-control")
+
     def frame(self):
         if self.started is not None:
             return
@@ -84,7 +90,7 @@ class Silent(mac.Session):
                 self.resume = self.millis()
                 mac.check(self.case == "auto-in-place", "unexpected-encoding-change")
                 super().frame()
-        elif tag in (4, 5, 11, 23, 28, 31, 34, 255):
+        elif tag in (4, 5, 11, 23, 28, 29, 31, 34, 255):
             raise mac.ProtocolError("unexpected-client-action")
         elif tag == 10 and self.preselected:
             mac.check(message[3] == 0, "unconfirmed-control")
