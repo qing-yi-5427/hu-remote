@@ -31,7 +31,10 @@ import zlib
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from mac_fixture import PIXEL_FORMAT, ProtocolError, Session, check, number, u32, update
+if __package__:
+    from .mac_fixture import PIXEL_FORMAT, ProtocolError, Session, check, number, u32, update
+else:
+    from mac_fixture import PIXEL_FORMAT, ProtocolError, Session, check, number, u32, update
 
 LOCAL = "127.0.0.1"
 VIDEO = 0x290101
@@ -56,6 +59,8 @@ def stream_units(size, stripes, numbered=False, *, hevc=False):
         mode = " --numbered" if numbered else ""
         if suffix:
             mode = " --uhd" if size == (3840, 2160) else " --tablet"
+        if size == (1280, 720) and stripes == 1:
+            mode = " --resize"
         if hevc:
             mode = " --hevc"
         raise SystemExit(f"Generate the synthetic media with android/tests/media-fixtures.py{mode} first.")
@@ -145,14 +150,18 @@ def media_rect(kind, data):
     return struct.pack(">HHHHiH", 0, 0, 0, 0, kind, len(data)) + data
 
 
-def introduction(size, ports):
+def display_info(size):
     w, h = size
     display = struct.pack(">5HIIH", 5, w, h, w, h, 1, 1, 1)
     display += struct.pack(">ddI8hI", 1, 1, 1, 0, 0, h, w, 0, 0, h, w, 1) + PIXEL_FORMAT
+    return media_rect(1105, display)
+
+
+def introduction(size, ports):
     port_info = struct.pack(">HHIHIHI16x", 1, 1, 0, ports[0], 1, ports[1], 1)
     model = b"HuLab\0"
     initial = struct.pack(">10xHHH", len(model), 0, 0) + model
-    return update(media_rect(1105, display), media_rect(1010, port_info), media_rect(1110, initial))
+    return update(display_info(size), media_rect(1010, port_info), media_rect(1110, initial))
 
 
 def answer(size, stripes, base):
