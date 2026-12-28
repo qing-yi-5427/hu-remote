@@ -5,6 +5,8 @@
 //! peer. All keyboard metadata, display rectangles and frame events are
 //! generated in memory. Never ask the OS for a window, clipboard or input.
 
+mod echo;
+
 use super::*;
 use ard_core::{
     AdvancedOptions, Authentication, ConnectCancellation, ConnectionOptions, DisplayMode,

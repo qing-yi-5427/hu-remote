@@ -162,6 +162,7 @@ HpSession.prototype.start = function(options) {
     return start.call(this, options);
 };
 
+const echo = trace.echo ? (await import('./echo.mjs')).bindEcho(rfb,trace.echo) : null;
 const socket = createConnection({host:local, port});
 socket.setNoDelay(true);
 const channel = {
@@ -272,8 +273,11 @@ async function testScene(scene) {
 try {
     await ready();
     await barrier();
-    for (const scene of trace.scenes) await testScene(scene);
-    console.log("INPUT_NS=" + JSON.stringify(timings));
+    if (echo) await echo();
+    else {
+        for (const scene of trace.scenes) await testScene(scene);
+        console.log("INPUT_NS=" + JSON.stringify(timings));
+    }
     if (trace.hp) {
         assert.equal(rfb._ardHp.state, 'streaming');
         assert.equal(rfb._ardHp.stats.authFailures, 0);

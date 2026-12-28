@@ -17,6 +17,8 @@ try {
     Invoke-HuExchangeCheck node @('qa/native/input/compare.mjs')
     Invoke-HuExchangeCheck node @('qa/native/exchange_windows/compare.mjs')
     Invoke-HuExchangeCheck python @('-B','qa/native/exchange_windows/loopback.py')
+    # A small correctness-only run. See docs/native/input.md for measurements.
+    Invoke-HuExchangeCheck python @('-B','qa/native/input/echo.py','--check-markers','--rounds','1','--events','8','--clipboard','2','key','click','phase60','phase120','text4k','png128')
     if ($IsolatedWin32) {
         Invoke-HuExchangeCheck cargo @('test','--locked','-p','ard-desktop','--no-default-features','studio::exchange::isolated::windows_clipboard','--','--ignored','--exact','--nocapture')
     }
