@@ -418,3 +418,38 @@ python -B android/tests/variant_compare.py --disposable-emulator emulator-5588 -
 ```
 
 本阶段在 Windows 4K 长测期间仅运行了低负载的报告判定和输入格式单元测试。新增 Android 代码、真实 JNI 关联、图层输出和设备套件待后续独立窗口验证。
+
+### 复现旧版和隔离升级
+
+仅在还没有旧版对照目录的工作树运行第一段。需要能找到 `0dfb136` 提交的 Git 仓库。使用 Android SDK 35、NDK 28 以上、JDK 17、Rust Android 目标、cargo-ndk、Python 3.11 以上和带 x264 的 FFmpeg。离线参数要求事先准备 Gradle 和 Cargo 缓存。命令从仓库根目录的独立 PowerShell 7.4 会话运行，只构建测试应用，不读取发行签名参数。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$env:Path = $env:Path.Replace([string][char]34, '')
+$env:HU_SIGN_FILE = $null
+if ((Test-Path android/.qa/baseline) -or (Test-Path android/.qa/old-android.zip)) { throw 'Keep the existing baseline' }
+New-Item -Type Directory -Path android/.qa -Force | Out-Null
+git archive --format=zip -o android/.qa/old-android.zip 0dfb1360cb3dd5ba250bfcfbf1b7697fd36c419d -- android crates/ard-core crates/ard-resolve crates/macdesk-studio/src/srtp.rs tools/native_build.py vendor/viewer build.ps1 Cargo.toml
+[IO.Compression.ZipFile]::ExtractToDirectory("$PWD/android/.qa/old-android.zip", "$PWD/android/.qa/baseline")
+Remove-Item -LiteralPath android/.qa/old-android.zip
+Push-Location android/.qa/baseline/android
+try {
+    ./build-relay.ps1 -Abi x86_64 -Offline
+    python -B tests/media-fixtures.py --tablet
+    ./gradlew.bat --offline --no-daemon --console=plain :app:assembleDebug :app:assembleDebugAndroidTest
+} finally { Pop-Location }
+```
+
+常规 A/B 需要在专用空白 AVD 安装两组各自的调试包和测试包。旧组为归档目录的 `app/build/outputs/apk`，原生组为 `android/app/build/native/outputs/apk`。使用 `hp_summary.py` 按采样顺序输出 CSV，每一行保留一次图层观测。资源用量取自整轮进程采样，多个窗口共用同一组值。脚本重算每个配对，拒绝手动改写的通过状态。
+
+在同一台 AVD 上，另用 `native_upgrade.py` 为两个版本构建相同的独立测试包名。安装前确认该包和测试包均不存在，录入四组虚构资料、偏好、合成登录内容及测试信任记录，随后原地升级并复查。身份与旧记录冲突时要在提交登录前终止，对端恢复后应能再次显示。脚本仅清理自身安装且摘要匹配的包。该用例未覆盖实际发行签名、商店升级或用户设备的 Keystore。
+
+```powershell
+python -B android/tests/hp_summary.py --output android/.qa/hp-pair.csv android/.qa/hp-pair.json
+python -B android/tests/native_upgrade.py --build-only
+python -B android/tests/native_upgrade.py --disposable-emulator emulator-5588 --report android/.qa/upgrade.json
+python -B android/tests/large_exchange.py --disposable-emulator emulator-5588 --report android/.qa/large.json
+```
+
+最后一个命令独立验证 128 MiB 上限。Kotlin 非定位输入流有意分拆读取，超过限制一个字节时不得读取。合成对端按顺序核对每个上传块，再逐块生成回传内容。应用将完整的匿名临时文件导出至摘要接收器，复核长度、SHA-256、一次性领取和路径清理。报告中的 RSS 和历史驻留峰值来自测试进程的 `/proc/self/status`，PSS 和原生已分配字节来自 Android Debug。各阶段数值包含 instrumentation、本地文件系统及会话负荷，不能代表云端文档服务、磁盘满、用户授权或落盘持久性。
