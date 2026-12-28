@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name="top.qyvega.hu.ClipboardPeerActivity"
+            android:exported="true"
+            android:permission="top.qyvega.hu.debug.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+            android:theme="@android:style/Theme.NoTitleBar" />
+    </application>
+</manifest>

@@ -116,6 +116,18 @@ SSH 用例验证首次信任、主机密钥变化、密码、加密 RSA 与 Open
 adb -s $device shell am instrument -w -e huMacFixture true -e huSyntheticClipboard true -e class top.qyvega.hu.ExchangeAndroidTest $runner
 ```
 
+### 复制后立即切窗
+
+使用上面的回环服务和 15900 端口映射。以下命令只用于没有个人数据的一次性模拟器，会改写模拟器剪贴板。测试 APK 中的独立窗口以另一个应用身份取得焦点，按需写入合成文本后自动关闭。
+
+```powershell
+adb -s $device shell am instrument -w -e huMacFixture true -e huSyntheticClipboard true -e huCopyRounds 5 -e class 'top.qyvega.hu.ExchangeAndroidTest#copyThenImmediatelySwitchWindow' $runner
+```
+
+每轮依次验证普通复制、实体键盘按键顺序、延迟的本地监听、排队的旧回包、失焦后才处理按键、慢速返回和恢复焦点后才处理按键。另有弹窗期间发生新复制、切到另一应用以及在另一应用切换期间发生新复制。每次按键对应不同的远端文本。三种有新本地文本的场景都要从模拟 Mac 读回验证。
+
+`huCopyRounds` 默认 1，范围为 1 到 30。五轮成功时，同一加密会话的 `copySeeds`、`copyCommands` 都应为 50，`matchingText` 应为 15，`held` 应为 0。没有为初始握手或重复通知设置固定的读取次数。
+
 ## 平板和手机的整套回归
 
 ### 一条命令运行
@@ -131,7 +143,7 @@ python -B android/tests/tablet.py --disposable-emulator emulator-5574 --repeat-m
 
 脚本要求 Android 模拟器标志、离线状态和测试 APK。它启动三个只监听回环地址的临时服务，拒绝覆盖现有端口映射，并在退出时清理自己的反向映射和服务。当前 Python 需有 cryptography。SSH 可使用当前 Python 的 Paramiko 或 uv 的离线缓存。
 
-首次全屏时，Android 的退出手势教学可能抢走窗口焦点。脚本只在前台属于测试应用、系统提示窗口和教学按钮都匹配时关闭这条提示。整套测试需要实际弹出软键盘，脚本在一次性模拟器上临时允许连接实体键盘时显示屏幕键盘，并在测试结束或抛出异常时恢复原值。单独使用 `--media-only` 不会修改此设置。应用的剪贴板焦点保护始终开启。整套测试还会检查分区丢弃后的画面完整性、音频焦点切换，以及标准桌面原生层的边缘更新、拆卸重建和异常队列回退。音频测试只在模拟器使用无声数据，暂时失去焦点后自动恢复，永久失去焦点后等用户明确恢复。Android 14 以上应显示 26 项通过，旧版少 4 项原生图层测试，适用用例跳过也会报错。`--repeat-media` 追加一次连续三轮连接测试。
+首次全屏时，Android 的退出手势教学可能抢走窗口焦点。脚本只在前台属于测试应用、系统提示窗口和教学按钮都匹配时关闭这条提示。整套测试需要实际弹出软键盘，脚本在一次性模拟器上临时允许连接实体键盘时显示屏幕键盘，并在测试结束或抛出异常时恢复原值。单独使用 `--media-only` 不会修改此设置。应用的剪贴板焦点保护始终开启。整套测试还会检查分区丢弃后的画面完整性、音频焦点切换，以及标准桌面原生层的边缘更新、拆卸重建和异常队列回退。音频测试只在模拟器使用无声数据，暂时失去焦点后自动恢复，永久失去焦点后等用户明确恢复。Android 14 及以上应显示 30 项通过，旧版少 4 项原生图层测试，适用用例跳过也会报错。`--repeat-media` 追加一次连续三轮连接测试。
 
 使用 `--media-only` 可以单独跑三轮连续重连。脚本分别打印每轮的视频提交率、输出回调率和音频欠载。默认验收加密会话、双向媒体进展、音视频解码和断开后的资源释放。单独启用 `--measure-surface` 或 `--measure-udp` 只增加测量，不改变通过条件。
 

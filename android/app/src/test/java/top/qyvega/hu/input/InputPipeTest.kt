@@ -12,6 +12,41 @@ class InputPipeTest {
         if (done != null) callbacks.add(done)
     }
 
+    @Test fun grantOnlyOneFreshCopyAcrossPhysicalAndToolbarBatches() {
+        var count=100L
+        pipe.onCopy={ ++count }
+        val cmd=MacKeys.COMMAND
+        val c='c'.code
+        val x='x'.code
+        pipe.keys(listOf(cmd,c,-c,-cmd))
+        assertEquals("window.huInput?.('keys',[$cmd,$c,-$c,-$cmd],101)",sent.last())
+        pipe.keys(listOf(cmd+1))
+        pipe.keys(listOf(x))
+        assertEquals("window.huInput?.('keys',[$x],102)",sent.last())
+        pipe.keys(listOf(x))
+        pipe.keys(listOf(-x))
+        pipe.keys(listOf(x,-x))
+        assertEquals(103L,count)
+        pipe.release()
+        pipe.keys(listOf(c,-c))
+        assertEquals("window.huInput?.('keys',[$c,-$c])",sent.last())
+        assertEquals(103L,count)
+    }
+
+    @Test fun modifiedChordsPasteAndPlainTypingDoNotReadClipboardMetadata() {
+        pipe.onCopy={ error("unexpected clipboard access") }
+        val cmd=MacKeys.COMMAND
+        val c='c'.code
+        for (modifier in listOf(MacKeys.SHIFT,MacKeys.OPTION,MacKeys.CONTROL)) {
+            for (sym in modifier..modifier+1) pipe.keys(listOf(cmd,sym,c,-c,-sym,-cmd))
+        }
+        pipe.keys(listOf(cmd,118,-118,-cmd))
+        pipe.keys(listOf(c,-c,120,-120))
+        pipe.onCopy={ 0L }
+        pipe.keys(listOf(cmd,c,-c,-cmd))
+        assertEquals("window.huInput?.('keys',[$cmd,$c,-$c,-$cmd])",sent.last())
+    }
+
     @Test fun magnifyPreservesTheProductOfSamplesWhenTheViewerIsBusy() {
         pipe.magnify(MagnifyPhase.BEGIN,1.125f)
         pipe.magnify(MagnifyPhase.CHANGE,1.25f)

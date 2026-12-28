@@ -366,12 +366,13 @@ test('a pending paste and queued key never move to a replacement session', async
     deepStrictEqual(events,['MetaLeft']);
 });
 
-function copyFixture(t, {ctrlCommand, modifierLayout, toWindows = true, toMac = true} = {}) {
+function copyFixture(t, {ctrlCommand, modifierLayout, toWindows = true, toMac = true, decode} = {}) {
     t.mock.timers.enable({apis:['setTimeout','setInterval']});
     const keys = [], ipc = [], pulls = [], sent = [], notices = [];
     let focused = true, enabled = true;
     const rfb = session(sent);
     let current = rfb;
+    if (decode) rfb._ardHandleServerClipboard = decode;
     rfb.requestRemoteClipboard = () => pulls.push('request');
     rfb._keyboard.onkeyevent = (_,code,down) => keys.push([code,down]);
     globalThis.window = Object.assign(new EventTarget(), {
@@ -398,6 +399,7 @@ function copyFixture(t, {ctrlCommand, modifierLayout, toWindows = true, toMac = 
     return {clip,rfb,keys,ipc,pulls,press,sent,notices,
         writes:()=>ipc.filter(m=>m.kind==='write'),
         blur(){ focused=false; window.dispatchEvent(new Event('blur')); },
+        refocus(){ focused=true; },
         change(){ if (rfb._perchRemoteChanged()) rfb.requestRemoteClipboard(); },
         replace(){ current=session([]); clip.attach(current); },
         pause(){ enabled=false; clip.resetSync(); enabled=true; clip.resetSync(); },
@@ -573,12 +575,16 @@ test('disconnect cancels a Win→Command paste and invalidates queued keys and l
     chord(f, ['MetaLeft'], 'KeyV');
     chord(f, ['MetaLeft'], 'KeyC');
     await Promise.resolve();
-    const [read] = f.ipc;
+    const [copy, read] = f.ipc;
+    strictEqual(copy.kind, 'copy');
     strictEqual(read.kind, 'read');
+    strictEqual(read.copyId, undefined); // a paste never borrows the next copy
     f.rfb.dispatchEvent(new Event('disconnect'));
     window.perchDeskClipboardResult({id:read.id,sequence:2,text:'stale'});
     await new Promise(resolve=>setImmediate(resolve));
-    deepStrictEqual(f.ipc.map(m=>m.kind), ['read']);
+    t.mock.timers.tick(200);
+    deepStrictEqual(f.ipc.map(m=>m.kind), ['copy','read']);
+    strictEqual(f.pulls.length, 0);
     deepStrictEqual(f.keys, [['MetaLeft',true]]);
     deepStrictEqual(f.notices, []);
     deepStrictEqual(f.sent, []);
@@ -642,6 +648,209 @@ test('without a Mac change notice a single copy pull survives blur and early Ctr
     strictEqual(f.pulls.length,1);
     f.rfb._writeClipboard('new');
     deepStrictEqual(f.writes().map(m=>m.text),['new']);
+});
+
+for (const loseFocus of [true, false]) {
+    test('copy queued behind a paste reserves its sequence on keydown, blur='+loseFocus, async t => {
+        const f = copyFixture(t);
+        chord(f, ['ControlLeft'], 'KeyV');
+        await Promise.resolve();
+        const read = f.ipc.find(m=>m.kind==='read');
+        f.press();
+        const copy = f.ipc.find(m=>m.kind==='copy');
+        strictEqual(f.keys.some(([code])=>code==='KeyC'), false);
+        if (loseFocus) f.blur();
+        f.change(); // may still refer to the paste, not to the queued copy
+        t.mock.timers.tick(200);
+        strictEqual(f.pulls.length, 0);
+        window.perchDeskClipboardResult({id:read.id, sequence:42, text:'paste'});
+        await new Promise(resolve=>setImmediate(resolve));
+        deepStrictEqual(f.sent, loseFocus ? [] : ['paste']);
+        deepStrictEqual(f.keys.slice(-4), [['MetaLeft',true],['KeyC',true],['KeyC',false],['MetaLeft',false]]);
+        t.mock.timers.tick(160);
+        strictEqual(f.pulls.length, 1);
+        f.rfb._writeClipboard('copied');
+        deepStrictEqual(f.writes(), [{kind:'write', text:'copied', force:false, requestId:copy.id}]);
+        window.perchDeskClipboardWriteStatus('local-changed', false, copy.id);
+        t.mock.timers.tick(300);
+        strictEqual(f.writes().length, 1);
+    });
+}
+
+for (const old of ['notification', 'poll', 'copy']) {
+    test('an earlier '+old+' reply cannot take the next copy ID after blur', t => {
+        const f = copyFixture(t);
+        if (old==='copy') f.press();
+        if (old==='poll') f.clip.requestRemote(f.rfb, false);
+        else f.change();
+        f.press();
+        const id = f.ipc.at(-1).id;
+        f.blur();
+        if (old!=='copy') f.change();
+        t.mock.timers.tick(170);
+        f.rfb._writeClipboard('previous');
+        t.mock.timers.tick(75);
+        deepStrictEqual(f.writes(), []);
+        strictEqual(f.pulls.length, 2);
+        f.rfb._writeClipboard('current');
+        deepStrictEqual(f.writes(), [{kind:'write', text:'current', force:false, requestId:id}]);
+        t.mock.timers.tick(500);
+        strictEqual(f.pulls.length, 2);
+    });
+}
+
+test('duplicate Mac notifications cannot multiply the background read', t => {
+    const f = copyFixture(t);
+    f.press();
+    f.blur();
+    f.change();
+    f.change();
+    t.mock.timers.tick(200);
+    strictEqual(f.pulls.length, 1);
+});
+
+test('the queued copy does not restart its 1800 ms window after blur', async t => {
+    const f = copyFixture(t);
+    chord(f, ['ControlLeft'], 'KeyV');
+    await Promise.resolve();
+    f.press();
+    t.mock.timers.tick(300);
+    f.blur();
+    await new Promise(resolve=>setImmediate(resolve));
+    t.mock.timers.tick(1501);
+    strictEqual(f.pulls.length, 1);
+    f.refocus();
+    f.rfb._writeClipboard('expired');
+    deepStrictEqual(f.writes(), []);
+});
+
+test('an older local poll cannot cancel a queued foreground copy', async t => {
+    const f = copyFixture(t);
+    window.dispatchEvent(new Event('focus'));
+    const poll = f.ipc.at(-1);
+    chord(f, ['ControlLeft'], 'KeyV');
+    await Promise.resolve();
+    f.press();
+    window.perchDeskClipboardResult({id:poll.id, sequence:41, text:'prior local'});
+    await new Promise(resolve=>setImmediate(resolve));
+    f.blur();
+    await new Promise(resolve=>setImmediate(resolve));
+    t.mock.timers.tick(180);
+    strictEqual(f.pulls.length, 1);
+    deepStrictEqual(f.sent, []);
+});
+
+test('an absent old reply gets one bounded recheck, and a late duplicate cannot undo a local copy', t => {
+    const f = copyFixture(t);
+    f.change();
+    f.press();
+    const id = f.ipc.at(-1).id;
+    f.blur();
+    f.change();
+    f.rfb._writeClipboard('ambiguous');
+    t.mock.timers.tick(170);
+    strictEqual(f.pulls.length, 3);
+    deepStrictEqual(f.writes(), []);
+    f.rfb._writeClipboard('verified');
+    window.perchDeskClipboardWriteStatus('local-changed', false, id);
+    f.refocus();
+    f.rfb._writeClipboard('late duplicate');
+    deepStrictEqual(f.writes(), [{kind:'write',text:'verified',force:false,requestId:id}]);
+    t.mock.timers.tick(180);
+    strictEqual(f.pulls.length, 3);
+});
+
+for (const kind of ['image', 'oversized']) {
+    test('a stale '+kind+' response cannot cancel a newer text copy', t => {
+        const f = copyFixture(t);
+        f.press();
+        f.change();
+        f.press();
+        f.blur();
+        f.change();
+        if (kind==='image') strictEqual(f.rfb._perchAcceptImage(), false);
+        else f.rfb._perchClipboardTooLarge(new Error('oversized'), false);
+        f.rfb._writeClipboard('current');
+        deepStrictEqual(f.writes().map(m=>m.text), ['current']);
+        t.mock.timers.tick(200);
+        strictEqual(f.pulls.length, 2);
+    });
+}
+
+test('pausing sync invalidates a copy still queued behind a paste', async t => {
+    const f = copyFixture(t);
+    chord(f, ['ControlLeft'], 'KeyV');
+    await Promise.resolve();
+    f.press();
+    f.pause();
+    f.blur();
+    await new Promise(resolve=>setImmediate(resolve));
+    f.change();
+    t.mock.timers.tick(200);
+    f.rfb._writeClipboard('after pause');
+    strictEqual(f.pulls.length, 0);
+    deepStrictEqual(f.writes(), []);
+});
+
+test('an automatic reply cannot become a forced manual write or a panel result', async t => {
+    const f = copyFixture(t);
+    f.press();
+    f.change();
+    f.clip.requestRemote();
+    f.rfb._writeClipboard('old copy');
+    f.rfb._writeClipboard('manual');
+    deepStrictEqual(f.writes(), [{kind:'write',text:'manual',force:true}]);
+    f.change();
+    const panel = f.clip.receiveText(f.rfb, undefined, false);
+    f.rfb._writeClipboard('old poll');
+    f.rfb._writeClipboard('panel');
+    deepStrictEqual(await panel, {outcome:'panel',text:'panel'});
+    strictEqual(f.writes().length, 1);
+});
+
+test('aborting the panel cannot give its reply to a subsequent copy', async t => {
+    const f = copyFixture(t);
+    const abort = new AbortController();
+    const panel = f.clip.receiveText(f.rfb, abort.signal, false);
+    abort.abort();
+    await rejects(panel, {name:'AbortError'});
+    f.press();
+    f.blur();
+    f.change();
+    f.rfb._writeClipboard('canceled');
+    f.rfb._writeClipboard('current');
+    deepStrictEqual(f.writes().map(m=>m.text), ['current']);
+});
+
+test('a complete empty packet consumes one pull, a partial packet or text callback consumes no extra pull', t => {
+    const f = copyFixture(t, {decode(done, text) {
+        if (text) this._writeClipboard(text);
+        return done;
+    }});
+    f.change();
+    f.rfb._ardHandleServerClipboard(true);
+    f.change();
+    f.press();
+    f.blur();
+    f.change();
+    f.rfb._ardHandleServerClipboard(false);
+    f.rfb._ardHandleServerClipboard(true, 'old');
+    f.rfb._ardHandleServerClipboard(true, 'current');
+    t.mock.timers.tick(200);
+    strictEqual(f.pulls.length, 3);
+    deepStrictEqual(f.writes().map(m=>m.text), ['current']);
+});
+
+test('losing encryption revokes a pending background copy', t => {
+    const f = copyFixture(t);
+    f.press();
+    f.change();
+    f.blur();
+    f.rfb._ardEncryptionEnabled = false;
+    f.rfb._writeClipboard('unusable');
+    f.rfb._ardEncryptionEnabled = true;
+    f.rfb._writeClipboard('after rekey');
+    deepStrictEqual(f.writes(), []);
 });
 
 for (const how of ['timeout','disconnect','reconnect','pause','closed','inactive','viewOnly','noMapping','noReceive','shift','tooLarge']) {

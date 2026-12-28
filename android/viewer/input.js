@@ -440,6 +440,9 @@ export function installInput(UI, {beforePaste, afterCopy, beforeCopy} = {}) {
     function release() {
         epoch++;
         clearTimeout(timeout);
+        if (pending) for (const item of pending.queue) {
+            if (item.issuedAt !== undefined) beforeCopy?.(rfb, item.issuedAt, false);
+        }
         pending = null;
         desktop?.release();
         if (writable(rfb)) {
@@ -473,6 +476,21 @@ export function installInput(UI, {beforePaste, afterCopy, beforeCopy} = {}) {
         if (!down && copies.delete(sym)) afterCopy?.(rfb);
     }
 
+    // Keep a registration with its original key batch across a pending paste.
+    // Charge each key against the queue limit, even in a large native batch.
+    function enqueue(item) {
+        const size = item.kind === 'keys' ? item.keys.length : 1;
+        if (!size) return false;
+        if (pending.size + size > 4096) {
+            release();
+            return false;
+        }
+        pending.size += size;
+        if (item.kind !== 'keys') pending.pointer = true;
+        pending.queue.push(item);
+        return true;
+    }
+
     function pointer(kind, a, b, c, d, e) {
         // Do not replay a pinch from a paste queue after its target has changed.
         if (kind === 'magnify') {
@@ -483,13 +501,11 @@ export function installInput(UI, {beforePaste, afterCopy, beforeCopy} = {}) {
         // A click while a paste awaits acknowledgement must not move Mac focus ahead of
         // the paste. Hover can still update immediately until a click, drag or scroll.
         if (pending && (kind !== 'move' || desktop.buttons || pending.pointer)) {
-            pending.pointer = true;
             const queue = pending.queue, last = queue[queue.length - 1];
             if (kind === 'move' && last?.kind === kind && last.c === c) {
                 last.a = c ? last.a + a : a;
                 last.b = c ? last.b + b : b;
-            } else if (queue.length >= 4096) release();
-            else queue.push({kind,a,b,c,d,e});
+            } else enqueue({kind,a,b,c,d,e});
             return;
         }
         switch (kind) {
@@ -501,54 +517,67 @@ export function installInput(UI, {beforePaste, afterCopy, beforeCopy} = {}) {
         }
     }
 
-    function send(keys) {
-        if (pending) {
-            if (pending.queue.length + keys.length > 4096) release();
-            else pending.queue.push(...keys);
-            return;
-        }
+    function dispatchKeys(keys, issuedAt) {
+        const accepted = desktop && valid() && Array.isArray(keys) && keys.length <= 1024 &&
+            keys.every(n => Number.isInteger(n) && n && Math.abs(n) <= 0x0110ffff) && send(keys, issuedAt);
+        if (!accepted && issuedAt !== undefined) beforeCopy?.(rfb, issuedAt, false);
+    }
+
+    function send(keys, issuedAt) {
+        if (pending) return enqueue({kind:'keys', keys:keys.slice(), issuedAt});
+        let matched = false;
         for (let i = 0; i < keys.length; i++) {
             const key = keys[i];
-            if (typeof key === 'object') {
-                pointer(key.kind,key.a,key.b,key.c,key.d,key.e);
-                continue;
-            }
             const command = (held.has(COMMAND) || held.has(COMMAND+1)) &&
                 !held.has(0xffe3) && !held.has(0xffe4) && !held.has(0xffe9) && !held.has(0xffea);
-            if (command && (key === 99 || key === 120) &&
+            const copyKey = key === 99 || key === 120;
+            if (command && copyKey &&
                 !held.has(0xffe1) && !held.has(0xffe2) && !held.has(key)) {
                 // Arm clipboard observation before the Mac can answer. A window switch
                 // may release held keys without delivering the physical C/X key-up.
                 copies.add(key);
-                beforeCopy?.(rfb);
+                beforeCopy?.(rfb, issuedAt);
+                matched = true;
+                issuedAt = undefined;
+            } else if (copyKey && issuedAt !== undefined) {
+                // Blur released Cmd between physical key batches. Never type
+                // the copy/cut letter into the remote document on its own.
+                continue;
             }
             if (command && key === 118 && beforePaste) {
                 // Preserve Cmd+V ordering while the last clipboard write is acknowledged.
                 // A release, disconnect, rejection or timeout must never paste stale text.
                 const token = epoch;
-                const queue = keys.slice(i + 1);
-                pending = {queue, pointer:queue.some(item => typeof item === 'object')};
+                pending = {queue:[], size:0, pointer:false};
+                const deferred = enqueue({kind:'keys', keys:keys.slice(i + 1), issuedAt});
                 const finish = ok => {
                     if (token !== epoch) return;
                     clearTimeout(timeout);
+                    if (!valid()) return release();
                     const rest = pending.queue;
                     pending = null;
-                    if (!valid()) return release();
                     if (ok !== false) sendKey(key);
-                    send(rest);
+                    for (const item of rest) {
+                        // A second Cmd+V may start while replaying this queue.
+                        if (pending) enqueue(item);
+                        else if (item.kind === 'keys') dispatchKeys(item.keys, item.issuedAt);
+                        else pointer(item.kind,item.a,item.b,item.c,item.d,item.e);
+                    }
                 };
                 timeout = setTimeout(release, 5000);
                 Promise.resolve().then(() => token === epoch && valid() && beforePaste(rfb))
                     .then(finish, () => finish(false));
-                return;
+                return matched || deferred;
             }
             sendKey(key);
         }
+        return matched;
     }
 
     window.huInput = (kind, ...args) => {
         if (kind === 'start') return attach();
         if (kind === 'release') return release();
+        if (kind === 'keys') return dispatchKeys(args[0],args[1]);
         if (!desktop || rfb !== UI.rfb) return;
         if (kind === 'inset' && Number.isFinite(args[0])) return desktop.setInset(args[0]);
         if (!valid()) {
@@ -557,10 +586,6 @@ export function installInput(UI, {beforePaste, afterCopy, beforeCopy} = {}) {
         }
         const [a,b,c,d,e] = args;
         switch (kind) {
-            case 'keys':
-                if (Array.isArray(a) && a.length <= 1024 &&
-                    a.every(n => Number.isInteger(n) && n && Math.abs(n) <= 0x0110ffff)) send(a);
-                break;
             case 'move':
                 if (Number.isFinite(a) && Number.isFinite(b)) pointer(kind,a,b,c === true);
                 break;

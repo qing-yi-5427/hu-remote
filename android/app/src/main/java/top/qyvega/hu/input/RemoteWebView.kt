@@ -69,6 +69,9 @@ open class RemoteWebView(context: Context) : WebView(context) {
     private var ready = false
 
     var onRemoteMenu: () -> Unit = {}
+    internal var onCopy: () -> Long
+        get() = pipe.onCopy
+        set(value) { pipe.onCopy = value }
     var onKeyboardVisibility: (Boolean) -> Unit = {}
     var onInputReset: () -> Unit = {}
     var onToolbarConsumed: () -> Unit

@@ -55,8 +55,10 @@ internal class RemoteSession(
         report=stats?.report
     )
     private val focusListener=ViewTreeObserver.OnWindowFocusChangeListener { focused ->
-        if (!focused) wifi?.pause()
-        else if (!ended) {
+        if (!focused) {
+            exchange.onFocusLost()
+            wifi?.pause()
+        } else if (!ended) {
             syncWifi()
             restoreFullscreen()
             exchange.onFocus()
@@ -571,6 +573,7 @@ internal class RemoteSession(
         dock.collapse(false)
         dock.show(!active && ready && !compactIme)
         if (active) {
+            exchange.onFocusLost()
             web?.inputForeground=false
             shelf.show(false)
             compactKeys.show(false)
@@ -597,6 +600,7 @@ internal class RemoteSession(
     }
 
     fun pause() {
+        exchange.onFocusLost()
         dock.collapse(false)
         wifi?.pause()
         web?.inputForeground=false
