@@ -202,10 +202,18 @@ impl RemoteInput {
         clipboard: &mut Clipboard,
     ) {
         if options.read_only || options.blocked {
+            clipboard.cancel_image_paste();
             self.release(control);
             return;
         }
         let send = &mut |event: Output<'_>| event.send(control);
+        if self.studio.is_some() {
+            if !self.captured || !options.sync_clipboard || !ctx.input(|i| i.focused) {
+                clipboard.cancel_image_paste();
+            } else if clipboard.image_paste_ready(control) {
+                self.complete_image_paste(send);
+            }
+        }
         let shortcuts = self.shortcuts.drain();
         let sync = &mut |action| match action {
             ClipboardAction::BeforePaste => clipboard.paste(control),
@@ -239,7 +247,15 @@ impl RemoteInput {
                                 pressed: true,
                                 ..
                             }
-                    )
+                    ) || self.studio.is_some()
+                        && matches!(
+                            event,
+                            Event::Key {
+                                key: Key::V,
+                                pressed: false,
+                                ..
+                            }
+                        )
                 })
             {
                 // The application clipboard owns both sync directions. The
@@ -260,6 +276,23 @@ impl RemoteInput {
             self.process_events((&events, state), shortcuts, screen, options, send, sync);
         }
         self.finish_studio(ctx, screen);
+    }
+
+    // The clipboard worker has queued the image before this callback.
+    // Reuse a still-held Command or synthesize a plain chord. Never type
+    // into another gesture that started while the clipboard was busy.
+    fn complete_image_paste(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
+        if !self.pressed.is_empty()
+            || self.buttons != 0
+            || self.studio.as_ref().is_none_or(|s| s.keys.composing)
+        {
+            return;
+        }
+        if self.mods.command_only() {
+            studio::send_chord(&[u32::from(b'v')], send);
+        } else if self.mods == MacModifiers::default() {
+            studio::send_chord(&[COMMAND, u32::from(b'v')], send);
+        }
     }
 
     // An ordinary keydown owns its key until release. egui has already
@@ -496,7 +529,8 @@ impl RemoteInput {
                     let identity = physical_key.unwrap_or(*key);
                     // egui emits no Paste at all when Windows has no text.
                     // An observed keyup still confirms this was a real chord,
-                    // even if Ctrl/Shift was released first. Never upload here.
+                    // even if Ctrl/Shift was released first. In Studio the
+                    // observed chord may intentionally paste a local image.
                     if !pressed
                         && matches!(key, Key::V | Key::Insert)
                         && !self.paste_pending_release
@@ -506,7 +540,10 @@ impl RemoteInput {
                     {
                         self.modifiers(send, mapped(local, false));
                         if let Some(symbol) = keysym(original, local.shift) {
-                            self.press(send, sync, false, None, symbol);
+                            let studio_paste = self.studio.is_some()
+                                && options.sync_clipboard
+                                && original == Key::V;
+                            self.press(send, sync, studio_paste, None, symbol);
                         }
                         self.modifiers(send, mapped(*modifiers, win));
                         continue;

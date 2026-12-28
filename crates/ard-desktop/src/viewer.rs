@@ -156,6 +156,14 @@ impl Viewer {
         }
     }
 
+    pub(crate) fn bind_exchange(&mut self, exchange: &crate::studio::exchange::Exchange) {
+        self.clipboard.bind_images(exchange.images());
+    }
+
+    pub(crate) fn editing_text(&self) -> bool {
+        self.text_entry
+    }
+
     pub fn stop(&mut self) {
         self.input.release(&self.control);
         self.player.take();

@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: MPL-2.0
+// Ported from vendor/viewer/ard. See vendor/viewer/LICENSE.
+
+//! A single in-flight file/clipboard operation per viewer. Windows image
+//! decoding, PNG generation, zlib preparation and file I/O never run in
+//! the egui event loop. Only the UI thread admits a prepared network write.
+use super::{
+    files::{self, Destination, Source},
+    sync::ImageSync,
+};
+use ard_core::{PreparedClipboardImage, SessionControl};
+use eframe::egui;
+use macdesk_studio::Images;
+use sha2::{Digest, Sha256};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use zeroize::Zeroizing;
+
+pub(super) fn focused(hwnd: isize) -> bool {
+    // SAFETY: read-only foreground check. Does not activate a window.
+    hwnd != 0 && unsafe { GetForegroundWindow() as isize == hwnd }
+}
+
+pub(super) enum Op {
+    Load(PathBuf),
+    ImagePath(PathBuf),
+    Save(Destination, Arc<Vec<u8>>),
+    LocalImage(u32),
+    Publish {
+        seq: u32,
+        bytes: Arc<Vec<u8>>,
+        manual: bool,
+        baseline: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Kind {
+    Load,
+    ImagePath,
+    Save,
+    LocalImage(u32),
+    Publish(bool),
+}
+
+pub(super) enum Done {
+    Loaded(Source),
+    Saved,
+    Prepared(PreparedClipboardImage, [u8; 32]),
+    Published(u32, [u8; 32]),
+    Ignored([u8; 32]),
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Failure {
+    Cancelled,
+    Busy,
+    Invalid(&'static str),
+    Fault(String),
+}
+
+type Result<T> = std::result::Result<T, Failure>;
+
+impl Failure {
+    fn image(status: u16) -> Self {
+        match status {
+            409 => Self::Cancelled,
+            503 => Self::Busy,
+            413 => Self::Invalid("图片太大，不能复制；可另存原图。"),
+            _ => Self::Invalid("Windows 图片剪贴板不可用"),
+        }
+    }
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Busy => "Windows 剪贴板暂不可用。",
+            Self::Cancelled => "剪贴板已更新或会话不再处于前台，已取消操作。",
+            Self::Invalid(s) => s,
+            Self::Fault(s) => s,
+        }
+    }
+}
+
+struct Permission {
+    live: Arc<AtomicBool>,
+    revision: Arc<AtomicU64>,
+    version: u64,
+    hwnd: isize,
+}
+impl Permission {
+    fn valid(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+            && self.revision.load(Ordering::Acquire) == self.version
+            && focused(self.hwnd)
+    }
+}
+
+pub(super) struct Worker {
+    pub kind: Kind,
+    result: Receiver<Result<Done>>,
+    live: Arc<AtomicBool>,
+    revision: Arc<AtomicU64>,
+    version: u64,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.live.store(false, Ordering::Release);
+    }
+}
+
+impl Worker {
+    pub fn start(
+        ctx: &egui::Context,
+        c: &SessionControl,
+        hwnd: isize,
+        sync: &ImageSync,
+        backend: &Arc<Mutex<Images>>,
+        op: Op,
+    ) -> Result<Self> {
+        let kind = match &op {
+            Op::Load(_) => Kind::Load,
+            Op::Save(..) => Kind::Save,
+            Op::ImagePath(_) => Kind::ImagePath,
+            Op::LocalImage(s) => Kind::LocalImage(*s),
+            Op::Publish { manual, .. } => Kind::Publish(*manual),
+        };
+        let (tx, result) = mpsc::sync_channel(1);
+        let live = Arc::new(AtomicBool::new(true));
+        let (revision, local, remote) = {
+            let f = sync.0.borrow();
+            (f.revision.clone(), f.local_hash, f.remote_hash)
+        };
+        let version = revision.load(Ordering::Acquire);
+        let gate = Permission {
+            live: live.clone(),
+            revision: revision.clone(),
+            version,
+            hwnd,
+        };
+        let board = Arc::clone(backend);
+        let ctx = ctx.clone();
+        let control = c.clone();
+        thread::Builder::new()
+            .name("hu-exchange".into())
+            .spawn(move || {
+                let allowed = || gate.valid() && control.accepts_input();
+                let perform = || -> Result<Done> {
+                    match op {
+                        Op::Save(dest, data) => {
+                            dest.save(&data, || gate.live.load(Ordering::Acquire))
+                                .map_err(|_| Failure::Invalid("保存失败，请重新选择位置。"))?;
+                            Ok(Done::Saved)
+                        }
+                        Op::Load(path) => files::read(&path, files::FILE_LIMIT)
+                            .map(Done::Loaded)
+                            .map_err(Failure::Invalid),
+                        Op::ImagePath(path) => {
+                            let data = files::read(&path, files::IMAGE_LIMIT)
+                                .map_err(Failure::Invalid)?
+                                .data;
+                            prepare(data)
+                        }
+                        Op::LocalImage(seq) => {
+                            if !allowed() {
+                                return Err(Failure::Cancelled);
+                            }
+                            // Selection, initial-sequence and echo checks live in the UI
+                            // broker. Explicit pastes may intentionally use the baseline.
+                            let data = board
+                                .lock()
+                                .map_err(|_| Failure::Busy)?
+                                .read(seq, true)
+                                .map_err(|e| Failure::image(e.as_u16()))?
+                                .ok_or(Failure::Cancelled)?;
+                            if !allowed() {
+                                return Err(Failure::Cancelled);
+                            }
+                            prepare(data)
+                        }
+                        Op::Publish {
+                            seq,
+                            bytes,
+                            manual,
+                            baseline,
+                        } => {
+                            let hash: [u8; 32] = Sha256::digest(&*bytes).into();
+                            if !manual && (baseline || local == Some(hash) || remote == Some(hash))
+                            {
+                                return Ok(Done::Ignored(hash));
+                            }
+                            if !allowed() {
+                                return Err(Failure::Cancelled);
+                            }
+                            let sequence = board
+                                .lock()
+                                .map_err(|_| Failure::Busy)?
+                                .write_if(&bytes, seq, allowed)
+                                .map_err(|e| Failure::image(e.as_u16()))?;
+                            Ok(Done::Published(sequence, hash))
+                        }
+                    }
+                };
+                let outcome = perform();
+                let _ = tx.send(outcome);
+                ctx.request_repaint();
+            })
+            .map_err(|_| Failure::Invalid("无法启动文件传输任务。"))?;
+        Ok(Self {
+            kind,
+            result,
+            live,
+            revision,
+            version,
+        })
+    }
+
+    pub fn poll(&self) -> Option<Result<Done>> {
+        match self.result.try_recv() {
+            Ok(outcome) => {
+                let stale = matches!(self.kind, Kind::LocalImage(_) | Kind::Publish(_))
+                    && self.revision.load(Ordering::Acquire) != self.version;
+                Some(if stale && !matches!(outcome, Ok(Done::Published(..))) {
+                    Err(Failure::Cancelled)
+                } else {
+                    outcome
+                })
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(Failure::Invalid("操作失败。"))),
+        }
+    }
+}
+
+fn prepare(data: Vec<u8>) -> Result<Done> {
+    let bytes = Zeroizing::new(data);
+    let payload =
+        PreparedClipboardImage::prepare(&bytes).map_err(|e| Failure::Fault(e.to_string()))?;
+    Ok(Done::Prepared(payload, Sha256::digest(&*bytes).into()))
+}

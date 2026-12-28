@@ -2,6 +2,7 @@
 //! owning saved credentials and cancel/ack handling, exactly as in the launcher.
 mod config;
 mod controls;
+pub(crate) mod exchange;
 pub(crate) mod media;
 #[cfg(feature = "qa")]
 mod qa;
@@ -43,6 +44,7 @@ struct Studio {
     qa: Option<qa::Probe>,
     config: Config,
     controls: controls::Controls,
+    exchange: Option<exchange::Exchange>,
     hwnd: isize,
     icon: egui::TextureHandle,
     task: Option<Task>,
@@ -214,6 +216,7 @@ impl Studio {
             qa,
             config,
             controls: controls::Controls::default(),
+            exchange: None,
             hwnd,
             icon: ctx.load_texture(
                 "Hu Studio",
@@ -321,6 +324,7 @@ impl Studio {
 
     fn detach(&mut self) {
         self.controls = controls::Controls::default();
+        self.exchange = None;
         self.minimized = false;
         self.awake.take();
         self.awake_status = None;
@@ -387,6 +391,11 @@ impl Studio {
                     player.playback.refresh();
                 }
             }
+            Event::Studio(other) => {
+                if let Some(exchange) = &mut self.exchange {
+                    exchange.event(ctx, &viewer.control, other);
+                }
+            }
             event => viewer.event(ctx, event),
         }
     }
@@ -432,6 +441,11 @@ impl Studio {
                         self.hwnd,
                     );
                     viewer.studio = true;
+                    if !viewer.profile.read_only {
+                        let exchange = exchange::Exchange::new(self.hwnd);
+                        viewer.bind_exchange(&exchange);
+                        self.exchange = Some(exchange);
+                    }
                     self.controls.start(
                         self.config.login,
                         viewer.profile.read_only,

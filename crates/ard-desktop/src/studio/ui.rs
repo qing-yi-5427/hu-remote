@@ -260,11 +260,20 @@ impl Studio {
             *action = Some(Action::Mini);
         }
         if !v.profile.read_only {
+            if let Some(exchange) = &mut self.exchange {
+                exchange.send_button(ui, &v.control, &v.profile);
+            }
             v.keys_menu(ui, action, if wide { t("按键") } else { "" });
             v.clipboard_menu(ui, &ctx, if wide { t("剪贴板") } else { "" });
         }
         theme::command_menu(ui, Glyph::More, t("工具"), |ui| {
             ui.set_min_width(232.);
+            if !v.profile.read_only
+                && let Some(exchange) = &mut self.exchange
+            {
+                exchange.menu(ui, &v.control, &v.profile);
+                ui.separator();
+            }
             self.controls.menu(ui, v);
             ui.separator();
             if ui.button(t("适应窗口 / 原始像素")).clicked() {
@@ -523,6 +532,15 @@ impl Studio {
             overlays.push(r);
         }
 
+        let mut exchanging = false;
+        if let (Some(exchange), Some(v)) = (&mut self.exchange, &self.viewer) {
+            let blocked = self.licenses.is_some()
+                || self.controls.blocking()
+                || v.editing_text()
+                || egui::Popup::is_any_open(ctx);
+            exchange.tick(ctx, &v.control, &v.profile, blocked);
+            exchanging = exchange.blocking();
+        }
         if let Some(page) = &mut self.licenses {
             if let Some(v) = &mut self.viewer {
                 v.prepare_dialog();
@@ -534,11 +552,15 @@ impl Studio {
                 self.licenses = None;
             }
         } else if let Some(viewer) = &mut self.viewer {
-            let blocked = self.controls.blocking()
+            let blocked = exchanging
+                || self.controls.blocking()
                 || overlays
                     .iter()
                     .any(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))));
             let pressed = viewer.ui(ctx, self.mode, blocked);
+            if let Some(exchange) = &mut self.exchange {
+                exchange.panel(ctx, &viewer.control);
+            }
             self.input_dialogs(ctx);
             let viewer = self.viewer.as_mut().unwrap();
             if let Some(p) = &viewer.player {
