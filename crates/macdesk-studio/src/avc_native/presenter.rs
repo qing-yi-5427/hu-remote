@@ -4,7 +4,7 @@
 use super::*;
 use crate::native_video::{Position, VideoSurface};
 use ard_core::hp_media::{AvcGeometry, StreamConfig};
-use windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D;
+use windows::Win32::Graphics::Direct3D::{D3D_SHADER_MACRO, D3D_SRV_DIMENSION_TEXTURE2D};
 
 pub(crate) struct I420<'a> {
     pub width: u16,
@@ -16,7 +16,7 @@ pub(crate) struct I420<'a> {
 pub(crate) struct NativePresenter {
     target: Presenter,
     conversion: Option<Pack>,
-    uv: Vec<u8>,
+    planar: bool,
     perf: PerfTrace,
     _peer: PresentationLifetime,
     _surface: VideoSurface,
@@ -51,7 +51,7 @@ impl NativePresenter {
         Ok(Self {
             target,
             conversion: None,
-            uv: Vec::new(),
+            planar: false,
             perf: PerfTrace::new(true),
             _peer: lifetime,
             _surface: surface.clone(),
@@ -100,7 +100,54 @@ impl NativePresenter {
         self.perf.decode_batch(count);
     }
 
+    /// Install the same color conversion and chroma filter, compiled for
+    /// side-by-side planar chroma instead of an interleaved NV12 row. This
+    /// avoids a full CPU copy of both chroma planes on the fallback path.
+    fn enable_planar(&mut self) -> Report<()> {
+        if self.planar {
+            return Ok(());
+        }
+        let macros = [
+            D3D_SHADER_MACRO {
+                Name: s!("HU_PLANAR_420"),
+                Definition: s!("1"),
+            },
+            D3D_SHADER_MACRO::default(),
+        ];
+        // SAFETY: Macro list is null-terminated, shader source is checked
+        // in and immutable. The context retains the selected pixel shader.
+        unsafe {
+            let mut compiled = None;
+            D3DCompile(
+                SHADER.as_ptr().cast(),
+                SHADER.len(),
+                None,
+                Some(macros.as_ptr()),
+                None,
+                s!("color"),
+                s!("ps_5_0"),
+                0,
+                0,
+                &mut compiled,
+                None,
+            )
+            .map_err(|_| "AVC planar shader compilation")?;
+            let shader = compiled.ok_or("missing AVC planar shader")?;
+            let context = &self.target.context;
+            let device = context.GetDevice().map_err(|_| "AVC planar D3D device")?;
+            let mut pixel = None;
+            device
+                .CreatePixelShader(blob_bytes(&shader), None, Some(&mut pixel))
+                .map_err(|_| "AVC planar shader")?;
+            let pixel = pixel.ok_or("missing AVC planar pixel shader")?;
+            context.PSSetShader(&pixel, None);
+        }
+        self.planar = true;
+        Ok(())
+    }
+
     pub(crate) fn stage_cpu(&mut self, token: i64, image: I420<'_>, color: [u8; 4]) -> Report<()> {
+        self.enable_planar()?;
         let t = &mut self.target;
         let frame = t.reserve_layer(token, image.width, image.height, color)?;
         let width = usize::from(t.width).next_multiple_of(2);
@@ -124,26 +171,33 @@ impl NativePresenter {
                 return Err("invalid OpenH264 strides");
             }
         }
-        self.uv.resize(width * height / 2, 0);
-        for (row, dst) in self.uv.chunks_exact_mut(width).enumerate() {
-            let a = &u[row * image.strides[1]..][..width / 2];
-            let b = &v[row * image.strides[2]..][..width / 2];
-            for ((pair, a), b) in dst.as_chunks_mut::<2>().0.iter_mut().zip(a).zip(b) {
-                *pair = [*a, *b];
-            }
-        }
         // SAFETY: Row and plane extents were checked above. UpdateSubresource
         // completes the input copy before returning to the OpenH264 caller.
         unsafe {
-            for (data, pitch, top, bottom) in [
-                (y, image.strides[0], 0, height),
-                (self.uv.as_slice(), width, height, height + height / 2),
+            for (data, pitch, left, top, right, bottom) in [
+                (y, image.strides[0], 0, 0, width, height),
+                (
+                    u,
+                    image.strides[1],
+                    0,
+                    height,
+                    width / 2,
+                    height + height / 2,
+                ),
+                (
+                    v,
+                    image.strides[2],
+                    width / 2,
+                    height,
+                    width,
+                    height + height / 2,
+                ),
             ] {
                 let area = D3D11_BOX {
-                    left: 0,
+                    left: left as u32,
                     top: top as u32,
                     front: 0,
-                    right: width as u32,
+                    right: right as u32,
                     bottom: bottom as u32,
                     back: 1,
                 };
@@ -395,70 +449,5 @@ impl Pack {
 }
 
 #[cfg(test)]
-impl NativePresenter {
-    /// Explicit QA readback of one staged layer. Production presentation
-    /// keeps the complete frame on the GPU, reading only optional cursor luma.
-    pub(crate) fn staged_pixels(&self, token: i64) -> Vec<u8> {
-        let t = &self.target;
-        let image = t.staged[&token];
-        let width = usize::from(t.width).next_multiple_of(2);
-        let rows = image.rows * 3 / 2;
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width as u32,
-            Height: rows as u32,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_R8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            ..Default::default()
-        };
-        // SAFETY: Test-owned staging texture. The mapped slice is copied and
-        // released on the immediate context before either resource drops.
-        unsafe {
-            let device = t.context.GetDevice().unwrap();
-            let mut texture = None;
-            device
-                .CreateTexture2D(&desc, None, Some(&mut texture))
-                .unwrap();
-            let staging = texture.unwrap();
-            let source = D3D11_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: width as u32,
-                bottom: rows as u32,
-                back: 1,
-            };
-            t.context.CopySubresourceRegion(
-                &staging,
-                0,
-                0,
-                0,
-                0,
-                &t.atlas.texture,
-                image.layer as u32,
-                Some(&source),
-            );
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            t.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .unwrap();
-            let pitch = mapped.RowPitch as usize;
-            assert!(pitch >= width && !mapped.pData.is_null());
-            let mut out = Vec::with_capacity(width * rows);
-            for row in 0..rows {
-                out.extend_from_slice(slice::from_raw_parts(
-                    mapped.pData.cast::<u8>().add(row * pitch),
-                    width,
-                ));
-            }
-            t.context.Unmap(&staging, 0);
-            out
-        }
-    }
-}
+#[path = "readback.rs"]
+mod readback;

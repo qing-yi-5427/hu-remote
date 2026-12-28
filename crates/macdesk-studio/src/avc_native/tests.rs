@@ -214,6 +214,10 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
                 && let TestDecoder::Direct(decoder) = &d
             {
                 verify_pixels(&decoder.flow.target.staged_pixels(layer.token), expected);
+                decoder
+                    .flow
+                    .target
+                    .check_planar_color(layer.token, expected);
             }
             queue
                 .decoded(don, actual_width, actual_rows, layer, Instant::now())

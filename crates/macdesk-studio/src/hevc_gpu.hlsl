@@ -30,8 +30,14 @@ float3 toLinear(float3 v) {
 float2 readChroma(int2 pos, int height, int layer) {
     // Clamp at each stripe's own edge, before looking up either channel.
     pos = clamp(pos, int2(0, 0), int2(int(nv12Width) / 2 - 1, height / 2 - 1));
+#ifdef HU_PLANAR_420
+    // OpenH264 uploads the unmodified Cb and Cr rows side by side.
+    int4 p = int4(pos.x, height + pos.y, layer, 0);
+    return float2(atlas.Load(p), atlas.Load(p + int4(int(nv12Width) / 2, 0, 0, 0)));
+#else
     int4 p = int4(pos.x * 2, height + pos.y, layer, 0);
     return float2(atlas.Load(p), atlas.Load(p + int4(1, 0, 0, 0)));
+#endif
 }
 
 // Catmull-Rom at the two quarter-pixel phases of 2x upsampling. Limit
