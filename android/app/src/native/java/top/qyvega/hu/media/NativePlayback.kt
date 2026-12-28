@@ -1,0 +1,332 @@
+package top.qyvega.hu.media
+
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.widget.FrameLayout
+import org.json.JSONObject
+import top.qyvega.hu.MainActivity
+import top.qyvega.hu.SessionNative
+import top.qyvega.hu.input.DesktopBounds
+import java.io.Closeable
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.roundToInt
+
+/**
+ * Rust owns order, recovery and access to encoded packets. Each Generation
+ * owns the platform surfaces and codec callbacks. Only setup, movement,
+ * visibility and diagnostics touch the Activity thread.
+ */
+internal class NativePlayback(
+    private val activity: MainActivity,
+    private val parent: FrameLayout,
+    private val handle: Long,
+    private val epoch: Int,
+    private val onShown: (Int, Int, Boolean) -> Unit,
+    private val onHidden: () -> Unit,
+    private val interrupted: () -> Unit,
+) : Closeable {
+    private val ui = Handler(Looper.getMainLooper())
+    @Volatile private var active: Generation? = null
+    private var previous: Generation? = null
+    @Volatile private var closed = false
+    private var muted = false
+    private var bounds: DesktopBounds? = null
+    private var serial = 0
+    private var videoChanges = 0
+    private var audioChanges = 0
+    private var audioErrors = 0
+    private var stage = 0
+    private var decoderErrors = 0
+
+    private inner class Generation(
+        val id: Long,
+        val width: Int,
+        val height: Int,
+        val stripes: Int,
+        val flags: Int,
+    ) : VideoFeed {
+        @Volatile var layer: VideoLayer? = null
+        @Volatile var audio: AacPlayback? = null
+        private val placement = AtomicBoolean()
+        private val received = AtomicInteger()
+        private val ready = AtomicInteger()
+        private val sent = AtomicInteger()
+        private val accepted = AtomicInteger()
+        private val deliveries = AtomicInteger()
+        private val started = SystemClock.elapsedRealtime()
+        private var sample = 0L
+        private var reported = 0L
+        private var viewVisible = false
+        private var hidden = false
+        private var disposed = false
+        private var lastSerial = 0
+        private val stats = JSONObject().put("width", width).put("height", height).put("stripes", stripes)
+            .put("codec", if (flags and 16 == 0) "h264" else "hevc")
+            .put("encrypted", true).put("nativeSrtp", true).put("hpGeneration", id)
+            .put("sinkGeneration", id).put("audioGeneration", id).put("reofferGeneration", id - 1)
+            .put("sampleVisible", false).put("stage","waiting").put("audio",false)
+
+        private inline fun main(crossinline action: () -> Unit) {
+            ui.post { if (!closed && active === this && !disposed) action() }
+        }
+
+        val keepImage get() = viewVisible && !hidden
+
+        fun start() {
+            require(width in 16..7680 && height in 16..4320 && width * height <= 8_388_608)
+            require(stripes == 1 || stripes == 4)
+            val mode = if (activity.window.isWideColorGamut) flags or 1 else flags
+            audio = AacPlayback(activity, ::fetch, ::audioStatus) { main { interrupted() } }
+                .also { it.mute(true) }
+            layer = VideoLayer(parent,width,height,stripes,mode,previous?.layer,::status,this)
+        }
+
+        private fun fetch(token: Int, buffer: ByteBuffer?): Int =
+            SessionNative.fill(handle, epoch, id, token, buffer)
+        override fun fill(token: Int, input: ByteBuffer) = fetch(token, input)
+
+        private fun reply(kind: Int, token: Int = 0, a: Int = 0, b: Int = 0) {
+            if (!closed && active === this) SessionNative.feedback(handle,epoch,id,kind,token,a,b)
+        }
+
+        override fun decoded(token: Int, width: Int, height: Int) {
+            ready.incrementAndGet()
+            reply(2,token,width,height)
+        }
+
+        override fun committed(serial: Int) {
+            accepted.incrementAndGet()
+            reply(3,serial)
+        }
+
+        override fun retired(token: Int) { reply(13,token) }
+
+        private fun status(message: String) {
+            // Startup and telemetry from the existing shared Android layer.
+            // Frame-rate acknowledgements above never parse a message.
+            val parts = message.split(' ')
+            fun n(index: Int) = parts.getOrNull(index)?.toIntOrNull() ?: 0
+            when (n(0)) {
+                1 -> {
+                    main {
+                        stats.put("hardware", n(1) == 1).put("lowLatency", n(2) == 1)
+                            .put("decoder","MediaCodec").put("rendererConfirmed", true)
+                            .put("renderer", when {
+                                n(3) == 1 -> "OpenGL ES · TextureView"
+                                n(5) == 1 -> "SurfaceView"
+                                else -> "TextureView"
+                            })
+                    }
+                    reply(1)
+                }
+                4 -> if (n(1) == lastSerial) reply(4,n(1),n(2))
+                5 -> {
+                    main { decoderErrors++ }
+                    reply(5,n(1))
+                }
+                6 -> main {
+                    stats.put("updates",n(1)).put("surfaceP95Ms",n(2)/1000.0)
+                        .put("surfaceHz",n(3)/10.0)
+                    if (parts.size >= 6) stats.put("surfaceLong",n(4)).put("surfaceIntervals",n(5))
+                }
+            }
+        }
+
+        private fun audioStatus(message: String) = main {
+            val parts = message.split(' ')
+            fun n(index: Int) = parts.getOrNull(index)?.toLongOrNull() ?: 0L
+            when (n(0)) {
+                5L -> {
+                    audioErrors++
+                    stats.put("audio",false).put("audioRunning",false)
+                }
+                8L -> stats.put("audio",true).put("audioOutput","AudioTrack")
+                9L -> stats.put("audioQueueMs",n(1)).put("audioTargetMs",n(2))
+                    .put("audioUnderruns",n(3)).put("audioDroppedSamples",n(4))
+                    .put("audioRunning",n(5)==1L).put("audioWorkerMs",n(6))
+                    .put("audioCorrecting",n(7)==1L).put("audioStartupTrimMs",(n(8)+24)/48)
+                    .put("audioClockAdjustedMs",(n(9)+24)/48)
+            }
+        }
+
+        private fun network(fps: Int, backlog: Int, values: IntArray) {
+            val at = SystemClock.elapsedRealtime()
+            main {
+                sample++
+                reported = at
+                stats.put("fps",fps / 1000.0).put("backlog",backlog)
+                    .put("packets",values[0]).put("videoPackets",values[0]).put("lost",values[1])
+                    .put("mediaRejected",values[2]).put("rejected",values[2]).put("drops",values[3])
+                    .put("dropped",values[3]).put("submitToCommitP95Ms",values[4]/1000.0)
+                    .put("packetToCommitP50Ms",values[5]/1000.0)
+                    .put("packetToCommitP95Ms",values[6]/1000.0)
+                    .put("packetToCommitP99Ms",values[7]/1000.0)
+                    .put("referenceOnly",values[10]).put("supersededOutputs",values[12])
+                    .put("audioPackets",values[14]).put("receiveRetries",values[15])
+                    .put("relayErrors",values[16]).put("feedback",values[17])
+                    .put("audioRejected",values[18]).put("videoRejected",values[19])
+                    .put("rejectedOtherPort",values[20]).put("pictures",values[21])
+                    .put("assemblyStalls",values[22])
+            }
+        }
+
+        fun snapshot(): JSONObject {
+            val now = SystemClock.elapsedRealtime()
+            val foreground = parent.isShown && parent.windowVisibility == android.view.View.VISIBLE
+            val outgoing = sent.get()
+            val commits = accepted.get()
+            val inputs = received.get()
+            val decoded = ready.get()
+            val playback = audio
+            val running = stage == 3 && viewVisible && !hidden && !disposed
+            val record = JSONObject(stats.toString())
+                .put("at",now).put("streaming",running).put("sampleVisible",running && foreground)
+                .put("virtual",viewVisible && !hidden).put("reoffering",stage == 1 || stage == 2).put("commits",commits)
+                .put("submitted",inputs).put("decoded",decoded).put("batches",deliveries.get())
+                .put("pendingCommits",maxOf(0,outgoing-commits))
+                .put("processingQueueSize",maxOf(0,inputs-decoded-stats.optInt("referenceOnly")))
+                .put("videoChanges",videoChanges).put("audioChanges",audioChanges)
+                .put("audioFrames",playback?.decoded).put("audioConcealed",playback?.silenceFrames)
+                .put("audioHardware",playback?.hardware).put("audioErrors",audioErrors)
+                .put("decoderErrors",decoderErrors).put("generationAgeMs",now-started)
+            if (reported > 0) record.put("relaySample",sample).put("relayRequestedAt",reported)
+                .put("relayAgeMs",now-reported)
+            return record
+        }
+
+        fun command(kind: Int, first: Int, second: Int, third: Int, words: IntArray?) {
+            when (kind) {
+                2 -> {
+                    deliveries.incrementAndGet()
+                    received.incrementAndGet()
+                    layer?.decode(first,second != 0,third)
+                }
+                3 -> {
+                    deliveries.incrementAndGet()
+                    audio?.submit(first,second,third) ?: fetch(first,null)
+                }
+                4 -> {
+                    if (!placement.getAndSet(true)) main {
+                        hidden = false
+                        place()
+                    }
+                    sent.incrementAndGet()
+                    layer?.present(checkNotNull(words))
+                }
+                5 -> checkNotNull(words).forEach { layer?.discard(it) }
+                6 -> layer?.omit(checkNotNull(words))
+                7 -> network(first,third,checkNotNull(words))
+                8 -> main {
+                    if (hidden || viewVisible) return@main
+                    viewVisible = true
+                    previous?.close()
+                    previous = null
+                    stats.put("stage","measuring")
+                    audio?.mute(muted)
+                    onShown(first,second,third != 0)
+                }
+                9 -> main { hide() }
+                10 -> main { hold() }
+            }
+        }
+
+        fun place() {
+            if (hidden || disposed || !placement.get()) return
+            val vw = parent.width
+            val vh = parent.height
+            if (vw <= 0 || vh <= 0) return
+            val r = bounds?.takeIf { viewVisible && it.viewWidth == vw && it.viewHeight == vh }
+            val scale = minOf(vw.toFloat() / width, vh.toFloat() / height)
+            val w = r?.width ?: width * scale
+            val h = r?.height ?: height * scale
+            val x = r?.left ?: (vw - w) / 2f
+            val y = r?.top ?: (vh - h) / 2f
+            lastSerial = ++serial
+            layer?.place(lastSerial,intArrayOf(x.roundToInt(), y.roundToInt(),
+                maxOf(1,(x+w).roundToInt()-x.roundToInt()), maxOf(1,(y+h).roundToInt()-y.roundToInt()),
+                0,0,vw,vh))
+        }
+
+        fun syncAudio() { audio?.mute(muted || !viewVisible || hidden) }
+
+        private fun hide() {
+            hidden = true
+            placement.set(false)
+            viewVisible = false
+            lastSerial = ++serial
+            layer?.place(lastSerial, null)
+            syncAudio()
+            onHidden()
+        }
+
+        fun hold() {
+            if (disposed) return
+            disposed = true
+            audio?.close()
+            audio = null
+            layer?.hold()
+        }
+
+        fun close() {
+            hold()
+            layer?.close()
+            layer = null
+        }
+    }
+
+    fun command(generation: Long, kind: Int, first: Int, second: Int, third: Int, words: IntArray?) {
+        if (closed) return
+        if (kind == 1) {
+            val meta = checkNotNull(words)
+            ui.post {
+                if (closed || (active?.id ?: -1) >= generation) return@post
+                val old = active
+                previous?.close()
+                // A failed warm-up can leave a hidden SurfaceView. It has
+                // no visible desktop to preserve during the next handoff.
+                previous = old?.takeIf { it.keepImage }
+                if (old != null) {
+                    videoChanges++
+                    audioChanges++
+                    if (old === previous) old.hold() else old.close()
+                }
+                val next = Generation(generation, first, second, third, meta[0])
+                active = next
+                try {
+                    next.start()
+                } catch (_: Exception) {
+                    next.close()
+                    SessionNative.feedback(handle,epoch,generation,5,1,0,0)
+                }
+            }
+            return
+        }
+        active?.takeIf { it.id == generation }?.command(kind,first,second,third,words)
+    }
+
+    fun state(value: Int) { stage = value }
+
+    fun mute(value: Boolean) {
+        muted = value
+        active?.syncAudio()
+    }
+
+    fun place(value: DesktopBounds) {
+        bounds = value
+        active?.place()
+    }
+
+    fun stats(): JSONObject = active?.snapshot() ?: JSONObject().put("stage","opening")
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        active?.close()
+        active = null
+        previous?.close()
+        previous = null
+    }
+}

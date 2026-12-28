@@ -24,6 +24,7 @@ internal class VideoLayer(
     flags: Int,
     previousLayer: VideoLayer?,
     private val reply: (String) -> Unit,
+    feed: VideoFeed? = null,
 ) : TextureView.SurfaceTextureListener, SurfaceHolder.Callback, Closeable {
     private val frame = FrameLayout(parent.context)
     // Android 14 introduced attachment-based SurfaceView lifetime. Direct
@@ -40,8 +41,8 @@ internal class VideoLayer(
     // A fully transparent view may not acquire a SurfaceTexture. Keep an
     // opaque cover until the encrypted virtual-display gate approves reveal.
     private val cover = View(parent.context)
-    private val decoder = AvcDecoder(width, height, stripes, flags, reply,
-        if (direct) ::rendered else null, replacing != null)
+    private val decoder = VideoDecoder(width, height, stripes, flags, reply,
+        if (direct) ::rendered else null, replacing != null, feed)
     private val measure = flags and 4 != 0
     private var updates = 0
     private var refreshHz = 0f
@@ -150,7 +151,8 @@ internal class VideoLayer(
         }
     }
 
-    fun decode(token: Int, key: Boolean, data: ByteArray) = decoder.decode(token, key, data)
+    fun decode(token: Int, key: Boolean, data: ByteArray) = decoder.decode(token, key, data.size - 16, data)
+    fun decode(token: Int, key: Boolean, size: Int) = decoder.decode(token, key, size)
     fun present(words: IntArray) = decoder.present(words)
     fun discard(token: Int) = decoder.discard(token)
     fun omit(tokens: IntArray) = decoder.omit(tokens)
@@ -212,7 +214,7 @@ internal class VideoLayer(
         if (!presented && replacing != null && frame.isHardwareAccelerated) {
             // A codec callback does not commit the removal of the cover or
             // the change of layer order. Keep the old layer until both have
-            // reached the window, before JS is allowed to dispose of it.
+            // reached the window, before the controller disposes of it.
             frame.viewTreeObserver.registerFrameCommitCallback { confirmVisible(handoff) }
             frame.invalidate()
         } else confirmVisible(handoff)

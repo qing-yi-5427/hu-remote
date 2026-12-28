@@ -16,7 +16,9 @@ from xml.etree import ElementTree
 
 
 HERE = Path(__file__).resolve().parent
-RUNNER = "top.qyvega.hu.debug.test/androidx.test.runner.AndroidJUnitRunner"
+DEBUG_PACKAGE = "top.qyvega.hu.debug"
+NATIVE_PACKAGE = "top.qyvega.hu.nativeqa.debug"
+RUNNER = DEBUG_PACKAGE + ".test/androidx.test.runner.AndroidJUnitRunner"
 SWITCHES = ("huMacFixture", "huSyntheticClipboard", "huSshFixture", "huUi", "huMedia",
             "huHpFixture", "huWindow", "huDiscoveryUi", "huPip")
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -48,6 +50,7 @@ MEDIA = POINT + GAP_DELTAS + [key + "Delta" for key in RELAY] + list(MINIMUM) + 
     submittedDelta referenceOnlyDelta catchUpsDelta supersededOutputsDelta
     audioFramesHz audioUnderruns audioConcealed audioQueueMs audioWorkerMs audioDroppedSamples
     peakPollRoundTripMs audioStartupTrimMs audioClockAdjustedMs width height stripes dropped surfaceP95Ms inputP95Ms
+    packetToCommitP50Ms packetToCommitP95Ms packetToCommitP99Ms decoderErrors
     submitToCommitP95Ms peakBatchPackets relayAudioPackets relayVideoPackets rendererSwitches
     invalidWindows maxRejected maxRelayErrors maxAudioErrors finalRelaySample finalRelayAfterMs""".split()
 TUNNEL_VIDEO = "packets packetsPerSecond durationMs gapsGe25ms gapsGt50ms peakGapUs".split()
@@ -116,6 +119,7 @@ def fixture_counts(source):
 def android_counts(source, point=False):
     flags = ("streaming", "reoffering", "deltaValid") if point else (
         "streaming", "reoffering", "encrypted", "virtual", "nativeSrtp", "audioRunning", "audioCorrecting",
+        "hardware", "audioHardware", "lowLatency",
         "sampleValid", "released")
     result = counters(source, POINT if point else MEDIA, flags + ("rendererConfirmed", "sampleVisible"))
     if source.get("rendererConfirmed") is True and source.get("renderer") in RENDERERS:
@@ -336,7 +340,9 @@ def window_failures(sample, limits, prefix):
 
 class MediaLog:
     """Pair by fixture connection order and instrumentation cycle, never by a nearest timestamp."""
-    def __init__(self, path=None, pause_ms=0, require_reoffer=False, limits=None, windows=1, fresh_cycles=0):
+    def __init__(self, path=None, pause_ms=0, require_reoffer=False, limits=None, windows=1, fresh_cycles=0,
+                 size=None, stripes=None):
+        self.size, self.stripes = size, stripes
         self.path, self.pause_ms, self.require_reoffer = path, pause_ms, require_reoffer
         self.limits = limits
         self.windows, self.fresh_cycles = windows, fresh_cycles
@@ -454,6 +460,10 @@ def fixture(stack, name, media=None):
         python = sys._base_executable
         env["PYTHONPATH"] = os.pathsep.join(sys.path)
     args = [python, "-B", str(HERE / f"{name}_fixture.py"), "--ephemeral"]
+    if media and media.size:
+        args.extend(("--size", media.size))
+    if media and media.stripes:
+        args.extend(("--stripes", str(media.stripes)))
     if media and media.pause_ms:
         args.extend(("--pause-ms", str(media.pause_ms)))
     if media and media.windows > 1:
@@ -484,7 +494,15 @@ def fixture(stack, name, media=None):
 
 
 class Tablet:
-    def __init__(self, serial):
+    package = DEBUG_PACKAGE
+    runner = RUNNER
+    native = False
+
+    def __init__(self, serial, native=False):
+        self.native = native
+        if native:
+            self.package = NATIVE_PACKAGE
+            self.runner = self.package + ".test/androidx.test.runner.AndroidJUnitRunner"
         if not re.fullmatch(r"emulator-\d{4,5}", serial):
             raise ValueError("Specify a disposable Android emulator, e.g. emulator-5574")
         self.adb = ["adb", "-s", serial]
@@ -493,7 +511,7 @@ class Tablet:
         if (self.run("shell", "cmd", "connectivity", "airplane-mode") != "enabled" or
                 self.run("shell", "settings", "get", "global", "wifi_on") not in ("0", "3")):
             raise RuntimeError("Use airplane mode with Wi-Fi off on the disposable emulator")
-        if RUNNER not in self.run("shell", "pm", "list", "instrumentation"):
+        if self.runner not in self.run("shell", "pm", "list", "instrumentation"):
             raise RuntimeError("Install Hu Debug and its matching AndroidTest APK first")
 
     def run(self, *args, timeout=12):
@@ -532,7 +550,7 @@ class Tablet:
         # Android's one-time navigation hint takes focus from the test app.
         # Never confirm a permission, keyguard prompt or an app-owned dialog.
         windows = self.run("shell", "dumpsys window | grep -E 'mCurrentFocus=|mFocusedApp='")
-        if "ImmersiveModeConfirmation" not in windows or "top.qyvega.hu.debug/" not in windows:
+        if "ImmersiveModeConfirmation" not in windows or self.package + "/" not in windows:
             return False
         dump = self.run("exec-out", "uiautomator", "dump", "/dev/tty")
         xml = re.search(r"<hierarchy\b.*?</hierarchy>", dump, re.S)
@@ -551,7 +569,7 @@ class Tablet:
         return True
 
     def test(self, arguments, expected, timeout=240):
-        cmd = self.adb + ["shell", "am", "instrument", "-w", "-r", *arguments, RUNNER]
+        cmd = self.adb + ["shell", "am", "instrument", "-w", "-r", *arguments, self.runner]
         with tempfile.TemporaryFile() as output:
             proc = subprocess.Popen(cmd, stdout=output, stderr=subprocess.STDOUT, creationflags=HIDDEN)
             try:
@@ -567,7 +585,7 @@ class Tablet:
             finally:
                 if proc.poll() is None:
                     stop(proc)
-                    self.run("shell", "am", "force-stop", "top.qyvega.hu.debug")
+                    self.run("shell", "am", "force-stop", self.package)
             output.seek(0)
             result = output.read().decode("utf-8", "replace")
         codes = [int(c) for c in re.findall(r"INSTRUMENTATION_STATUS_CODE: (-?\d+)", result)]
@@ -587,6 +605,8 @@ class Tablet:
         # The marker is local to the app report and is never exported.
         run = time.monotonic_ns() % 2_147_483_646 + 1
         args = ["-e", "huHpRun", str(run)]
+        if log.size:
+            args.extend(("-e", "huHpSize", log.size))
         if full:
             args.extend(arg for flag in SWITCHES for arg in ("-e", flag, "true"))
         else:
@@ -599,7 +619,7 @@ class Tablet:
                 from .hp_surface import SurfaceSampler
             else:
                 from hp_surface import SurfaceSampler
-            monitor = SurfaceSampler(lambda command: self.run("shell", command, timeout=2))
+            monitor = SurfaceSampler(lambda command: self.run("shell", command, timeout=2), native=self.native)
         failed = True
         surface = None
         udp_delta = None
@@ -610,7 +630,7 @@ class Tablet:
                     expected = 1
                     if full:
                         # RawSurfaceAndroidTest uses @SdkSuppress(minSdkVersion = 34).
-                        expected = 30 if int(self.run("shell", "getprop", "ro.build.version.sdk")) >= 34 else 26
+                        expected = 30 if self.native or int(self.run("shell", "getprop", "ro.build.version.sdk")) >= 34 else 26
                     self.test(args, expected, max(240, (32 + 7 * (log.windows - 1)) * cycles + 15))
                 finally:
                     if measure_udp:
@@ -620,10 +640,10 @@ class Tablet:
             failed = False
         finally:
             try:
-                raw = self.run("shell", "run-as", "top.qyvega.hu.debug", "cat",
+                raw = self.run("shell", "run-as", self.package, "cat",
                                "files/hp-loopback.json", "2>/dev/null || true")
                 if failed and cycles > 1 and not raw:
-                    partial = self.run("shell", "run-as", "top.qyvega.hu.debug", "cat",
+                    partial = self.run("shell", "run-as", self.package, "cat",
                                        "files/hp-loopback.json.part", "2>/dev/null || true")
                     raw = partial_report(partial, run, cycles)
                 samples = android_samples(raw, run, cycles, surface, log.windows, log.processes)
@@ -639,6 +659,10 @@ class Tablet:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native", action="store_true", help="Run the isolated Rust + Kotlin debug APK")
+    parser.add_argument("--media-size", choices=("1920x1080", "2728x1818", "3408x2272", "3840x2160"),
+                        help="Match the virtual resolution and the generated HP stream")
+    parser.add_argument("--media-stripes", type=int, choices=(1,4), help="Require one or four AVC stripes")
     parser.add_argument("--disposable-emulator", required=True,
                         help="Replaces test app preferences and the emulator's clipboard")
     group = parser.add_mutually_exclusive_group()
@@ -695,8 +719,9 @@ def main():
         parser.error("SurfaceFlinger requirements need --measure-surface")
     cycles = args.media_cycles or 3
     log = MediaLog(args.report, args.media_pause_ms, args.require_reoffer, limits,
-                   args.media_windows or 1, cycles if args.fresh_process else 0)
-    tablet = Tablet(args.disposable_emulator)
+                   args.media_windows or 1, cycles if args.fresh_process else 0,
+                   args.media_size, args.media_stripes)
+    tablet = Tablet(args.disposable_emulator, args.native)
     with ExitStack() as stack:
         services = [("hp", 15910)]
         if not args.media_only:
@@ -711,7 +736,7 @@ def main():
                 tablet.media(log, 1, full=True)
         if args.fresh_process:
             for _ in range(cycles):
-                tablet.run("shell", "am", "force-stop", "top.qyvega.hu.debug")
+                tablet.run("shell", "am", "force-stop", NATIVE_PACKAGE if args.native else DEBUG_PACKAGE)
                 tablet.media(log, 1, measure_surface=args.measure_surface, measure_udp=args.measure_udp)
         elif args.repeat_media or args.media_only:
             tablet.media(log, cycles, measure_surface=args.measure_surface, measure_udp=args.measure_udp)

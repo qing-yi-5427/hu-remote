@@ -61,6 +61,7 @@ android {
         if (nativeViewer) {
             main.assets.setSrcDirs(['src/native/assets', layout.buildDirectory.dir('generated/common')])
             main.jniLibs.srcDir layout.buildDirectory.dir('generated/nativeJni')
+            androidTest.assets.srcDir layout.buildDirectory.dir('generated/testMedia')
         } else {
             main.assets.srcDir layout.buildDirectory.dir('generated/viewer')
             main.jniLibs.srcDir layout.buildDirectory.dir('generated/relayJni')
@@ -100,6 +101,15 @@ android {
 def commonAssets = tasks.register('copyNativeStrings', Sync) {
     from('src/main/assets') { include 'strings.tsv' }
     into layout.buildDirectory.dir('generated/common')
+}
+if (nativeViewer) {
+    def testMedia = tasks.register('copyNativeTestMedia', Sync) {
+        from('build/generated/mediaFixtures') {
+            include 'media-full.bin', 'media-p3.bin', 'media-stripes.bin'
+        }
+        into layout.buildDirectory.dir('generated/testMedia')
+    }
+    tasks.matching { it.name == 'mergeDebugAndroidTestAssets' }.configureEach { dependsOn testMedia }
 }
 tasks.named('preBuild').configure { dependsOn(nativeViewer ? commonAssets : viewer) }
 tasks.register('noticeInputs') {

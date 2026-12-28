@@ -197,6 +197,9 @@ internal class Viewer(
                 "Cache-Control" to "no-store","X-Content-Type-Options" to "nosniff"),stream)
     }
 
+    // Browser visibility follows the View automatically.
+    fun visibility(@Suppress("UNUSED_PARAMETER") visible: Boolean) = Unit
+
     fun command(name: String, data: JSONObject) {
         if (!closed && !rendererGone) web.evaluateJavascript("window.huCommand?.("+JSONObject.quote(name)+","+data.toString()+")",null)
     }

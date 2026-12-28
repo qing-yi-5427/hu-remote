@@ -11,6 +11,7 @@ import org.json.JSONObject
 import top.qyvega.hu.input.InputTarget
 import top.qyvega.hu.input.RemoteInputView
 import top.qyvega.hu.media.DesktopSurface
+import top.qyvega.hu.media.NativePlayback
 import java.io.Closeable
 import java.util.concurrent.Semaphore
 
@@ -35,11 +36,24 @@ internal class Viewer(
     @Volatile private var closed = false
     @Volatile private var epoch = 0
     @Volatile private var surface: DesktopSurface? = null
+    @Volatile private var playback: NativePlayback? = null
+    private var requested = 0L
+    private var originalCursor = true
+    private var resizing = false
+    private var videoHidden = false
+    private val resize = Runnable {
+        if (!current || !s.ready || resizing || a.isInPictureInPictureMode ||
+            web.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true) return@Runnable
+        val next = displaySize()
+        if (next > 0L && next != requested && SessionNative.resize(handle, epoch,
+            (next ushr 24).toInt(), (next ushr 8).toInt() and 65535, next.toInt() and 255)) requested = next
+    }
     private var exchange: NativeExchange? = null
     private var displays = JSONArray()
     private var reduced = false
     private var readyAt = 0L
-    private var retry = 0
+    private val reconnect = ReconnectPolicy(profile.session != "share")
+    private var hpStartupTimeout = false
     private var lastUpdates = 0L
     private var sampled = 0L
     private var desktopWidth = 0
@@ -66,16 +80,40 @@ internal class Viewer(
         web.pipe.target = this
         geometry.present = {
             surface?.place(it)
+            playback?.place(it)
             cursorMoved()
         }
         web.addOnLayoutChangeListener { _, l,t,r,b, ol,ot,or,ob ->
-            if (r-l != or-ol || b-t != ob-ot) web.pipe.resized()
+            if (r-l != or-ol || b-t != ob-ot) {
+                web.pipe.resized()
+                scheduleResize()
+            }
             geometry.viewport(r-l,b-t,a.resources.displayMetrics.density)
         }
         parent.addView(display,MATCH,MATCH)
         parent.addView(web,MATCH,MATCH)
         web.post { if (current) begin() }
     }
+
+    private fun displaySize(): Long {
+        val screen = a.windowManager.maximumWindowMetrics.bounds
+        return runCatching { SessionNative.displaySize(profile.resolution, web.width, web.height,
+            a.resources.displayMetrics.density.toDouble(), screen.width(), screen.height()) }.getOrDefault(0)
+    }
+
+    private fun scheduleResize() {
+        if (profile.session != "share" && profile.resolution.startsWith("window")) {
+            ui.removeCallbacks(resize)
+            ui.postDelayed(resize, 280)
+        }
+    }
+
+    fun visibility(visible: Boolean) {
+        if (playback != null) SessionNative.videoVisible(handle, epoch, visible)
+        if (visible) scheduleResize()
+    }
+
+    fun mediaSnapshot() = playback?.stats() ?: JSONObject().put("stage","connecting")
 
     private fun begin() {
         if (!current) return
@@ -84,16 +122,33 @@ internal class Viewer(
             return
         }
         val attempt = ++epoch
+        hpStartupTimeout = false
         val options = JSONObject().put("user", profile.user).put("auth", profile.auth)
-            .put("mode", profile.session).put("reduced", profile.reduced || profile.ssh)
+            .put("mode", profile.session).put("codec", profile.codec).put("reduced", profile.reduced || profile.ssh)
             .put("readOnly", profile.observe).put("observing", s.observing)
         if (profile.session != "share") {
-            val screen = a.windowManager.maximumWindowMetrics.bounds
-            val size = runCatching { SessionNative.displaySize(profile.resolution, web.width, web.height,
-                a.resources.displayMetrics.density.toDouble(), screen.width(), screen.height()) }.getOrDefault(0)
+            val size = displaySize()
+            requested = size
             if (size <= 0L) return state("disconnected")
             options.put("virtualSize", JSONArray().put((size ushr 24).toInt())
                 .put((size ushr 8).toInt() and 65535).put(size.toInt() and 255))
+        }
+        if (profile.session == "highperf") {
+            videoHidden = true
+            playback = NativePlayback(a, display, handle, attempt, { w, h, local ->
+                if (current && attempt == epoch) {
+                    originalCursor = local
+                    videoHidden = false
+                    rendered(w, h)
+                    updateInput()
+                    scheduleResize()
+                }
+            }, {
+                if (current && attempt == epoch) {
+                    videoHidden = true
+                    updateInput()
+                }
+            }, { if (current && attempt == epoch) s.audioInterrupted(this) })
         }
         val credentials = s.accountPassword(this)
         val settings = options.toString()
@@ -115,11 +170,27 @@ internal class Viewer(
     private inner class Listener(private val generation: Int) : NativeEvents {
         // Keep clipboard/cursor callbacks bounded even if Android stops drawing.
         private val capacity = Semaphore(24)
+        override fun media(generation: Long, kind: Int, first: Int, second: Int, third: Int, words: IntArray?) {
+            val output = playback
+            if (!closed && this.generation == epoch) output?.command(generation, kind, first, second, third, words)
+        }
         override fun frame() {
             if (closed || generation != epoch) return
             // requestRender is thread-safe and the mailbox already coalesces.
             surface?.requestRender() ?: ui.post {
-                if (current && generation == epoch) surface?.requestRender()
+                if (current && generation == epoch) {
+                    if (surface == null) {
+                        // A stale mailbox notification must never authorize an
+                        // HP-to-RFB switch after the UI queue was suspended.
+                        if (!SessionNative.isDesktop(handle, generation)) return@post
+                        playback?.close()
+                        playback = null
+                        videoHidden = false
+                        originalCursor = true
+                        desktop()
+                    }
+                    surface?.requestRender()
+                }
             }
         }
         override fun event(kind: Int, number: Long, text: String?, bytes: ByteArray?) {
@@ -133,6 +204,14 @@ internal class Viewer(
         }
     }
 
+    private fun desktop() {
+        val attempt = epoch
+        surface = DesktopSurface(a, handle, attempt,
+            { w, h -> if (current && attempt == epoch) rendered(w, h) },
+            { if (current && attempt == epoch) s.fail(a.t("查看器已停止")) })
+            .also { display.addView(it, MATCH, MATCH) }
+    }
+
     private fun handleEvent(kind: Int, number: Long, text: String?, bytes: ByteArray?) {
         when (kind) {
             1 -> {
@@ -141,11 +220,7 @@ internal class Viewer(
                 if (profile.auth == "account") status("login-confirmed")
                 if (profile.session != "share") status("virtual-display-requested")
                 exchange = NativeExchange(a, s, handle, epoch)
-                val attempt = epoch
-                surface = DesktopSurface(a, handle, attempt,
-                    { w, h -> if (current && attempt == epoch) rendered(w, h) },
-                    { if (current && attempt == epoch) s.fail(a.t("查看器已停止")) })
-                    .also { display.addView(it, MATCH, MATCH) }
+                if (playback == null) desktop()
             }
             2 -> exchange?.reply(text)
             3 -> exchange?.changed()
@@ -173,6 +248,15 @@ internal class Viewer(
             11 -> exchange?.uploaded()
             13 -> exchange?.transferError()
             14 -> exchange?.reply(null, true)
+            16 -> {
+                hpStartupTimeout = number == 6L
+                playback?.state(number.toInt())
+            }
+            15 -> {
+                resizing = number != 0L
+                updateInput()
+                if (!resizing) scheduleResize()
+            }
         }
     }
 
@@ -192,11 +276,23 @@ internal class Viewer(
         syncCursor()
     }
 
+    private fun updateInput() {
+        web.remoteInput = current && s.ready && !s.observing && !resizing && !videoHidden
+        syncCursor()
+    }
+
     private fun syncCursor() {
-        web.remoteCursor.visible = current && s.ready && !s.observing && !hiddenCursor
+        web.remoteCursor.visible = current && s.ready && !s.observing && !hiddenCursor &&
+            originalCursor && !videoHidden && !resizing
     }
 
     private fun detach() {
+        ui.removeCallbacks(resize)
+        playback?.close()
+        playback = null
+        resizing = false
+        videoHidden = false
+        originalCursor = true
         exchange?.close()
         exchange = null
         surface?.stop()
@@ -217,13 +313,12 @@ internal class Viewer(
         if (result == 4) return s.end()
         if (result == 2) s.event("authError", JSONObject())
         if (result == 3) s.event("hostError", JSONObject())
-        if (result == 1 && profile.auth == "account" && a.prefs.flag("reconnect", true) &&
-            (since != 0L || retry > 0)) {
-            if (since != 0L && SystemClock.elapsedRealtime() - since >= 60_000) retry = 0
-            if (++retry <= 10) {
+        if ((result == 1 || result == 6) && profile.auth == "account" && a.prefs.flag("reconnect", true)) {
+            val delay = reconnect.next(SystemClock.elapsedRealtime(), since,
+                dialFailed = result == 1, startupTimeout = hpStartupTimeout && since == 0L)
+            if (delay != null) {
                 state("reconnecting")
-                val delay = when (retry) { 1 -> 500L; 2 -> 1000L; 3 -> 2000L; 4 -> 5000L; else -> 10000L }
-                ui.postDelayed({ begin() }, if (profile.session == "share") delay else maxOf(6000L, delay))
+                ui.postDelayed({ begin() },delay)
                 return
             }
         }
@@ -246,7 +341,9 @@ internal class Viewer(
                 exchange?.command(name,data)
                 syncCursor()
             }
+            "audio" -> playback?.mute(data.optBoolean("muted"))
             "stats" -> if (s.ready) {
+                playback?.let { return s.event("stats", it.stats()) }
                 val sample = JSONObject().put("width", desktopWidth).put("height", desktopHeight)
                     .put("codec", "standard").put("encrypted", true).put("reduced", reduced)
                     .put("nativeRaw", true).put("audio", false)
@@ -294,8 +391,8 @@ internal class Viewer(
         web.remoteInput = false
         web.pipe.target = null
         closed = true
-        connection.close()
         detach()
+        connection.close()
         // A posted callback owns a permit. Let it drain behind the generation
         // guard so a worker cannot be stranded waiting on a closed Activity.
         parent.removeView(web)

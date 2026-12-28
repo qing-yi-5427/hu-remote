@@ -30,6 +30,9 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_pointer(
     mask: jint,
 ) -> jboolean {
     apply(id, epoch, |c| {
+        if let Some(media) = &c.media {
+            media.note_input();
+        }
         let Some((x, y)) = point(x, y) else {
             return false;
         };
@@ -49,6 +52,9 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_scroll(
     dy: jfloat,
 ) -> jboolean {
     apply(id, epoch, |c| {
+        if let Some(media) = &c.media {
+            media.note_input();
+        }
         let Some((x, y)) = point(x, y) else {
             return false;
         };
@@ -68,6 +74,9 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_magnify(
     ratio: jdouble,
 ) -> jboolean {
     apply(id, epoch, |c| {
+        if let Some(media) = &c.media {
+            media.note_input();
+        }
         let Some((x, y)) = point(x, y) else {
             return false;
         };
@@ -95,6 +104,9 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_keys(
     array: JIntArray,
 ) -> jboolean {
     apply(id, epoch, |c| {
+        if let Some(media) = &c.media {
+            media.note_input();
+        }
         if !c.writable() {
             return false;
         }
@@ -274,6 +286,18 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_writable(
     epoch: jint,
 ) -> jboolean {
     apply(id, epoch, Connection::writable)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_isDesktop(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+) -> jboolean {
+    connection(id, epoch)
+        .is_some_and(|c| c.control.rfb_active())
+        .into()
 }
 
 #[cfg(test)]

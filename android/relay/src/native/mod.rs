@@ -5,6 +5,7 @@
 
 mod exchange;
 mod input;
+mod media;
 #[cfg(any(test, target_os = "android"))]
 mod texture;
 
@@ -39,6 +40,7 @@ struct Options {
     user: String,
     auth: String,
     mode: String,
+    codec: String,
     reduced: bool,
     read_only: bool,
     observing: bool,
@@ -52,6 +54,15 @@ struct Connection {
     read_only: bool,
     observing: AtomicBool,
     exchange: exchange::Transfers,
+    media: Option<Arc<media::Sink>>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some(media) = &self.media {
+            media.stop()
+        }
+    }
 }
 
 impl Connection {
@@ -144,7 +155,12 @@ extern "system" fn Java_top_qyvega_hu_RelayNative_claimSshFallback(
 }
 
 impl Route {
-    fn connect(&self, options: &Options, password: String) -> Result<(Session, bool), Error> {
+    fn connect(
+        &self,
+        options: &Options,
+        password: String,
+        video: Option<ard_core::VideoOptions>,
+    ) -> Result<(Session, bool), Error> {
         let auth = match options.auth.as_str() {
             "account" => Authentication::MacAccount {
                 username: options.user.clone(),
@@ -160,7 +176,7 @@ impl Route {
         };
         let display = match options.mode.as_str() {
             "share" => DisplayMode::Shared,
-            "virtual" => DisplayMode::Virtual,
+            "virtual" | "highperf" => DisplayMode::Virtual,
             _ => return Err(Error::Input("Invalid session mode")),
         };
         let (host, port) = self.target.primary();
@@ -206,7 +222,7 @@ impl Route {
                 view_only: options.read_only || options.auth == "observe",
                 prefer_main: false,
                 virtual_size: options.virtual_size,
-                ..Default::default()
+                video,
             },
         )?;
         if options.observing && !options.read_only {
@@ -223,6 +239,7 @@ const AUTH: jint = 2;
 const HOST: jint = 3;
 const ENDED: jint = 4;
 const REFUSED: jint = 5;
+const LOST: jint = 6;
 
 fn failure(error: Error) -> jint {
     match error {
@@ -232,8 +249,8 @@ fn failure(error: Error) -> jint {
             identity::CHANGED | identity::NO_IDENTITY | identity::INVALID | identity::UNAVAILABLE,
         ) => HOST,
         Error::Authentication(_) => AUTH,
-        Error::Input(_) | Error::Protocol(_) => REFUSED,
-        _ => NETWORK,
+        Error::Address(_) => NETWORK,
+        _ => REFUSED,
     }
 }
 
@@ -293,7 +310,11 @@ fn pump(
         return Ok(REFUSED);
     }
     let _guard = Guard(route);
-    let (session, reduced) = match route.connect(&o, password) {
+    let playback = (o.mode == "highperf")
+        .then(|| media::Setup::new(env, listener))
+        .transpose()?;
+    let video = playback.as_ref().map(|p| p.options(&o.codec)).transpose()?;
+    let (session, reduced) = match route.connect(&o, password, video) {
         Ok(s) => s,
         Err(e) => return Ok(failure(e)),
     };
@@ -303,6 +324,7 @@ fn pump(
         read_only: o.read_only || o.auth == "observe",
         observing: AtomicBool::new(o.observing || o.read_only),
         exchange: exchange::Transfers::default(),
+        media: playback.as_ref().map(|p| p.sink.clone()),
     });
     {
         let mut slot = route.live.lock().unwrap();
@@ -314,9 +336,12 @@ fn pump(
     let size = (i64::from(session.info.width) << 16) | i64::from(session.info.height);
     let flags = i64::from(reduced) | (i64::from(session.control.supports_magnify()) << 1);
     notify(env, listener, 1, (size << 8) | flags, None, None)?;
+    if let Some(setup) = playback {
+        setup.start(conn.control.clone())?;
+    }
     while !route.cancel.is_cancelled() {
         let Ok(event) = session.events.recv() else {
-            return Ok(NETWORK);
+            return Ok(LOST);
         };
         match event {
             Event::Studio(StudioEvent::Displays { displays, selected }) => {
@@ -353,14 +378,42 @@ fn pump(
             Event::Studio(StudioEvent::TransferError(_)) => {
                 notify(env, listener, 13, 0, None, None)?
             }
-            Event::Studio(StudioEvent::Video(_)) => return Ok(REFUSED),
-            Event::Studio(
-                StudioEvent::VideoState(_)
-                | StudioEvent::VideoHeld
-                | StudioEvent::VideoReady(_)
-                | StudioEvent::Resizing(_),
-            ) => (),
+            Event::Studio(StudioEvent::Video(config)) => {
+                if let Some(m) = &conn.media {
+                    m.configure(config);
+                }
+            }
+            Event::Studio(StudioEvent::VideoHeld) => {
+                if let Some(m) = &conn.media {
+                    m.hold();
+                }
+            }
+            Event::Studio(StudioEvent::VideoReady(generation)) => {
+                if let Some(m) = &conn.media {
+                    m.retry(generation);
+                }
+            }
+            Event::Studio(StudioEvent::VideoState(state)) => {
+                use ard_core::hp_control::State;
+                let stage = match state {
+                    State::Idle => 0,
+                    State::Offering => 1,
+                    State::Waiting => 2,
+                    State::Streaming => 3,
+                    State::Failed(ard_core::hp_control::Failure::NoMessage1) => 6,
+                    State::Failed(_) => 4,
+                    State::Closed => 5,
+                };
+                notify(env, listener, 16, stage, None, None)?;
+            }
+            Event::Studio(StudioEvent::Resizing(resizing)) => {
+                notify(env, listener, 15, resizing.into(), None, None)?
+            }
+
             Event::FrameReady => {
+                if !conn.control.rfb_active() {
+                    continue;
+                }
                 env.call_method(listener, "frame", "()V", &[])
                     .map_err(|_| ())?;
             }
@@ -383,7 +436,7 @@ fn pump(
             Event::SystemCursor(id) => notify(env, listener, 6, i64::from(id), None, None)?,
             Event::Bell => notify(env, listener, 7, 0, None, None)?,
             Event::RemoteEnded => return Ok(ENDED),
-            Event::Disconnected(_) => return Ok(NETWORK),
+            Event::Disconnected(_) => return Ok(LOST),
         }
     }
     Ok(CLOSED)
@@ -456,12 +509,14 @@ mod tests {
                         user: "fixture".into(),
                         auth: "account".into(),
                         mode: "share".into(),
+                        codec: "h264".into(),
                         read_only: false,
                         observing: false,
                         reduced: false,
                         virtual_size: None,
                     },
                     "fixture-pass".into(),
+                    None,
                 )
             });
             let _peer = tcp.accept().unwrap();

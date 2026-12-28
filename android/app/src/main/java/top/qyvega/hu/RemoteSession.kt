@@ -219,7 +219,12 @@ internal class RemoteSession(
         displays=JSONArray()
         route=profile.forTunnel()
         label.text=t(if (fallback) "正在通过 SSH 连接" else "正在重连")
-        dial(null)
+        // Rebuilding a failed tunnel bypasses the viewer's reconnect timer.
+        // A fresh target can dial immediately. An old virtual desktop must
+        // be allowed to retire before another desktop can be requested.
+        if (reopen && route.session != "share") {
+            handler.postDelayed({ if (!ended && a.session === this) dial(null) },6000L)
+        } else dial(null)
         return true
     }
 
@@ -598,6 +603,7 @@ internal class RemoteSession(
 
     fun resume() {
         handler.removeCallbacks(backgroundEnd)
+        viewer?.visibility(true)
         syncWifi()
         web?.inputForeground=a.canInteract
         if (ready) {
@@ -617,6 +623,7 @@ internal class RemoteSession(
     fun background() {
         wifi?.pause()
         if (a.isInPictureInPictureMode) return
+        viewer?.visibility(false)
         val minutes=a.prefs.value("timeout","10").toIntOrNull() ?: 10
         if (minutes<0) { end(); return }
         if (minutes>0) handler.postDelayed(backgroundEnd,minutes*60000L)

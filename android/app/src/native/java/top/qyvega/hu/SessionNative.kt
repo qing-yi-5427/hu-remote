@@ -3,6 +3,7 @@ package top.qyvega.hu
 /** One listener per connection epoch. Frame pixels stay in the native mailbox. */
 internal interface NativeEvents {
     fun frame()
+    fun media(generation: Long, kind: Int, first: Int, second: Int, third: Int, words: IntArray?)
     fun event(kind: Int, number: Long, text: String?, bytes: ByteArray?)
 }
 
@@ -14,11 +15,16 @@ internal object SessionNative {
     external fun run(handle: Long, epoch: Int, settings: String, secret: ByteArray, events: NativeEvents): Int
     external fun displaySize(resolution: String, width: Int, height: Int, density: Double,
                              screenWidth: Int, screenHeight: Int): Long
+    external fun feedback(handle: Long, epoch: Int, generation: Long, kind: Int, token: Int, a: Int, b: Int)
+    external fun fill(handle: Long, epoch: Int, generation: Long, token: Int, buffer: java.nio.ByteBuffer?): Int
+    external fun resize(handle: Long, epoch: Int, width: Int, height: Int, scale: Int): Boolean
+    external fun videoVisible(handle: Long, epoch: Int, visible: Boolean)
     external fun refresh(handle: Long, epoch: Int): Boolean
     external fun observe(handle: Long, epoch: Int, on: Boolean): Boolean
     external fun selectDisplay(handle: Long, epoch: Int, id: Long): Boolean
     external fun updates(handle: Long, epoch: Int): Long
     external fun upload(handle: Long, epoch: Int, textures: IntArray, limit: Int, stride: Boolean, previous: Long): Long
+    external fun isDesktop(handle: Long, epoch: Int): Boolean
     external fun writable(handle: Long, epoch: Int): Boolean
     external fun keys(handle: Long, epoch: Int, edges: IntArray): Boolean
     external fun pointer(handle: Long, epoch: Int, x: Int, y: Int, buttons: Int): Boolean

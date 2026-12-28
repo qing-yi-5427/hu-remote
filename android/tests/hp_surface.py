@@ -22,8 +22,12 @@ _WINDOW = "main-window"
 _BLAST = "surfaceview-blast"
 
 
-def layers(output):
-    return _LAYER.findall(output)
+_NATIVE_LAYER = re.compile(_LAYER.pattern.replace(re.escape("top.qyvega.hu.debug"),
+                                                  re.escape("top.qyvega.hu.nativeqa.debug")), _LAYER.flags)
+
+
+def layers(output, native=False):
+    return (_NATIVE_LAYER if native else _LAYER).findall(output)
 
 
 def invalid(reason):
@@ -67,8 +71,9 @@ def history_span(snapshots, start, end):
 
 class SurfaceSampler:
     """No standalone ADB entry point. The caller owns the checked tablet."""
-    def __init__(self, shell):
+    def __init__(self, shell, native=False):
         self.shell = shell
+        self.native = native
         self.stop = threading.Event()
         self.worker = threading.Thread(target=self._run, daemon=True)
         self.history = {}
@@ -84,7 +89,7 @@ class SurfaceSampler:
     def _run(self):
         while not self.stop.is_set():
             try:
-                names = layers(self.shell("dumpsys SurfaceFlinger --list"))
+                names = layers(self.shell("dumpsys SurfaceFlinger --list"), self.native)
             except Exception:
                 names = []
             for name in dict.fromkeys(names):

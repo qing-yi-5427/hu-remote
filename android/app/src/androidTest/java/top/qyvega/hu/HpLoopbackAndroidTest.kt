@@ -23,7 +23,7 @@ class HpLoopbackAndroidTest {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val report = app.filesDir.resolve(HpLoopback.REPORT)
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            scenario.onActivity { HpLoopback.startCycles(it, cycles, runNumber, windows) }
+            scenario.onActivity { HpLoopback.startCycles(it, cycles, runNumber, windows, args.getString("huHpSize", "1920x1080")) }
             val deadline = SystemClock.elapsedRealtime() + (32_000L + (windows - 1) * 7_000L) * cycles
             while (!report.isFile && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
             assertTrue("HP loopback did not produce a report", report.isFile)

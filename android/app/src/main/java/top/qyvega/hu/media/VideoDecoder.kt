@@ -10,15 +10,25 @@ import android.os.Process
 import android.view.Choreographer
 import android.view.Surface
 import java.io.Closeable
+import java.nio.ByteBuffer
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+/** Compressed input goes straight from Rust to the codec's direct buffer.
+ * Keep the high-rate callbacks typed and off the Activity thread. */
+internal interface VideoFeed {
+    fun fill(token: Int, input: ByteBuffer): Int
+    fun decoded(token: Int, width: Int, height: Int)
+    fun committed(serial: Int)
+    fun retired(token: Int)
+}
+
 /**
- * A single ordered H.264 decoder per ARD stream, including striped streams.
+ * A single ordered AVC or HEVC decoder per ARD stream, including striped streams.
  * No UI thread waits for MediaCodec, for a GL fence, or for audio playback.
  */
-internal class AvcDecoder(
+internal class VideoDecoder(
     private val width: Int,
     private val height: Int,
     private val stripes: Int,
@@ -26,8 +36,9 @@ internal class AvcDecoder(
     private val reply: (String) -> Unit,
     private val rendered: ((Long) -> Unit)?,
     private val replacementSurface: Boolean,
+    private val feed: VideoFeed?,
 ) : Closeable, MediaCodec.Callback() {
-    private val thread = HandlerThread("Hu AVC", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+    private val thread = HandlerThread("Hu Video", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val worker = Handler(thread.looper)
     private val closed = AtomicBoolean()
     private val queued = AtomicInteger()
@@ -46,7 +57,7 @@ internal class AvcDecoder(
     private val awaiting = HashMap<Int, Long>()
     private val omit = HashSet<Int>()
     // Optional timestamps are collected only by the offline timing page.
-    private val timings = if (flags and 4 != 0) HashMap<Int, Timing>() else null
+    private val timings = if (feed == null && flags and 4 != 0) HashMap<Int, Timing>() else null
     private var inFlight: Output? = null
     private var discardInFlight = false
     private var latest: Int? = null
@@ -60,7 +71,7 @@ internal class AvcDecoder(
 
     init { MediaLifetime.avcStarts.incrementAndGet() }
 
-    private class AccessUnit(val token: Int, val key: Boolean, val bytes: ByteArray)
+    private class AccessUnit(val token: Int, val key: Boolean, val size: Int, val bytes: ByteArray?)
     private class Output(val token: Int, val index: Int, val width: Int, val height: Int)
     private class Commit(val words: IntArray, val arrived: Long)
     private class Timing(val arrived: Long, var queued: Long = 0, var decoded: Long = 0)
@@ -91,7 +102,8 @@ internal class AvcDecoder(
                     compositor = renderer
                     renderer.open(surface, p3, wide, worker) { guarded(4) { capture() } }
                 }
-                val mime = MediaFormat.MIMETYPE_VIDEO_AVC
+                val mime = if (flags and 16 != 0) MediaFormat.MIMETYPE_VIDEO_HEVC
+                    else MediaFormat.MIMETYPE_VIDEO_AVC
                 val decoder = MediaCodec.createDecoderByType(mime)
                 codec = decoder
                 val info = decoder.codecInfo
@@ -126,10 +138,10 @@ internal class AvcDecoder(
         if (!posted) screen.reject(surface)
     }
 
-    fun decode(token: Int, key: Boolean, data: ByteArray) {
+    fun decode(token: Int, key: Boolean, size: Int, data: ByteArray? = null) {
         if (closed.get()) return
         val arrived = if (timings != null || pace != null) System.nanoTime() else 0
-        if (count.incrementAndGet() > 192 || queued.addAndGet(data.size) > 16 * 1024 * 1024) {
+        if (size <= 0 || count.incrementAndGet() > 192 || queued.addAndGet(size) > 16 * 1024 * 1024) {
             fail(5)
             return
         }
@@ -141,7 +153,7 @@ internal class AvcDecoder(
                 awaiting[token] = arrived
                 if (!paused) pace?.submitted(arrived)
                 timings?.put(token, Timing(arrived))
-                units.addLast(AccessUnit(token, key, data))
+                units.addLast(AccessUnit(token, key, size, data))
                 feed()
             }
         }
@@ -152,12 +164,20 @@ internal class AvcDecoder(
         while (inputs.isNotEmpty() && units.isNotEmpty()) {
             val index = inputs.removeFirst()
             val unit = units.removeFirst()
-            val size = unit.bytes.size - 16
+            val size = unit.size
             val input = checkNotNull(decoder.getInputBuffer(index))
             input.clear()
             require(input.remaining() >= size)
-            input.put(unit.bytes, 16, size)
-            queued.addAndGet(-unit.bytes.size)
+            if (unit.bytes != null) input.put(unit.bytes, 16, size)
+            else {
+                check(input.isDirect && !input.isReadOnly)
+                val copied = checkNotNull(feed).fill(unit.token, input)
+                // Closing or replacing a generation invalidates outstanding
+                // native input slots. Never report it as a decoder fault.
+                if (copied == 0) return close()
+                check(copied == size)
+            }
+            queued.addAndGet(-size)
             count.decrementAndGet()
             val flags = if (unit.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
             timings?.get(unit.token)?.queued = System.nanoTime()
@@ -195,7 +215,7 @@ internal class AvcDecoder(
             if (omit.remove(token)) {
                 codec.releaseOutputBuffer(index, false)
                 timings?.remove(token)
-                reply("13 $token")
+                feed?.retired(token) ?: reply("13 $token")
                 return@guarded
             }
             if (compositor == null) {
@@ -242,6 +262,7 @@ internal class AvcDecoder(
     }
 
     private fun reportReady(token: Int, w: Int, h: Int) {
+        if (feed != null) return feed.decoded(token, w, h)
         val detail = timings?.remove(token)?.let {
             val announced = System.nanoTime()
             " ${(it.queued - it.arrived) / 1000} ${(it.decoded - it.queued) / 1000} ${(announced - it.decoded) / 1000}"
@@ -256,7 +277,7 @@ internal class AvcDecoder(
                 val acquiring = inFlight
                 if (deferred.isNotEmpty() ||
                     acquiring != null && (3 until words.size step 2).any { words[it] == acquiring.token }) {
-                    // WebView also limits outstanding commits to three.
+                    // Both presenters limit outstanding commits to three.
                     require(deferred.size < 3)
                     deferred.addLast(Commit(words, arrived))
                 } else presentReady(words, arrived)
@@ -286,6 +307,7 @@ internal class AvcDecoder(
     }
 
     private fun acknowledge(serial: Int, arrived: Long, begin: Long) {
+        if (feed != null) return feed.committed(serial)
         val detail = if (timings != null) " ${(begin - arrived) / 1000} ${(System.nanoTime() - begin) / 1000}" else ""
         reply("3 $serial$detail")
     }
@@ -390,7 +412,7 @@ internal class AvcDecoder(
             guarded(14) {
                 for (token in tokens) {
                     if (token in awaiting) omit.add(token)
-                    // JS marks only outputs it has not received yet. If the
+                    // Only unacknowledged outputs can be omitted. If the
                     // ready notice is crossing the bridge, release the slot
                     // now. That original notice remains the sole completion.
                     else discardOutput(token)
@@ -404,7 +426,7 @@ internal class AvcDecoder(
                     codec!!.releaseOutputBuffer(output.index, false)
                     iterator.remove()
                     timings?.remove(output.token)
-                    reply("13 ${output.token}")
+                    feed?.retired(output.token) ?: reply("13 ${output.token}")
                 }
                 renderNext()
             }

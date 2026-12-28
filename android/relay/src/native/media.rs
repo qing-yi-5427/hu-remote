@@ -1,0 +1,875 @@
+//! A single Android presenter per ARD connection. Network reception never
+//! waits for the JVM, a display pulse, MediaCodec or AudioTrack. Compressed
+//! bytes remain in Rust until an actual codec input buffer is available.
+
+use super::{connection, jni_result};
+use ard_core::{
+    SessionControl, VideoOptions,
+    hp_media::{CaptureQueue, MediaEvent, MediaStats, StreamConfig, VideoCodec},
+};
+use jni::{
+    JNIEnv, JavaVM,
+    objects::{GlobalRef, JByteBuffer, JObject, JValue},
+    sys::{jboolean, jint, jlong},
+};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const MAX_BYTES: usize = 16 << 20;
+const MAX_UNITS: usize = 192;
+
+#[derive(Default)]
+struct Packets {
+    generation: u64,
+    bytes: usize,
+    units: HashMap<jint, Vec<u8>>,
+}
+
+impl Packets {
+    fn put(&mut self, token: jint, data: Vec<u8>) -> Result<(), ()> {
+        if self.bytes + data.len() > MAX_BYTES
+            || self.units.len() >= MAX_UNITS
+            || token == 0
+            || data.is_empty()
+            || self.units.contains_key(&token)
+        {
+            return Err(());
+        }
+        self.bytes += data.len();
+        self.units.insert(token, data);
+        Ok(())
+    }
+
+    fn take(&mut self, generation: u64, token: jint) -> Option<Vec<u8>> {
+        if self.generation != generation {
+            return None;
+        }
+        let packet = self.units.remove(&token)?;
+        self.bytes -= packet.len();
+        Some(packet)
+    }
+}
+
+enum Work {
+    Configure(StreamConfig),
+    Event(MediaEvent, usize),
+    Feedback(u64, jint, [jint; 3]),
+    Hold,
+    Retry,
+    Input,
+    Stop,
+}
+
+impl Work {
+    fn bytes(&self) -> usize {
+        if let Self::Event(_, size) = self {
+            *size
+        } else {
+            0
+        }
+    }
+}
+
+/// Deliberately does not own a SessionControl. The media worker owns this
+/// callback, so retaining a control here would create a session lifetime cycle.
+pub(super) struct Sink {
+    send: SyncSender<Work>,
+    queued: AtomicUsize,
+    overflow: AtomicU64,
+    stalls: AtomicU64,
+    stopped: AtomicBool,
+    input: AtomicBool,
+    packets: Mutex<Packets>,
+}
+
+impl Sink {
+    fn post(&self, generation: u64, work: Work) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let bytes = work.bytes();
+        let pending = self.queued.fetch_add(bytes, Ordering::AcqRel);
+        if pending + bytes > MAX_BYTES || self.send.try_send(work).is_err() {
+            self.queued.fetch_sub(bytes, Ordering::AcqRel);
+            // A missing access unit can invalidate later references. Restart
+            // coherently instead of silently dropping compressed data.
+            self.overflow.fetch_max(generation, Ordering::AcqRel);
+        }
+    }
+
+    fn receive(&self, event: MediaEvent) {
+        let (generation, bytes) = match &event {
+            MediaEvent::Video(v) => (v.generation, v.data.len()),
+            MediaEvent::Audio(a) => (a.generation, a.data.len()),
+            MediaEvent::Stats(s) => (s.generation, 0),
+            MediaEvent::Stalled { .. } => {
+                self.stalls.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            // Recovery and transport signals already go to the core.
+            _ => return,
+        };
+        self.post(generation, Work::Event(event, bytes));
+    }
+
+    pub(super) fn configure(&self, config: StreamConfig) {
+        self.post(config.generation, Work::Configure(config))
+    }
+
+    pub(super) fn hold(&self) {
+        self.post(0, Work::Hold)
+    }
+    pub(super) fn retry(&self, generation: u64) {
+        self.post(generation, Work::Retry)
+    }
+
+    pub(super) fn note_input(&self) {
+        if !self.input.swap(true, Ordering::AcqRel) {
+            self.post(0, Work::Input)
+        }
+    }
+
+    pub(super) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.send.try_send(Work::Stop);
+    }
+}
+
+pub(super) struct Setup {
+    pub sink: Arc<Sink>,
+    rx: Receiver<Work>,
+    vm: JavaVM,
+    listener: GlobalRef,
+}
+
+impl Setup {
+    pub(super) fn new(env: &JNIEnv, listener: &JObject) -> Result<Self, ()> {
+        let (send, rx) = mpsc::sync_channel(384);
+        Ok(Self {
+            sink: Arc::new(Sink {
+                send,
+                queued: AtomicUsize::new(0),
+                overflow: AtomicU64::new(0),
+                stalls: AtomicU64::new(0),
+                stopped: AtomicBool::new(false),
+                input: AtomicBool::new(false),
+                packets: Mutex::default(),
+            }),
+            rx,
+            vm: env.get_java_vm().map_err(|_| ())?,
+            listener: env.new_global_ref(listener).map_err(|_| ())?,
+        })
+    }
+
+    pub(super) fn options(&self, codec: &str) -> Result<VideoOptions, ()> {
+        let output = self.sink.clone();
+        let format = match codec {
+            "hevc" | "auto" => VideoCodec::Hevc,
+            "h264" => VideoCodec::H264,
+            _ => return Err(()),
+        };
+        let mut options = VideoOptions::new(format, Arc::new(move |event| output.receive(event)));
+        options.auto_hevc_fallback = codec == "auto";
+        Ok(options)
+    }
+
+    pub(super) fn start(self, control: SessionControl) -> Result<(), ()> {
+        thread::Builder::new()
+            .name("hu-present".into())
+            .spawn(move || {
+                if let Ok(mut env) = self.vm.attach_current_thread() {
+                    let mut worker = Presenter {
+                        control: &control,
+                        sink: &self.sink,
+                        output: Output {
+                            env: &mut env,
+                            listener: &self.listener,
+                        },
+                        stream: None,
+                    };
+                    worker.run(&self.rx);
+                    // Release the JNI global reference before detaching this thread.
+                    drop(worker);
+                    drop(self.listener);
+                } else {
+                    control.disconnect();
+                }
+            })
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+}
+
+// The 3 numeric arguments avoid arrays for all input units. Small IntArrays
+// are reserved for sparse commits, batch discards and rate-limited diagnostics.
+struct Output<'a, 'b> {
+    env: &'a mut JNIEnv<'b>,
+    listener: &'a GlobalRef,
+}
+
+impl Output<'_, '_> {
+    fn call(
+        &mut self,
+        generation: u64,
+        kind: jint,
+        [a, b, c]: [jint; 3],
+        words: &[jint],
+    ) -> Result<(), ()> {
+        self.env
+            .with_local_frame(3, |env| -> jni::errors::Result<()> {
+                let data: JObject = if words.is_empty() {
+                    JObject::null()
+                } else {
+                    let array = env.new_int_array(words.len() as jint)?;
+                    env.set_int_array_region(&array, 0, words)?;
+                    array.into()
+                };
+                env.call_method(
+                    self.listener.as_obj(),
+                    "media",
+                    "(JIIII[I)V",
+                    &[
+                        JValue::Long(generation as jlong),
+                        JValue::Int(kind),
+                        JValue::Int(a),
+                        JValue::Int(b),
+                        JValue::Int(c),
+                        JValue::Object(&data),
+                    ],
+                )?;
+                Ok(())
+            })
+            .map_err(|_| ())
+    }
+}
+
+/// A queue eviction returns the codec output unless a presentation already
+/// took ownership. This list is drained on the same presenter thread.
+struct Slot {
+    token: jint,
+    discarded: Rc<RefCell<Vec<jint>>>,
+}
+
+impl Slot {
+    fn take(mut self) -> jint {
+        std::mem::take(&mut self.token)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if self.token != 0 {
+            self.discarded.borrow_mut().push(self.token);
+        }
+    }
+}
+
+struct Pending {
+    don: u64,
+    omitted: bool,
+    submitted: Instant,
+}
+
+struct Commit {
+    serial: jint,
+    source: i64,
+    first_at: Instant,
+    submitted: Instant,
+}
+
+#[derive(Default)]
+struct Samples {
+    last: Option<Instant>,
+    accepted: u64,
+    decode_to_commit_us: VecDeque<jint>,
+    packet_to_commit_us: VecDeque<jint>,
+    network: Option<Box<MediaStats>>,
+}
+
+fn interval_us(older: Instant, now: Instant) -> jint {
+    now.saturating_duration_since(older)
+        .as_micros()
+        .min(jint::MAX as u128) as jint
+}
+
+fn remember(samples: &mut VecDeque<jint>, value: jint) {
+    if samples.len() == 120 {
+        samples.pop_front();
+    }
+    samples.push_back(value)
+}
+
+fn percentile(samples: &VecDeque<jint>, percent: usize) -> jint {
+    if samples.is_empty() {
+        return 0;
+    }
+    let mut ordered: Vec<_> = samples.iter().copied().collect();
+    ordered.sort_unstable();
+    ordered[(ordered.len() * percent).div_ceil(100) - 1]
+}
+
+struct Stream {
+    config: StreamConfig,
+    queue: CaptureQueue<Slot>,
+    discarded: Rc<RefCell<Vec<jint>>>,
+    pending: HashMap<jint, Pending>,
+    arrivals: HashMap<jint, Instant>,
+    commits: VecDeque<Commit>,
+    serial: jint,
+    video_token: jint,
+    audio_token: jint,
+    started: bool,
+    ready: bool,
+    visible: bool,
+    blocked: bool,
+    failed: bool,
+    startup: VecDeque<(jint, [jint; 3])>,
+    samples: Samples,
+}
+
+impl Stream {
+    fn new(config: StreamConfig) -> Result<Self, ()> {
+        Ok(Self {
+            config,
+            queue: CaptureQueue::new(config).map_err(|_| ())?,
+            discarded: Rc::default(),
+            pending: HashMap::new(),
+            arrivals: HashMap::new(),
+            commits: VecDeque::new(),
+            serial: 0,
+            video_token: 0,
+            audio_token: 0,
+            started: false,
+            ready: false,
+            visible: false,
+            blocked: false,
+            failed: false,
+            startup: VecDeque::new(),
+            samples: Samples::default(),
+        })
+    }
+
+    fn event(&mut self, output: &mut Output, sink: &Sink, event: MediaEvent) -> Result<(), ()> {
+        let generation = self.config.generation;
+        let (kind, token, flags, data) = match event {
+            MediaEvent::Video(video) => {
+                if !self.started {
+                    self.started = true;
+                    let info = self.config.answer.video;
+                    let flags = (jint::from(self.config.codec == VideoCodec::Hevc) << 4)
+                        | (jint::from(self.config.alternate_presenter) << 3)
+                        | (jint::from(video.display_p3()) << 1);
+                    output.call(
+                        generation,
+                        1,
+                        [info.width.into(), info.height.into(), info.stripes.into()],
+                        &[flags, jint::from(self.config.capture_without_cursor)],
+                    )?;
+                }
+                self.queue.submit(&video).map_err(|_| ())?;
+                self.video_token = self.video_token.checked_add(1).ok_or(())?;
+                self.pending.insert(
+                    self.video_token,
+                    Pending {
+                        don: video.don,
+                        omitted: false,
+                        submitted: Instant::now(),
+                    },
+                );
+                (2, self.video_token, jint::from(video.key), video.data)
+            }
+            MediaEvent::Audio(audio) => {
+                // Don't expose audio while the virtual-display identity gate
+                // is waiting for its first authorized on-screen picture.
+                if !self.visible {
+                    return Ok(());
+                }
+                self.audio_token = self.audio_token.checked_sub(1).ok_or(())?;
+                (
+                    3,
+                    self.audio_token,
+                    audio.conceal_samples() as jint,
+                    audio.data,
+                )
+            }
+            MediaEvent::Stats(stats) => {
+                self.samples.network = Some(stats);
+                return self.report(output, Instant::now(), sink.stalls.load(Ordering::Relaxed));
+            }
+            _ => return Ok(()),
+        };
+        let args = [token, flags, data.len() as jint];
+        sink.packets.lock().unwrap().put(token, data)?;
+        if !self.ready {
+            self.startup.push_back((kind, args));
+            return Ok(());
+        }
+        output.call(generation, kind, args, &[])?;
+        if kind == 2 && self.pending.len() >= 5 {
+            let omit = self.queue.reference_only(Instant::now(), true);
+            if !omit.is_empty() {
+                let tokens: Vec<_> = self
+                    .pending
+                    .iter_mut()
+                    .filter_map(|(&id, p)| {
+                        if !p.omitted && omit.contains(&p.don) {
+                            p.omitted = true;
+                            Some(id)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !tokens.is_empty() {
+                    output.call(generation, 6, [0; 3], &tokens)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn feedback(
+        &mut self,
+        output: &mut Output,
+        control: &SessionControl,
+        kind: jint,
+        [token, width, height]: [jint; 3],
+    ) -> Result<(), ()> {
+        let generation = self.config.generation;
+        let now = Instant::now();
+        match kind {
+            1 => {
+                self.ready = true;
+                while let Some((command, args)) = self.startup.pop_front() {
+                    output.call(generation, command, args, &[])?;
+                }
+            }
+            2 | 13 => {
+                let Some(picture) = self.pending.remove(&token) else {
+                    return Ok(());
+                };
+                control.decoded(generation);
+                if picture.omitted || kind == 13 {
+                    self.queue.retire(picture.don);
+                } else {
+                    let slot = Slot {
+                        token,
+                        discarded: self.discarded.clone(),
+                    };
+                    self.queue
+                        .decoded(picture.don, width as u32, height as u32, slot, now)
+                        .map_err(|_| ())?;
+                    self.arrivals.insert(token, picture.submitted);
+                }
+            }
+            3 => {
+                let commit = self.commits.pop_front().ok_or(())?;
+                if commit.serial != token || !self.queue.acknowledge(commit.source, now) {
+                    return Err(());
+                }
+                remember(
+                    &mut self.samples.decode_to_commit_us,
+                    interval_us(commit.submitted, now),
+                );
+                remember(
+                    &mut self.samples.packet_to_commit_us,
+                    interval_us(commit.first_at, now),
+                );
+                if self.visible && !control.presented(generation) {
+                    self.visible = false;
+                    output.call(generation, 9, [0; 3], &[])?;
+                }
+            }
+            4 => {
+                if width == 0 {
+                    self.visible = false;
+                } else if control.presented(generation) {
+                    self.visible = true;
+                    let (w, h) = control.display_size();
+                    let draw = !control.cursor_capture().hide_local(true, false);
+                    output.call(generation, 8, [w.into(), h.into(), draw.into()], &[])?;
+                } else {
+                    self.visible = false;
+                    output.call(generation, 9, [0; 3], &[])?;
+                }
+            }
+            5 => return Err(()),
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self, output: &mut Output, control: &SessionControl) -> Result<(), ()> {
+        if !self.ready || self.failed {
+            return Ok(());
+        }
+        let generation = self.config.generation;
+        if !self.blocked && !self.arrivals.is_empty() {
+            if control.before_present(generation) {
+                while self.commits.len() < 3
+                    && let Some(frame) = self.queue.poll(Instant::now())
+                {
+                    self.serial = self.serial.checked_add(1).ok_or(())?;
+                    let mut words = Vec::with_capacity(2 + frame.stripes.len() * 2);
+                    words.extend_from_slice(&[self.serial, frame.stripe_height as jint]);
+                    let mut submitted = Instant::now();
+                    for (row, slot) in frame.stripes {
+                        let id = slot.take();
+                        submitted = submitted.min(self.arrivals.remove(&id).ok_or(())?);
+                        words.extend_from_slice(&[row.into(), id]);
+                    }
+                    self.commits.push_back(Commit {
+                        serial: self.serial,
+                        source: frame.source,
+                        first_at: frame.first_at,
+                        submitted,
+                    });
+                    output.call(generation, 4, [self.serial, 0, 0], &words)?;
+                }
+            } else {
+                self.blocked = true;
+            }
+        }
+        let mut release = self.discarded.borrow_mut();
+        if !release.is_empty() {
+            for token in release.iter() {
+                self.arrivals.remove(token);
+            }
+            output.call(generation, 5, [0; 3], &release)?;
+            release.clear();
+        }
+        control.media_backlog(generation, self.queue.backlog(), self.pending.len());
+        Ok(())
+    }
+
+    fn report(&mut self, output: &mut Output, now: Instant, stalls: u64) -> Result<(), ()> {
+        let samples = &mut self.samples;
+        let Some(network) = &samples.network else {
+            return Ok(());
+        };
+        let stats = &self.queue.stats;
+        let count = |n: u64| n.min(jint::MAX as u64) as jint;
+        let elapsed = samples
+            .last
+            .map_or(1.0, |t| now.duration_since(t).as_secs_f64().max(0.001));
+        let fps = ((stats.commits - samples.accepted) as f64 * 1000.0 / elapsed).round() as jint;
+        samples.last = Some(now);
+        samples.accepted = stats.commits;
+        let lost = network
+            .video_network
+            .iter()
+            .flatten()
+            .map(|s| s.lost)
+            .sum::<u64>();
+        output.call(
+            self.config.generation,
+            7,
+            [fps, count(stats.commits), self.queue.backlog() as jint],
+            &[
+                count(network.packets[1]),
+                count(lost),
+                count(network.rejected.iter().sum()),
+                count(stats.retired + stats.late + stats.superseded + network.assembly.discarded),
+                percentile(&samples.decode_to_commit_us, 95),
+                percentile(&samples.packet_to_commit_us, 50),
+                percentile(&samples.packet_to_commit_us, 95),
+                percentile(&samples.packet_to_commit_us, 99),
+                count(stats.submitted),
+                count(stats.decoded),
+                count(stats.retired),
+                count(stats.late),
+                count(stats.superseded),
+                count(network.assembly.discarded),
+                count(network.packets[0]),
+                count(network.retries),
+                count(network.malformed),
+                count(network.feedback_sent),
+                count(network.rejected[0]),
+                count(network.rejected[1]),
+                count(network.rejected_port.iter().sum()),
+                count(network.assembly.pictures),
+                count(stalls),
+            ],
+        )
+    }
+}
+
+struct Presenter<'a, 'b> {
+    control: &'a SessionControl,
+    sink: &'a Sink,
+    output: Output<'a, 'b>,
+    stream: Option<Stream>,
+}
+
+impl Presenter<'_, '_> {
+    fn configure(&mut self, config: StreamConfig) -> Result<(), ()> {
+        if self
+            .stream
+            .as_ref()
+            .is_some_and(|s| s.config.generation >= config.generation)
+        {
+            return Ok(());
+        }
+        *self.sink.packets.lock().unwrap() = Packets {
+            generation: config.generation,
+            ..Packets::default()
+        };
+        self.stream = Some(Stream::new(config)?);
+        Ok(())
+    }
+
+    fn handle(&mut self, work: Work) -> Result<(), ()> {
+        match work {
+            Work::Configure(config) => self.configure(config)?,
+            Work::Event(event, _) => {
+                let generation = match &event {
+                    MediaEvent::Video(v) => v.generation,
+                    MediaEvent::Audio(a) => a.generation,
+                    MediaEvent::Stats(stats) => stats.generation,
+                    _ => return Ok(()),
+                };
+                // First packets may beat the event-pump's configuration notice.
+                if self
+                    .stream
+                    .as_ref()
+                    .is_none_or(|s| s.config.generation < generation)
+                    && let Some(config) = self.control.video_config()
+                {
+                    self.configure(config)?;
+                }
+                if let Some(s) = self
+                    .stream
+                    .as_mut()
+                    .filter(|s| !s.failed && s.config.generation == generation)
+                {
+                    s.event(&mut self.output, self.sink, event)?;
+                }
+            }
+            Work::Feedback(generation, kind, args) => {
+                if let Some(s) = self
+                    .stream
+                    .as_mut()
+                    .filter(|s| !s.failed && s.config.generation == generation)
+                {
+                    s.feedback(&mut self.output, self.control, kind, args)?;
+                }
+            }
+            Work::Input => {
+                self.sink.input.store(false, Ordering::Release);
+                if let Some(s) = &self.stream {
+                    s.queue.note_input(Instant::now());
+                }
+            }
+            Work::Hold => {
+                if let Some(s) = self.stream.as_mut() {
+                    s.visible = false;
+                    s.blocked = true;
+                    self.output.call(s.config.generation, 9, [0; 3], &[])?;
+                }
+            }
+            Work::Retry => {
+                if let Some(s) = self.stream.as_mut() {
+                    s.blocked = false;
+                }
+            }
+            Work::Stop => return Ok(()),
+        }
+        if let Some(s) = self.stream.as_mut() {
+            s.drain(&mut self.output, self.control)?;
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, rx: &Receiver<Work>) {
+        while !self.sink.stopped.load(Ordering::Acquire) {
+            let now = Instant::now();
+            let timeout = self
+                .stream
+                .as_ref()
+                .filter(|s| s.ready && !s.failed && !s.blocked && s.commits.len() < 3)
+                .and_then(|s| s.queue.deadline(now))
+                .map_or(Duration::from_secs(2), |t| t.saturating_duration_since(now));
+            let work = match rx.recv_timeout(timeout) {
+                Ok(Work::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(work) => {
+                    self.sink.queued.fetch_sub(work.bytes(), Ordering::AcqRel);
+                    work
+                }
+                Err(RecvTimeoutError::Timeout) => Work::Retry,
+            };
+            let result = self.handle(work);
+            let overflow = self.sink.overflow.swap(0, Ordering::AcqRel);
+            if result.is_ok() && overflow == 0 {
+                continue;
+            }
+            if self.output.env.exception_check().unwrap_or(true) {
+                // An uncaught callback exception poisons this JNI environment.
+                // Never continue posting into a partially destroyed Activity.
+                let _ = self.output.env.exception_clear();
+                self.control.disconnect();
+                break;
+            }
+            if let Some(s) = self.stream.as_mut() {
+                let generation = s.config.generation;
+                if s.failed || result.is_ok() && overflow != generation {
+                    continue;
+                }
+                s.failed = true;
+                s.queue.hold();
+                *self.sink.packets.lock().unwrap() = Packets::default();
+                let _ = self.output.call(generation, 10, [0; 3], &[]);
+                let _ = self.control.decoder_failed(generation);
+            } else {
+                self.control.disconnect();
+                break;
+            }
+        }
+    }
+}
+
+fn sink(id: jlong, epoch: jint) -> Option<Arc<Sink>> {
+    connection(id, epoch)?.media.clone()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_feedback(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    generation: jlong,
+    kind: jint,
+    token: jint,
+    first: jint,
+    second: jint,
+) {
+    if let Some(sink) = sink(id, epoch) {
+        sink.post(
+            generation as u64,
+            Work::Feedback(generation as u64, kind, [token, first, second]),
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_fill(
+    env: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    generation: jlong,
+    token: jint,
+    target: JByteBuffer,
+) -> jint {
+    jni_result(env, "Invalid codec input", |env| {
+        let Some(sink) = sink(id, epoch) else {
+            return Ok(0);
+        };
+        let Some(packet) = sink.packets.lock().unwrap().take(generation as u64, token) else {
+            return Ok(0);
+        };
+        if target.is_null() {
+            return Ok(0);
+        }
+        let capacity = env.get_direct_buffer_capacity(&target).map_err(|_| ())?;
+        if capacity < packet.len() {
+            return Ok(-1);
+        }
+        let address = env.get_direct_buffer_address(&target).map_err(|_| ())?;
+        // SAFETY: Kotlin passes the writable, cleared MediaCodec input
+        // buffer from its own codec callback thread and retains exclusive
+        // ownership until this synchronous call returns. Bounds were checked
+        // against JNI, and the source Vec is independent and alive here.
+        unsafe {
+            std::ptr::copy_nonoverlapping(packet.as_ptr(), address, packet.len());
+        }
+        Ok(packet.len() as jint)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_resize(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    width: jint,
+    height: jint,
+    scale: jint,
+) -> jboolean {
+    let Some(c) = connection(id, epoch) else {
+        return 0;
+    };
+    let Ok(scale) = scale.try_into() else {
+        return 0;
+    };
+    (width > 0
+        && height > 0
+        && c.control
+            .resize_virtual(width as u32, height as u32, scale)
+            .is_ok())
+    .into()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_videoVisible(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    visible: jboolean,
+) {
+    if let Some(c) = connection(id, epoch) {
+        let _ = c.control.video_visible(visible != 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_packets_are_typed_bounded_and_single_consumer() {
+        let mut p = Packets {
+            generation: 2,
+            ..Default::default()
+        };
+        assert!(p.put(0, vec![1]).is_err());
+        assert!(p.put(2, vec![]).is_err());
+        assert!(p.put(-1, vec![1]).is_ok());
+        assert!(p.put(1, vec![2, 3]).is_ok());
+        assert!(p.put(1, vec![3, 4]).is_err());
+        assert_eq!(p.take(1, 1), None);
+        assert_eq!(p.take(2, 1), Some(vec![2, 3]));
+        assert_eq!(p.take(2, 1), None);
+        assert_eq!(p.bytes, 1);
+        assert_eq!(p.take(2, -1), Some(vec![1]));
+        assert_eq!(p.bytes, 0);
+        for i in 1..=MAX_UNITS {
+            p.put(i as jint, vec![1]).unwrap();
+        }
+        assert!(p.put(-1, vec![5]).is_err());
+    }
+
+    #[test]
+    fn superseded_tokens_return_exactly_once() {
+        let discarded = Rc::new(RefCell::new(Vec::new()));
+        let slot = |token| Slot {
+            token,
+            discarded: discarded.clone(),
+        };
+        drop(slot(1));
+        assert_eq!(slot(2).take(), 2);
+        assert_eq!(&*discarded.borrow(), &[1]);
+    }
+}

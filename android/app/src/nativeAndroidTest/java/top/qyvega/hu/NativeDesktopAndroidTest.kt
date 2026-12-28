@@ -1,0 +1,165 @@
+package top.qyvega.hu
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.PixelCopy
+import android.view.View
+import android.view.ViewGroup
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.Test
+import top.qyvega.hu.input.RemoteInputView
+import top.qyvega.hu.media.DesktopSurface
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+
+class NativeDesktopAndroidTest {
+    private val context = InstrumentationRegistry.getInstrumentation().targetContext
+    private val peer = Profile(host="127.0.0.1",port=15900,mode="share",user="fixture")
+
+    @Before fun verifyEnvironment() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("huMacFixture") == "true")
+        assertTrue(BuildConfig.DEBUG && isTestEmulator())
+    }
+
+    private fun await(detail: String, max: Long = 10_000, condition: () -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + max
+        while (!condition()) {
+            check(SystemClock.elapsedRealtime() < deadline) { detail }
+            SystemClock.sleep(50)
+        }
+    }
+
+    private fun View.desktop(): DesktopSurface? {
+        if (this is DesktopSurface) return this
+        if (this is ViewGroup) for (i in 0 until childCount) getChildAt(i).desktop()?.let { return it }
+        return null
+    }
+
+    private fun ActivityScenario<MainActivity>.plane(): DesktopSurface {
+        var result: DesktopSurface? = null
+        await("waiting for first native frame") {
+            onActivity { activity ->
+                if (activity.session?.ready == true && activity.hasWindowFocus()) {
+                    result = activity.window.decorView.desktop()
+                }
+            }
+            result?.holder?.surface?.isValid == true
+        }
+        return checkNotNull(result)
+    }
+
+    private fun DesktopSurface.rgb(x: Float, y: Float): Int {
+        val done = CountDownLatch(1)
+        val out = Bitmap.createBitmap(960,600,Bitmap.Config.ARGB_8888)
+        var result = -1
+        try {
+            PixelCopy.request(this, out, { result = it; done.countDown() }, Handler(Looper.getMainLooper()))
+            assertTrue(done.await(3,TimeUnit.SECONDS))
+            if (result == PixelCopy.ERROR_SOURCE_NO_DATA) return 0
+            assertEquals(PixelCopy.SUCCESS,result)
+            return out.getPixel((x*out.width).toInt(), (y*out.height).toInt())
+        } finally { out.recycle() }
+    }
+
+    private fun near(rgb: Int, r: Int, g: Int, b: Int) = abs(Color.red(rgb)-r) < 18 &&
+        abs(Color.green(rgb)-g) < 18 && abs(Color.blue(rgb)-b) < 18
+
+    private fun ActivityScenario<MainActivity>.input(action: (RemoteInputView) -> Unit) {
+        onActivity { activity -> action(checkNotNull(activity.session?.web)) }
+    }
+
+    private fun useDesktop(profile: Profile = peer, run: ActivityScenario<MainActivity>.(DesktopSurface) -> Unit) {
+        val prefs = Preferences(context)
+        val sync = prefs.flag("sync",true)
+        val reconnect = prefs.flag("reconnect",true)
+        Relay.forget(context,profile.host,profile.port)
+        try {
+            prefs.set("sync", false)
+            prefs.set("reconnect",true)
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { it.open(profile,Login("fixture-pass")) }
+                scenario.run(scenario.plane())
+                scenario.onActivity { it.session?.end() }
+            }
+        } finally {
+            prefs.set("sync",sync)
+            prefs.set("reconnect",reconnect)
+            Relay.forget(context,profile.host,profile.port)
+        }
+    }
+
+    @Test fun damagedRectangleLeavesAllAdjacentRegionsIntact() = useDesktop { surface ->
+        await("first quadrant") { near(surface.rgb(.25f,.25f),239,76,89) }
+        input {
+            it.pipe.move(.25f,.25f,false)
+            it.pipe.button(1)
+            it.pipe.button(0)
+        }
+        await("remote click echo") { near(surface.rgb(.255f,.257f),244,244,244) }
+        assertTrue(near(surface.rgb(.227f,.25f),239,76,89))
+        assertTrue(near(surface.rgb(.75f,.25f),40,184,134))
+        assertTrue(near(surface.rgb(.25f,.75f),64,130,234))
+        assertTrue(near(surface.rgb(.75f,.75f),249,192,63))
+    }
+
+    @Test fun contextLossAndSparseUpdateRepopulateAllTextures() = useDesktop { surface ->
+        await("initial raster") { near(surface.rgb(.75f,.75f),249,192,63) }
+        onActivity {
+            surface.preserveEGLContextOnPause = false
+            surface.onPause()
+            surface.onResume()
+        }
+        SystemClock.sleep(250)
+        input {
+            it.pipe.move(.25f,.25f,false)
+            it.pipe.button(1)
+            it.pipe.button(0)
+        }
+        await("recovered tile") { near(surface.rgb(.255f,.257f),244,244,244) }
+        assertTrue(near(surface.rgb(.75f,.75f),249,192,63))
+    }
+
+    @Test fun virtualScreenSupportsPointerZoomAndRestoresFit() = useDesktop(peer.copy(mode="virtual")) { surface ->
+        await("four quadrants") { near(surface.rgb(.625f,.375f),40,184,134) }
+        input {
+            it.pipe.move(.25f,.25f,false)
+            it.pipe.zoomAtPointer(3f)
+        }
+        await("zoomed desktop") { near(surface.rgb(.625f,.375f),239,76,89) }
+        input { it.pipe.zoomAtPointer(.25f) }
+        await("restored fit") { near(surface.rgb(.625f,.375f),40,184,134) }
+    }
+
+    @Test fun reconnectReplacesSurfaceAndInvalidatesOldKeyboard() {
+        FixtureLink().use { link ->
+            useDesktop(peer.copy(port=link.port)) { old ->
+                lateinit var original: android.view.inputmethod.InputConnection
+                input {
+                    it.setKeyboard(true)
+                    original = checkNotNull(it.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+                    assertTrue(it.shortcut("Cmd+Tab"))
+                }
+                link.drop()
+                await("credentialed reconnect",15_000) { link.count.get() >= 2 }
+                val next = plane()
+                assertNotSame(old,next)
+                assertFalse(old.holder.surface.isValid)
+                await("replacement raster") { near(next.rgb(.75f,.25f),40,184,134) }
+                input {
+                    // A reconnect may reuse the overlay, but an older editor
+                    // must never regain focus on a newly created surface.
+                    assertFalse(original.commitText("stale",1))
+                    assertTrue(it.shortcut("Cmd+Tab"))
+                }
+            }
+        }
+    }
+}
