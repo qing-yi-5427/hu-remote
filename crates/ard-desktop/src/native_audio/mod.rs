@@ -36,6 +36,8 @@ pub enum AudioError {
     Decoder,
     Device(i32),
     DeviceTimeout,
+    ShutdownTimeout,
+    WorkerPanicked,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -129,7 +131,7 @@ impl Shared {
 
 pub struct WindowsAudio {
     shared: Arc<Shared>,
-    join: Option<JoinHandle<()>>,
+    join: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl WindowsAudio {
@@ -157,15 +159,15 @@ impl WindowsAudio {
             })?;
         Ok(Self {
             shared,
-            join: Some(join),
+            join: Mutex::new(Some(join)),
         })
     }
 
     pub fn submit(&self, frame: AudioFrame) -> bool {
+        let mut inbox = self.shared.inbox.lock().unwrap();
         if self.shared.closing.load(Ordering::Acquire) {
             return false;
         }
-        let mut inbox = self.shared.inbox.lock().unwrap();
         if frame.generation == 0 || inbox.generation.is_some_and(|g| g > frame.generation) {
             inbox.rejected += 1;
             return false;
@@ -189,7 +191,10 @@ impl WindowsAudio {
 
     pub fn shown(&self, generation: u64, stamp: MediaStamp, at: Instant) {
         let mut inbox = self.shared.inbox.lock().unwrap();
-        if generation == 0 || inbox.generation.is_some_and(|g| g > generation) {
+        if self.shared.closing.load(Ordering::Acquire)
+            || generation == 0
+            || inbox.generation.is_some_and(|g| g > generation)
+        {
             return;
         }
         if inbox.generation != Some(generation) {
@@ -217,6 +222,55 @@ impl WindowsAudio {
         self.shared.wake.set();
     }
 
+    /// Permanently stop this session, even if a delivery callback still owns
+    /// an Arc. Concurrent callers wait for the same bounded teardown. Never
+    /// wait while holding the input lock used by the audio worker.
+    pub fn shutdown(&self) {
+        let mut lifecycle = self
+            .join
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(join) = lifecycle.take() else {
+            return;
+        };
+        self.shared.closing.store(true, Ordering::Release);
+        {
+            let mut inbox = self
+                .shared
+                .inbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.shared.change(&mut inbox, None);
+            inbox.stats.device_padding_samples = 0;
+            inbox.stats.device_buffer_samples = 0;
+        }
+        self.shared.wake.set();
+        if join.thread().id() == thread::current().id() {
+            return;
+        }
+        // A faulty endpoint driver must not keep the viewer alive.
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while !join.is_finished() && Instant::now() < deadline {
+            thread::park_timeout(Duration::from_millis(1));
+        }
+        let error = if !join.is_finished() {
+            Some(AudioError::ShutdownTimeout)
+        } else if join.join().is_err() {
+            Some(AudioError::WorkerPanicked)
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            let mut inbox = self
+                .shared
+                .inbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inbox.stats.errors += 1;
+            inbox.stats.last_error = Some(error);
+        }
+    }
+
     pub fn stats(&self) -> AudioDiagnostics {
         let inbox = self.shared.inbox.lock().unwrap();
         AudioDiagnostics {
@@ -233,18 +287,7 @@ impl WindowsAudio {
 
 impl Drop for WindowsAudio {
     fn drop(&mut self) {
-        self.shared.closing.store(true, Ordering::Release);
-        self.shared.wake.set();
-        if let Some(join) = self.join.take() {
-            // A faulty endpoint driver must not keep the viewer alive.
-            let deadline = Instant::now() + Duration::from_millis(150);
-            while !join.is_finished() && Instant::now() < deadline {
-                thread::park_timeout(Duration::from_millis(1));
-            }
-            if join.is_finished() {
-                let _ = join.join();
-            }
-        }
+        self.shutdown();
     }
 }
 

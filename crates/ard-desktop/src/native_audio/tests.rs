@@ -100,6 +100,26 @@ fn settings_and_generation_changes_do_not_open_an_idle_device() {
 }
 
 #[test]
+fn concurrent_shutdown_does_not_reopen_a_retained_session() {
+    let now = Instant::now();
+    let audio = Arc::new(WindowsAudio::new(true, 1.0).unwrap());
+    audio.shown(15, stamp(now, 1), now);
+    let held = audio.clone();
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| audio.shutdown());
+        }
+    });
+    drop(audio);
+    held.shown(16, stamp(now, 2), now);
+    assert!(!held.submit(silent(now, 16, 1)));
+    assert!(held.join.lock().unwrap().is_none());
+    assert!(held.stats().generation.is_none());
+    assert_eq!(held.stats().errors, 0);
+    assert!(!held.stats().active);
+}
+
+#[test]
 #[ignore = "run qa/native/audio/run.py to stage the native DLL"]
 fn native_decoder_recovers_and_matches_legacy_silence() {
     let mut d = Decoder::open().unwrap();
@@ -188,6 +208,10 @@ fn muted_wasapi_output_reset_and_clock() {
     assert!(!audio.stats().active);
     assert_eq!(audio.stats().queued_samples, 0);
     let stop = Instant::now();
+    audio.shutdown();
+    audio.shutdown();
+    assert_eq!(audio.stats().last_error, None);
+    assert!(!audio.submit(silent(next, 32, 42)));
     drop(audio);
     assert!(stop.elapsed() < Duration::from_millis(500));
 }
