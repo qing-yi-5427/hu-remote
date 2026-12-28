@@ -393,6 +393,16 @@ impl SessionControl {
         self.shared.dimensions()
     }
 
+    /// Whether the session received a virtual login or actually presented
+    /// its confirmed virtual display. Only used to classify remote shutdown.
+    pub fn had_virtual_display(&self) -> bool {
+        self.shared
+            .advanced
+            .route
+            .as_ref()
+            .is_some_and(|route| route.inner.lock().unwrap().gate.confirmed_virtual())
+    }
+
     pub fn can_keep_awake(&self) -> bool {
         self.shared
             .advanced

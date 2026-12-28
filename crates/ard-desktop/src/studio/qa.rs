@@ -17,6 +17,8 @@ pub(super) struct Probe {
     connected: Option<Duration>,
     captured: bool,
     samples: Vec<serde_json::Value>,
+    endings: Vec<(u128, &'static str)>,
+    closing: bool,
     next: Instant,
 }
 
@@ -73,8 +75,24 @@ impl Probe {
             connected: None,
             captured: false,
             samples: vec![],
+            endings: vec![],
+            closing: false,
             next: now,
         })
+    }
+
+    pub(super) fn ended(&mut self, end: connection::End) {
+        use connection::End;
+        let label = match end {
+            End::BeforeLogin { retryable: true } => "dial-failed",
+            End::BeforeLogin { retryable: false } => "rejected",
+            End::Interrupted => "interrupted",
+            End::RemoteEnded => "remote-end",
+            End::VirtualEnded => "virtual-end",
+        };
+        self.closing = end == End::VirtualEnded;
+        self.endings
+            .push((self.started.elapsed().as_millis(), label));
     }
 
     pub(super) fn scroll_to_end(&self) -> bool {
@@ -142,7 +160,9 @@ impl Probe {
         let now = Instant::now();
         // External A/B drivers close the same HWND after the peer finishes.
         // Persist counters in that frame even when the watchdog hasn't fired.
-        let done = elapsed >= self.duration || ctx.input(|i| i.viewport().close_requested());
+        let done = self.closing
+            || elapsed >= self.duration
+            || ctx.input(|i| i.viewport().close_requested());
         if let Some(v) = app.viewer.as_ref() {
             self.connected.get_or_insert(elapsed);
             if v.has_frame() {
@@ -194,7 +214,7 @@ impl Probe {
                 "content_px":[physical.x as u32,physical.y as u32],"ppp":ctx.pixels_per_point(),
                 "connected_ms":self.connected.map(|t|t.as_millis()),"first_ready_ms":self.first.map(|t|t.as_millis()),
                 "ended":app.viewer.is_none(),"retries":app.failures,
-                "samples":self.samples, "display_answers":self.answered});
+                "samples":self.samples, "display_answers":self.answered, "endings": self.endings});
             let _ = std::fs::write(
                 self.root.join("window.json"),
                 serde_json::to_vec_pretty(&result).unwrap(),

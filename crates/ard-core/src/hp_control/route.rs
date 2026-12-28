@@ -139,6 +139,13 @@ impl VirtualGate {
         self.allow_exchange() && self.pending.is_none()
     }
 
+    /// The remote-end policy is based on a confirmed virtual login or a
+    /// presented virtual frame, even after the sleep timer closes the gate.
+    /// This historical fact never authorizes live input or exchange.
+    pub(crate) fn confirmed_virtual(&self) -> bool {
+        self.required && self.encrypted && (self.login_granted || self.presented)
+    }
+
     pub fn may_keep_awake(&self) -> bool {
         self.required
             && self.encrypted
@@ -463,6 +470,7 @@ mod tests {
         assert!(!gate.can_wait_for_virtual());
         gate.encrypted();
         assert!(gate.can_wait_for_virtual());
+        assert!(!gate.confirmed_virtual());
         gate
     }
 
@@ -483,9 +491,12 @@ mod tests {
         assert!(VirtualGate::new(true, false, false, None).is_err());
         let shared = VirtualGate::new(false, false, false, None).unwrap();
         assert!(shared.allow_rfb_pixels() && shared.allow_input());
+        assert!(!shared.confirmed_virtual());
         let mut granted = VirtualGate::new(true, true, false, None).unwrap();
         assert!(!granted.needs_observe() && !granted.allow_rfb_pixels());
+        assert!(!granted.confirmed_virtual());
         granted.encrypted();
+        assert!(granted.confirmed_virtual());
         assert!(granted.allow_rfb_pixels() && granted.allow_exchange());
         granted.rfb_presented();
         assert!(granted.may_keep_awake());
@@ -589,6 +600,8 @@ mod tests {
         gate.sleep(1000);
         gate.sleep(1100);
         assert_eq!(gate.tick(1500), RemoteEnded);
+        assert!(gate.confirmed_virtual());
+        assert!(!gate.may_keep_awake());
         assert!(!gate.allow_exchange());
         assert_eq!(gate.tick(1501), GateAction::None);
     }

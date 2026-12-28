@@ -232,16 +232,35 @@ impl Plan {
     }
 }
 
+/// A failed dial can spend an existing retry budget. Only a lost open
+/// connection may start a new one. Remote termination is always final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    BeforeLogin { retryable: bool },
+    Interrupted,
+    RemoteEnded,
+    VirtualEnded,
+}
+
+impl End {
+    pub fn established(self) -> bool {
+        !matches!(self, Self::BeforeLogin { .. })
+    }
+
+    pub fn retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Interrupted | Self::BeforeLogin { retryable: true }
+        )
+    }
+}
+
 pub enum Update {
     Attempting(String),
     Connected(DesktopInfo, SessionControl),
     Event(Event),
     Clipboard(ClipboardReply),
-    Ended {
-        reason: String,
-        established: bool,
-        retryable: bool,
-    },
+    Ended { reason: String, end: End },
 }
 
 pub const UPDATE_CAPACITY: usize = 16;
@@ -366,8 +385,9 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
         Err(error) => {
             publish(Update::Ended {
                 reason: error.message,
-                established: false,
-                retryable: error.fallback,
+                end: End::BeforeLogin {
+                    retryable: error.fallback,
+                },
             });
             return;
         }
@@ -385,16 +405,18 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
             Ok(Event::RemoteEnded) => {
                 publish(Update::Ended {
                     reason: ard_core::Error::RemoteEnded.to_string(),
-                    established: true,
-                    retryable: false,
+                    end: if session.control.had_virtual_display() {
+                        End::VirtualEnded
+                    } else {
+                        End::RemoteEnded
+                    },
                 });
                 return;
             }
             Ok(Event::Disconnected(reason)) => {
                 publish(Update::Ended {
                     reason,
-                    established: true,
-                    retryable: true,
+                    end: End::Interrupted,
                 });
                 return;
             }
@@ -420,8 +442,7 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
             Err(RecvError::Closed) => {
                 publish(Update::Ended {
                     reason: t("连接已关闭。").into(),
-                    established: true,
-                    retryable: true,
+                    end: End::Interrupted,
                 });
                 return;
             }

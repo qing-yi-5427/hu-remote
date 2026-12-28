@@ -1119,11 +1119,7 @@ impl App {
                         viewer.receive_clipboard(ctx, reply);
                     }
                 }
-                Update::Ended {
-                    reason,
-                    established,
-                    retryable,
-                } => {
+                Update::Ended { reason, end } => {
                     self.task = None;
                     if let Some(viewer) = &self.viewer {
                         self.session_clipboard = Some(viewer.clipboard_enabled());
@@ -1145,7 +1141,8 @@ impl App {
                         .plan
                         .as_ref()
                         .is_some_and(|plan| plan.profile.reconnect);
-                    if let Some(wait) = retry_delay(reconnect, retryable, established, self.retries)
+                    if let Some(wait) =
+                        retry_delay(reconnect, end.retryable(), end.established(), self.retries)
                     {
                         self.retries += 1;
                         self.retry_at = Some(Instant::now() + wait);

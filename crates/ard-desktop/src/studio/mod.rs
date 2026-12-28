@@ -527,12 +527,17 @@ impl Studio {
                         v.receive_clipboard(ctx, reply)
                     }
                 }
-                Update::Ended {
-                    reason,
-                    established,
-                    retryable,
-                } => {
-                    self.end(ctx, reason, established, retryable);
+                Update::Ended { reason, end } => {
+                    #[cfg(feature = "qa")]
+                    if let Some(qa) = &mut self.qa {
+                        qa.ended(end);
+                    }
+                    if end == connection::End::VirtualEnded {
+                        self.detach();
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        return;
+                    }
+                    self.end(ctx, reason, end.established(), end.retryable());
                     return;
                 }
             }
