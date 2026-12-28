@@ -191,6 +191,9 @@ impl Exchange {
             return;
         }
         match event {
+            StudioEvent::ClipboardAmbiguous => {
+                self.images.0.borrow_mut().ambiguous(Instant::now());
+            }
             StudioEvent::ClipboardImage { mime, data } => {
                 self.images.0.borrow_mut().image(mime, data, Instant::now());
             }

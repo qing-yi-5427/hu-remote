@@ -175,6 +175,29 @@ fn active_windows_publication_suspends_polling_and_rejects_echo() {
 }
 
 #[test]
+fn ambiguity_signal_neither_completes_nor_consumes_a_current_read() {
+    let now = Instant::now();
+    let x = ImageSync::default();
+    x.request(Read::Copy, 5, now);
+    for _ in 0..3 {
+        x.0.borrow_mut().ambiguous(now);
+    }
+    let mut retries = 0;
+    for step in 1..6 {
+        x.retry_text(now + COPY_DELAY * step, |kind, seq| {
+            assert_eq!((kind, seq), (Read::Copy, 5));
+            retries += 1;
+            true
+        });
+    }
+    assert_eq!(retries, 1);
+    assert!(matches!(x.text(text("verified")), Some(ClipboardReply::Text(t)) if *t == "verified"));
+    assert!(x.text(text("duplicate")).is_none());
+    x.0.borrow_mut().ambiguous(now);
+    assert!(x.retry_text(now + COPY_DELAY, |_, _| panic!()).is_none());
+}
+
+#[test]
 fn ambiguous_reply_only_rechecks_a_live_read_and_consumes_the_duplicate() {
     let now = Instant::now();
     for initial in [Read::Baseline, Read::Automatic, Read::Copy] {

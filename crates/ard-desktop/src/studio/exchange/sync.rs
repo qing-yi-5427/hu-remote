@@ -210,19 +210,24 @@ impl Flow {
         }
     }
 
+    /// ARD does not echo our request id. An earlier request may never
+    /// have answered, making a response ambiguous. Like studio-text.js
+    /// allow one recheck after a consumed slot, never on silence alone.
+    /// A slot previously retired by the core has already left this FIFO.
+    pub fn ambiguous(&mut self, now: Instant) {
+        if self.recheck.is_none()
+            && let Some(latest) = self.reads.back()
+            && !latest.stale
+            && now + COPY_DELAY < latest.deadline
+        {
+            self.recheck = Some(now + COPY_DELAY);
+        }
+    }
+
     fn next(&mut self, now: Instant) -> Option<Ticket> {
         let ticket = self.reads.pop_front()?;
         if ticket.stale || now >= ticket.deadline {
-            // ARD does not echo our request id. An earlier request may
-            // never have answered, making this response ambiguous. Match
-            // studio-text.js: only a consumed slot may trigger one recheck.
-            if self.recheck.is_none()
-                && let Some(latest) = self.reads.back()
-                && !latest.stale
-                && now + COPY_DELAY < latest.deadline
-            {
-                self.recheck = Some(now + COPY_DELAY);
-            }
+            self.ambiguous(now);
             return None;
         }
         self.recheck = None;
