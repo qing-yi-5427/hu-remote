@@ -145,11 +145,16 @@ impl SessionControl {
         }
     }
 
-    /// The visible surface may accept local interactions. This is a snapshot
-    /// for the UI and the cursor sampler. The writer checks the gate again.
+    /// A confirmed, writable screen may still accept ordinary keystrokes
+    /// while a resize is waiting for the new coordinate system.
+    pub fn accepts_keyboard_input(&self) -> bool {
+        !self.shared.closed.load(Ordering::Acquire) && self.shared.advanced.writable().is_ok()
+    }
+
+    /// Snapshot for actions requiring stable geometry, including pointer
+    /// sampling and capture. The writer rechecks the appropriate gate.
     pub fn accepts_input(&self) -> bool {
-        !self.shared.closed.load(Ordering::Acquire)
-            && self.shared.advanced.writable().is_ok()
+        self.accepts_keyboard_input()
             && self
                 .shared
                 .advanced
@@ -1574,6 +1579,69 @@ mod tests {
     }
 
     #[test]
+    fn pending_hp_resize_suppresses_pointer_but_keeps_keyboard_wire_order() {
+        use crate::{
+            hp_control::{DisplayRequest, StreamConfig, VideoCodec},
+            video::{Route, VideoOptions},
+        };
+        let mut rfb = MemoryRfb::new();
+        let video = VideoOptions::new(VideoCodec::H264, Arc::new(|_| {}));
+        Arc::get_mut(&mut rfb.shared).unwrap().advanced.route =
+            Some(Route::new(true, Some(video), None).unwrap());
+        let shared = rfb.shared.clone();
+        let route = shared.advanced.route.as_ref().unwrap();
+        let control = SessionControl {
+            _lifetime: Arc::new(ControlLifetime(Arc::downgrade(&shared))),
+            shared: shared.clone(),
+        };
+        assert!(!control.accepts_keyboard_input());
+        route.encrypted();
+        let mut stream = StreamConfig {
+            generation: 1,
+            ..Default::default()
+        };
+        stream.answer.video.width = 2;
+        stream.answer.video.height = 1;
+        route.activated(stream);
+        assert!(control.before_present(1) && control.presented(1));
+        assert!(control.accepts_input());
+        assert!(
+            route
+                .begin_resize(DisplayRequest::new(1440, 900, 1), false)
+                .unwrap()
+        );
+        assert!(control.accepts_keyboard_input());
+        assert!(!control.accepts_input());
+        let mut state = PointerState::default();
+        for input in [
+            Input::Key {
+                keysym: 97,
+                pressed: true,
+            },
+            Input::Pointer {
+                x: 1,
+                y: 0,
+                buttons: 1,
+                geometry: shared.geometry().2,
+            },
+            Input::Key {
+                keysym: 97,
+                pressed: false,
+            },
+        ] {
+            input.send(&rfb.outbound, &shared, &mut state).unwrap();
+        }
+        assert_eq!(
+            rfb.outbound.lock().unwrap().inner,
+            [4, 1, 0, 0, 0, 0, 0, 97, 4, 0, 0, 0, 0, 0, 0, 97]
+        );
+        route.resize_done(true);
+        assert!(control.accepts_input());
+        control.disconnect();
+        assert!(!control.accepts_keyboard_input());
+    }
+
+    #[test]
     fn negotiated_cursor_is_coalesced_without_becoming_available_before_first_frame() {
         use crate::{
             hp_control::{StreamConfig, VideoCodec},
@@ -1698,6 +1766,7 @@ mod tests {
                 &[10, 0, 0, u8::from(may_send)]
             );
             assert_eq!(control.accepts_input(), may_send);
+            assert_eq!(control.accepts_keyboard_input(), may_send);
             assert_eq!(control.request_clipboard().is_ok(), may_send);
             assert_eq!(control.set_view_only(false).is_ok(), !locked);
             assert_eq!(control.accepts_input(), !locked);

@@ -317,7 +317,8 @@ impl Studio {
 
         let mut exchanging = false;
         if let (Some(exchange), Some(v)) = (&mut self.exchange, &self.viewer) {
-            let blocked = self.licenses.is_some()
+            let blocked = !v.has_frame()
+                || self.licenses.is_some()
                 || self.display.is_some()
                 || self.diagnostics.is_some()
                 || self.controls.blocking()

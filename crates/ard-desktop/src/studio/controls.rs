@@ -90,7 +90,10 @@ impl Controls {
         }
         if !viewer.profile.read_only {
             if ui
-                .button(t("锁定鼠标"))
+                .add_enabled(
+                    viewer.can_type() && viewer.control.accepts_input(),
+                    egui::Button::new(t("锁定鼠标")),
+                )
                 .on_hover_text(t("按 Esc 解除锁定"))
                 .clicked()
             {
@@ -226,12 +229,14 @@ impl Studio {
         let tools = &mut self.controls;
         if tools.lock_requested && !egui::Popup::is_any_open(ctx) {
             tools.lock_requested = false;
-            if !v.control.accepts_input() || !v.input.set_pointer_lock(ctx, &v.control, true) {
+            if !v.can_type()
+                || !v.control.accepts_input()
+                || !v.input.set_pointer_lock(ctx, &v.control, true)
+            {
                 v.show_notice(ctx, t("当前窗口无法锁定鼠标。"));
             }
         }
-        if v.input.take_keyboard_request() && v.control.accepts_input() && ctx.input(|i| i.focused)
-        {
+        if v.input.take_keyboard_request() && v.can_type() && ctx.input(|i| i.focused) {
             let opened = std::env::var_os("SystemRoot").and_then(|root| {
                 std::process::Command::new(PathBuf::from(root).join("System32").join("osk.exe"))
                     .spawn()

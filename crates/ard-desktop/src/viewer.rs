@@ -169,7 +169,7 @@ impl Viewer {
     }
 
     pub fn stop(&mut self) -> Option<crate::studio::media::Retiring> {
-        self.input.release(&self.control);
+        self.prepare_dialog();
         self.control.disconnect();
         self.player.take().map(|player| player.retire())
     }
@@ -217,11 +217,8 @@ impl Viewer {
     }
 
     fn update_clipboard_focus(&mut self, ctx: &egui::Context) {
-        self.clipboard.update_focus(
-            ctx,
-            &self.control,
-            self.profile.clipboard && !self.profile.read_only,
-        );
+        let active = self.profile.clipboard && self.can_type();
+        self.clipboard.update_focus(ctx, &self.control, active);
     }
 
     fn next_frame(&mut self) -> Option<Frame> {
@@ -284,11 +281,11 @@ impl Viewer {
     }
 
     pub fn has_frame(&self) -> bool {
-        self.texture.is_some()
-            || self
-                .player
-                .as_ref()
-                .is_some_and(|player| player.status.lock().unwrap().last.is_some())
+        // An older RFB texture cannot stand in for a failed HP presentation.
+        self.player.as_ref().map_or_else(
+            || self.texture.is_some() && self.control.rfb_active(),
+            |player| player.status.lock().unwrap().last.is_some(),
+        )
     }
     pub fn set_clipboard(&mut self, active: bool) {
         self.profile.clipboard = active;
@@ -298,7 +295,7 @@ impl Viewer {
     }
 
     pub fn can_type(&self) -> bool {
-        !self.profile.read_only && self.has_frame()
+        !self.profile.read_only && self.has_frame() && self.control.accepts_keyboard_input()
     }
 
     #[cfg(feature = "qa")]
@@ -307,7 +304,16 @@ impl Viewer {
     }
 
     pub fn prepare_dialog(&mut self) {
+        self.pan.cancel_drag();
+        self.clipboard.cancel_image_paste();
         self.input.release(&self.control);
+    }
+
+    fn suspend_canvas(&mut self, ctx: &egui::Context) {
+        // These paths do not reach RemoteInput::process. A pending paste or
+        // held button must not be replayed against a replacement picture.
+        self.prepare_dialog();
+        self.clipboard.update_focus(ctx, &self.control, false);
     }
 
     pub fn type_verified_password(&mut self, value: &str) {
@@ -358,7 +364,6 @@ impl Viewer {
             self.full_toolbar.bounds = Some(self.toolbar(ctx, mode, &mut action));
         }
         let blocked = egui::Popup::is_any_open(ctx) || self.text_entry || modal_open;
-        self.update_clipboard_focus(ctx);
         self.canvas(
             ctx,
             blocked,
@@ -602,6 +607,7 @@ impl Viewer {
                 let (rect, _) =
                     ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
                 if self.player.is_none() && self.texture.is_none() && frame.is_none() {
+                    self.suspend_canvas(ctx);
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -638,8 +644,7 @@ impl Viewer {
                         .as_ref()
                         .map_or(TextureOptions::LINEAR, |tex| tex.options);
                     self.paint_frame(ctx, frame, options);
-                    self.pan.cancel_drag();
-                    self.input.release(&self.control);
+                    self.suspend_canvas(ctx);
                     return;
                 };
                 let shortcut = Pan::shortcut(&self.profile);
@@ -666,6 +671,7 @@ impl Viewer {
                 if let Some(player) = &self.player {
                     self.video_position = crate::studio::media::position(&screen, pixels_per_point);
                     if !self.has_frame() {
+                        self.suspend_canvas(ctx);
                         painter.text(
                             rect.center(),
                             egui::Align2::CENTER_CENTER,
@@ -678,12 +684,18 @@ impl Viewer {
                     if !blocked && !self.profile.read_only && ctx.input(|i| !i.events.is_empty()) {
                         player.playback.note_input();
                     }
-                } else if let Some(texture) = &self.texture {
+                } else if let Some(texture) = &self.texture
+                    && self.control.rfb_active()
+                {
                     painter.image(texture.handle.id(), screen.image, uv, Color32::WHITE);
                 } else {
+                    self.suspend_canvas(ctx);
                     return;
                 }
-                let blocked = blocked || panning;
+                self.update_clipboard_focus(ctx);
+                // During resize the last picture is still valid. The writer
+                // blocks stale pointer coordinates but permits ordinary typing.
+                let blocked = blocked || panning || !self.control.accepts_keyboard_input();
                 self.input.process(
                     ctx,
                     &self.control,
@@ -769,7 +781,7 @@ impl Viewer {
                     },
                 );
             }
-            let available = self.profile.clipboard;
+            let available = self.profile.clipboard && self.can_type();
             if ui
                 .add_enabled(
                     available && self.profile.clipboard_to_mac,
@@ -812,6 +824,9 @@ impl Viewer {
         label: &str,
     ) {
         theme::command_menu(ui, Glyph::Keyboard, label, |ui| {
+            if !self.can_type() {
+                ui.disable();
+            }
             let bounds = ui.ctx().content_rect().size();
             ui.set_width((bounds.x - 30.).clamp(135., 280.));
             theme::menu_scroll(ui);
@@ -897,13 +912,15 @@ impl Viewer {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     send = ui
-                        .add_enabled_ui(!self.text.is_empty(), |ui| {
+                        .add_enabled_ui(!self.text.is_empty() && self.can_type(), |ui| {
                             theme::button(ui, t("输入到 Mac"), true)
                         })
                         .inner
                         .clicked();
                 });
             });
+        // Keep the draft open if the picture disappeared after the click.
+        let send = send && self.can_type();
         if send {
             self.prepare_dialog();
             if let Err(error) = self.control.type_text(&self.text) {
