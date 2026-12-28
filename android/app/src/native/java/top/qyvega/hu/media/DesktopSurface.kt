@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.opengl.GLES20.*
 import android.opengl.GLSurfaceView
+import android.widget.FrameLayout
 import top.qyvega.hu.SessionNative
 import top.qyvega.hu.input.DesktopBounds
 import java.nio.ByteBuffer
@@ -19,7 +20,8 @@ internal class DesktopSurface(
     private val epoch: Int,
     private val uploaded: (Int, Int) -> Unit,
     private val failed: () -> Unit,
-) : GLSurfaceView(context), GLSurfaceView.Renderer {
+    direct: Boolean,
+) : FrameLayout(context), GLSurfaceView.Renderer {
     /** Optional debug timing hook, called only for newly uploaded screen damage. */
     @Volatile internal var measure: ((Long, Long, Long) -> Unit)? = null
     private val es3 = context.getSystemService(ActivityManager::class.java)
@@ -37,13 +39,26 @@ internal class DesktopSurface(
     @Volatile private var placement: DesktopBounds? = null
     @Volatile private var stopped = false
 
-    init {
+    // Preserve the existing per-device switch. Direct owns an independent
+    // SurfaceView plane, while TextureView composites through the app window.
+    // Both share every line of the native damage uploader and shader.
+    val layer = if (direct) GLSurfaceView(context).apply {
         setEGLContextClientVersion(if (es3) 3 else 2)
         setEGLConfigChooser(8,8,8,0,0,0)
         preserveEGLContextOnPause = true
-        setRenderer(this)
-        renderMode = RENDERMODE_WHEN_DIRTY
-        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        setRenderer(this@DesktopSurface)
+        renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+    } else null
+    val texture = if (direct) null else DesktopTexture(context, this, es3, failed)
+
+    init {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        addView(layer ?: checkNotNull(texture), LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+    }
+
+    fun requestRender() {
+        if (stopped) return
+        layer?.requestRender() ?: texture?.requestRender()
     }
 
     fun place(bounds: DesktopBounds) {
@@ -51,7 +66,10 @@ internal class DesktopSurface(
         requestRender()
     }
 
-    fun stop() { stopped = true }
+    fun stop() {
+        stopped = true
+        texture?.stop()
+    }
 
     private fun shader(kind: Int, code: String): Int {
         val shader = glCreateShader(kind)

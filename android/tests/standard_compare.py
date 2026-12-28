@@ -180,13 +180,13 @@ class Emulator:
         return subprocess.check_output(self.adb + ["shell", shlex.join(args)], encoding="utf-8",
                                        stderr=subprocess.DEVNULL, timeout=timeout).strip()
 
-    def environment(self):
+    def environment(self, port=15900):
         sh = self.shell
         if (sh("getprop", "ro.kernel.qemu") != "1" or sh("cmd", "connectivity", "airplane-mode") != "enabled"
                 or sh("settings", "get", "global", "wifi_on") not in ("0", "3")):
             raise RuntimeError("use a disposable offline emulator with airplane mode on and Wi-Fi off")
         mappings = subprocess.check_output(self.adb + ["reverse", "--list"], encoding="utf-8", timeout=8)
-        if not any(row.split()[-2:] == ["tcp:15900", "tcp:15900"] for row in mappings.splitlines()):
+        if not any(row.split()[-2:] == ["tcp:15900", f"tcp:{port}"] for row in mappings.splitlines()):
             raise RuntimeError("expected the loopback fixture reverse mapping on port 15900")
         version = re.search(r"Current WebView package.*?,\s*([\d.]+)", sh("dumpsys", "webviewupdate"))
         abi = sh("getprop", "ro.product.cpu.abi")
@@ -205,12 +205,12 @@ class Emulator:
             raise ValueError("APK hash unavailable")
         return digest
 
-    def instrument(self, variant, seconds):
+    def instrument(self, variant, seconds, runner=RUNNER):
         output = self.shell("am", "instrument", "-w", "-e", "class",
                             "top.qyvega.hu.ViewerAndroidTest#encryptedDesktop",
                             "-e", "huMacFixture", "true", "-e", "huStandardProfile", variant,
                             "-e", "huStandardSeconds", str(seconds), "-e", "huStandardAuto", "true",
-                            RUNNER, timeout=seconds + 60)
+                            runner, timeout=seconds + 60)
         if "OK (1 test)" not in output:
             # Keep the fixture's private URL and all instrumentation logs local.
             for reason in ("WebView profile modules unavailable", "Expected encrypted standard WebView fixture"):
@@ -218,8 +218,8 @@ class Emulator:
                     raise RuntimeError(reason)
             raise RuntimeError("profile instrumentation failed")
 
-    def profile(self):
-        return json.loads(self.shell("run-as", DEBUG, "cat", "files/standard-profile.json"))
+    def profile(self, package=DEBUG):
+        return json.loads(self.shell("run-as", package, "cat", "files/standard-profile.json"))
 
 
 def stages(raw, variant):

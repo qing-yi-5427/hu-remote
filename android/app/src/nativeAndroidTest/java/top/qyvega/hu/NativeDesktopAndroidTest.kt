@@ -51,7 +51,7 @@ class NativeDesktopAndroidTest {
                     result = activity.window.decorView.desktop()
                 }
             }
-            result?.holder?.surface?.isValid == true
+            result?.layer?.holder?.surface?.isValid == true || result?.texture?.isAvailable == true
         }
         return checkNotNull(result)
     }
@@ -61,7 +61,15 @@ class NativeDesktopAndroidTest {
         val out = Bitmap.createBitmap(960,600,Bitmap.Config.ARGB_8888)
         var result = -1
         try {
-            PixelCopy.request(this, out, { result = it; done.countDown() }, Handler(Looper.getMainLooper()))
+            val main = Handler(Looper.getMainLooper())
+            if (layer != null) {
+                PixelCopy.request(layer, out, { result = it; done.countDown() }, main)
+            } else {
+                main.post {
+                    if (texture?.getBitmap(out) != null) result = PixelCopy.SUCCESS
+                    done.countDown()
+                }
+            }
             assertTrue(done.await(3,TimeUnit.SECONDS))
             if (result == PixelCopy.ERROR_SOURCE_NO_DATA) return 0
             assertEquals(PixelCopy.SUCCESS,result)
@@ -76,14 +84,17 @@ class NativeDesktopAndroidTest {
         onActivity { activity -> action(checkNotNull(activity.session?.web)) }
     }
 
-    private fun useDesktop(profile: Profile = peer, run: ActivityScenario<MainActivity>.(DesktopSurface) -> Unit) {
+    private fun useDesktop(profile: Profile = peer, direct: Boolean = true,
+                           run: ActivityScenario<MainActivity>.(DesktopSurface) -> Unit) {
         val prefs = Preferences(context)
         val sync = prefs.flag("sync",true)
         val reconnect = prefs.flag("reconnect",true)
+        val raw = prefs.flag("nativeRaw",true)
         Relay.forget(context,profile.host,profile.port)
         try {
             prefs.set("sync", false)
             prefs.set("reconnect",true)
+            prefs.set("nativeRaw",direct)
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 scenario.onActivity { it.open(profile,Login("fixture-pass")) }
                 scenario.run(scenario.plane())
@@ -92,6 +103,7 @@ class NativeDesktopAndroidTest {
         } finally {
             prefs.set("sync",sync)
             prefs.set("reconnect",reconnect)
+            prefs.set("nativeRaw",raw)
             Relay.forget(context,profile.host,profile.port)
         }
     }
@@ -110,12 +122,31 @@ class NativeDesktopAndroidTest {
         assertTrue(near(surface.rgb(.75f,.75f),249,192,63))
     }
 
+    @Test fun compositedWindowSwitchKeepsDirtyRegionsAndScaling() = useDesktop(direct = false) { surface ->
+        assertNull(surface.layer)
+        assertNotNull(surface.texture)
+        await("initial window pixels") { near(surface.rgb(.75f,.25f),40,184,134) }
+        input {
+            it.pipe.move(.25f,.25f,false)
+            it.pipe.button(1)
+            it.pipe.button(0)
+        }
+        await("window click echo") { near(surface.rgb(.255f,.257f),244,244,244) }
+        assertTrue(near(surface.rgb(.75f,.75f),249,192,63))
+        input { it.pipe.zoomAtPointer(3f) }
+        await("window zoom") { near(surface.rgb(.625f,.375f),239,76,89) }
+        input { it.pipe.zoomAtPointer(.25f) }
+        await("window fit") { near(surface.rgb(.625f,.375f),40,184,134) }
+    }
+
     @Test fun contextLossAndSparseUpdateRepopulateAllTextures() = useDesktop { surface ->
         await("initial raster") { near(surface.rgb(.75f,.75f),249,192,63) }
         onActivity {
-            surface.preserveEGLContextOnPause = false
-            surface.onPause()
-            surface.onResume()
+            checkNotNull(surface.layer).apply {
+                preserveEGLContextOnPause = false
+                onPause()
+                onResume()
+            }
         }
         SystemClock.sleep(250)
         input {
@@ -151,7 +182,7 @@ class NativeDesktopAndroidTest {
                 await("credentialed reconnect",15_000) { link.count.get() >= 2 }
                 val next = plane()
                 assertNotSame(old,next)
-                assertFalse(old.holder.surface.isValid)
+                assertFalse(checkNotNull(old.layer).holder.surface.isValid)
                 await("replacement raster") { near(next.rgb(.75f,.25f),40,184,134) }
                 input {
                     // A reconnect may reuse the overlay, but an older editor

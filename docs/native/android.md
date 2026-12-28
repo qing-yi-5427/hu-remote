@@ -73,3 +73,18 @@ SurfaceView 回调、SurfaceFlinger 的层呈现、首包到提交和实际端�
 预览版包名为 `top.qyvega.hu.nativeqa.preview`，输出 `android/app/build/native/outputs/apk/preview/app-preview.apk` 和 `android/app/build/native/outputs/hu-android-aac-source.zip`。仅需复核则运行 `python -B android/tools/verify_native.py <apk> <zip>`。Gradle 单独构建时须先准备 JNI 与 AAC 库，再检查离线许可。运行完整回归用调试版的两个 APK，路径分别为 `apk/debug/app-debug.apk` 与 `apk/androidTest/debug/app-debug-androidTest.apk`。测试专用的强制兼容解码仅在调试版生效。
 
 R8 调试构建复测于本轮通过 30 项模拟器测试，0 跳过，93.0 s。系统 MediaCodec 音频窗口 5334 ms，音频 100.1 帧/s，视频提交 59.9 次/s，AudioTrack 欠载 0，首包至呈现提交的 P50/P95/P99 为 30.935/49.930/52.255 ms。该指标包含组包、解码和排队，不含显示器实际扫描。启动预热中记录 57 个仅用于参考的解码单元，稳定窗口内该计数增量为 0。Kotlin 单元测试 211 通过，Rust JNI 9 通过。
+
+## 阶段四，标准桌面显示开关与交替采样
+
+原版的“标准桌面原生显示”设置仍按设备保存。开启时标准桌面直接使用独立 GLSurfaceView，关闭时通过 TextureView 在主窗口中合成。两条路径共享 Rust 损坏矩形上传、分块、缩放和相同的 GPU 着色程序。增加关闭开关后检查实际像素、点击回显、相邻区域和缩放恢复的用例。含新增用例的整套模拟器回归 31 通过，0 跳过，93.0 s。
+
+原屏对照脚本要求已安装 v0.3.5 与原生两套调试版及对应测试包。用 `python -B android/tests/native_compare.py --disposable-emulator emulator-5588 --output android/.qa/standard.json --seconds 12 --pairs 1` 交替采样，另加 `--grid` 使用九区轮换。默认 4 对，每轮 120 秒。脚本启动仅限回环的临时动态服务，核对安装包哈希、活动图层和网络隔离，自动撤销本次的端口映射。仪器预热与配对样本分开，配对阶段按原应用默认显示路径运行。
+
+| 原屏 960×600，60 Hz 动态源 | 层呈现 Hz | 帧间隔 P50/P95/P99 ms | 主进程 CPU，1 核为 100% | 采样后主进程 PSS KiB |
+| --- | --- | --- | --- | --- |
+| 中央更新 12 s，旧窗口 | 56.64 | 15.782 / 28.964 / 35.649 | 92.25% | 96703 |
+| 中央更新 12 s，原生独立层 | 59.61 | 16.612 / 23.361 / 28.277 | 64.43% | 53364 |
+| 九区轮换首对 20 s，旧窗口 | 57.19 | 16.677 / 25.027 / 34.314 | 95.02% | 96696 |
+| 九区轮换首对 20 s，原生独立层 | 59.45 | 16.556 / 22.729 / 28.360 | 62.46% | 53517 |
+
+以上均为早期诊断样本。宿主机 CPU 峰值 67.77% 至 76.27%，超过原有 40% 上限，无有效验收对。九区第二对在旧端开始时发生图层运动未覆盖整个窗口，脚本报错并保留不完整标记。P50 取实际中位数。CPU 由应用主进程的时钟计数计算，PSS 使用 Android App Summary，仅反映本进程，未包含旧版分离的 WebView 渲染进程、系统媒体服务或独立 GPU 显存。测量时间相邻的回调不等同于端到端测量。

@@ -641,7 +641,10 @@ class Tablet:
                     expected = 1
                     if full:
                         # RawSurfaceAndroidTest uses @SdkSuppress(minSdkVersion = 34).
-                        expected = 30 if self.native or int(self.run("shell", "getprop", "ro.build.version.sdk")) >= 34 else 26
+                        if self.native:
+                            expected = 31
+                        else:
+                            expected = 30 if int(self.run("shell", "getprop", "ro.build.version.sdk")) >= 34 else 26
                     self.test(args, expected, max(240, (32 + 7 * (log.windows - 1)) * cycles + 15))
                 finally:
                     if measure_udp:

@@ -208,7 +208,8 @@ internal class Viewer(
         val attempt = epoch
         surface = DesktopSurface(a, handle, attempt,
             { w, h -> if (current && attempt == epoch) rendered(w, h) },
-            { if (current && attempt == epoch) s.fail(a.t("查看器已停止")) })
+            { if (current && attempt == epoch) s.fail(a.t("查看器已停止")) },
+            direct = a.prefs.flag("nativeRaw", true))
             .also { display.addView(it, MATCH, MATCH) }
     }
 
@@ -346,7 +347,7 @@ internal class Viewer(
                 playback?.let { return s.event("stats", it.stats()) }
                 val sample = JSONObject().put("width", desktopWidth).put("height", desktopHeight)
                     .put("codec", "standard").put("encrypted", true).put("reduced", reduced)
-                    .put("nativeRaw", true).put("audio", false)
+                    .put("nativeRaw", surface?.layer != null).put("audio", false)
                 val now = SystemClock.elapsedRealtime()
                 if (now - sampled >= 970) {
                     val count = SessionNative.updates(handle, epoch)
