@@ -73,3 +73,9 @@ cargo test --locked -p macdesk-studio --lib -- --test-threads=1
 ## 来源和许可
 
 源自 v0.3.5 参考实现的文件保留 MPL-2.0 标识。AVC 包格式同时保留 Mirra 0.21 的授权来源，见 `nal.rs` 和 [vendor/viewer/LICENSE](../../vendor/viewer/LICENSE)。发行时应提供对应 MPL 文件源码及修改，保留原始通知。共享代码不需要载入旧 JS 或 WebAssembly。
+
+## 持续拥塞下的完整画面
+
+调用 `reference_only(now, android)` 只读地计算可以省略显示的 DON。所有输入仍按顺序送入解码器。只有平台收到非空省略请求后，才用同一时间和实际接受的 DON 调用 `commit_reference_only(now, android, &omitted)`。在收到该目标或更新画面的 FIFO 提交确认前，`catching_up()` 返回 true，禁止继续把目标向后移动，也禁止批次优化略过它。更早的图层会被释放，参考帧完成时仍需 `retire(don)`。旧输出晚到时按过时图层计数，不能重新绘制。该保护对应基线 `video-sink.js` 的 `_catchUpSource` 和 `_minimumSource`。
+
+`cargo test -p ard-core hp_media::capture_tests -- --include-ignored --test-threads=1` 覆盖 640 条持续到达的条带与 10 次有界追帧、捕获号回绕、延迟 ACK、部分接受及旧组释放，并与原 JS 定时参考做差分。

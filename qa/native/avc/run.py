@@ -6,12 +6,12 @@ import argparse
 import json
 import msvcrt
 import os
-from pathlib import Path
 import re
 import struct
 import subprocess
 import tempfile
 import uuid
+from pathlib import Path
 
 import win32event
 import win32process
