@@ -473,6 +473,8 @@ fn encrypted_loopback() {
         username: "fixture".to_owned(),
         ..Profile::default()
     };
+    exchange.setup(&ctx, c, &profile);
+    assert!(exchange.writable_for(c));
     let deadline = Instant::now() + Duration::from_secs(30);
     let keep_frame = std::cell::Cell::new(false);
     let next = || loop {
@@ -529,7 +531,6 @@ fn encrypted_loopback() {
     };
     let names = files::finder_paths(&selection).unwrap();
     assert_eq!(names, ["/Users/fixture/Downloads/hu-loopback.txt"]);
-    exchange.writable = true;
     exchange.open(Page::Download, &profile);
     exchange.path = names[0].clone();
     exchange.download(&ctx, c);
@@ -623,7 +624,7 @@ fn encrypted_loopback() {
         ),
     );
     pump(&mut exchange);
-    assert!(std::fs::read(saved).unwrap() == bytes);
+    assert!(std::fs::read(&saved).unwrap() == bytes);
     assert!(exchange.receipt.is_none());
     assert!(c.set_view_only(true).is_ok());
     assert!(
@@ -635,6 +636,18 @@ fn encrypted_loopback() {
             .is_err()
     );
     c.set_view_only(false).unwrap();
+    // A final event from the old grant can arrive before the next setup.
+    exchange.open(Page::Upload, &profile);
+    exchange.progress = Some(Progress::new(true, "old.bin".into(), 0));
+    exchange
+        .selected
+        .extend([tmp.path().join("old.bin"), saved]);
+    exchange.event(&ctx, c, StudioEvent::Uploaded("old.bin".into()));
+    assert!(!exchange.busy() && !exchange.blocking());
+    assert!(exchange.selected.is_empty() && exchange.uploaded.is_empty());
+    assert!(!exchange.writable_for(c));
+    exchange.setup(&ctx, c, &profile);
+    assert!(exchange.writable_for(c));
     keep_frame.set(true);
     crate::input::interrupted_image_fixture(c, || {
         c.request_clipboard().unwrap();

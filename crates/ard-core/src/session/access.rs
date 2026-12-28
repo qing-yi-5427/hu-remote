@@ -51,6 +51,11 @@ pub struct ExchangePermit {
 }
 
 impl ExchangePermit {
+    /// Check the session identity as well as the lifetime of this grant.
+    pub fn valid_for(&self, control: &SessionControl) -> bool {
+        std::ptr::eq(self.owner.as_ptr(), std::sync::Arc::as_ptr(&control.shared)) && self.valid()
+    }
+
     pub fn valid(&self) -> bool {
         self.owner.upgrade().is_some_and(|shared| {
             !shared.closed.load(Ordering::Acquire)

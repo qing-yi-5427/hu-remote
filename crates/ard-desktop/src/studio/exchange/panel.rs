@@ -29,7 +29,7 @@ impl Exchange {
     pub fn send_button(&mut self, ui: &mut Ui, c: &SessionControl, p: &Profile) {
         self.setup(ui.ctx(), c, p);
         ui.add_enabled_ui(
-            self.writable && !self.blocking() && !self.cancelling,
+            self.writable_for(c) && !self.blocking() && !self.cancelling,
             |ui| {
                 if theme::command(ui, Glyph::Folder, "")
                     .on_hover_text(t("发送文件"))
@@ -52,7 +52,7 @@ impl Exchange {
 
     pub fn menu(&mut self, ui: &mut Ui, c: &SessionControl, p: &Profile) -> [egui::Response; 3] {
         self.setup(ui.ctx(), c, p);
-        let enabled = self.writable && !self.blocking() && !self.cancelling;
+        let enabled = self.writable_for(c) && !self.blocking() && !self.cancelling;
         [
             ("发送文件", Page::Upload),
             ("接收文件", Page::Download),
@@ -82,9 +82,17 @@ impl Exchange {
             });
             theme::modal_body(ui, 520., title, |ui| {
                 self.feedback(ui);
-                ui.add_enabled_ui(!self.busy() && self.writable && self.focused, |ui| {
-                    contents(self, ui);
-                });
+                ui.add_enabled_ui(
+                    !self.busy()
+                        && self
+                            .permit
+                            .as_ref()
+                            .is_some_and(ard_core::ExchangePermit::valid)
+                        && self.focused,
+                    |ui| {
+                        contents(self, ui);
+                    },
+                );
             });
             theme::modal_actions(ui, |ui| {
                 let label = if self.busy() { "取消" } else { "关闭" };
@@ -97,6 +105,10 @@ impl Exchange {
         let Some(page) = self.page else {
             return;
         };
+        if !self.writable_for(c) {
+            self.revoke(c);
+            return;
+        }
         let response = self.modal(ctx, page, |panel, ui| {
             if panel.receipt.is_some() {
                 ui.push_id("receipt", |ui| panel.receipt_ui(ui, c));
@@ -254,7 +266,7 @@ impl Exchange {
                 .add_enabled(self.to_mac, Button::new(t("发送 Windows 文本")))
                 .clicked()
             {
-                match crate::clipboard::read_selected_text(self.hwnd, c)
+                match crate::clipboard::read_selected_text(self.hwnd, self.permit.as_ref())
                     .and_then(|text| c.clipboard(&text).map_err(|_| "操作失败。"))
                 {
                     Ok(()) => {

@@ -8,7 +8,7 @@ use super::{
     files::{self, Destination, Source},
     sync::ImageSync,
 };
-use ard_core::{PreparedClipboardImage, SessionControl};
+use ard_core::{ExchangePermit, PreparedClipboardImage};
 use eframe::egui;
 use macdesk_studio::Images;
 use sha2::{Digest, Sha256};
@@ -133,7 +133,7 @@ impl Drop for Worker {
 impl Worker {
     pub fn start(
         ctx: &egui::Context,
-        c: &SessionControl,
+        permission: ExchangePermit,
         hwnd: isize,
         sync: &ImageSync,
         op: Op,
@@ -160,26 +160,22 @@ impl Worker {
             hwnd,
         };
         let ctx = ctx.clone();
-        let control = c.clone();
         thread::Builder::new()
             .name("hu-exchange".into())
             .spawn(move || {
-                let allowed = || gate.valid() && control.accepts_input();
+                let live = || gate.live.load(Ordering::Acquire) && permission.valid();
+                let allowed = || gate.valid() && permission.valid();
                 let perform = || -> Result<Done> {
+                    if !live() {
+                        return Err(Failure::Cancelled);
+                    }
                     match op {
                         Op::Save(dest, data) => {
-                            dest.save_content(&data, || {
-                                gate.live.load(Ordering::Acquire) && control.accepts_input()
-                            })
-                            .map_err(|_| Failure::Invalid("保存失败，请重新选择位置。"))?;
+                            dest.save_content(&data, live)
+                                .map_err(|_| Failure::Invalid("保存失败，请重新选择位置。"))?;
                             Ok(Done::Saved)
                         }
-                        Op::Prepare(path) => {
-                            if !gate.live.load(Ordering::Acquire) || !control.accepts_input() {
-                                return Err(Failure::Cancelled);
-                            }
-                            Ok(Done::Stage(path, files::Stage::create().ok()))
-                        }
+                        Op::Prepare(path) => Ok(Done::Stage(path, files::Stage::create().ok())),
                         Op::Load(path) => files::open(&path, files::FILE_LIMIT)
                             .map(Done::Loaded)
                             .map_err(Failure::Invalid),
@@ -225,7 +221,11 @@ impl Worker {
                     }
                 };
                 let outcome = perform();
-                let _ = tx.send(outcome);
+                let _ = tx.send(if live() {
+                    outcome
+                } else {
+                    Err(Failure::Cancelled)
+                });
                 ctx.request_repaint();
             })
             .map_err(|_| Failure::Invalid("无法启动文件传输任务。"))?;

@@ -116,7 +116,8 @@ fn measured() {
     };
     let buffered = std::env::var_os("HU_TEST_BUFFERED").is_some_and(|v| v == "1");
     let mut exchange = Exchange::new(0);
-    exchange.writable = true;
+    exchange.setup(&ctx, c, &profile);
+    assert!(exchange.writable_for(c));
     barrier(&session);
     let started = Instant::now();
     let mut saving = Duration::ZERO;

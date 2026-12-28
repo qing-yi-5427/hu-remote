@@ -131,6 +131,9 @@ fn exchange_permit_survives_geometry_but_not_even_a_brief_read_only_transition()
     let (rfb, control) = presented();
     let route = rfb.shared.advanced.route.as_ref().unwrap();
     let before = control.exchange_permit().unwrap();
+    let (_other, another) = presented();
+    assert!(before.valid_for(&control.clone()));
+    assert!(!before.valid_for(&another));
     assert!(route.begin_resize(NEXT, false).unwrap());
     assert!(!control.accepts_input());
     assert!(before.valid());

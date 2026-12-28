@@ -3,7 +3,7 @@ use std::num::{NonZeroIsize, NonZeroU32};
 use std::time::{Duration, Instant};
 
 use crate::studio::exchange::{COPY_DELAY, COPY_WINDOW, ImageSync, Read as ImageRead};
-use ard_core::{Error, SessionControl};
+use ard_core::{Error, ExchangePermit, SessionControl};
 use clipboard_win::{Clipboard as WindowsClipboard, formats::Unicode, raw};
 use eframe::egui;
 use zeroize::Zeroizing;
@@ -284,7 +284,17 @@ impl State {
     }
 }
 
+// Plain RFB has a text-only path. Studio requests attach the original
+// exchange grant so a brief revocation cannot revive an in-flight copy.
+fn allowed(control: &SessionControl, grant: Option<&ExchangePermit>) -> bool {
+    grant.map_or_else(
+        || control.accepts_keyboard_input(),
+        |permit| permit.valid_for(control),
+    )
+}
+
 pub struct Clipboard {
+    grant: Option<ExchangePermit>,
     owner: Option<NonZeroIsize>,
     state: State,
     next_work: Instant,
@@ -302,6 +312,7 @@ impl Clipboard {
         Self {
             owner: NonZeroIsize::new(hwnd),
             state: State::new(),
+            grant: None,
             next_work: now,
             next_remote: now,
             last_activity: now,
@@ -323,7 +334,7 @@ impl Clipboard {
     }
 
     pub(crate) fn accepts_local_keys(&self, control: &SessionControl) -> bool {
-        self.state.active && control.accepts_input() && foreground(self.owner)
+        self.state.active && allowed(control, self.grant.as_ref()) && foreground(self.owner)
     }
 
     pub(crate) fn image_guard(&self, sequence: u32) -> Option<crate::studio::exchange::PasteGuard> {
@@ -371,7 +382,24 @@ impl Clipboard {
     }
 
     pub fn update_focus(&mut self, ctx: &egui::Context, control: &SessionControl, enabled: bool) {
-        let enabled = enabled && (self.to_mac || self.to_windows) && control.accepts_input();
+        let studio = self.images.is_some() && control.supports_clipboard_requests();
+        if self.grant.as_ref().is_some_and(|p| !p.valid_for(control)) {
+            self.grant = None;
+            // Reset pending requests even if control was restored between polls.
+            if self.state.update(false, false, None) {
+                let _ = control.set_clipboard_notifications(false);
+            }
+            if let Some(images) = &self.images {
+                images.revoke();
+            }
+        }
+        if studio && enabled && self.grant.is_none() {
+            self.grant = control.exchange_permit();
+        }
+        let enabled = enabled
+            && (self.to_mac || self.to_windows)
+            && (!studio || self.grant.is_some())
+            && allowed(control, self.grant.as_ref());
         let focused = ctx.input(|input| input.focused);
         if self.state.enabled == enabled && self.state.active == (enabled && focused) {
             return;
@@ -544,7 +572,10 @@ impl Clipboard {
     }
 
     fn send_allowed(&self, control: &SessionControl) -> bool {
-        self.to_mac && self.state.active && control.accepts_input() && foreground(self.owner)
+        self.to_mac
+            && self.state.active
+            && allowed(control, self.grant.as_ref())
+            && foreground(self.owner)
     }
 
     pub fn paste(&mut self, control: &SessionControl) -> bool {
@@ -614,12 +645,13 @@ impl Clipboard {
             }
         };
         let owner = self.owner;
+        let grant = self.grant.clone();
         self.send_observed(sequence, text, explicit, |text| {
             // Hashing or delayed text rendering may have taken time.
             if !same_copy(
                 sequence,
                 raw::seq_num(),
-                control.accepts_input() && foreground(owner),
+                allowed(control, grant.as_ref()) && foreground(owner),
             ) {
                 return Err(Error::Input(LOCAL_CHANGED));
             }
@@ -673,7 +705,7 @@ impl Clipboard {
 
     pub fn poll(&mut self, ctx: &egui::Context, control: &SessionControl) -> Option<&'static str> {
         let now = Instant::now();
-        if !control.accepts_input()
+        if !allowed(control, self.grant.as_ref())
             || (!(self.state.active && foreground(self.owner)) && !self.state.finishing_copy(now))
         {
             self.state.deliberate = None;
@@ -821,7 +853,7 @@ impl Clipboard {
                         && raw::seq_num() == request.sequence
                         && (self.state.active && foreground(self.owner)
                             || kind == ImageRead::Copy && self.state.finishing_copy(now))
-                        && control.accepts_input()
+                        && allowed(control, self.grant.as_ref())
                         && control.request_clipboard().is_ok()
                 })
             {
@@ -851,8 +883,11 @@ impl Clipboard {
 
     fn apply_incoming(&mut self, now: Instant, control: &SessionControl) -> Option<&'static str> {
         let owner = self.owner;
+        let grant = self.grant.clone();
         self.apply_candidate(now, raw::seq_num(), |candidate| {
-            write_windows(owner.ok_or(())?, candidate, || control.accepts_input())
+            write_windows(owner.ok_or(())?, candidate, || {
+                allowed(control, grant.as_ref())
+            })
         })
     }
 
@@ -1023,9 +1058,9 @@ fn write_windows(
 
 pub(crate) fn read_selected_text(
     hwnd: isize,
-    control: &SessionControl,
+    permit: Option<&ExchangePermit>,
 ) -> Result<Zeroizing<String>, &'static str> {
-    let active = || foreground(NonZeroIsize::new(hwnd)) && control.accepts_input();
+    let active = || foreground(NonZeroIsize::new(hwnd)) && permit.is_some_and(|p| p.valid());
     if !active() {
         return Err("请先激活查看窗口。");
     }
@@ -1044,13 +1079,14 @@ pub(crate) fn read_selected_text(
 /// A manual read may only replace the foreground viewer's pinned copy.
 pub(crate) fn write_received_text(
     hwnd: isize,
-    control: &SessionControl,
+    permit: Option<&ExchangePermit>,
     expected: u32,
     text: &str,
 ) -> Result<Option<u32>, ()> {
     let owner = NonZeroIsize::new(hwnd).ok_or(())?;
+    let permit = permit.ok_or(())?;
     if !foreground(Some(owner))
-        || !control.accepts_input()
+        || !permit.valid()
         || expected == 0
         || text.len() > MAX_TEXT_BYTES
         || text.contains('\0')
@@ -1064,11 +1100,9 @@ pub(crate) fn write_received_text(
         kind: RequestKind::Manual,
         previous: None,
     };
-    Ok(
-        write_windows(owner, &candidate, || control.accepts_input())?
-            .flatten()
-            .map(NonZeroU32::get),
-    )
+    Ok(write_windows(owner, &candidate, || permit.valid())?
+        .flatten()
+        .map(NonZeroU32::get))
 }
 
 fn signature(text: &str) -> u64 {

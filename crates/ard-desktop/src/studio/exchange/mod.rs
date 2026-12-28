@@ -16,7 +16,7 @@ mod worker;
 pub(crate) use sync::{COPY_DELAY, COPY_WINDOW, ImageSync, PASTE_TIMEOUT, PasteGuard, Read};
 
 use crate::{i18n::t, profiles::Profile};
-use ard_core::{SessionControl, StudioEvent};
+use ard_core::{ExchangePermit, SessionControl, StudioEvent};
 use clipboard_win::raw;
 use eframe::egui;
 use std::{
@@ -75,7 +75,7 @@ pub(crate) struct Exchange {
     cancelling: bool,
     to_mac: bool,
     to_windows: bool,
-    writable: bool,
+    permit: Option<ExchangePermit>,
     focused: bool,
     home: Option<String>,
     folder: String,
@@ -104,7 +104,7 @@ impl Exchange {
             cancelling: false,
             to_mac: false,
             to_windows: false,
-            writable: false,
+            permit: None,
             focused: false,
             home: None,
             folder: String::new(),
@@ -126,6 +126,11 @@ impl Exchange {
     }
     pub fn blocking(&self) -> bool {
         self.page.is_some()
+    }
+    fn writable_for(&self, c: &SessionControl) -> bool {
+        self.permit
+            .as_ref()
+            .is_some_and(|permit| permit.valid_for(c))
     }
     fn busy(&self) -> bool {
         self.worker.is_some()
@@ -158,6 +163,19 @@ impl Exchange {
         self.finder.clear();
         self.draft = Zeroizing::default();
     }
+    fn revoke(&mut self, c: &SessionControl) {
+        self.permit = None;
+        self.message.clear();
+        self.home = None;
+        self.folder.clear();
+        // Drop the worker and all local data even if the connection is
+        // already gone. A final transfer event must still drain in order.
+        if self.progress.is_some() {
+            self.cancelling = c.cancel_transfer().is_ok();
+        }
+        self.reset();
+    }
+
     fn close(&mut self, c: &SessionControl) {
         if self.progress.is_some() {
             if let Err(e) = c.cancel_transfer() {
@@ -166,6 +184,10 @@ impl Exchange {
             }
             self.cancelling = true;
         }
+        self.reset();
+    }
+
+    fn reset(&mut self) {
         self.progress = None;
         self.staging = None;
         self.worker = None;
@@ -191,6 +213,18 @@ impl Exchange {
                 | StudioEvent::DownloadReady { .. }
                 | StudioEvent::TransferError(_)
         );
+        // Completion may be delivered before the next UI tick. Never use
+        // a later grant to start the next file in an old upload batch.
+        if !self.writable_for(c) {
+            if ended {
+                self.progress = None;
+                self.cancelling = false;
+            }
+            if self.permit.is_some() {
+                self.revoke(c);
+            }
+            return;
+        }
         if self.cancelling && ended {
             self.cancelling = false;
             return;
@@ -269,7 +303,12 @@ impl Exchange {
             self.images.0.borrow_mut().invalidate(self.blocking());
         }
         self.focused = focused;
-        self.writable = !profile.read_only && c.accepts_input();
+        if self.permit.is_some() && (profile.read_only || !self.writable_for(c)) {
+            self.revoke(c);
+        }
+        if self.permit.is_none() && !profile.read_only {
+            self.permit = c.exchange_permit();
+        }
     }
 
     pub fn tick(
@@ -281,8 +320,11 @@ impl Exchange {
     ) {
         let now = Instant::now();
         self.setup(ctx, c, profile);
-        let auto_allowed =
-            self.focused && self.writable && !blocked && !self.blocking() && profile.clipboard;
+        let auto_allowed = self.focused
+            && self.writable_for(c)
+            && !blocked
+            && !self.blocking()
+            && profile.clipboard;
         {
             let mut f = self.images.0.borrow_mut();
             if f.blocked == auto_allowed {
@@ -291,13 +333,13 @@ impl Exchange {
                     f.invalidate(false);
                 }
             }
-            if (!self.focused || !self.writable)
+            if (!self.focused || !self.writable_for(c))
                 && (f.waiting.is_some() || f.publishing.is_some() || f.ready_paste.is_some())
             {
                 f.invalidate(true);
             }
         }
-        if !self.writable && self.blocking() {
+        if !self.writable_for(c) && self.blocking() {
             self.close(c);
             return;
         }
@@ -306,7 +348,7 @@ impl Exchange {
             self.finder_due = None;
             self.status("请先激活查看窗口。");
         }
-        if self.focused && self.writable && !blocked && !self.blocking() && !self.busy() {
+        if self.focused && self.writable_for(c) && !blocked && !self.blocking() && !self.busy() {
             let dropped: VecDeque<_> = ctx.input(|i| {
                 i.raw
                     .dropped_files
@@ -327,7 +369,7 @@ impl Exchange {
             self.images.0.borrow_mut().applying = false;
             self.finish_work(c, kind, result);
         }
-        if !self.focused || !self.writable {
+        if !self.focused || !self.writable_for(c) {
             return;
         }
         let received = self.images.0.borrow_mut().reply.take();
@@ -356,7 +398,7 @@ impl Exchange {
                 ctx.request_repaint_after(until - now);
                 let delay = self.images.0.borrow_mut().recheck(now, true, |ticket| {
                     worker::focused(self.hwnd)
-                        && c.accepts_input()
+                        && self.writable_for(c)
                         && (ticket.kind == Read::Finder || self.to_windows)
                         && (ticket.kind != Read::Receive
                             || raw::seq_num().map_or(0, |n| n.get()) == ticket.sequence)
@@ -400,7 +442,11 @@ impl Exchange {
         if self.worker.is_some() {
             return;
         }
-        match Worker::start(ctx, c, self.hwnd, &self.images, op) {
+        let Some(permit) = self.permit.as_ref().filter(|p| p.valid_for(c)) else {
+            self.revoke(c);
+            return;
+        };
+        match Worker::start(ctx, permit.clone(), self.hwnd, &self.images, op) {
             Ok(worker) => {
                 self.images.0.borrow_mut().applying = matches!(worker.kind, Kind::Publish(_));
                 self.worker = Some(worker);
@@ -485,11 +531,15 @@ impl Exchange {
     }
 
     fn finish_work(&mut self, c: &SessionControl, kind: Kind, result: Result<Done, Failure>) {
+        if !self.writable_for(c) {
+            self.revoke(c);
+            return;
+        }
         match result {
-            Ok(Done::Stage(path, stage)) if self.page == Some(Page::Download) && self.writable => {
+            Ok(Done::Stage(path, stage)) if self.page == Some(Page::Download) => {
                 self.begin_download(c, path, stage);
             }
-            Ok(Done::Loaded(file)) if self.page == Some(Page::Upload) && self.writable => {
+            Ok(Done::Loaded(file)) if self.page == Some(Page::Upload) => {
                 let progress = Progress::new(true, file.name.clone(), file.size);
                 match c.upload_reader(
                     file.name,
@@ -523,7 +573,7 @@ impl Exchange {
                 };
                 if !valid
                     || !self.focused
-                    || !self.writable
+                    || !self.writable_for(c)
                     || !self.to_mac
                     || !worker::focused(self.hwnd)
                 {
@@ -602,7 +652,7 @@ impl Exchange {
 
 impl Exchange {
     fn request(&mut self, c: &SessionControl, kind: Read) {
-        if !self.writable
+        if !self.writable_for(c)
             || !self.focused
             || !worker::focused(self.hwnd)
             || kind != Read::Finder && !self.to_windows
@@ -636,7 +686,7 @@ impl Exchange {
             self.images.0.borrow_mut().waiting = None;
         }
         if !self.focused
-            || !self.writable
+            || !self.writable_for(c)
             || !worker::focused(self.hwnd)
             || Instant::now() >= ticket.deadline
         {
@@ -705,7 +755,7 @@ impl Exchange {
                 if kind == Read::Receive {
                     match crate::clipboard::write_received_text(
                         self.hwnd,
-                        c,
+                        self.permit.as_ref(),
                         ticket.sequence,
                         &text,
                     ) {

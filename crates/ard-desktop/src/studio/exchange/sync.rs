@@ -400,6 +400,9 @@ impl ImageSync {
             .recheck(now, false, |t| request(t.kind, t.sequence))
     }
 
+    pub(crate) fn revoke(&self) {
+        self.0.borrow_mut().invalidate(true);
+    }
     pub(crate) fn pause(&self) {
         self.0.borrow_mut().invalidate(false);
     }
