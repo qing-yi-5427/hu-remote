@@ -31,7 +31,7 @@ impl PerfTrace {
         }
         let mut row = [0u8; 40];
         row[..8].copy_from_slice(&ticks.to_le_bytes());
-        for (field, token) in row[8..].chunks_exact_mut(8).zip(tokens) {
+        for (field, token) in row[8..].as_chunks_mut::<8>().0.iter_mut().zip(tokens) {
             field.copy_from_slice(&token.to_le_bytes());
         }
         if let Ok(mut file) = dest.lock() {
