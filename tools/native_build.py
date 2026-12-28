@@ -49,7 +49,8 @@ if __name__ == "__main__":
     relay = ROOT / "android" / "relay"
     env = release_environment(relay, "--cfg", "aes_armv8", "-C", "link-arg=-Wl,-z,max-page-size=16384")
     subprocess.run(["cargo", "ndk", *sys.argv[1:]], cwd=relay, env=env, check=True)
-    output = ROOT / "android" / "app" / "build" / "generated" / "relayJni"
+    # cargo-ndk resolves relative output directories from the relay workspace.
+    output = relay / sys.argv[sys.argv.index("-o") + 1]
     for index, arg in enumerate(sys.argv):
         if arg == "-t":
             check_paths(output / sys.argv[index + 1] / "libhurelay.so")

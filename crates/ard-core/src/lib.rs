@@ -1,6 +1,8 @@
 mod auth;
 mod events;
 mod frame;
+pub mod hp_control;
+pub mod hp_media;
 pub mod identity;
 mod protocol;
 mod session;
