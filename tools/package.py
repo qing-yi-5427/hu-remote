@@ -55,7 +55,7 @@ def source_entries(update_manifest=ROOT / "update.json"):
         for directory in ("relay/src", "viewer", "app/src/main", "app/src/androidTest",
                           "app/src/test", "app/src/debug", "tests"):
             for item in files(base / directory):
-                if (item.suffix not in (".kt", ".xml", ".png", ".js", ".css", ".rs", ".html",
+                if (item.suffix not in (".kt", ".java", ".xml", ".png", ".js", ".css", ".rs", ".html",
                                         ".mjs", ".tsv", ".md", ".py", ".ps1")
                         and item.name != "notices.txt"
                         and item.relative_to(base).as_posix() not in ("tests/hp_link.c", "tests/hp_pacer.c")):
