@@ -236,3 +236,19 @@ python -B -m unittest discover -s qa/native/avc
 ## 许可证
 
 现有 `tools/generate_license_catalog.py` 纳入 openh264-sys2 随附的上游 LICENSE。按 [OpenH264 源码许可](https://github.com/cisco/openh264/blob/master/LICENSE) 保留 BSD 两条款及通知。当前回退从源码构建，请在任何分发前另核实适用的专利许可。不能据此声称适用 [Cisco 官方二进制的许可费安排](https://www.openh264.org/faq.html)。离线参考数据使用 FFmpeg 命令行、libx264 和 libx265，这些工具不进入应用。运行时可选 `--hevc` 构建及普通 AAC 构建均以独立的 LGPL 2.1 或更高版本 DLL 提供。双解码版本在不同路径的两次构建中得到相同的 2,260,480 字节 PE，SHA-256 为 `6022a365bd65b7dbe7ad2f35e289a855a893c8295deffdd121019f4148327d79`。构建时校验视频汇编符号，并保留 AAC 使用的浮点 C 路径，详见[非静音差分](windows-audio.md)。`hu-avcodec-aac-source` 随附 FFmpeg 9.0 源归档、完整变更补丁、两个构建脚本、两个 C 适配器、两份通知及许可证。保持同目录替换 DLL 的能力，实际分发前仍需审核适用的编码专利与许可。
+
+## 恢复过程中的画面交接
+
+v0.3.5 的 `hp/video-sink.js` 在预测链中断时调用 `holdPicture()`，保留最后一幅完整画面并阻止迟到输出。虚拟屏权限与这个恢复过程有关，待确认的首帧和权限丢失都不允许继续显示。原生路径分别处理下列情况。
+
+- 同代画面只是在等待经过认证的显示信息时，匹配的回复可以解除等待。
+- 已失效的解码代不再收帧，即使原先有显示许可，迟到的提交及回执也无法再次生效。
+- `SessionControl::video_frozen` 只认可最近一次已经可见的完整画面。新代只收到配置、第一帧尚未显示或又一次失败时，均不得提前取代它。虚拟显示失效、会话关闭或第一帧从未确认时均不能保留。
+- Windows 在同一原生窗口和同一媒体会话中移交 DirectComposition 根节点。静帧只保留交换链及其可视树，旧解码器、纹理图集和 CUDA 上下文在启动新解码器前释放。窗口裁剪变化继续更新可视树。没有可显示区域、权限失效或新画面接管时，撤下静帧。静帧创建失败时安全地移除旧图层。
+
+```powershell
+cargo test --offline --locked -p ard-core --lib -- session::tests::resize
+cargo test --offline --locked -p macdesk-studio --no-default-features --lib -- gpu::still
+```
+
+上面的 `--recover 3` 解码测试现在另外执行一次保留静帧的交接。检查旧解码器销毁后根节点仍在、重裁剪没有增加 DXGI 提交、新画面提交后旧节点无权遮挡或移除新画面，以及撤销会话后不可继续显示。前面的历史表只覆盖旧测试。合成树绑定、提交计数及图层 YUV 读回不证明物理显示器在交接时无闪烁。

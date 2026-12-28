@@ -62,12 +62,16 @@ pub(super) fn verify(
     let mut base = 0;
     let mut checked = 0;
     let mut longest = Duration::ZERO;
-    for attempt in 1..=repetitions {
+    // Exercise one live handoff in addition to all requested disconnects.
+    let mut retained: Option<crate::hevc::gpu::Still> = None;
+    for attempt in 1..=repetitions + 1 {
         let config = StreamConfig {
             generation: attempt,
             ..stream
         };
         let mut d = TestDecoder::open(surface, config, mode, adapter, false);
+        assert!(call!(d, freeze()).unwrap().is_none());
+        assert_eq!(surface.window.has_attached_video(), retained.is_some());
         let mut queue = CaptureQueue::new(config).unwrap();
         let gate = AssemblyGate::new(Instant::now());
         let picture = |frame: u16, stripe: u8| {
@@ -91,6 +95,7 @@ pub(super) fn verify(
         old.generation -= 1;
         assert!(call!(d, decode(&[old])).is_err());
         for frame in [0, 2] {
+            let replacing = frame == 0;
             let batch: Vec<_> = (0..stripes).map(|stripe| picture(frame, stripe)).collect();
             for picture in &batch {
                 queue.submit(picture).unwrap();
@@ -127,7 +132,16 @@ pub(super) fn verify(
             assert!(frame.complete);
             call!(d, commit(frame.stripe_height, &mut frame.stripes)).unwrap();
             assert!(queue.acknowledge(frame.source, Instant::now()));
+            assert_eq!(
+                surface.window.has_attached_video(),
+                retained.is_some() || !replacing
+            );
             assert!(call!(d, place(Some(&Position::full(960, 540)))).unwrap());
+            if let Some(mut previous) = retained.take() {
+                // A superseded still can neither cover nor detach its successor.
+                assert!(!previous.place(Some(&Position::full(800, 450))).unwrap());
+                drop(previous);
+            }
             assert!(surface.window.has_attached_video());
         }
         if mode == "hardware" {
@@ -141,13 +155,30 @@ pub(super) fn verify(
             panic!("missing final layer")
         };
         queue.hold();
+        if attempt == 1 {
+            retained = Some(call!(d, freeze()).unwrap().unwrap());
+            assert!(!call!(d, place(None)).unwrap());
+            assert!(surface.window.has_attached_video());
+        }
         let start = Instant::now();
         drop(d);
         longest = longest.max(start.elapsed());
-        assert!(!surface.window.has_attached_video());
+        assert_eq!(surface.window.has_attached_video(), retained.is_some());
+        if let Some(still) = &mut retained {
+            let count = still.present_count();
+            let mut clipped = Position::full(880, 495);
+            clipped.exclusions.push([12, 12, 180, 80]);
+            clipped.rounded_menu = Some(([20, 120, 250, 320].map(|px| px * 256), 6 * 256));
+            assert!(still.place(Some(&clipped)).unwrap());
+            assert_eq!(
+                count,
+                still.present_count(),
+                "reclip must not submit stale video"
+            );
+        }
         assert_eq!(Rc::strong_count(&layer.owner), 1);
         stale = Some(layer);
     }
-    assert_eq!(checked, 2 * repetitions * u64::from(stripes));
-    eprintln!("recovery cycles={repetitions} checked={checked} longest_drop={longest:?}");
+    assert_eq!(checked, 2 * (repetitions + 1) * u64::from(stripes));
+    eprintln!("recovery cycles={repetitions} handoff=1 checked={checked} longest_drop={longest:?}");
 }

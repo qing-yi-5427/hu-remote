@@ -62,19 +62,14 @@ impl NativePresenter {
     }
 
     pub(crate) fn place(&mut self, position: Option<&Position>) -> Report<bool> {
-        let rounded_menu = position
-            .and_then(|p| p.rounded_menu)
-            .map(|(edges, radius)| RoundedExclusion::new(edges, radius))
-            .transpose()?;
         self.target.place(
-            position.map(|p| Placement {
-                image: p.image,
-                clip: p.clip,
-                exclusions: p.exclusions.clone(),
-                rounded_menu,
-            }),
+            position.map(Placement::try_from).transpose()?,
             &mut self.perf,
         )
+    }
+
+    pub(crate) fn freeze(&mut self) -> Report<Option<Still>> {
+        self.target.freeze()
     }
 
     #[cfg(feature = "qa")]

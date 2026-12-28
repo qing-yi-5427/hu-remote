@@ -452,6 +452,15 @@ impl Stream {
         let generation = self.config.generation;
         let permitted = position.is_some() && control.before_present(generation);
         if !permitted {
+            if self.attached
+                && position.is_some()
+                && self.prepared.is_none()
+                && control.video_frozen(generation)
+            {
+                // A replacement arrived while the worker was preparing
+                // geometry. Leave the acknowledged root for the handoff.
+                return Ok(());
+            }
             let reason = if position.is_none() {
                 "window"
             } else {
@@ -504,6 +513,10 @@ impl Stream {
                 return Err("incomplete first video frame");
             }
             if self.attached && !control.before_present(frame.generation) {
+                if control.video_frozen(frame.generation) {
+                    // A late decoder completion must not touch a retired chain.
+                    return Ok(());
+                }
                 self.gpu.place(None)?;
                 self.attached = false;
             }
@@ -547,6 +560,7 @@ fn run(
     let mut failed = None;
     let mut position = None;
     let mut stream: Option<Stream> = None;
+    let mut retained = None;
     loop {
         batch.clear();
         let now = Instant::now();
@@ -605,8 +619,36 @@ fn run(
         });
         let waiting = (pending.pictures.len(), age);
         drop(pending);
-        let Some(config) = control.video_config() else {
-            stream = None;
+        let config = control.video_config();
+        if stream
+            .as_ref()
+            .is_some_and(|old| config.is_none_or(|c| old.config.generation != c.generation))
+        {
+            // Drop all decoder and CUDA resources before opening another
+            // context on this thread. Only a previously acknowledged swap
+            // chain can outlive its decoder, and only within this session.
+            let mut old = stream.take().unwrap();
+            let generation = old.config.generation;
+            old.queue.hold();
+            if old.cursor.hidden() {
+                observe(Notice::CursorHidden(false));
+            }
+            if old.attached
+                && old.waiting_for.is_none()
+                && old.prepared.is_none()
+                && control.video_frozen(generation)
+                && let Ok(Some(still)) = old.gpu.freeze()
+            {
+                retained = Some((generation, still));
+            }
+        }
+        if let Some((generation, still)) = &mut retained
+            && (!control.video_frozen(*generation)
+                || !still.place(position.as_ref()).unwrap_or(false))
+        {
+            retained = None;
+        }
+        let Some(config) = config else {
             continue;
         };
         let generation = config.generation;
@@ -618,13 +660,7 @@ fn run(
             if overflow == Some(generation) {
                 return Err("GPU input queue overflow");
             }
-            if stream
-                .as_ref()
-                .is_none_or(|s| s.config.generation != generation)
-            {
-                // Destruction pops the old CUDA context. Do this before
-                // creating the new context on this same worker thread.
-                drop(stream.take());
+            if stream.is_none() {
                 stream = Some(Stream::open(
                     config,
                     &surface,
@@ -641,6 +677,9 @@ fn run(
                 active.decode(&control, &batch)?;
             }
             active.pump(&control, position.as_ref(), dirty, waiting, &observe)?;
+            if active.attached {
+                retained = None;
+            }
             if batch.is_empty() && !dirty && active.attached && control.before_present(generation) {
                 // A static desktop can move to another monitor without
                 // producing a new capture or changing the client geometry.

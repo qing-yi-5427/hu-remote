@@ -261,21 +261,21 @@ impl GpuDecoder {
     }
 
     pub fn place(&mut self, position: Option<&Position>) -> Report<bool> {
-        let rounded_menu = position
-            .and_then(|p| p.rounded_menu)
-            .map(|(edges, radius)| gpu::RoundedExclusion::new(edges, radius))
-            .transpose()?;
-        let placement = position.map(|p| gpu::Placement {
-            image: p.image,
-            clip: p.clip,
-            exclusions: p.exclusions.clone(),
-            rounded_menu,
-        });
+        let placement = position.map(gpu::Placement::try_from).transpose()?;
         let flow = &mut self.decoder.flow;
         flow.gpu
             .as_mut()
             .expect("GPU decoder")
             .place(placement, &mut flow.gpu_perf)
+    }
+
+    pub(crate) fn freeze(&mut self) -> Report<Option<gpu::Still>> {
+        self.decoder
+            .flow
+            .gpu
+            .as_mut()
+            .expect("GPU decoder")
+            .freeze()
     }
 
     pub(crate) fn pointer(&mut self, next: Option<&LocalPointer>) -> Report<()> {

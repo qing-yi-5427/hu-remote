@@ -311,6 +311,10 @@ impl AvcDecoder {
     pub fn place(&mut self, position: Option<&Position>) -> Report<bool> {
         self.flow.target.place(position)
     }
+    pub(crate) fn freeze(&mut self) -> Report<Option<crate::hevc::gpu::Still>> {
+        self.flow.target.freeze()
+    }
+
     pub(crate) fn pointer(
         &mut self,
         next: Option<&crate::native_video::LocalPointer>,

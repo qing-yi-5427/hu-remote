@@ -93,6 +93,13 @@ impl Backend {
         }
     }
 
+    pub fn freeze(&mut self) -> Result<Option<crate::hevc::gpu::Still>> {
+        match self {
+            Self::Nvdec(gpu) => gpu.freeze(),
+            Self::Direct(gpu) => gpu.freeze(),
+        }
+    }
+
     pub fn refresh_display(&mut self) -> Result<()> {
         match self {
             Self::Nvdec(gpu) => gpu.refresh_display(),

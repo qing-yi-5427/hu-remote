@@ -34,6 +34,9 @@ pub(crate) mod avc;
 mod display_color;
 #[path = "pointer_gpu.rs"]
 mod pointer;
+#[path = "gpu_still.rs"]
+mod still;
+pub(crate) use still::Still;
 
 #[path = "hevc_gpu_trace.rs"]
 mod trace;
@@ -650,6 +653,7 @@ impl Placement {
     }
 }
 
+#[derive(Clone)]
 struct Visuals {
     device: IDCompositionDevice,
     root: IDCompositionVisual,

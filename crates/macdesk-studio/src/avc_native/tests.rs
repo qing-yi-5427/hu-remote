@@ -373,7 +373,21 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
     }
     assert!(!call!(d, place(None)).unwrap());
     assert!(!surface.window.has_attached_video());
-    surface.revoke();
+    assert!(call!(d, freeze()).unwrap().is_none());
+    if env::var("HU_QA_AVC_RECOVER").is_ok_and(|s| s != "0") {
+        let position = Position::full(960, 540);
+        assert!(call!(d, place(Some(&position))).unwrap());
+        let mut still = call!(d, freeze()).unwrap().unwrap();
+        drop(d);
+        assert!(surface.window.has_attached_video());
+        assert!(still.place(Some(&position)).unwrap());
+        surface.revoke();
+        assert!(!still.place(Some(&position)).unwrap());
+        drop(still);
+        assert!(!surface.window.has_attached_video());
+    } else {
+        surface.revoke();
+    }
 }
 
 #[test]
