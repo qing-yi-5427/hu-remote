@@ -87,6 +87,31 @@ class Demand(unittest.TestCase):
             with self.assertRaises(ValueError):
                 project(moments, invalid, ceiling=False)
 
+    def test_only_complete_gap_cycles_count_and_fractional_phase_accumulates(self):
+        record = analyze(burst(310), [0, 20, 100], 35_000)["arrival_cycles"]
+        self.assertEqual(record["gaps"], 310)
+        self.assertEqual(record["complete_intervals"], 309)
+        self.assertEqual(record["interval_us"]["p50"], 80_000)
+        self.assertEqual(record["closing_gap_us"]["p50"], 80_000)
+        baseline, slow, _, fast, _ = record["low_water"]
+        self.assertEqual(baseline["pull_pairs"]["p05"], 96)
+        self.assertEqual(baseline["release_at_zero"], 309)
+        self.assertEqual(baseline["release_deficits"], 0)
+        self.assertEqual(slow["pull_deficits"], 0)
+        self.assertGreater(slow["release_deficits"], 0)
+        self.assertGreater(fast["pull_deficits"], 0)
+        self.assertGreater(fast["pull_below_48"], fast["pull_deficits"])
+
+    def test_no_inferred_cycles_from_short_unordered_or_regular_inputs(self):
+        for n, threshold in [(1, 35_000), (3, 80_000)]:
+            result = analyze(burst(n), [0], threshold)["arrival_cycles"]
+            self.assertEqual(result["complete_intervals"], 0)
+            self.assertNotIn("low_water", result)
+        rows = burst(2)
+        rows[1]["reference_us"] = 0
+        with self.assertRaisesRegex(ValueError, "reordered"):
+            analyze(rows, [0], 35_000)
+
     def test_reject_unverifiable_baseline(self):
         for idx, key, value in (
             (1, "lost", 1), (4, "revision", 2), (5, "kind", "X"),

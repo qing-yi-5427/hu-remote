@@ -9,6 +9,7 @@ that a different mixer, timer or resampler would meet its deadlines.
 import argparse
 import json
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 
 from clock_report import reduce_rows
@@ -128,11 +129,79 @@ def project(moments, ppm, *, ceiling):
     }
 
 
-def analyze(rows, rates):
+def margins(values):
+    ordered = sorted(values)
+    return {
+        "minimum": ordered[0],
+        "p05": ordered[(len(ordered) * 5 - 1) // 100],
+        "p50": ordered[(len(ordered) * 50 - 1) // 100],
+        "p95": ordered[(len(ordered) * 95 - 1) // 100],
+        "maximum": ordered[-1],
+    }
+
+
+def cycle_summary(rows, moments, rates, gap_us):
+    """Group observed troughs by consecutive gap ends, not a fitted phase.
+
+    Only full intervals with observations on both sides are included. Keep
+    cumulative consumption referenced to the original first effective write.
+    Resetting the fractional phase every period would hide long-term drift.
+    """
+    if gap_us <= 0:
+        raise ValueError("use a positive gap threshold")
+    start = next(r["at_us"] for r in rows if r["kind"] in ("R", "D", "T") and r["played"])
+    arrivals = [r["reference_us"] - start for r in rows if r["kind"] == "A"]
+    gaps = []
+    for a, b in pairwise(arrivals):
+        if b < a:
+            raise ValueError("reordered arrival times preclude gap segmentation")
+        if b - a > gap_us:
+            gaps.append((b, b - a))
+    index = 0
+    groups = []
+    for (left, _), (right, gap) in pairwise(gaps):
+        period = []
+        while index < len(moments) and moments[index].elapsed_us < right:
+            if moments[index].elapsed_us >= left:
+                period.append(moments[index])
+            index += 1
+        if (left >= 0 and right <= moments[-1].elapsed_us
+                and any(p.pull_margin is not None for p in period)
+                and any(p.release_margin is not None for p in period)):
+            groups.append((right - left, gap, period))
+    result = {
+        "gap_threshold_us_exclusive": gap_us,
+        "gaps": len(gaps),
+        "complete_intervals": len(groups),
+    }
+    if not groups:
+        return result
+    result["interval_us"] = margins(period for period, _, _ in groups)
+    result["closing_gap_us"] = margins(gap for _, gap, _ in groups)
+    result["low_water"] = []
+    for ppm in rates:
+        for upper in ([False, True] if ppm else [False]):
+            metrics = [project(group, ppm, ceiling=upper) for _, _, group in groups]
+            pulls = [m["min_pull_margin"] for m in metrics]
+            releases = [m["min_release_margin"] for m in metrics]
+            result["low_water"].append({
+                "ppm": ppm,
+                "phase": metrics[0]["phase"],
+                "pull_pairs": margins(pulls),
+                "release_pairs": margins(releases),
+                "pull_below_48": sum(n < 48 for n in pulls),
+                "pull_deficits": sum(n < 0 for n in pulls),
+                "release_at_zero": releases.count(0),
+                "release_deficits": sum(n < 0 for n in releases),
+            })
+    return result
+
+
+def analyze(rows, rates, gap_us=None):
     capacity, silence, moments = ledger(rows)
     clocks = reduce_rows(rows, True)
     source, device = clocks["input_ppm"], clocks["endpoint_ppm"]
-    return {
+    result = {
         "scope": "recorded_csv_only",
         "rows": len(rows),
         "post_start_us": moments[-1].elapsed_us,
@@ -144,6 +213,9 @@ def analyze(rows, rates):
         "fixed_demand": [project(moments, ppm, ceiling=upper)
                          for ppm in rates for upper in ([False, True] if ppm else [False])],
     }
+    if gap_us is not None:
+        result["arrival_cycles"] = cycle_summary(rows, moments, rates, gap_us)
+    return result
 
 
 if __name__ == "__main__":
@@ -152,5 +224,6 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("csv", type=Path, help="QA audio-N.csv prefix")
     cli.add_argument("--ppm", type=int, nargs="+", default=[0, 20, 50, -20])
+    cli.add_argument("--gap-us", type=int, help="split at successive larger interarrival gaps")
     args = cli.parse_args()
-    print(json.dumps(analyze(read(args.csv), args.ppm), indent=2))
+    print(json.dumps(analyze(read(args.csv), args.ppm, args.gap_us), indent=2))
