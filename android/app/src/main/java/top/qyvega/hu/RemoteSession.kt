@@ -13,7 +13,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import top.qyvega.hu.input.RemoteWebView
 import java.util.UUID
-import kotlin.math.abs
 
 internal class RemoteSession(
     a: MainActivity,
@@ -59,12 +58,22 @@ internal class RemoteSession(
         if (!focused) wifi?.pause()
         else if (!ended) {
             syncWifi()
+            restoreFullscreen()
             exchange.onFocus()
         }
     }
     private val loading=column().apply { gravity=Gravity.CENTER; glass(dark,26,.91f); pad(24) }
     private val label=text(t("正在连接"),17,ink,true).apply { gravity=Gravity.CENTER }
-    private val dock=row()
+    private val dock=SessionDock(a).apply { onCollapsed = { restoreFullscreen() } }
+    private val hideSystemBars=Runnable { restoreFullscreen() }
+
+    private fun restoreFullscreen() {
+        if (ready && !ended && !miniRequested && !dock.expanded && imeHeight == 0 &&
+            a.canInteract && screen.hasWindowFocus()) {
+            a.window.insetsController?.hide(WindowInsets.Type.systemBars())
+        }
+    }
+
     private val shelf=HorizontalScrollView(a)
     private var compactIme=false
     private var compactExpanded=false
@@ -73,7 +82,6 @@ internal class RemoteSession(
         if (!compactExpanded) clearModifiers()
         frame.rootWindowInsets?.let(::insets)
     }.apply { isFocusable=false }
-    private var expanded=false
     private var imeHeight=0
     private val held=mutableMapOf<String,TextView>()
     private val timeout=Runnable { fail(t("连接超时")) }
@@ -97,7 +105,7 @@ internal class RemoteSession(
         loading.add(hint(profile.title).apply { gravity=Gravity.CENTER; maxLines=2 },gap=6)
         loading.add(button(t("取消")) { end() },gap=19)
         frame.addView(loading, FrameLayout.LayoutParams(minOf(d(342),a.windowManager.currentWindowMetrics.bounds.width()-d(30)),WRAP,Gravity.CENTER))
-        frame.addView(dock,FrameLayout.LayoutParams(WRAP,WRAP,Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        frame.addView(dock,FrameLayout.LayoutParams(MATCH,WRAP,Gravity.TOP))
         frame.addView(shelf,FrameLayout.LayoutParams(WRAP,WRAP,Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM))
         frame.addView(compactKeys,FrameLayout.LayoutParams(d(44),d(44),Gravity.TOP or Gravity.START))
         compactKeys.show(false)
@@ -249,6 +257,7 @@ internal class RemoteSession(
                 }
             }
             "consent" -> if (value=="waiting") label.text=t("等待 Mac 允许")
+            "trackpad" -> web?.nativeMagnifyAvailable=data.optBoolean("magnify")
             "keyboard" -> if (ready && !observing) web?.setKeyboard(data.optBoolean("show"),true)
             "displays" -> displays=data.optJSONArray("items") ?: JSONArray()
             "stats" -> if (ready) {
@@ -266,6 +275,7 @@ internal class RemoteSession(
         wifi?.pause()
         updatePip()
         web?.remoteInput=false
+        dock.collapse(false)
         dock.show(false)
         shelf.show(false)
         compactKeys.show(false)
@@ -299,55 +309,34 @@ internal class RemoteSession(
     }
 
     private fun buildDock() {
-        dock.removeAllViews()
-        dock.show(ready && !a.isInPictureInPictureMode && !compactIme)
-        dock.background=shaped(0xc9202531.toInt(),d(32),0x4fffffff)
-        dock.pad(4,3)
+        val row=dock.tools
+        row.removeAllViews()
+        dock.describe(t("会话工具"),if (observing) t("仅观看") else null)
+        dock.show(ready && !miniRequested && !a.isInPictureInPictureMode && !compactIme)
         fun tool(name:String,title:String,tint:Int=Color.WHITE,action:()->Unit): View {
             val b=icon(name,t(title),0,tint,19,action).apply { isFocusable=false }
-            dock.add(b,d(41),d(39))
+            row.add(b,d(41),d(39),1f)
             return b
         }
-        val handle=tool(when { expanded -> "close"; observing -> "eye"; else -> "menu" },"会话工具") {
-            expanded=!expanded
-            buildDock()
-        }
-        var downX=0f; var downY=0f; var startX=0f; var startY=0f; var moving=false
-        handle.setOnTouchListener { view,e ->
-            when(e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX=e.rawX; downY=e.rawY; startX=dock.translationX; startY=dock.translationY
-                    moving=false
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val x=e.rawX-downX; val y=e.rawY-downY
-                    if (abs(x)+abs(y)>d(6)) moving=true
-                    if (moving) { dock.translationX=startX+x; dock.translationY=startY+y; clampDock() }
-                }
-                MotionEvent.ACTION_UP -> if (!moving) view.performClick()
+        val fold=tool("next","收起工具栏") { dock.collapse() }
+        fold.rotation=-90f
+        dock.dragHandle(fold)
+        if (!observing) {
+            tool("keyboard","软键盘") { dock.collapse(); web?.toggleKeyboard() }
+            tool("cmd","快捷键") { shortcuts() }
+            if (a.resources.configuration.screenWidthDp>=490) {
+                tool("mouse","锁定鼠标") { web?.toggleCapture() }
+                tool("clip","剪贴板") { exchange.clipboard() }
+                tool("file","文件传输") { exchange.files() }
             }
-            true
         }
-        if (expanded) {
-            if (!observing) {
-                tool("keyboard","软键盘") { web?.toggleKeyboard() }
-                tool("cmd","快捷键") { shortcuts() }
-                if (a.resources.configuration.screenWidthDp>=490) {
-                    tool("mouse","锁定鼠标") { web?.toggleCapture() }
-                    tool("clip","剪贴板") { exchange.clipboard() }
-                    tool("file","文件传输") { exchange.files() }
-                }
-            }
-            tool(if (muted) "mute" else "audio",if (muted) "恢复声音" else "静音") { mute() }
-            tool("more","更多") { menu() }
-            tool("power","断开连接",color("FF958D")) { confirmEnd() }
-        }
-        dock.post { clampDock() }
+        tool(if (muted) "mute" else "audio",if (muted) "恢复声音" else "静音") { mute() }
+        tool("more","更多") { menu() }
+        tool("power","断开连接",color("FF958D")) { end() }
     }
 
-    private fun clampDock() {
-        dock.translationX=dock.translationX.coerceIn(-dock.left.toFloat(),maxOf(-dock.left,frame.width-dock.right).toFloat())
-        dock.translationY=dock.translationY.coerceIn(0f,maxOf(0,frame.height-dock.bottom-imeHeight).toFloat())
+    fun showTools() {
+        if (ready && !ended && !miniRequested && !compactIme) dock.expand()
     }
 
     private fun buildShelf() {
@@ -391,13 +380,22 @@ internal class RemoteSession(
     fun insets(ins: WindowInsets) {
         val bar=ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
         imeHeight=ins.getInsets(WindowInsets.Type.ime()).bottom
+        // The system can reveal both bars during a Back gesture. Let users finish
+        // interacting with them, then return to edge-to-edge desktop content.
+        handler.removeCallbacks(hideSystemBars)
+        if (ready && imeHeight == 0 && !miniRequested &&
+            (ins.isVisible(WindowInsets.Type.statusBars()) || ins.isVisible(WindowInsets.Type.navigationBars()))) {
+            handler.postDelayed(hideSystemBars,2500)
+        }
         val show=imeHeight>0 && ready && !observing && !a.isInPictureInPictureMode
         // Landscape keyboards can leave less than 100dp of desktop. Keep its center
         // clear until the user asks for the modifier row.
         compactIme=show && a.windowManager.currentWindowMetrics.bounds.height()-imeHeight-bar.top<d(190)
         if (!compactIme) compactExpanded=false
         val rowVisible=show && (!compactIme || compactExpanded)
-        dock.show(ready && !a.isInPictureInPictureMode && !compactIme)
+        val showDock = ready && !miniRequested && !a.isInPictureInPictureMode && !compactIme
+        if (!showDock && dock.expanded) dock.collapse(false)
+        dock.show(showDock)
         compactKeys.show(compactIme)
         compactKeys.isSelected=compactExpanded
         val keyLayout=compactKeys.layoutParams as FrameLayout.LayoutParams
@@ -415,9 +413,13 @@ internal class RemoteSession(
             margin.setMargins(side,0,side,imeHeight)
             shelf.layoutParams=margin
         }
-        val top=d(6)+bar.top
+        // Transient system bars overlay the content without changing bar.top.
+        dock.avoidStatusBar(ins.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top - bar.top)
         val layout=dock.layoutParams as FrameLayout.LayoutParams
-        if (top!=layout.topMargin) { layout.topMargin=top; dock.layoutParams=layout }
+        if (bar.top!=layout.topMargin || bar.left!=layout.leftMargin || bar.right!=layout.rightMargin) {
+            layout.setMargins(bar.left,bar.top,bar.right,0)
+            dock.layoutParams=layout
+        }
         web?.setKeyboardInset(when { rowVisible -> imeHeight+d(48); show -> imeHeight; else -> 0 })
     }
 
@@ -443,7 +445,7 @@ internal class RemoteSession(
         exchange.controlChanged()
         command("observe",JSONObject().put("enabled",enabled))
         if (!enabled) web?.remoteInput=true
-        expanded=false
+        dock.collapse(false)
         buildDock()
         frame.requestApplyInsets()
         return true
@@ -462,6 +464,7 @@ internal class RemoteSession(
                 option("cmd",t("快捷键")) { shortcuts() }
                 val settings = Settings(a)
                 option("keyboard",t("修饰键映射"),settings.modifierSummary()) { settings.modifierPicker() }
+                option("trackpad",t("双指捏合"),settings.zoomSummary()) { settings.zoomPicker() }
                 option("keyboard",t("软键盘")) { afterFocus { web?.toggleKeyboard() } }
                 option("mouse",t("锁定鼠标"),t("按 Esc 释放鼠标")) { afterFocus { web?.toggleCapture() } }
                 if (web?.systemShortcutsSuspended==true) option("keyboard",t("接管系统快捷键")) {
@@ -565,7 +568,8 @@ internal class RemoteSession(
         miniRequested=active
         syncWifi()
         command("mini",JSONObject().put("active",active))
-        dock.show(!active && ready)
+        dock.collapse(false)
+        dock.show(!active && ready && !compactIme)
         if (active) {
             web?.inputForeground=false
             shelf.show(false)
@@ -578,7 +582,7 @@ internal class RemoteSession(
     }
 
     fun configuration() {
-        if (ready) { buildDock(); frame.requestApplyInsets(); frame.post { if (!ended) updatePip() } }
+        if (ready) { dock.collapse(false); buildDock(); frame.requestApplyInsets(); frame.post { if (!ended) updatePip() } }
     }
 
     fun resume() {
@@ -593,6 +597,7 @@ internal class RemoteSession(
     }
 
     fun pause() {
+        dock.collapse(false)
         wifi?.pause()
         web?.inputForeground=false
     }
@@ -609,9 +614,9 @@ internal class RemoteSession(
     fun back() {
         if (!ready) end()
         else if (imeHeight>0) web?.setKeyboard(false)
-        else menu()
+        else if (dock.expanded) end()
+        else showTools()
     }
-    private fun confirmEnd()=ask(t("断开连接"),profile.title,t("断开连接")) { end() }
 
     fun fail(message: String) {
         if (ended) return
@@ -627,6 +632,7 @@ internal class RemoteSession(
     fun end(returnHome: Boolean = true) {
         if (ended) return
         ended=true
+        dock.collapse(false)
         wifi?.close()
         ready=false
         updatePip()

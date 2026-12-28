@@ -7,13 +7,14 @@ import { installInput, textCursor } from '../viewer/input.js';
 const CMD = 0xffeb;
 const screenWidth = 1000, screenHeight = 600;
 
-function fixture(hooks = {}, {width = screenWidth, height = screenHeight} = {}) {
+function fixture(hooks = {}, {width = screenWidth, height = screenHeight, native = false} = {}) {
     const keys = [], moves = [], buttons = [], wheels = [], keyboard = [];
+    const messages = [], packets = [];
     const paths = [];
     let cursor;
     globalThis.window = Object.assign(new EventTarget(), {
         innerWidth:screenWidth, innerHeight:screenHeight, devicePixelRatio:3,
-        Hu:{keyboard:show => keyboard.push(show)},
+        Hu:{keyboard:show => keyboard.push(show), post:(name,data) => messages.push([name,data])},
     });
     globalThis.document = Object.assign(new EventTarget(), {
         hidden:false, body:{appendChild(node){cursor = node;}}, createElement() {
@@ -54,6 +55,15 @@ function fixture(hooks = {}, {width = screenWidth, height = screenHeight} = {}) 
         display.scale = v ? Math.min(screenWidth / rfb._fbWidth, screenHeight / rfb._fbHeight) : 1;
     }});
     const UI = {connected:true, rfb};
+    if (native) {
+        rfb._ardCapabilityBitmap = Uint8Array.of(0,0,1);
+        rfb._pointerPosition = (x,y) => ({x:x*2,y:y*2});
+        let queue = [];
+        rfb._sock = {
+            sQpushBytes(bytes) { queue.push(Buffer.from(bytes)); },
+            flush() { packets.push(Buffer.concat(queue)); queue = []; },
+        };
+    }
     const refreshCursor = installInput(UI, hooks);
     const mutate = attributeName => {
         const entry = watched.get(canvas);
@@ -62,8 +72,107 @@ function fixture(hooks = {}, {width = screenWidth, height = screenHeight} = {}) 
     const input = window.huInput;
     input('start');
     return {input, keys, moves, buttons, wheels, keyboard, UI, rfb, screen, canvas, display, paths, cursor,
-        refreshCursor, mutate, watched};
+        refreshCursor, mutate, watched, messages, packets};
 }
+
+test('native pinch wraps fractional magnification in one complete Apple two-finger series', () => {
+    const {input, packets, messages, keys, moves, buttons, wheels, display} = fixture({}, {native:true});
+    assert.deepEqual(messages,[['trackpad',{magnify:true}]]);
+    input('magnify',1,1.125);
+    input('magnify',2,1);
+    input('magnify',2,.75);
+    input('magnify',4,1);
+    input('magnify',4,1);
+    input('magnify',2,.2);
+    const magnify = (delta,phase) => '1700002000020003' + delta + '03e80258' +
+        '000000000000000' + phase + '0000000000000004';
+    assert.deepEqual(packets.map(p => p.toString('hex')), [
+        '1700000c000100010000000603e80258' + magnify('0000000000000000',1) + magnify('3fc0000000000000',2),
+        magnify('bfd0000000000000',2),
+        magnify('0000000000000000',4) + '1700000c000100020000000603e80258',
+    ]);
+    assert.deepEqual([keys,moves,buttons,wheels,display.scale],[[],[],[],[],.5]);
+});
+
+test('native zoom pins the remote cursor in backing coordinates until lift', () => {
+    const {input, rfb, packets} = fixture({}, {native:true});
+    input('move',.25,.75,false);
+    rfb._pointerPosition = (x,y) => ({x:x*3+1,y:y*2+2});
+    input('magnify',1,1);
+    input('move',.4,.1,false);
+    input('magnify',2,1.001);
+    input('magnify',4,1);
+    assert.deepEqual(packets.map(p=>p.length),[52,36,52]);
+    for (const [index,offset] of [[0,12],[0,32],[1,16],[2,16],[2,48]]) {
+        const p = packets[index];
+        assert.deepEqual([p.readUInt16BE(offset),p.readUInt16BE(offset+2)],[751,902]);
+    }
+    assert.ok(Math.abs(packets[1].readDoubleBE(8) - .001) < 1e-12);
+});
+
+test('no native writes without the negotiated command or control of the active encrypted display', () => {
+    const plain = fixture();
+    assert.deepEqual(plain.messages,[['trackpad',{magnify:false}]]);
+    plain.input('magnify',1,1.2);
+    const {input, rfb, UI, packets} = fixture({}, {native:true});
+    for (const [obj,key,value] of [
+        [rfb,'_ardCapabilityBitmap',[0,0,0x80]], [rfb,'_ardHpPendingResize',true],
+        [rfb,'_ardEncryptionEnabled',false], [rfb,'viewOnly',true], [rfb,'_ardVirtualMediaPending',true],
+        [rfb,'_rfbConnectionState','connecting'], [rfb,'_rfbAppleARD',false],
+        [UI,'connected',false], [document,'hidden',true], [UI,'rfb',null],
+        [rfb,'_pointerPosition',()=>({x:65536,y:1})],
+    ]) {
+        const original = obj[key];
+        obj[key] = value;
+        input('magnify',1,1.15);
+        obj[key] = original;
+        input('magnify',2,1.15);
+        input('magnify',4,1);
+    }
+    for (const ratio of [0,NaN,Infinity,-1,'2']) input('magnify',1,ratio);
+    input('magnify',3,1.1);
+    assert.equal(packets.length,0);
+});
+
+test('blur, release, resize and hardware interruption cancel the series exactly once', () => {
+    for (const stop of ['blur','release','resize','ardhpresized','wheel','button','cancel','pending']) {
+        const {input, rfb, packets} = fixture({}, {native:true});
+        input('magnify',1,.9);
+        if (stop === 'ardhpresized') rfb.dispatchEvent(new Event(stop));
+        else if (stop === 'blur' || stop === 'resize') window.dispatchEvent(new Event(stop));
+        else if (stop === 'cancel') input('magnify',8,1);
+        else if (stop === 'pending') {
+            rfb._ardHpPendingResize = true;
+            input('magnify',2,1.1);
+            rfb._ardHpPendingResize = false;
+        } else input(stop,1,1);
+        input('magnify',2,1.125);
+        input('magnify',4,1);
+        input('release');
+        assert.deepEqual(packets.map(p=>p.length),[88,52],stop);
+        assert.equal(packets[1].readBigUInt64BE(20),8n,stop);
+        assert.equal(packets[1].readUInt16BE(42),2,stop);
+    }
+});
+
+test('a suspended pinch never resumes after view-only or a paste queue', async () => {
+    let done;
+    const {input,rfb,packets} = fixture({beforePaste:()=>new Promise(r=>{done=r;})}, {native:true});
+    input('magnify',1,.98);
+    rfb.viewOnly = true;
+    input('magnify',2,.99);
+    rfb.viewOnly = false;
+    input('magnify',2,.97);
+    input('keys',[CMD,118,-118,-CMD]);
+    input('magnify',1,1.1);
+    input('magnify',2,1.15);
+    await setImmediate();
+    done(true);
+    await setImmediate();
+    input('magnify',2,1.1);
+    input('magnify',4,1);
+    assert.equal(packets.length,1);
+});
 
 test('raw signed keysyms bypass desktop remapping and release in reverse order', () => {
     const {input, keys} = fixture();

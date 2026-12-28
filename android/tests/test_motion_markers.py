@@ -52,7 +52,7 @@ class MarkerTest(unittest.TestCase):
         with patch.object(sys, "argv", ["fixture", "--motion-grid", "--motion-fps", "60"]), \
                 patch.object(peer, "serve") as serve:
             peer.main()
-            serve.assert_called_once_with(None, False, False, 60, False, None, True, False)
+            serve.assert_called_once_with(None, False, False, 60, False, None, True, False, False)
         for extra in ([], ["--motion-fps", "60", "--motion-numbered"]):
             with patch.object(sys, "argv", ["fixture", "--motion-grid", *extra]), \
                     patch.object(peer, "serve") as serve, redirect_stderr(StringIO()), self.assertRaises(SystemExit):
@@ -88,14 +88,14 @@ class MarkerTest(unittest.TestCase):
         with patch.object(sys, "argv", ["fixture", "--motion-key-echo", "--motion-fps", "60"]), \
                 patch.object(peer, "serve") as serve:
             peer.main()
-            serve.assert_called_once_with(None, False, False, 60, False, None, False, True)
+            serve.assert_called_once_with(None, False, False, 60, False, None, False, True, False)
 
     def test_numbered_mode_is_optional_and_requires_a_rate(self):
         for args, fps, numbered in [([], 0, False), (["--motion-fps", "60"], 60, False),
                                     (["--motion-numbered", "--motion-fps", "30"], 30, True)]:
             with patch.object(sys, "argv", ["fixture", *args]), patch.object(peer, "serve") as serve:
                 peer.main()
-                serve.assert_called_once_with(None, False, False, fps, numbered, None, False, False)
+                serve.assert_called_once_with(None, False, False, fps, numbered, None, False, False, False)
         with patch.object(sys, "argv", ["fixture", "--motion-numbered"]), patch.object(peer, "serve") as serve, \
                 redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             peer.main()

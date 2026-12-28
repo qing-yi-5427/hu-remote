@@ -125,7 +125,7 @@ internal class Viewer(
         }
         web.inputOptions=a.prefs.inputs()
         web.inputForeground=a.foreground
-        web.onRemoteMenu={ s.menu() }
+        web.onRemoteMenu={ s.showTools() }
         web.setOnDragListener { _,event -> s.exchange.drag(event) }
     }
 

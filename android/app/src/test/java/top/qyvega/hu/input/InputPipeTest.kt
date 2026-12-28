@@ -6,9 +6,106 @@ import org.junit.Test
 class InputPipeTest {
     private val sent = mutableListOf<String>()
     private val callbacks = mutableListOf<() -> Unit>()
-    private val pipe = InputPipe { script, done ->
+    private var now = 0L
+    private val pipe = InputPipe(clockMs = { now }) { script, done ->
         sent.add(script)
         if (done != null) callbacks.add(done)
+    }
+
+    @Test fun magnifyPreservesTheProductOfSamplesWhenTheViewerIsBusy() {
+        pipe.magnify(MagnifyPhase.BEGIN,1.125f)
+        pipe.magnify(MagnifyPhase.CHANGE,1.25f)
+        repeat(150) { pipe.magnify(MagnifyPhase.CHANGE,1.001f) }
+        assertEquals(2,sent.size)
+        pipe.magnify(MagnifyPhase.END,1f)
+        callbacks.single()()
+        assertEquals(4,sent.size)
+        assertTrue(sent[0].endsWith("('magnify',1,1.125)"))
+        assertTrue(sent[1].endsWith("('magnify',2,1.25)"))
+        assertTrue(sent[2].contains("('magnify',2,"))
+        val merged = sent[2].substringAfterLast(',').dropLast(1).toDouble()
+        assertEquals(Math.pow(1.001,150.0),merged,.00002)
+        assertTrue(sent[3].endsWith("('magnify',4,1.0)"))
+    }
+
+    @Test fun magnifyCanAdvancePastALateCallbackButCannotBuildAnUnboundedQueue() {
+        pipe.magnify(MagnifyPhase.BEGIN,1.125f)
+        repeat(100) {
+            now = it * 8L
+            pipe.magnify(MagnifyPhase.CHANGE,1.002f)
+        }
+        assertEquals(3,callbacks.size)
+        assertEquals(4,sent.size)
+        callbacks[1]()
+        assertEquals(5,sent.size)
+        pipe.magnify(MagnifyPhase.CHANGE,.997f)
+        pipe.magnify(MagnifyPhase.END,1f)
+        val factors = sent.filter { it.contains("('magnify',2,") }
+            .map { it.substringAfterLast(',').dropLast(1).toDouble() }
+        assertEquals(Math.pow(1.002,100.0)*.997,factors.reduce(Double::times),.00002)
+        assertTrue(sent.last().endsWith("('magnify',4,1.0)"))
+        val count = sent.size
+        listOf(0,2,3).forEach { callbacks[it]() }
+        assertEquals(count,sent.size)
+    }
+
+    @Test fun callbacksFromAnOldPinchCannotDrainANewSession() {
+        repeat(3) {
+            now += 16
+            pipe.magnify(MagnifyPhase.CHANGE,1.01f)
+        }
+        pipe.release()
+        pipe.move(0f,0f,false)
+        pipe.move(.25f,.5f,false)
+        repeat(3) { callbacks[it]() }
+        assertEquals(5,sent.size)
+        callbacks[3]()
+        assertTrue(sent.last().endsWith("('move',0.25,0.5,false)"))
+    }
+
+    @Test fun lateWebViewCallbacksRetainIntermediateZoomLevelsAndNeverReplayAfterLift() {
+        // A gesture from 200 to 320 units, with 80 ms callback latency.
+        val replies = ArrayDeque<Pair<Long,() -> Unit>>()
+        var lastOutput = 0L
+        var factor = 1.0
+        var updates = 0
+        val delayed = InputPipe(clockMs = { now }) { command, done ->
+            if (command.contains("('magnify',2,")) {
+                lastOutput = now
+                factor *= command.substringAfterLast(',').dropLast(1).toDouble()
+                updates++
+            }
+            if (done != null) replies.addLast(now + 80 to done)
+            assertTrue(replies.size <= 3)
+        }
+        delayed.magnify(MagnifyPhase.BEGIN,1f)
+        for (tick in 0..54) {
+            now = tick * 16L
+            while (replies.isNotEmpty() && replies.first().first <= now) replies.removeFirst().second()
+            if (tick < 48) {
+                val span = 200f + tick * 2.5f
+                delayed.magnify(MagnifyPhase.CHANGE,(span + 2.5f) / span)
+            } else if (tick == 48) delayed.magnify(MagnifyPhase.END,1f)
+        }
+        assertTrue(replies.isEmpty())
+        assertTrue(updates >= 30)
+        assertTrue(lastOutput <= 768L)
+        assertEquals(1.6,factor,.00001)
+    }
+
+    @Test fun cancellationDropsOnlyTheUnsentPinchTail() {
+        for (invalid in listOf(Float.NaN,Float.POSITIVE_INFINITY,0f,-1f)) {
+            pipe.magnify(MagnifyPhase.CHANGE,invalid)
+        }
+        pipe.magnify(MagnifyPhase.BEGIN,1.1f)
+        pipe.magnify(MagnifyPhase.CHANGE,.98f)
+        pipe.magnify(MagnifyPhase.CHANGE,.91f)
+        pipe.magnify(MagnifyPhase.CANCEL,1f)
+        pipe.release()
+        callbacks.single()()
+        assertEquals(4,sent.size)
+        assertTrue(sent[2].endsWith("('magnify',8,1.0)"))
+        assertTrue(sent[3].endsWith("('release')"))
     }
 
     @Test fun highRateMouseBurstsRetainTheLatestPositionBeforeTheClick() {

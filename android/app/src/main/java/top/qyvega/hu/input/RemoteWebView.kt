@@ -77,6 +77,7 @@ open class RemoteWebView(context: Context) : WebView(context) {
     var onCaptureChanged: (Boolean) -> Unit = {}
     /** Fixed gesture names only. Never emits event coordinates, device identifiers or keys. */
     var onGestureObserved: (String) -> Unit = {}
+    internal var nativeMagnifyAvailable = false
 
     /**
      * Standalone diagnostic surface. Mutually exclusive with a control session, no JS output,
@@ -274,7 +275,7 @@ open class RemoteWebView(context: Context) : WebView(context) {
         val down = event.action == KeyEvent.ACTION_DOWN
         val up = event.action == KeyEvent.ACTION_UP
         // Mouse thumb buttons can also arrive as Back/Forward keys. Only a keyboard or
-        // TV remote Back should exit pointer capture. Ignore duplicate edges in side().
+        // TV remote Escape should exit pointer capture. Ignore duplicate edges in side().
         if ((code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_FORWARD) &&
             (event.isFromSource(InputDevice.SOURCE_MOUSE) || event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE))
         ) {
@@ -312,7 +313,8 @@ open class RemoteWebView(context: Context) : WebView(context) {
             return true
         }
         if (down && captureExitKey == code) captureExitKey = -1
-        if ((code != KeyEvent.KEYCODE_ESCAPE || bareEscape) && exitPointerCapture(code, down, up)) return true
+        // Leave Android Back to the session dock, including during pointer capture.
+        if (bareEscape && exitPointerCapture(code, down, up)) return true
         if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_FORWARD) return false
         if (code == KeyEvent.KEYCODE_MENU) {
             if (up && !event.isCanceled) onRemoteMenu()

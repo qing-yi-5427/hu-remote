@@ -210,7 +210,7 @@ class MediaWindowsTest(unittest.TestCase):
 
 class MediaTest(unittest.TestCase):
     def test_full_suite_has_four_additional_raw_surface_tests_from_api_34(self):
-        for sdk, expected in ((33, 25), (34, 29), (35, 29)):
+        for sdk, expected in ((33, 26), (34, 30), (35, 30)):
             with self.subTest(sdk=sdk), patch.object(tablet.time, "monotonic_ns", return_value=1):
                 app = object.__new__(Tablet)
                 app.test = Mock()

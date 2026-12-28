@@ -138,7 +138,7 @@ class InputAndroidTest {
                 js("window.order=null")
                 if (Build.VERSION.SDK_INT >= 34) {
                     scenario.onActivity {
-                        view.inputOptions = view.inputOptions.copy(trackpadLocalZoom = true)
+                        view.inputOptions = view.inputOptions.copy(trackpadZoom = TrackpadZoom.LOCAL)
                         motion(MotionEvent.ACTION_MOVE, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_FINGER,
                             classification=MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE,
                             axis=MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE, value=80f * view.resources.displayMetrics.density)
@@ -150,7 +150,7 @@ class InputAndroidTest {
                     assertEquals("2",js("window.rfb._display.scale"))
                     assertEquals("[]",js("window.buttons.splice(0)"))
                     scenario.onActivity {
-                        view.inputOptions = view.inputOptions.copy(trackpadLocalZoom = false)
+                        view.inputOptions = view.inputOptions.copy(trackpadZoom = TrackpadZoom.APP)
                         motion(MotionEvent.ACTION_MOVE, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_FINGER,
                             classification=MotionEvent.CLASSIFICATION_PINCH,
                             axis=MotionEvent.AXIS_GESTURE_PINCH_SCALE_FACTOR, value=1.2f)
@@ -168,6 +168,64 @@ class InputAndroidTest {
                 assertEquals("[65515,61,-61,-65515,65507,65363,-65363,-65507]",js("window.keys.splice(0)"))
                 assertEquals("[4,0]",js("window.buttons.splice(0)"))
                 assertEquals("[]",js("window.wheels.splice(0)"))
+                scenario.onActivity {
+                    // The right finger leads a scroll by 20 units. Keep the entire
+                    // translation when the other catches up, without injecting Cmd+=.
+                    rawEvent(MotionEvent.ACTION_DOWN,1)
+                    rawEvent(MotionEvent.ACTION_POINTER_DOWN,2)
+                    rawEvent(MotionEvent.ACTION_MOVE,2,span=120f)
+                    rawEvent(MotionEvent.ACTION_MOVE,2,dx=28f)
+                    rawEvent(MotionEvent.ACTION_CANCEL,2)
+                }
+                assertEquals("[[-28,0]]",js("window.wheels.splice(0)"))
+                assertEquals("[]",js("window.keys.splice(0)"))
+                assertEquals("[]",js("window.buttons.splice(0)"))
+                scenario.onActivity {
+                    view.inputOptions = view.inputOptions.copy(trackpadZoom = TrackpadZoom.OFF)
+                    rawEvent(MotionEvent.ACTION_DOWN,1)
+                    rawEvent(MotionEvent.ACTION_POINTER_DOWN,2)
+                    rawEvent(MotionEvent.ACTION_MOVE,2,dx=-60f,span=220f)
+                    rawEvent(MotionEvent.ACTION_POINTER_UP,2)
+                    rawEvent(MotionEvent.ACTION_UP,1)
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        motion(MotionEvent.ACTION_MOVE, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_FINGER,
+                            classification=MotionEvent.CLASSIFICATION_PINCH,
+                            axis=MotionEvent.AXIS_GESTURE_PINCH_SCALE_FACTOR, value=1.7f)
+                    }
+                    view.inputOptions = view.inputOptions.copy(trackpadZoom = TrackpadZoom.APP)
+                }
+                assertEquals("[]",js("window.wheels.splice(0)"))
+                assertEquals("[]",js("window.keys.splice(0)"))
+                assertEquals("[]",js("window.buttons.splice(0)"))
+                if (Build.VERSION.SDK_INT >= 34) assertEquals("2",js("window.rfb._display.scale"))
+                // Exercise the actual WebView/InputPipe for an Apple-capable connection.
+                js("window.rfb._ardCapabilityBitmap=[0,0,1]")
+                scenario.onActivity {
+                    view.nativeMagnifyAvailable = true
+                    rawEvent(MotionEvent.ACTION_DOWN,1)
+                    rawEvent(MotionEvent.ACTION_POINTER_DOWN,2)
+                    rawEvent(MotionEvent.ACTION_MOVE,2,dx=-12.5f,span=125f)
+                    rawEvent(MotionEvent.ACTION_MOVE,2,dx=-13f,span=126f)
+                    rawEvent(MotionEvent.ACTION_POINTER_UP,2)
+                    rawEvent(MotionEvent.ACTION_UP,1)
+                    rawEvent(MotionEvent.ACTION_DOWN,1)
+                    rawEvent(MotionEvent.ACTION_POINTER_DOWN,2)
+                    rawEvent(MotionEvent.ACTION_MOVE,2,dx=10f,span=80f)
+                    rawEvent(MotionEvent.ACTION_CANCEL,2)
+                }
+                assertEquals("[1,2,2,4,1,2,8]",js("window.magnify.splice(0)"))
+                assertEquals("[]",js("window.keys.splice(0)"))
+                assertEquals("[]",js("window.buttons.splice(0)"))
+                assertEquals("[]",js("window.wheels.splice(0)"))
+                if (Build.VERSION.SDK_INT >= 34) {
+                    scenario.onActivity { checkClassifiedCapture() }
+                    assertEquals("[1,2,4]",js("window.magnify.splice(0)"))
+                    assertEquals("[[0,8]]",js("window.wheels.splice(0)"))
+                    assertEquals("[]",js("window.keys.splice(0)"))
+                    assertEquals("2",js("window.rfb._display.scale"))
+                }
+                scenario.onActivity { view.nativeMagnifyAvailable = false }
+                js("window.rfb._ardCapabilityBitmap=null")
                 js("window.moves.splice(0)")
                 scenario.onActivity {
                     view.gestureTest = true
@@ -390,7 +448,8 @@ class InputAndroidTest {
         down(2)
         up(2)
         down(2)
-        rawEvent(MotionEvent.ACTION_MOVE,2,span=120f)
+        // Both fingers move apart, instead of simulating the leading finger of a scroll.
+        rawEvent(MotionEvent.ACTION_MOVE,2,dx=-10f,span=120f)
         up(2)
         down(3)
         rawEvent(MotionEvent.ACTION_MOVE,3,dx=-100f)
@@ -456,11 +515,18 @@ class InputAndroidTest {
         <div id="screen"><canvas id="desk"></canvas></div>
         <script type="module">
         $module
-        window.keys=[]; window.moves=[]; window.buttons=[]; window.wheels=[];
+        window.keys=[]; window.moves=[]; window.buttons=[]; window.wheels=[]; window.magnify=[];
         window.rfb=Object.assign(new EventTarget(), {
           _rfbAppleARD:true, _ardEncryptionEnabled:true, _rfbConnectionState:'connected',
           _canvas:document.getElementById('desk'), _screen:document.getElementById('screen'),
           _display:{scale:1}, _ardCurrentCursorId:0,
+          _pointerPosition:(x,y)=>({x,y}),
+          _sock:{flush(){},sQpushBytes(bytes){
+              const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+              for(let i=0;i<v.byteLength;i+=4+v.getUint16(i+2)){
+                  if (v.getUint16(i+6)===3) window.magnify.push(v.getUint32(i+24));
+              }
+          }},
           sendKey:(k,code,down)=>{ window.keys.push(down?k:-k); window.order?.push(down?k:-k); },
           _handleMouseMove:(x,y)=>window.moves.push([x,y]),
           _handleMouseButton:(x,y,b)=>{ window.buttons.push(b); window.order?.push(b); },

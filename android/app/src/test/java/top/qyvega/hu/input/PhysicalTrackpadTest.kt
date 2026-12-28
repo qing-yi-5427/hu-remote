@@ -10,6 +10,8 @@ class PhysicalTrackpadTest {
     private val wheel = mutableListOf<Pair<Float,Float>>()
     private val shortcuts = mutableListOf<String>()
     private val zoom = mutableListOf<Float>()
+    private var nativeAvailable = false
+    private val magnifications = mutableListOf<Pair<MagnifyPhase,Float>>()
     private val pad = PhysicalTrackpad(object : TouchTarget {
         override fun move(x: Float, y: Float, relative: Boolean) {
             assertTrue("Raw contacts never set the screen position",relative)
@@ -19,13 +21,69 @@ class PhysicalTrackpadTest {
         override fun wheel(dx: Float, dy: Float) { wheel.add(dx to dy) }
         override fun pinch(from: Contacts, to: Contacts, ratio: Float) = fail("Touchscreen path")
         override fun binding(index: Int) = fail("Touchscreen path")
-    }, { observed.add(it) }, { shortcuts.add(it) }, { zoom.add(it) })
+    }, { observed.add(it) }, { shortcuts.add(it) }, { zoom.add(it) },
+        { nativeAvailable }, { phase,factor -> magnifications.add(phase to factor) })
 
     private val defaults = InputOptions(trackpad = false)
     private fun p(n: Int, time: Long, x: Float = 0f, y: Float = 0f, span: Float = 180f) =
         Contacts(time,n,300f + x,250f + y,span)
     private fun down(n: Int, settings: InputOptions = defaults, time: Long = 100) {
         for (i in 1..n) pad.begin(p(i,time),settings)
+    }
+
+    @Test fun rawPinchDeliversEvenTinyReversalsAndEndsExactlyOnceOnFirstLift() {
+        nativeAvailable = true
+        down(2)
+        pad.move(p(2,116,span=225f))
+        pad.move(p(2,124,span=226f))
+        pad.move(p(2,132,span=224f))
+        pad.lift(140,1)
+        pad.move(p(1,150,x=24f))
+        pad.lift(160,0)
+        pad.cancel()
+        assertEquals(listOf(MagnifyPhase.BEGIN to 1.25f,
+            MagnifyPhase.CHANGE to 226f/225f, MagnifyPhase.CHANGE to 224f/226f,
+            MagnifyPhase.END to 1f),magnifications)
+        assertTrue(shortcuts.isEmpty() && buttons.isEmpty() && moves.isEmpty())
+        assertTrue(zoom.isEmpty() && wheel.isEmpty())
+    }
+
+    @Test fun systemPinchChoosesOneOutputPerGestureAndRespectsAnExplicitShortcut() {
+        pad.pinch(1.3f,100,defaults)
+        nativeAvailable = true
+        pad.pinch(1.3f,200,defaults)
+        pad.resetPinch(false)
+        assertTrue(shortcuts.isNotEmpty() && magnifications.isEmpty())
+        shortcuts.clear()
+        pad.pinch(1.002f,300,defaults)
+        nativeAvailable = false
+        pad.pinch(.996f,305,defaults)
+        pad.cancel()
+        pad.cancel()
+        assertEquals(listOf(MagnifyPhase.BEGIN to 1.002f,
+            MagnifyPhase.CHANGE to .996f, MagnifyPhase.CANCEL to 1f),magnifications)
+        assertTrue(shortcuts.isEmpty())
+        nativeAvailable = true
+        pad.pinch(1.3f,600,defaults.copy(trackpadZoom=TrackpadZoom.SHORTCUT))
+        pad.resetPinch(false)
+        assertTrue(shortcuts.isNotEmpty())
+        assertEquals(3,magnifications.size)
+    }
+
+    @Test fun hardwarePressAndThirdFingerAbortTheNativeSeries() {
+        nativeAvailable = true
+        down(2)
+        pad.move(p(2,110,span=144f))
+        pad.press(1)
+        pad.press(0)
+        pad.cancel()
+        down(2,time=300)
+        pad.move(p(2,310,span=225f))
+        pad.begin(p(3,330),defaults)
+        pad.cancel()
+        assertEquals(listOf(MagnifyPhase.BEGIN,MagnifyPhase.CANCEL,
+            MagnifyPhase.BEGIN,MagnifyPhase.CANCEL),magnifications.map { it.first })
+        assertTrue(shortcuts.isEmpty())
     }
 
     @Test fun touchAndLiftAreNotButtonEdgesUntilAnIntentionalTap() {
@@ -107,6 +165,8 @@ class PhysicalTrackpadTest {
         down(2)
         pad.move(p(2,110,x=3f,span=186f))
         pad.move(p(2,125,x=12f,span=204f))
+        assertTrue("A brief leading finger is still ambiguous", shortcuts.isEmpty())
+        pad.move(p(2,144,x=13f,span=206f))
         pad.lift(150,0)
         assertEquals(listOf("Cmd+="),shortcuts)
         assertTrue(wheel.isEmpty())
@@ -124,11 +184,40 @@ class PhysicalTrackpadTest {
         pad.move(p(2,120,x=60f,span=182f))
         pad.move(p(2,140,x=180f,span=187f))
         pad.move(p(2,160,x=183f,span=213f))
-        assertFalse(pad.lift(170,0))
-        assertFalse(pad.tick(190))
+        assertTrue(shortcuts.isEmpty())
+        pad.move(p(2,210,x=183f,span=215f))
+        assertFalse(pad.lift(220,0))
+        assertFalse(pad.tick(240))
         assertEquals(2,wheel.size)
         assertEquals(listOf("Cmd+="),shortcuts)
         assertTrue("pad.pinchOut" in observed)
+    }
+
+    @Test fun aSlowAnchoredPinchWaitsForEnoughSpanWithoutScrolling() {
+        down(2)
+        for (i in 1..15) pad.move(p(2,100L+10*i,x=i.toFloat(),span=180f+2*i))
+        pad.lift(265,0)
+        assertEquals(listOf("Cmd+="),shortcuts)
+        assertTrue(buttons.isEmpty() && wheel.isEmpty())
+    }
+
+    @Test fun aQuickScrollReversalCanSpreadFingersWhileTheMidpointSlowsDown() {
+        // Same path for both fingers with one reaching the turn 24 ms later.
+        down(2)
+        pad.move(p(2,117,y=18f,span=168f))
+        pad.move(p(2,133,y=60f,span=160f))
+        pad.move(p(2,150,y=123f,span=160f))
+        pad.move(p(2,167,y=163f,span=166f))
+        pad.move(p(2,183,y=152f,span=203f))
+        pad.move(p(2,200,y=97f,span=236f))
+        pad.move(p(2,217,y=37f,span=219f))
+        pad.move(p(2,233,y=7f,span=186f))
+        pad.move(p(2,250))
+        pad.lift(325,0)
+        assertTrue(wheel.first().second < 0 && wheel.last().second > 0)
+        assertEquals(0f,wheel.sumOf { it.second.toDouble() }.toFloat(),.001f)
+        assertTrue(shortcuts.isEmpty() && buttons.isEmpty())
+        assertFalse(observed.any { it.startsWith("pad.pinch") })
     }
 
     @Test fun twoFingerTranslationWithSmallSpanJitterDoesNotTriggerZoom() {
@@ -140,6 +229,111 @@ class PhysicalTrackpadTest {
         assertEquals(12,wheel.size)
         assertTrue(shortcuts.isEmpty() && zoom.isEmpty())
         assertFalse(observed.any { it.startsWith("pad.pinch") })
+    }
+
+    @Test fun oneLeadingFingerMustNotStealAScrollOrLoseItsFirstDeltas() {
+        for (sign in listOf(1f,-1f)) {
+            for (mode in TrackpadZoom.entries) {
+                down(2,defaults.copy(trackpadZoom=mode))
+                for (i in 1..3) {
+                    pad.move(p(2,100L+8*i,y=sign*6*i,span=180f+sign*12*i))
+                }
+                pad.move(p(2,132,y=sign*31,span=180f+sign*30))
+                pad.move(p(2,140,y=sign*56,span=180f+sign*10))
+                pad.move(p(2,148,y=sign*80))
+                assertEquals(-sign*80,wheel.sumOf { it.second.toDouble() }.toFloat(),.001f)
+                pad.lift(160,0)
+                pad.cancel()
+                wheel.clear()
+            }
+        }
+        assertFalse(observed.any { it.startsWith("pad.pinch") })
+        assertTrue(shortcuts.isEmpty() && zoom.isEmpty() && buttons.isEmpty())
+    }
+
+    @Test fun aTrailingFingerAndScrollReversalsDoNotTurnIntoPinches() {
+        down(2)
+        pad.move(p(2,108,y=40f))
+        pad.move(p(2,116,y=54f,span=208f))
+        pad.move(p(2,124,y=68f))
+        pad.move(p(2,132,y=54f,span=152f))
+        pad.move(p(2,140,y=40f))
+        pad.move(p(2,148,y=26f,span=208f))
+        pad.lift(160,1)
+        pad.lift(176,0)
+        assertEquals(6,wheel.size)
+        assertEquals(-26f,wheel.sumOf { it.second.toDouble() }.toFloat(),.001f)
+        assertTrue(shortcuts.isEmpty() && buttons.isEmpty())
+        assertFalse(observed.any { it.startsWith("pad.pinch") })
+    }
+
+    @Test fun smallSensorNoiseDoesNotMakeALeadingFingerLookLikeTwoOpposingFingers() {
+        down(2)
+        pad.move(p(2,113,y=6.8f,span=195.4f))
+        pad.move(p(2,126,y=22f,span=200f))
+        pad.move(p(2,139,y=40f,span=191f))
+        pad.lift(170,0)
+        assertFalse(observed.any { it.startsWith("pad.pinch") })
+        assertEquals(-40f,wheel.sumOf { it.second.toDouble() }.toFloat(),.001f)
+        assertTrue(shortcuts.isEmpty() && buttons.isEmpty())
+    }
+
+    @Test fun aShortUnresolvedSpreadCannotFallBackToRightClickOrZoom() {
+        down(2)
+        pad.move(p(2,108,y=12f,span=204f))
+        pad.lift(116,1)
+        pad.lift(130,0)
+        assertTrue(buttons.isEmpty() && shortcuts.isEmpty() && wheel.isEmpty())
+        down(2,time=200)
+        pad.lift(220,0)
+        assertEquals(listOf(4,0),buttons)
+    }
+
+    @Test fun quickSpreadsDoNotQueueZoomChordsOrSendThemAfterLift() {
+        down(2)
+        for (i in 1..20) pad.move(p(2,100L+8*i,span=180f+20*i))
+        pad.lift(270,1)
+        pad.lift(274,0)
+        assertFalse(pad.tick(380))
+        assertEquals(listOf("Cmd+=","Cmd+=","Cmd+="),shortcuts)
+        assertTrue(buttons.isEmpty() && wheel.isEmpty())
+    }
+
+    @Test fun historicalSamplesInOneDispatchCannotSendABurstOfChords() {
+        down(2)
+        for (i in 1..6) pad.move(p(2,100L+85*i,span=180f+100*i),610L)
+        assertEquals(listOf("Cmd+="),shortcuts)
+        pad.lift(620,0)
+        pad.resetPinch()
+        pad.pinch(.23f,700,defaults)
+        assertEquals(listOf("Cmd+=","Cmd+-"),shortcuts)
+    }
+
+    @Test fun localZoomStaysContinuousAndDisabledZoomNeverSendsACommand() {
+        down(2,defaults.copy(trackpadZoom=TrackpadZoom.LOCAL))
+        for (i in 1..8) pad.move(p(2,100L+8*i,span=180f+15*i),164L)
+        assertEquals(8,zoom.size)
+        assertEquals(300f/180f,zoom.fold(1f) { x,r -> x*r },.0001f)
+        pad.lift(168,0)
+        zoom.clear()
+        val off = defaults.copy(trackpadZoom=TrackpadZoom.OFF)
+        down(2,off,time=190)
+        pad.move(p(2,202,span=96f))
+        pad.lift(220,0)
+        pad.pinch(2.5f,244,off)
+        assertTrue(zoom.isEmpty() && shortcuts.isEmpty() && wheel.isEmpty() && buttons.isEmpty())
+        down(2,off,time=300)
+        pad.move(p(2,315,y=20f))
+        assertEquals(-20f,wheel.single().second,0f)
+    }
+
+    @Test fun savedZoomModeOverridesTheLegacyLocalOnlySwitch() {
+        assertEquals(TrackpadZoom.APP,TrackpadZoom.fromPreferences("",false))
+        assertEquals(TrackpadZoom.LOCAL,TrackpadZoom.fromPreferences("",true))
+        assertEquals(TrackpadZoom.LOCAL,TrackpadZoom.fromPreferences("unknown",true))
+        for (mode in TrackpadZoom.entries) for (legacy in listOf(true,false)) {
+            assertEquals(mode,TrackpadZoom.fromPreferences(mode.name,legacy))
+        }
     }
 
     @Test fun aPauseBeforeLiftCancelsFlingEvenWhenTheSensorKeepsReporting() {
@@ -223,7 +417,7 @@ class PhysicalTrackpadTest {
     }
 
     @Test fun localPinchUsesPointerAnchorEvenWhenScreenUsesDirectTouch() {
-        down(2,defaults.copy(trackpadLocalZoom=true))
+        down(2,defaults.copy(trackpadZoom=TrackpadZoom.LOCAL))
         pad.move(p(2,120,x=30f,span=270f))
         pad.lift(160,0)
         assertEquals(listOf(1.5f),zoom)

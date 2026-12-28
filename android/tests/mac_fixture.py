@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import select
@@ -195,6 +196,7 @@ class Session:
     high_performance = False
     public_format = serialization.PublicFormat.PKCS1
     preselected = False
+    native_pinch = False
 
     def __init__(self, client, key, report):
         self.client = client
@@ -208,6 +210,8 @@ class Session:
                           finderCopies=0,
                           uploads=[], downloads=[], encryptedRecords=0, phase="opening")
         self.held = set()
+        self.pinch_stage = None
+        self.pinch_point = None
         self.text = TEXT
         self.image = None
         self.upload = None
@@ -293,6 +297,8 @@ class Session:
         capabilities = bytearray(16)
         for bit in (14, 30, 32, 34):
             capabilities[bit >> 3] |= 128 >> (bit & 7)
+        if self.native_pinch:
+            capabilities[2] |= 1  # Apple command 23
         if self.high_performance:
             capabilities[3] |= 0x0c
         name = bytes(2) + u32(2 if self.preselected else 6) + capabilities + b"Hu Loopback"
@@ -444,6 +450,46 @@ class Session:
             else:
                 raise ProtocolError("unknown-file-operation")
 
+    def magnify(self, message):
+        """Validate Apple two-finger envelopes independently of the viewer."""
+        check(self.native_pinch and len(message) >= 8, "unexpected-pinch")
+        tag, flags, size, version, kind = struct.unpack_from(">BBHHH", message)
+        check((tag, flags, size) == (23, 0, len(message) - 4), "pinch-header")
+        metrics = self.stats.setdefault("pinch", dict(series=0, began=0, changed=0, ended=0,
+                                                      cancelled=0, closed=0, factor=1.0, samples=0))
+        if kind in (1, 2):
+            check((version, size) == (1, 12), "pinch-marker")
+            source, x, y = struct.unpack_from(">IHH", message, 8)
+            check(source == 6 and x < self.size[0] and y < self.size[1], "pinch-source")
+            if kind == 1:
+                check(self.pinch_stage is None, "nested-pinch")
+                self.pinch_point = (x, y)
+                self.pinch_stage = "opening"
+                metrics.update(series=metrics["series"] + 1, factor=1.0, samples=0)
+            else:
+                check(self.pinch_stage == "closing" and self.pinch_point == (x, y), "pinch-close")
+                self.pinch_stage = self.pinch_point = None
+                metrics["closed"] += 1
+            return
+        check((version, size, kind) == (2, 32, 3), "pinch-format")
+        delta, x, y, phase, mask = struct.unpack_from(">dHHQQ", message, 8)
+        check(mask == 4 and (x, y) == self.pinch_point, "pinch-anchor")
+        check(math.isfinite(delta) and delta > -1 and (phase == 2 or not delta), "pinch-delta")
+        if phase == 1:
+            check(self.pinch_stage == "opening", "pinch-begin")
+            self.pinch_stage = "active"
+            metrics["began"] += 1
+        else:
+            check(self.pinch_stage == "active" and phase in (2, 4, 8), "pinch-phase")
+            if phase == 2:
+                metrics["changed"] += 1
+                metrics["samples"] += 1
+                metrics["factor"] *= 1 + delta
+                check(math.isfinite(metrics["factor"]), "pinch-overflow")
+            else:
+                metrics["ended" if phase == 4 else "cancelled"] += 1
+                self.pinch_stage = "closing"
+
     def dispatch(self, message):
         tag = message[0]
         if tag == 3 and not message[1] and time.monotonic() - self.last_picture > .25:
@@ -465,7 +511,9 @@ class Session:
                 self.send(state(2))
         elif tag == 23:
             self.stats["gestures"] += 1
-            if len(message) == 36 and number(message[6:8]) == 8:
+            if self.native_pinch and number(message[6:8]) in (1, 2, 3):
+                self.magnify(message)
+            elif len(message) == 36 and number(message[6:8]) == 8:
                 dx, dy = struct.unpack_from(">ff", message, 8)
                 self.stats["horizontal"] += int(dx != 0)
                 self.stats["vertical"] += int(dy != 0)
@@ -556,7 +604,7 @@ class Session:
 
 
 def serve(report_path, once, ephemeral=False, motion_fps=0, motion_numbered=False, timing_path=None,
-          grid=False, echo_keys=False):
+          grid=False, echo_keys=False, native_pinch=False):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     result = dict(loopbackOnly=True, size=SIZE, colors=COLORS, sessions=[])
 
@@ -585,6 +633,7 @@ def serve(report_path, once, ephemeral=False, motion_fps=0, motion_numbered=Fals
             with listener.accept()[0] as client:
                 client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 session = Session(client, key, publish)
+                session.native_pinch = native_pinch
                 result["sessions"].append(session.stats)
                 publish()
                 timing = {} if timing_path else None
@@ -603,6 +652,8 @@ def main():
     parser.add_argument("--report", type=Path)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--ephemeral", action="store_true", help="Choose a free loopback port for self-tests.")
+    parser.add_argument("--native-pinch", action="store_true",
+                        help="Advertise Apple gesture events and validate incoming magnification.")
     parser.add_argument("--motion-fps", type=int, choices=(0, 30, 59, 60), default=0,
                         help="Continuously update a 256x192 region of the standard desktop.")
     parser.add_argument("--motion-numbered", action="store_true",
@@ -628,7 +679,7 @@ def main():
         args.motion_timing.parent.mkdir(parents=True, exist_ok=True)
     try:
         serve(args.report, args.once, args.ephemeral, args.motion_fps, args.motion_numbered,
-              args.motion_timing, args.motion_grid, args.motion_key_echo)
+              args.motion_timing, args.motion_grid, args.motion_key_echo, args.native_pinch)
     except KeyboardInterrupt:
         pass
 

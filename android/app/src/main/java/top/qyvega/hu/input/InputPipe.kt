@@ -1,14 +1,18 @@
 package top.qyvega.hu.input
 
 /**
- * One in-flight asynchronous WebView motion. Keep the newest absolute position, or sum
- * relative and scroll deltas. Flush before a key/button edge or mode change to preserve order
- * without waiting for the next display refresh. Only validated numbers enter the script.
+ * Keep the newest absolute position, sum relative and scroll deltas, and compose zoom
+ * factors. Flush before an edge or mode change to preserve order without a frame delay.
+ * Only validated numbers enter the script.
  */
-internal class InputPipe(private val evaluate: (String, (() -> Unit)?) -> Unit) {
-    private enum class Kind { ABSOLUTE, RELATIVE, WHEEL }
+internal class InputPipe(
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val evaluate: (String, (() -> Unit)?) -> Unit,
+) {
+    private enum class Kind { ABSOLUTE, RELATIVE, WHEEL, MAGNIFY }
     private data class Motion(val x: Float, val y: Float, val kind: Kind)
-    private var waiting = false
+    private var inFlight = 0
+    private var lastMagnifyMs: Long? = null
     private var generation = 0
     private var pending: Motion? = null
 
@@ -22,28 +26,39 @@ internal class InputPipe(private val evaluate: (String, (() -> Unit)?) -> Unit) 
         if (!x.isFinite() || !y.isFinite()) return
         val previous = pending
         if (previous != null && previous.kind != kind) flush()
-        val next = if (kind != Kind.ABSOLUTE && previous?.kind == kind) {
-            Motion(previous.x + x, previous.y + y, kind)
-        } else Motion(x, y, kind)
-        if (waiting) pending = next else issue(next)
+        pending = when {
+            previous?.kind != kind || kind == Kind.ABSOLUTE -> Motion(x, y, kind)
+            // Several historical samples may arrive in one MotionEvent.
+            kind == Kind.MAGNIFY -> Motion((previous.x * x).coerceIn(.125f, 8f), 0f, kind)
+            else -> Motion(previous.x + x, previous.y + y, kind)
+        }
+        drain()
     }
 
-    private fun script(move: Motion) = if (move.kind == Kind.WHEEL) {
-        "window.huInput?.('wheel',${move.x},${move.y})"
-    } else {
-        "window.huInput?.('move',${move.x},${move.y},${move.kind == Kind.RELATIVE})"
+    private fun script(move: Motion) = when (move.kind) {
+        Kind.WHEEL -> "window.huInput?.('wheel',${move.x},${move.y})"
+        Kind.MAGNIFY -> "window.huInput?.('magnify',${MagnifyPhase.CHANGE.code},${move.x})"
+        else -> "window.huInput?.('move',${move.x},${move.y},${move.kind == Kind.RELATIVE})"
     }
 
-    private fun issue(move: Motion) {
-        waiting = true
+    private fun drain() {
+        val move = pending ?: return
+        if (move.kind == Kind.MAGNIFY) {
+            // Standard framebuffer decoding can delay evaluateJavascript callbacks
+            // by many frames. Allow two more ordered samples, at most one per
+            // frame while busy. Never enqueue an unbounded tail after lift.
+            if (inFlight >= 3) return
+            val now = clockMs()
+            if (inFlight > 0 && lastMagnifyMs?.let { now - it < 16 } == true) return
+            lastMagnifyMs = now
+        } else if (inFlight != 0) return
+        pending = null
+        inFlight++
         val sent = generation
         evaluate(script(move)) {
             if (sent == generation) {
-                waiting = false
-                pending?.let {
-                    pending = null
-                    issue(it)
-                }
+                inFlight--
+                drain()
             }
         }
     }
@@ -63,6 +78,14 @@ internal class InputPipe(private val evaluate: (String, (() -> Unit)?) -> Unit) 
     fun keys(keys: List<Int>) = edge("'keys',[${keys.joinToString(",")}]")
     fun button(mask: Int) = edge("'button',$mask")
 
+    fun magnify(phase: MagnifyPhase, factor: Float) {
+        if (!factor.isFinite() || factor <= 0f) return
+        if (phase == MagnifyPhase.CHANGE) return motion(factor, 0f, Kind.MAGNIFY)
+        lastMagnifyMs = null
+        if (phase == MagnifyPhase.CANCEL && pending?.kind == Kind.MAGNIFY) pending = null
+        edge("'magnify',${phase.code},$factor")
+    }
+
     fun zoomAtPointer(ratio: Float) {
         if (ratio.isFinite() && ratio > 0) edge("'zoomAtPointer',$ratio")
     }
@@ -76,7 +99,8 @@ internal class InputPipe(private val evaluate: (String, (() -> Unit)?) -> Unit) 
     fun release() {
         pending = null
         generation++
-        waiting = false
+        inFlight = 0
+        lastMagnifyMs = null
         edge("'release'")
     }
 }

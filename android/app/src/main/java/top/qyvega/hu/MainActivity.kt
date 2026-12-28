@@ -70,6 +70,11 @@ class MainActivity : Activity() {
             ins
         }
         setContentView(root)
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::handleBack
+            )
+        }
         support.install()
         launchId = intent.getStringExtra("profile")
         if (lockedByDefault) cover() else home()
@@ -99,12 +104,18 @@ class MainActivity : Activity() {
         w.isNavigationBarContrastEnforced = false
     }
 
+    @Suppress("DEPRECATION") // Android 11 names BEHAVIOR_DEFAULT as BEHAVIOR_SHOW_BARS_BY_SWIPE.
     internal fun styleBars(w: Window, remote: Boolean) {
         val bars = WindowInsets.Type.systemBars()
         w.insetsController?.apply {
             val flags = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             setSystemBarsAppearance(if (dark || remote) 0 else flags, flags)
-            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            // Sticky immersive mode disables edge Back on gesture-navigation tablets.
+            systemBarsBehavior = when {
+                !remote -> WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                Build.VERSION.SDK_INT >= 31 -> WindowInsetsController.BEHAVIOR_DEFAULT
+                else -> WindowInsetsController.BEHAVIOR_SHOW_BARS_BY_SWIPE
+            }
             if (remote) hide(bars) else show(bars)
         }
     }
@@ -275,7 +286,9 @@ class MainActivity : Activity() {
     }
 
     @Deprecated("Also handles Android 11 and 12")
-    override fun onBackPressed() {
+    override fun onBackPressed() = handleBack()
+
+    private fun handleBack() {
         when {
             locked -> finish()
             session != null -> session?.back()

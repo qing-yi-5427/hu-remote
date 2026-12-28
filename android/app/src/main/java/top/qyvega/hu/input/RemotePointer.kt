@@ -35,6 +35,7 @@ internal class RemotePointer(
     private var animationPosted = false
     private val physical = PhysicalTrackpad(
         this, { view.onGestureObserved(it) }, { view.shortcut(it) }, pipe::zoomAtPointer,
+        { view.nativeMagnifyAvailable }, pipe::magnify,
     )
     private var padScaleX = 1f
     private var padScaleY = 1f
@@ -220,8 +221,11 @@ internal class RemotePointer(
                 physical.press(buttonMask(e.buttonState))
                 // One sample per display frame is enough for smooth motion, but the
                 // intermediate samples are needed to tell pinch from scroll and estimate speed.
-                for (i in 0 until e.historySize) physical.move(sample(i))
-                physical.move(sample())
+                // Historical samples retain their sensor timestamps for recognition and
+                // scroll physics, but the Mac would receive every key chord right now.
+                val dispatchTime = SystemClock.uptimeMillis()
+                for (i in 0 until e.historySize) physical.move(sample(i), dispatchTime)
+                physical.move(sample(), dispatchTime)
             }
             ACTION_BUTTON_PRESS -> physical.press(buttonMask(e.buttonState or e.actionButton))
             ACTION_BUTTON_RELEASE -> physical.press(buttonMask(e.buttonState and e.actionButton.inv()))
@@ -250,9 +254,10 @@ internal class RemotePointer(
             }
             val delta = e.getAxisValue(AXIS_GESTURE_PINCH_SCALE_FACTOR)
             if (delta > 0f) scale *= delta
-            physical.pinch(scale, e.eventTime, options)
-            if (e.actionMasked == ACTION_UP) physical.resetPinch()
+            physical.pinch(scale, SystemClock.uptimeMillis(), options)
+            if (e.actionMasked == ACTION_UP) physical.resetPinch(cancelled = e.flags and FLAG_CANCELED != 0)
         } else {
+            physical.resetPinch()
             if (e.actionMasked == ACTION_DOWN) physical.stopInertia()
             for (i in 0 until e.historySize) {
                 physical.systemScroll(

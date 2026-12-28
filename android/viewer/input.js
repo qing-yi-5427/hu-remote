@@ -10,6 +10,59 @@ function writable(rfb) {
         rfb._ardEncryptionEnabled && !rfb.viewOnly && !rfb._ardVirtualMediaPending;
 }
 
+// The extended ServerInit command bitmap is MSB first. Command 23 is the
+// Apple input family used for both precise scrolling and trackpad gestures.
+function supportsMagnify(rfb) {
+    return !!(rfb?._rfbAppleARD && (rfb._ardCapabilityBitmap?.[2] & 1));
+}
+
+// The Mac needs a complete two-finger series around the magnify phases.
+// Send each boundary and its enclosed event(s) in one encrypted RFB flush.
+// Wire reference: OpenScreens, docs/apple-screen-sharing-notes.md, Trackpad gestures.
+const BEGAN = 1, CHANGED = 2, ENDED = 4, CANCELLED = 8;
+function sendMagnify(sock, {x,y}, phase, ratio) {
+    const start = phase === BEGAN, finish = phase === ENDED || phase === CANCELLED;
+    const bytes = new Uint8Array((start || finish ? 16 : 0) + (start && ratio !== 1 ? 72 : 36));
+    const view = new DataView(bytes.buffer);
+    let offset = 0;
+    function header(size, version, subtype) {
+        view.setUint8(offset, 23);
+        view.setUint16(offset + 2, size - 4);
+        view.setUint16(offset + 4, version);
+        view.setUint16(offset + 6, subtype);
+    }
+    function series(kind) {
+        header(16, 1, kind);
+        view.setUint32(offset + 8, 6); // two-finger series, including for a pinch
+        view.setUint16(offset + 12, x);
+        view.setUint16(offset + 14, y);
+        offset += 16;
+    }
+    function magnify(state, delta) {
+        header(36, 2, 3);
+        view.setFloat64(offset + 8, delta); // fractional change since previous sample
+        view.setUint16(offset + 16, x);
+        view.setUint16(offset + 18, y);
+        // Both fields are big-endian u64. The upper halves remain zero.
+        view.setUint32(offset + 24, state);
+        view.setUint32(offset + 32, 4);
+        offset += 36;
+    }
+    if (start) {
+        series(1);
+        magnify(BEGAN, 0);
+    }
+    if (!finish && ratio !== 1) magnify(CHANGED, ratio - 1);
+    if (finish) {
+        magnify(phase, 0);
+        series(2);
+    }
+    if (offset) {
+        sock.sQpushBytes(bytes);
+        sock.flush();
+    }
+}
+
 // CursorAlpha can supply a predefined ID or a custom I-beam. Only inspect the tiny
 // cursor bitmap. No desktop pixels, accessibility tree, or entered text are read.
 export function textCursor(rfb) {
@@ -156,6 +209,7 @@ class Desktop {
         rfb._canvas.style.flexShrink = '0';
         let width = rfb._fbWidth, height = rfb._fbHeight;
         this.resize = () => {
+            this.finishMagnify(CANCELLED);
             width = rfb._fbWidth;
             height = rfb._fbHeight;
             if (this.zoom !== 1) {
@@ -212,6 +266,7 @@ class Desktop {
     }
 
     release() {
+        this.finishMagnify(CANCELLED);
         clearTimeout(this.check);
         if (this.buttons && writable(this.rfb)) {
             const {x,y} = this.point();
@@ -321,6 +376,30 @@ class Desktop {
         });
     }
 
+    magnify(phase, ratio) {
+        const rfb = this.rfb;
+        if (phase === ENDED || phase === CANCELLED) return this.finishMagnify(phase);
+        if (!supportsMagnify(rfb) || rfb._ardHpPendingResize || this.buttons || !this.inside) {
+            return this.finishMagnify(CANCELLED);
+        }
+        if (phase === BEGAN) {
+            this.finishMagnify(CANCELLED);
+            const {x,y} = this.point();
+            // Reuse the mouse mapping, including Retina and virtual-display
+            // scaling. Keep the original cursor location until both fingers lift.
+            const point = rfb._pointerPosition(x,y);
+            if (![point.x,point.y].every(v => Number.isFinite(v) && v >= 0 && v < 65536)) return;
+            this.magnifyAnchor = point;
+        }
+        if (this.magnifyAnchor) sendMagnify(rfb._sock, this.magnifyAnchor, phase, ratio);
+    }
+
+    finishMagnify(phase) {
+        const anchor = this.magnifyAnchor;
+        this.magnifyAnchor = null;
+        if (anchor && writable(this.rfb)) sendMagnify(this.rfb._sock, anchor, phase, 1);
+    }
+
     zoomAtPointer(ratio) {
         // A captured pad reports hardware contact locations, unrelated to screen coordinates.
         const {clientX, clientY} = this.point(), {w, h} = viewport();
@@ -376,6 +455,7 @@ export function installInput(UI, {beforePaste, afterCopy, beforeCopy} = {}) {
         desktop?.close();
         rfb = UI.rfb;
         desktop = new Desktop(rfb, valid);
+        window.Hu?.post?.('trackpad', {magnify:supportsMagnify(rfb)});
         const current = rfb;
         current.addEventListener('disconnect', () => {
             if (rfb !== current) return;
@@ -394,6 +474,12 @@ export function installInput(UI, {beforePaste, afterCopy, beforeCopy} = {}) {
     }
 
     function pointer(kind, a, b, c, d, e) {
+        // Do not replay a pinch from a paste queue after its target has changed.
+        if (kind === 'magnify') {
+            if (pending) return desktop.finishMagnify(CANCELLED);
+            return desktop.magnify(a,b);
+        }
+        if (kind !== 'move') desktop.finishMagnify(CANCELLED);
         // A click while a paste awaits acknowledgement must not move Mac focus ahead of
         // the paste. Hover can still update immediately until a click, drag or scroll.
         if (pending && (kind !== 'move' || desktop.buttons || pending.pointer)) {
@@ -465,7 +551,10 @@ export function installInput(UI, {beforePaste, afterCopy, beforeCopy} = {}) {
         if (kind === 'release') return release();
         if (!desktop || rfb !== UI.rfb) return;
         if (kind === 'inset' && Number.isFinite(args[0])) return desktop.setInset(args[0]);
-        if (!valid()) return;
+        if (!valid()) {
+            if (kind === 'magnify') desktop.finishMagnify(CANCELLED);
+            return;
+        }
         const [a,b,c,d,e] = args;
         switch (kind) {
             case 'keys':
@@ -480,6 +569,10 @@ export function installInput(UI, {beforePaste, afterCopy, beforeCopy} = {}) {
                 break;
             case 'wheel':
                 if (Number.isFinite(a) && Number.isFinite(b)) pointer(kind,a,b);
+                break;
+            case 'magnify':
+                if ([BEGAN,CHANGED,ENDED,CANCELLED].includes(a) &&
+                    Number.isFinite(b) && b > 0) pointer(kind,a,b);
                 break;
             case 'pinch':
                 if ([a,b,c,d,e].every(Number.isFinite)) pointer(kind,a,b,c,d,e);

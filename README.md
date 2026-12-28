@@ -2,9 +2,9 @@
 
 用 Windows 电脑、Android 平板或手机远程操作 Mac。Mac 端只需打开系统自带的「屏幕共享」。
 
-**[下载 Windows x64](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.2/hu-remote.exe)　·　[下载 Android 11+](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.2/hu-android-0.3.2.apk)**
+**[下载 Windows x64](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.3/hu-remote.exe)　·　[下载 Android 11+](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.3/hu-android-0.3.3.apk)**
 
-[v0.3.2 更新记录](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.3.2) · [SHA-256 校验值](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.2/SHA256SUMS.txt) · [官网与演示](https://huremote.qyvega.top/) · [English](https://huremote.qyvega.top/en/)
+[v0.3.3 更新记录](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.3.3) · [SHA-256 校验值](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.3/SHA256SUMS.txt) · [官网与演示](https://huremote.qyvega.top/) · [English](https://huremote.qyvega.top/en/)
 
 ## 第一次连接
 
@@ -21,9 +21,18 @@
 | Windows | ⌘ Command | ⌃ Control | ⌥ Option | Ctrl+C / Ctrl+V |
 | Android | ⌃ Control | ⌘ Command | ⌥ Option | 四叶键+C / 四叶键+V |
 
-两端均可在「修饰键映射」里选六种排列。Windows 从「高级设置 → 键鼠与剪贴板」进入，Android 从「键盘与指针」或「会话工具」进入。小米键盘上，Fn 和 Alt 之间印着四个小圆圈的就是四叶键。想让空格旁的 Alt 对应 Mac 的 ⌘，可选 **Ctrl → ⌃、四叶键（Windows 上为 Win）→ ⌥、Alt → ⌘**。
+两端均可在「修饰键映射」里选六种排列。Windows 从「高级设置 → 键鼠与剪贴板」进入，Android 从「键盘与指针」或「会话工具 → 更多」进入。小米键盘上，Fn 和 Alt 之间印着四个小圆圈的就是四叶键。想让空格旁的 Alt 对应 Mac 的 ⌘，可选 **Ctrl → ⌃、四叶键（Windows 上为 Win）→ ⌥、Alt → ⌘**。
 
-在平板上，先到「键盘与指针」自测，并开启「会话中自动接管触控板」。支持多点输入的触控板可以双指滚动、三指上滑打开调度中心、三指左右滑切换桌面。单按实体 Esc 释放指针。[键盘盖设置与手势](https://huremote.qyvega.top/guides/tablet-trackpad/)
+## 用平板触控板操作 Mac
+
+在「键盘与指针」里打开「会话中自动接管触控板」。可先用「触控板自测」确认键盘盖能传几个触点。
+
+- **双指捏合**　把指针移到网页或 PDF 上，在支持的 Mac 应用中连续缩放。Mac 无需另装软件。连接不支持原生手势时会自动改用快捷键。
+- **双指滑动或轻点**　横向、纵向滚动，或轻点呼出右键菜单。
+- **三指滑动**　左右切换桌面，上滑打开调度中心，下滑查看当前应用的所有窗口。也可以改成三指拖移、四指切换桌面。
+- **单按 Esc**　释放指针，让触控板回到 Android。[查看手势演示](https://huremote.qyvega.top/#android) · [设置指南](https://huremote.qyvega.top/guides/tablet-trackpad/)
+
+连接中，下拉顶部小横条或触发一次 Android 返回即可展开工具栏。点「更多」查看详细设置。**工具栏展开时再返回，或点红色退出按钮，就会断开连接。**
 
 [Windows 指南](WINDOWS.md) · [Android 指南](android/README.md) · [实测与限制](android/tests/acceptance.md)
 

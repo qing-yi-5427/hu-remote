@@ -1,5 +1,14 @@
 # 互 · Android 与 Windows 验收记录
 
+## v0.3.3 · 触控板捏合和会话工具栏
+
+- 小米平板上的诊断版本向触控板输入路径回放了 29 次双指动作。真实 Mac 上的临时测试窗口分别用 WebKit 显示网页、用 PDFKit 打开文档。高性能虚拟屏和原屏都收到了原生手势。一次网页张开从 100% 连续放大至约 160%，一次 PDF 张开从 144% 放大至约 229%。测试没有安装 Mac 端常驻程序。
+- 这组数据来自开发阶段的坐标回放。真实键盘盖触点采样与 Mac 端验证分开进行，未逐一测量不同应用或实体手指到平板画面的延迟。连接缺少相应能力时退回快捷键。应用本身不响应捏合时，可在「双指捏合」中手动选择「快捷键」。
+- 在 Android 15 的离线平板模拟器上，用本机模拟服务验证了顶部下拉、左右侧滑返回、超时收纳、点击「更多」和退出。双次返回和红色按钮均可断开，工具栏动作未产生远程按键或指针事件。系统栏出现时，展开的按钮避开状态栏。厂商定制系统的侧滑响应仍取决于系统手势分配。
+
+- 在 820 × 1710 的窄屏窗口中用返回展开工具栏，再点红色按钮直接退出。模拟器上的正式版和预览版都从 v0.3.2 覆盖升级，保留中文界面和首次安装时间。小米平板上的预览版原位升级到 3003，设备内 APK 的 SHA-256 与本地预览包一致。本次工具栏测试没有重新连接真实 Mac。
+- 两种 APK 的 Lint 均无告警。196 项 Android 单元测试及 30 项离线平板测试通过。并行编译期间的一次回归中，「复制后立即切换窗口」读到了旧值，随后整套重跑及单项连续 8 轮均通过。暂未确认该次失败原因。
+
 ## v0.3.2 · Android 桌面图标和四叶键
 
 2026-12-27。Android 将「Win」改为「四叶键（Meta）」，并标出小米键盘盖上 Fn 和 Alt 之间的四个圆环。六种布局及保存方式不变。Windows 同步版本号，继续显示 Win。下方 v0.3.1 记录保留当时的界面名称。
@@ -76,7 +85,7 @@
 
 小米平板连接的键盘盖在本地测试中提供了实体按键和最多三个同时触点。观察到移动、左右键、横纵滚动、三指四向滑动和双指捏合。Mac 输入测试与本机手势采样分开进行。没有逐个用人手验证每个手势在每个 Mac 应用上的实际动画。
 
-默认按 [macOS 触控板手势](https://support.apple.com/zh-cn/102482) 的方向映射调度中心、应用窗口和空间切换。Android 设备需要能向前台应用提供相应事件，见 [指针捕获](https://developer.android.com/reference/android/view/View#POINTER_CAPTURE_MODE_ABSOLUTE) 和 [系统键盘组合键捕获](https://developer.android.com/reference/android/view/WindowManager.LayoutParams#setKeyboardCaptureEnabled(boolean))。捏合和切换空间使用快捷键，无法保证连续跟手的系统动画、压力感应或厂商截留的手势。独立外接鼠标、四指切换空间、手写笔和电视遥控器未逐件实测。
+默认按 [macOS 触控板手势](https://support.apple.com/zh-cn/102482) 的方向映射调度中心、应用窗口和空间切换。Android 设备需要能向前台应用提供相应事件，见 [指针捕获](https://developer.android.com/reference/android/view/View#POINTER_CAPTURE_MODE_ABSOLUTE) 和 [系统键盘组合键捕获](https://developer.android.com/reference/android/view/WindowManager.LayoutParams#setKeyboardCaptureEnabled(boolean))。切换空间通过快捷键完成。v0.3.3 起，双指捏合默认使用屏幕共享的原生手势，详见本页开头。无法保证连续跟手的桌面切换动画、压力感应或厂商截留的手势。独立外接鼠标、四指切换空间、手写笔和电视遥控器未逐件实测。
 
 ## 与 Mirra 的离线标准模式对照
 

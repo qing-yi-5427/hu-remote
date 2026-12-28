@@ -1,5 +1,21 @@
 package top.qyvega.hu.input
 
+enum class TrackpadZoom {
+    APP, SHORTCUT, LOCAL, OFF;
+
+    fun forServer(magnify: Boolean): TrackpadZoom =
+        if (this == APP && !magnify) SHORTCUT else this
+
+    companion object {
+        fun fromPreferences(saved: String, localOnly: Boolean) =
+            entries.firstOrNull { it.name == saved } ?: if (localOnly) LOCAL else APP
+    }
+}
+
+internal enum class MagnifyPhase(val code: Int) {
+    BEGIN(1), CHANGE(2), END(4), CANCEL(8)
+}
+
 /** Physical modifiers keep Mac positions by default. Screen shortcuts always use Mac names. */
 data class InputOptions(
     val trackpad: Boolean = true,
@@ -15,7 +31,7 @@ data class InputOptions(
     val bindings: List<String> = defaultBindings,
     /** Auto-capture only on tablets with a physical trackpad, while the session has focus. */
     val captureTrackpad: Boolean = false,
-    val trackpadLocalZoom: Boolean = false,
+    val trackpadZoom: TrackpadZoom = TrackpadZoom.APP,
     val threeFingerDrag: Boolean = false,
     val trackpadBindings: List<String> = defaultTrackpadBindings,
 ) {

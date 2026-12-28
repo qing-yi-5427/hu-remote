@@ -8,6 +8,7 @@ import top.qyvega.hu.input.InputOptions
 import top.qyvega.hu.input.MacKeys
 import top.qyvega.hu.input.ModifierLayout
 import top.qyvega.hu.input.ShortcutService
+import top.qyvega.hu.input.TrackpadZoom
 
 internal class Settings(a: MainActivity) : Design(a) {
     private val prefs = a.prefs
@@ -43,10 +44,17 @@ internal class Settings(a: MainActivity) : Design(a) {
         val pad=section(pointer,"键盘盖触控板")
         pad.add(item("trackpad",t("触控板自测"),t("在本机验证触点和手势")) { GestureLab(a).open(true) })
         pad.add(switch("会话中自动接管触控板",opts.captureTrackpad) { prefs.set("captureTrackpad",it) })
-        pad.add(hint(t("接管后用三指上滑打开调度中心，下滑查看应用窗口，左右滑动切换桌面。按 Esc 释放。")).apply { pad(10,5) })
-        pad.add(switch("三指拖移，四指切换桌面",opts.threeFingerDrag) { prefs.set("threeFingerDrag",it) })
-        pad.add(switch("捏合仅缩放本地画面",opts.trackpadLocalZoom) { prefs.set("trackpadLocalZoom",it) })
-        pad.add(hint(t("默认捏合发送 Mac 应用的缩放快捷键。")).apply { pad(10,5) })
+        fun swipeHint(drag: Boolean) = t(if (drag)
+            "三指用于拖移，切换桌面和查看窗口改用四指。如果只能识别三个触点，请关闭此项。"
+            else "接管后用三指上滑打开调度中心，下滑查看应用窗口，左右滑动切换桌面。按 Esc 释放。")
+        val swipeInfo = hint(swipeHint(opts.threeFingerDrag)).apply { pad(10,5) }
+        pad.add(switch("三指拖移，四指切换桌面",opts.threeFingerDrag) {
+            prefs.set("threeFingerDrag",it)
+            swipeInfo.text = swipeHint(it)
+        })
+        pad.add(swipeInfo)
+        pad.add(item("trackpad",t("双指捏合"),zoomSummary()) { zoomPicker() })
+        pad.add(hint(zoomHint(prefs.trackpadZoom)).apply { pad(10,5) })
         val keys = section(keyboard,"外接键盘")
         keys.add(item("keyboard",t("快捷键自测"),t("在本机测试")) { KeyboardLab(a).open() })
         keys.add(switch("接管系统快捷键",opts.systemShortcuts) {
@@ -79,6 +87,52 @@ internal class Settings(a: MainActivity) : Design(a) {
         mouse.add(switch("电视遥控器控制指针",opts.keyboardPointer) { prefs.set("tv",it) })
         gestures(section(pointer,"触控板手势"), true)
         gestures(section(keyboard,"触屏三指手势"), false)
+    }
+
+    private fun zoomName(mode: TrackpadZoom) = t(when (mode) {
+        TrackpadZoom.APP -> "Mac 应用"
+        TrackpadZoom.SHORTCUT -> "快捷键"
+        TrackpadZoom.LOCAL -> "本地画面"
+        TrackpadZoom.OFF -> "关"
+    })
+
+    private fun zoomHint(mode: TrackpadZoom) = t(when (mode) {
+        TrackpadZoom.APP -> "在指针处连续缩放。连接不支持原生手势时自动使用快捷键。"
+        TrackpadZoom.SHORTCUT -> "使用 ⌘+ 和 ⌘− 逐档缩放，实际幅度由 Mac 应用决定。"
+        TrackpadZoom.LOCAL -> "跟随手指连续缩放本地画面，Mac 应用的缩放比例不变。"
+        TrackpadZoom.OFF -> "双指滚动仍可用，捏合不再触发缩放。"
+    })
+
+    fun zoomSummary(): String {
+        val mode = prefs.trackpadZoom
+        val current = mode.forServer(a.session?.web?.nativeMagnifyAvailable != false)
+        return if (mode == current) zoomName(mode) else zoomName(mode) + " → " + zoomName(current)
+    }
+
+    fun zoomPicker() {
+        val selected = prefs.trackpadZoom
+        panel(t("双指捏合")) {
+            TrackpadZoom.entries.forEach { mode ->
+                val active = mode == selected
+                body.add(row().apply {
+                    pad(10,10)
+                    background = target(if (active) alpha(accent,22) else 0,16)
+                    isSelected = active
+                    add(column().apply {
+                        add(text(zoomName(mode),15,if (active) accent else ink,true))
+                        add(hint(zoomHint(mode)),gap=3)
+                    },0,WRAP,1f)
+                    if (active) add(Glyph(a,"check",accent,20),d(20),d(24),gap=4)
+                }.action {
+                    close()
+                    if (!active) {
+                        prefs.trackpadZoom = mode
+                        val session = a.session
+                        if (session == null) a.home() else session.web?.inputOptions = prefs.inputs()
+                    }
+                })
+            }
+        }
     }
 
     fun modifierSummary() = modifiers.summary(prefs.modifierLayout)

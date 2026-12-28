@@ -55,7 +55,9 @@ internal class GestureLab(a: MainActivity) : Design(a) {
         }
         web.onCaptureChanged={ refresh() }
         val lab=panel(t("触控板自测"),660) {
-            body.add(hint(t("在下方区域试试移动、双指滚动、捏合与三指滑动。接管后按 Esc 释放。测试不会连接 Mac。")).apply { pad(7) })
+            body.add(hint(t(if (web.inputOptions.threeFingerDrag)
+                "当前为三指拖移，四指滑动切换桌面。按 Esc 释放。测试不会连接 Mac。"
+                else "在下方区域试试移动、双指滚动、捏合与三指滑动。接管后按 Esc 释放。测试不会连接 Mac。")).apply { pad(7) })
             val surface=FrameLayout(a).apply {
                 background=shaped(card,d(18))
                 val labels=column().apply { gravity=Gravity.CENTER; pad(10); add(info); add(last,gap=14); add(result,gap=8) }

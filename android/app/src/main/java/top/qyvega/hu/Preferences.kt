@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import top.qyvega.hu.input.InputOptions
 import top.qyvega.hu.input.ModifierLayout
 import top.qyvega.hu.input.ShortcutService
+import top.qyvega.hu.input.TrackpadZoom
 import java.util.Locale
 
 private const val LOW_LATENCY_WIFI = "lowLatencyWifi"
@@ -56,6 +57,10 @@ class Preferences(private val context: Context) {
         get() = ModifierLayout.fromPreferences(value("modifierLayout"), flag("ctrlCommand"), flag("swapAltMeta"))
         set(layout) = set("modifierLayout", layout.code)
 
+    internal var trackpadZoom: TrackpadZoom
+        get() = TrackpadZoom.fromPreferences(value("trackpadZoom"), flag("trackpadLocalZoom"))
+        set(mode) = set("trackpadZoom", mode.name)
+
     fun inputs() = InputOptions(
         trackpad = flag("trackpad", true),
         modifierLayout = modifierLayout,
@@ -66,7 +71,7 @@ class Preferences(private val context: Context) {
         keyboardPointer = flag("tv", context.packageManager.hasSystemFeature("android.software.leanback")),
         systemShortcuts = flag("systemShortcuts", ShortcutService.nativeAvailable(context)),
         captureTrackpad = flag("captureTrackpad", android.os.Build.VERSION.SDK_INT >= 37),
-        trackpadLocalZoom = flag("trackpadLocalZoom"),
+        trackpadZoom = trackpadZoom,
         threeFingerDrag = flag("threeFingerDrag"),
         trackpadBindings = InputOptions.defaultTrackpadBindings.mapIndexed { i, default -> value("padGesture$i", default) },
         speed = (value("speed").toFloatOrNull() ?: 1f).coerceIn(.25f, 4f),
