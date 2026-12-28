@@ -38,7 +38,9 @@ internal class Viewer(
     @Volatile private var epoch = 0
     @Volatile private var surface: DesktopSurface? = null
     @Volatile private var playback: NativePlayback? = null
+    private var nextMode = profile.session
     private var requested = 0L
+    private val window = WindowFollow()
     private var originalCursor = true
     private var resizing = false
     private var adaptiveLevel = 0
@@ -46,8 +48,10 @@ internal class Viewer(
     private val resize = Runnable {
         if (!current || !s.ready || resizing || a.isInPictureInPictureMode ||
             web.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true) return@Runnable
-        val next = displaySize()
-        if (next > 0L && next != requested && SessionNative.resize(handle, epoch,
+        val next = window.next(requested) { previous ->
+            displaySize(previous = if (nextMode == "highperf") previous else 0L)
+        }
+        if (next > 0L && SessionNative.resize(handle, epoch,
             (next ushr 24).toInt(), (next ushr 8).toInt() and 65535, next.toInt() and 255)) requested = next
     }
     private var exchange: NativeExchange? = null
@@ -55,7 +59,6 @@ internal class Viewer(
     private var reduced = false
     private var readyAt = 0L
     private val reconnect = ReconnectPolicy(profile.session != "share")
-    private var nextMode = profile.session
     private var lastUpdates = 0L
     private var sampled = 0L
     private var desktopWidth = 0
@@ -97,14 +100,14 @@ internal class Viewer(
         web.post { if (current) begin() }
     }
 
-    private fun displaySize(level: Int = adaptiveLevel): Long {
+    private fun displaySize(level: Int = adaptiveLevel, previous: Long = 0L): Long {
         val screen = a.windowManager.maximumWindowMetrics.bounds
         return runCatching { SessionNative.displaySize(profile.resolution, web.width, web.height,
-            a.resources.displayMetrics.density.toDouble(), screen.width(), screen.height(), level) }.getOrDefault(0)
+            a.resources.displayMetrics.density.toDouble(), screen.width(), screen.height(), level, previous) }.getOrDefault(0)
     }
 
     private fun adapt(generation: Long): Int {
-        if (!current || !s.ready || !a.foreground || resizing || videoHidden || a.isInPictureInPictureMode ||
+        if (!current || !s.ready || !a.foreground || !window.canAdapt || resizing || videoHidden || a.isInPictureInPictureMode ||
             !profile.resolution.equals("window@auto", ignoreCase = true) ||
             web.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true) return adaptiveLevel
         val original = displaySize(0)
@@ -121,11 +124,13 @@ internal class Viewer(
     private fun scheduleResize() {
         if (profile.session != "share" && profile.resolution.startsWith("window")) {
             ui.removeCallbacks(resize)
-            ui.postDelayed(resize, 280)
+            if (!window.held) ui.postDelayed(resize, 250)
         }
     }
 
     fun visibility(visible: Boolean) {
+        window.visible = visible
+        if (!visible) ui.removeCallbacks(resize)
         if (playback != null) SessionNative.videoVisible(handle, epoch, visible)
         if (visible) scheduleResize()
     }
@@ -145,7 +150,8 @@ internal class Viewer(
             .put("mode", mode).put("codec", profile.codec).put("reduced", profile.reduced || profile.ssh)
             .put("readOnly", profile.observe).put("observing", s.observing)
         if (profile.session != "share") {
-            val size = displaySize()
+            val size = if (requested > 0 && (!window.canAdapt || a.isInPictureInPictureMode)) requested
+                else displaySize()
             requested = size
             if (size <= 0L) return state("disconnected")
             options.put("virtualSize", JSONArray().put((size ushr 24).toInt())
@@ -386,6 +392,10 @@ internal class Viewer(
                 }
                 exchange?.command(name,data)
                 syncCursor()
+            }
+            "mini" -> {
+                window.miniature(data.optBoolean("active"))
+                scheduleResize()
             }
             "audio" -> playback?.mute(data.optBoolean("muted"))
             "stats" -> if (s.ready) {

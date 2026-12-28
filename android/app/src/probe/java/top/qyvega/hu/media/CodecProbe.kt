@@ -69,7 +69,7 @@ class CodecProbe : Instrumentation() {
             verifyIsolation()
             stage = "jni"
             System.loadLibrary("huaac")
-            val logical = SessionNative.displaySize("1920x1080@1", 1920, 1080, 1.0, 1920, 1080, 0)
+            val logical = SessionNative.displaySize("1920x1080@1", 1920, 1080, 1.0, 1920, 1080, 0, 0)
             check(logical == ((1920L shl 24) or (1080L shl 8) or 1L))
             result.put("jni", true)
             guard(true)

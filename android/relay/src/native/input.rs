@@ -243,6 +243,26 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_updates(
     .unwrap_or(-1)
 }
 
+/// Preserve the viewport jitter threshold from ardFollowResize. For an
+/// exact native-pixel fit any backing-size change still matters.
+fn followed_size(
+    request: ard_core::hp_control::DisplayRequest,
+    previous: jlong,
+) -> Result<jlong, ()> {
+    if previous > 0 {
+        let before = ard_core::hp_control::DisplayRequest::new(
+            (previous >> 24).try_into().map_err(|_| ())?,
+            (previous >> 8 & 65535) as u32,
+            previous as u8,
+        );
+        if !request.changed_from(Some(before), 24).map_err(|_| ())? {
+            return Ok(previous);
+        }
+    }
+    let mode = request.mode().map_err(|_| ())?;
+    Ok((i64::from(mode.width) << 24) | (i64::from(mode.height) << 8) | i64::from(request.scale))
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_top_qyvega_hu_SessionNative_displaySize(
     env: JNIEnv,
@@ -254,6 +274,7 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_displaySize(
     screen_width: jint,
     screen_height: jint,
     level: jint,
+    previous: jlong,
 ) -> jlong {
     use ard_core::hp_control::{Viewport, parse_display_request};
     jni_result(env, "Invalid display size", |env| {
@@ -272,12 +293,7 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_displaySize(
         let request = parse_display_request(&resolution, Some(view)).ok_or(())?;
         let request =
             super::media::quality::adjusted(request, level.try_into().map_err(|_| ())?).ok_or(())?;
-        let mode = request.mode().map_err(|_| ())?;
-        Ok(
-            (i64::from(mode.width) << 24)
-                | (i64::from(mode.height) << 8)
-                | i64::from(request.scale),
-        )
+        followed_size(request, previous)
     })
 }
 
@@ -306,6 +322,23 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_isDesktop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_modes_follow_significant_changes_and_exact_pixel_fits() {
+        use ard_core::hp_control::DisplayRequest;
+        let mode = |width| DisplayRequest::new(width, 800, 1);
+        let old = followed_size(mode(1280), 0).unwrap();
+        assert_eq!(followed_size(mode(1302), old), Ok(old));
+        assert_eq!(followed_size(mode(1304), old), followed_size(mode(1304), 0));
+        assert_ne!(
+            followed_size(DisplayRequest::new(1280, 800, 2), old),
+            Ok(old)
+        );
+        let mut exact = mode(1282);
+        exact.native_pixels = true;
+        assert_ne!(followed_size(exact, old), Ok(old));
+        assert_eq!(followed_size(exact, 3), Err(()));
+    }
 
     #[test]
     fn input_ranges_before_any_writes() {
