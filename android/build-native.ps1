@@ -6,6 +6,7 @@ param(
     [string]$MakePackage,
     [string]$NasmPackage,
     [ValidateRange(1, 32)][int]$CodecJobs,
+    [ValidateRange(1, 32)][int]$MaxWorkers,
     [switch]$ReuseAac,
     [switch]$IncludeTests,
     [switch]$IncludeProbe,
@@ -21,12 +22,23 @@ function Confirm-BuildStep([string]$Step) {
 $originalPath = $env:Path
 $originalSdk = $env:ANDROID_HOME
 $originalUtf8 = $env:PYTHONUTF8
+$originalCargoJobs = $env:CARGO_BUILD_JOBS
+$originalRayon = $env:RAYON_NUM_THREADS
+$originalJavaOptions = $env:JAVA_TOOL_OPTIONS
 if ($MakePackage) { $MakePackage = (Resolve-Path -LiteralPath $MakePackage).Path }
 if ($NasmPackage) { $NasmPackage = (Resolve-Path -LiteralPath $NasmPackage).Path }
 if ($ReuseAac -and ($MakePackage -or $NasmPackage)) { throw 'Choose a codec rebuild or reuse.' }
 Push-Location $PSScriptRoot
 try {
     $env:PYTHONUTF8 = '1'
+    $workerArgs = @()
+    if ($MaxWorkers) {
+        $env:CARGO_BUILD_JOBS = "$MaxWorkers"
+        $env:RAYON_NUM_THREADS = "$MaxWorkers"
+        $env:JAVA_TOOL_OPTIONS = "$originalJavaOptions -XX:ActiveProcessorCount=$MaxWorkers".Trim()
+        $workerArgs = @("--max-workers=$MaxWorkers")
+        if (-not $CodecJobs -or $CodecJobs -gt $MaxWorkers) { $CodecJobs = $MaxWorkers }
+    }
     # Quoted PATH entries can break the Gradle batch wrapper.
     $env:Path = $env:Path.Replace([string][char]34, '')
     if (-not $env:ANDROID_HOME) {
@@ -85,7 +97,7 @@ try {
     if ($IncludeProbe) {
         $probeBuild = @('--no-daemon', '--console=plain', '-PhuNative=true', '-PhuProbe=true', ':app:assembleDebug')
         if ($Offline) { $probeBuild += '--offline' }
-        & ./gradlew.bat @probeBuild
+        & ./gradlew.bat @workerArgs @probeBuild
         Confirm-BuildStep 'Offline diagnostics APK'
         Copy-Item -LiteralPath 'app/build/probe/outputs/apk/debug/app-debug.apk' `
             -Destination (Join-Path $base 'outputs/hu-offline-probe-debug.apk')
@@ -94,7 +106,7 @@ try {
         $observer = @('--no-daemon', '--console=plain', '-PhuNative=true', '-PhuObserve=true',
                       ':app:assembleDebugAndroidTest')
         if ($Offline) { $observer += '--offline' }
-        & ./gradlew.bat @observer
+        & ./gradlew.bat @workerArgs @observer
         Confirm-BuildStep 'Read-only Android observer'
         Copy-Item -LiteralPath 'app/build/observe/outputs/apk/androidTest/debug/app-debug-androidTest.apk' `
             -Destination (Join-Path $base 'outputs/hu-lan-observer-debug.apk')
@@ -104,7 +116,7 @@ try {
     } elseif ($IncludeObserver) {
         $gradle += ':app:assembleDebug'
     }
-    & ./gradlew.bat @gradle
+    & ./gradlew.bat @workerArgs @gradle
     Confirm-BuildStep 'Native Android APK'
     $verify = @('-B', 'tools/verify_native.py', $apk, $companion, '--libraries', $libs)
     $signed = @($apk)
@@ -136,4 +148,7 @@ finally {
     $env:Path = $originalPath
     $env:ANDROID_HOME = $originalSdk
     $env:PYTHONUTF8 = $originalUtf8
+    $env:CARGO_BUILD_JOBS = $originalCargoJobs
+    $env:RAYON_NUM_THREADS = $originalRayon
+    $env:JAVA_TOOL_OPTIONS = $originalJavaOptions
 }
