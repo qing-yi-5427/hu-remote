@@ -249,12 +249,15 @@ fn followed_size(
     request: ard_core::hp_control::DisplayRequest,
     previous: jlong,
 ) -> Result<jlong, ()> {
-    if previous > 0 {
+    if previous != 0 {
         let before = ard_core::hp_control::DisplayRequest::new(
             (previous >> 24).try_into().map_err(|_| ())?,
             (previous >> 8 & 65535) as u32,
             previous as u8,
         );
+        // changed_from may decide from a scale change before converting
+        // the previous mode. Never accept malformed packed JNI input.
+        before.mode().map_err(|_| ())?;
         if !request.changed_from(Some(before), 24).map_err(|_| ())? {
             return Ok(previous);
         }
@@ -338,6 +341,8 @@ mod tests {
         exact.native_pixels = true;
         assert_ne!(followed_size(exact, old), Ok(old));
         assert_eq!(followed_size(exact, 3), Err(()));
+        assert_eq!(followed_size(exact, old | 3), Err(()));
+        assert_eq!(followed_size(exact, -1), Err(()));
     }
 
     #[test]
