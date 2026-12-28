@@ -185,7 +185,7 @@ class closing_handle:
 def summarize(lines, samples):
     frames = [[int(v) for v in line.split()[1:]] for line in lines if line.startswith("frame ")]
     spans = [(b[2] - a[2]) / 1000 for a, b in itertools.pairwise(frames) if a[0] == b[0]]
-    resources = sorted({k for row in samples for k in row if k != "elapsed_s"})
+    resources = sorted({k for row in samples for k in row if k not in ("elapsed_s", "sampled_ns")})
     return {
         "commits": len(frames),
         "commit_interval_ms": summary(spans),

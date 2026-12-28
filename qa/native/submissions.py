@@ -98,6 +98,7 @@ def report(path, hz=None):
         stripes=peer["stripes"],
         **value,
         resources=raw["resources"],
+        steady_resources=raw.get("steady_resources"),
     )
 
 

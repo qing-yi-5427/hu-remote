@@ -8,7 +8,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from lan import ROOT, private_run, resolve, summarize
+from lan import ROOT, resolve, summarize
+from process_tree import run
 
 
 def main():
@@ -95,7 +96,7 @@ def main():
             HU_QA_NATIVE_SECONDS=str(args.seconds),
             PERCHDESK_QA_HEVC_TIMINGS=str(out / "gpu.jsonl"),
         )
-        code, rows = private_run(argv, env, cred, args.seconds + 22, out / "process.log")
+        child, rows = run(argv, env, cred, args.seconds + 22, out / "process.log")
     resources = summarize([], rows)["resources"]
     data = json.loads((out / "window.json").read_text()) if (out / "window.json").exists() else {}
     samples = data.get("samples") or [{}]
@@ -103,6 +104,9 @@ def main():
     errors = []
     if args.density == "fixed-window" and data.get("content_px") != args.content:
         errors.append(f"physical client frame mismatch {data.get('content_px')}")
+    code = child["code"]
+    if child["timed_out"] or child["forced"] or child["children_left"]:
+        errors.append("window or worker cleanup")
     if code or not data:
         errors.append("child failed or no QA telemetry")
     if form:
@@ -145,6 +149,7 @@ def main():
         errors.append("WebView runtime module present")
     info = {
         "mode": args.mode,
+        "process": child,
         "seconds": args.seconds,
         "density": args.density,
         "result": code,

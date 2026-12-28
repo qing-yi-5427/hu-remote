@@ -6,6 +6,7 @@ No remote debugger, user profiles, input injection or desktop switching.
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import shutil
@@ -256,7 +257,23 @@ def main():
     )
     print(json.dumps(result))
     write(out / "resources.json", rows)
-    write(out / "result.json", dict(result, resources=summarize([], rows)["resources"]))
+    steady = []
+    if state and len(state["sent_ns"]) >= 2:
+        begin, end = state["sent_ns"][0] + 1_000_000_000, state["sent_ns"][-1]
+        # Only include sampling intervals entirely inside the media window.
+        steady = [
+            row
+            for prev, row in itertools.pairwise(rows)
+            if begin <= prev["sampled_ns"] < row["sampled_ns"] <= end
+        ]
+    write(
+        out / "result.json",
+        dict(
+            result,
+            resources=summarize([], rows)["resources"],
+            steady_resources=summarize([], steady)["resources"],
+        ),
+    )
     return int(bool(errors))
 
 

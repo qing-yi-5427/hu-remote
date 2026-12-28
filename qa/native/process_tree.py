@@ -52,12 +52,47 @@ def isolated():
         desktop.CloseDesktop()
 
 
+def gpu_load(counters, prefixes):
+    """Return busiest engine per type. Never conflate different GPUs or engine indices."""
+    values = {}
+    for label, include in (
+        ("host_gpu_", lambda _: True),
+        ("background_gpu_", lambda k: not k.startswith(prefixes)),
+        ("gpu_", lambda k: k.startswith(prefixes)),
+    ):
+        totals = {}
+        for key, sample in counters.items():
+            # pid_<PID>_luid_<...>_phys_<N>_eng_<N>_engtype_<type>
+            if key.startswith("pid_") and "_engtype_" in key and include(key):
+                engine = key.split("_", 2)[2]
+                totals[engine] = totals.get(engine, 0) + sample
+        for engine, sample in totals.items():
+            name = label + engine.split("_engtype_", 1)[-1] + "_pct"
+            values[name] = max(values.get(name, 0), sample)
+    return values
+
+
 class TreeSampler(Sampler):
     """CPU time includes exited children. Working set sums can include shared pages."""
 
     def __init__(self, group, handle, pid):
         self.group = group
         super().__init__(handle, pid)
+        self.host_cpu = None
+        self.host_vram = None
+        try:
+            self.host_vram = pdh.AddEnglishCounter(
+                self.q, r"\GPU Adapter Memory(*)\Dedicated Usage"
+            )
+        except pywintypes.error:
+            pass
+        try:
+            self.host_cpu = pdh.AddEnglishCounter(
+                self.q, r"\Processor Information(_Total)\% Processor Time"
+            )
+            pdh.CollectQueryData(self.q)
+        except pywintypes.error:
+            pass
 
     def times(self):
         cpu = job.QueryInformationJobObject(self.group, job.JobObjectBasicAccountingInformation)
@@ -80,21 +115,21 @@ class TreeSampler(Sampler):
                 pdh.CollectQueryData(self.q)
                 for label, counter in self.gpu.items():
                     raw = pdh.GetFormattedCounterArray(counter, pdh.PDH_FMT_DOUBLE)
-                    data = [(k, v) for k, v in raw.items() if k.startswith(prefixes)]
-                    if not data:
-                        continue
                     if label == "engine":
-                        # Sum the same engine across all processes, then take
-                        # the busiest physical engine of each type.
-                        totals = {}
-                        for key, value in data:
-                            engine = key.split("_", 2)[-1]
-                            totals[engine] = totals.get(engine, 0) + value
-                        for engine, value in totals.items():
-                            name = "gpu_" + engine.split("_engtype_")[-1] + "_pct"
-                            values[name] = max(values.get(name, 0), value)
+                        values.update(gpu_load(raw, prefixes))
                     else:
-                        values[label + "_mib"] = sum(v for _, v in data) / MIB
+                        data = [v for k, v in raw.items() if k.startswith(prefixes)]
+                        if data:
+                            values[label + "_mib"] = sum(data) / MIB
+                if self.host_cpu is not None:
+                    _, value = pdh.GetFormattedCounterValue(self.host_cpu, pdh.PDH_FMT_DOUBLE)
+                    values["host_cpu_pct"] = value
+                # Adapter totals avoid double-counting allocations shared
+                # across clients, eg. a DXGI chain and the compositor.
+                if self.host_vram is not None:
+                    amounts = pdh.GetFormattedCounterArray(self.host_vram, pdh.PDH_FMT_DOUBLE)
+                    if amounts:
+                        values["host_vram_mib"] = sum(amounts.values()) / MIB
             except pywintypes.error:
                 pass
         modules = set()
@@ -214,7 +249,7 @@ def run(argv, env, credentials, deadline_s, log, finished=None, sample_ms=500):
                         )
                         if exited:
                             break
-                        rows.append(sampler.read())
+                        rows.append(dict(sampler.read(), sampled_ns=time.perf_counter_ns()))
                         if elapsed >= deadline_s or (finished and finished(events, elapsed)):
                             timed_out = elapsed >= deadline_s
                             requested = close_child(desktop, pid, signals)
