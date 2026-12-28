@@ -86,6 +86,22 @@ mod tests {
             let fields: Vec<_> = line.split_whitespace().collect();
             let n = |i: usize| fields[i].parse::<u16>().unwrap();
             match fields[0] {
+                "quality" => {
+                    use crate::FrameQuality::*;
+                    let preset = match fields[1] {
+                        "millions" => FullColor,
+                        "thousands" => ReducedColor,
+                        "gray" => Gray16,
+                        "halftone" => Halftone,
+                        "adaptive" => Adaptive,
+                        "highperf" => FullColor,
+                        _ => panic!("unknown preset"),
+                    };
+                    assert_eq!(
+                        crate::protocol::apple_encodings(preset, true, fields[1] == "highperf"),
+                        hex(fields[2])
+                    );
+                }
                 "pinch" => assert_eq!(
                     magnify(
                         n(1),
@@ -159,6 +175,6 @@ mod tests {
             }
             count += 1;
         }
-        assert_eq!(count, 72);
+        assert_eq!(count, 78);
     }
 }

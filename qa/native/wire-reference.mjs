@@ -31,6 +31,14 @@ const rfb = Object.assign(Object.create(RFB.prototype), {
     _rfbAppleARD:true, _sock:sock, _rfbConnectionState:'connected', _viewOnly:false,
     _pointerOffset:(x,y)=>({x,y}), _pointerPosition:(x,y)=>({x,y}),
 });
+for (const preset of ['millions','thousands','gray','halftone','adaptive','highperf']) {
+    rfb._ardHpWanted=()=>preset==='highperf';
+    rfb._ardEncryptionMode=2;
+    rfb._ardQualityPreset=preset;
+    rfb._ardHpStart=()=>{};
+    rfb._sendEncodings();
+    lines.push(['quality',preset,sent()].join(' '));
+}
 for (const [x,y] of [[0,0],[254,65535],[3811,2143]]) {
     for (const [phase,ratio] of [[1,1],[1,1.125],[2,.75],[2,1],[4,1],[8,.01]]) {
         magnify(sock,{x,y},phase,ratio);
@@ -65,4 +73,4 @@ const target = fileURLToPath(new URL('../../crates/ard-core/src/wire-reference.t
 const reference = lines.join('\n')+'\n';
 if (process.argv.includes('--write')) writeFileSync(target,reference);
 else assert.equal(readFileSync(target,'utf8').replaceAll('\r\n','\n'),reference);
-console.log(lines.length+' v0.3.5 display, trackpad and wheel reference vectors');
+console.log(lines.length+' v0.3.5 display, encoding, trackpad and wheel reference vectors');

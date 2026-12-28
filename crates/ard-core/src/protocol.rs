@@ -84,9 +84,40 @@ fn refresh_rfb(
 }
 
 pub(crate) fn resume_rfb(writer: &Mutex<Outbound<impl Write>>, shared: &Shared) -> io::Result<()> {
-    send(writer, &set_encodings(APPLE_ENCODINGS))?;
+    send(
+        writer,
+        &apple_encodings(FrameQuality::Adaptive, true, false),
+    )?;
     let (w, h) = shared.dimensions();
     refresh_rfb(writer, shared, w, h)
+}
+
+/// Apple selects the first supported data encoding. High performance has
+/// its own marker pair around the same adaptive fallback as the reference
+/// viewer. Classic API users keep their old, minimal pseudo-encoding list.
+pub(crate) fn apple_encodings(quality: FrameQuality, advanced: bool, hp: bool) -> Vec<u8> {
+    let mut list = Vec::with_capacity(24);
+    if hp {
+        list.push(1010);
+    }
+    match if hp { FrameQuality::Adaptive } else { quality } {
+        FrameQuality::FullColor => (),
+        FrameQuality::ReducedColor => list.push(1002),
+        FrameQuality::Adaptive => list.extend([1011, 1002]),
+        FrameQuality::Gray16 => list.push(1001),
+        FrameQuality::Halftone => list.push(1000),
+    }
+    if advanced || hp {
+        list.extend([
+            16, 6, 0, 1, 5, 2, 1100, 1101, 1102, 1103, 1104, 1105, 1107, 1109, -223, -224, -239,
+        ]);
+    } else {
+        list.extend_from_slice(APPLE_ENCODINGS);
+    }
+    if hp {
+        list.push(1110);
+    }
+    set_encodings(&list)
 }
 
 fn set_encodings(encodings: &[i32]) -> Vec<u8> {
@@ -114,18 +145,7 @@ pub(crate) fn setup(
         viewer[34..45].copy_from_slice(&[0xb0, 0, 0x0c, 0x03, 0x90, 0, 0, 0, 0, 0, 0x40]);
         let route = shared.advanced.route.as_ref();
         let hp = route.is_some_and(|r| r.hp());
-        let encodings = if hp {
-            set_encodings(&[
-                1010, 16, 6, 0, 1, 5, 2, 1100, 1101, 1102, 1103, 1104, 1105, 1107, 1109, -223,
-                -224, -239, 1110,
-            ])
-        } else if quality == FrameQuality::ReducedColor {
-            let mut list = vec![1002];
-            list.extend_from_slice(APPLE_ENCODINGS);
-            set_encodings(&list)
-        } else {
-            set_encodings(APPLE_ENCODINGS)
-        };
+        let encodings = apple_encodings(quality, shared.advanced.enabled, hp);
         send(writer, &viewer)?;
         let control = !shared.advanced.view_only.load(Ordering::Acquire)
             && !route.is_some_and(|r| r.needs_observe());
@@ -727,7 +747,14 @@ impl Protocol {
                 -224 => break,
                 -223 => refresh |= self.resize(rect.width, rect.height, shared)?,
                 -239 => self.rich_cursor(reader, rect, shared)?,
-                1100 if shared.native => (),
+                1100 if shared.native => {
+                    if shared.advanced.enabled
+                        && shared.advanced.rfb_allowed()
+                        && reader.tunnel.is_some()
+                    {
+                        shared.advanced.info.lock().unwrap().cursor = Some((rect.x, rect.y));
+                    }
+                }
                 1101 if shared.native => {
                     let (width, height, count, _) =
                         (reader.u16()?, reader.u16()?, reader.u16()?, reader.u16()?);
@@ -735,13 +762,15 @@ impl Protocol {
                     refresh |= self.resize(width, height, shared)?;
                 }
                 1102 if shared.native => {
-                    let name_len = reader.u16()? as usize;
-                    reader.skip(name_len)?;
-                    let image_len = reader.u32()? as usize;
-                    if image_len > MAX_TEXT {
-                        return Err(invalid("Mac 用户信息超过允许的大小。"));
+                    let (username, avatar_png) = crate::metadata::user(reader)?;
+                    if shared.advanced.enabled
+                        && reader.tunnel.is_some()
+                        && shared.advanced.exchange_allowed()
+                    {
+                        let mut info = shared.advanced.info.lock().unwrap();
+                        info.username = username;
+                        info.avatar_png = avatar_png;
                     }
-                    reader.skip(4 + image_len)?;
                 }
                 1103 if shared.native => {
                     if encryption.is_some() || reader.tunnel.is_some() {
@@ -772,7 +801,19 @@ impl Protocol {
                 }
                 1107 | 1109 if shared.native => {
                     let size = reader.u16()? as usize;
-                    reader.skip(size)?;
+                    let data = reader.read_bytes(size, u16::MAX as usize)?;
+                    if shared.advanced.enabled
+                        && reader.tunnel.is_some()
+                        && shared.advanced.exchange_allowed()
+                    {
+                        let mut info = shared.advanced.info.lock().unwrap();
+                        if encoding == 1107 {
+                            info.device_version =
+                                data.first_chunk::<2>().copied().map(u16::from_be_bytes);
+                        } else {
+                            info.input = crate::metadata::keyboard(&data).ok();
+                        }
+                    }
                 }
                 _ => {
                     area += rect.width as usize * rect.height as usize;
