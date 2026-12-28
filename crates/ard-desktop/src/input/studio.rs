@@ -17,6 +17,7 @@ pub(super) struct Studio {
     pub locked: bool,
     pub backing: bool,
     lock: Option<Grab>,
+    clear_hover: bool,
     pub virtual_active: bool,
     pointer: Option<(Pos2, Rect)>,
     enter: Option<f64>,
@@ -53,6 +54,14 @@ impl Drop for Grab {
 }
 
 impl Studio {
+    pub(super) fn grab(&mut self, ctx: &egui::Context) {
+        self.locked = true;
+        self.clear_hover = true;
+        self.lock = Some(Grab(ctx.clone()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked));
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
+    }
+
     pub fn end_pinch(&mut self, cancel: bool, send: &mut impl FnMut(Output<'_>) -> bool) {
         if let Some(Pinch { anchor: (x, y), .. }) = self.pinch.take() {
             send(Output::Magnify(x, y, if cancel { 8 } else { 4 }, 1.0));
@@ -88,6 +97,7 @@ impl Studio {
 
     pub fn cancel(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
         self.locked = false;
+        self.clear_hover = false;
         self.virtual_active = false;
         self.enter = None;
         self.pending_paste = None;
@@ -193,6 +203,52 @@ impl RemoteInput {
         self.studio.as_ref().is_some_and(|s| s.locked)
     }
 
+    /// Call before egui hit-testing. Windows locks the hardware pointer
+    /// at its current pixel, which can be the menu that requested capture.
+    /// Preserve relative motion, button order, wheel deltas and Escape.
+    pub(crate) fn mask_locked_pointer(&mut self, input: &mut egui::RawInput) {
+        use egui::Event;
+
+        let Some(s) = self.studio.as_mut().filter(|s| s.locked) else {
+            return;
+        };
+        let mut clear_hover = std::mem::take(&mut s.clear_hover);
+        let events = &mut input.events;
+        let mut i = 0;
+        while i < events.len() {
+            if let Event::Touch { phase, pos, .. } = &events[i] {
+                // Touch is disabled during capture. Match winit's echoes
+                // before masking so an unrelated mouse button survives.
+                let echoed = super::touch::echoes(&events[i + 1..], *phase, *pos);
+                for event in &mut events[i..=i + echoed] {
+                    *event = Event::PointerGone;
+                }
+                i += 1 + echoed;
+                clear_hover = false;
+                continue;
+            }
+            match &mut events[i] {
+                Event::WindowFocused(false) => return,
+                event @ Event::PointerMoved(_) => {
+                    *event = Event::PointerGone;
+                    clear_hover = false;
+                }
+                Event::PointerButton { pos, .. } => {
+                    // A button updates egui's hit location independently of
+                    // PointerMoved. Locked input maps it to s.pointer(screen).
+                    *pos = Pos2::new(1_000_000.0, 1_000_000.0);
+                    clear_hover = true;
+                }
+                Event::PointerGone => clear_hover = false,
+                _ => {}
+            }
+            i += 1;
+        }
+        if clear_hover {
+            events.push(Event::PointerGone);
+        }
+    }
+
     /// Last forwarded position in source pixels, suitable for the HP
     /// detector. Deliberately never scales against an unrelated client area.
     pub fn local_pointer(&self) -> Option<(u16, u16, bool)> {
@@ -241,10 +297,7 @@ impl RemoteInput {
             self.capture();
             let s = self.studio.as_mut().unwrap();
             s.keys.capture.activate(self.hwnd, control);
-            s.locked = true;
-            s.lock = Some(Grab(ctx.clone()));
-            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked));
-            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
+            s.grab(ctx);
         }
         true
     }

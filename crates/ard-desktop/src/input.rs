@@ -444,7 +444,7 @@ impl RemoteInput {
                 && s.locked
             {
                 match event {
-                    Event::PointerMoved(_) => continue,
+                    Event::PointerMoved(_) | Event::PointerGone => continue,
                     Event::MouseMoved(delta) if delta.is_finite() => {
                         pointer_motion = Some(s.offset(screen, *delta / screen.pixels_per_point));
                         continue;

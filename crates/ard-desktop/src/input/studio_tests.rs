@@ -6,6 +6,9 @@
 use super::*;
 use egui::{MouseWheelUnit as Unit, pos2, vec2};
 
+#[path = "pointer_tests.rs"]
+mod pointer_tests;
+
 #[path = "shortcut_tests.rs"]
 mod shortcut_tests;
 
