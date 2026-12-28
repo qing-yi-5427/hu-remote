@@ -1,10 +1,11 @@
 //! Opt-in extensions on the existing authenticated RFB transport. A separate
 //! configuration keeps the original desktop/API defaults byte compatible.
 use crate::display::Selection;
+use crate::session::AccessFlag;
 use crate::{DisplayMode, Error, RemoteDisplay};
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32},
 };
 
 /// Display choices the authenticated Mac will accept. A command-2 grant
@@ -97,7 +98,7 @@ pub(crate) struct AdvancedState {
     pub info: Mutex<crate::RemoteInfo>,
     pub bitmap: [u8; 16],
     pub observe_only: bool,
-    pub view_only: AtomicBool,
+    pub view_only: AccessFlag,
     pub selection: Mutex<Selection>,
     pub current: AtomicU32,
     pub display: DisplayMode,
@@ -126,7 +127,7 @@ impl AdvancedState {
             bitmap,
             observe_only,
             display,
-            view_only: AtomicBool::new(observe_only || options.resume_as_viewer),
+            view_only: AccessFlag::new(observe_only || options.resume_as_viewer),
             selection: Mutex::new(selection),
             current: AtomicU32::new(u32::MAX),
             virtual_size: options.virtual_size,
@@ -151,7 +152,7 @@ impl AdvancedState {
         if !self.exchange_allowed() {
             return Err(Error::Input("正在等待确认虚拟屏画面。"));
         }
-        if self.view_only.load(Ordering::Acquire) {
+        if self.view_only.get() {
             Err(Error::Input("只读会话不能向 Mac 发送内容。"))
         } else {
             Ok(())

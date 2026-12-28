@@ -8,7 +8,7 @@ use crate::{
     hp_cursor::Capture,
     hp_media::MediaEvent,
     protocol::Input,
-    session::Shared,
+    session::{AccessFlag, Shared},
 };
 use std::{
     sync::{
@@ -173,7 +173,7 @@ pub(crate) struct Route {
     pub fallback: AtomicBool,
     inner: Mutex<Ownership>,
     pending_cursor: Mutex<Option<Event>>,
-    exchange: AtomicBool,
+    exchange: AccessFlag,
     input: AtomicBool,
     pixels: AtomicBool,
 }
@@ -216,7 +216,7 @@ impl Route {
                 held: false,
                 permitted: false,
             }),
-            exchange: AtomicBool::new(false),
+            exchange: AccessFlag::new(false),
             input: AtomicBool::new(false),
             pixels: AtomicBool::new(false),
         })
@@ -232,7 +232,10 @@ impl Route {
         self.inner.lock().unwrap().gate.needs_observe()
     }
     pub fn exchange(&self) -> bool {
-        self.exchange.load(Ordering::Acquire)
+        self.exchange.get()
+    }
+    pub(crate) fn exchange_revision(&self) -> u64 {
+        self.exchange.revision()
     }
     pub fn input(&self) -> bool {
         self.input.load(Ordering::Acquire)
@@ -307,8 +310,7 @@ impl Route {
             valid && state.gate.allow_rfb_pixels() && (!self.hp() || !state.visible),
             Ordering::Release,
         );
-        self.exchange
-            .store(valid && state.gate.allow_exchange(), Ordering::Release);
+        self.exchange.set(valid && state.gate.allow_exchange());
         self.input
             .store(valid && state.gate.allow_input(), Ordering::Release);
         self.progress.audible.store(

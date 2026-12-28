@@ -150,8 +150,7 @@ pub(crate) fn setup(
                 Some(if hp { FrameQuality::Adaptive } else { quality });
         }
         send(writer, &viewer)?;
-        let control = !shared.advanced.view_only.load(Ordering::Acquire)
-            && !route.is_some_and(|r| r.needs_observe());
+        let control = !shared.advanced.view_only.get() && !route.is_some_and(|r| r.needs_observe());
         send(writer, &[0x0a, 0, 0, u8::from(control)])?;
         if let Some(route) = route
             && (hp || route.request.is_some())

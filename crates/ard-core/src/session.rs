@@ -1,3 +1,6 @@
+mod access;
+pub(crate) use access::AccessFlag;
+pub use access::ExchangePermit;
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read};
@@ -825,7 +828,7 @@ impl Shared {
                 if self.advanced.transfer.lock().unwrap().is_some() {
                     return Err(Error::Input("请先完成或取消文件传输。"));
                 }
-                self.advanced.view_only.store(*enabled, Ordering::Release)
+                self.advanced.view_only.set(*enabled)
             }
             // An active transfer can always be stopped. The writer only
             // cancels the matching job id, even across a route transition.
@@ -2073,7 +2076,7 @@ mod tests {
             .unwrap();
         let before = rfb.outbound.lock().unwrap().inner.len();
         // Simulate a permission transition before cancellation.
-        rfb.shared.advanced.view_only.store(true, Ordering::Release);
+        rfb.shared.advanced.view_only.set(true);
         control.cancel_transfer().unwrap();
         rfb.shared
             .receive_input(&mut geometry)

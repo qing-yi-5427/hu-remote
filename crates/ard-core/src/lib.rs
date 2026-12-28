@@ -26,7 +26,7 @@ mod wire;
 pub use events::{EventReceiver, RecvError};
 pub use frame::{Cursor, Frame, Rect};
 pub use session::{
-    ConnectCancellation, Session, SessionControl, connect, connect_advanced,
+    ConnectCancellation, ExchangePermit, Session, SessionControl, connect, connect_advanced,
     connect_advanced_direct, connect_to_display, connect_with_cancel, connect_with_dialer_by_peer,
     connect_with_quality, connect_with_quality_by_peer,
 };

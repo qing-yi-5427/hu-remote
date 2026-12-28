@@ -27,8 +27,9 @@ fn display(flags: u32) -> DisplayInfo {
 fn activated(granted: bool) -> (MemoryRfb, SessionControl) {
     let mut rfb = MemoryRfb::new();
     let video = VideoOptions::new(VideoCodec::H264, Arc::new(|_| {}));
-    Arc::get_mut(&mut rfb.shared).unwrap().advanced.route =
-        Some(Route::new(granted, Some(video), Some(CURRENT)).unwrap());
+    let access = &mut Arc::get_mut(&mut rfb.shared).unwrap().advanced;
+    access.enabled = true;
+    access.route = Some(Route::new(granted, Some(video), Some(CURRENT)).unwrap());
     let shared = &rfb.shared;
     let route = shared.advanced.route.as_ref().unwrap();
     let control = SessionControl {
@@ -123,6 +124,56 @@ fn frozen_never_promotes_an_unacknowledged_first_picture() {
     route.retire_picture();
     assert!(!control.video_frozen(1));
     assert!(!control.presented(1));
+}
+
+#[test]
+fn exchange_permit_survives_geometry_but_not_even_a_brief_read_only_transition() {
+    let (rfb, control) = presented();
+    let route = rfb.shared.advanced.route.as_ref().unwrap();
+    let before = control.exchange_permit().unwrap();
+    assert!(route.begin_resize(NEXT, false).unwrap());
+    assert!(!control.accepts_input());
+    assert!(before.valid());
+    let during = control.exchange_permit().unwrap();
+    route.resize_done(false);
+    assert!(before.valid() && during.valid());
+    control.set_view_only(true).unwrap();
+    assert!(control.exchange_permit().is_none());
+    control.set_view_only(false).unwrap();
+    let current = control.exchange_permit().unwrap();
+    assert!(!before.valid() && !during.valid() && current.valid());
+    control.disconnect();
+    assert!(!current.valid());
+    assert!(control.exchange_permit().is_none());
+}
+
+#[test]
+fn exchange_permit_cannot_cross_virtual_ownership_loss_or_keep_a_session_alive() {
+    let (rfb, control) = activated(false);
+    assert!(control.exchange_permit().is_none());
+    let route = rfb.shared.advanced.route.as_ref().unwrap();
+    route.display_info(&display(5), (0, 0));
+    assert!(control.before_present(1) && control.presented(1));
+    let original = control.exchange_permit().unwrap();
+    let mut next = control.video_config().unwrap();
+    route.retire_picture();
+    assert!(original.valid()); // Decoder recovery alone preserves authority.
+    assert_eq!(route.display_info(&display(4), (0, 0)), GateAction::Hold);
+    assert!(!original.valid());
+    assert!(control.exchange_permit().is_none());
+    assert_eq!(route.display_info(&display(5), (0, 0)), GateAction::Restart);
+    next.generation = 2;
+    route.activated(next);
+    assert!(control.before_present(2));
+    assert!(control.exchange_permit().is_none());
+    assert!(control.presented(2));
+    let restored = control.exchange_permit().unwrap();
+    assert!(restored.valid() && !original.valid());
+    let weak = Arc::downgrade(&rfb.shared);
+    drop(control);
+    drop(rfb);
+    assert!(weak.upgrade().is_none());
+    assert!(!restored.valid());
 }
 
 #[test]

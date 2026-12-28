@@ -41,7 +41,7 @@ impl<'a> Driver<'a> {
         let cursor = CursorPolicy::new(
             true,
             route.options.as_ref().is_some_and(|opts| opts.local_cursor),
-            shared.advanced.view_only.load(Ordering::Acquire),
+            shared.advanced.view_only.get(),
         );
         let mut driver = Self {
             shared,
@@ -275,7 +275,7 @@ impl<'a> Driver<'a> {
             self.cursor.reported(reported);
         }
         self.cursor
-            .set_read_only(self.shared.advanced.view_only.load(Ordering::Acquire));
+            .set_read_only(self.shared.advanced.view_only.get());
         let capture = self.cursor.offer();
         if capture != self.configured_cursor {
             self.configured_cursor = capture;
@@ -327,7 +327,7 @@ impl<'a> Driver<'a> {
                 self.feed(Input::Presented(generation))?;
                 if self.restore_control && self.route.exchange() {
                     self.restore_control = false;
-                    if !self.shared.advanced.view_only.load(Ordering::Acquire) {
+                    if !self.shared.advanced.view_only.get() {
                         self.send(&[0x0a, 0, 0, 1])?;
                         if self.shared.advanced.sync_requested.load(Ordering::Acquire) {
                             self.send(&[21, 0, 0, 1, 0, 0, 0, 0])?;
