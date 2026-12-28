@@ -278,9 +278,14 @@ class MainActivity : Activity() {
     @Deprecated("Also handles Android 11 and 12")
     override fun onBackPressed() = handleBack()
 
+    @Suppress("DEPRECATION")
     private fun handleBack() {
+        // Immediately after show(), Back can still be routed to the
+        // Activity. Let the dialog apply its own cancel policy first.
+        val modal = dialogs.lastOrNull { it.isShowing }
         when {
             locked -> finish()
+            session != null && modal != null -> modal.onBackPressed()
             session != null -> session?.back()
             page == "edit" -> exitEditor()
             page != "home" -> home("home")

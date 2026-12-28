@@ -108,6 +108,26 @@ class NativeDesktopAndroidTest {
         }
     }
 
+    @Suppress("DEPRECATION")
+    @Test fun backDuringDialogFocusHandoffKeepsTheSession() = useDesktop {
+        onActivity { activity ->
+            checkNotNull(activity.session).showTools()
+            val views = arrayListOf<View>()
+            val more = activity.t("更多")
+            activity.root.findViewsWithText(views, more, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+            assertTrue(views.single { it.isShown && it.contentDescription == more }.performClick())
+            val panel = activity.dialogs.last { it.isShowing }
+            activity.onBackPressed()
+            assertFalse(panel.isShowing)
+            assertTrue(activity.session?.ready == true)
+        }
+        await("dialog closed and session still connected") {
+            var connected = false
+            onActivity { connected = it.dialogs.isEmpty() && it.hasWindowFocus() && it.session?.ready == true }
+            connected
+        }
+    }
+
     @Test fun damagedRectangleLeavesAllAdjacentRegionsIntact() = useDesktop { surface ->
         await("first quadrant") { near(surface.rgb(.25f,.25f),239,76,89) }
         input {
