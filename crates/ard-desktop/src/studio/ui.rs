@@ -137,28 +137,15 @@ impl Studio {
                     }
                 });
             }
-            if let Some(player) = &v.player {
-                ui.menu_button(t("显示与音频设置"), |ui| {
-                    ui.set_min_width(210.);
-                    if ui.checkbox(&mut self.muted, t("静音")).changed() {
-                        player.audio.set_muted(self.muted);
-                    }
-                    if ui
-                        .add(egui::Slider::new(&mut self.volume, 0.0..=1.0).text(t("音量")))
-                        .changed()
-                    {
-                        player.audio.set_volume(self.volume);
-                    }
-                    if ui.checkbox(&mut self.local_cursor, t("本地光标")).changed() {
-                        let _ = v.control.set_local_cursor(self.local_cursor);
-                    }
-                    ui.checkbox(&mut self.config.profile.keep_awake, t("保持 Mac 唤醒"));
-                    if self.keep_active {
-                        theme::hint(ui, t("已启用"));
-                    }
-                    ui.separator();
-                    form::resolution(ui, &mut self.config.profile.virtual_resolution);
-                });
+            if self.config.is_virtual() && ui.button(t("显示与音频设置")).clicked() {
+                v.prepare_dialog();
+                self.display = Some(display::Dialog::new(
+                    &self.config,
+                    self.local_cursor,
+                    self.muted,
+                    self.volume,
+                ));
+                ui.close();
             }
             ui.menu_button(t("会话诊断"), |ui| {
                 ui.set_min_width(230.);
@@ -351,6 +338,7 @@ impl Studio {
         let mut exchanging = false;
         if let (Some(exchange), Some(v)) = (&mut self.exchange, &self.viewer) {
             let blocked = self.licenses.is_some()
+                || self.display.is_some()
                 || self.controls.blocking()
                 || v.editing_text()
                 || egui::Popup::is_any_open(ctx);
@@ -369,6 +357,7 @@ impl Studio {
             }
         } else if let Some(viewer) = &mut self.viewer {
             let blocked = exchanging
+                || self.display.is_some()
                 || self.controls.blocking()
                 || overlays
                     .iter()
@@ -378,6 +367,11 @@ impl Studio {
                 exchange.panel(ctx, &viewer.control);
             }
             self.input_dialogs(ctx);
+            if let Some(mut dialog) = self.display.take()
+                && !dialog.show(ctx, self)
+            {
+                self.display = Some(dialog);
+            }
             let viewer = self.viewer.as_mut().unwrap();
             if let Some(p) = &viewer.player {
                 media::composite(ctx, p, viewer.video_position.take(), &overlays);

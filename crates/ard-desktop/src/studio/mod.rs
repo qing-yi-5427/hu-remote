@@ -2,6 +2,7 @@
 //! owning saved credentials and cancel/ack handling, exactly as in the launcher.
 mod config;
 mod controls;
+mod display;
 pub(crate) mod exchange;
 mod form;
 mod layout;
@@ -76,7 +77,8 @@ struct Studio {
     selected: Option<u32>,
     awake: Option<KeepAwake>,
     awake_status: Option<Receiver<AwakeStatus>>,
-    keep_active: bool,
+    keep_status: Option<AwakeStatus>,
+    display: Option<display::Dialog>,
     muted: bool,
     volume: f32,
     local_cursor: bool,
@@ -244,7 +246,8 @@ impl Studio {
             selected: None,
             awake: None,
             awake_status: None,
-            keep_active: false,
+            keep_status: None,
+            display: None,
             muted,
             volume: 1.,
             local_cursor: true,
@@ -354,7 +357,8 @@ impl Studio {
         self.minimized = false;
         self.awake.take();
         self.awake_status = None;
-        self.keep_active = false;
+        self.keep_status = None;
+        self.display = None;
         if let Some(surface) = self.surface.take() {
             surface.revoke();
         }
@@ -557,10 +561,11 @@ impl Studio {
             self.config.profile.keep_awake && !self.config.profile.ssh && c.can_keep_awake();
         if !allowed {
             self.awake.take();
-            self.keep_active = false;
+            self.awake_status = None;
+            self.keep_status = None;
         } else if self.awake.is_none() {
             let (send, rx) = mpsc::channel();
-            let ctx = ctx.clone();
+            let repaint = ctx.clone();
             let profile = &self.config.profile;
             let username = self
                 .config
@@ -570,22 +575,24 @@ impl Studio {
             let password = (username == profile.username).then_some(self.config.password.as_str());
             match KeepAwake::start(&profile.host, 22, username, password, move |status| {
                 let _ = send.send(status);
-                ctx.request_repaint();
+                repaint.request_repaint();
             }) {
                 Ok(lease) => {
                     self.awake = Some(lease);
                     self.awake_status = Some(rx);
                 }
-                Err(error) => {
+                Err(_) => {
                     self.config.profile.keep_awake = false;
-                    self.message = error.to_string();
+                    if let Some(viewer) = &mut self.viewer {
+                        viewer.show_notice(ctx, t("未能保持 Mac 唤醒"));
+                    }
                 }
             }
         }
         if let Some(rx) = &self.awake_status
             && let Ok(status) = rx.try_recv()
         {
-            self.keep_active = status == AwakeStatus::Active;
+            self.keep_status = Some(status);
             if let AwakeStatus::Failed(_) = status
                 && let Some(viewer) = &mut self.viewer
             {

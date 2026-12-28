@@ -258,6 +258,20 @@ impl Config {
         if !self.is_virtual() {
             return None;
         }
+        Self::display_request(
+            ctx,
+            size,
+            self.profile.virtual_resolution,
+            self.profile.fixed_window,
+        )
+    }
+
+    pub(super) fn display_request(
+        ctx: &egui::Context,
+        size: Vec2,
+        resolution: VirtualResolution,
+        fixed: FixedWindowSize,
+    ) -> Option<DisplayRequest> {
         let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(size);
         let dpr = f64::from(ctx.pixels_per_point());
         let screen = (f64::from(monitor.x), f64::from(monitor.y));
@@ -267,16 +281,15 @@ impl Config {
             dpr,
             screen_width: screen.0,
             screen_height: screen.1,
-            physical: self.profile.virtual_resolution == VirtualResolution::Physical,
+            physical: resolution == VirtualResolution::Physical,
         };
-        let spec = match self.profile.virtual_resolution {
+        let spec = match resolution {
             VirtualResolution::Auto => "window@auto",
             VirtualResolution::Logical => "window@logical",
             VirtualResolution::Physical => "window",
             VirtualResolution::Retina => "window@2",
             VirtualResolution::Fixed4k => "3840x2160@1",
             VirtualResolution::FixedWindow => {
-                let fixed = self.profile.fixed_window;
                 return fixed_window_display((fixed.width, fixed.height), dpr, screen);
             }
         };
