@@ -35,8 +35,12 @@
 |---|---|---|
 | 协议及授权 | `922ecf2`、`5309201`、`e9dbc1a`、`1bc3466` | 共同协议库的 Rust 单测、旧 JS 差分与加密对端，见 [HP 控制](hp-control.md) |
 | RFB 与 HP 处理 | `8f20385`、`4696981`、`85e0966`、`b2a7957`、`f2e4a2f`、`3ec277e` | 灰度、MVS、色彩、SRTP、组帧、捕获队列与反馈。见[媒体数据](hp-media.md) |
-| Windows 应用 | `6fd66cf`、`33eba44`、`d365bea`、`4569a35`、`79778f6`、`24761be`、`d3ea8af` | [Windows 原生构建与对照](windows.md)；[AVC](windows-avc.md) 和[音频](windows-audio.md) 单独验证 |
-| 原生交互 | `749dd24`、`9289ef1`、`acb9bd5`、`715a716`、`c1019f7` | [输入](input.md)、[光标](cursor.md)和[文件与图片](../../qa/native/exchange_windows/README.md) |
+| Windows 应用 | `6fd66cf`、`33eba44`、`d365bea`、`4569a35`、`79778f6`、`24761be`、`d3ea8af`、`47e1e8d` | [Windows 原生构建与对照](windows.md)；[AVC](windows-avc.md) 和[音频](windows-audio.md) 单独验证 |
+| 原生交互 | `749dd24`、`9289ef1`、`acb9bd5`、`715a716`、`c1019f7`、`8dd9b88`、`e376484` | [输入](input.md)、[光标](cursor.md)和[文件与图片](../../qa/native/exchange_windows/README.md) |
 | Android 应用 | `aa1ccae`、`f72143c`、`9be84dd`、`128e82f` | [Android 构建、生命周期和模拟器实测](android.md) |
+
+### 当前验证边界
+
+Windows 独立构建已用原生窗口、D3D11、WASAPI 和局域网 Mac 验证 4K HEVC 一小时。音频队列持续增长，声画共同时钟覆盖不足。高刷新率回环暴露了进程采样干扰，使用独立采样后 4K AVC 120 Hz 四轮各提交 1,440 个完整画面。见[高刷新率与输入](performance.md#4k-高刷新率的采样干扰与复测)。启动所需的解码器测试首轮 6/9，复测 9/9。访客 7 个场景可在加密回环重放，真实 Mac 审批仍待验证。Android 的 AVD 回环与实机证据分开记录，未把模拟器软件解码当作 ARM 真机性能。
 
 当前两个原生目标可单独构建。对照特性和旧资源仍保留在源码中。最终切换须以覆盖矩阵和配对数据为依据，避免仅凭某个解码器、一轮顺利运行或一次微基准宣告通过。

@@ -1,0 +1,280 @@
+{
+  "test": "qa/native/consent.py",
+  "peer": "synthetic Windows loopback only",
+  "approval_delay_ms": 600,
+  "results": {
+    "release": {
+      "build": "release",
+      "sha256": "afe4b018d4af2e4be7384762237f56ed6b0652a63a936007cc94b94a381aa8d8",
+      "cases": [
+        {
+          "case": "observe",
+          "phase": "streaming",
+          "scheme": 31,
+          "approved": true,
+          "control": 0,
+          "control_modes": [
+            0,
+            0
+          ],
+          "encrypted": true,
+          "signals": [
+            "WINDOW"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "approval_label": null,
+          "errors": []
+        },
+        {
+          "case": "control",
+          "phase": "streaming",
+          "scheme": 32,
+          "approved": true,
+          "control": 1,
+          "control_modes": [
+            1,
+            1
+          ],
+          "encrypted": true,
+          "signals": [
+            "WINDOW"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "approval_label": null,
+          "errors": []
+        },
+        {
+          "case": "control-readonly",
+          "phase": "streaming",
+          "scheme": 32,
+          "approved": true,
+          "control": 0,
+          "control_modes": [
+            1,
+            0
+          ],
+          "encrypted": true,
+          "signals": [
+            "WINDOW"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "approval_label": null,
+          "errors": [
+            "incorrect control mode"
+          ]
+        },
+        {
+          "case": "control-disconnect",
+          "phase": "streaming",
+          "scheme": 32,
+          "approved": true,
+          "control": 1,
+          "control_modes": [
+            1,
+            1
+          ],
+          "encrypted": true,
+          "signals": [
+            "WINDOW"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "approval_label": null,
+          "errors": []
+        },
+        {
+          "case": "observe-denied",
+          "phase": "denied",
+          "scheme": 31,
+          "approved": false,
+          "control": null,
+          "control_modes": [],
+          "encrypted": false,
+          "signals": [
+            "WINDOW",
+            "MANUAL"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "approval_label": null,
+          "errors": []
+        },
+        {
+          "case": "control-unsupported",
+          "phase": "unsupported",
+          "scheme": null,
+          "approved": false,
+          "control": null,
+          "control_modes": [],
+          "encrypted": false,
+          "signals": [
+            "WINDOW",
+            "MANUAL"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "approval_label": null,
+          "errors": []
+        },
+        {
+          "case": "observe-cancel",
+          "phase": "pending",
+          "scheme": 31,
+          "approved": false,
+          "control": null,
+          "control_modes": [],
+          "encrypted": false,
+          "signals": [
+            "WINDOW"
+          ],
+          "web_runtime": true,
+          "first_ready_ms": null,
+          "approval_label": null,
+          "errors": []
+        }
+      ]
+    },
+    "native": {
+      "build": "native",
+      "sha256": "c44da0f97705c188232f6a030c83ec5823f89dfc48bad6cf6c52f9101f31d080",
+      "cases": [
+        {
+          "case": "observe",
+          "phase": "streaming",
+          "scheme": 31,
+          "approved": true,
+          "control": 0,
+          "control_modes": [
+            0
+          ],
+          "encrypted": true,
+          "signals": [
+            "WINDOW",
+            "CONSENT",
+            "APPROVED"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": 629,
+          "approval_label": true,
+          "errors": []
+        },
+        {
+          "case": "control",
+          "phase": "streaming",
+          "scheme": 32,
+          "approved": true,
+          "control": 1,
+          "control_modes": [
+            1
+          ],
+          "encrypted": true,
+          "signals": [
+            "WINDOW",
+            "CONSENT",
+            "APPROVED"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": 616,
+          "approval_label": true,
+          "errors": []
+        },
+        {
+          "case": "control-readonly",
+          "phase": "streaming",
+          "scheme": 32,
+          "approved": true,
+          "control": 0,
+          "control_modes": [
+            0
+          ],
+          "encrypted": true,
+          "signals": [
+            "WINDOW",
+            "CONSENT",
+            "APPROVED"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": 628,
+          "approval_label": true,
+          "errors": []
+        },
+        {
+          "case": "control-disconnect",
+          "phase": "streaming",
+          "scheme": 32,
+          "approved": true,
+          "control": 1,
+          "control_modes": [
+            1
+          ],
+          "encrypted": true,
+          "signals": [
+            "WINDOW",
+            "CONSENT",
+            "APPROVED",
+            "MANUAL"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": 625,
+          "approval_label": true,
+          "errors": []
+        },
+        {
+          "case": "observe-denied",
+          "phase": "denied",
+          "scheme": 31,
+          "approved": false,
+          "control": null,
+          "control_modes": [],
+          "encrypted": false,
+          "signals": [
+            "WINDOW",
+            "CONSENT",
+            "MANUAL"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": null,
+          "approval_label": true,
+          "errors": []
+        },
+        {
+          "case": "control-unsupported",
+          "phase": "unsupported",
+          "scheme": null,
+          "approved": false,
+          "control": null,
+          "control_modes": [],
+          "encrypted": false,
+          "signals": [
+            "WINDOW",
+            "MANUAL"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": null,
+          "approval_label": false,
+          "errors": []
+        },
+        {
+          "case": "observe-cancel",
+          "phase": "pending",
+          "scheme": 31,
+          "approved": false,
+          "control": null,
+          "control_modes": [],
+          "encrypted": false,
+          "signals": [
+            "WINDOW",
+            "CONSENT"
+          ],
+          "web_runtime": false,
+          "first_ready_ms": null,
+          "approval_label": true,
+          "errors": []
+        }
+      ]
+    }
+  }
+}
