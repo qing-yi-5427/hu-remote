@@ -7,6 +7,42 @@ use windows::Win32::{
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow},
 };
 
+/// Match the legacy I444 Canvas 2D fallback for unspecified components.
+/// A partially tagged VideoFrame uses a different transfer fallback from
+/// an explicit BT.709 inverse OETF. Never discard a supplied field, even
+/// where the legacy browser lost a range or gamut when matrix was absent.
+pub(super) fn presentation_tags(
+    raw: [u8; 4],
+    previous: Option<[u8; 4]>,
+    native_hevc: bool,
+) -> super::Report<[u8; 4]> {
+    // Compare the original decoder descriptions before applying defaults.
+    // A replacement VUI must not be mixed with previously staged stripes.
+    if previous.is_some_and(|value| value != raw) {
+        return Err("unsupported native video CICP");
+    }
+    let [mut primaries, mut transfer, mut matrix, range] = raw;
+    if native_hevc {
+        if primaries == 2 {
+            primaries = 1;
+        }
+        if transfer == 2 {
+            transfer = 13;
+        }
+        if matrix == 2 {
+            matrix = 6;
+        }
+    }
+    if !matches!(primaries, 1 | 12)
+        || !matches!(transfer, 1 | 13)
+        || !matches!(matrix, 1 | 6 | 9)
+        || range > 1
+    {
+        return Err("unsupported native video CICP");
+    }
+    Ok([primaries, transfer, matrix, range])
+}
+
 /// The legacy bridge negotiates a fixed format and needs an error if that
 /// format is lost. A native window can retain the same YUV atlas and change
 /// just the presentation format when moving between monitors.
@@ -209,6 +245,43 @@ unsafe fn target_white(target: &DISPLAYCONFIG_PATH_TARGET_INFO, allow_v1: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unspecified_hevc_fields_preserve_all_explicit_tags_and_raw_stream_identity() {
+        for p in [1, 2, 12] {
+            for t in [1, 2, 13] {
+                for m in [1, 2, 6, 9] {
+                    for r in [0, 1] {
+                        let raw = [p, t, m, r];
+                        let expected = [
+                            if p == 2 { 1 } else { p },
+                            if t == 2 { 13 } else { t },
+                            if m == 2 { 6 } else { m },
+                            r,
+                        ];
+                        assert_eq!(presentation_tags(raw, None, true), Ok(expected));
+                        assert_eq!(presentation_tags(raw, Some(raw), true), Ok(expected));
+                        assert_eq!(presentation_tags(raw, None, false).is_ok(), raw == expected);
+                        if raw != expected {
+                            assert!(presentation_tags(raw, Some(expected), true).is_err());
+                            assert!(presentation_tags(expected, Some(raw), true).is_err());
+                        }
+                    }
+                }
+            }
+        }
+        for index in 0..4 {
+            let allowed: [&[u8]; 4] = [&[1, 2, 12], &[1, 2, 13], &[1, 2, 6, 9], &[0, 1]];
+            for tag in 0..=u8::MAX {
+                let mut raw = [1, 13, 1, 0];
+                raw[index] = tag;
+                assert_eq!(
+                    presentation_tags(raw, None, true).is_ok(),
+                    allowed[index].contains(&tag)
+                );
+            }
+        }
+    }
 
     #[test]
     fn native_display_follows_sdr_wcg_and_hdr_without_changing_legacy_contract() {

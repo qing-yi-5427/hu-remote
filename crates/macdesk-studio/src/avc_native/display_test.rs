@@ -99,6 +99,21 @@ impl Presenter {
         compare_fp16(&wcg, &hdr);
         assert!(sample(Some(1.0)) == wcg, "WCG did not round-trip");
         assert!(sample(None) == sdr, "SDR did not round-trip");
+        let path = std::path::PathBuf::from(std::env::var_os("HU_QA_AVC_PATH").unwrap());
+        if path.join("expected.cicp").is_file() {
+            assert_eq!(self.kind, NativeFormat::Hevc444);
+            let raw = self.color.unwrap();
+            assert_eq!(
+                raw.as_slice(),
+                std::fs::read(path.join("expected.cicp")).unwrap()
+            );
+            // Write only generated test pixels from this private swap chain.
+            // The Python harness pairs these with an otherwise identical
+            // stream carrying the corresponding explicit HEVC VUI tags.
+            for (name, bytes) in [("sdr", &sdr), ("wcg", &wcg), ("hdr", &hdr)] {
+                std::fs::write(path.join(format!("{name}.sample")), bytes).unwrap();
+            }
+        }
         self.apply_display(white, perf, true).unwrap();
         eprintln!("display transitions verified, initial scRGB white={white:?}");
     }

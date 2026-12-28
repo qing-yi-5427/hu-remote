@@ -1345,15 +1345,11 @@ impl Presenter {
         height: u16,
         color: [u8; 4],
     ) -> Report<Frame> {
-        let [primaries, transfer, matrix, range] = color;
-        if !matches!(primaries, 1 | 12)
-            || !matches!(transfer, 1 | 13)
-            || !matches!(matrix, 1 | 6 | 9)
-            || range > 1
-            || self.color.is_some_and(|previous| previous != color)
-        {
-            return Err("unsupported native video CICP");
-        }
+        display_color::presentation_tags(
+            color,
+            self.color,
+            self.window.native && self.kind == NativeFormat::Hevc444,
+        )?;
         let rows = usize::from(height);
         if width < self.width || rows == 0 || self.staged.contains_key(&token) {
             return Err("invalid native video stripe");
@@ -1567,7 +1563,11 @@ impl Presenter {
         perf: &mut PerfTrace,
     ) -> Report<()> {
         let atlas = &self.atlas;
-        let color = self.color.ok_or("missing native video color")?;
+        let color = display_color::presentation_tags(
+            self.color.ok_or("missing native video color")?,
+            None,
+            self.window.native && self.kind == NativeFormat::Hevc444,
+        )?;
         let mut constants = [0_u32; 16];
         constants[..7].copy_from_slice(&[
             stride as u32,

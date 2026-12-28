@@ -59,7 +59,7 @@ def reference(source, width, height, p3, count, verify, *, hevc=False):
     """Store exact NV12 or planar 4:4:4 only for all-pixel mode."""
     size = width * height
     length = size * 3 if hevc else size * 3 // 2
-    pix_fmt = "yuvj444p" if hevc else ("yuvj420p" if p3 else "yuv420p")
+    pix_fmt = ("yuvj444p" if p3 else "yuv444p") if hevc else ("yuvj420p" if p3 else "yuv420p")
     opts = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
             "-r", "240", "-i", source, "-frames:v", str(count if verify else 1), "-an",
             "-pix_fmt", pix_fmt, "-fps_mode", "passthrough",
