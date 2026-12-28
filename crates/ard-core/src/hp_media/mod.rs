@@ -5,6 +5,7 @@ mod audio;
 #[cfg(test)]
 mod benchmark;
 mod capture;
+mod color;
 #[cfg(test)]
 mod differential;
 mod nal;
@@ -22,6 +23,7 @@ pub use audio::{
     MAX_CONCEALED_FRAMES, PcmRing, PlaybackStats,
 };
 pub use capture::{Capture, CaptureError, CaptureQueue, CaptureStats};
+pub use color::{AvcColor, AvcMetadata, VideoColor};
 pub use stream::{MediaEvent, MediaStats};
 pub use timing::{AvSync, MediaStamp};
 pub use transport::MediaSession;

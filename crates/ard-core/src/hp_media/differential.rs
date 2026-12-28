@@ -226,3 +226,49 @@ fn legacy_rtp_oracle() {
         audio.len()
     );
 }
+
+#[test]
+#[ignore = "requires Node and vendor/viewer test sources"]
+fn legacy_avc_color_oracle() {
+    use super::{AvcColor, AvcMetadata, VideoColor};
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../qa/native/hp_media/color.mjs");
+    let trace = tempfile::NamedTempFile::new().unwrap();
+    let node = Command::new("node")
+        .arg(path)
+        .arg(trace.path())
+        .output()
+        .unwrap();
+    assert!(
+        node.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&node.stdout),
+        String::from_utf8_lossy(&node.stderr)
+    );
+    let mut trackers = HashMap::<usize, AvcColor>::new();
+    let mut checks = 0;
+    for line in BufReader::new(trace.reopen().unwrap()).lines() {
+        let line = line.unwrap();
+        let f: Vec<_> = line.split_whitespace().collect();
+        let n = |i: usize| f[i].parse::<u8>().unwrap();
+        let color = (f.len() > 3).then(|| VideoColor {
+            full_range: n(3) != 0,
+            primaries: n(4),
+            transfer: n(5),
+            matrix: n(6),
+        });
+        let expected = (f[2] != "-").then(|| AvcMetadata {
+            color,
+            can_release_first: n(2) != 0,
+        });
+        let tracker = trackers.entry(f[0].parse().unwrap()).or_default();
+        assert_eq!(
+            tracker.metadata_for_picture(&unhex(f[1])),
+            expected,
+            "{line}"
+        );
+        checks += 1;
+    }
+    assert!(checks > 400);
+    eprintln!("{checks} active AVC bitstream color and reorder checks");
+}
