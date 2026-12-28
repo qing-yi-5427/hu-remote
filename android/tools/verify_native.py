@@ -22,6 +22,7 @@ def verify_sources(path):
         expected = {
             "build_aac.py": Path(aac.__file__),
             "build_native_audio.py": aac.HOST / "build_native_audio.py",
+            "native_build.py": aac.HOST / "native_build.py",
             "decoder.c": aac.HOST / "build_native_audio/decoder.c",
             "hevc.c": aac.HERE / "hevc.c",
             "AAC-NOTICE.txt": aac.HERE / "AAC-NOTICE.txt",

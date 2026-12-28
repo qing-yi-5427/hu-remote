@@ -4,6 +4,7 @@
 param(
     [switch]$Offline,
     [string]$MakePackage,
+    [string]$NasmPackage,
     [switch]$ReuseAac,
     [switch]$IncludeTests,
     [switch]$IncludeProbe,
@@ -20,7 +21,8 @@ $originalPath = $env:Path
 $originalSdk = $env:ANDROID_HOME
 $originalUtf8 = $env:PYTHONUTF8
 if ($MakePackage) { $MakePackage = (Resolve-Path -LiteralPath $MakePackage).Path }
-if ($ReuseAac -and $MakePackage) { throw 'Choose an AAC rebuild or reuse, not both.' }
+if ($NasmPackage) { $NasmPackage = (Resolve-Path -LiteralPath $NasmPackage).Path }
+if ($ReuseAac -and ($MakePackage -or $NasmPackage)) { throw 'Choose a codec rebuild or reuse.' }
 Push-Location $PSScriptRoot
 try {
     $env:PYTHONUTF8 = '1'
@@ -50,6 +52,7 @@ try {
         $buildAac = @('-B', 'tools/build_aac.py', '--output', $libs, '--sources-zip', $companion,
                       '--work-parent', '.gradle/hu-aac')
         if ($MakePackage) { $buildAac += @('--make-package', $MakePackage) }
+        if ($NasmPackage) { $buildAac += @('--nasm-package', $NasmPackage) }
         if ($Offline) { $buildAac += '--offline' }
         & python @buildAac
         Confirm-BuildStep 'AAC-ELD library'

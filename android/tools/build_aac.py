@@ -34,7 +34,7 @@ FLAGS = (
     "--disable-everything", "--disable-programs", "--disable-doc",
     "--disable-autodetect", "--disable-network", "--disable-avformat",
     "--disable-avdevice", "--disable-avfilter", "--disable-swscale",
-    "--disable-swresample", "--disable-x86asm", "--disable-debug", "--disable-symver",
+    "--disable-swresample", "--disable-debug", "--disable-symver",
     "--disable-shared", "--enable-static", "--enable-decoder=aac", "--enable-decoder=hevc",
     "--disable-gpl", "--disable-nonfree", "--ar=llvm-ar", "--ranlib=llvm-ranlib",
     "--strip=llvm-strip", "--nm=llvm-nm", "--cc=clang", "--ld=clang",
@@ -69,7 +69,7 @@ def locate_ndk(directory):
     return tools
 
 
-def toolchain(work, tools, package, offline):
+def toolchain(work, tools, package, offline, x86, nasm):
     if os.name == "nt":
         # The NDK clang runs FFmpeg's host-only C11 header checks against
         # the Windows SDK, separate from the actual Android target compiler.
@@ -97,6 +97,18 @@ def toolchain(work, tools, package, offline):
         checked(package, MAKE_HASH)
         subprocess.run(["tar.exe", "-xf", package.resolve(), "-C", work, "usr/bin/make.exe"], check=True)
         env.update(MSYSTEM="MSYS", CHERE_INVOKING="1")
+        if x86:
+            # Reuse the same pinned, portable NASM as the Windows codec build.
+            # Only this process gets a nasm.exe in the temporary tools folder.
+            from native_build import windows_nasm_environment
+            if nasm is None:
+                cache = ROOT / "target/hp_media/nasm/nasm-3.02-win64.zip"
+                if cache.is_file():
+                    nasm = cache
+                elif offline:
+                    raise SystemExit("Pass --nasm-package for an offline x86_64 build on Windows")
+            config = windows_nasm_environment(env, work / "nasm", nasm)
+            shutil.copyfile(config["NASM"], work / "usr/bin/nasm.exe")
         parts.extend([str(work / "usr/bin"), str(usr)])
     env["PATH"] = os.pathsep.join(parts + [env["PATH"].replace('"', "")])
     return env, bash
@@ -117,11 +129,14 @@ def library(path, abi, decoder, output, env, bash, jobs):
                 print("\n".join(log.read_text("utf-8",errors="replace").splitlines()[-20:]))
             raise
     host = ["--host-cc=clang --target=x86_64-pc-windows-msvc"] if os.name == "nt" else []
-    run("./configure", *host, *FLAGS, f"--arch={arch}", f"--extra-cflags={cflags}",
+    assembly = ["--enable-x86asm"] if arch == "x86_64" else []
+    run("./configure", *host, *FLAGS, *assembly, f"--arch={arch}", f"--extra-cflags={cflags}",
         f"--extra-ldflags={target} -Wl,-z,max-page-size=16384", "--pkg-config=false")
     config = (path / "config.h").read_text(encoding="utf-8")
     if '#define FFMPEG_LICENSE "LGPL version 2.1 or later"' not in config:
         raise ValueError("Expected the LGPL 2.1+ configuration")
+    if arch == "x86_64" and "#define HAVE_X86ASM 1" not in config:
+        raise ValueError("Missing x86 SIMD routines")
     run("-c", f"make -r -j{jobs:d} libavcodec/libavcodec.a libavutil/libavutil.a")
     shutil.copyfile(decoder, path / "decoder.c")
     shutil.copyfile(HERE / "hevc.c", path / "hevc.c")
@@ -147,6 +162,7 @@ def package(output, source, decoder, path):
         for file, name in ((source, ARCHIVE), (decoder, "decoder.c"), (HERE / "hevc.c", "hevc.c"),
                            (HERE / "AAC-NOTICE.txt", "AAC-NOTICE.txt"),
                            (Path(__file__), "build_aac.py"), (HOST / "build_native_audio.py", "build_native_audio.py"),
+                           (HOST / "native_build.py", "native_build.py"),
                            (path / "COPYING.LGPLv2.1", "COPYING.LGPLv2.1"),
                            (path / "LICENSE.md", "LICENSE.md")):
             archive.write(file, name, compress_type=zipfile.ZIP_STORED if file == source else zipfile.ZIP_DEFLATED)
@@ -167,7 +183,8 @@ def build(args):
     parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="hu-eld-", dir=parent) as tmp:
         work = Path(tmp).resolve()
-        env, bash = toolchain(work, tools, args.make_package, args.offline)
+        env, bash = toolchain(work, tools, args.make_package, args.offline,
+                              "x86_64" in (args.abi or ABI), args.nasm_package)
         for index, abi in enumerate(args.abi or ABI):
             with tempfile.TemporaryDirectory(prefix=abi + "-",dir=work) as stage:
                 with tarfile.open(source, "r:xz") as archive:
@@ -184,6 +201,7 @@ def main():
     parser.add_argument("--ndk", type=Path)
     parser.add_argument("--abi", choices=ABI, action="append")
     parser.add_argument("--make-package", type=Path)
+    parser.add_argument("--nasm-package", type=Path, help="Pinned NASM 3.02 portable Windows archive")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--source", type=Path, help="Allow an explicitly supplied modified FFmpeg 9 archive")
     parser.add_argument("--sources-zip", type=Path)

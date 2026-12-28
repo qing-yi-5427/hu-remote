@@ -23,10 +23,12 @@ APK on a separate device or emulator. Keep application signing keys private.
 To rebuild from the source package, set ANDROID_NDK_HOME to NDK r28 or later
 and run python -B build_aac.py --output jni --abi arm64-v8a. Select
 armeabi-v7a or x86_64 for the other architectures. Use Python 3.12 or later,
-GNU Make and a POSIX shell. On Windows, install Git for Windows, MSVC x64
+GNU Make and a POSIX shell. For x86_64, install NASM for the HEVC SIMD routines.
+On Windows, install Git for Windows, MSVC x64
 Build Tools and the Windows 10+ SDK for the host C11 header checks. Supply
-the pinned MSYS Make package with --make-package or allow the build tool
-to fetch it. The tool checks the package and source archive hashes. When
+the pinned MSYS Make package with --make-package and, when building x86_64,
+the portable nasm-3.02-win64.zip with --nasm-package or allow the build tool
+to fetch them. The tool checks the package and source archive hashes. When
 building a modified FFmpeg archive, pass its path explicitly with --source.
 
 To build from the Hu Remote repository, run the same command with
