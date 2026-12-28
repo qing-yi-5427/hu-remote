@@ -140,6 +140,7 @@ impl EventQueue {
                     Event::Studio(
                         StudioEvent::Uploaded(_)
                             | StudioEvent::Downloaded { .. }
+                            | StudioEvent::DownloadReady { .. }
                             | StudioEvent::TransferError(_)
                     )
                 ) {

@@ -6,7 +6,7 @@ mod gestures;
 pub use display::RemoteDisplay;
 mod events;
 mod exchange;
-pub use exchange::PreparedClipboardImage;
+pub use exchange::{DownloadReceipt, DownloadToken, PreparedClipboardImage};
 mod frame;
 mod legacy_pixels;
 mod metadata;

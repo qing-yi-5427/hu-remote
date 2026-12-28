@@ -217,6 +217,7 @@ pub(crate) enum Input {
     TimeoutImage,
     ClipboardImage(Zeroizing<Vec<u8>>),
     FileChunk(u32, Vec<u8>, Option<Box<StudioEvent>>),
+    FinishDownload(crate::DownloadToken),
     CancelTransfer(u32),
     TimeoutTransfer(u32, &'static str),
     Refresh,
@@ -269,6 +270,7 @@ impl Input {
                         | Self::Refresh
                         | Self::ViewportChanged
                         | Self::FileChunk(..)
+                        | Self::FinishDownload(_)
                         | Self::CancelTransfer(_)
                         | Self::TimeoutTransfer(..)
                         | Self::TimeoutImage
@@ -493,6 +495,7 @@ impl Input {
                     }
                 }
             }
+            Self::FinishDownload(token) => shared.publish_staging(token),
             Self::CancelTransfer(id) | Self::TimeoutTransfer(id, _) => {
                 let mut active = shared.advanced.transfer.lock().unwrap();
                 if let Some(job) = active.as_ref()

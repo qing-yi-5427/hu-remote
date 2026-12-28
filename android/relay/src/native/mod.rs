@@ -383,6 +383,7 @@ fn pump(
                 )?;
             }
             Event::Studio(StudioEvent::Uploaded(_)) => notify(env, listener, 11, 0, None, None)?,
+            Event::Studio(StudioEvent::DownloadReady { .. }) => {}
             Event::Studio(StudioEvent::Downloaded { name, data }) => {
                 conn.exchange.publish(env, listener, false, &name, data)?;
             }

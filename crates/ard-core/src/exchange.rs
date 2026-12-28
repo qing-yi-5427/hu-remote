@@ -323,12 +323,17 @@ fn upload_header(id: u32, folder: &str, name: &str, len: u64, seconds: u64) -> V
     bytes
 }
 
+mod download;
 mod upload;
+use download::Staging;
+pub use download::{DownloadReceipt, DownloadToken};
 use upload::Upload;
 
 #[derive(Default)]
 struct Download {
     data: Vec<u8>,
+    staging: Option<Box<Staging>>,
+    complete: bool,
     name: Option<String>,
     file_size: usize,
     total: usize,
@@ -398,8 +403,13 @@ impl Job {
     }
 
     pub fn activate(&mut self, wake: impl Fn() + Send + 'static) -> io::Result<()> {
-        if let Direction::Upload(up) = &mut self.direction {
-            up.activate(self.id, wake)?;
+        match &mut self.direction {
+            Direction::Upload(up) => up.activate(self.id, wake)?,
+            Direction::Download(down) => {
+                if let Some(stage) = down.staging.as_mut() {
+                    stage.activate(wake)?;
+                }
+            }
         }
         Ok(())
     }
@@ -433,6 +443,18 @@ impl Job {
     }
 
     pub fn download(path: String) -> Result<Self, Error> {
+        Self::new_download(path, None)
+    }
+
+    pub fn download_writer<W: Write + Send + 'static>(
+        path: String,
+        stage: W,
+    ) -> Result<(Self, DownloadReceipt<W>), Error> {
+        let (staging, receipt) = Staging::new(stage);
+        Ok((Self::new_download(path, Some(Box::new(staging)))?, receipt))
+    }
+
+    fn new_download(path: String, staging: Option<Box<Staging>>) -> Result<Self, Error> {
         check_path(&path)?;
         let name = leaf(path.rsplit('/').next().unwrap_or_default())
             .map_err(Error::Input)?
@@ -444,8 +466,52 @@ impl Job {
             name,
             first: Some(begin(id, &path, false)),
             deadline: Instant::now() + TIMEOUT,
-            direction: Direction::Download(Download::default()),
+            direction: Direction::Download(Download {
+                staging,
+                ..Default::default()
+            }),
         })
+    }
+
+    pub fn cancel_staging(&self) {
+        if let Direction::Download(down) = &self.direction
+            && let Some(stage) = down.staging.as_ref()
+        {
+            stage.cancel();
+        }
+    }
+
+    pub fn staging_ready(&mut self, now: Instant) -> Result<Option<DownloadToken>, &'static str> {
+        if now < self.deadline
+            && let Direction::Download(down) = &mut self.direction
+            && let Some(stage) = down.staging.as_mut()
+        {
+            return stage.poll();
+        }
+        Ok(None)
+    }
+
+    /// Only the active job may match a writer notification. A stale
+    /// completion never cancels or consumes a replacement request.
+    pub fn publish_staging(&mut self, token: DownloadToken, writable: bool) -> Option<StudioEvent> {
+        let Direction::Download(down) = &mut self.direction else {
+            return None;
+        };
+        let stage = down.staging.as_mut()?;
+        if !down.complete || stage.token() != token {
+            return None;
+        }
+        if !writable {
+            stage.cancel();
+        }
+        match stage.publish(token) {
+            Ok(()) => Some(StudioEvent::DownloadReady {
+                name: down.name.take().expect("verified file name"),
+                token,
+                size: down.file_size as u64,
+            }),
+            Err(reason) => Some(StudioEvent::TransferError(reason.to_owned())),
+        }
     }
 
     // Only a successful writer owns these transitions. Preparing or
@@ -530,6 +596,9 @@ impl Job {
                 Ok(Some(StudioEvent::Uploaded(name)))
             }
             Direction::Download(down) => {
+                if down.complete {
+                    return Ok(None);
+                }
                 let result = down.consume(command, record, &self.name)?;
                 if (100..=104).contains(&command) {
                     self.deadline = Instant::now() + TIMEOUT;
@@ -552,6 +621,11 @@ impl Download {
                 body.get(at..at + 8).ok_or(MALFORMED)?.try_into().unwrap(),
             ))
         };
+        // A memory-backed job is already removed when 104 arrives. During
+        // asynchronous flush the same id must not reopen a completed file.
+        if self.complete {
+            return Ok(None);
+        }
         match cmd {
             100 => {
                 if word(8)? > MAX_FILE as u64 || word(24)? > 1 || word(40)? > 0 {
@@ -611,28 +685,32 @@ impl Download {
                 }
                 // Resource fork bytes are counted for protocol completeness.
                 // Only the regular file's data fork is returned to the caller.
-                let copy = data.len().min(self.file_size - self.data.len());
-                // EventQueue accounts for allocation capacity. Vec's normal
-                // doubling can exceed the accepted file length on the final
-                // fragment (e.g. 128 MiB delivered in 32,767-byte chunks).
-                let required = self.data.len() + copy;
-                if required > self.data.capacity() {
-                    // Grow incrementally until a whole maximum-size chunk
-                    // has arrived. Reserve the rest once, avoiding a final
-                    // 64 MiB + 128 MiB transient allocation on large files.
-                    let capacity = if self.data.len() >= MAX_CHUNK {
-                        self.file_size
-                    } else {
-                        (self.data.capacity() * 2)
-                            .max(required)
-                            .max(32 * 1024)
-                            .min(self.file_size)
-                    };
-                    self.data
-                        .try_reserve_exact(capacity - self.data.len())
-                        .map_err(|_| "文件接收内存不足。")?;
+                let copy = data.len().min(self.file_size.saturating_sub(self.received));
+                if let Some(stage) = &self.staging {
+                    stage.push(&data[..copy])?;
+                } else {
+                    // EventQueue accounts for allocation capacity. Vec's normal
+                    // doubling can exceed the accepted file length on the final
+                    // fragment (e.g. 128 MiB delivered in 32,767-byte chunks).
+                    let required = self.data.len() + copy;
+                    if required > self.data.capacity() {
+                        // Grow incrementally until a whole maximum-size chunk
+                        // has arrived. Reserve the rest once, avoiding a final
+                        // 64 MiB + 128 MiB transient allocation on large files.
+                        let capacity = if self.data.len() >= MAX_CHUNK {
+                            self.file_size
+                        } else {
+                            (self.data.capacity() * 2)
+                                .max(required)
+                                .max(32 * 1024)
+                                .min(self.file_size)
+                        };
+                        self.data
+                            .try_reserve_exact(capacity - self.data.len())
+                            .map_err(|_| "文件接收内存不足。")?;
+                    }
+                    self.data.extend_from_slice(&data[..copy]);
                 }
-                self.data.extend_from_slice(&data[..copy]);
                 self.received += data.len();
                 return Ok(Some(StudioEvent::TransferProgress {
                     done: self.received as u64,
@@ -642,9 +720,17 @@ impl Download {
             104 => {
                 if (!body.is_empty() && body.get(..4) != Some(&[0; 4]))
                     || self.received != self.total
-                    || self.data.len() != self.file_size
+                    || (self.staging.is_none() && self.data.len() != self.file_size)
                 {
                     return Err("Mac 没有完整发送所选文件。");
+                }
+                if self.name.is_none() {
+                    return Err(BAD_FILE);
+                }
+                self.complete = true;
+                if let Some(stage) = &self.staging {
+                    stage.finish();
+                    return Ok(None);
                 }
                 let name = self.name.take().ok_or(BAD_FILE)?;
                 return Ok(Some(StudioEvent::Downloaded {

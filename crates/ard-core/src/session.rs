@@ -347,6 +347,27 @@ impl SessionControl {
             .start_transfer(14, crate::exchange::Job::download(path)?)
     }
 
+    /// Download a single regular file to a caller-owned, private staging
+    /// object. It must discard partial bytes when dropped (for instance an
+    /// anonymous temporary file), accept finite writes and never publish
+    /// data from Drop. Never pass the user's final destination directly.
+    ///
+    /// The bounded worker writes only the regular file's data fork. A
+    /// verified end record and successful flush yield a matching
+    /// [`crate::StudioEvent::DownloadReady`] instead of Downloaded. A
+    /// storage stall, cancellation, incomplete data or disconnect cannot
+    /// release an unfinished stage. The caller still owns the final save.
+    pub fn download_writer<W: io::Write + Send + 'static>(
+        &self,
+        path: String,
+        stage: W,
+    ) -> Result<crate::DownloadReceipt<W>, Error> {
+        self.shared.require_exchange()?;
+        let (request, receipt) = crate::exchange::Job::download_writer(path, stage)?;
+        self.shared.start_transfer(14, request)?;
+        Ok(receipt)
+    }
+
     pub fn cancel_transfer(&self) -> Result<(), Error> {
         let job = self
             .shared
@@ -355,7 +376,11 @@ impl SessionControl {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|job| job.id);
+            .map(|job| {
+                // A prepared success may already be in the writer's hands.
+                job.cancel_staging();
+                job.id
+            });
         if let Some(id) = job {
             self.shared.queue(Input::CancelTransfer(id))?;
         }
@@ -707,6 +732,25 @@ impl Shared {
         Ok(())
     }
 
+    pub(crate) fn publish_staging(&self, token: crate::DownloadToken) {
+        let event = {
+            // Pair with stop and start_transfer. No file I/O or waiting
+            // for the worker occurs under either of these locks.
+            let _pending = self.pending.lock().unwrap();
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let mut active = self.advanced.transfer.lock().unwrap();
+            let Some(job) = active.as_mut() else { return };
+            let Some(event) = job.publish_staging(token, self.advanced.writable().is_ok()) else {
+                return;
+            };
+            *active = None;
+            event
+        };
+        self.send_event(Event::Studio(event));
+    }
+
     pub(crate) fn queue(&self, input: Input) -> Result<(), Error> {
         self.enqueue(input, false)
     }
@@ -835,6 +879,11 @@ impl Shared {
                 if let Some(job) = active.as_mut() {
                     if self.advanced.writable().is_err() {
                         return Some(Input::CancelTransfer(job.id));
+                    }
+                    match job.staging_ready(now) {
+                        Ok(Some(token)) => return Some(Input::FinishDownload(token)),
+                        Ok(None) => (),
+                        Err(reason) => return Some(Input::TimeoutTransfer(job.id, reason)),
                     }
                     use crate::exchange::Step;
                     match job.next(now) {
@@ -1633,6 +1682,141 @@ mod tests {
             _lifetime: Arc::new(ControlLifetime(Arc::downgrade(&rfb.shared))),
         };
         (rfb, control)
+    }
+
+    impl MemoryRfb {
+        fn next_transfer(&self) -> Input {
+            self.shared
+                .receive_input(&mut self.shared.geometry().2)
+                .unwrap()
+        }
+        fn write_input(&self, input: Input) {
+            input
+                .send(&self.outbound, &self.shared, &mut PointerState::default())
+                .unwrap();
+        }
+        fn file_packet(&mut self, command: u16, body: &[u8]) {
+            let id = self
+                .shared
+                .advanced
+                .transfer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .id;
+            let mut bytes = vec![34, 0];
+            bytes.extend(((body.len() + 8) as u32).to_be_bytes());
+            bytes.extend(1u16.to_be_bytes());
+            bytes.extend(command.to_be_bytes());
+            bytes.extend(id.to_be_bytes());
+            bytes.extend(body);
+            let mut encrypted = Vec::new();
+            Tunnel::new(&[17; 16], [4; 16])
+                .write(&mut encrypted, &bytes)
+                .unwrap();
+            self.protocol
+                .read_message(
+                    &mut Inbound {
+                        inner: encrypted.as_slice(),
+                        tunnel: Some(Tunnel::new(&[17; 16], [4; 16])),
+                    },
+                    &self.outbound,
+                    &self.shared,
+                )
+                .unwrap();
+        }
+        fn feed_download(&mut self, data: &[u8], resource: &[u8]) {
+            self.write_input(self.next_transfer());
+            let mut body = vec![0; 106];
+            body[0] = 1;
+            body[34..42].copy_from_slice(&(resource.len() as u64).to_be_bytes());
+            body[42..50].copy_from_slice(&(data.len() as u64).to_be_bytes());
+            body[101] = 1;
+            body[104] = b'x';
+            self.file_packet(101, &body);
+            if !data.is_empty() || !resource.is_empty() {
+                let mut chunk = ((data.len() + resource.len()) as u32)
+                    .to_be_bytes()
+                    .to_vec();
+                chunk.extend(data);
+                chunk.extend(resource);
+                self.file_packet(102, &chunk);
+                assert!(
+                    matches!(self.events.try_recv(), Ok(Event::Studio(crate::StudioEvent::TransferProgress { done, total })) if done == total && done == (data.len()+resource.len()) as u64)
+                );
+            }
+            self.file_packet(104, &[]);
+        }
+    }
+
+    #[test]
+    fn download_writer_distinguishes_empty_files_and_never_exposes_resource_forks() {
+        use crate::StudioEvent;
+        let (_readonly, viewer) = file_rfb(true);
+        assert!(viewer.download_writer("/x".into(), Vec::new()).is_err());
+        let (_ordinary, unsupported) = advanced_rfb(false);
+        assert!(
+            unsupported
+                .download_writer("/x".into(), Vec::new())
+                .is_err()
+        );
+        let (mut rfb, control) = file_rfb(false);
+        assert!(control.download_writer("/../x".into(), Vec::new()).is_err());
+        for (data, resource) in [
+            (&b""[..], &b""[..]),
+            (&b""[..], &b"fork"[..]),
+            (&b"payload"[..], &b"fork"[..]),
+        ] {
+            let receipt = control.download_writer("/x".into(), Vec::new()).unwrap();
+            assert!(control.download_file("/another".into()).is_err());
+            assert!(control.set_view_only(true).is_err());
+            rfb.feed_download(data, resource);
+            let ready = rfb.next_transfer();
+            assert!(matches!(ready, Input::FinishDownload(token) if token == receipt.token()));
+            assert!(rfb.events.try_recv().is_err());
+            rfb.write_input(ready);
+            let Ok(Event::Studio(StudioEvent::DownloadReady { name, size, token })) =
+                rfb.events.try_recv()
+            else {
+                panic!("missing DownloadReady")
+            };
+            assert_eq!(name, "x");
+            assert_eq!(size, data.len() as u64);
+            assert_eq!(receipt.take(token).unwrap(), data);
+            control.download_file("/x".into()).unwrap();
+            rfb.feed_download(data, resource);
+            assert!(
+                matches!(rfb.events.try_recv(), Ok(Event::Studio(StudioEvent::Downloaded { name, data: content })) if name == "x" && content == data)
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_staging_cannot_publish_or_replace_a_new_request() {
+        let (mut rfb, control) = file_rfb(false);
+        let receipt = control.download_writer("/x".into(), Vec::new()).unwrap();
+        rfb.feed_download(b"cancel", b"");
+        let old = receipt.token();
+        let pending = rfb.next_transfer();
+        control.cancel_transfer().unwrap();
+        rfb.write_input(pending);
+        assert!(matches!(
+            rfb.events.try_recv(),
+            Ok(Event::Studio(crate::StudioEvent::TransferError(_)))
+        ));
+        assert!(receipt.take(old).is_none());
+        let receipt = control.download_writer("/x".into(), Vec::new()).unwrap();
+        rfb.write_input(rfb.next_transfer()); // stale CancelTransfer
+        rfb.feed_download(b"current", b"");
+        let current = rfb.next_transfer();
+        rfb.write_input(Input::FinishDownload(old));
+        assert!(rfb.events.try_recv().is_err());
+        let token = receipt.token();
+        assert_ne!(token, old);
+        control.disconnect();
+        rfb.write_input(current);
+        assert!(receipt.take(token).is_none());
     }
 
     #[test]

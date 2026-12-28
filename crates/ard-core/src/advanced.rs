@@ -63,6 +63,13 @@ pub enum StudioEvent {
         name: String,
         data: Vec<u8>,
     },
+    /// Only for SessionControl::download_writer. Match this token before
+    /// taking the stage. Size excludes resource forks and may be zero.
+    DownloadReady {
+        name: String,
+        token: crate::DownloadToken,
+        size: u64,
+    },
     TransferError(String),
     Video(crate::hp_control::StreamConfig),
     VideoState(crate::hp_control::State),
