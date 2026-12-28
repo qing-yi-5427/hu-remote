@@ -5,6 +5,7 @@ pub(crate) mod driver;
 use crate::{
     Error, Event, SessionControl, StudioEvent,
     hp_control::{DisplayRequest, GateAction, StreamConfig, VideoCodec, VirtualGate},
+    hp_cursor::Capture,
     hp_media::MediaEvent,
     protocol::Input,
     session::Shared,
@@ -95,8 +96,28 @@ struct Ownership {
     active: Option<StreamConfig>,
     visible: bool,
     acknowledged: u64,
+    capture: Capture,
     held: bool,
     permitted: bool,
+}
+
+impl Ownership {
+    fn acknowledge(&mut self, generation: u64) -> Option<(u16, u16)> {
+        let stream = self
+            .active
+            .as_ref()
+            .filter(|s| self.permitted && s.generation == generation)?;
+        self.gate.presented();
+        if !self.gate.allow_exchange() {
+            return None;
+        }
+        let size = self.gate.picture_size()?;
+        self.held = false;
+        self.visible = true;
+        self.acknowledged = generation;
+        self.capture = Capture::from(stream);
+        Some(size)
+    }
 }
 
 pub(crate) struct Route {
@@ -143,6 +164,7 @@ impl Route {
                 active: None,
                 visible: false,
                 acknowledged: 0,
+                capture: Capture::default(),
                 held: false,
                 permitted: false,
             }),
@@ -179,6 +201,12 @@ impl Route {
     pub fn geometry_pending(&self) -> bool {
         self.inner.lock().unwrap().gate.geometry_awaiting_picture()
     }
+    fn reported_virtual(&self) -> Option<bool> {
+        self.inner.lock().unwrap().gate.reported_virtual()
+    }
+    fn cursor_capture(&self) -> Capture {
+        self.inner.lock().unwrap().capture
+    }
     pub fn active(&self) -> Option<StreamConfig> {
         self.inner.lock().unwrap().active
     }
@@ -211,6 +239,7 @@ impl Route {
         let mut state = self.inner.lock().unwrap();
         state.gate.close();
         state.active = None;
+        state.capture = Capture::default();
         self.progress.generation.store(0, Ordering::Release);
         self.sync(&state);
     }
@@ -283,6 +312,7 @@ impl Route {
             return false;
         }
         state.active = None;
+        state.capture = Capture::default();
         state.visible = false;
         state.held = false;
         self.fallback.store(true, Ordering::Release);
@@ -317,6 +347,17 @@ impl SessionControl {
 
     pub fn video_config(&self) -> Option<StreamConfig> {
         self.shared.advanced.route.as_ref().and_then(Route::active)
+    }
+
+    /// Cursor policy of the visible picture, including during a handoff.
+    /// The default value applies before HP presentation and after fallback.
+    pub fn cursor_capture(&self) -> Capture {
+        self.shared
+            .advanced
+            .route
+            .as_ref()
+            .map(Route::cursor_capture)
+            .unwrap_or_default()
     }
 
     pub fn before_present(&self, generation: u64) -> bool {
@@ -359,14 +400,7 @@ impl SessionControl {
         if state.visible && state.acknowledged == generation && !state.held {
             return true;
         }
-        state.gate.presented();
-        if !state.gate.allow_exchange() {
-            return false;
-        }
-        state.held = false;
-        state.visible = true;
-        state.acknowledged = generation;
-        let Some((w, h)) = state.gate.picture_size() else {
+        let Some((w, h)) = state.acknowledge(generation) else {
             return false;
         };
         drop(state);
@@ -422,4 +456,41 @@ impl SessionControl {
 
 pub(crate) fn publish_video(shared: &Shared, stream: StreamConfig) {
     shared.send_event(Event::Studio(StudioEvent::Video(stream)));
+}
+
+#[cfg(test)]
+#[test]
+fn cursor_changes_only_after_the_permitted_generation_is_visible() {
+    let options = VideoOptions::new(VideoCodec::H264, Arc::new(|_| {}));
+    let route = Route::new(true, Some(options), None).unwrap();
+    route.encrypted();
+    let mut stream = StreamConfig {
+        generation: 1,
+        capture_without_cursor: true,
+        capture_on_virtual_display: true,
+        ..StreamConfig::default()
+    };
+    stream.answer.video.width = 1280;
+    stream.answer.video.height = 720;
+    for generation in 1..=2 {
+        stream.generation = generation;
+        stream.capture_without_cursor = generation == 1;
+        let old = route.cursor_capture();
+        route.activated(stream);
+        assert_eq!(route.cursor_capture(), old);
+        let mut state = route.inner.lock().unwrap();
+        assert!(state.acknowledge(generation).is_none());
+        assert_eq!(
+            state.gate.before_reveal(stream.answer.video, 0),
+            GateAction::Reveal
+        );
+        state.permitted = true;
+        assert!(state.acknowledge(generation - 1).is_none());
+        assert_eq!(state.capture, old);
+        assert_eq!(state.acknowledge(generation), Some((1280, 720)));
+        drop(state);
+        assert_eq!(route.cursor_capture(), Capture::from(&stream));
+    }
+    route.close();
+    assert_eq!(route.cursor_capture(), Capture::default());
 }

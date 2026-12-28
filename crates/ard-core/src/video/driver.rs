@@ -6,6 +6,7 @@ use crate::{
     hp_control::{
         Action, Config, Failure, GateAction, HpSession, Input, State, virtual_display_message,
     },
+    hp_cursor::{Capture, CursorPolicy},
     hp_media::MediaWorker,
     protocol::{self, PointerState},
     session::Shared,
@@ -25,6 +26,8 @@ pub(crate) struct Driver<'a> {
     hp: Option<HpSession>,
     media: Option<MediaWorker>,
     restore_control: bool,
+    cursor: CursorPolicy,
+    configured_cursor: Capture,
     last_pictures: u64,
     last_packets: u64,
     last_load: Instant,
@@ -32,6 +35,14 @@ pub(crate) struct Driver<'a> {
 
 impl<'a> Driver<'a> {
     pub fn start(shared: &'a Shared, writer: &'a Writer, route: &'a Route) -> Result<Self, Error> {
+        // An HP route is created only for a requested virtual display.
+        // Its startup gate can temporarily force observation while the
+        // user's intended mode remains interactive.
+        let cursor = CursorPolicy::new(
+            true,
+            route.options.as_ref().is_some_and(|opts| opts.local_cursor),
+            shared.advanced.view_only.load(Ordering::Acquire),
+        );
         let mut driver = Self {
             shared,
             writer,
@@ -39,13 +50,16 @@ impl<'a> Driver<'a> {
             hp: None,
             media: None,
             restore_control: route.needs_observe(),
+            configured_cursor: cursor.offer(),
+            cursor,
             last_pictures: 0,
             last_packets: 0,
             last_load: Instant::now(),
         };
         if let Some(opts) = &route.options {
             let mut cfg = Config::for_display(opts.codec, route.request, opts.single_stream);
-            cfg.capture_without_cursor = opts.local_cursor;
+            cfg.capture_without_cursor = driver.configured_cursor.without_cursor;
+            cfg.capture_on_virtual_display = driver.configured_cursor.on_virtual_display;
             cfg.auto_hevc_fallback = opts.auto_hevc_fallback;
             cfg.allow_stripe_fallback &= opts.allow_stripe_fallback;
             driver.hp = Some(HpSession::new(cfg, route.now()));
@@ -224,7 +238,42 @@ impl<'a> Driver<'a> {
         self.feed(Input::Tick)
     }
 
+    fn configure_cursor(&mut self) -> Result<(), Error> {
+        if !self.route.hp() {
+            return Ok(());
+        }
+        if let Some(reported) = self.route.reported_virtual() {
+            self.cursor.reported(reported);
+        }
+        self.cursor
+            .set_read_only(self.shared.advanced.view_only.load(Ordering::Acquire));
+        let capture = self.cursor.offer();
+        if capture != self.configured_cursor {
+            self.configured_cursor = capture;
+            self.feed(Input::Cursor {
+                without: capture.without_cursor,
+                on_virtual: capture.on_virtual_display,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn sync_cursor_offer(&mut self) -> Result<(), Error> {
+        if self.route.hp()
+            && self.route.exchange()
+            && let Some(hp) = &self.hp
+            && self
+                .cursor
+                .take_reoffer(hp.state() == State::Streaming, hp.reoffering())
+                .is_some()
+        {
+            self.feed(Input::Reoffer)?;
+        }
+        Ok(())
+    }
+
     pub fn handle(&mut self, signal: Signal, pointer: &mut PointerState) -> Result<(), Error> {
+        self.configure_cursor()?;
         match signal {
             Signal::Negotiation { message1, bytes } => {
                 if !self.route.hp() {
@@ -240,13 +289,12 @@ impl<'a> Driver<'a> {
             Signal::Gate(action) => self.gate(action, pointer)?,
             Signal::Tick => self.tick(pointer)?,
             Signal::Presented(generation) => {
-                if !self
-                    .route
-                    .active()
-                    .is_some_and(|c| c.generation == generation)
-                {
+                let Some(stream) = self.route.active().filter(|c| c.generation == generation)
+                else {
                     return Ok(());
-                }
+                };
+                self.cursor.presented(&stream);
+                self.configure_cursor()?;
                 self.feed(Input::Presented(generation))?;
                 if self.restore_control && self.route.exchange() {
                     self.restore_control = false;
@@ -273,18 +321,9 @@ impl<'a> Driver<'a> {
                 }
             }
             Signal::Visible(visible) => self.feed(Input::Visible(visible))?,
-            Signal::LocalCursor(without) => {
-                self.feed(Input::Cursor {
-                    without,
-                    on_virtual: true,
-                })?;
-                if self
-                    .hp
-                    .as_ref()
-                    .is_some_and(|s| s.state() == State::Streaming && !s.reoffering())
-                {
-                    self.feed(Input::Reoffer)?;
-                }
+            Signal::LocalCursor(enabled) => {
+                self.cursor.set_local(enabled);
+                self.configure_cursor()?;
             }
             Signal::NeedKey => {
                 if let Some(config) = self.route.active() {
@@ -296,6 +335,6 @@ impl<'a> Driver<'a> {
                 reason: Failure::Decoder,
             })?,
         }
-        Ok(())
+        self.sync_cursor_offer()
     }
 }
