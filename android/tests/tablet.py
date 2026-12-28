@@ -621,7 +621,7 @@ class Tablet:
         print("Dismissed Android's first-use full-screen hint.", flush=True)
         return True
 
-    def test(self, arguments, expected, timeout=240, *, exchange_metrics=False):
+    def test(self, arguments, expected, timeout=240, *, exchange_metrics=False, key_metrics=False):
         cmd = self.adb + ["shell", "am", "instrument", "-w", "-r", *arguments, self.runner]
         with tempfile.TemporaryFile() as output:
             proc = subprocess.Popen(cmd, stdout=output, stderr=subprocess.STDOUT, creationflags=HIDDEN)
@@ -647,6 +647,11 @@ class Tablet:
             print(f"Passed {codes.count(0)} of {expected}, non-successes {sum(c < 0 for c in codes)}", file=sys.stderr)
             raise RuntimeError("Android suite failed or skipped a case")
         print(f"{expected} passed, no skips, {time.monotonic() - start:.1f}s", flush=True)
+        if key_metrics:
+            rows = re.findall(r"^INSTRUMENTATION_STATUS: huKeyV1=([0-9/,]{1,4096})\r?$", result, re.M)
+            if len(rows) != 1:
+                raise RuntimeError("Missing or ambiguous input measurements")
+            return rows[0]
         if exchange_metrics:
             rows = re.findall(r"^INSTRUMENTATION_STATUS: huExchangeV1=([0-9/]{1,224})\r?$", result, re.M)
             if len(rows) != 1:

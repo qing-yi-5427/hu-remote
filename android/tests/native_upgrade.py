@@ -198,7 +198,8 @@ def absent(device):
     return not any(line.removeprefix("package:") in APK for line in listing.splitlines())
 
 
-def exercise(serial, record):
+@contextmanager
+def isolated_apps(serial, record):
     device = probe.Device(None, serial)
     device.verify()
     emulator = tablet.Tablet(serial, native=True)
@@ -210,25 +211,22 @@ def exercise(serial, record):
     record["digests"] = [{name: pair[1] for name, pair in version.items()} for version in (old, new)]
     check(old[APP][1] != new[APP][1], "identical applications")
     owned = {}
+
+    def install(variant):
+        check(variant in ("A", "B"), "unknown comparison role")
+        version = old if variant == "A" else new
+        for name, (path, sha) in version.items():
+            if name in owned:
+                check(installed(device, name) == owned[name], "prior QA package changed")
+            check(digest(path) == sha, "QA input changed")
+            flags = ["-r"] if name in owned else []
+            result = device.adb("install", "-t", "--user", "0", *flags, str(path), timeout=40)
+            check("Success" in result, "QA installation failed")
+            owned[name] = sha
+            check(installed(device, name) == sha, "installed QA digest mismatch")
+
     try:
-        with ExitStack() as cleanup, fixture(cleanup, emulator, record["sessions"]):
-            for stage, version in (("seed", old), ("check", new)):
-                record["stage"] = stage
-                for name, (path, sha) in version.items():
-                    if stage == "check":
-                        check(installed(device, name) == old[name][1], "prior QA package changed")
-                    check(digest(path) == sha, "QA input changed")
-                    flags = ["-r"] if stage == "check" else []
-                    result = device.adb("install", "-t", "--user", "0", *flags, str(path), timeout=40)
-                    check("Success" in result, "QA installation failed")
-                    owned[name] = sha
-                    check(installed(device, name) == sha, "installed QA digest mismatch")
-                emulator.test(
-                    ["-e", "huUpgrade", stage, "-e", "class", "top.qyvega.hu.UpgradeAndroidTest"],
-                    1,
-                    timeout=60,
-                )
-        check(record["sessions"] == ["ready", "identity", "ready"], "unexpected login sequence")
+        yield emulator, install
     finally:
         for name in (TEST, APP):
             if name in owned:
@@ -242,6 +240,20 @@ def exercise(serial, record):
         record["removed"] = absent(device)
         record["unmapped"] = not device.adb("reverse", "--list")
     check(record["removed"] and record["unmapped"], "cleanup incomplete")
+
+
+def exercise(serial, record):
+    with isolated_apps(serial, record) as (emulator, install), ExitStack() as cleanup:
+        with fixture(cleanup, emulator, record["sessions"]):
+            for stage, variant in (("seed", "A"), ("check", "B")):
+                record["stage"] = stage
+                install(variant)
+                emulator.test(
+                    ["-e", "huUpgrade", stage, "-e", "class", "top.qyvega.hu.UpgradeAndroidTest"],
+                    1,
+                    timeout=60,
+                )
+        check(record["sessions"] == ["ready", "identity", "ready"], "unexpected login sequence")
     record.update(passed=True, stage="done")
 
 
