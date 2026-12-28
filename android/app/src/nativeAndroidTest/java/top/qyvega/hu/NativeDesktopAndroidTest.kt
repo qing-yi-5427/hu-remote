@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
+import androidx.core.content.FileProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
@@ -17,6 +18,8 @@ import org.junit.Before
 import org.junit.Test
 import top.qyvega.hu.input.RemoteInputView
 import top.qyvega.hu.media.DesktopSurface
+import java.io.File
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -106,6 +109,32 @@ class NativeDesktopAndroidTest {
             prefs.set("reconnect",reconnect)
             prefs.set("nativeRaw",raw)
             Relay.forget(context,profile.host,profile.port)
+        }
+    }
+
+    @Test fun uploadAllPickedItems() = useDesktop(peer.copy(port = 15936)) {
+        val directory = File(context.cacheDir, "reports/" + UUID.randomUUID())
+        check(directory.mkdirs())
+        val files = List(32) { File(directory, "part-$it.dat") }
+        try {
+            val items = files.mapIndexed { i, file ->
+                file.writeBytes(ByteArray(4096 + i) { (it + i).toByte() })
+                FileProvider.getUriForFile(context, context.packageName + ".share", file)
+            }
+            onActivity { activity ->
+                val exchange = checkNotNull(activity.session).exchange
+                exchange.send(items, "/Users/fixture/Downloads")
+                assertTrue(exchange.transferring)
+            }
+            await("all selected files", 30_000) {
+                var complete = false
+                onActivity { complete = it.session?.exchange?.transferring == false && it.hasWindowFocus() }
+                complete
+            }
+            // The peer independently requires each size in order.
+        } finally {
+            files.forEach { it.delete() }
+            assertTrue(directory.delete())
         }
     }
 

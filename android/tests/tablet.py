@@ -538,7 +538,7 @@ def stop(process):
             process.wait(timeout=5)
 
 
-def fixture(stack, name, media=None, *, motion=None):
+def fixture(stack, name, media=None, *, motion=None, observe=None):
     # Resolve a cached interpreter first so the child we own is the listener,
     # not a package manager that could leave an orphan on shutdown.
     python, env = sys.executable, os.environ.copy()
@@ -585,6 +585,8 @@ def fixture(stack, name, media=None, *, motion=None):
             for line in proc.stdout:
                 if media:
                     media.observe(line)
+                if observe:
+                    observe(line)
 
     reader = threading.Thread(target=drain, daemon=True)
     reader.start()
@@ -768,7 +770,7 @@ class Tablet:
                     if full:
                         # RawSurfaceAndroidTest uses @SdkSuppress(minSdkVersion = 34).
                         if self.native:
-                            expected = 45
+                            expected = 46
                         else:
                             expected = 30 if int(self.run("shell", "getprop", "ro.build.version.sdk")) >= 34 else 26
                     self.test(args, expected, max(240, (32 + 7 * (log.windows - 1)) * cycles + 15))
@@ -898,13 +900,16 @@ def main():
         if not args.media_only:
             if args.native:
                 if __package__:
+                    from .native_batch import fixture as batch_fixture
                     from .native_guest import fixture as guest_fixture
                     from .native_resize import fixture as resize_fixture
                     from .native_startup import fixture as startup_fixture
                 else:
+                    from native_batch import fixture as batch_fixture
                     from native_guest import fixture as guest_fixture
                     from native_resize import fixture as resize_fixture
                     from native_startup import fixture as startup_fixture
+                stack.enter_context(batch_fixture(tablet))
                 stack.enter_context(startup_fixture(tablet))
                 stack.enter_context(guest_fixture(tablet))
                 stack.enter_context(resize_fixture(tablet))
