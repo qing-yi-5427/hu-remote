@@ -470,6 +470,20 @@ impl RemoteInput {
             if self.captured && self.studio.is_some() {
                 use keys::Location;
                 let boundary = match event {
+                    // A dead key has no logical character. Only winit's
+                    // printable physical fallback can be its Key event.
+                    Event::Key {
+                        key,
+                        physical_key: Some(physical),
+                        pressed: true,
+                        ..
+                    } if key == physical
+                        && native.next_location() == Some(Location::DeadEcho)
+                        && !matches!(events.get(index + 1), Some(Event::Text(_)))
+                        && matches!(keysym(*key, false), Some(0x20..=0x7e)) =>
+                    {
+                        Some((true, Location::DeadEcho))
+                    }
                     Event::Key {
                         key: Key::Num5,
                         pressed,
@@ -478,7 +492,9 @@ impl RemoteInput {
                     Event::Key { pressed, .. } => Some((*pressed, Location::Main)),
                     Event::Copy | Event::Cut | Event::Paste(_) => Some((true, Location::Main)),
                     Event::Text(text)
-                        if ignore_text != Some(index) && text == "*" && native.multiply_echo() =>
+                        if ignore_text != Some(index)
+                            && text == "*"
+                            && native.next_location() == Some(Location::MultiplyEcho) =>
                     {
                         Some((true, Location::MultiplyEcho))
                     }
@@ -642,6 +658,21 @@ impl RemoteInput {
                             send(Output::Key(symbol, false));
                         }
                         continue;
+                    }
+                    if !keypad
+                        && let Some(physical) = *physical_key
+                        && let Some(s) = self.studio.as_mut()
+                    {
+                        if native.location == keys::Location::DeadEcho {
+                            if !self.pressed.contains_key(&physical) {
+                                s.keys.dead.insert(physical);
+                            }
+                            continue;
+                        }
+                        // A missing release must not swallow a new down.
+                        if s.keys.dead.remove(&physical) && !*pressed {
+                            continue;
+                        }
                     }
                     if *pressed && *key == Key::Escape && self.pointer_locked() {
                         self.release_with(send);

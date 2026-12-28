@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MPL-2.0
+// Ported from vendor/viewer/ard. See vendor/viewer/LICENSE.
+
+//! Synthetic Win32 metadata and egui frames for alternate keyboard layouts.
+//! No input hook, OS keyboard layout change or clipboard access.
+use super::*;
+use serde_json::{Value, json};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+fn wire(output: Vec<Output<'static>>) -> Value {
+    let keys: Vec<_> = output
+        .into_iter()
+        .map(|e| {
+            let Output::Key(symbol, down) = e else {
+                panic!("unexpected event {e:?}");
+            };
+            (symbol, down)
+        })
+        .collect();
+    json!(keys)
+}
+
+pub(super) fn dead(r: &Value) -> Value {
+    let mut h = Harness::default();
+    let (vk, slot) = match r[1].as_str().unwrap() {
+        "Quote" => (VK_OEM_7, Key::Quote),
+        "Backquote" => (VK_OEM_3, Key::Backtick),
+        "BracketLeft" => (VK_OEM_4, Key::OpenBracket),
+        "Equal" => (VK_OEM_PLUS, Key::Equals),
+        "Digit6" => (VK_6, Key::Num6),
+        "Digit5" => (VK_5, Key::Num5),
+        "Minus" => (VK_OEM_MINUS, Key::Minus),
+        "Semicolon" => (VK_OEM_1, Key::Semicolon),
+        _ => panic!("unknown dead-key slot"),
+    };
+    let base = Key::from_name(r[2].as_str().unwrap()).unwrap();
+    let text = r[3].as_str().unwrap();
+    let order = r[4].as_str().unwrap();
+    let mut out = vec![];
+    h.state().keys.capture.simulate_flags(vk, true, 0, 0);
+    if order == "translate" {
+        // Redraw before WM_DEADCHAR, while winit is waiting for translation.
+        out.extend(h.frame(0., &[]));
+    }
+    h.state().keys.capture.simulate_dead(order == "held");
+    let mut events = vec![key(slot, true)];
+    if order != "held" {
+        h.state().keys.capture.simulate_flags(vk, false, 0, 1);
+        events.push(key(slot, false));
+    }
+    if order == "repaint" {
+        out.extend(h.frame(0.01, &events));
+        events.clear();
+    }
+    let base_vk = if base == Key::Space {
+        VK_SPACE
+    } else {
+        u16::from(r[2].as_str().unwrap().as_bytes()[0])
+    };
+    h.state().keys.capture.simulate_flags(base_vk, true, 0, 2);
+    h.state().keys.capture.simulate_flags(base_vk, false, 0, 3);
+    let mut composed = key(base, true);
+    if let Event::Key { key, .. } = &mut composed {
+        *key = Key::from_name(text).unwrap_or(base);
+    }
+    events.extend([composed, Event::Text(text.into()), key(base, false)]);
+    if order == "held" {
+        h.state().keys.capture.simulate_flags(vk, false, 0, 4);
+        events.push(key(slot, false));
+    }
+    out.extend(h.frame(0.02, &events));
+    assert!(h.state().keys.is_empty() && h.input.pressed.is_empty());
+    wire(out)
+}
+
+#[test]
+fn dead_accents_preserve_text_and_do_not_own_a_later_press_after_blur() {
+    let mut h = Harness::default();
+    let capture = &mut h.state().keys.capture;
+    capture.simulate_flags(VK_OEM_7, true, 0, 0);
+    capture.simulate_dead(false);
+    assert!(h.frame(0., &[key(Key::Quote, true)]).is_empty());
+    assert!(!h.state().keys.is_empty());
+    assert!(h.frame(0.01, &[Event::WindowFocused(false)]).is_empty());
+    assert!(!h.input.captured && h.state().keys.is_empty());
+
+    h.input.captured = true;
+    // Translation from the previous capture cannot mark a new key.
+    h.state().keys.capture.simulate_dead(true);
+    assert_eq!(
+        h.frame(0.02, &[key(Key::Quote, true), key(Key::Quote, false)]),
+        [Output::Key(39, true), Output::Key(39, false)]
+    );
+    let capture = &mut h.state().keys.capture;
+    capture.simulate_flags(VK_OEM_102, true, 0, 5);
+    capture.simulate_dead(false);
+    capture.simulate_flags(VK_OEM_102, false, 0, 6);
+    capture.simulate_flags(VK_A, true, 0, 7);
+    capture.simulate_flags(VK_A, false, 0, 8);
+    // A physical slot unsupported by egui has no fallback Key event.
+    assert_eq!(
+        h.frame(
+            0.03,
+            &[
+                key(Key::A, true),
+                Event::Text("á".into()),
+                key(Key::A, false)
+            ]
+        ),
+        [Output::Key(225, true), Output::Key(225, false)]
+    );
+}
+
+#[test]
+fn held_dead_accent_cannot_authorize_clipboard_sync_or_caps_switch() {
+    let mut h = Harness::default();
+    h.options.sync_clipboard = true;
+    let capture = &mut h.state().keys.capture;
+    capture.simulate_flags(VK_OEM_7, true, 0, 0);
+    capture.simulate_dead(true);
+    assert!(h.frame(0., &[key(Key::Quote, true)]).is_empty());
+    let capture = &mut h.state().keys.capture;
+    capture.simulate_flags(VK_CAPITAL, true, 0, 1);
+    capture.simulate_flags(VK_CAPITAL, false, 0, 2);
+    assert!(h.frame(0.01, &[]).is_empty());
+    let mut events = [key(Key::C, true), key(Key::C, false)];
+    for event in &mut events {
+        if let Event::Key { modifiers, .. } = event {
+            *modifiers = Modifiers::CTRL;
+        }
+    }
+    // Harness panics if this attempts clipboard synchronization.
+    assert_eq!(
+        h.frame(0.02, &events),
+        [
+            Output::Key(COMMAND, true),
+            Output::Key(99, true),
+            Output::Key(99, false),
+            Output::Key(COMMAND, false)
+        ]
+    );
+    h.state().keys.capture.simulate_flags(VK_OEM_7, false, 0, 3);
+    assert!(h.frame(0.03, &[key(Key::Quote, false)]).is_empty());
+    assert!(h.state().keys.is_empty());
+}

@@ -9,6 +9,9 @@ use egui::{MouseWheelUnit as Unit, pos2, vec2};
 #[path = "pointer_tests.rs"]
 mod pointer_tests;
 
+#[path = "layout_tests.rs"]
+mod layout_tests;
+
 #[path = "shortcut_tests.rs"]
 mod shortcut_tests;
 
@@ -1009,6 +1012,7 @@ fn js_v035() {
                 r[5],
                 "{line}"
             ),
+            "deadKey" => assert_eq!(layout_tests::dead(&r), r[5], "{line}"),
             "hiddenPaste" | "foldedShortcut" | "clipChord" => {
                 shortcut_tests::compare(kind, &r, line)
             }
@@ -1167,6 +1171,7 @@ fn js_v035() {
     assert_eq!(counts["location"], 64);
     assert_eq!(counts["clipChord"], 36);
     assert_eq!(counts["hiddenPaste"], 48);
+    assert_eq!(counts["deadKey"], 36);
     assert_eq!(counts["foldedShortcut"], 144);
     println!("v0.3.5 input differential: {counts:?}");
 }

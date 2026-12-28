@@ -20,8 +20,8 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::*,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            GetForegroundWindow, GetMessageTime, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_NCDESTROY,
-            WM_SYSKEYDOWN, WM_SYSKEYUP,
+            GetForegroundWindow, GetMessageTime, WM_DEADCHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+            WM_NCDESTROY, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
         },
     },
 };
@@ -120,7 +120,7 @@ impl Side {
 enum Change {
     Modifier,
     Special { symbol: u32, down: bool, solo: bool },
-    // Preserve only the keypad location and direction of an ordinary key.
+    // Preserve the keypad location, direction and dead-key indication only.
     // The observer never retains its virtual key, scan code or character.
     Boundary { down: bool, location: Location },
     // Observe only the paste action. Its key and modifiers come from the
@@ -142,6 +142,9 @@ pub(super) enum Location {
     // egui has no Key for KP_Multiply. An unmodified press can echo as
     // Text, while Ctrl prevents that Text event entirely.
     MultiplyEcho,
+    // WM_(SYS)DEADCHAR supplies no printable text for this press. Ignore
+    // egui's physical-key fallback and preserve the next composed text.
+    DeadEcho,
 }
 
 #[derive(Default)]
@@ -184,13 +187,13 @@ impl Frame {
         }
     }
 
-    /// Match only an optional echo of the next keypad multiply. A main
-    /// row shortcut and an IME commit can produce the same character.
-    pub fn multiply_echo(&self) -> bool {
+    /// Match only the next optional echo. A real shortcut, a main-row
+    /// key and an IME commit can produce the very same character.
+    pub fn next_location(&self) -> Option<Location> {
         self.steps.iter().find_map(|Step(_, change)| match change {
             Change::Boundary { location, .. } => Some(*location),
             _ => None,
-        }) == Some(Location::MultiplyEcho)
+        })
     }
 }
 
@@ -280,6 +283,9 @@ struct Pending {
     frame: Frame,
     current: Side,
     ctrl_since: Option<u32>,
+    // A WM_(SYS)KEYDOWN and the corresponding WM_(SYS)DEADCHAR can
+    // straddle a repaint. Keep no identity or text across that boundary.
+    awaiting_translation: bool,
 }
 
 impl Pending {
@@ -292,13 +298,13 @@ impl Pending {
         }
     }
 
-    fn observe_captured(&mut self, vk: u16, down: bool, flags: isize, time: u32) {
+    fn observe_captured(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM, time: u32) {
         if self
             .authority
             .as_ref()
             .is_some_and(SessionControl::accepts_keyboard_input)
         {
-            self.observe(vk, down, flags, time);
+            self.message(msg, wparam, lparam, time);
         } else {
             // Do not carry earlier edges across a disabled interval.
             self.frame = Frame {
@@ -306,11 +312,50 @@ impl Pending {
                 ..Default::default()
             };
             self.ctrl_since = None;
+            self.awaiting_translation = false;
             self.current = Side::default();
         }
     }
 
+    fn message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM, time: u32) {
+        if matches!(msg, WM_DEADCHAR | WM_SYSDEADCHAR) {
+            // Only the message type matters. Do not inspect the
+            // translated accent, scan code or message flags.
+            self.dead();
+        } else {
+            self.observe(
+                wparam as u16,
+                matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN),
+                lparam,
+                time,
+            );
+        }
+    }
+
+    fn dead(&mut self) {
+        if !std::mem::take(&mut self.awaiting_translation) {
+            return;
+        }
+        if let Some(Step(
+            _,
+            Change::Boundary {
+                down: true,
+                location: location @ Location::Main,
+            },
+        )) = self.frame.steps.back_mut()
+        {
+            *location = Location::DeadEcho;
+        } else if self.frame.steps.is_empty() {
+            // Winit waits for WM_DEADCHAR before dispatching the event.
+            self.push(Change::Boundary {
+                down: true,
+                location: Location::DeadEcho,
+            });
+        }
+    }
+
     fn observe(&mut self, vk: u16, down: bool, flags: isize, time: u32) {
+        self.awaiting_translation = false;
         let extended = flags & (1 << 24) != 0;
         let repeat = down && flags & (1 << 30) != 0;
         let ctrl_since = self.ctrl_since.take();
@@ -398,6 +443,7 @@ impl Pending {
                 {
                     self.push(Change::PasteBoundary(location));
                 } else {
+                    self.awaiting_translation = down && location == Location::Main;
                     self.push(Change::Boundary { down, location });
                 }
                 return;
@@ -444,6 +490,13 @@ thread_local! {
 #[derive(Default)]
 pub(super) struct Capture(isize, #[cfg(test)] Option<Box<RefCell<Pending>>>);
 
+fn observed_message(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | WM_DEADCHAR | WM_SYSDEADCHAR
+    )
+}
+
 fn focused(hwnd: HWND) -> bool {
     // SAFETY: query handles only. A child control is not the captured viewer.
     unsafe { GetForegroundWindow() == hwnd && GetFocus() == hwnd }
@@ -480,7 +533,7 @@ impl Capture {
             authority: Some(control.clone()),
             ..Default::default()
         };
-        pending.observe_captured(VK_MULTIPLY, true, 0, 0);
+        pending.observe_captured(WM_KEYDOWN, WPARAM::from(VK_MULTIPLY), 0, 0);
         !pending.frame.steps.is_empty()
     }
     // Drive the same limited metadata reducer as the HWND callback,
@@ -509,6 +562,15 @@ impl Capture {
         let mut pending = self.1.get_or_insert_with(Default::default).borrow_mut();
         pending.observe(vk, down, flags, time);
         pending.current.local()
+    }
+    #[cfg(test)]
+    pub(super) fn simulate_dead(&mut self, system: bool) {
+        assert_eq!(self.0, 0);
+        let msg = if system { WM_SYSDEADCHAR } else { WM_DEADCHAR };
+        if observed_message(msg) {
+            let mut pending = self.1.get_or_insert_with(Default::default).borrow_mut();
+            pending.message(msg, 0, 0, 0);
+        }
     }
     pub fn drain(&self) -> Frame {
         #[cfg(test)]
@@ -564,19 +626,12 @@ unsafe extern "system" fn observer(
         if matches!(msg, WM_KILLFOCUS | WM_NCDESTROY) {
             clear(hwnd as isize);
             RemoveWindowSubclass(hwnd, Some(observer), id);
-        } else if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
-            && focused(hwnd)
-        {
+        } else if observed_message(msg) && focused(hwnd) {
             let _ = PENDING.try_with(|slot| {
                 if let Ok(mut state) = slot.try_borrow_mut()
                     && state.owner == hwnd as isize
                 {
-                    state.observe_captured(
-                        wparam as u16,
-                        matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN),
-                        lparam,
-                        GetMessageTime() as u32,
-                    );
+                    state.observe_captured(msg, wparam, lparam, GetMessageTime() as u32);
                 }
             });
         }
@@ -591,13 +646,19 @@ pub(super) struct SpecialKeys {
     // Studio counts a locally consumed Caps Lock as held for clipboard
     // eligibility, but never owes a Caps keyup to the remote host.
     consumed_caps: bool,
+    // Only egui's active physical key slots. Studio counts a dead
+    // accent as held for shortcut eligibility, but sends no keyup.
+    pub(super) dead: BTreeSet<Key>,
     held: BTreeSet<u32>,
     keypad: BTreeMap<Key, u32>,
 }
 
 impl SpecialKeys {
     pub fn is_empty(&self) -> bool {
-        !self.consumed_caps && self.held.is_empty() && self.keypad.is_empty()
+        !self.consumed_caps
+            && self.dead.is_empty()
+            && self.held.is_empty()
+            && self.keypad.is_empty()
     }
     pub fn press_keypad(&mut self, identity: Key, symbol: u32) -> u32 {
         let mapped = keypad_symbol(symbol).unwrap_or(symbol);
@@ -611,6 +672,7 @@ impl SpecialKeys {
     }
     pub fn forget_unsent(&mut self) {
         self.consumed_caps = false;
+        self.dead.clear();
         self.keypad.clear();
         self.held.clear();
     }
@@ -618,6 +680,7 @@ impl SpecialKeys {
     /// so the next shortcut after composition still has left/right identity.
     pub fn release_held(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
         self.consumed_caps = false;
+        self.dead.clear();
         for symbol in std::mem::take(&mut self.keypad).into_values() {
             send(Output::Key(symbol, false));
         }

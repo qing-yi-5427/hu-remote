@@ -29,6 +29,8 @@ const {controls,parseShortcut}=await import('../../../vendor/viewer/ard/desk-con
 // the original DOM lookup, including Apple legacy keysym normalization.
 const {getKeysym}=await import('../../../vendor/viewer/noVNC/core/input/util.js');
 const {ardKeysym}=await import('../../../vendor/viewer/ard/keysyms.js');
+const {windowsKeyboard}=await import('./windows_keys.mjs');
+windowsKeyboard(row);
 function locationKey(vk,scan,extended,key,location,native=false) {
     const expected=ardKeysym(getKeysym({key,location}));
     assert.ok(Number.isInteger(expected),key);
