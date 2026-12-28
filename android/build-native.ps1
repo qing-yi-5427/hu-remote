@@ -100,7 +100,14 @@ try {
     }
     & ./gradlew.bat @gradle
     Confirm-BuildStep 'Native Android APK'
-    & python -B tools/verify_native.py $apk $companion
+    $verify = @('-B', 'tools/verify_native.py', $apk, $companion, '--libraries', $libs)
+    if ($IncludeTests -or $IncludeObserver) {
+        $verify += @('--also', (Join-Path $base 'outputs/apk/debug/app-debug.apk'))
+    }
+    if ($IncludeProbe) {
+        $verify += @('--also', (Join-Path $base 'outputs/hu-offline-probe-debug.apk'))
+    }
+    & python @verify
     Confirm-BuildStep 'Packaged runtime and license verification'
     Get-FileHash -Algorithm SHA256 -LiteralPath $apk, $companion |
         ForEach-Object { Write-Output "$($_.Hash)  $($_.Path)" }

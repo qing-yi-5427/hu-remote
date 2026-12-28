@@ -1,9 +1,12 @@
 """The physical-device path must never launch UI or share emulator fixtures."""
 
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 if __package__:
     from . import probe
@@ -42,6 +45,39 @@ class ProbeTests(TestCase):
         ):
             with self.assertRaises(probe.ProbeError):
                 probe.verify_manifest(invalid)
+
+    def test_probe_rejects_stale_missing_and_extra_native_objects_before_install(self):
+        with TemporaryDirectory() as work:
+            build = Path(work)
+            libs = build / "native/generated/nativeJni"
+            files = {key: key.encode() for key in probe.native_libraries.LIBRARIES}
+            for key, data in files.items():
+                path = libs / key.removeprefix("lib/")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            apk = build / "probe.apk"
+            with (
+                patch.object(probe, "APK", apk),
+                patch.object(probe, "BUILD", build),
+                patch.object(probe, "aapt", return_value="tool"),
+                patch.object(probe, "run", return_value=manifest()),
+            ):
+                def package(entries):
+                    with ZipFile(apk, "w") as dest:
+                        for name, content in entries.items():
+                            dest.writestr(name, content)
+
+                package(files)
+                self.assertRegex(probe.apk_digest(), "^[a-f0-9]{64}$")
+                key = next(iter(files))
+                for invalid in (
+                    {**files, key: b"other"},
+                    {k: v for k, v in files.items() if k != key},
+                    {**files, "lib/other/libunrelated.so": b"file"},
+                ):
+                    package(invalid)
+                    with self.assertRaises(probe.ProbeError):
+                        probe.apk_digest()
 
     def test_select_only_one_authorized_physical_and_an_idle_keyguard(self):
         first = "List of devices attached\nemulator-5588\tdevice\noffline\tunauthorized\n"

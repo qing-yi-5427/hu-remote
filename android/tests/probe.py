@@ -14,13 +14,19 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
+from zipfile import BadZipFile
 
-BUILD = Path(__file__).resolve().parents[1] / "app/build"
-APK = BUILD / "probe/outputs/apk/debug/app-debug.apk"
+ANDROID = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ANDROID / "tools"))
+import native_libraries
+
+BUILD = ANDROID / "app/build"
+APK = BUILD / "native/outputs/hu-offline-probe-debug.apk"
 if not APK.exists():
-    APK = BUILD / "native/outputs/hu-offline-probe-debug.apk"
+    APK = BUILD / "probe/outputs/apk/debug/app-debug.apk"
 PACKAGE = "top.qyvega.hu.nativeqa.probe.debug"
 CLASS = "top.qyvega.hu.media.CodecProbe"
 RUNNER = PACKAGE + "/" + CLASS
@@ -164,6 +170,11 @@ def verify_manifest(text):
 def apk_digest():
     check(APK.is_file(), "build with -IncludeProbe first")
     verify_manifest(run(aapt(), "dump", "xmltree", "--file", "AndroidManifest.xml", APK))
+    try:
+        reference = native_libraries.generated(BUILD / "native/generated/nativeJni")
+        native_libraries.verify(APK, reference)
+    except (ValueError, OSError, BadZipFile):
+        raise ProbeError("stale or missing JNI libraries, rebuild with -IncludeProbe") from None
     with APK.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
 

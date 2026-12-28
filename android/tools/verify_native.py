@@ -8,9 +8,10 @@ from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile
 
 import build_aac as aac
+import native_libraries
 import notices
+from native_libraries import MACHINES
 
-MACHINES = {"arm64-v8a": (2, 183), "armeabi-v7a": (1, 40), "x86_64": (2, 62)}
 FORBIDDEN = (b"Landroid/webkit/WebView;", b"Landroid/webkit/JavascriptInterface;",
              b"Landroidx/webkit/", b"evaluateJavascript", b"addJavascriptInterface",
              b"WebViewAssetLoader", b"noVNC")
@@ -65,7 +66,7 @@ def verify_elf(data, abi):
 
 def verify_preview(path):
     with ZipFile(path) as apk, path.open("rb") as stream:
-        expected = sorted(f"lib/{abi}/{name}" for abi in MACHINES for name in ("libhurelay.so", "libhuaac.so"))
+        expected = native_libraries.LIBRARIES
         if sorted(n for n in apk.namelist() if n.startswith("lib/")) != expected:
             raise ValueError("Unexpected native libraries")
         dex = [name for name in apk.namelist() if name.endswith(".dex")]
@@ -95,13 +96,22 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("apk", type=Path)
     parser.add_argument("sources", type=Path)
+    parser.add_argument("--libraries", type=Path, help="Check against the actual generated JNI objects")
+    parser.add_argument("--also", type=Path, action="append", default=[], help="Verify additional QA APKs")
     args = parser.parse_args()
+    if args.also and not args.libraries:
+        parser.error("--also needs --libraries")
     data = notices.build(native=True)
     if notices.read(notices.APP / "src/native/assets/notices.txt") != data:
         raise ValueError("Native notices are stale")
     notices.check_apk(args.apk, data, native=True)
     verify_sources(args.sources)
     verify_preview(args.apk)
+    if args.libraries:
+        reference = native_libraries.generated(args.libraries)
+        for apk in [args.apk, *args.also]:
+            native_libraries.verify(apk, reference)
+            print(f"Verified {apk.name} against generated JNI libraries.")
     print("Verified offline notices, FFmpeg sources, DEX, assets, 3 ABIs and 16 KiB alignment.")
 
 
