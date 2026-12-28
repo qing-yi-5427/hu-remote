@@ -1,10 +1,23 @@
 import unittest
 
 from jitter import schedule
-from timing import first_stream_clock, replay, reserve
+from timing import control, first_stream_clock, replay, reserve
 
 
 class PullTiming(unittest.TestCase):
+    def test_control_estimates_preserve_unknown_and_repeated_values(self):
+        missing = control([{"estimate_us": 0, "minimum_us": 2**32 - 1}])
+        self.assertIsNone(missing["peak_estimate_us"])
+        self.assertIsNone(missing["minimum_us"])
+        self.assertIsNone(control([])["span_us"])
+        stable = control([{"estimate_us": 75_100, "minimum_us": 75_000}] * 8)
+        self.assertEqual(stable["distinct_estimates"], 1)
+        self.assertEqual(stable["span_us"], 0)
+        varied = control([{"estimate_us": n, "minimum_us": 800}
+                          for n in [900, 810, 14_230, 3_300, 3_300]])
+        self.assertEqual(varied["span_us"], 13_420)
+        self.assertEqual(varied["rise_us"], 13_420)
+
     def test_steady_network_preserves_start(self):
         for phase in [1000, 5000, 9000]:
             rows = schedule(0, 180_000, 500_000, phase)

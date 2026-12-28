@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ard_core::hp_media::{AUDIO_SAMPLES, AudioFrame, MediaStamp};
+use ard_core::hp_media::{AUDIO_SAMPLES, AudioFrame, ControlTiming, MediaStamp};
 
 use decoder::Decoder;
 use device::{Apartment, Device, Signal, Wake};
@@ -97,6 +97,7 @@ impl Default for Inbox {
 }
 
 struct Shared {
+    control_timing: Option<ControlTiming>,
     inbox: Mutex<Inbox>,
     revision: AtomicU64,
     closing: AtomicBool,
@@ -138,6 +139,10 @@ impl WindowsAudio {
     /// Loading and endpoint activation are deferred until the first media unit.
     pub fn new(muted: bool, volume: f32) -> io::Result<Self> {
         let shared = Arc::new(Shared {
+            control_timing: (cfg!(feature = "qa")
+                && std::env::var("HU_QA_AUDIO_TIMING").as_deref() == Ok("1")
+                && std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some())
+            .then(ControlTiming::default),
             inbox: Mutex::new(Inbox::default()),
             revision: AtomicU64::new(0),
             closing: AtomicBool::new(false),
@@ -161,6 +166,11 @@ impl WindowsAudio {
             shared,
             join: Mutex::new(Some(join)),
         })
+    }
+
+    /// Only enabled in QA when the caller opted into per-connection timing.
+    pub fn control_timing(&self) -> Option<ControlTiming> {
+        self.shared.control_timing.clone()
     }
 
     pub fn submit(&self, frame: AudioFrame) -> bool {
@@ -362,7 +372,7 @@ impl Playback {
 fn run(shared: &Shared) -> Result<(), AudioError> {
     let _com = Apartment::enter()?;
     #[cfg(feature = "qa")]
-    let mut trace = trace::Trace::open();
+    let mut trace = trace::Trace::open(shared.control_timing.clone());
     let mut playback = Playback {
         decoder: None,
         device: None,

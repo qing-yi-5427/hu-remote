@@ -3,7 +3,7 @@
 //! peer identity, absolute NTP, sequence number or RTP timestamp is retained.
 
 use super::{AudioDiagnostics, AudioFrame, Playback};
-use ard_core::hp_media::MediaStamp;
+use ard_core::hp_media::{ControlTiming, MediaStamp};
 use std::{
     fs::{File, OpenOptions},
     io::{BufWriter, Write},
@@ -48,17 +48,18 @@ pub(super) struct Trace {
 }
 
 impl Trace {
-    pub fn open() -> Option<Self> {
+    pub fn open(control: Option<ControlTiming>) -> Option<Self> {
         if std::env::var("HU_QA_AUDIO_TIMING").as_deref() != Ok("1") {
             return None;
         }
         let root = PathBuf::from(std::env::var_os("HU_QA_NATIVE_OUTPUT")?);
-        let output = (0..8).find_map(|n| {
+        let (number, output) = (0..8).find_map(|n| {
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(root.join(format!("audio-{n}.csv")))
                 .ok()
+                .map(|file| (n, file))
         })?;
         let (tx, rx) = sync_channel::<Vec<Row>>(16);
         let writer = thread::Builder::new()
@@ -66,6 +67,11 @@ impl Trace {
             .spawn(move || {
                 if write_rows(output, rx).is_err() {
                     eprintln!("Audio timing log could not be saved");
+                }
+                if let Some(timing) = control
+                    && write_control(root.join(format!("control-{number}.csv")), timing).is_err()
+                {
+                    eprintln!("Audio control timing log could not be saved");
                 }
             })
             .ok()?;
@@ -152,6 +158,15 @@ impl Trace {
             }
         }
     }
+}
+
+fn write_control(path: PathBuf, timing: ControlTiming) -> std::io::Result<()> {
+    let mut file = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
+    writeln!(file, "estimate_us,minimum_us")?;
+    for point in timing.samples() {
+        writeln!(file, "{},{}", point.estimate_us, point.minimum_us)?;
+    }
+    file.flush()
 }
 
 fn write_rows(output: File, batches: impl IntoIterator<Item = Vec<Row>>) -> std::io::Result<()> {

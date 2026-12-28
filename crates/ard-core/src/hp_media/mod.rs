@@ -6,6 +6,8 @@ mod audio;
 mod benchmark;
 mod capture;
 mod color;
+#[cfg(windows)]
+mod control_timing;
 #[cfg(test)]
 mod differential;
 mod nal;
@@ -24,6 +26,8 @@ pub use audio::{
 };
 pub use capture::{Capture, CaptureError, CaptureQueue, CaptureStats};
 pub use color::{AvcColor, AvcGeometry, AvcMetadata, VideoColor};
+#[cfg(windows)]
+pub use control_timing::{ControlTiming, RttSample};
 pub use stream::{MediaEvent, MediaStats};
 pub use timing::{AvSync, MediaStamp};
 pub use transport::MediaSession;

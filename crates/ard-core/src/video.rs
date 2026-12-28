@@ -30,6 +30,9 @@ pub struct VideoOptions {
     pub single_stream: bool,
     pub auto_hevc_fallback: bool,
     pub allow_stripe_fallback: bool,
+    /// Optional read-only timing diagnostics for this connection's handshake.
+    #[cfg(windows)]
+    pub control_timing: Option<crate::hp_media::ControlTiming>,
     readiness: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
 }
 
@@ -42,6 +45,8 @@ impl VideoOptions {
             single_stream: cfg!(target_os = "android"),
             auto_hevc_fallback: false,
             allow_stripe_fallback: true,
+            #[cfg(windows)]
+            control_timing: None,
             readiness: None,
         }
     }

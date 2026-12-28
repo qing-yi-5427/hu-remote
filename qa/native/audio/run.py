@@ -9,7 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 NAME = "hu-avcodec-aac.dll"
-PREFIX = "native_audio::tests::"
+PREFIX = "native_audio::"
 
 
 def test_binary(args):
@@ -60,10 +60,10 @@ def main():
         shutil.copyfile(args.dll, cwd / NAME)
         head = [exe, "--nocapture", "--test-threads=1"]
         listing = subprocess.check_output([exe, "--list"], cwd=cwd).decode()
-        if listing.count(PREFIX) < 6:
+        if listing.count(PREFIX) < 6 or PREFIX + "device::tests::" not in listing:
             raise SystemExit("native audio tests missing from binary")
         # A DLL only in the current directory must not be used.
-        subprocess.run([*head, "--ignored", "--exact", PREFIX + "does_not_search_current_working_directory"],
+        subprocess.run([*head, "--ignored", "--exact", PREFIX + "tests::does_not_search_current_working_directory"],
                        cwd=cwd, check=True)
         shutil.copyfile(args.dll, work / NAME)
         subprocess.run([*head, "--include-ignored", "--skip",

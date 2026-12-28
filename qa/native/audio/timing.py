@@ -26,6 +26,23 @@ def read(path):
                 for row in csv.DictReader(stream)]
 
 
+def control(samples):
+    """Report bounded TCP estimates. Repeated reads may share an estimate."""
+    estimates = [row["estimate_us"] for row in samples if row["estimate_us"]]
+    lows = [row["minimum_us"] for row in samples
+            if 0 < row["minimum_us"] < 2**32 - 1]
+    floor = min(lows, default=None)
+    peak = max(estimates, default=None)
+    return {
+        "samples": len(samples),
+        "distinct_estimates": len(set(estimates)),
+        "minimum_us": floor,
+        "peak_estimate_us": peak,
+        "span_us": max(estimates) - min(estimates) if estimates else None,
+        "rise_us": max((b - a for a, b in itertools.pairwise(estimates)), default=None),
+    }
+
+
 def reserve(variation_us):
     # Cover the measured excursion plus one AAC block and one endpoint pull.
     if variation_us > 60_000:
@@ -150,6 +167,10 @@ if __name__ == "__main__":
     for path in args.logs:
         rows = read(path)
         info = estimate(rows)
+        if path.name.startswith("audio-"):
+            sidecar = path.with_name(path.name.replace("audio-", "control-", 1))
+            if sidecar.exists():
+                info["handshake_rtt"] = control(read(sidecar))
         info["replay_at_ms"] = {n: replay(rows, n * 48, args.legacy and n == 60) for n in (60, 80, 100)}
         info["predicted_adaptive"] = replay(rows, adaptive=True)
         print(path.name, json.dumps(info, ensure_ascii=False, indent=2))
