@@ -1073,3 +1073,47 @@ python -B android/tests/clock_archive.py --output android/.qa/clock-archive.json
 ```
 
 试验脚本的退出状态表示时钟记录和对账是否完整，原验收结果单列在每次的 `observedChecksPassed` 和 `failures`。不读取、写入用户剪贴板，不记录报文或账户。
+
+### 与共享核心 e9856a5 的隔离对照
+
+候选核心 `e9856a548990a9099e8f4716fbbe373c143515f0` 在完整读取潜在的 1010 应答后暂停启动旧反馈发送，直到媒体线程提交新代或写端放弃该应答。首次 1110 和单纯的端口通知不触发这个等待。已经进入系统的发送不会被撤回。
+
+隔离脚本提交 `09c8141` 给候选使用单独的 `top.qyvega.hu.nativeqa.resizeclock.candidate.debug` 与测试包，Gradle 项目缓存为 `android/.gradle/isolatedResizeClockCandidate`，输出、JNI 和专用 Rust 目标目录在 `android/app/build/isolatedResizeClockCandidate` 下。脚本拒绝覆盖已有基线 APK。候选诊断 APK SHA-256 为 `882f64ff2a9644fb291d842fafef1fb112285f03884983bc1fc41b8c542654b0`。该 APK 只供回环诊断，本机签名开发预览仍为 q36。
+
+[候选 16 次详细记录](../../android/tests/results/avd-resize-clock-e9856a5.json)和[两批逐项对照](../../android/tests/results/avd-resize-clock-comparison.json)均由原始报告复算。复用同一离线 HuNativeQA、相同启动参数、1080p 和 720p 单带视频、静音帧、相同三代流程和主机时序。每版单独启动模拟器后按 ABBA、BAAB、ABBA、BAAB 各执行一组。顺序中的 A、B 只区分应答前检查方式，两版分时运行，没有交替随机化核心版本。复核了媒体输入、合成端、JNI 时钟及采样算法的摘要，变更包名只涉及调试安装隔离。两个版本合计 32 次会话，每版 32 次切代，音视频各 32 个通道计数全部吻合。
+
+| 时序 | 核心 | 满足原有观测项 / 总场次 | 失败场次 | 按执行顺序的拒绝包数 | 旧视频成功发送 / 有效 / 拒绝 | 有效量中的应答前排队视频 |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| A 应答前检查 | c811c89 | 8 / 8 | 0 | 0、0、0、0、0、0、0、0 | 1085 / 1085 / 0 | 5 |
+| A 应答前检查 | e9856a5 | 4 / 8 | 4 | 0、2、0、0、0、1、2、1 | 1021 / 1015 / 6 | 7 |
+| B 历史截止 | c811c89 | 2 / 8 | 6 | 1、0、1、3、0、2、1、1 | 1084 / 1075 / 9 | 0 |
+| B 历史截止 | e9856a5 | 7 / 8 | 1 | 1、0、0、0、0、0、0、0 | 1051 / 1050 / 1 | 0 |
+
+表内每行旧音频均为 8 条成功发送、8 条有效、0 条拒绝，另有 8 次切代没有旧音频反馈。每版 32 次切代均有旧视频反馈。候选版从读取至分发、媒体线程处理、实际生效的中位数在 A 为 244.6、428.6、625.2 µs，在 B 为 134.25、307.85、490.55 µs。各分位数仅描述当批记录。
+
+| 候选组和组内序号 | 时序 | 切代 | 发送 / 有效 / 拒绝 | 末次发送返回领先读完应答，µs | 主机完成应答至处理旧反馈，µs |
+| --- | --- | --- | ---: | ---: | ---: |
+| 1 组第 2 次 | B | 1→2 | 92 / 91 / 1 | 13230.7 | 297 |
+| 1 组第 4 次 | A | 2→3 | 41 / 39 / 2 | 763.7 | 10422–10452 |
+| 3 组第 4 次 | A | 1→2 | 88 / 87 / 1 | 1149.2 | 10498 |
+| 4 组第 2 次 | A | 2→3 | 42 / 40 / 2 | 5037.4 | 10575–10590 |
+| 4 组第 3 次 | A | 1→2 | 88 / 87 / 1 | 360.0 | 10738 |
+
+基线 31 次视频切代的末次发送返回早于读完应答，另一次的最后一包在读后才开始。这说明该批至少有 1 包在读后开始发送。该次共有 3 包遭拒，不能再为另两包指定区间。在其余切代中，6 条被拒的发包都能确认在读取前结束。候选版 32 次视频切代的末次发送返回全部早于读完应答，未观察到读后开始或跨越读取边界的旧反馈。候选的 7 条拒绝全部属于读取前完成发送的流。每行给出的末包领先时间是该次其他旧包领先时间的下界。不能据此得出任何一包相对主机写应答的时刻，也不能从两批小样本推断统计改善。原有拒绝均保留，严格重配验收仍未通过。
+
+#### 复查候选与对照
+
+已保留原件时无需构建，直接运行测试。新建候选时使用 `python -B android/tests/clock_build.py --slot candidate`，会重写该槽位的诊断 APK，原基线槽位不变。默认基线测试可继续使用前一节命令。以下示例要求专用离线模拟器已启动，且所有输出路径未被使用。
+
+```powershell
+$orders = 'ABBA', 'BAAB', 'ABBA', 'BAAB'
+$groups = 1..4 | ForEach-Object { "android/.qa/candidate-replay-$_" }
+for ($i = 0; $i -lt 4; $i++) {
+    python -B android/tests/feedback_trial.py --slot candidate --disposable-emulator emulator-5588 --order $orders[$i] --output $groups[$i]
+    if ($LASTEXITCODE) { throw 'Incomplete diagnostic. Preserve the original outputs.' }
+}
+python -B android/tests/clock_archive.py --slot candidate --output android/.qa/candidate.json @groups
+python -B android/tests/clock_compare.py --output android/.qa/clock-delta.json android/tests/results/avd-resize-clock-c811c89.json android/.qa/candidate.json
+```
+
+仓库中的两份原始归档可直接传给 `clock_compare.py` 离线复算。Python 353 项回归通过，含两版计数、顺序、时钟边界、错误与混用输入的拒绝测试。四组各自完成安装清理，模拟器已关闭，无遗留映射。两个版本的原始日志、签名诊断包、两套 JNI 及 q35、q36 原件均保留。已清掉候选专用 Rust 临时构建文件 278.1 MiB。

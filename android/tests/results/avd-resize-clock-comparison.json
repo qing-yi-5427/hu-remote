@@ -1,0 +1,208 @@
+{
+  "diagnostic": "guest-clock",
+  "emulator": true,
+  "synthetic": true,
+  "eligible": false,
+  "order": [
+    "ABBA",
+    "BAAB",
+    "ABBA",
+    "BAAB"
+  ],
+  "baselineSha256": "a92fe6ae9a4a03860717bcde4453789d040dabf0543b44dd2cd48d0c31a89668",
+  "candidateSha256": "071c869f58d34631dbe484ab2823cc2a8258f3c8a1e4237c802152fc8668cedd",
+  "baseline": {
+    "A": {
+      "attempts": 8,
+      "matched": 8,
+      "transitions": 16,
+      "observedChecksPassed": 8,
+      "byRun": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "rejected": 0,
+      "queuedAudio": 0,
+      "queuedVideo": 5,
+      "audio": {
+        "sent": 8,
+        "valid": 8,
+        "rejectedPrior": 0,
+        "noSend": 8,
+        "beforeRead": 8,
+        "touchesRead": 0,
+        "afterRead": 0,
+        "rejectedBoundedBeforeRead": 0,
+        "rejectedWithLaterLastSend": 0
+      },
+      "video": {
+        "sent": 1085,
+        "valid": 1085,
+        "rejectedPrior": 0,
+        "noSend": 0,
+        "beforeRead": 16,
+        "touchesRead": 0,
+        "afterRead": 0,
+        "rejectedBoundedBeforeRead": 0,
+        "rejectedWithLaterLastSend": 0
+      },
+      "medianAfterReadNs": {
+        "dispatchNs": 169500.0,
+        "workerNs": 438750.0,
+        "activatedNs": 645050.0
+      }
+    },
+    "B": {
+      "attempts": 8,
+      "matched": 8,
+      "transitions": 16,
+      "observedChecksPassed": 2,
+      "byRun": [
+        1,
+        0,
+        1,
+        3,
+        0,
+        2,
+        1,
+        1
+      ],
+      "rejected": 9,
+      "queuedAudio": 0,
+      "queuedVideo": 0,
+      "audio": {
+        "sent": 8,
+        "valid": 8,
+        "rejectedPrior": 0,
+        "noSend": 8,
+        "beforeRead": 8,
+        "touchesRead": 0,
+        "afterRead": 0,
+        "rejectedBoundedBeforeRead": 0,
+        "rejectedWithLaterLastSend": 0
+      },
+      "video": {
+        "sent": 1084,
+        "valid": 1075,
+        "rejectedPrior": 9,
+        "noSend": 0,
+        "beforeRead": 15,
+        "touchesRead": 0,
+        "afterRead": 1,
+        "rejectedBoundedBeforeRead": 6,
+        "rejectedWithLaterLastSend": 3,
+        "minRejectedLeadNs": 3920200,
+        "maxRejectedLeadNs": 11630000
+      },
+      "medianAfterReadNs": {
+        "dispatchNs": 250850.0,
+        "workerNs": 602850.0,
+        "activatedNs": 729950.0
+      }
+    }
+  },
+  "candidate": {
+    "A": {
+      "attempts": 8,
+      "matched": 8,
+      "transitions": 16,
+      "observedChecksPassed": 4,
+      "byRun": [
+        0,
+        2,
+        0,
+        0,
+        0,
+        1,
+        2,
+        1
+      ],
+      "rejected": 6,
+      "queuedAudio": 0,
+      "queuedVideo": 7,
+      "audio": {
+        "sent": 8,
+        "valid": 8,
+        "rejectedPrior": 0,
+        "noSend": 8,
+        "beforeRead": 8,
+        "touchesRead": 0,
+        "afterRead": 0,
+        "rejectedBoundedBeforeRead": 0,
+        "rejectedWithLaterLastSend": 0
+      },
+      "video": {
+        "sent": 1021,
+        "valid": 1015,
+        "rejectedPrior": 6,
+        "noSend": 0,
+        "beforeRead": 16,
+        "touchesRead": 0,
+        "afterRead": 0,
+        "rejectedBoundedBeforeRead": 6,
+        "rejectedWithLaterLastSend": 0,
+        "minRejectedLeadNs": 360000,
+        "maxRejectedLeadNs": 5037400
+      },
+      "medianAfterReadNs": {
+        "dispatchNs": 244600.0,
+        "workerNs": 428600.0,
+        "activatedNs": 625200.0
+      }
+    },
+    "B": {
+      "attempts": 8,
+      "matched": 8,
+      "transitions": 16,
+      "observedChecksPassed": 7,
+      "byRun": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "rejected": 1,
+      "queuedAudio": 0,
+      "queuedVideo": 0,
+      "audio": {
+        "sent": 8,
+        "valid": 8,
+        "rejectedPrior": 0,
+        "noSend": 8,
+        "beforeRead": 8,
+        "touchesRead": 0,
+        "afterRead": 0,
+        "rejectedBoundedBeforeRead": 0,
+        "rejectedWithLaterLastSend": 0
+      },
+      "video": {
+        "sent": 1051,
+        "valid": 1050,
+        "rejectedPrior": 1,
+        "noSend": 0,
+        "beforeRead": 16,
+        "touchesRead": 0,
+        "afterRead": 0,
+        "rejectedBoundedBeforeRead": 1,
+        "rejectedWithLaterLastSend": 0,
+        "minRejectedLeadNs": 13230700,
+        "maxRejectedLeadNs": 13230700
+      },
+      "medianAfterReadNs": {
+        "dispatchNs": 134250.0,
+        "workerNs": 307850.0,
+        "activatedNs": 490550.0
+      }
+    }
+  }
+}

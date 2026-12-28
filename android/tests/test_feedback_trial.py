@@ -144,3 +144,67 @@ class ClockTests(TestCase):
                 tablet.Tablet("emulator-5588", native=True, resize_clock="candidate")
             with self.assertRaises(ValueError):
                 tablet.Tablet("emulator-5588", native=False, resize_clock="candidate")
+
+    def test_comparison_separates_early_packets_from_unattributed_groups(self):
+        if __package__:
+            from . import clock_compare as compare
+        else:
+            import clock_compare as compare
+        epoch = analyze(sample())["epochs"][1]
+        result = compare.channel([epoch], "video")
+        self.assertEqual(result["beforeRead"], 1)
+        self.assertEqual(result["rejectedBoundedBeforeRead"], 1)
+        self.assertEqual(result["minRejectedLeadNs"], 1)
+        epoch["video"].update(lastBeginNs=21, lastEndNs=22, sent=6, rejectedPrior=3)
+        result = compare.channel([epoch], "video")
+        self.assertEqual(result["afterRead"], 1)
+        self.assertEqual(result["rejectedWithLaterLastSend"], 3)
+        self.assertEqual(result["rejectedBoundedBeforeRead"], 0)
+        epoch["video"].update(lastBeginNs=20)
+        result = compare.channel([epoch], "video")
+        self.assertEqual(result["touchesRead"], 1)
+        self.assertEqual(result["beforeRead"], 0)
+        epoch["video"]["sent"] = 8
+        with self.assertRaises(ValueError):
+            compare.channel([epoch], "video")
+
+    def test_comparison_rejects_different_media_and_wrong_direction(self):
+        if __package__:
+            from . import clock_compare as compare
+        else:
+            import clock_compare as compare
+        original = {k: "a" * 64 for k in compare.CONSTANT}
+        original["libhurelay.so"] = "b" * 64
+        candidate = dict(original)
+        candidate["libhurelay.so"] = "c" * 64
+        candidate["media-full.bin"] = "d" * 64
+        with self.assertRaises(ValueError):
+            compare.compare(json.dumps(dict(protected={}, inputs=original)),
+                            json.dumps(dict(protected={}, inputs=candidate)))
+        with self.assertRaises(ValueError):
+            list(compare.rows({"slot": "candidate"}, "baseline"))
+
+    def test_recorded_comparison_preserves_both_verdicts_and_channel_bounds(self):
+        from pathlib import Path
+        if __package__:
+            from . import clock_compare as compare
+        else:
+            import clock_compare as compare
+        evidence = Path(__file__).parent / "results"
+        first = (evidence / "avd-resize-clock-c811c89.json").read_bytes()
+        second = (evidence / "avd-resize-clock-e9856a5.json").read_bytes()
+        summary = compare.compare(first, second)
+        self.assertEqual(json.dumps(summary, indent=2) + "\n",
+                         (evidence / "avd-resize-clock-comparison.json").read_text(encoding="utf-8"))
+        self.assertFalse(summary["eligible"])
+        for version in ("baseline", "candidate"):
+            for mode in ("A", "B"):
+                result = summary[version][mode]
+                self.assertEqual((result["attempts"], result["matched"], result["transitions"]), (8, 8, 16))
+                self.assertEqual(sum(result["byRun"]), result["rejected"])
+                video = result["video"]
+                self.assertEqual(video["sent"], video["valid"] + video["rejectedPrior"])
+        self.assertEqual(summary["baseline"]["B"]["video"]["rejectedWithLaterLastSend"], 3)
+        self.assertEqual(summary["baseline"]["B"]["video"]["afterRead"], 1)
+        self.assertEqual(summary["candidate"]["A"]["video"]["rejectedBoundedBeforeRead"], 6)
+        self.assertEqual(summary["candidate"]["B"]["video"]["rejectedBoundedBeforeRead"], 1)
