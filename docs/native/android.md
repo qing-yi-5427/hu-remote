@@ -711,3 +711,46 @@ python -B android/tests/native_guest.py --disposable-emulator emulator-5588 --re
 * `trackRate`、`trackMode`、`trackCapacityFrames`、`trackBufferFrames` 与 `trackThresholdFrames` 记录播放期间由系统返回的值。模式 0、1、2 分别对应普通、低延迟和省电。配对要求实际采样率、模式、容量和缓冲相同，每轮门限与当轮请求相同，有效读数递增且配置不变。
 * `headDelta` 按 48 kHz 把同一次采样的 AudioTimestamp 投影到播放头位置，再减去读取播放头的本地时刻。正值表示系统时间戳估计该位置比播放头晚呈现。两侧帧号按 32 位展开，过期、逆序与未提交的位置单独统计，重复报告不增加覆盖。只对最近 600 个有效样本计算带符号分位数。该估算不参与独立的 PCM 区间、音画配对或播放控制，不能证明扬声器延迟。
 * `audio_compare.py` 对新采集强制校验回读值和时间进度。离线 46 项相关 Python 测试通过，重算 q33、q34 的 24 个旧窗口，与原 CSV 逐字节一致。设备回读与 Kotlin 测试留到新包验证。
+
+## 阶段二十，虚拟屏重配和高刷新率
+
+### 继续输入并跟随已接受的窗口尺寸
+
+对照 v0.3.5 的 `ard-patch.js` 的 `sendKey`、`_sendMouse`、`_ardHpResize`、`_ardHpOnResizeDone` 及 `ard.html` 的 `ardFollowResize`。原生实现有两处需要修正。
+
+* HP 虚拟屏已获准显示后，调整分辨率仍允许键盘输入。原生端原先一并关闭输入法。现在仅在等待新坐标系时抑制指针、滚动和缩放，删除粘贴队列里的过期坐标操作，保留已授权的文字与快捷键顺序。跨越窗口变化的点击必须先释放才能再次生效。失焦、断线、切换只读、失去虚拟屏授权仍会清理输入。
+* 原生端原先把进入发送队列当成尺寸已获接受。现在有未完成的窗口变化时，按原有的 250 ms 间隔复核共享核心的请求，以实际发送模式比较 24 点阈值。在拖动、重协商及 Mac 第一次仍返回旧画面时重查。只有发送端接受了匹配的自适应请求，才更新级别及冷却时间。固定尺寸、画中画和后台继续保持原有规则。输入法关闭后重新检查此前延后的变化。
+
+`resize_fixture.py` 复用同一个加密协议和 HP 媒体发送端。Android 端记录首次请求、保持左键约 700 ms、改变布局到 1280×720、释放后才允许请求。第一轮扣住答案并检查 F8 的按下和释放，随后返回原来的 1920×1080，第二轮才发送新显示器信息和 1280×720 视频。恢复后中心点击必须落在 (640, 360)。布局再增宽 22 点不得触发额外请求。结尾检查 UDP 端口、解码器及媒体线程释放。数据是合成的，无法据此判断真实 Mac 的处理时间。
+
+```powershell
+python -B android/tests/media-fixtures.py --resize
+python -B -m unittest android.tests.test_resize_fixture
+python -B android/tests/native_resize.py --disposable-emulator emulator-5588 --report android/.qa/resize.json
+```
+
+构建 `-IncludeTests` 时重新生成辅助流。1280×720 仅供此项回环使用，既有 1080p、4K 的完整媒体介绍消息与提取前按字节相同。离线验证 5 项通过。新增的 Kotlin、Rust 与模拟器路径待下一轮独立设备窗口复核。
+
+### 区分发送、应用调度和实际呈现
+
+`hp_compare.py` 的 `--source-hz` 选择 60、90、120、144 Hz。`--refresh` 单独指定面板实际刷新率。原始 60 Hz 默认值、画面内容和 90 kHz 时间基保持不变，复用同一组编码单元并改变发送间隔和 RTP 时间戳。提高发送频率会同时提高传输带宽和接收负荷。实测面板低于请求的来源帧率时拒绝对照。
+
+| 来源 Hz | 每个窗口应用提交下限 Hz | 每个窗口 SurfaceFlinger 呈现下限 Hz | 发送端相邻完整帧间隔上限，毫秒 |
+| --- | --- | --- | --- |
+| 60 | 58 | 55 | <25 |
+| 90 | 88 | 85 | <16.667 |
+| 120 | 118 | 115 | <12.5 |
+| 144 | 142 | 139 | <10.417 |
+
+间隔按准确的 1.5 个来源帧周期比较，表格显示到三位小数。所有窗口均要求超过 50 ms 的长帧为零，继续检查传输连续性、音频、资源观测完整性和主机负载。调试版记录 Surface 请求、实际显示模式和分配给应用的刷新率。SurfaceFlinger 仍单独验证，不能把应用请求等同于显示器呈现。
+
+默认 A 为 v0.3.5，B 为原生版。另有 `--native-panel-trial` 专门使用同一个原生调试包，A 请求原有的 60 Hz，B 在 Android 15 的 View 层及单带 SurfaceView 请求当前高刷新率。仅调整请求，不改媒体接收、解码或节奏控制。导出器核对试验类型、APK 摘要和每个窗口的参数回读，防止将单包实验当成跨版本结果。
+
+```powershell
+python -B android/tests/hp_compare.py --disposable-emulator emulator-5588 --refresh 120 --source-hz 90 --pairs 2 --output android/.qa/rate-90.json
+python -B android/tests/hp_compare.py --disposable-emulator emulator-5588 --refresh 120 --source-hz 120 --pairs 2 --output android/.qa/rate-120.json
+python -B android/tests/hp_compare.py --disposable-emulator emulator-5588 --refresh 120 --source-hz 120 --native-panel-trial --pairs 2 --output android/.qa/panel-120.json
+python -B android/tests/hp_summary.py --output android/.qa/rate-summary.csv android/.qa/rate-90.json android/.qa/rate-120.json android/.qa/panel-120.json
+```
+
+已使用新导出器重新读取 q30、q33 视频及 q33、q34 音频的共 64 个历史窗口。四份 CSV 各自逐字节一致。尚无新高帧率实机结果，默认策略不变。
