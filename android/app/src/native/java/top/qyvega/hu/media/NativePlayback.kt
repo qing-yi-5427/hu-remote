@@ -11,7 +11,6 @@ import top.qyvega.hu.SessionNative
 import top.qyvega.hu.input.DesktopBounds
 import java.io.Closeable
 import java.nio.ByteBuffer
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
@@ -68,7 +67,7 @@ internal class NativePlayback(
         override val outputTiming = if (BuildConfig.DEBUG && stripes == 1 && audioOutput == null) {
             OutputTiming(testPanelVote) { kind, token, ns -> reply(kind, token, (ns ushr 32).toInt(), ns.toInt()) }
         } else null
-        private val placement = AtomicBoolean()
+        val placement = LayerAuthority()
         private val received = AtomicInteger()
         private val ready = AtomicInteger()
         private val sent = AtomicInteger()
@@ -310,7 +309,7 @@ internal class NativePlayback(
                     audio?.submit(first,second,third) ?: fetch(first,null)
                 }
                 4 -> {
-                    if (!placement.getAndSet(true)) main {
+                    if (placement.submit(first)) main {
                         hidden = false
                         place()
                     }
@@ -329,19 +328,13 @@ internal class NativePlayback(
                     audio?.mute(muted)
                     onShown(first,second,third != 0)
                 }
-                9 -> {
-                    // A new placement can already be queued when the UI
-                    // processes this hold. Reset the latch here, in order
-                    // with the presenter's next commit, never in hide().
-                    placement.set(false)
-                    ui.post { if (!closed && active === this) hide() }
-                }
                 10 -> main { hold() }
             }
         }
 
         fun place() {
-            if (hidden || disposed || !placement.get()) return
+            val commit = placement.commit
+            if (hidden || disposed || commit == 0) return
             val vw = parent.width
             val vh = parent.height
             if (vw <= 0 || vh <= 0) return
@@ -352,7 +345,7 @@ internal class NativePlayback(
             val x = r?.left ?: (vw - w) / 2f
             val y = r?.top ?: (vh - h) / 2f
             lastSerial = ++serial
-            reply(14,lastSerial)
+            reply(14,lastSerial,commit)
             layer?.place(lastSerial,intArrayOf(x.roundToInt(), y.roundToInt(),
                 maxOf(1,(x+w).roundToInt()-x.roundToInt()), maxOf(1,(y+h).roundToInt()-y.roundToInt()),
                 0,0,vw,vh))
@@ -360,7 +353,7 @@ internal class NativePlayback(
 
         fun syncAudio() { audio?.mute(muted || !viewVisible || hidden) }
 
-        private fun hide() {
+        fun hide() {
             hidden = true
             previous?.close()
             previous = null
@@ -388,6 +381,42 @@ internal class NativePlayback(
 
     fun command(generation: Long, kind: Int, first: Int, second: Int, third: Int, words: IntArray?) {
         if (closed) return
+        if (kind == 9) {
+            // Session-level Hold can precede the UI creation of this
+            // generation, or even the first packet requiring a decoder.
+            // Reset here in presenter order, never after a later submit.
+            val keep = if (first == 4) (second.toLong() shl 32) or (third.toLong() and 0xffffffffL) else null
+            active?.takeIf { it.id <= generation }?.let {
+                it.placement.withdraw()
+                // Stop queued decoder output before waiting for the UI.
+                // The surface itself can stay only if already visible.
+                if (keep != null) it.layer?.hold()
+            }
+            ui.post {
+                if (closed) return@post
+                val current = active
+                val target = LayerAuthority.target(
+                    generation, current?.id, previous?.id, keep,
+                    current?.keepImage == true, previous?.keepImage == true,
+                )
+                when (target) {
+                    LayerAuthority.Target.FREEZE_CURRENT -> {
+                        checkNotNull(current).hold()
+                        previous?.close()
+                        previous = null
+                    }
+                    LayerAuthority.Target.RESTORE_RETAINED -> current?.close()
+                    LayerAuthority.Target.CURRENT_AND_RETAINED -> checkNotNull(current).hide()
+                    LayerAuthority.Target.RETAINED -> {
+                        previous?.close()
+                        previous = null
+                        if (current?.keepImage != true) onHidden()
+                    }
+                    LayerAuthority.Target.NONE -> Unit
+                }
+            }
+            return
+        }
         if (kind == 1) {
             val meta = checkNotNull(words)
             ui.post {

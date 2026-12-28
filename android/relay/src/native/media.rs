@@ -9,6 +9,7 @@ mod clock;
 mod hevc;
 #[cfg(target_os = "android")]
 mod library;
+mod presentation;
 pub(super) mod quality;
 #[cfg(any(target_os = "android", test))]
 mod texture_slots;
@@ -104,12 +105,10 @@ impl Packets {
 }
 
 enum Work {
-    Configure(StreamConfig),
+    Wake,
+    Tick,
     Event(MediaEvent, usize),
     Feedback(u64, jint, [jint; 3]),
-    Hold,
-    Retry,
-    Input,
     Stop,
 }
 
@@ -131,6 +130,7 @@ pub(super) struct Sink {
     overflow: AtomicU64,
     stalls: AtomicU64,
     stopped: AtomicBool,
+    authority: presentation::Mailbox,
     input: AtomicBool,
     packets: Mutex<Packets>,
     quality: Mutex<quality::Adaptive>,
@@ -173,15 +173,25 @@ impl Sink {
         self.post(generation, Work::Event(event, bytes));
     }
 
+    fn wake(&self) {
+        // A full channel also guarantees a wakeup. Control state remains
+        // available separately until the presenter actually reads it.
+        let _ = self.send.try_send(Work::Wake);
+    }
+
     pub(super) fn configure(&self, config: StreamConfig) {
-        self.post(config.generation, Work::Configure(config))
+        self.authority
+            .publish(presentation::Notice::Activate(config), || self.wake())
     }
 
     pub(super) fn hold(&self) {
-        self.post(0, Work::Hold)
+        self.authority
+            .publish(presentation::Notice::Hold, || self.wake())
     }
+
     pub(super) fn retry(&self, generation: u64) {
-        self.post(generation, Work::Retry)
+        self.authority
+            .publish(presentation::Notice::Ready(generation), || self.wake())
     }
 
     pub(super) fn resize_started(&self, control: &SessionControl) -> u8 {
@@ -194,7 +204,7 @@ impl Sink {
 
     pub(super) fn note_input(&self) {
         if !self.input.swap(true, Ordering::AcqRel) {
-            self.post(0, Work::Input)
+            self.wake()
         }
     }
 
@@ -242,6 +252,7 @@ impl Setup {
                 overflow: AtomicU64::new(0),
                 stalls: AtomicU64::new(0),
                 stopped: AtomicBool::new(false),
+                authority: presentation::Mailbox::default(),
                 input: AtomicBool::new(false),
                 packets: Mutex::default(),
                 quality: Mutex::default(),
@@ -277,6 +288,7 @@ impl Setup {
                         output: Output {
                             env: &mut env,
                             listener: &self.listener,
+                            layers: presentation::Layers::default(),
                         },
                         stream: None,
                     };
@@ -298,9 +310,25 @@ impl Setup {
 struct Output<'a, 'b> {
     env: &'a mut JNIEnv<'b>,
     listener: &'a GlobalRef,
+    layers: presentation::Layers,
 }
 
 impl Output<'_, '_> {
+    fn withdraw(&mut self, through: u64, control: &SessionControl) -> Result<bool, ()> {
+        let retained = self.layers.withdraw(through, |id| {
+            // A different, still-live decoder may be awaiting a same-generation
+            // reveal. Do not retire it based on its predecessor's authority.
+            (id == through
+                || control
+                    .video_config()
+                    .is_none_or(|c| c.generation != through))
+                && control.video_frozen(id)
+        });
+        let args = retained.map_or([3, 0, 0], |id| [4, (id >> 32) as jint, id as jint]);
+        self.call(through, 9, args, &[])?;
+        Ok(retained.is_some())
+    }
+
     fn call(
         &mut self,
         generation: u64,
@@ -422,7 +450,7 @@ struct Stream {
     placement: Option<jint>,
     ready: bool,
     visible: bool,
-    blocked: bool,
+    gate: presentation::Gate,
     failed: bool,
     startup: VecDeque<(jint, [jint; 3])>,
     samples: Samples,
@@ -447,7 +475,7 @@ impl Stream {
             placement: None,
             ready: false,
             visible: false,
-            blocked: false,
+            gate: presentation::Gate::default(),
             failed: false,
             startup: VecDeque::new(),
             samples: Samples::default(),
@@ -495,7 +523,7 @@ impl Stream {
                 );
                 if self.direct && self.config.answer.video.stripes == 1 {
                     let stable = self.visible
-                        && !self.blocked
+                        && !self.gate.blocked()
                         && !self.queue.catching_up()
                         && self.queue.stats.commits > 0
                         && self.commits.len() < 3
@@ -636,26 +664,28 @@ impl Stream {
                     interval_us(commit.first_at, now),
                 );
                 if self.visible && !control.presented(generation) {
-                    self.visible = false;
-                    output.call(generation, 9, [1, 0, 0], &[])?;
+                    self.withdraw(output, control, false)?;
                 }
             }
             4 => {
+                if width != 0 && !self.gate.confirm(token) {
+                    return Ok(());
+                }
                 self.placement = (width != 0).then_some(token);
                 if width == 0 {
                     self.visible = false;
                 } else if control.presented(generation) {
                     self.visible = true;
+                    output.layers.shown(generation);
                     let (w, h) = control.display_size();
                     let draw = !control.cursor_capture().hide_local(true, false);
                     output.call(generation, 8, [w.into(), h.into(), draw.into()], &[])?;
                 } else {
-                    self.visible = false;
-                    output.call(generation, 9, [2, 0, 0], &[])?;
+                    self.withdraw(output, control, false)?;
                 }
             }
             5 => return Err(()),
-            14 => self.placement = None,
+            14 if self.gate.place(token, width, self.serial) => self.placement = None,
             15 if self.direct && self.config.answer.video.stripes == 1 => {
                 self.trace.get_or_insert_with(Box::default);
             }
@@ -675,12 +705,31 @@ impl Stream {
         Ok(())
     }
 
+    fn withdraw(
+        &mut self,
+        output: &mut Output,
+        control: &SessionControl,
+        explicit: bool,
+    ) -> Result<(), ()> {
+        self.visible = false;
+        self.placement = None;
+        self.gate.withdraw(self.serial);
+        if output.withdraw(self.config.generation, control)? {
+            self.gate.freeze();
+        } else if !explicit {
+            // A rejected placement is not a grant. before_present must
+            // still recheck ownership before any later presentation.
+            self.gate.activate(false);
+        }
+        Ok(())
+    }
+
     fn drain(&mut self, output: &mut Output, control: &SessionControl) -> Result<(), ()> {
-        if !self.ready || self.failed {
+        if !self.ready || self.failed || self.gate.frozen() {
             return Ok(());
         }
         let generation = self.config.generation;
-        if !self.blocked && !self.arrivals.is_empty() {
+        if !self.gate.blocked() && !self.arrivals.is_empty() {
             if control.before_present(generation) {
                 while self.commits.len() < 3
                     && let Some(frame) = self.queue.poll(Instant::now())
@@ -703,7 +752,7 @@ impl Stream {
                     output.call(generation, 4, [self.serial, 0, 0], &words)?;
                 }
             } else {
-                self.blocked = true;
+                self.gate.wait_for_metadata();
             }
         }
         let mut release = self.discarded.borrow_mut();
@@ -834,9 +883,51 @@ impl Presenter<'_, '_> {
         Ok(())
     }
 
+    fn apply_notices(&mut self) -> Result<(), ()> {
+        if let Some(notices) = self.sink.authority.take() {
+            if let Some(through) = notices.hide_through {
+                if let Some(s) = self
+                    .stream
+                    .as_mut()
+                    .filter(|s| s.config.generation == through)
+                {
+                    s.withdraw(&mut self.output, self.control, true)?;
+                } else {
+                    // Decoder setup may precede the pump's activation notice.
+                    // Withdraw any old Android layer even when that stream no
+                    // longer exists in the presenter.
+                    self.output.withdraw(through, self.control)?;
+                }
+            }
+            if let Some(config) = notices.config {
+                self.configure(config)?;
+                if let Some(s) = self
+                    .stream
+                    .as_mut()
+                    .filter(|s| s.config.generation == config.generation)
+                {
+                    s.gate.activate(notices.held);
+                }
+            }
+        }
+        if self.sink.input.load(Ordering::Acquire)
+            && self.sink.input.swap(false, Ordering::AcqRel)
+            && let Some(s) = &self.stream
+        {
+            s.queue.note_input(Instant::now());
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, work: Work) -> Result<(), ()> {
+        self.apply_notices()?;
         match work {
-            Work::Configure(config) => self.configure(config)?,
+            Work::Wake => {}
+            Work::Tick => {
+                if let Some(s) = self.stream.as_mut() {
+                    s.gate.tick();
+                }
+            }
             Work::Event(event, _) => {
                 let generation = match &event {
                     MediaEvent::Video(v) => v.generation,
@@ -856,7 +947,7 @@ impl Presenter<'_, '_> {
                 if let Some(s) = self
                     .stream
                     .as_mut()
-                    .filter(|s| !s.failed && s.config.generation == generation)
+                    .filter(|s| !s.failed && !s.gate.frozen() && s.config.generation == generation)
                 {
                     s.event(&mut self.output, self.sink, event)?;
                 }
@@ -865,27 +956,9 @@ impl Presenter<'_, '_> {
                 if let Some(s) = self
                     .stream
                     .as_mut()
-                    .filter(|s| !s.failed && s.config.generation == generation)
+                    .filter(|s| !s.failed && !s.gate.frozen() && s.config.generation == generation)
                 {
                     s.feedback(&mut self.output, self.control, kind, args)?;
-                }
-            }
-            Work::Input => {
-                self.sink.input.store(false, Ordering::Release);
-                if let Some(s) = &self.stream {
-                    s.queue.note_input(Instant::now());
-                }
-            }
-            Work::Hold => {
-                if let Some(s) = self.stream.as_mut() {
-                    s.visible = false;
-                    s.blocked = true;
-                    self.output.call(s.config.generation, 9, [3, 0, 0], &[])?;
-                }
-            }
-            Work::Retry => {
-                if let Some(s) = self.stream.as_mut() {
-                    s.blocked = false;
                 }
             }
             Work::Stop => return Ok(()),
@@ -902,7 +975,7 @@ impl Presenter<'_, '_> {
             let timeout = self
                 .stream
                 .as_ref()
-                .filter(|s| s.ready && !s.failed && !s.blocked && s.commits.len() < 3)
+                .filter(|s| s.ready && !s.failed && !s.gate.blocked() && s.commits.len() < 3)
                 .and_then(|s| s.queue.deadline(now))
                 .map_or(Duration::from_secs(2), |t| t.saturating_duration_since(now));
             let work = match rx.recv_timeout(timeout) {
@@ -911,11 +984,25 @@ impl Presenter<'_, '_> {
                     self.sink.queued.fetch_sub(work.bytes(), Ordering::AcqRel);
                     work
                 }
-                Err(RecvTimeoutError::Timeout) => Work::Retry,
+                Err(RecvTimeoutError::Timeout) => Work::Tick,
             };
             let result = self.handle(work);
-            let overflow = self.sink.overflow.swap(0, Ordering::AcqRel);
-            if result.is_ok() && overflow == 0 {
+            // A dropped packet may belong to a future generation whose
+            // activation has not reached this thread yet. Keep that marker.
+            let overflow = self.sink.overflow.load(Ordering::Acquire);
+            if overflow != 0
+                && self
+                    .stream
+                    .as_ref()
+                    .is_some_and(|s| s.config.generation >= overflow)
+            {
+                let _ = self.sink.overflow.compare_exchange(
+                    overflow,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            } else if result.is_ok() {
                 continue;
             }
             if self.output.env.exception_check().unwrap_or(true) {
@@ -927,7 +1014,7 @@ impl Presenter<'_, '_> {
             }
             if let Some(s) = self.stream.as_mut() {
                 let generation = s.config.generation;
-                if s.failed || result.is_ok() && overflow != generation {
+                if s.failed || s.gate.frozen() || result.is_ok() && overflow != generation {
                     continue;
                 }
                 s.failed = true;
