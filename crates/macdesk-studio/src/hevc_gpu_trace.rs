@@ -338,3 +338,5 @@ impl Drop for ColdTrace {
         self.finish();
     }
 }
+
+include!("present_trace.rs");

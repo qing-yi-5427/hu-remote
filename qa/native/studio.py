@@ -1,11 +1,12 @@
 """Exercise the actual native Studio child on an isolated Windows desktop."""
+
 import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import tempfile
+from pathlib import Path
 
 from lan import ROOT, private_run, resolve, summarize
 
@@ -17,8 +18,14 @@ def main():
     parser.add_argument("--port", default=5900, type=int)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seconds", type=int, default=12)
-    parser.add_argument("--mode", choices=("form", "share", "virtual", "hevc", "h264", "auto"), default="form")
-    parser.add_argument("--density", default="4k", choices=("auto", "logical", "physical", "retina", "fixed-window", "4k"))
+    parser.add_argument(
+        "--mode", choices=("form", "share", "virtual", "hevc", "h264", "auto"), default="form"
+    )
+    parser.add_argument(
+        "--density",
+        default="4k",
+        choices=("auto", "logical", "physical", "retina", "fixed-window", "4k"),
+    )
     parser.add_argument("--language", default="zh-CN", choices=("zh-CN", "en"))
     parser.add_argument("--no-nvdec", action="store_true")
     parser.add_argument("--exe", type=Path, default=ROOT / "target/release/hu-remote.exe")
@@ -30,8 +37,18 @@ def main():
     exe = args.exe.resolve(strict=True)
     form = args.mode == "form"
     hp = args.mode in ("h264", "hevc", "auto")
-    argv = [str(exe), "--studio", "--login-report", "1", "--clipboard", "0",
-            "--port", str(args.port), "--density", args.density]
+    argv = [
+        str(exe),
+        "--studio",
+        "--login-report",
+        "1",
+        "--clipboard",
+        "0",
+        "--port",
+        str(args.port),
+        "--density",
+        args.density,
+    ]
     if args.no_nvdec:
         argv.extend(["--native-gpu", "0"])
     with tempfile.TemporaryDirectory(prefix="hu-window-") as temp:
@@ -46,19 +63,33 @@ def main():
             (Path(temp) / rel).parent.mkdir(parents=True)
             shutil.copyfile(Path(os.environ["LOCALAPPDATA"]) / rel, Path(temp) / rel)
             username, password = args.account.read_text(encoding="utf-8-sig").splitlines()[:2]
-            cred = json.dumps(dict(username=username, password=password)).encode()
-            argv += ["--host", args.host, "--session", "highperf" if hp else args.mode,
-                     "--view-only", "1",
-                     "--credentials-stdin", "1", "--autostart", "1"]
+            cred = json.dumps({"username": username, "password": password}).encode()
+            argv += [
+                "--host",
+                args.host,
+                "--session",
+                "highperf" if hp else args.mode,
+                "--view-only",
+                "1",
+                "--credentials-stdin",
+                "1",
+                "--autostart",
+                "1",
+            ]
             try:
                 argv.extend(["--discovery-ip", resolve(args.host)])
             except OSError:
                 pass  # Production .local resolver can still discover the ARD endpoint.
             if hp:
                 argv.extend(["--codec", args.mode])
-        env = dict(os.environ, LOCALAPPDATA=temp, PERCHDESK_LANGUAGE=args.language,
-                   HU_QA_NATIVE_OUTPUT=str(out), HU_QA_NATIVE_SECONDS=str(args.seconds),
-                   PERCHDESK_QA_HEVC_TIMINGS=str(out / "gpu.jsonl"))
+        env = dict(
+            os.environ,
+            LOCALAPPDATA=temp,
+            PERCHDESK_LANGUAGE=args.language,
+            HU_QA_NATIVE_OUTPUT=str(out),
+            HU_QA_NATIVE_SECONDS=str(args.seconds),
+            PERCHDESK_QA_HEVC_TIMINGS=str(out / "gpu.jsonl"),
+        )
         code, rows = private_run(argv, env, cred, args.seconds + 22, out / "process.log")
     resources = summarize([], rows)["resources"]
     data = json.loads((out / "window.json").read_text()) if (out / "window.json").exists() else {}
@@ -77,7 +108,7 @@ def main():
             errors.append("no frame or session closed unexpectedly")
         if hp:
             video = last.get("video", {})
-            if args.no_nvdec and str(video.get("backend","")).startswith("nvdec"):
+            if args.no_nvdec and str(video.get("backend", "")).startswith("nvdec"):
                 errors.append("disabled driver used")
             if not video.get("commits") or last.get("rfb"):
                 errors.append("no native HP commitment")
@@ -86,9 +117,18 @@ def main():
             if args.mode != "auto" and str(video.get("codec", "")).lower() != args.mode:
                 errors.append("unexpected codec")
             audio = last.get("audio", {})
-            if any(s.get("audio", {}).get(k) for s in samples for k in ("underflows","dropped","queue_drops","concealed","unavailable")):
+            if any(
+                s.get("audio", {}).get(k)
+                for s in samples
+                for k in ("underflows", "dropped", "queue_drops", "concealed", "unavailable")
+            ):
                 errors.append("audio continuity")
-            if not audio.get("decoded") or not audio.get("silent") or audio.get("errors") or audio.get("decode_errors"):
+            if (
+                not audio.get("decoded")
+                or not audio.get("silent")
+                or audio.get("errors")
+                or audio.get("decode_errors")
+            ):
                 errors.append("silent audio output failed")
         elif not last.get("rfb"):
             errors.append("no standard RFB frame")
@@ -96,9 +136,16 @@ def main():
         errors.append("could not inspect loaded modules")
     if any(r.get("web_runtime") for r in rows):
         errors.append("WebView runtime module present")
-    info = dict(mode=args.mode, seconds=args.seconds, density=args.density, result=code,
-                sha256=hashlib.sha256(exe.read_bytes()).hexdigest(), errors=errors,
-                first_ready_ms=data.get("first_ready_ms"), last=last)
+    info = {
+        "mode": args.mode,
+        "seconds": args.seconds,
+        "density": args.density,
+        "result": code,
+        "sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
+        "errors": errors,
+        "first_ready_ms": data.get("first_ready_ms"),
+        "last": last,
+    }
     print(json.dumps(info))
     for label, value in [("resources", rows), ("result", dict(info, resources=resources))]:
         (out / (label + ".json")).write_text(json.dumps(value, indent=2) + "\n", encoding="utf8")

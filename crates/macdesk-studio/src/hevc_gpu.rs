@@ -1532,6 +1532,8 @@ impl Presenter {
         .ok()
         .map_err(|_| "native video present")?;
         #[cfg(feature = "qa")]
+        perf.submitted(active.map(|entry| entry.map_or(0, |frame| frame.token)));
+        #[cfg(feature = "qa")]
         perf.dxgi_presentation(|| {
             let media = self.chain.cast::<IDXGISwapChainMedia>().ok()?;
             let mut stats = DXGI_FRAME_STATISTICS_MEDIA::default();

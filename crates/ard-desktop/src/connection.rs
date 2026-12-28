@@ -509,6 +509,19 @@ fn open(
         }
         (false, None) => ard_core::connect_with_quality_by_peer(options, cancel, display, quality),
     };
+    #[cfg(feature = "qa")]
+    if let Err(error) = &session
+        && std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some()
+    {
+        // Log only fixed protocol strings or the I/O category. Addresses,
+        // accounts, remote text and platform error details stay out of QA logs.
+        use ard_core::Error::*;
+        match error {
+            Protocol(text) | Input(text) | Authentication(text) => eprintln!("HU:CONNECT:{text}"),
+            Address(io) | Io(io) => eprintln!("HU:CONNECT:{:?}", io.kind()),
+            _ => eprintln!("HU:CONNECT:terminated"),
+        }
+    }
     session
         .map(|session| (session, tunnel))
         .map_err(|error| ConnectError {

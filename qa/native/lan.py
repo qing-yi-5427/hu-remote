@@ -4,16 +4,16 @@ Requires Python 3.11+ and pywin32. Pin the server in the normal client first.
 Provide a two-line UTF-8 credentials file outside the repository. No account
 data is passed on argv, copied to disk or included in the result.
 """
+
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
 import hashlib
+import itertools
 import json
 import math
 import msvcrt
 import os
-from pathlib import Path
 import shutil
 import socket
 import statistics
@@ -21,6 +21,8 @@ import subprocess
 import tempfile
 import time
 import uuid
+from contextlib import closing
+from pathlib import Path
 
 import pywintypes
 import win32event
@@ -36,8 +38,9 @@ def summary(samples):
     if not samples:
         return None
     ordered = sorted(samples)
-    result = {f"p{n}": round(ordered[math.ceil(len(ordered) * n / 100) - 1], 4)
-              for n in (50, 95, 99)}
+    result = {
+        f"p{n}": round(ordered[math.ceil(len(ordered) * n / 100) - 1], 4) for n in (50, 95, 99)
+    }
     return dict(n=len(samples), mean=round(statistics.mean(samples), 4), **result)
 
 
@@ -69,10 +72,12 @@ class Sampler:
         before, old = self.previous
         self.previous = now, cpu
         mem = process.GetProcessMemoryInfo(self.handle)
-        values = dict(elapsed_s=now - self.start,
-                      cpu_cores=(cpu - old) / max(0.000001, now - before),
-                      working_set_mib=mem["WorkingSetSize"] / MIB,
-                      private_mib=mem["PagefileUsage"] / MIB)
+        values = {
+            "elapsed_s": now - self.start,
+            "cpu_cores": (cpu - old) / max(0.000001, now - before),
+            "working_set_mib": mem["WorkingSetSize"] / MIB,
+            "private_mib": mem["PagefileUsage"] / MIB,
+        }
         try:
             pdh.CollectQueryData(self.q)
             for label, counter in self.gpu.items():
@@ -89,10 +94,17 @@ class Sampler:
         except pywintypes.error:
             pass  # A missing counter never counts as a zero measurement.
         try:
-            modules = [Path(process.GetModuleFileNameEx(self.handle, h)).name.lower()
-                       for h in process.EnumProcessModules(self.handle)]
-            values["web_runtime"] = int(any("webview" in name or name in
-                {"msedge.dll", "libcef.dll", "chakra.dll", "node.dll", "v8.dll"} for name in modules))
+            modules = [
+                Path(process.GetModuleFileNameEx(self.handle, h)).name.lower()
+                for h in process.EnumProcessModules(self.handle)
+            ]
+            values["web_runtime"] = int(
+                any(
+                    "webview" in name
+                    or name in {"msedge.dll", "libcef.dll", "chakra.dll", "node.dll", "v8.dll"}
+                    for name in modules
+                )
+            )
             values["nvdec"] = int("nvcuvid.dll" in modules)
             values["native_aac"] = int("hu-avcodec-aac.dll" in modules)
         except pywintypes.error:
@@ -119,8 +131,16 @@ def private_run(argv, env, credentials, timeout, logfile, sample=True):
                 os.set_inheritable(rd, True)
                 os.set_inheritable(log.fileno(), True)
                 ph, th, pid, _ = process.CreateProcess(
-                    str(argv[0]), subprocess.list2cmdline(argv), None, None, True,
-                    0x08000000, dict(env, HU_QA_PRIVATE_DESKTOP=name), str(ROOT), start)
+                    str(argv[0]),
+                    subprocess.list2cmdline(argv),
+                    None,
+                    None,
+                    True,
+                    0x08000000,
+                    dict(env, HU_QA_PRIVATE_DESKTOP=name),
+                    str(ROOT),
+                    start,
+                )
                 th.Close()
         finally:
             os.close(rd)
@@ -130,7 +150,10 @@ def private_run(argv, env, credentials, timeout, logfile, sample=True):
                 writer.close()
                 deadline = time.monotonic() + timeout
                 if not sample:
-                    if win32event.WaitForSingleObject(ph, int(timeout * 1000)) == win32event.WAIT_TIMEOUT:
+                    if (
+                        win32event.WaitForSingleObject(ph, int(timeout * 1000))
+                        == win32event.WAIT_TIMEOUT
+                    ):
                         raise TimeoutError("probe deadline exceeded")
                     return process.GetExitCodeProcess(ph), []
                 with closing(Sampler(ph, pid)) as sampler:
@@ -161,7 +184,7 @@ class closing_handle:
 
 def summarize(lines, samples):
     frames = [[int(v) for v in line.split()[1:]] for line in lines if line.startswith("frame ")]
-    spans = [(b[2] - a[2]) / 1000 for a, b in zip(frames, frames[1:]) if a[0] == b[0]]
+    spans = [(b[2] - a[2]) / 1000 for a, b in itertools.pairwise(frames) if a[0] == b[0]]
     resources = sorted({k for row in samples for k in row if k != "elapsed_s"})
     return {
         "commits": len(frames),
@@ -207,15 +230,34 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hu-lan-") as tmp:
         (Path(tmp) / rel).parent.mkdir(parents=True)
         shutil.copyfile(src, Path(tmp) / rel)
-        argv = [str(exe), args.host, str(args.seconds), str(args.port),
-                resolve(args.host), args.mode]
+        argv = [
+            str(exe),
+            args.host,
+            str(args.seconds),
+            str(args.port),
+            resolve(args.host),
+            args.mode,
+        ]
         env = dict(os.environ, LOCALAPPDATA=tmp, PERCHDESK_QA_HEVC_TIMINGS=str(out / "gpu.jsonl"))
         if args.all_gpu_calls:
             env["HU_QA_ALL_GPU_CALLS"] = "1"
-        code, samples = private_run(argv, env, args.account.read_bytes(), args.seconds + 45, out / "probe.log", not args.no_sampling)
+        code, samples = private_run(
+            argv,
+            env,
+            args.account.read_bytes(),
+            args.seconds + 45,
+            out / "probe.log",
+            not args.no_sampling,
+        )
     lines = (out / "probe.log").read_text(encoding="utf8").splitlines()
-    result = dict(mode=args.mode, exe=name, sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
-                  seconds=args.seconds, exit=code, **summarize(lines, samples))
+    result = dict(
+        mode=args.mode,
+        exe=name,
+        sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
+        seconds=args.seconds,
+        exit=code,
+        **summarize(lines, samples),
+    )
     for filename, data in [("resources", samples), ("result", result)]:
         (out / (filename + ".json")).write_text(json.dumps(data, indent=2) + "\n", encoding="utf8")
     print(json.dumps({k: v for k, v in result.items() if k != "resources"}))

@@ -1,0 +1,264 @@
+"""Run the same Studio command on a pinned Mac or the encrypted test peer.
+
+The test peer always binds loopback and uses its own synthetic account.
+No remote debugger, user profiles, input injection or desktop switching.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+
+from lan import ROOT, resolve, summarize
+from process_tree import run
+
+BASELINE = "afe4b018d4af2e4be7384762237f56ed6b0652a63a936007cc94b94a381aa8d8"
+
+
+def write(path, value):
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+@contextmanager
+def peer(args, out, temp):
+    if args.host:
+        key = args.host.rstrip(".").lower() + "\n" + str(args.port)
+        rel = Path("PerchDesk/trusted-hosts") / hashlib.sha256(key.encode()).hexdigest()
+        (Path(temp) / rel).parent.mkdir(parents=True)
+        shutil.copyfile(Path(os.environ["LOCALAPPDATA"]) / rel, Path(temp) / rel)
+        username, password = args.account.read_text(encoding="utf-8-sig").splitlines()[:2]
+        yield args.host, args.port, username, password, None
+        return
+    sys.path.insert(0, str(ROOT / "android/tests"))
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from hp_fixture import HighPerformance, Link, Session, listen, stream_units
+
+    state = {"sessions": [], "sent_ns": [], "errors": []}
+    stop = threading.Event()
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    size = tuple(map(int, args.size.split("x")))
+    streams = None
+    if args.mode == "h264":
+        streams = {args.stripes: stream_units(size, args.stripes, args.numbered)}
+        digest = hashlib.sha256()
+        for units in streams[args.stripes]:
+            for data in units:
+                digest.update(len(data).to_bytes(4, "big"))
+                digest.update(data)
+        state.update(media_sha256=digest.hexdigest(), size=size, stripes=args.stripes)
+
+    class Measured(HighPerformance):
+        def sent_at(self, label, prior):
+            now = super().sent_at(label, prior)
+            if label == "peakFrameSendGapUs":
+                state["sent_ns"].append(now)
+            return now
+
+    def serve(listener):
+        while not stop.is_set():
+            try:
+                client, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            with client:
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if streams:
+                    link = Link(None)
+                    session = Measured(
+                        client,
+                        key,
+                        lambda: None,
+                        link,
+                        size,
+                        streams,
+                        args.seconds,
+                        args.stripes,
+                        args.pause_ms,
+                    )
+                else:
+                    link = None
+                    session = Session(client, key, lambda: None)
+                state["sessions"].append(session.stats)
+                try:
+                    if streams:
+                        session.run()
+                    else:
+                        session.run(motion_fps=args.hz, motion_numbered=True)
+                except (OSError, ValueError, EOFError, RuntimeError) as e:
+                    state["errors"].append(type(e).__name__)
+                finally:
+                    if link:
+                        link.close()
+
+    with listen(0) as listener:
+        listener.settimeout(0.2)
+        thread = threading.Thread(target=serve, args=(listener,), daemon=True)
+        thread.start()
+        try:
+            yield "127.0.0.1", listener.getsockname()[1], "fixture", "fixture-pass", state
+        finally:
+            stop.set()
+            thread.join(6)
+            if thread.is_alive():
+                state["errors"].append("server cleanup timeout")
+            write(out / "peer.json", state)
+
+
+def check(result, rows, state, args):
+    errors = []
+    signals = [label for label, _ in result["events"]]
+    if result["code"] or result["forced"] or result["children_left"]:
+        errors.append("process cleanup")
+    if result["timed_out"]:
+        errors.append("deadline")
+    if not any("web_runtime" in row for row in rows):
+        errors.append("loaded modules unavailable")
+    web = any(row.get("web_runtime") for row in rows)
+    if web != (args.build != "native"):
+        errors.append("unexpected runtime")
+    if signals.count("LOGIN") != 1 or signals.count("AUTHENTICATED") != 1:
+        errors.append("login not confirmed exactly once")
+    if state is not None:
+        if state["errors"] or len(state["sessions"]) != 1:
+            errors.append("fixture lifecycle")
+        for s in state["sessions"]:
+            if s.get("error") or not s["authenticated"] or not s["encrypted"]:
+                errors.append("protocol")
+            if s["virtual"] != (args.mode != "share") or s.get("control"):
+                errors.append("display or view-only policy")
+            if s["keys"] or s["pointers"] or s["uploads"] or s["downloads"] or s["clipboardToMac"]:
+                errors.append("unexpected input or exchange")
+            if args.mode == "h264":
+                if s["offers"] != 1 or s.get("stripes") != args.stripes or not s["acks"]:
+                    errors.append("HP negotiation or feedback")
+                if (
+                    s.get("rejectedFeedback")
+                    or not s.get("workerStopped")
+                    or s["frames"] < 60 * args.seconds
+                ):
+                    errors.append("incomplete or invalid media")
+            elif not s["frames"]:
+                errors.append("no fixture frames")
+    return errors
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--build", choices=("native", "release", "reference"), required=True)
+    ap.add_argument("--exe", type=Path)
+    ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument("--host")
+    ap.add_argument("--port", type=int, default=5900)
+    ap.add_argument("--account", type=Path)
+    ap.add_argument("--mode", choices=("h264", "hevc", "share", "virtual"), default="h264")
+    ap.add_argument("--size", choices=("1920x1080", "3840x2160"), default="3840x2160")
+    ap.add_argument("--seconds", type=int, default=12)
+    ap.add_argument("--stripes", type=int, default=4, choices=(1, 4))
+    ap.add_argument("--pause-ms", type=int, default=0)
+    ap.add_argument("--hz", type=int, default=60, choices=(30, 60, 90, 120, 144))
+    ap.add_argument("--numbered", action="store_true")
+    ap.add_argument("--no-nvdec", action="store_true")
+    args = ap.parse_args()
+    if bool(args.account) != bool(args.host) or (not args.host and args.mode == "hevc"):
+        ap.error("LAN and HEVC need both --account and --host")
+    if not 2 <= args.seconds <= 86400 or not 0 <= args.pause_ms <= 30000:
+        ap.error("time outside range")
+    defaults = {
+        "native": "target/release/hu-remote.exe",
+        "release": ".work/stable/hu-remote.exe",
+        "reference": ".work/reference/hu-remote.exe",
+    }
+    exe = (args.exe or (ROOT / defaults[args.build])).resolve(strict=True)
+    digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+    if args.build == "release" and digest != BASELINE:
+        ap.error("published v0.3.5 hash mismatch")
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    hp = args.mode in ("h264", "hevc")
+    with tempfile.TemporaryDirectory(prefix="hu-pair-") as temp, peer(args, out, temp) as remote:
+        host, port, user, password, state = remote
+        argv = [
+            str(exe),
+            "--studio",
+            "--login-report",
+            "1",
+            "--clipboard",
+            "0",
+            "--reconnect",
+            "1",
+            "--port",
+            str(port),
+            "--density",
+            "4k" if args.size == "3840x2160" else "physical",
+            "--host",
+            host,
+            "--session",
+            "highperf" if hp else args.mode,
+            "--view-only",
+            "1",
+            "--credentials-stdin",
+            "1",
+            "--autostart",
+            "1",
+        ]
+        if hp:
+            argv.extend(["--codec", args.mode, "--native-gpu", "0" if args.no_nvdec else "1"])
+        if args.host:
+            try:
+                argv.extend(["--discovery-ip", resolve(host)])
+            except OSError:
+                pass
+        env = dict(
+            os.environ,
+            LOCALAPPDATA=temp,
+            PERCHDESK_LANGUAGE="zh-CN",
+            HU_QA_NATIVE_OUTPUT=str(out),
+            HU_QA_NATIVE_SECONDS=str(args.seconds + 18),
+            PERCHDESK_QA_HEVC_TIMINGS=str(out / "gpu.jsonl"),
+            HU_QA_PRESENT_LOG=str(out / "present.bin"),
+        )
+        cred = json.dumps({"username": user, "password": password}).encode()
+
+        def finished(events, elapsed):
+            if state is not None and hp and state["sessions"]:
+                s = state["sessions"][-1]
+                return s["phase"] == "media-complete" or "error" in s
+            return any(
+                signal == "AUTHENTICATED" and elapsed >= t + args.seconds for signal, t in events
+            ) or any(signal == "MANUAL" for signal, _ in events)
+
+        result, rows = run(
+            argv, env, cred, args.seconds + 22 + args.pause_ms / 1000, out / "process.log", finished
+        )
+    errors = check(result, rows, state, args)
+    if (
+        hp
+        and args.build != "release"
+        and (not (out / "present.bin").exists() or not (out / "present.bin").stat().st_size)
+    ):
+        errors.append("no DXGI submission log")
+    result.update(
+        build=args.build,
+        mode=args.mode,
+        seconds=args.seconds,
+        source="LAN" if args.host else "loopback",
+        sha256=digest,
+        errors=errors,
+    )
+    print(json.dumps(result))
+    write(out / "resources.json", rows)
+    write(out / "result.json", dict(result, resources=summarize([], rows)["resources"]))
+    return int(bool(errors))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
