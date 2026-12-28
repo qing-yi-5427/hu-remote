@@ -45,13 +45,13 @@ impl Position {
     }
 }
 
-struct Release(RefCell<Vec<i64>>);
+pub(crate) struct Release(pub(crate) RefCell<Vec<i64>>);
 
 /// An uncommitted GPU texture layer. Late callbacks, queue supersession and
 /// decode failures all release the staging slot on the owning GPU thread.
 pub struct Layer {
-    token: i64,
-    owner: Rc<Release>,
+    pub(crate) token: i64,
+    pub(crate) owner: Rc<Release>,
 }
 
 impl Drop for Layer {
@@ -78,7 +78,7 @@ pub enum Output {
 /// root only once the first complete frame has been staged and authorized.
 #[derive(Clone)]
 pub struct VideoSurface {
-    window: Arc<gpu::WindowSurface>,
+    pub(crate) window: Arc<gpu::WindowSurface>,
     _lifetime: Arc<gpu::PresentationLifetime>,
 }
 

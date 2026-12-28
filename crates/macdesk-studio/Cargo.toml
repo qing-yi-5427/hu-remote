@@ -33,7 +33,7 @@ uuid = { optional = true, version = "1", features = ["v4"] }
 wry = { version = "0.57", optional = true }
 webview2-com = { version = "0.39", optional = true }
 windows-core = "0.62"
-windows = { version = "0.62", features = ["Win32_Devices_Display", "Win32_Graphics_Gdi", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi_Common"] }
+windows = { version = "0.62", features = ["Win32_Devices_Display", "Win32_Graphics_Gdi", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi_Common", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
 windows-sys = { version = "0.61", features = ["Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 libloading = "0.9"
 mini-cuda = "=0.2.0"

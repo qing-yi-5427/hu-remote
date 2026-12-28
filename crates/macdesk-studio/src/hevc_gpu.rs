@@ -697,11 +697,12 @@ impl Visuals {
     }
 }
 
+type Registration = (Resource, unsafe extern "C" fn(Resource) -> CUresult);
+
 struct Atlas {
     texture: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
-    resource: Resource,
-    unregister: unsafe extern "C" fn(Resource) -> CUresult,
+    registration: Option<Registration>,
     rows: usize,
     layers: usize,
 }
@@ -723,7 +724,7 @@ fn initial_layers(limit: usize, stripes: usize) -> Report<usize> {
 impl Atlas {
     fn new(
         device: &ID3D11Device,
-        api: &Interop,
+        api: Option<&Interop>,
         width: usize,
         rows: usize,
         layers: usize,
@@ -743,10 +744,15 @@ impl Atlas {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32
+                | if api.is_none() {
+                    D3D11_BIND_RENDER_TARGET.0 as u32
+                } else {
+                    0
+                },
             ..Default::default()
         };
-        // SAFETY: D3D and the active CUDA context are on the same adapter.
+        // SAFETY: When registered, D3D and CUDA are on the same adapter.
         // The texture stays alive until the registration is removed.
         unsafe {
             let mut texture = None;
@@ -759,16 +765,20 @@ impl Atlas {
                 .CreateShaderResourceView(&texture, None, Some(&mut view))
                 .map_err(|_| "native video atlas view")?;
             let view = view.ok_or("missing native video atlas view")?;
-            let mut resource = ptr::null_mut();
-            check(
-                (api.register)(&mut resource, texture.as_raw(), 0),
-                "CUDA register native video texture",
-            )?;
+            let registration = if let Some(api) = api {
+                let mut resource = ptr::null_mut();
+                check(
+                    (api.register)(&mut resource, texture.as_raw(), 0),
+                    "CUDA register native video texture",
+                )?;
+                Some((resource, api.unregister))
+            } else {
+                None
+            };
             Ok(Self {
                 texture,
                 view,
-                resource,
-                unregister: api.unregister,
+                registration,
                 rows,
                 layers,
             })
@@ -785,7 +795,7 @@ impl Atlas {
         // SAFETY: The decoder thread holds the owning CUDA context and the
         // registered texture. Every successful map is always released here.
         unsafe {
-            let mut resource = self.resource;
+            let (mut resource, _) = self.registration.ok_or("CUDA registration required")?;
             check(
                 perf.time(Phase::CudaTextureMap, || {
                     (api.map)(1, &mut resource, ptr::null_mut())
@@ -844,7 +854,9 @@ impl Drop for Atlas {
     fn drop(&mut self) {
         // SAFETY: Decoder::drop destroys the presenter before its current
         // CUDA context, and every per-frame mapping has been returned.
-        unsafe { (self.unregister)(self.resource) };
+        if let Some((resource, unregister)) = self.registration.take() {
+            unsafe { unregister(resource) };
+        }
     }
 }
 
@@ -1049,7 +1061,7 @@ pub(super) struct Presenter {
     window: Arc<WindowSurface>,
     generation: u64,
     peer: PresentationPeer,
-    api: Interop,
+    api: Option<Interop>,
     context: ID3D11DeviceContext,
     visuals: Visuals,
     chain: IDXGISwapChain1,
@@ -1076,6 +1088,20 @@ impl Presenter {
         ordinal: CUdevice,
         target: GpuTarget,
         trace: &mut ColdTrace,
+    ) -> Report<Self> {
+        Self::with_device(target, trace, Some(driver), || {
+            let (api, device, context) = Interop::open(driver, ordinal)?;
+            Ok((Some(api), device, context))
+        })
+    }
+
+    // The composition tree, atlas, clipping, color conversion, sparse row
+    // commits and cursor readback are identical for all native decoders.
+    fn with_device(
+        target: GpuTarget,
+        trace: &mut ColdTrace,
+        driver: Option<&Driver>,
+        open: impl FnOnce() -> Report<(Option<Interop>, ID3D11Device, ID3D11DeviceContext)>,
     ) -> Report<Self> {
         let GpuTarget {
             kind,
@@ -1106,7 +1132,7 @@ impl Presenter {
         trace.point("display-color");
         let (generation, visuals) = window.reserve()?;
         trace.point("dcomp-target");
-        let (api, device, context) = Interop::open(driver, ordinal)?;
+        let (api, device, context) = open()?;
         trace.point("d3d-device");
         let (chain, target, constants) = init_graphics(&device, &context, width, height, wide)?;
         trace.point("swap-chain-shader");
@@ -1114,10 +1140,19 @@ impl Presenter {
         // advertising ready. A short edge stripe can still arrive first.
         let capacity = usize::from(height).div_ceil(stripes).next_multiple_of(64);
         let layers = initial_layers(atlas_limit(usize::from(width), capacity), stripes)?;
-        let atlas = Atlas::new(&device, &api, usize::from(width), capacity, layers, kind)?;
+        let atlas = Atlas::new(
+            &device,
+            api.as_ref(),
+            usize::from(width),
+            capacity,
+            layers,
+            kind,
+        )?;
         trace.point("atlas-register");
-        atlas.warm(driver, &api)?;
-        trace.point("interop-warm");
+        if let (Some(driver), Some(interop)) = (driver, api.as_ref()) {
+            atlas.warm(driver, interop)?;
+            trace.point("interop-warm");
+        }
         Ok(Self {
             kind,
             window,
@@ -1214,6 +1249,27 @@ impl Presenter {
         color: [u8; 4],
         perf: &mut PerfTrace,
     ) -> Report<()> {
+        let frame = self.reserve_layer(info.timestamp, geometry.width, geometry.height, color)?;
+        self.copy_stripe(
+            driver,
+            decoder,
+            info.picture_index,
+            geometry,
+            frame.layer,
+            perf,
+        )?;
+        self.color = Some(color);
+        self.staged.insert(info.timestamp, frame);
+        Ok(())
+    }
+
+    fn reserve_layer(
+        &mut self,
+        token: i64,
+        width: u16,
+        height: u16,
+        color: [u8; 4],
+    ) -> Report<Frame> {
         let [primaries, transfer, matrix, range] = color;
         if !matches!(primaries, 1 | 12)
             || !matches!(transfer, 1 | 13)
@@ -1223,8 +1279,8 @@ impl Presenter {
         {
             return Err("unsupported native video CICP");
         }
-        let rows = usize::from(geometry.height);
-        if geometry.width < self.width || rows == 0 || self.staged.contains_key(&info.timestamp) {
+        let rows = usize::from(height);
+        if width < self.width || rows == 0 || self.staged.contains_key(&token) {
             return Err("invalid native video stripe");
         }
         let atlas = &self.atlas;
@@ -1240,17 +1296,7 @@ impl Presenter {
         if layer >= atlas.layers {
             self.grow_atlas()?;
         }
-        self.copy_stripe(driver, decoder, info.picture_index, geometry, layer, perf)?;
-        self.color = Some(color);
-        self.staged.insert(
-            info.timestamp,
-            Frame {
-                token: info.timestamp,
-                layer,
-                rows,
-            },
-        );
-        Ok(())
+        Ok(Frame { token, layer, rows })
     }
 
     pub(super) fn commit(
@@ -1336,7 +1382,14 @@ impl Presenter {
                 .context
                 .GetDevice()
                 .map_err(|_| "native video device")?;
-            let next = Atlas::new(&device, &self.api, width, old.rows, limit, self.kind)?;
+            let next = Atlas::new(
+                &device,
+                self.api.as_ref(),
+                width,
+                old.rows,
+                limit,
+                self.kind,
+            )?;
             for index in 0..old.layers as u32 {
                 self.context.CopySubresourceRegion(
                     &next.texture,
@@ -1391,7 +1444,8 @@ impl Presenter {
                 {
                     return Err("NVDEC rejected or concealed a native video picture");
                 }
-                atlas.with_array(&self.api, layer, perf, |array, perf| {
+                let api = self.api.as_ref().ok_or("missing CUDA interop")?;
+                atlas.with_array(api, layer, perf, |array, perf| {
                     // A cropped NV12 picture has a half-height interleaved UV
                     // plane. A full coded raster needs just one device copy.
                     for (src_y, dst_y, count) in surface_regions(self.kind, geometry) {
