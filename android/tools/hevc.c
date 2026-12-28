@@ -116,3 +116,23 @@ API int hu_hevc_decode_v1(HuHevc *d, uint8_t *data, size_t size, size_t capacity
         (frame->format == AV_PIX_FMT_GBRP && frame->color_range != AVCOL_RANGE_MPEG);
     return (int)frame->pts;
 }
+
+#if defined(__ANDROID__)
+/* Transfer the current frame's buffer references, never its pixels, to
+ * the Android renderer. A detached frame is immutable, device-independent
+ * and valid until hu_hevc_release_v1, including after decoder shutdown. */
+API AVFrame *hu_hevc_detach_v1(HuHevc *d)
+{
+    if (!d || !d->frame || !d->frame->data[0])
+        return NULL;
+    AVFrame *held = av_frame_alloc();
+    if (held)
+        av_frame_move_ref(held, d->frame);
+    return held;
+}
+
+API void hu_hevc_release_v1(AVFrame *held)
+{
+    av_frame_free(&held);
+}
+#endif

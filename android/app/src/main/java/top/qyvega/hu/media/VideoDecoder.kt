@@ -21,6 +21,9 @@ internal interface VideoFeed {
     val activeCadence: Boolean get() = false
     fun canSpread(now: Long): Boolean = false
     fun engine(): VideoEngine = VideoEngine()
+    // Sessions move the compressed Vec within Rust. Only the offline
+    // diagnostic feed needs the fallback direct-buffer path.
+    fun queueHevc(token: Int, size: Int): Boolean? = null
     fun fill(token: Int, input: ByteBuffer): Int
     fun decoded(token: Int, width: Int, height: Int)
     fun committed(serial: Int)
@@ -28,6 +31,13 @@ internal interface VideoFeed {
 }
 
 internal interface PlanarDecoder : Closeable {
+    /** True if the decoder can overlap CPU work with the owning GL thread. */
+    fun start(signal: Runnable): Boolean
+    fun submit(feed: VideoFeed, token: Int, size: Int): Boolean
+    /** -1 means no available output, 0 means a buffered packet. */
+    fun poll(image: IntArray): Int
+    /** Consume a positive poll result. Use null to retire an omitted stripe. */
+    fun resolve(image: IntArray?)
     /** Returns the decoded token, zero for a buffered packet or -1 for a stale generation. */
     fun decode(feed: VideoFeed, token: Int, size: Int, image: IntArray): Int
 }
@@ -77,6 +87,9 @@ internal class VideoDecoder(
     private var compositor: StripeCompositor? = null
     private var codec: MediaCodec? = null
     private var planar: PlanarDecoder? = null
+    private var pipelined = false
+    private val planarPending = ArrayDeque<Int>(2)
+    private val planarSignal = AtomicBoolean()
     private var rasterWidth = width
     private var rasterHeight = if (stripes == 1) height else ((height + 63) / 64) * 16
     private var paused = false
@@ -120,7 +133,15 @@ internal class VideoDecoder(
                 if (planar != null) {
                     check(stripes == 4 && rendered == null && flags and 16 != 0)
                     val output = if (compositor?.wideOutput == true) 1 else 0
-                    reply("1 0 0 1 $output 0 1 0 1")
+                    pipelined = checkNotNull(planar).start(Runnable {
+                        if (!closed.get() && planarSignal.compareAndSet(false, true)) {
+                            worker.post {
+                                planarSignal.set(false)
+                                guarded(6) { drainPlanar() }
+                            }
+                        }
+                    })
+                    reply("1 0 0 1 $output 0 1 0 1 " + if (pipelined) "1" else "0")
                     feed()
                     return@guarded
                 }
@@ -185,6 +206,17 @@ internal class VideoDecoder(
     private fun feedPlanar(decoder: PlanarDecoder) {
         val renderer = checkNotNull(compositor)
         val source = checkNotNull(feed)
+        if (pipelined) {
+            // Reserve a staging slot for each CPU credit. A reference-only
+            // acknowledgement can return one without any GLES work.
+            while (units.isNotEmpty() && planarPending.size < 2 &&
+                planarPending.size < renderer.available && !closed.get()) {
+                val unit = units.removeFirst()
+                if (!decoder.submit(source, unit.token, unit.size)) return close()
+                planarPending.addLast(unit.size)
+            }
+            return
+        }
         while (units.isNotEmpty() && renderer.canStage && !closed.get()) {
             val unit = units.removeFirst()
             val image = renderer.planes
@@ -200,6 +232,31 @@ internal class VideoDecoder(
             }
             renderer.stagePlanar(token)
             source.decoded(token, image[4], image[5])
+        }
+    }
+
+    private fun drainPlanar() {
+        val renderer = checkNotNull(compositor)
+        val decoder = checkNotNull(planar)
+        val source = checkNotNull(feed)
+        val image = renderer.planes
+        while (planarPending.isNotEmpty() && !closed.get()) {
+            val token = decoder.poll(image)
+            if (token < 0) return
+            queued.addAndGet(-planarPending.removeFirst())
+            count.decrementAndGet()
+            if (token > 0) {
+                checkNotNull(awaiting.remove(token))
+                if (omit.remove(token)) {
+                    decoder.resolve(null)
+                    source.retired(token)
+                } else {
+                    decoder.resolve(image)
+                    renderer.stagePlanar(token)
+                    source.decoded(token, image[4], image[5])
+                }
+            }
+            feedPlanar(decoder)
         }
     }
 
@@ -510,6 +567,7 @@ internal class VideoDecoder(
         worker.postAtFrontOfQueue {
             try {
                 units.clear()
+                planarPending.clear()
                 ready.clear()
                 deferred.clear()
                 MediaLifetime.release { cancelPulse() }

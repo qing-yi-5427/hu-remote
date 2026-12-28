@@ -30,7 +30,8 @@ internal class StripeCompositor(
     private val shown = arrayOfNulls<Slot>(stripes)
     private val free = ArrayDeque<Slot>()
     private val budget = (96 * 1024 * 1024 / (width * (height / stripes + 64) * 4)).coerceIn(stripes * 2 + 1, 16)
-    val canStage: Boolean get() = pending.size + shown.count { it != null } < budget
+    val available get() = budget - pending.size - shown.count { it != null }
+    val canStage: Boolean get() = available > 0
 
     private val vertices = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
         put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))

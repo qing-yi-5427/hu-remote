@@ -40,7 +40,8 @@ FLAGS = (
     "--strip=llvm-strip", "--nm=llvm-nm", "--cc=clang", "--ld=clang",
 )
 EXPORTS = ("hu_aac_open_v1", "hu_aac_decode_v1", "hu_aac_close_v1",
-           "hu_hevc_open_v1", "hu_hevc_decode_v1", "hu_hevc_close_v1")
+           "hu_hevc_open_v1", "hu_hevc_decode_v1", "hu_hevc_close_v1",
+           "hu_hevc_detach_v1", "hu_hevc_release_v1")
 
 
 def digest(file):

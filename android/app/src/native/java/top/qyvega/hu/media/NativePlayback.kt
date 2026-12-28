@@ -30,6 +30,7 @@ internal class NativePlayback(
     private val interrupted: () -> Unit,
     private val audioOutput: (() -> PcmOutput)? = null,
     private val cadence: Boolean = false,
+    private val parallel: Boolean = false,
 ) : Closeable {
     private val ui = Handler(Looper.getMainLooper())
     @Volatile private var active: Generation? = null
@@ -97,7 +98,9 @@ internal class NativePlayback(
         override fun fill(token: Int, input: ByteBuffer) = fetch(token, input)
         override val activeCadence get() = cadence
         override fun canSpread(now: Long) = cadence && now - lastInput >= 500_000_000L
-        override fun engine() = NativeVideo.engine(flags and 16 != 0, width, height, stripes)
+        override fun queueHevc(token: Int, size: Int) =
+            SessionNative.queueHevc(handle, epoch, id, token, size, null)
+        override fun engine() = NativeVideo.engine(flags and 16 != 0, width, height, stripes, parallel)
 
         private fun reply(kind: Int, token: Int = 0, a: Int = 0, b: Int = 0) {
             if (!closed && active === this) SessionNative.feedback(handle,epoch,id,kind,token,a,b)
@@ -129,7 +132,8 @@ internal class NativePlayback(
                     main {
                         stats.put("hardware", n(1) == 1).put("lowLatency", n(2) == 1)
                             .put("decoder", if (n(8) == 1) "FFmpeg · HEVC 4:4:4" else "MediaCodec")
-                            .put("planarHevc", n(8) == 1).put("rendererConfirmed", true)
+                            .put("planarHevc", n(8) == 1).put("parallelHevc", n(9) == 1)
+                            .put("rendererConfirmed", true)
                             .put("renderer", when {
                                 n(3) == 1 -> "OpenGL ES · TextureView"
                                 n(5) == 1 -> "SurfaceView"

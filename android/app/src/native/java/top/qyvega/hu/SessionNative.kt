@@ -21,6 +21,11 @@ internal object SessionNative {
     external fun hasHevc(): Boolean
     external fun openHevc(width: Int, height: Int): Boolean
     external fun decodeHevc(token: Int, input: java.nio.ByteBuffer, size: Int, image: IntArray): Int
+    external fun startHevc(width: Int, height: Int, signal: Runnable): Boolean
+    external fun queueHevc(handle: Long, epoch: Int, generation: Long, token: Int, size: Int,
+                           input: java.nio.ByteBuffer?): Boolean
+    external fun pollHevc(image: IntArray): Int
+    external fun resolveHevc(image: IntArray?)
     external fun closeHevc()
     external fun decodeEld(handle: Long, epoch: Int, generation: Long, token: Int, pcm: ByteArray): Int
     external fun resize(handle: Long, epoch: Int, width: Int, height: Int, scale: Int): Boolean

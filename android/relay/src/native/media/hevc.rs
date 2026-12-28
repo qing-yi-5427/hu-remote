@@ -1,6 +1,9 @@
 //! Eight-bit HEVC 4:4:4 for devices without a compatible MediaCodec.
-//! The Android decoder thread owns a private EGL context and one decoder.
-//! Planes travel from the decoded AVFrame directly to three GLES textures.
+//! The GL owner uploads all three planes directly from an AVFrame. It can
+//! decode inline, or retain a detached reference while an ordered CPU
+//! worker decodes the next stripe. No decoded pixels cross JNI.
+
+mod pipeline;
 
 use super::library::Library;
 use crate::{jni_result, native::gl::*};
@@ -9,7 +12,7 @@ use jni::{
     objects::{JByteBuffer, JIntArray, JObject},
     sys::{jboolean, jint},
 };
-use std::{cell::RefCell, ffi::c_void, ptr::NonNull};
+use std::{cell::RefCell, ffi::c_void, ptr::NonNull, sync::Arc};
 
 // Versioned C interface in android/tools/hevc.c. The views expire on the
 // next decode or close. No native addresses cross the JNI boundary.
@@ -26,13 +29,22 @@ struct Planes {
 type Open = unsafe extern "C" fn(i32, i32) -> *mut c_void;
 type Decode = unsafe extern "C" fn(*mut c_void, *mut u8, usize, usize, i32, *mut Planes) -> i32;
 type Close = unsafe extern "C" fn(*mut c_void);
+type Detach = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 
 struct Api {
     _library: Library,
     open: Open,
     decode: Decode,
     close: Close,
+    detach: Option<Detach>,
+    release: Option<Close>,
 }
+
+// SAFETY: immutable function addresses from a single bionic dlopen. The
+// Arc keeps the handle open for all calls, including a release on a
+// separate thread. Decoder instances are never shared.
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
 
 impl Api {
     fn load() -> Option<Self> {
@@ -48,6 +60,12 @@ impl Api {
                 close: std::mem::transmute::<*mut c_void, Close>(
                     library.symbol(c"hu_hevc_close_v1")?,
                 ),
+                detach: library
+                    .symbol(c"hu_hevc_detach_v1")
+                    .map(|p| std::mem::transmute::<*mut c_void, Detach>(p)),
+                release: library
+                    .symbol(c"hu_hevc_release_v1")
+                    .map(|p| std::mem::transmute::<*mut c_void, Close>(p)),
                 _library: library,
             })
         }
@@ -55,7 +73,7 @@ impl Api {
 }
 
 struct Decoder {
-    api: Api,
+    api: Arc<Api>,
     instance: NonNull<c_void>,
     width: i32,
     height: i32,
@@ -64,13 +82,16 @@ struct Decoder {
 
 impl Decoder {
     fn open(width: i32, height: i32) -> Option<Self> {
+        Self::with_api(width, height, Arc::new(Api::load()?))
+    }
+
+    fn with_api(width: i32, height: i32, api: Arc<Api>) -> Option<Self> {
         if !(16..=7680).contains(&width)
             || !(16..=4320).contains(&height)
             || width * height > 8_388_608
         {
             return None;
         }
-        let api = Api::load()?;
         // SAFETY: checked positive limits, four stripes, no client buffers.
         let instance = NonNull::new(unsafe { (api.open)(width + 64, height / 4 + 64) })?;
         Some(Self {
@@ -82,18 +103,19 @@ impl Decoder {
         })
     }
 
-    fn read(
+    /// The returned planes expire at the next decode unless detached first.
+    /// The caller must provide exclusive writable access through capacity.
+    unsafe fn read(
         &mut self,
         token: i32,
         data: *mut u8,
         size: usize,
         capacity: usize,
-        names: &[i32; 4],
-    ) -> Result<Option<(i32, [i32; 6])>, ()> {
+    ) -> Result<Option<(i32, Planes)>, ()> {
         let mut planes = Planes::default();
-        // SAFETY: Kotlin passed a writable, exclusively owned direct buffer.
-        // The decoder checks its length including padding, never retains the
-        // input and returns only pointers owned by this decoder instance.
+        // SAFETY: caller granted an exclusive writable buffer. The C
+        // adapter checks room for padding, never retains the input, and
+        // returns only planes owned by this decoder instance.
         let result = unsafe {
             (self.api.decode)(
                 self.instance.as_ptr(),
@@ -116,7 +138,20 @@ impl Decoder {
         {
             return Err(());
         }
-        let allocate = self.allocated != (w, h);
+        Ok(Some((result, planes)))
+    }
+}
+
+impl Planes {
+    fn fields(&self) -> [i32; 6] {
+        let [primary, transfer, matrix, full] = self.color;
+        [self.width, self.height, primary, transfer, matrix, full]
+    }
+
+    /// The checked frame must remain live for this entire GLES call.
+    unsafe fn upload(&self, names: &[i32; 4], allocated: &mut (i32, i32)) -> Result<(), ()> {
+        let (w, h) = (self.width, self.height);
+        let allocate = *allocated != (w, h);
         let stride = names[3] != 0;
         // SAFETY: owner EGL context, no unpack buffer. Each returned plane
         // has h rows of at least w readable bytes, checked by the C adapter
@@ -126,8 +161,8 @@ impl Decoder {
             for (i, &name) in names[..3].iter().enumerate() {
                 glActiveTexture(TEXTURE0 + i as u32);
                 glBindTexture(TEXTURE, name as u32);
-                let row = planes.stride[i];
-                let pixels = planes.data[i];
+                let row = self.stride[i];
+                let pixels = self.data[i];
                 if stride {
                     glPixelStorei(ROW_LENGTH, row);
                 }
@@ -166,9 +201,8 @@ impl Decoder {
                 return Err(());
             }
         }
-        self.allocated = (w, h);
-        let [primaries, transfer, matrix, full] = planes.color;
-        Ok(Some((result, [w, h, primaries, transfer, matrix, full])))
+        *allocated = (w, h);
+        Ok(())
     }
 }
 
@@ -200,7 +234,7 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_openHevc(
 ) -> jboolean {
     jni_result(env, "HEVC decoder unavailable", |_| {
         CURRENT.with_borrow_mut(|slot| {
-            if slot.is_some() {
+            if slot.is_some() || pipeline::active() {
                 return Err(());
             }
             *slot = Decoder::open(width, height);
@@ -213,6 +247,7 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_openHevc(
 extern "system" fn Java_top_qyvega_hu_SessionNative_closeHevc(env: JNIEnv, _: JObject) {
     jni_result(env, "Invalid HEVC release", |_| {
         CURRENT.with_borrow_mut(|slot| *slot = None);
+        pipeline::close();
         Ok(())
     })
 }
@@ -241,10 +276,18 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_decodeHevc(
         }
         let capacity = env.get_direct_buffer_capacity(&input).map_err(|_| ())?;
         let data = env.get_direct_buffer_address(&input).map_err(|_| ())?;
-        let output = CURRENT.with_borrow_mut(|slot| {
-            slot.as_mut()
-                .ok_or(())?
-                .read(token, data, size as usize, capacity, &names)
+        let output = CURRENT.with_borrow_mut(|slot| -> Result<_, ()> {
+            let decoder = slot.as_mut().ok_or(())?;
+            // SAFETY: Kotlin owns the direct buffer exclusively. The planes
+            // are used immediately before any subsequent read or close.
+            unsafe {
+                let Some((result, planes)) = decoder.read(token, data, size as usize, capacity)?
+                else {
+                    return Ok(None);
+                };
+                planes.upload(&names, &mut decoder.allocated)?;
+                Ok(Some((result, planes.fields())))
+            }
         })?;
         if let Some((result, fields)) = output {
             env.set_int_array_region(&info, 4, &fields)

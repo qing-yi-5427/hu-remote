@@ -84,6 +84,10 @@ def verify_preview(path):
                 raise ValueError(f"APK entry is not 16 KiB aligned: {name}")
             data = apk.read(name)
             verify_elf(data, name.split("/")[1])
+            if name.endswith("/libhuaac.so"):
+                for symbol in aac.EXPORTS:
+                    if symbol.encode() + b"\0" not in data:
+                        raise ValueError(f"Missing versioned adapter export {symbol} in {name}")
             print(f"{name}  {hashlib.sha256(data).hexdigest()}")
 
 

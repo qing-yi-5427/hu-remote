@@ -50,7 +50,7 @@ internal object NativeVideo {
         return options.toString()
     }
 
-    fun engine(hevc: Boolean, width: Int, height: Int, stripes: Int): VideoEngine {
+    fun engine(hevc: Boolean, width: Int, height: Int, stripes: Int, parallel: Boolean = false): VideoEngine {
         val rows = if (stripes == 1) height else (height + 63) / 64 * 16
         val candidates = if (hevc) planar else avc
         val choice = candidates.firstOrNull {
@@ -59,29 +59,50 @@ internal object NativeVideo {
         if (choice != null) return VideoEngine(name = choice.name)
         if (!hevc) return VideoEngine() // Let MediaCodec handle an unreported AVC size.
         check(stripes == 4 && software)
-        return VideoEngine(planar = Hevc444(width, height))
+        return VideoEngine(planar = Hevc444(width, height, parallel))
     }
 }
 
-/** Opened, driven and closed exclusively by the GL owner's HandlerThread.
- * Only compressed input crosses this boundary. All three full-resolution
- * decoded planes are uploaded directly from the native frame. */
-internal class Hevc444(width: Int, height: Int) : PlanarDecoder {
-    init { check(SessionNative.openHevc(width, height)) }
-
+/** The GL owner drives this API. The optional CPU worker takes compressed
+ * packets from Rust, and returns an owned AVFrame for upload or retirement.
+ * Only the offline diagnostics and inline decoder require a direct buffer. */
+internal class Hevc444(
+    private val width: Int,
+    private val height: Int,
+    private val parallel: Boolean,
+) : PlanarDecoder {
     private var input: ByteBuffer? = null
 
-    override fun decode(feed: VideoFeed, token: Int, size: Int, image: IntArray): Int {
+    override fun start(signal: Runnable): Boolean {
+        if (parallel && SessionNative.startHevc(width, height, signal)) return true
+        check(SessionNative.openHevc(width, height))
+        return false
+    }
+
+    private fun read(feed: VideoFeed, token: Int, size: Int): ByteBuffer? {
         require(size in 1..16*1024*1024)
         val capacity = size + 64
         val target = input?.takeIf { it.capacity() >= capacity }
             ?: ByteBuffer.allocateDirect(maxOf(262144, capacity)).also { input = it }
         target.clear()
         val filled = feed.fill(token, target)
-        if (filled == 0) return -1
+        if (filled == 0) return null
         check(filled == size)
+        return target
+    }
+
+    override fun decode(feed: VideoFeed, token: Int, size: Int, image: IntArray): Int {
+        val target = read(feed, token, size) ?: return -1
         return SessionNative.decodeHevc(token, target, size, image)
     }
+
+    override fun submit(feed: VideoFeed, token: Int, size: Int): Boolean {
+        feed.queueHevc(token, size)?.let { return it }
+        return SessionNative.queueHevc(0, 0, 0, token, size, read(feed, token, size) ?: return false)
+    }
+
+    override fun poll(image: IntArray) = SessionNative.pollHevc(image)
+    override fun resolve(image: IntArray?) = SessionNative.resolveHevc(image)
 
     override fun close() {
         SessionNative.closeHevc()
