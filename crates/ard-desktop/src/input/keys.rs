@@ -7,8 +7,8 @@
 //! egui lacks the keypad multiply key, so handle its mapped X11 action
 //! directly and discard the optional in-frame Text echo.
 use super::{
-    CONTROL, InputOptions, Key, MacModifiers, ModifierLayout, Modifiers, Output, RemoteInput,
-    SessionControl, keysym, studio,
+    CONTROL, ClipboardAction, Event, InputOptions, Key, MacModifiers, ModifierLayout, Modifiers,
+    Output, RemoteInput, SessionControl, clipboard_keys, keysym, studio,
 };
 use std::{
     cell::RefCell,
@@ -123,6 +123,10 @@ enum Change {
     // Preserve only the keypad location and direction of an ordinary key.
     // The observer never retains its virtual key, scan code or character.
     Boundary { down: bool, location: Location },
+    // Observe only the paste action. Its key and modifiers come from the
+    // separate shortcut observer after both frames have been drained.
+    PasteBoundary(Location),
+    FoldedPaste(Key, Modifiers, Location),
 }
 #[derive(Clone, Copy)]
 struct Step(Side, Change);
@@ -149,6 +153,36 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    /// egui-winit emits neither KeyDown nor Paste when Windows supplies
+    /// no text. Pair the separate shortcut records with their original
+    /// boundary so a later Ctrl/Shift release cannot overtake the press.
+    pub fn recover_paste(&mut self, events: &[Event], shortcuts: &mut clipboard_keys::Frame) {
+        if self.steps.is_empty()
+            || events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Paste(_)
+                        | Event::WindowFocused(false)
+                        | Event::Ime(_)
+                        | Event::Key {
+                            key: Key::V | Key::Insert,
+                            pressed: true,
+                            ..
+                        }
+                )
+            })
+        {
+            return;
+        }
+        for Step(_, change) in &mut self.steps {
+            if let Change::PasteBoundary(location) = *change
+                && let Some((key, local)) = shortcuts.take(Key::V)
+            {
+                *change = Change::FoldedPaste(key, local, location);
+            }
+        }
+    }
+
     /// Match only an optional echo of the next keypad multiply. A main
     /// row shortcut and an IME commit can produce the same character.
     pub fn multiply_echo(&self) -> bool {
@@ -351,14 +385,20 @@ impl Pending {
             VK_MEDIA_NEXT_TRACK => 0x1008ff17,
             VK_MEDIA_STOP => 0x1008ff15,
             _ => {
-                self.push(Change::Boundary {
-                    down,
-                    location: if keypad_location(vk, flags) {
-                        Location::Keypad
-                    } else {
-                        Location::Main
-                    },
-                });
+                let location = if keypad_location(vk, flags) {
+                    Location::Keypad
+                } else {
+                    Location::Main
+                };
+                let local = self.current.local();
+                if down
+                    && ((vk == VK_V && local.ctrl)
+                        || (vk == VK_INSERT && local.shift && !local.ctrl))
+                {
+                    self.push(Change::PasteBoundary(location));
+                } else {
+                    self.push(Change::Boundary { down, location });
+                }
                 return;
             }
         };
@@ -598,6 +638,7 @@ impl RemoteInput {
         before: Option<(bool, Location)>,
         options: &InputOptions,
         send: &mut impl FnMut(Output<'_>) -> bool,
+        sync: &mut impl FnMut(ClipboardAction) -> bool,
     ) -> Option<bool> {
         if frame.overflow {
             *frame = Frame::default();
@@ -607,6 +648,13 @@ impl RemoteInput {
         frame.location = Location::Main;
         while let Some(Step(side, change)) = frame.steps.pop_front() {
             frame.side = side;
+            let change = match change {
+                Change::PasteBoundary(location) => Change::Boundary {
+                    down: true,
+                    location,
+                },
+                other => other,
+            };
             if let Change::Boundary { down, location } = change {
                 if before.is_some_and(|(pressed, echo)| {
                     pressed == down
@@ -621,6 +669,29 @@ impl RemoteInput {
                 continue;
             }
             if !self.captured || self.studio.as_ref().is_none_or(|s| s.keys.composing) {
+                continue;
+            }
+            if let Change::FoldedPaste(key, local, location) = change {
+                self.modifiers(send, side.mapped(options.layout, local, false));
+                if key == Key::V {
+                    self.paste_pending_release = true;
+                    // No physical identity is available for this down.
+                    // Keep it distinct from an unrelated physical V.
+                    self.press(
+                        send,
+                        sync,
+                        options.sync_clipboard,
+                        Some(Key::Paste),
+                        u32::from(b'v'),
+                    );
+                } else if location == Location::Keypad {
+                    if let Some(s) = self.studio.as_mut() {
+                        let symbol = s.keys.press_keypad(Key::Insert, 0xff63);
+                        send(Output::Key(symbol, true));
+                    }
+                } else {
+                    self.press(send, sync, false, Some(Key::Insert), 0xff63);
+                }
                 continue;
             }
             if options.send_modifiers {
@@ -731,6 +802,7 @@ mod tests {
                 result.push((key, down));
                 true
             },
+            &mut |_| panic!("unexpected clipboard action"),
         );
         result
     }

@@ -232,6 +232,10 @@ impl RemoteInput {
             }
         }
         let shortcuts = self.shortcuts.drain();
+        let observed_paste = self.studio.is_some() && options.sync_clipboard && {
+            let mut probe = shortcuts;
+            probe.take(Key::V).is_some()
+        };
         let clipboard_frame = ctx.input(|input| {
             if !input.focused {
                 self.release_with(send);
@@ -247,6 +251,7 @@ impl RemoteInput {
             let state = (input.modifiers, input.pointer.hover_pos());
             let events = &input.raw.events;
             if self.deferred.is_some()
+                || observed_paste
                 || options.sync_clipboard
                     && events.iter().any(|event| {
                         matches!(
@@ -408,6 +413,8 @@ impl RemoteInput {
         if let Some(s) = self.studio.as_mut() {
             if s.keys.composing {
                 shortcuts = Default::default();
+            } else if self.captured {
+                native.recover_paste(events, &mut shortcuts);
             }
             if !options.sync_clipboard || s.keys.composing {
                 s.pending_paste = None;
@@ -467,7 +474,7 @@ impl RemoteInput {
                 };
                 if boundary.is_some() {
                     key_win = self
-                        .native_keys(&mut native, boundary, options, send)
+                        .native_keys(&mut native, boundary, options, send, sync)
                         .unwrap_or(win);
                     if matches!(
                         native.location,
@@ -642,7 +649,15 @@ impl RemoteInput {
                     {
                         continue;
                     }
-                    let identity = physical_key.unwrap_or(*key);
+                    let identity = if !pressed
+                        && *key == Key::V
+                        && self.studio.is_some()
+                        && self.pressed.contains_key(&Key::Paste)
+                    {
+                        Key::Paste
+                    } else {
+                        physical_key.unwrap_or(*key)
+                    };
                     let pending_paste = if *key == Key::V {
                         self.studio.as_mut().and_then(|s| s.pending_paste.take())
                     } else {
@@ -851,7 +866,7 @@ impl RemoteInput {
             self.set_pointer(send, position, false);
         }
         if self.captured && self.studio.is_some() {
-            self.native_keys(&mut native, None, options, send);
+            self.native_keys(&mut native, None, options, send, sync);
             if self.captured
                 && options.sync_clipboard
                 && !self.paste_pending_release

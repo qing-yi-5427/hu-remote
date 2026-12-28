@@ -47,6 +47,8 @@ node --test vendor/viewer/ard/tests/test.studio-text.js vendor/viewer/ard/tests/
 
 `studio-text.js` 的已按键集合会保留在本地切换输入法的 Caps Lock。原生初版只记录发往 Mac 的按键，差分发现按住该键再用 Command+C 会额外请求同步。修正后，在单独按住映射为 Command 的左、右 Ctrl 时，复制、剪切和粘贴仍可触发同步。若 Caps Lock 也处于按下状态，则只转发按键。新增 36 组差分覆盖 Caps Lock 默认或直通、未按或按住或提前松开、左右 Ctrl、C/X/V。双方的同步请求与实际字母按下和松开一致。
 
+Windows 剪贴板不含可用文字时，egui-winit 会省略 Ctrl+V 和 Shift+Insert 的按下事件。先前在同帧提前松开 Ctrl 会补出一对多余的 Ctrl，跨帧时也可能漏键。Studio 现在把窗口的粘贴动作标记和同帧快捷键观察结果配对，在实际按下的位置恢复按键。Ctrl+V 的读取仍须获授权，Shift+Insert 只发送原键。旧版对照新增 48 组，覆盖左右修饰键、同步开关、主键区和数字小键盘 Insert、同帧和跨帧、两种松开次序。按键顺序和请求次数一致。未取得完整窗口信息时沿用先前的有限回退。
+
 ### 2026-12-29 扩展键复核
 
 追加 64 个按键位置差分。JS 端从 noVNC 的 DOM 映射和 ARD 转换获取符号，Rust 端由合成 Win32 消息元数据及 egui 事件生成，逐项对照按下和释放。除主键区与数字小键盘，还涵盖浏览器后退、前进、刷新、停止、搜索、收藏夹、主页、邮件、媒体启动、应用 1 和 2、Select 和 Execute。键盘指针启用时优先保留方向键和 Enter 的鼠标操作。

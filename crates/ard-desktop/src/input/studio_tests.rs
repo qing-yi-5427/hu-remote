@@ -891,6 +891,7 @@ fn ime_owns_special_keyups_and_releases_previous_shortcuts_exactly_once() {
                     out.push((key, down));
                     true
                 },
+                &mut |_| panic!("unexpected clipboard action"),
             );
             out
         };
@@ -991,6 +992,101 @@ fn js_v035() {
                 r[5],
                 "{line}"
             ),
+            "hiddenPaste" => {
+                let mut h = Harness::default();
+                let form = r[1].as_str().unwrap();
+                h.options.sync_clipboard = r[2].as_bool().unwrap();
+                let right = r[3].as_bool().unwrap();
+                let modifier_first = r[4].as_bool().unwrap();
+                let split = r[5].as_bool().unwrap();
+                let (modifier, vk, key, physical, flags) = match form {
+                    "ctrl" => (17, 86, Key::V, Key::V, 0),
+                    "insert" => (16, 45, Key::Insert, Key::Insert, 0x152 << 16),
+                    "keypad" => (16, 45, Key::Insert, Key::Num0, 0x52 << 16),
+                    _ => panic!("unexpected test"),
+                };
+                let mod_flags = if !right {
+                    0
+                } else if modifier == 17 {
+                    1 << 24
+                } else {
+                    0x36 << 16
+                };
+                let mut out = Vec::new();
+                let mut reads = 0;
+                let mut frame = |h: &mut Harness, shortcuts, mods, events: &[Event]| {
+                    h.input.process_events(
+                        (events, (mods, None)),
+                        shortcuts,
+                        &h.screen,
+                        &h.options,
+                        &mut |event| {
+                            let Output::Key(sym, down) = event else {
+                                panic!("{event:?}")
+                            };
+                            out.push(json!([sym, down]));
+                            true
+                        },
+                        &mut |action| {
+                            assert!(matches!(action, ClipboardAction::BeforePaste(_)));
+                            reads += 1;
+                            true
+                        },
+                    );
+                };
+                let capture = &mut h.state().keys.capture;
+                capture.simulate_flags(modifier, true, mod_flags, 0);
+                let mods = capture.simulate_flags(vk, true, flags, 1);
+                let mut shortcuts = clipboard_keys::Frame::default();
+                shortcuts.push(key, mods);
+                if split {
+                    frame(&mut h, shortcuts, mods, &[]);
+                    shortcuts = Default::default();
+                }
+                if modifier_first {
+                    let mods = h
+                        .state()
+                        .keys
+                        .capture
+                        .simulate_flags(modifier, false, mod_flags, 2);
+                    if split {
+                        frame(&mut h, Default::default(), mods, &[]);
+                    }
+                }
+                let mods = h.state().keys.capture.simulate_flags(vk, false, flags, 3);
+                let release = Event::Key {
+                    key,
+                    physical_key: Some(physical),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: mods,
+                };
+                if split {
+                    frame(
+                        &mut h,
+                        Default::default(),
+                        mods,
+                        std::slice::from_ref(&release),
+                    );
+                }
+                if !modifier_first {
+                    h.state()
+                        .keys
+                        .capture
+                        .simulate_flags(modifier, false, mod_flags, 4);
+                }
+                let end = [release];
+                frame(
+                    &mut h,
+                    shortcuts,
+                    Modifiers::NONE,
+                    if split { &[] } else { &end },
+                );
+                assert_eq!(json!(out), r[7], "{line}");
+                assert_eq!(json!(reads), r[6], "{line}");
+                assert!(h.input.pressed.is_empty() && h.state().keys.is_empty());
+                assert_eq!(h.input.mods, MacModifiers::default());
+            }
             "clipChord" => {
                 let mut h = Harness::default();
                 h.options.sync_clipboard = true;
@@ -1084,11 +1180,17 @@ fn js_v035() {
                 h.state().config.caps_lock_passthrough = r[2].as_bool().unwrap();
                 let mut f = keys::fixture(r[3].as_u64().unwrap() as u16, r[4].as_bool().unwrap());
                 let mut out = Vec::new();
-                h.input.native_keys(&mut f, None, &h.options, &mut |e| {
-                    let Output::Key(k, d) = e else { panic!() };
-                    out.push(json!([k, d]));
-                    true
-                });
+                h.input.native_keys(
+                    &mut f,
+                    None,
+                    &h.options,
+                    &mut |e| {
+                        let Output::Key(k, d) = e else { panic!() };
+                        out.push(json!([k, d]));
+                        true
+                    },
+                    &mut |_| panic!("unexpected clipboard action"),
+                );
                 assert_eq!(json!(out), r[5], "{line}");
             }
             "wheel" => {
@@ -1195,6 +1297,7 @@ fn js_v035() {
     assert_eq!(counts["paste"], 16);
     assert_eq!(counts["location"], 64);
     assert_eq!(counts["clipChord"], 36);
+    assert_eq!(counts["hiddenPaste"], 48);
     println!("v0.3.5 input differential: {counts:?}");
 }
 
