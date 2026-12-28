@@ -602,6 +602,19 @@ def fixture(stack, name, media=None, *, motion=None, observe=None):
     return ready
 
 
+def resize_timeline(output, *, failed):
+    """Accept only monotonic relative UI times, never instrumentation text."""
+    rows = re.findall(r"^INSTRUMENTATION_STATUS: huResizeV1=([^\n]*)$", output, re.M)
+    if not rows and failed:
+        return []
+    if len(rows) != 1 or not re.fullmatch(r"0(?:/[0-9]{1,9}){0,8}\r?", rows[0]):
+        raise RuntimeError("Missing or ambiguous resize timeline")
+    offsets = [int(value) for value in rows[0].split("/")]
+    if offsets != sorted(offsets) or (not failed and len(offsets) != 9):
+        raise RuntimeError("Invalid resize timeline")
+    return offsets
+
+
 class Tablet:
     package = DEBUG_PACKAGE
     runner = RUNNER
@@ -680,7 +693,7 @@ class Tablet:
         print("Dismissed Android's first-use full-screen hint.", flush=True)
         return True
 
-    def test(self, arguments, expected, timeout=240, *, exchange_metrics=False, key_metrics=False):
+    def test(self, arguments, expected, timeout=240, *, exchange_metrics=False, key_metrics=False, resize_marks=None):
         cmd = self.adb + ["shell", "am", "instrument", "-w", "-r", *arguments, self.runner]
         with tempfile.TemporaryFile() as output:
             proc = subprocess.Popen(cmd, stdout=output, stderr=subprocess.STDOUT, creationflags=HIDDEN)
@@ -701,6 +714,8 @@ class Tablet:
             output.seek(0)
             result = output.read().decode("utf-8", "replace")
         codes = [int(c) for c in re.findall(r"INSTRUMENTATION_STATUS_CODE: (-?\d+)", result)]
+        if resize_marks is not None:
+            resize_marks.extend(resize_timeline(result, failed=any(code < 0 for code in codes)))
         if proc.returncode or codes.count(0) != expected or any(code < 0 for code in codes):
             # Instrumentation output may contain arbitrary assertion text.
             print(f"Passed {codes.count(0)} of {expected}, non-successes {sum(c < 0 for c in codes)}", file=sys.stderr)

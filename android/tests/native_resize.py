@@ -79,6 +79,16 @@ class TimedPeer(WindowPeer):
                     reason=problem if problem in labels else "other" if problem else None)
 
 
+class QuietPeer(TimedPeer):
+    """Separate synthetic pause, never counted as a passing candidate run."""
+    def before_answer(self):
+        if self._prior:
+            begin = time.monotonic_ns()
+            time.sleep(0.040)
+            self.stats.setdefault("quietUs", []).append((time.monotonic_ns() - begin) // 1000)
+        super().before_answer()
+
+
 def failures(row):
     issues = resize.failures(row)
     size = row.get("viewportWidth"), row.get("viewportHeight")
@@ -94,7 +104,9 @@ def failures(row):
 
 
 @contextmanager
-def fixture(device, report=None, *, drain_before_answer=True, trace=False):
+def fixture(device, report=None, *, drain_before_answer=True, trace=False, quiet=False):
+    if quiet and not (trace and drain_before_answer):
+        raise ValueError("An isolated pause requires tracing and the unchanged pre-answer feedback check")
     if not device.native:
         raise ValueError("This diagnostic needs the native QA build")
     media = resize.streams()
@@ -102,6 +114,7 @@ def fixture(device, report=None, *, drain_before_answer=True, trace=False):
     stopped = threading.Event()
     lock = threading.Lock()
     active, errors = [], []
+    marks = []
     peer = None
     with ExitStack() as stack:
         def listen(port):
@@ -142,7 +155,7 @@ def fixture(device, report=None, *, drain_before_answer=True, trace=False):
                     link = hp.Link(proxy)
                     try:
                         with take(screen) as client:
-                            kind = TimedPeer if trace else WindowPeer
+                            kind = QuietPeer if quiet else TimedPeer if trace else WindowPeer
                             peer = kind(client, key, lambda: None, link, media,
                                         require_drag=True, require_click=True,
                                         drain_before_answer=drain_before_answer)
@@ -156,7 +169,7 @@ def fixture(device, report=None, *, drain_before_answer=True, trace=False):
         worker.start()
         complete = False
         try:
-            yield
+            yield marks
             complete = True
         finally:
             stopped.set()
@@ -174,7 +187,10 @@ def fixture(device, report=None, *, drain_before_answer=True, trace=False):
                 data = dict(complete=complete, emulator=True, passed=complete and not errors,
                             sample=row, failures=errors)
                 if isinstance(peer, TimedPeer):
-                    data["timing"] = peer.diagnostic()
+                    data["timing"] = dict(peer.diagnostic(), androidUs=marks)
+                if quiet:
+                    data.update(eligible=False, observedChecksPassed=data["passed"], passed=False,
+                                diagnostic="quiet40", quietUs=peer.stats.get("quietUs", []) if peer else [])
                 with report.open("x", encoding="utf-8") as out:
                     json.dump(data, out, indent=2)
                     out.write("\n")
@@ -190,14 +206,18 @@ def main():
                         help="Skip checking the pending feedback queue immediately before each new answer")
     parser.add_argument("--trace-handover", action="store_true",
                         help="Measure host rejection dispatch relative to the answer send, on one monotonic clock")
+    parser.add_argument("--diagnose-quiet", action="store_true",
+                        help="Diagnostic only. Pause 40 ms before the queue read and answer. Cannot pass acceptance.")
     args = parser.parse_args()
     if args.report.exists():
         raise FileExistsError("An unused report path is required")
     args.report.parent.mkdir(exist_ok=True, parents=True)
     device = tablet.Tablet(args.disposable_emulator, native=True)
     with fixture(device, args.report, drain_before_answer=not args.legacy_feedback_cutoff,
-                 trace=args.trace_handover):
-        device.test(["-e", "huResizeFixture", "true", "-e", "class", TEST], 1, timeout=80)
+                 trace=args.trace_handover, quiet=args.diagnose_quiet) as marks:
+        extra = ["-e", "huResizeTrace", "true"] if args.trace_handover else []
+        device.test(["-e", "huResizeFixture", "true", *extra, "-e", "class", TEST],
+                    1, timeout=80, resize_marks=marks if extra else None)
 
 
 if __name__ == "__main__":

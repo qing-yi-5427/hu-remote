@@ -112,6 +112,8 @@ def details(reports):
             checked["confirmedEdges"] = samples["monitors"][0]["confirmedEdges"]
         else:
             sample = data["sample"]
+            check(data.get("eligible", True) is True and "diagnostic" not in data,
+                  "a diagnostic cannot qualify as a resize run")
             check(not native_resize.failures(sample), "window verification failed")
             checked["resize"] = dict(native_resize.resize.result(sample),
                                      **numeric(sample, ("viewportWidth", "viewportHeight")))

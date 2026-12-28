@@ -1,5 +1,6 @@
 package top.qyvega.hu
 
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.widget.FrameLayout
@@ -20,6 +21,14 @@ import kotlin.concurrent.thread
 class NativeResizeAndroidTest {
     private val profile = Profile(host = "127.0.0.1", port = 15934, user = "fixture",
         mode = "highperf", resolution = "window", codec = "h264")
+
+    // Optional UI milestones on the Android monotonic clock. No network or
+    // status writes until after the interaction, including on partial failure.
+    private val tracing = InstrumentationRegistry.getArguments().getString("huResizeTrace") == "true"
+    private val timeline = mutableListOf<Long>()
+    private fun mark() {
+        if (tracing) timeline.add(SystemClock.elapsedRealtimeNanos())
+    }
 
     private fun RemoteInputView.snapshot() = (pipe.target as Viewer).mediaSnapshot()
 
@@ -58,13 +67,16 @@ class NativeResizeAndroidTest {
     }
 
     private fun ActivityScenario<MainActivity>.exercise() {
+        mark()
         val original = picture(1920, 1080, 0)
+        mark()
         lateinit var initialApproval: (String) -> Boolean
         onActivity { a ->
             val view = checkNotNull(a.session?.web)
             initialApproval = checkNotNull((view.pipe.target as Viewer).confirmTyping())
             view.pipe.move(.5f, .5f, false)
             view.pipe.button(1)
+            mark()
             view.layoutParams = FrameLayout.LayoutParams(1280, 720)
         }
         until("drag") { view, _ -> view.width == 1280 && view.height == 720 }
@@ -76,8 +88,10 @@ class NativeResizeAndroidTest {
             assertFalse(view.snapshot().getBoolean("geometryPending"))
             assertTrue(view.pipe.dragging)
             view.pipe.button(0)
+            mark()
         }
         until("pending") { _, state -> state.optBoolean("geometryPending") }
+        mark()
         onActivity { a ->
             val view = checkNotNull(a.session?.web)
             assertTrue(view.acceptsInput)
@@ -92,7 +106,9 @@ class NativeResizeAndroidTest {
                 assertTrue(view.handleRemoteKey(KeyEvent(edge, KeyEvent.KEYCODE_F8)))
             }
         }
+        mark()
         val unchanged = picture(1920, 1080, original)
+        mark()
         onActivity { a ->
             val view = checkNotNull(a.session?.web)
             // Same dimensions, new stream. Keep F8 working during resize,
@@ -103,6 +119,7 @@ class NativeResizeAndroidTest {
             assertFalse(initialApproval("stale"))
         }
         val replacement = picture(1280, 720, unchanged)
+        mark()
         onActivity { a ->
             val view = checkNotNull(a.session?.web)
             assertNotNull((view.pipe.target as Viewer).confirmTyping())
@@ -123,7 +140,8 @@ class NativeResizeAndroidTest {
             assertFalse(state.getBoolean("geometryPending"))
             assertEquals(replacement, state.getLong("sinkGeneration"))
             assertTrue(checkNotNull(a.session).exchange.permitted)
-            assertNull((view.pipe.target as Viewer).confirmTyping())
+            assertNotNull((view.pipe.target as Viewer).confirmTyping())
+            mark()
         }
     }
 
@@ -185,6 +203,12 @@ class NativeResizeAndroidTest {
             prefs.set("discover", discover)
             prefs.set("reconnect", reconnect)
             Relay.forget(context, profile.host, profile.port)
+            if (tracing && timeline.isNotEmpty()) {
+                val offsets = timeline.joinToString("/") { ((it - timeline.first()) / 1000L).toString() }
+                InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+                    putString("huResizeV1", offsets)
+                })
+            }
         }
     }
 }

@@ -90,6 +90,11 @@ class Summary(TestCase):
             details = validation.details(reports)
             self.assertNotIn("private", str(details))
             self.assertEqual(details["resize"]["heldMs"], 700)
+            for marker in (dict(eligible=False), dict(diagnostic="quiet40")):
+                write(root, "resize", dict(base, sample=resize, **marker))
+                with self.assertRaises(ERROR):
+                    validation.details(reports)
+            write(root, "resize", dict(base, sample=resize))
             del startup["monitors"]
             write(root, "startup", dict(base, completed=True, samples=startup))
             with self.assertRaises(ERROR):

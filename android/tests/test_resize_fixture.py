@@ -158,6 +158,59 @@ class ResizeFixtureTest(unittest.TestCase):
         with self.assertRaises(resize.hp.ProtocolError):
             peer.virtual_request(request((2160, 1440)))
 
+    def test_instrumentation_timeline_rejects_ambiguous_private_or_incomplete_text(self):
+        parse = native_resize.tablet.resize_timeline
+        status = "INSTRUMENTATION_STATUS: huResizeV1="
+        full = status + "0/1/2/3/4/5/6/7/8\r\n"
+        self.assertEqual(parse(full, failed=False), list(range(9)))
+        self.assertEqual(parse(status + "0/1", failed=True), [0, 1])
+        self.assertEqual(parse("private", failed=True), [])
+        for malformed in [full + full, status + "0/2", status + "0/4/3/3/5/6/7/8/9", full + status + "private"]:
+            with self.assertRaises(RuntimeError):
+                parse(malformed, failed=False)
+
+    def test_quiet_diagnostic_cannot_enter_the_normal_result_set(self):
+        sample = dict(self.proceed(self.first()), viewportWidth=2160, viewportHeight=1440,
+                      drainBeforeAnswer=True)
+        trace = [dict(offer=i, sendUs=20, rejectedOld=0) for i in range(1, 4)]
+        report = dict(sample=sample, complete=True, emulator=True, passed=False, failures=[],
+                      eligible=False, observedChecksPassed=True, diagnostic="quiet40", quietUs=[40001, 40500],
+                      timing=dict(handover=trace, androidUs=list(range(9))))
+
+        def emit(**fields):
+            raw = json.dumps(dict(report, **fields)).encode()
+            return resize_summary.row(raw, 1, timing=True, quiet=True)
+
+        self.assertEqual(emit()["passed"], 0)
+        self.assertEqual(emit()["observedChecksPassed"], 1)
+        self.assertEqual(emit()["androidF8Us"], 5)
+        with self.assertRaises(ValueError):
+            resize_summary.row(json.dumps(report).encode(), 1, timing=True)
+        for change in [dict(passed=True), dict(eligible=True), dict(observedChecksPassed=False),
+                       dict(quietUs=[40000]), dict(quietUs=[39999, 40500]),
+                       dict(timing=dict(handover=trace, androidUs=list(range(8)))),
+                       dict(timing=dict(handover=trace, androidUs=[0, 3, 2, 4, 5, 6, 7, 8, 9]))]:
+            with self.assertRaises(ValueError):
+                emit(**change)
+        sample.update(rejectedFeedback=1, rejectedVideoFeedback=1)
+        with self.assertRaises(ValueError):
+            emit()
+        self.assertEqual(emit(failures=["feedback"], observedChecksPassed=False)["issues"], "feedback")
+
+    def test_quiet_delay_applies_only_to_subsequent_answers(self):
+        peer = native_resize.QuietPeer(None, None, lambda: None, Mock(), {resize.INITIAL: [1], resize.TARGET: [2]},
+                                       drain_before_answer=True)
+        peer.link.feedback.return_value = []
+        with patch.object(native_resize.time, "sleep") as pause, patch.object(
+                native_resize.time, "monotonic_ns", side_effect=[1000, 40002000]):
+            peer.before_answer()
+            pause.assert_not_called()
+            peer._prior = (lambda _: False, lambda _: False)
+            peer.before_answer()
+            pause.assert_called_once_with(.04)
+        peer.link.feedback.assert_called_once()
+        self.assertEqual(peer.stats["quietUs"], [40001])
+
     def test_trace_export_requires_consistent_old_counts_and_offsets(self):
         point = dict(offer=1, sendUs=45, rejectedOld=1, firstObservedUs=100, lastObservedUs=100, private="text")
         raw = dict(timing=dict(handover=[point]), sample=dict(offers=2, rejectedPriorFeedback=1), passed=False)
