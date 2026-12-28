@@ -1,0 +1,31 @@
+Hu Remote uses FFmpeg 9.0 (https://ffmpeg.org/) to decode AAC-ELD.
+Copyright (c) Fabrice Bellard and the FFmpeg contributors.
+hu-avcodec-aac.dll and its adapter are free software under the GNU Lesser
+General Public License, version 2.1 or any later version. There is no
+warranty. See COPYING.LGPLv2.1 for the license and LICENSE.md for FFmpeg
+component notices. Neither GPL nor nonfree FFmpeg components are enabled.
+
+The application loads this library dynamically from its executable directory.
+You may modify and replace the DLL, including for private use. Reverse
+engineering to debug such modifications is permitted. To replace it, exit
+Hu Remote, put your ABI-compatible hu-avcodec-aac.dll in that directory and
+restart. No product signature or checksum of this DLL is enforced at run time.
+
+Rebuild on x64 Windows in this source directory with Python 3.12 or newer,
+Git for Windows, Visual Studio 2022 x64 C/C++ Build Tools and a Windows 10+
+SDK. The original FFmpeg source archive, the complete adapter, the build
+script and the exact FFmpeg changes are included. The script applies that
+diff itself. The changes dated 2026-12-28 recognize localized MSVC
+banners in configure and use #line in two included files for reproducible
+relative diagnostic paths. Encoded data and decoding logic are unchanged.
+
+    python build_native_audio.py --output rebuilt
+
+The script verifies the bundled FFmpeg archive and downloads a SHA-256
+pinned MSYS2 GNU Make build tool. That tool is not part of the DLL. To
+build offline add --make-package PATH pointing to the MSYS2 archive
+make-4.4.1-3-x86_64.pkg.tar.zst (https://packages.msys2.org/packages/make).
+For a modified FFmpeg source tarball with an ffmpeg-9.0/ root add
+--source PATH. You can also edit build_native_audio/decoder.c and the
+build script. Preserve the three versioned C exports and function signatures
+defined by decoder.c. Rebuilding Hu Remote itself is not necessary.
