@@ -767,16 +767,17 @@ impl App {
             ..Mode::default()
         };
         self.mini_restore = None;
-        self.fullscreen_restore = fullscreen.then_some(launcher);
-        self.placement.restore(ctx, self.hwnd, launcher, HOME_MIN);
+        self.placement.restore(ctx, self.hwnd, &launcher, HOME_MIN);
         if fullscreen {
             launcher.enter_fullscreen(ctx);
         }
+        self.fullscreen_restore = fullscreen.then_some(launcher);
     }
 
     fn mark_original_window(&mut self, ctx: &egui::Context) {
         let normal = self
             .fullscreen_restore
+            .clone()
             .unwrap_or_else(|| self.placement.snapshot(ctx, self.hwnd));
         self.launcher_restore = Some((normal, self.mode.fullscreen));
         let machine = if self.hwnd == 0 || self.qa_window_override() {
@@ -807,17 +808,19 @@ impl App {
         if enable {
             let restore = self
                 .mini_restore
+                .clone()
                 .unwrap_or_else(|| self.placement.snapshot(ctx, self.hwnd));
             if self.mode.mini {
                 self.set_mini(ctx, false);
             }
-            self.fullscreen_restore = Some(restore);
             restore.enter_fullscreen(ctx);
+            self.fullscreen_restore = Some(restore);
             self.placement.changed(ctx);
         } else {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             if let Some(restore) = self.fullscreen_restore.take() {
-                self.placement.restore(ctx, self.hwnd, restore, HOME_MIN);
+                self.placement
+                    .exit_fullscreen(ctx, self.hwnd, restore, HOME_MIN, self.mode.mini);
             }
         }
         if let Some(viewer) = &mut self.viewer {
@@ -834,6 +837,7 @@ impl App {
         if enable {
             let restore = self
                 .fullscreen_restore
+                .clone()
                 .unwrap_or_else(|| self.placement.snapshot(ctx, self.hwnd));
             self.set_fullscreen(ctx, false);
             self.mini_restore = Some(restore);
@@ -843,7 +847,7 @@ impl App {
         } else {
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(HOME_MIN));
             if let Some(restore) = self.mini_restore.take() {
-                self.placement.restore(ctx, self.hwnd, restore, HOME_MIN);
+                self.placement.restore(ctx, self.hwnd, &restore, HOME_MIN);
             }
         }
         self.placement.changed(ctx);

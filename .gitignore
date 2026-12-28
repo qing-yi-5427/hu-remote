@@ -22,6 +22,9 @@
 /qa/*
 !/qa/keep_awake_ssh_loopback.py
 !/qa/native_loopback.py
+!/qa/fullscreen_modes.py
+!/qa/fullscreen_modes.md
+!/qa/test_fullscreen_modes.py
 !/qa/office-replay.mjs
 !/vendor/viewer/ard/tests/video-fixture.mjs
 !/qa/update_loopback.py

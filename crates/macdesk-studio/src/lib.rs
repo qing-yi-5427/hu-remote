@@ -19,7 +19,7 @@ use tao::{
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
-    window::{Fullscreen, Icon, WindowBuilder},
+    window::{Icon, WindowBuilder},
 };
 use window_size::FixedWindow;
 use wry::{WebViewBuilder, WebViewBuilderExtWindows};
@@ -676,12 +676,10 @@ fn run(
                     window.set_maximized(!window.is_maximized());
                 }
                 "fullscreen" | "window-state" => {
-                    let mut fullscreen = window.fullscreen().is_some();
                     if action == "fullscreen" {
-                        windows.save(&window, fixed_window.is_some(), mini.is_some());
-                        fullscreen = !fullscreen;
-                        window.set_fullscreen(fullscreen.then(|| Fullscreen::Borderless(window.current_monitor())));
+                        windows.toggle_fullscreen(&window, fixed_window.is_some(), mini.is_some());
                     }
+                    let fullscreen = window.fullscreen().is_some();
                     maximized = window.is_maximized();
                     let _ = view.evaluate_script(&format!(
                         "document.documentElement.classList.toggle('deskMaximized', {maximized});\

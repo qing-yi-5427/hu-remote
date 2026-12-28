@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use ard_links::window_size::{Geometry, MachineKey, WindowMemory, WindowSize};
+use ard_links::window_size::{
+    Geometry, MachineKey, Placement as SavedPlacement, WindowMemory, WindowSize,
+};
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand, pos2, vec2};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -118,14 +120,15 @@ impl NormalBounds {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Snapshot {
+    saved: Option<SavedPlacement>,
     normal: Option<NormalBounds>,
     maximized: bool,
 }
 
 impl Snapshot {
-    pub fn enter_fullscreen(self, ctx: &egui::Context) {
+    pub fn enter_fullscreen(&self, ctx: &egui::Context) {
         // Winit clamps an undecorated, maximized HWND to rcWork during
         // WM_NCCALCSIZE, even when its outer bounds cover the entire monitor.
         // Leave maximized first and retain it in the restore snapshot.
@@ -138,6 +141,7 @@ impl Snapshot {
 
 #[derive(Default)]
 pub struct Placement {
+    after_fullscreen: Option<(Snapshot, Vec2)>,
     normal: Option<NormalBounds>,
     settle_until: Option<Instant>,
     remembered: Option<Remembered>,
@@ -146,7 +150,6 @@ pub struct Placement {
 struct Remembered {
     memory: WindowMemory,
     preferred: Option<Geometry>,
-    minimum: WindowSize,
     last: Option<(Option<NormalBounds>, bool)>,
 }
 
@@ -161,7 +164,6 @@ impl Remembered {
         Self {
             memory,
             preferred,
-            minimum,
             last: None,
         }
     }
@@ -185,12 +187,23 @@ impl Remembered {
 
 impl Placement {
     pub fn snapshot(&mut self, ctx: &egui::Context, hwnd: isize) -> Snapshot {
-        if let Some(viewer) = &mut self.remembered {
-            viewer.capture_normal(hwnd);
+        if let Some((snapshot, _)) = self.after_fullscreen.take() {
+            return snapshot;
         }
+        let saved = if let Some(viewer) = &mut self.remembered {
+            viewer.capture_normal(hwnd);
+            viewer.memory.current().cloned()
+        } else {
+            SavedPlacement::capture(hwnd)
+        };
+        let maximized = saved.as_ref().map_or_else(
+            || ctx.input(|i| i.viewport().maximized == Some(true)),
+            SavedPlacement::maximized,
+        );
         Snapshot {
+            saved,
             normal: self.normal,
-            maximized: ctx.input(|i| i.viewport().maximized == Some(true)),
+            maximized,
         }
     }
 
@@ -205,8 +218,9 @@ impl Placement {
     }
 
     pub fn leave_original(&mut self, hwnd: isize, special: bool) {
+        let pending = self.after_fullscreen.take().is_some();
         if let Some(mut remembered) = self.remembered.take() {
-            if !special {
+            if !special && !pending {
                 remembered.capture_normal(hwnd);
             }
             remembered.memory.flush();
@@ -214,6 +228,17 @@ impl Placement {
     }
 
     pub fn observe(&mut self, ctx: &egui::Context, hwnd: isize, special: bool) {
+        if let Some((snapshot, min)) = self.after_fullscreen.take()
+            && !special
+        {
+            if ctx.input(|i| i.viewport().fullscreen == Some(true)) {
+                self.after_fullscreen = Some((snapshot, min));
+                ctx.request_repaint_after(SETTLE);
+            } else {
+                self.restore(ctx, hwnd, &snapshot, min);
+            }
+            return;
+        }
         let now = Instant::now();
         if let Some(delay) = self
             .settle_until
@@ -249,9 +274,28 @@ impl Placement {
         }
     }
 
+    pub fn exit_fullscreen(
+        &mut self,
+        ctx: &egui::Context,
+        hwnd: isize,
+        snapshot: Snapshot,
+        min: Vec2,
+        mini: bool,
+    ) {
+        // egui-winit reads the HWND scale for every command. Leaving borderless
+        // can change that scale before OuterPosition and InnerSize run. Wait for
+        // a windowed frame and consume it before observing any temporary bounds.
+        // Mini must get its own size last in the same command batch.
+        if !mini && snapshot.saved.is_some() {
+            self.after_fullscreen = Some((snapshot, min));
+            ctx.request_repaint();
+        } else {
+            self.restore(ctx, hwnd, &snapshot, min);
+        }
+    }
+
     fn apply_geometry(&mut self, ctx: &egui::Context, geometry: Geometry) {
-        // The batch uses the source window's pixels per point. The actual
-        // client size and position are already in destination pixels.
+        // The client size and position are already in destination pixels.
         let pixels = ctx.pixels_per_point();
         let [w, h] = geometry.client;
         ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
@@ -270,14 +314,22 @@ impl Placement {
         self.changed(ctx);
     }
 
-    pub fn restore(&mut self, ctx: &egui::Context, hwnd: isize, snapshot: Snapshot, min: Vec2) {
-        // Returning from the viewer's fullscreen or mini mode must also
-        // preserve a window deliberately placed across monitor boundaries.
-        if let Some(viewer) = &mut self.remembered
-            && let Some(geometry) = viewer.memory.restore_geometry(hwnd, viewer.minimum)
-        {
+    pub fn restore(&mut self, ctx: &egui::Context, hwnd: isize, snapshot: &Snapshot, min: Vec2) {
+        // Resolve the entry display again in case the desktop changed while
+        // fullscreen. A queued initial viewer layout takes precedence when
+        // the launcher was already fullscreen on connection.
+        let minimum = WindowSize {
+            width: min.x.ceil() as u32,
+            height: min.y.ceil() as u32,
+        };
+        let preferred = self.remembered.as_mut().and_then(|viewer| {
             viewer.last = None;
-            viewer.preferred = None;
+            viewer.preferred.take()?;
+            viewer.memory.restore_geometry(hwnd, minimum)
+        });
+        if let Some(geometry) =
+            preferred.or_else(|| snapshot.saved.as_ref().map(|s| s.restore(hwnd, minimum)))
+        {
             self.apply_geometry(ctx, geometry);
             return;
         }
@@ -379,6 +431,49 @@ pub fn fullscreen_pressed(ctx: &egui::Context) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_commands_preserve_the_secondary_origin_and_maximize_last() {
+        let ctx = egui::Context::default();
+        for dpi in [1.0, 1.25, 1.5, 2.0] {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(dpi);
+            let mut placement = Placement::default();
+            let output = ctx.run(input, |ctx| {
+                Snapshot {
+                    saved: None,
+                    normal: None,
+                    maximized: true,
+                }
+                .enter_fullscreen(ctx);
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                placement.apply_geometry(
+                    ctx,
+                    Geometry {
+                        position: Some([-3301, -501]),
+                        client: [1801, 1201],
+                        maximized: true,
+                    },
+                );
+            });
+            assert_eq!(
+                output.viewport_output[&egui::ViewportId::ROOT].commands,
+                [
+                    ViewportCommand::Maximized(false),
+                    ViewportCommand::Fullscreen(true),
+                    ViewportCommand::Fullscreen(false),
+                    ViewportCommand::Maximized(false),
+                    ViewportCommand::OuterPosition(pos2(-3301.0 / dpi, -501.0 / dpi)),
+                    ViewportCommand::InnerSize(vec2(1801.0, 1201.0) / dpi),
+                    ViewportCommand::Maximized(true),
+                ]
+            );
+        }
+    }
 
     #[test]
     fn frameless_resize_hits_all_edges_at_negative_screen_coordinates() {

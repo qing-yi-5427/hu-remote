@@ -1,10 +1,10 @@
 use ard_links::window_size::{
-    Display, FixedWindowSize, Geometry, MachineKey, WindowMemory, WindowSize,
+    Display, FixedWindowSize, Geometry, MachineKey, Placement, WindowMemory, WindowSize,
 };
 use tao::{
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     platform::windows::WindowExtWindows,
-    window::{ResizeDirection, Window},
+    window::{Fullscreen, ResizeDirection, Window},
 };
 
 pub(super) const MINIMUM: LogicalSize<u32> = LogicalSize::new(440, 320);
@@ -90,6 +90,7 @@ impl FixedWindow {
 }
 
 pub(super) struct ViewerWindows {
+    fullscreen_restore: Option<Placement>,
     normal: WindowMemory,
     fixed: WindowMemory,
     default_size: WindowSize,
@@ -109,6 +110,7 @@ impl ViewerWindows {
         });
         let fixed = WindowMemory::new(key.map(|key| key.fixed()));
         Self {
+            fullscreen_restore: None,
             normal,
             fixed,
             default_size,
@@ -152,6 +154,46 @@ impl ViewerWindows {
         // A close request can precede the final queued move/size notification.
         self.observe(window, fixed, mini);
         self.active(fixed).flush();
+    }
+
+    pub(super) fn toggle_fullscreen(&mut self, window: &Window, fixed: bool, mini: bool) {
+        if window.fullscreen().is_none() {
+            // Choose the monitor while the original (possibly maximized)
+            // HWND still identifies it, before any restore/WM_DPICHANGED.
+            let monitor = window.current_monitor();
+            self.save(window, fixed, mini);
+            self.fullscreen_restore = if mini {
+                Placement::capture(window.hwnd())
+            } else {
+                self.active(fixed).current().cloned()
+            };
+            if window.is_maximized() && self.fullscreen_restore.is_some() {
+                window.set_maximized(false);
+            }
+            window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+        } else {
+            window.set_fullscreen(None);
+            if let Some(saved) = self.fullscreen_restore.take() {
+                // A fixed desktop can have been manually resized since launch.
+                // Restore its actual window, without reapplying the Mac preset.
+                let minimum = if fixed || mini {
+                    WindowSize {
+                        width: 1,
+                        height: 1,
+                    }
+                } else {
+                    WindowSize {
+                        width: MINIMUM.width,
+                        height: MINIMUM.height,
+                    }
+                };
+                let geometry = saved.restore(window.hwnd(), minimum);
+                apply_bounds(window, geometry);
+                if geometry.maximized {
+                    window.set_maximized(true);
+                }
+            }
+        }
     }
 
     pub(super) fn restore(&mut self, window: &Window, fixed: Option<FixedWindow>) {
