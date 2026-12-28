@@ -7,13 +7,21 @@ mod differential;
 mod nal;
 mod rtp;
 pub mod srtp;
+mod stream;
 mod timing;
+mod transport;
 mod video;
+mod worker;
 
 pub use crate::hp_control::{StreamConfig, VideoCodec};
 pub use audio::{
     AUDIO_CHANNELS, AUDIO_RATE, AUDIO_SAMPLES, AUDIO_SPECIFIC_CONFIG, AudioFrame, AudioStats,
     MAX_CONCEALED_FRAMES, PcmRing, PlaybackStats,
 };
+pub use stream::{MediaEvent, MediaStats};
 pub use timing::{AvSync, MediaStamp};
+pub use transport::MediaSession;
 pub use video::{AssemblyGate, AssemblyStats, VideoPicture};
+pub use worker::MediaWorker;
+#[cfg(test)]
+mod transport_tests;

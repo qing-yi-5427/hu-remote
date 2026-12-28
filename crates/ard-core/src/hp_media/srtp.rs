@@ -59,21 +59,55 @@ pub fn feedback_records(message: &[u8]) -> Option<std::slice::ChunksExact<'_, u8
 pub struct MediaReceiver {
     active: Option<Epoch>,
     staged: Option<Epoch>,
-    greatest_epoch: u32,
+    greatest_epoch: u64,
     rejected: u32,
 }
 
-struct Epoch {
-    id: u32,
+pub(super) struct Epoch {
+    pub id: u64,
     channels: [Receiver; 2],
     feedback: [Feedback; 2],
 }
 
+impl Epoch {
+    // Derive both directional contexts from borrowed key blocks before
+    // handing the generation to the worker. No raw offer bytes are queued.
+    pub fn from_keys(id: u64, keys: &crate::hp_control::StreamKeys) -> Self {
+        let blocks = [&keys.audio, &keys.video];
+        Self {
+            id,
+            channels: blocks
+                .map(|block| Receiver::new(block.last_chunk::<MASTER_BYTES>().unwrap())),
+            feedback: blocks
+                .map(|block| Feedback::new(block.first_chunk::<MASTER_BYTES>().unwrap())),
+        }
+    }
+}
+
 impl MediaReceiver {
+    pub(super) fn stage(&mut self, epoch: Epoch) -> bool {
+        if epoch.id <= self.greatest_epoch {
+            return false;
+        }
+        self.greatest_epoch = epoch.id;
+        self.staged = Some(epoch);
+        true
+    }
+
+    pub(super) fn abort(&mut self, id: u64) -> bool {
+        if self.staged.as_ref().is_some_and(|epoch| epoch.id == id) {
+            self.staged = None;
+            return true;
+        }
+        false
+    }
+
+    // Compatibility entry points for the original local relay.
+
     pub fn configure(&mut self, message: &[u8]) -> Option<u32> {
         let bytes: &[u8; CONFIG_BYTES] = message.try_into().ok()?;
         let epoch = u32::from_be_bytes(bytes[1..5].try_into().ok()?);
-        if bytes[0] != CONFIGURE || epoch <= self.greatest_epoch {
+        if bytes[0] != CONFIGURE || u64::from(epoch) <= self.greatest_epoch {
             return None;
         }
         let channels = std::array::from_fn(|index| {
@@ -84,20 +118,22 @@ impl MediaReceiver {
             let start = 5 + MASTER_BYTES * (2 + index);
             Feedback::new(bytes[start..start + MASTER_BYTES].try_into().unwrap())
         });
-        self.staged = Some(Epoch {
-            id: epoch,
+        self.stage(Epoch {
+            id: u64::from(epoch),
             channels,
             feedback,
-        });
-        self.greatest_epoch = epoch;
-        Some(epoch)
+        })
+        .then_some(epoch)
     }
 
     pub fn commit(&mut self, message: &[u8]) -> bool {
         let Ok([COMMIT, a, b, c, d]) = <[u8; 5]>::try_from(message) else {
             return false;
         };
-        let epoch = u32::from_be_bytes([a, b, c, d]);
+        self.activate(u64::from(u32::from_be_bytes([a, b, c, d])))
+    }
+
+    pub(super) fn activate(&mut self, epoch: u64) -> bool {
         if self.staged.as_ref().is_none_or(|staged| staged.id != epoch) {
             return false;
         }
@@ -106,6 +142,11 @@ impl MediaReceiver {
     }
 
     pub fn open(&mut self, channel: u8, packet: &mut [u8]) -> Option<(u32, usize)> {
+        let (id, len) = self.open_datagram(channel, packet)?;
+        Some((u32::try_from(id).ok()?, len))
+    }
+
+    pub(super) fn open_datagram(&mut self, channel: u8, packet: &mut [u8]) -> Option<(u64, usize)> {
         let index = usize::from(channel);
         let metadata = Metadata::read(packet)?;
         for epoch in [&mut self.staged, &mut self.active].into_iter().flatten() {
@@ -129,13 +170,23 @@ impl MediaReceiver {
         let (&[FEEDBACK, a, b, c, d, channel], plain) = message.split_first_chunk::<6>()? else {
             return None;
         };
+        let id = u64::from(u32::from_be_bytes([a, b, c, d]));
+        let index = usize::from(channel);
+        self.seal(id, index, plain, out).map(|len| (index, len))
+    }
+
+    pub(super) fn seal(
+        &mut self,
+        id: u64,
+        channel: usize,
+        plain: &[u8],
+        out: &mut [u8; FEEDBACK_CAPACITY],
+    ) -> Option<usize> {
         let epoch = self.active.as_mut()?;
-        if u32::from_be_bytes([a, b, c, d]) != epoch.id {
+        if epoch.id != id {
             return None;
         }
-        let index = usize::from(channel);
-        let length = epoch.feedback.get_mut(index)?.seal(plain, out)?;
-        Some((index, length))
+        epoch.feedback.get_mut(channel)?.seal(plain, out)
     }
 
     pub fn rejected(&self) -> u32 {
