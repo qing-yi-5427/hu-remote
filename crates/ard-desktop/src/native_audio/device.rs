@@ -165,10 +165,14 @@ pub(super) struct Device {
     initial_qpc: Option<u64>,
     #[cfg(feature = "qa")]
     deferral: Option<super::deferral::Deferral>,
+    #[cfg(feature = "qa")]
+    _audio_thread: Option<super::preparation::AudioThread>,
 }
 
 impl Device {
-    pub fn open() -> Result<Self> {
+    pub fn open(#[cfg(feature = "qa")] startup: &mut super::preparation::Startup) -> Result<Self> {
+        #[cfg(feature = "qa")]
+        let activation = Instant::now();
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
             nChannels: AUDIO_CHANNELS as u16,
@@ -191,6 +195,11 @@ impl Device {
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            #[cfg(feature = "qa")]
+            let initialization = {
+                startup.activate_us = activation.elapsed().as_micros() as u64;
+                Instant::now()
+            };
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &format, None)?;
             client.SetEventHandle(ready.handle())?;
             let render: IAudioRenderClient = client.GetService()?;
@@ -202,12 +211,26 @@ impl Device {
                     windows::Win32::Foundation::E_UNEXPECTED,
                 ));
             }
+            #[cfg(feature = "qa")]
+            let starting = {
+                startup.initialize_us = initialization.elapsed().as_micros() as u64;
+                Instant::now()
+            };
+            #[cfg(feature = "qa")]
+            let registration = super::preparation::AudioThread::register();
             // Prime with silence before starting. The decoder reserve remains
             // independent of endpoint-specific sample counts.
             render.GetBuffer(size)?;
             render.ReleaseBuffer(size, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
             client.Start()?;
+            #[cfg(feature = "qa")]
+            {
+                startup.start_us = starting.elapsed().as_micros() as u64;
+                startup.mmcss = registration.is_some();
+            }
             Ok(Self {
+                #[cfg(feature = "qa")]
+                _audio_thread: registration,
                 #[cfg(feature = "qa")]
                 deferral: super::deferral::Deferral::open(&client, size),
                 render,

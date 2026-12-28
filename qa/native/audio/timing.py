@@ -189,6 +189,10 @@ def estimate(rows):
                           if a["underflows"] < b["underflows"]],
         "reserve_ms": sorted({r["reserve"] // 48 for r in renders}),
     }
+    data["startup"] = [
+        {k: r[k] for k in ("prepare_us", "decoder_us", "activate_us", "initialize_us", "start_us", "mmcss")}
+        for r in renders if r.get("decoder_us") is not None
+    ]
     if "waits" in renders[-1]:
         data["endpoint_wait"] = {k: renders[-1][k] for k in
                                  ("waits", "rescued", "expired", "empty", "over_budget", "max_wait_us")}

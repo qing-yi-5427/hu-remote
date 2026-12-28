@@ -37,6 +37,7 @@ struct Row {
     clock: u64,
     skew: Option<i64>,
     wait: WaitStats,
+    startup: Option<super::preparation::Startup>,
 }
 
 pub(super) struct Trace {
@@ -46,6 +47,7 @@ pub(super) struct Trace {
     rows: Vec<Row>,
     origin: Instant,
     revision: u64,
+    observed_starts: u64,
 }
 
 impl Trace {
@@ -83,6 +85,7 @@ impl Trace {
             rows: Vec::with_capacity(BATCH),
             origin: Instant::now(),
             revision: 0,
+            observed_starts: 0,
         })
     }
 
@@ -110,6 +113,7 @@ impl Trace {
             clock: stats.device_elapsed_us,
             skew: stats.av_skew_us,
             wait: stats.wait,
+            startup: None,
         }
     }
 
@@ -151,7 +155,12 @@ impl Trace {
             Wake::Deadline | Wake::Timeout => 'T',
             Wake::Render => 'R',
         };
-        self.push(self.row(kind, at, at, stats));
+        let mut row = self.row(kind, at, at, stats);
+        if stats.device_starts != self.observed_starts {
+            row.startup = Some(stats.startup);
+            self.observed_starts = stats.device_starts;
+        }
+        self.push(row);
     }
 
     fn push(&mut self, r: Row) {
@@ -180,7 +189,7 @@ fn write_rows(output: File, batches: impl IntoIterator<Item = Vec<Row>>) -> std:
     let mut file = BufWriter::new(output);
     writeln!(
         file,
-        "kind,at_us,reference_us,revision,packets,max_gap_us,variation_us,lost,sr,queued,reserve,underflows,played,rendered,padding,buffer,position,clock_us,skew_us,waits,rescued,expired,empty,over_budget,max_wait_us"
+        "kind,at_us,reference_us,revision,packets,max_gap_us,variation_us,lost,sr,queued,reserve,underflows,played,rendered,padding,buffer,position,clock_us,skew_us,waits,rescued,expired,empty,over_budget,max_wait_us,prepare_us,decoder_us,activate_us,initialize_us,start_us,mmcss"
     )?;
     for rows in batches {
         for r in rows {
@@ -210,11 +219,25 @@ fn write_rows(output: File, batches: impl IntoIterator<Item = Vec<Row>>) -> std:
                 write!(file, "{skew}")?;
             }
             let w = r.wait;
-            writeln!(
+            write!(
                 file,
                 ",{},{},{},{},{},{}",
                 w.attempts, w.rescued, w.expired, w.empty, w.over_budget, w.max_wait_us
             )?;
+            if let Some(s) = r.startup {
+                writeln!(
+                    file,
+                    ",{},{},{},{},{},{}",
+                    s.prepare_us,
+                    s.decoder_us,
+                    s.activate_us,
+                    s.initialize_us,
+                    s.start_us,
+                    u8::from(s.mmcss)
+                )?;
+            } else {
+                writeln!(file, ",,,,,,")?;
+            }
         }
         file.flush()?;
     }

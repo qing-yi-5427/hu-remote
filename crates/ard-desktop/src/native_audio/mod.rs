@@ -7,6 +7,8 @@ mod deferral;
 mod device;
 mod playout;
 #[cfg(feature = "qa")]
+mod preparation;
+#[cfg(feature = "qa")]
 mod trace;
 
 use std::{
@@ -66,6 +68,8 @@ pub struct AudioDiagnostics {
     pub device_elapsed_us: u64,
     #[cfg(feature = "qa")]
     pub wait: deferral::WaitStats,
+    #[cfg(feature = "qa")]
+    pub startup: preparation::Startup,
     pub device_starts: u64,
     pub errors: u64,
     pub last_error: Option<AudioError>,
@@ -340,8 +344,21 @@ impl Playback {
             return;
         }
         if self.decoder.is_none() {
+            #[cfg(feature = "qa")]
+            let decoder_open = {
+                if self.stats.device_starts != 0 {
+                    self.stats.startup = preparation::Startup::default();
+                }
+                Instant::now()
+            };
             match Decoder::open() {
-                Ok(decoder) => self.decoder = Some(decoder),
+                Ok(decoder) => {
+                    self.decoder = Some(decoder);
+                    #[cfg(feature = "qa")]
+                    {
+                        self.stats.startup.decoder_us = decoder_open.elapsed().as_micros() as u64;
+                    }
+                }
                 Err(err) => {
                     self.fail(err);
                     self.stats.unavailable += 1;
@@ -361,7 +378,10 @@ impl Playback {
             self.stats.decode_errors += 1;
         }
         if self.device.is_none() {
-            match Device::open() {
+            match Device::open(
+                #[cfg(feature = "qa")]
+                &mut self.stats.startup,
+            ) {
                 Ok(device) => {
                     self.device = Some(device);
                     self.stats.device_starts += 1;
@@ -385,6 +405,15 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
         stats: AudioDiagnostics::default(),
         retry: Instant::now(),
         last_input: Instant::now(),
+    };
+    #[cfg(feature = "qa")]
+    let mut prepared = {
+        let now = Instant::now();
+        let ready = preparation::Prepared::new();
+        if ready.is_some() {
+            playback.stats.startup.prepare_us = now.elapsed().as_micros() as u64;
+        }
+        ready
     };
     let mut batch = VecDeque::with_capacity(MAX_FRAMES);
     let mut revision = 0;
@@ -427,6 +456,8 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
                 t.packet(&frame, &playback);
             }
             playback.input(frame);
+            #[cfg(feature = "qa")]
+            drop(prepared.take());
         }
         if !shared.current(revision) {
             continue;

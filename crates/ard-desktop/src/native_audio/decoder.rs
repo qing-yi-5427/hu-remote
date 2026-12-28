@@ -24,22 +24,29 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub fn open() -> Result<Self, AudioError> {
+    pub(super) fn library() -> Result<Library, AudioError> {
         let mut path = std::env::current_exe().map_err(|_| AudioError::Library)?;
         if !path.is_absolute() || !path.pop() {
             return Err(AudioError::Library);
         }
         path.push(LIBRARY_NAME);
-        // SAFETY: Trust the same directory as the executable, and system DLLs
-        // for imports. No working directory or PATH search. ABI v1 signatures
-        // are shared with tools/build_native_audio/decoder.c. Library lives
-        // through the final close call. The context never leaves this worker.
+        // SAFETY: Trust the same directory as the executable, and system
+        // DLLs for imports. No working directory or PATH search.
         unsafe {
-            let library = Library::load_with_flags(
+            Library::load_with_flags(
                 path.as_path(),
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
-            .map_err(|_| AudioError::Library)?;
+            .map_err(|_| AudioError::Library)
+        }
+    }
+
+    pub fn open() -> Result<Self, AudioError> {
+        let library = Self::library()?;
+        // SAFETY: ABI v1 signatures are shared with tools/build_native_audio/decoder.c.
+        // Library lives through the final close call. The context never leaves
+        // this worker and is constructed only after an authorized audio frame.
+        unsafe {
             let open = *library
                 .get::<Open>(c"hu_aac_open_v1")
                 .map_err(|_| AudioError::Abi)?;

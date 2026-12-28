@@ -92,12 +92,31 @@ impl Deferral {
 
 #[derive(Default)]
 struct State {
-    regular: u32,
-    last: Option<Instant>,
+    events: [Option<Instant>; 5],
     began: Option<Instant>,
 }
 
 impl State {
+    /// Project four observed mixer pulls onto the latest event. Use the
+    /// earliest phase, never reset the timer when a late callback catches up.
+    /// Five events must fit within a two-millisecond window in total.
+    fn phase(&mut self, now: Instant, available: u32) -> Option<Instant> {
+        if available != PERIOD && !(self.began.is_some() && available == PERIOD * 2) {
+            self.events = [None; 5];
+            return None;
+        }
+        self.events.rotate_right(1);
+        self.events[0] = Some(now);
+        let mut earliest = now;
+        let mut latest = now;
+        for (n, &event) in self.events.iter().enumerate().skip(1) {
+            let projected = event? + Duration::from_millis(10 * n as u64);
+            earliest = earliest.min(projected);
+            latest = latest.max(projected);
+        }
+        (latest - earliest <= Duration::from_millis(2)).then_some(earliest)
+    }
+
     fn hold(
         &mut self,
         read: Read,
@@ -112,17 +131,7 @@ impl State {
             short,
         } = read;
         let event = matches!(wake, Wake::Render);
-        let regular = event
-            && self.last.replace(now).is_some_and(|last| {
-                (9_000..=11_000).contains(&now.saturating_duration_since(last).as_micros())
-            });
-        if event {
-            self.regular = if regular && available == PERIOD {
-                self.regular.saturating_add(1)
-            } else {
-                0
-            };
-        }
+        let phase = event.then(|| self.phase(now, available)).flatten();
         if let Some(start) = self.began {
             let waited = now.saturating_duration_since(start);
             // The first skipped write leaves at least one full mixer pull.
@@ -131,7 +140,7 @@ impl State {
             if short
                 && padding >= MIN_SPARE
                 && waited < MAX_WAIT
-                && (matches!(wake, Wake::Control) || (regular && available == PERIOD * 2))
+                && (matches!(wake, Wake::Control) || (phase.is_some() && available == PERIOD * 2))
             {
                 return true;
             }
@@ -147,12 +156,11 @@ impl State {
             return false;
         }
         if short
-            && event
-            && self.regular >= 4
             && padding >= PERIOD + MIN_SPARE
-            && arm(now + MAX_WAIT)
+            && let Some(origin) = phase
+            && arm(origin + MAX_WAIT)
         {
-            self.began = Some(now);
+            self.began = Some(origin);
             stats.attempts += 1;
             return true;
         }
@@ -166,8 +174,7 @@ mod tests {
 
     fn regular_state(now: Instant) -> State {
         State {
-            regular: 3,
-            last: Some(now - Duration::from_millis(10)),
+            events: std::array::from_fn(|i| Some(now - Duration::from_millis((i + 1) as u64 * 10))),
             began: None,
         }
     }
@@ -180,6 +187,30 @@ mod tests {
             padding: 1056 - tick * PERIOD,
             short: true,
         }
+    }
+
+    #[test]
+    fn a_recovered_phase_does_not_extend_the_deadline() {
+        let t = Instant::now();
+        let mut state = regular_state(t);
+        state.events[0] = Some(t - Duration::from_micros(8_637));
+        let mut stats = WaitStats::default();
+        assert!(
+            state.hold(read(t, 1, Wake::Render), &mut stats, |limit| limit
+                == t + MAX_WAIT)
+        );
+        let mut state = regular_state(t);
+        assert!(state.hold(
+            read(t + Duration::from_micros(1_387), 1, Wake::Render),
+            &mut stats,
+            |limit| limit == t + MAX_WAIT
+        ));
+        let mut state = regular_state(t);
+        assert!(!state.hold(
+            read(t + Duration::from_micros(2_001), 1, Wake::Render),
+            &mut stats,
+            |_| panic!()
+        ));
     }
 
     #[test]
