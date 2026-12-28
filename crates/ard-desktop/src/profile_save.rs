@@ -7,7 +7,7 @@ use crate::{
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 impl App {
     pub(super) fn save_profile(&mut self) {
@@ -152,9 +152,8 @@ impl App {
         profiles::store(path, &rows).map_err(|error| tf("无法保存连接配置。{}", &[&error]))?;
         self.preference_base = None;
         if retired {
-            if self.credential_source.take().is_some() {
-                self.password.zeroize();
-                self.password_visible = false;
+            if self.credential_source.is_some() {
+                self.clear_login_password();
             }
             self.profile.remember &= !self.password.is_empty() && self.credential_source.is_none();
         }

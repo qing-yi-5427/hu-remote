@@ -1,5 +1,4 @@
 use eframe::egui::{self, Align, Layout, Sense, Stroke, Ui, Vec2, vec2};
-use zeroize::Zeroize;
 
 use crate::i18n::{self, Language, t, tf};
 use crate::profiles::{Auth, ModifierLayout, Profile, ScreenMode, VideoCodec, VirtualResolution};
@@ -7,6 +6,10 @@ use crate::theme::{self, Glyph, palette};
 use crate::{App, Notice, Verification};
 
 mod guide;
+
+pub(super) fn password_id() -> egui::Id {
+    egui::Id::new("launcher-password")
+}
 
 #[derive(Default)]
 enum FormAction {
@@ -168,6 +171,11 @@ impl App {
             || !self.settings.can_leave();
         self.home_commands(ctx, busy);
         self.sidebar(ctx, busy);
+        // A profile change can happen before the next event reaches the editor.
+        if std::mem::take(&mut self.reset_password_editor) || busy || !ctx.input(|i| i.focused) {
+            self.password_visible = false;
+            theme::forget_password_edit(ctx, password_id());
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -807,9 +815,8 @@ impl App {
                 .as_ref()
                 .is_some_and(|source| !self.profile.matches_credential(source))
         {
-            self.password.zeroize();
-            self.password_visible = false;
-            self.credential_source = None;
+            self.clear_login_password();
+            theme::forget_password_edit(ctx, password_id());
             self.inform(t("连接地址或验证方式已更改，请重新输入密码。"));
         }
         if self.profile.virtual_resolution == VirtualResolution::FixedWindow
@@ -1431,6 +1438,7 @@ fn password_field(ui: &mut Ui, label: egui::Id, password: &mut String, visible: 
             .add_sized(
                 [width, 34.0],
                 egui::TextEdit::singleline(password)
+                    .id(password_id())
                     .hint_text(egui::RichText::new(t("输入密码")).color(palette(ui).muted))
                     .margin(egui::Margin::symmetric(10, 6))
                     .password(!*visible)
@@ -1438,6 +1446,9 @@ fn password_field(ui: &mut Ui, label: egui::Id, password: &mut String, visible: 
             )
             .labelled_by(label);
         underline(ui, &response);
+        if !response.has_focus() {
+            theme::forget_password_edit(ui.ctx(), password_id());
+        }
         if response.lost_focus() || response.has_focus() {
             ui.ctx()
                 .data_mut(|m| m.insert_temp(egui::Id::new("login-enter"), true));

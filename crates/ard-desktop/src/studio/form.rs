@@ -38,10 +38,7 @@ impl Form {
 
     pub(super) fn hide(&mut self, ctx: &Context) {
         self.reveal = false;
-        // The text editor also stores the unmasked undo history under its id.
-        // Forget it on submission or cancellation, including in reveal mode.
-        ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(Self::password_id()));
-        ctx.memory_mut(|mem| mem.surrender_focus(Self::password_id()));
+        theme::forget_password_edit(ctx, Self::password_id());
     }
 
     fn back(&mut self, ctx: &Context, cfg: &mut Config) {
@@ -372,6 +369,9 @@ fn settings(ui: &mut Ui, cfg: &mut Config, message: &str, codecs: &mut Capabilit
 }
 
 fn credentials(ui: &mut Ui, cfg: &mut Config, form: &mut Form, message: &str) -> Action {
+    if !ui.input(|i| i.focused) {
+        form.hide(ui.ctx());
+    }
     let label = ui.label(t("Mac 账户名称"));
     let name = ui
         .add(
@@ -405,6 +405,9 @@ fn credentials(ui: &mut Ui, cfg: &mut Config, form: &mut Form, message: &str) ->
         }
         field_line(ui, &response);
         submit = !to_password && enter(ui, &response);
+        if !response.has_focus() {
+            theme::forget_password_edit(ui.ctx(), Form::password_id());
+        }
         let (icon, label) = if form.reveal {
             (Glyph::EyeOff, "隐藏密码")
         } else {

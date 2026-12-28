@@ -247,6 +247,12 @@ pub fn button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     ui.add(button)
 }
 
+/// TextEdit keeps an unmasked undo buffer even when the field draws bullets.
+pub fn forget_password_edit(ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
+    ctx.memory_mut(|memory| memory.surrender_focus(id));
+}
+
 const STACK_ACTIONS: f32 = 198.;
 
 /// Size a modal against the *current* viewport. A previous frame can be

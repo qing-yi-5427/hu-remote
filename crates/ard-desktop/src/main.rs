@@ -108,6 +108,7 @@ struct App {
     fixed_window_input: String,
     password: Zeroizing<String>,
     password_visible: bool,
+    reset_password_editor: bool,
     credential_source: Option<Profile>,
     preference_base: Option<Profile>,
     advanced: bool,
@@ -213,6 +214,7 @@ impl App {
             fixed_window_input: FixedWindowSize::default().to_string(),
             password: Zeroizing::new(String::new()),
             password_visible: false,
+            reset_password_editor: false,
             credential_source: None,
             preference_base: None,
             advanced: false,
@@ -331,6 +333,13 @@ impl App {
         }
     }
 
+    fn clear_login_password(&mut self) {
+        self.password.zeroize();
+        self.password_visible = false;
+        self.credential_source = None;
+        self.reset_password_editor = true;
+    }
+
     fn select_profile(&mut self, profile: Profile) {
         let refresh = self.preference_base.is_some() && profile.id == self.profile.id;
         let result = self.flush_preferences();
@@ -352,9 +361,7 @@ impl App {
         };
         self.fixed_window_input = profile.fixed_window.to_string();
         self.profile = profile;
-        self.password.zeroize();
-        self.password_visible = false;
-        self.credential_source = None;
+        self.clear_login_password();
         self.preference_error = None;
         self.advanced = self.profile.advanced_open;
         self.scroll_advanced = false;
@@ -1590,6 +1597,36 @@ mod launcher_tests {
             (&*app.profile.host, &*app.profile.port),
             ("Mini.local", "5909")
         );
+    }
+
+    #[test]
+    fn password_editor_is_private_to_the_current_focused_login() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        first_screen(&mut app, &ctx);
+        let id = super::home::password_id();
+        let edit = |app: &mut App| {
+            ctx.memory_mut(|m| m.request_focus(id));
+            app.password_visible = true;
+            app.password.push_str("fixture");
+            first_screen(app, &ctx);
+            assert!(egui::TextEdit::load_state(&ctx, id).is_some());
+        };
+        edit(&mut app);
+        app.select_profile(Profile::default());
+        first_screen(&mut app, &ctx);
+        assert!(app.password.is_empty() && !app.password_visible);
+        assert!(egui::TextEdit::load_state(&ctx, id).is_none());
+        edit(&mut app);
+        let _ = ctx.run(
+            egui::RawInput {
+                focused: false,
+                ..Default::default()
+            },
+            |ctx| app.home(ctx),
+        );
+        assert_eq!(&*app.password, "fixture");
+        assert!(!app.password_visible);
+        assert!(egui::TextEdit::load_state(&ctx, id).is_none());
     }
 
     #[test]
