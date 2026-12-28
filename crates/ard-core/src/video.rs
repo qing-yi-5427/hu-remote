@@ -185,7 +185,7 @@ pub(crate) enum Signal {
     Negotiation {
         message1: bool,
         bytes: Vec<u8>,
-        #[cfg(all(windows, feature = "qa"))]
+        #[cfg(feature = "feedback-clock")]
         read: i64,
     },
     Gate(GateAction),

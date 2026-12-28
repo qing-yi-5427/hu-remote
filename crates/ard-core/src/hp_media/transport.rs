@@ -70,7 +70,7 @@ pub(super) struct Transport {
     ports: [u16; 2],
     receiver: MediaReceiver,
     outgoing: VecDeque<Sealed>,
-    #[cfg(all(windows, feature = "qa"))]
+    #[cfg(feature = "feedback-clock")]
     clock: Option<super::feedback_clock::FeedbackClock>,
     pub sent: u64,
     pub rejected: [u64; 2],
@@ -89,11 +89,11 @@ impl Transport {
     }
 
     fn send(&mut self, packet: &Sealed) -> io::Result<bool> {
-        #[cfg(all(windows, feature = "qa"))]
+        #[cfg(feature = "feedback-clock")]
         let start = self.clock.as_ref().map(|_| super::feedback_clock::ticks());
         match self.udp[packet.channel].send_to(&packet.data[..packet.size], packet.addr) {
             Ok(sent) if sent == packet.size => {
-                #[cfg(all(windows, feature = "qa"))]
+                #[cfg(feature = "feedback-clock")]
                 if let (Some(clock), Some(start)) = (&mut self.clock, start) {
                     clock.sent(packet.channel, start);
                 }
@@ -217,7 +217,7 @@ impl MediaSession {
             ports: remote,
             receiver: MediaReceiver::default(),
             outgoing: VecDeque::new(),
-            #[cfg(all(windows, feature = "qa"))]
+            #[cfg(feature = "feedback-clock")]
             clock: super::feedback_clock::FeedbackClock::for_peer(peer),
             sent: 0,
             rejected: [0; 2],
@@ -272,6 +272,12 @@ impl MediaSession {
     }
 
     pub fn commit(&mut self, config: StreamConfig) -> io::Result<()> {
+        #[cfg(feature = "feedback-clock")]
+        let worker = self
+            .transport
+            .clock
+            .as_ref()
+            .map(|_| super::feedback_clock::ticks());
         let video = config.answer.video;
         if !(1..=4).contains(&video.stripes)
             || video.width == 0
@@ -286,9 +292,9 @@ impl MediaSession {
         self.ready = pending.queue;
         stream.startup_overflow = pending.overflow;
         self.stream = Some(stream);
-        #[cfg(all(windows, feature = "qa"))]
-        if let Some(clock) = &mut self.transport.clock {
-            clock.activated(config.generation);
+        #[cfg(feature = "feedback-clock")]
+        if let (Some(clock), Some(worker)) = (&mut self.transport.clock, worker) {
+            clock.activated(config.generation, worker);
         }
         Ok(())
     }

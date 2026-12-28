@@ -1,8 +1,18 @@
 //! Compare the final old-stream datagrams with the reader's answer and
-//! the media worker's activation. Opt-in, loopback-only, Windows QA builds.
+//! the media worker's activation. Opt-in, loopback-only QA builds.
 //! No addresses, wire bytes, SSRCs or wall-clock times leave the process.
-use std::{io::Write, net::SocketAddr};
+#[cfg(windows)]
+use std::io::Write;
+use std::net::SocketAddr;
 
+#[cfg(any(not(windows), test))]
+mod guest;
+#[cfg(not(windows))]
+pub(crate) use guest::ticks;
+#[cfg(not(windows))]
+pub use guest::{begin_probe, take_probe};
+
+#[cfg(windows)]
 pub(crate) fn ticks() -> i64 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -18,13 +28,23 @@ pub(crate) fn ticks() -> i64 {
 }
 
 fn enabled(peer: SocketAddr) -> bool {
-    peer.ip().is_loopback()
-        && std::env::var_os("HU_QA_RESIZE_CLOCK").as_deref() == Some(std::ffi::OsStr::new("1"))
-        && std::env::var_os("HU_QA_PRIVATE_DESKTOP").is_some()
+    if !peer.ip().is_loopback() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("HU_QA_RESIZE_CLOCK").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("HU_QA_PRIVATE_DESKTOP").is_some()
+    }
+    #[cfg(not(windows))]
+    guest::active()
 }
 
 pub(crate) fn received(peer: SocketAddr, generation: u64, read: i64, dispatch: i64) {
     if enabled(peer) {
+        #[cfg(not(windows))]
+        guest::received(generation, read, dispatch);
+        #[cfg(windows)]
         let _ = writeln!(
             std::io::stderr().lock(),
             "HU:RESIZE_READ {generation} {read} {dispatch}"
@@ -58,22 +78,29 @@ impl FeedbackClock {
         state.end = end;
     }
 
-    pub(super) fn activated(&mut self, next: u64) {
+    pub(super) fn activated(&mut self, next: u64, worker: i64) {
         // Outgoing packets and the active stream are owned by this one
         // worker. Only the final successful send per channel is required.
         // Emit once per change, never on the packet path.
         let activated = ticks();
         let previous = std::mem::replace(&mut self.generation, next);
-        let [audio, video] = std::mem::take(&mut self.channels);
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "HU:RESIZE_SWAP {previous} {next} {activated} {} {} {} {} {} {}",
-            audio.count,
-            audio.start,
-            audio.end,
-            video.count,
-            video.start,
-            video.end
-        );
+        let channels = std::mem::take(&mut self.channels);
+        #[cfg(not(windows))]
+        guest::activated(previous, next, worker, activated, channels);
+        #[cfg(windows)]
+        {
+            debug_assert!(worker <= activated);
+            let [audio, video] = channels;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "HU:RESIZE_SWAP {previous} {next} {activated} {} {} {} {} {} {}",
+                audio.count,
+                audio.start,
+                audio.end,
+                video.count,
+                video.start,
+                video.end
+            );
+        }
     }
 }

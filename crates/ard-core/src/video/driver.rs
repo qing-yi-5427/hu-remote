@@ -323,10 +323,10 @@ impl<'a> Driver<'a> {
             Signal::Negotiation {
                 message1,
                 bytes,
-                #[cfg(all(windows, feature = "qa"))]
+                #[cfg(feature = "feedback-clock")]
                 read,
             } => {
-                #[cfg(all(windows, feature = "qa"))]
+                #[cfg(feature = "feedback-clock")]
                 let (before, dispatch) = (self.committed, crate::hp_media::feedback_clock::ticks());
                 if !self.route.hp() {
                     return Ok(());
@@ -337,7 +337,7 @@ impl<'a> Driver<'a> {
                 } else {
                     Input::Answer(&bytes)
                 })?;
-                #[cfg(all(windows, feature = "qa"))]
+                #[cfg(feature = "feedback-clock")]
                 if !message1
                     && before != self.committed
                     && let Some(generation) = self.committed

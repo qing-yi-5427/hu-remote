@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-qa = []
+qa = ["feedback-clock"]
+feedback-clock = []
 
 [dependencies]
 ard-resolve = { path = "../ard-resolve" }
