@@ -214,7 +214,9 @@ fn exercise(endpoint: &IMMDevice, cap: u32, hold: usize) -> Result<bool> {
         eprintln!(
             "fixed_schema=1 hold={hold} capacity={cap} allocated={physical} period={period} clock_hz={hz}"
         );
-        for (n, (c, history)) in checks.iter().zip(records.chunks_exact(CYCLES)).enumerate() {
+        let (histories, tail) = records.as_chunks::<CYCLES>();
+        ok &= tail.is_empty() && histories.len() == checks.len();
+        for (n, (c, history)) in checks.iter().zip(histories).enumerate() {
             eprintln!(
                 "fixed_window={n} ack={} bits={} changes={} position={} elapsed={} ledger={}",
                 c.acknowledged,
