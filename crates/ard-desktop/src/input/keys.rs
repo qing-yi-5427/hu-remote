@@ -382,10 +382,15 @@ impl SpecialKeys {
     pub fn forget_unsent(&mut self) {
         self.held.clear();
     }
-    pub fn release(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
+    /// The IME may consume the physical keyup. Keep observing this HWND
+    /// so the next shortcut after composition still has left/right identity.
+    pub fn release_held(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
         for symbol in std::mem::take(&mut self.held) {
             send(Output::Key(symbol, false));
         }
+    }
+    pub fn release(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
+        self.release_held(send);
         self.capture = Capture::default();
         self.composing = false;
     }
@@ -458,6 +463,13 @@ pub(super) fn text_chunks(mut text: &str, send: &mut impl FnMut(Output<'_>) -> b
         }
         text = &text[end..];
     }
+}
+
+#[cfg(test)]
+pub(super) fn special_edge(vk: u16, down: bool) -> Frame {
+    let mut pending = Pending::default();
+    pending.observe(vk, down, 0, 0);
+    pending.drain()
 }
 
 #[cfg(test)]

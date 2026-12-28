@@ -23,7 +23,7 @@
 | `node qa/native/exchange-reference.mjs` | 10 个上传、下载和还原后剪贴板向量吻合 |
 | Rust 核心交换与预处理 | 19 通过，含只读切换、写入顺序、读取取消、解码中撤销、流式写入与压缩预算 |
 | Windows PNG、DIBV5 和写入守护纯测试 | 6 通过 |
-| 桌面输入、剪贴板与交换 | 79 通过，8 个外部驱动测试默认跳过 |
+| 桌面输入、剪贴板与交换 | 80 通过，8 个外部驱动测试默认跳过 |
 | `node qa/native/input/compare.mjs` | 旧版与 Rust 输入差分通过，详见 docs/native/input.md |
 | `node qa/native/exchange_windows/compare.mjs` | 192 个 v0.3.5 图片状态场景的读取、发送和去重写回计数吻合 |
 | `python -B qa/native/exchange_windows/loopback.py` | 加密回环通过，255 条加密记录，22 个按键事件，0 个遗留按键 |

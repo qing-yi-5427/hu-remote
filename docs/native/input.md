@@ -31,7 +31,9 @@ node --test vendor/viewer/ard/tests/test.studio-text.js vendor/viewer/ard/tests/
 
 ### 2026-12-29 图片粘贴与按键释放复查
 
-输入单元测试现有 46 项通过、3 项外部驱动。用 v0.3.5 的 `studio-text.js` 和 `studio-images.js` 驱动延迟的合成 PNG，新增 16 组差分，覆盖左右 Command、成功或失败、继续按住或提前松开 Command、随后按 A 或 B。旧版与 Rust 的按键、方向和顺序全部一致。
+输入单元测试现有 47 项通过、3 项外部驱动。用 v0.3.5 的 `studio-text.js` 和 `studio-images.js` 驱动延迟的合成 PNG，新增 16 组差分，覆盖左右 Command、成功或失败、继续按住或提前松开 Command、随后按 A 或 B。旧版与 Rust 的按键、方向和顺序全部一致。
+
+本地预编辑开始时，普通键、直通 Caps Lock 及菜单键等已按下的特殊键均先在 Mac 端释放。保留前台窗口的键盘观察，预编辑中由输入法接管的松键不会在远端重复，也不会导致后续快捷键失效。合成事件覆盖先 `Commit` 后 `Disabled`，以及 Windows 上可能出现的相反顺序，检查中、韩文和表情字符只提交一次。
 
 等待图片准备时，`input/deferred.rs` 仅在查看器内暂存后续按键和已提交文本，指针移动继续实时传输。成功后先在同一会话入队图片，再按原次序提交粘贴与后续按键。按键已松开的情况不需要重新合成第二次 Command。准备失败时丢弃对应的粘贴，保留随后的普通输入。仅在同一会话和同一 Windows 剪贴板序号下允许延后的 Mac 复制更新本地。
 

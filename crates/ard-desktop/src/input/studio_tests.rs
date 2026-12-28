@@ -543,6 +543,43 @@ fn direct_two_finger_timeout_selects_pinch_and_uses_capability_or_ctrl_fallback(
 }
 
 #[test]
+fn ime_owns_special_keyups_and_releases_previous_shortcuts_exactly_once() {
+    use egui::ImeEvent::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_APPS, VK_CAPITAL};
+    for (vk, symbol) in [(VK_APPS, 0xff67), (VK_CAPITAL, 0xffe5)] {
+        let mut h = Harness::default();
+        h.state().config.caps_lock_passthrough = true;
+        let edge = |h: &mut Harness, down| {
+            let mut out = Vec::new();
+            h.input.native_keys(
+                &mut keys::special_edge(vk, down),
+                None,
+                &h.options,
+                &mut |event| {
+                    let Output::Key(key, down) = event else {
+                        panic!("unexpected output")
+                    };
+                    out.push((key, down));
+                    true
+                },
+            );
+            out
+        };
+        assert_eq!(edge(&mut h, true), [(symbol, true)]);
+        assert_eq!(
+            h.frame(0.1, &[Event::Ime(Enabled), Event::Ime(Preedit("n".into()))]),
+            [Output::Key(symbol, false)]
+        );
+        assert!(edge(&mut h, false).is_empty());
+        assert!(h.frame(0.2, &[Event::Ime(Disabled)]).is_empty());
+        assert!(h.state().keys.is_empty());
+        assert!(h.input.captured);
+        assert_eq!(edge(&mut h, true), [(symbol, true)]);
+        assert_eq!(edge(&mut h, false), [(symbol, false)]);
+    }
+}
+
+#[test]
 fn ime_preedit_never_types_physical_keys_and_a_commit_is_forwarded_once() {
     use egui::ImeEvent::*;
     let mut h = Harness::default();
@@ -559,6 +596,13 @@ fn ime_preedit_never_types_physical_keys_and_a_commit_is_forwarded_once() {
         Event::Ime(Disabled),
         Event::Text("你🙂".to_owned()),
         key(Key::Enter, false),
+        // Win32 sends Preedit("", None) before the completed string,
+        // which egui-winit translates to Disabled ahead of Commit.
+        Event::Ime(Enabled),
+        Event::Ime(Preedit("ㅎ".to_owned())),
+        Event::Ime(Disabled),
+        Event::Ime(Commit("한".to_owned())),
+        Event::Text("한".to_owned()),
     ];
     h.input.process_events(
         (&events, (Modifiers::NONE, Some(h.hover))),
@@ -574,7 +618,7 @@ fn ime_preedit_never_types_physical_keys_and_a_commit_is_forwarded_once() {
         },
         &mut |_| panic!("IME cannot trigger clipboard sync"),
     );
-    assert_eq!(out, ["你🙂"]);
+    assert_eq!(out, ["你🙂", "한"]);
     assert_eq!(
         h.frame(
             0.2,

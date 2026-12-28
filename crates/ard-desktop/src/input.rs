@@ -711,6 +711,7 @@ impl RemoteInput {
                         match ime {
                             egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_) => {
                                 s.keys.composing = true;
+                                s.keys.release_held(send);
                                 s.pending_paste = None;
                                 self.paste_pending_release = false;
                                 shortcuts = Default::default();
