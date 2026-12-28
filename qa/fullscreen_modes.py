@@ -5,9 +5,109 @@ import json
 import sys
 import time
 from datetime import datetime, timezone
+from fractions import Fraction
 
 
-def windows_reader():
+def _mode_index(packed, flags):
+    # DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE packs the real mode in the
+    # upper 16 bits. The low half is a clone group or a desktop-image index.
+    return packed >> 16 if flags & 8 else packed
+
+
+def _active_paths(bind, w):
+    """Map active CCD source/target pairs to GDI names, not enumeration order."""
+    u32 = w.DWORD
+    count = c.POINTER(u32)
+
+    class Luid(c.Structure):
+        _fields_ = [("low", u32), ("high", w.LONG)]
+
+        def key(self):
+            return f"{self.high & 0xffffffff:08x}:{self.low:08x}"
+
+    class Source(c.Structure):
+        _fields_ = [("adapter", Luid), ("id", u32), ("index", u32), ("status", u32)]
+
+    class Target(c.Structure):
+        _fields_ = [("adapter", Luid), ("id", u32), ("index", u32),
+                    ("output", u32), ("rotation", u32), ("scaling", u32),
+                    ("refresh", u32 * 2), ("scan", u32), ("available", w.BOOL),
+                    ("status", u32)]
+
+    class Path(c.Structure):
+        _fields_ = [("source", Source), ("target", Target), ("flags", u32)]
+
+    class Signal(c.Structure):
+        _fields_ = [("pixelRate", c.c_uint64), ("hSync", u32 * 2), ("vSync", u32 * 2),
+                    ("active", u32 * 2), ("total", u32 * 2), ("standard", u32), ("scan", u32)]
+
+    class Desktop(c.Structure):
+        _fields_ = [("pixels", u32 * 2), ("format", u32), ("pos", w.POINT)]
+
+    class Contents(c.Union):
+        _fields_ = [("desktop", Desktop), ("signal", Signal)]
+
+    class Mode(c.Structure):
+        _fields_ = [("kind", u32), ("id", u32), ("adapter", Luid), ("data", Contents)]
+
+    class SourceName(c.Structure):
+        _fields_ = [("kind", u32), ("size", u32), ("adapter", Luid), ("id", u32),
+                    ("name", w.WCHAR * 32)]
+
+    assert (c.sizeof(Path), c.sizeof(Mode), c.sizeof(SourceName)) == (72, 64, 84)
+    sizes = bind("GetDisplayConfigBufferSizes", w.LONG, u32, count, count)
+    query = bind("QueryDisplayConfig", w.LONG, u32, count, c.POINTER(Path),
+                 count, c.POINTER(Mode), c.c_void_p)
+    device = bind("DisplayConfigGetDeviceInfo", w.LONG, c.POINTER(SourceName))
+    # QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE; ask Windows 11 to
+    # distinguish the virtual path refresh rate from physical vSync.
+    options = 0x12 | (0x40 if sys.getwindowsversion().build >= 22000 else 0)
+
+    def read():
+        n, m = u32(), u32()
+        code = sizes(options, c.byref(n), c.byref(m))
+        if code:
+            raise c.WinError(code)
+        paths, modes = (Path * n.value)(), (Mode * m.value)()
+        code = query(options, c.byref(n), paths, c.byref(m), modes, None)
+        if code:
+            # Even ERROR_INSUFFICIENT_BUFFER can signal a topology change
+            # between these calls. Log the missed sample rather than hiding it.
+            raise c.WinError(code)
+
+        def checked_mode(endpoint, flags, kind):
+            index = _mode_index(endpoint.index, flags)
+            if index >= m.value:
+                raise RuntimeError("Missing active display mode index")
+            mode = modes[index]
+            if (mode.kind, mode.id, mode.adapter.key()) != (kind, endpoint.id, endpoint.adapter.key()):
+                raise RuntimeError("Display mode does not match active endpoint")
+            return mode.data
+
+        result = {}
+        for path in paths[:n.value]:
+            src, dst = path.source, path.target
+            name = SourceName(1, c.sizeof(SourceName), src.adapter, src.id)
+            code = device(c.byref(name))
+            if code:
+                raise c.WinError(code)
+            desktop = checked_mode(src, path.flags, 1).desktop
+            signal = checked_mode(dst, path.flags, 2).signal
+            result.setdefault(name.name, []).append(dict(
+                adapter=dst.adapter.key(), targetId=dst.id, sourceAdapter=src.adapter.key(),
+                sourceId=src.id, sourcePixels=list(desktop.pixels),
+                pixels=list(signal.active), hz=list(signal.vSync), pathHz=list(dst.refresh),
+                rotation=dst.rotation, scan=signal.scan, scaling=dst.scaling,
+                boost=bool(path.flags & 0x10), available=bool(dst.available)))
+        for targets in result.values():
+            targets.sort(key=lambda t: (t["adapter"], t["targetId"]))
+        return result
+
+    return read
+
+
+def windows_reader(hwnd=None):
+    """Pin a window once. Pass hwnd=0 to sample outputs independently of any window."""
     from ctypes import wintypes as w
 
     user = c.WinDLL("user32", use_last_error=True)
@@ -37,9 +137,17 @@ def windows_reader():
                     ("flags", w.DWORD), ("hz", w.DWORD), ("rest", w.DWORD * 8)]
 
     assert c.sizeof(Mode) == 220 and Mode.hz.offset == 184
-    check(bind("SetThreadDpiAwarenessContext", w.HANDLE, w.HANDLE)(-4))
-    hwnd = check(bind("GetForegroundWindow", w.HWND)())
+    context = bind("SetThreadDpiAwarenessContext", w.HANDLE, w.HANDLE)
+    paths = _active_paths(bind, w)
+    if hwnd is None:
+        hwnd = check(bind("GetForegroundWindow", w.HWND)())
+    window_pid = bind("GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
+    owner = w.DWORD()
+    if hwnd:
+        check(window_pid(hwnd, c.byref(owner)))
     rect = bind("GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+    client = bind("GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+    iconic = bind("IsIconic", w.BOOL, w.HWND)
     zoomed = bind("IsZoomed", w.BOOL, w.HWND)
     dpi = bind("GetDpiForWindow", w.UINT, w.HWND)
     nearest = bind("MonitorFromWindow", w.HANDLE, w.HWND, w.DWORD)
@@ -54,11 +162,12 @@ def windows_reader():
     def edges(r):
         return [r.left, r.top, r.right, r.bottom]
 
-    def read():
+    def sample():
         handles, displays = [], {}
         visit = callback(lambda handle, *_: handles.append(handle) is None)
         check(enum(None, None, visit, 0))
-        current = check(nearest(hwnd, 2))
+        current = check(nearest(hwnd, 2)) if hwnd else None
+        signals = paths()
         target = None
         for handle in handles:
             monitor, mode = Info(), Mode()
@@ -71,22 +180,43 @@ def windows_reader():
             if current == handle:
                 target = monitor.device
             displays[monitor.device] = dict(
-                bounds=edges(monitor.bounds), primary=bool(monitor.flags & 1),
-                pixels=[mode.width, mode.height], hz=mode.hz, dpi=x.value)
+                bounds=edges(monitor.bounds), work=edges(monitor.work), primary=bool(monitor.flags & 1),
+                pixels=[mode.width, mode.height], hz=mode.hz, dpi=x.value,
+                signals=signals.get(monitor.device, []))
+        if not displays or displays.keys() != signals.keys():
+            raise RuntimeError("Active display paths and desktop monitors disagree")
+        if not hwnd:
+            return dict(displays=displays)
         if target is None:
             raise RuntimeError("Target monitor disappeared")
-        bounds = w.RECT()
+        bounds, area, pid = w.RECT(), w.RECT(), w.DWORD()
         check(rect(hwnd, c.byref(bounds)))
+        check(client(hwnd, c.byref(area)))
+        check(window_pid(hwnd, c.byref(pid)))
+        if pid.value != owner.value:
+            raise RuntimeError("Window owner changed")
         return dict(displays=displays, window=dict(
-            display=target, bounds=edges(bounds), maximized=bool(zoomed(hwnd)), dpi=check(dpi(hwnd))))
+            hwnd=hwnd, pid=pid.value, display=target, bounds=edges(bounds), client=[area.right, area.bottom],
+            maximized=bool(zoomed(hwnd)), minimized=bool(iconic(hwnd)), dpi=check(dpi(hwnd))))
+
+    def read():
+        previous = check(context(-4))  # Per-monitor aware v2, on this thread only.
+        try:
+            return sample()
+        finally:
+            check(context(previous))
 
     return read
 
 
 def mac_reader():
+    # Kept self-contained so the same reader can run via a fresh SSH process.
+    import ctypes as c
+
     cg = c.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
     uid, ptr = c.c_uint32, c.c_void_p
     cg.CGGetActiveDisplayList.argtypes = [uid, c.POINTER(uid), c.POINTER(uid)]
+    cg.CGGetOnlineDisplayList.argtypes = cg.CGGetActiveDisplayList.argtypes
     cg.CGDisplayCopyDisplayMode.argtypes = [uid]
     cg.CGDisplayCopyDisplayMode.restype = ptr
     cg.CGDisplayModeRelease.argtypes = [ptr]
@@ -98,16 +228,32 @@ def mac_reader():
         fn.restype = c.c_double if key == "RefreshRate" else c.c_size_t
         getters[key] = fn
 
+    def unavailable(reason):
+        # A process started before the virtual display existed may only see
+        # its online ID. That ID alone is not a reading of the display mode.
+        ids, count = (uid * 32)(), uid()
+        code = cg.CGGetOnlineDisplayList(len(ids), ids, c.byref(count))
+        detail = f"CGGetOnlineDisplayList error {code}" if code else f"online IDs {ids[:count.value]}"
+        raise RuntimeError(
+            f"{reason} ({detail}). After the virtual display is streaming, start a fresh SSH "
+            "session and Python process in the same Mac login, then capture again.")
+
     def read():
         ids, count, displays = (uid * 32)(), uid(), {}
-        if cg.CGGetActiveDisplayList(len(ids), ids, c.byref(count)) or not count.value:
-            raise RuntimeError("Cannot enumerate Mac displays")
+        code = cg.CGGetActiveDisplayList(len(ids), ids, c.byref(count))
+        if code:
+            unavailable(f"CGGetActiveDisplayList error {code}")
+        if not count.value:
+            unavailable("CGGetActiveDisplayList returned no active displays")
         for display in ids[:count.value]:
             mode = cg.CGDisplayCopyDisplayMode(display)
             if not mode:
-                raise RuntimeError("Cannot read Mac display mode")
+                unavailable(f"CGDisplayCopyDisplayMode returned no mode for display {display}")
             try:
-                displays[str(display)] = {key: fn(mode) for key, fn in getters.items()}
+                result = {key: fn(mode) for key, fn in getters.items()}
+                if min(result[k] for k in ("Width", "Height", "PixelWidth", "PixelHeight")) <= 0:
+                    unavailable(f"Missing Mac display dimensions for display {display}")
+                displays[str(display)] = result
             finally:
                 cg.CGDisplayModeRelease(mode)
         return dict(displays=displays)
@@ -115,58 +261,161 @@ def mac_reader():
     return read
 
 
-def verdict(samples):
-    """Compare every output, including transitions which later revert."""
-    first, last = samples[0], samples[-1]
-    window = first["window"]
-    display = window["display"]
+def _quality(samples, max_gap_ms):
     failures = []
+    if len(samples) < 2 or any(s.get("error") or not s.get("displays") for s in samples):
+        failures.append("inconclusive: missing or failed display sample")
+    if max_gap_ms is not None:
+        previous = None
+        for sample in samples:
+            now = sample.get("elapsedMs")
+            if (now is None or sample.get("readMs", 0) > max_gap_ms or
+                    (previous is not None and not 0 < now - previous <= max_gap_ms)):
+                failures.append("inconclusive: invalid or excessive sampling gap")
+                break
+            previous = now
+    return failures
+
+
+def _signal_key(signal):
+    # Keep both raw fractions in the trace, but compare rates numerically.
+    for field in ("pixels", "sourcePixels", "hz", "pathHz"):
+        if len(signal[field]) != 2 or min(signal[field]) <= 0:
+            raise ValueError("invalid signal dimensions or rate")
+    if not signal["available"] or signal["targetId"] is None or not signal["adapter"]:
+        raise ValueError("unavailable output")
+    return {**signal, "hz": Fraction(*signal["hz"]), "pathHz": Fraction(*signal["pathHz"])}
+
+
+def display_verdict(samples, *, max_gap_ms=None):
+    """Compare outputs independently of window movement and taskbar work-area changes."""
+    failures = _quality(samples, max_gap_ms)
+    baseline = None
     for sample in samples:
-        if sample["displays"] != first["displays"]:
-            failures.append("Windows display mode, DPI or topology changed")
-            break
+        if not sample.get("displays"):
+            continue
+        modes, signals = {}, {}
+        for name, d in sample["displays"].items():
+            try:
+                modes[name] = [d[k] for k in ("bounds", "primary", "pixels", "hz", "dpi")]
+                if len(d["pixels"]) != 2 or min(d["pixels"]) <= 0 or d["dpi"] <= 0 or d["hz"] <= 1:
+                    raise ValueError("unknown desktop mode")
+                signals[name] = [_signal_key(s) for s in d["signals"]]
+                if not signals[name]:
+                    raise ValueError("missing signal")
+            except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                failures.append(f"inconclusive: missing desktop mode or active signal on {name}")
+        if baseline is None:
+            baseline = modes, signals
+        elif modes.keys() != baseline[0].keys():
+            failures.append("Windows display mode: topology changed")
+        else:
+            for name in modes:
+                if modes[name] != baseline[0][name]:
+                    failures.append(f"Windows display mode: desktop or DPI changed on {name}")
+                if signals.get(name) != baseline[1].get(name):
+                    failures.append(f"Windows display mode: active signal or output path changed on {name}")
+    return list(dict.fromkeys(failures))
+
+
+def verdict(samples, *, cycles=1, max_gap_ms=None):
+    """Require a distinct fullscreen entry and full restoration for each requested cycle."""
+    failures = display_verdict(samples, max_gap_ms=max_gap_ms)
+    if not samples or any(not s.get("window") for s in samples):
+        return failures + ["inconclusive: missing window sample"]
+    window = samples[0]["window"]
+    display = window["display"]
     if any(s["window"]["display"] != display for s in samples):
         failures.append("window changed monitor")
-    if last["window"] != window:
+    if any(s["window"].get("minimized") for s in samples):
+        failures.append("window minimized during capture")
+    if samples[-1]["window"] != window:
         failures.append("window bounds, DPI or maximization did not restore")
-    full = first["displays"][display]["bounds"]
-    if window["bounds"] == full or not any(s["window"]["bounds"] == full for s in samples):
-        failures.append("inconclusive: no distinct fullscreen entry on the original monitor")
-    if any(d["hz"] <= 1 for d in first["displays"].values()):
-        failures.append("inconclusive: Windows did not report a refresh rate")
+    monitor = samples[0].get("displays", {}).get(display, {})
+    full = monitor.get("bounds")
+    if not full or (window["bounds"] == full and not window["maximized"]):
+        return failures + ["inconclusive: no distinct fullscreen entry on the original monitor"]
+    size = [full[2] - full[0], full[3] - full[1]]
+    entered, completed = False, 0
+    for sample in samples:
+        current = sample["window"]
+        if current == window:
+            if entered:
+                completed += 1
+                entered = False
+        elif (current["display"] == display and current["bounds"] == full and
+              current["dpi"] == monitor.get("dpi") and current.get("client", size) == size and
+              (window["bounds"] != full or not current["maximized"])):
+            entered = True
+    if cycles < 1 or completed < cycles:
+        failures.append(f"inconclusive: observed {completed} of {cycles} requested fullscreen cycles")
     return failures
+
+
+def capture(read, seconds, interval_ms):
+    """Always preserve timestamps, including unchanged samples and failed reads."""
+    start = time.monotonic()
+    while True:
+        now = time.monotonic()
+        stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        try:
+            sample = read()
+        except (OSError, RuntimeError) as exc:
+            sample = dict(error=str(exc))
+        yield dict(utc=stamp, platform=sys.platform, elapsedMs=round((now - start) * 1000, 3),
+                   readMs=round((time.monotonic() - now) * 1000, 3), **sample)
+        if now - start >= seconds:
+            return
+        time.sleep(max(0, now + interval_ms / 1000 - time.monotonic()))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=int, default=20)
     parser.add_argument("--out", required=True, help="new JSONL file")
+    parser.add_argument("--interval-ms", type=int, default=50, help="target sampling period")
+    parser.add_argument("--cycles", type=int, default=1, help="minimum complete F11 cycles on Windows")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--hwnd", type=lambda value: int(value, 0), help="pin a Windows HWND, decimal or hex")
+    target.add_argument("--displays-only", action="store_true", help="skip the Windows window check")
     args = parser.parse_args()
     if sys.platform not in ("win32", "darwin") or args.seconds < 5:
         parser.error("run on Windows or macOS for at least five seconds")
     windows = sys.platform == "win32"
-    if windows:
-        print("Focus the windowed Hu Remote within 5 s. Toggle F11 twice during capture.", flush=True)
+    if args.cycles < 1 or not 5 <= args.interval_ms <= 1000:
+        parser.error("use a positive cycle count and a sampling period of 5 to 1000 ms")
+    if args.hwnd is not None and args.hwnd <= 0:
+        parser.error("use a positive window handle")
+    if not windows and (args.hwnd is not None or args.displays_only):
+        parser.error("--hwnd and --displays-only are for Windows")
+    if args.cycles != 1 and (not windows or args.displays_only):
+        parser.error("--cycles requires a Windows window")
+    if windows and not args.displays_only and args.hwnd is None:
+        print("Focus the windowed Hu Remote within 5 s. Toggle F11 twice per cycle.", flush=True)
         time.sleep(5)
-    read = windows_reader() if windows else mac_reader()
+    read = windows_reader(0 if args.displays_only else args.hwnd) if windows else mac_reader()
     samples = []
     with open(args.out, "x", encoding="utf-8") as out:
-        start = time.monotonic()
-        while True:
-            sample = read()
-            if not samples or sample != samples[-1]:
-                stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-                print(json.dumps(dict(utc=stamp, platform=sys.platform, **sample)), file=out, flush=True)
-                samples.append(sample)
-            if time.monotonic() - start >= args.seconds:
-                break
-            time.sleep(0.1)
+        for sample in capture(read, args.seconds, args.interval_ms):
+            print(json.dumps(sample), file=out, flush=True)
+            samples.append(sample)
+    gap = max(50, args.interval_ms * 3)
     if windows:
-        failures = verdict(samples)
+        failures = (display_verdict(samples, max_gap_ms=gap) if args.displays_only else
+                    verdict(samples, cycles=args.cycles, max_gap_ms=gap))
         if failures:
             sys.exit("\n".join(failures))
-        print("PASS: sampled Windows modes and window restore. Mac not assessed.")
+        scope = "outputs only" if args.displays_only else "outputs and window restore"
+        print(f"PASS: sampled Windows {scope}. Mac not assessed.")
     else:
+        failures = _quality(samples, gap)
+        if failures:
+            first_error = next((s["error"] for s in samples if s.get("error")), None)
+            if first_error:
+                failures.append(first_error)
+            sys.exit("\n".join(failures))
+        if any(d["RefreshRate"] <= 0 for s in samples for d in s["displays"].values()):
+            print("Some Mac modes have unknown refresh rates. Do not interpret them as 0 Hz.")
         print("Mac trace only. Compare display IDs, mode pixels and logical dimensions.")
 
 
