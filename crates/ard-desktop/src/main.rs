@@ -776,7 +776,7 @@ impl App {
         }
         self.placement.restore(ctx, self.hwnd, &launcher, HOME_MIN);
         if fullscreen {
-            launcher.enter_fullscreen(ctx, self.hwnd);
+            self.placement.enter_fullscreen(ctx, self.hwnd, &launcher);
         }
         self.fullscreen_restore = fullscreen.then_some(launcher);
     }
@@ -822,7 +822,7 @@ impl App {
                     ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
                 }
             }
-            restore.enter_fullscreen(ctx, self.hwnd);
+            self.placement.enter_fullscreen(ctx, self.hwnd, &restore);
             self.fullscreen_restore = Some(restore);
             self.placement.changed(ctx);
         } else {
@@ -858,9 +858,9 @@ impl App {
                 .unwrap_or_else(|| self.placement.snapshot(ctx, self.hwnd, false));
             self.set_fullscreen(ctx, false);
             restore.unmaximize(ctx, self.hwnd);
-            self.mini_restore = Some(restore);
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MINI_MIN));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(550.0, 367.0)));
+            restore.place_mini(ctx, self.hwnd, vec2(550.0, 367.0));
+            self.mini_restore = Some(restore);
         } else {
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(HOME_MIN));
             if let Some(restore) = self.mini_restore.take() {

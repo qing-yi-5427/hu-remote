@@ -81,6 +81,13 @@ impl Placement {
         self.maximized
     }
 
+    /// Shrinking a straddling window in place can put its entire title bar
+    /// in a desktop gap. Keep the small window on the entry display without
+    /// changing the original normal rectangle or the per-machine layout.
+    pub fn mini_position(&self, hwnd: isize, client: [u32; 2]) -> Option<[i32; 2]> {
+        Display::target(Some(self), hwnd).mini_position(self, client)
+    }
+
     fn read(hwnd: HWND, previous: Option<&Self>, fixed_caption: Option<f64>) -> Option<Self> {
         // SAFETY: these APIs query the viewer's HWND and write only to local
         // rectangles. A destroyed or minimized window has no usable geometry.
@@ -373,6 +380,22 @@ impl Display {
 
     pub fn scale(&self) -> f64 {
         f64::from(self.dpi) / 96.0
+    }
+
+    fn mini_position(&self, saved: &Placement, client: [u32; 2]) -> Option<[i32; 2]> {
+        let same = saved.display == self.name && saved.dpi == self.dpi;
+        let offset = std::array::from_fn(|i| {
+            let limit = self.area[i].saturating_sub(client[i]) as i32;
+            if same {
+                saved.offset[i].clamp(0, limit)
+            } else {
+                limit / 2
+            }
+        });
+        // SW_RESTORE may still use a maximized window's old monitor. A
+        // regular window with a usable position needs no extra move.
+        (!same || saved.maximized || offset != saved.offset)
+            .then(|| [self.origin[0] + offset[0], self.origin[1] + offset[1]])
     }
 
     fn exact_geometry(&self, saved: &Placement) -> Option<Geometry> {
@@ -849,6 +872,34 @@ mod tests {
         let single = display.geometry(Some(&saved), DEFAULT, MIN, None);
         assert_eq!(single.position, Some([3840, 201]));
         assert_eq!(single.client, [2160, 1746]);
+    }
+
+    #[test]
+    fn mini_keeps_both_viewers_out_of_a_desktop_gap_without_moving_the_restore_target() {
+        let (mut display, mut saved) = sample();
+        display.other_work_areas = vec![[0, 0, 3840, 2160]];
+        saved.offset = [-990, 41];
+        saved.client = [2000, 1000];
+        let original = display.exact_geometry(&saved).unwrap();
+        assert_eq!(original.position, Some([2850, -610]));
+        for size in [[720, 495], [825, 551]] {
+            assert_eq!(display.mini_position(&saved, size), Some([3840, -610]));
+            assert_eq!(display.exact_geometry(&saved), Some(original));
+        }
+        saved.offset = [172, 374];
+        assert_eq!(display.mini_position(&saved, [720, 495]), None);
+        saved.maximized = true;
+        assert_eq!(
+            display.mini_position(&saved, [720, 495]),
+            Some([4012, -277])
+        );
+        saved.offset = [1990, 3610];
+        assert_eq!(
+            display.mini_position(&saved, [720, 495]),
+            Some([5280, 2694])
+        );
+        let other = secondary(96);
+        assert_eq!(other.mini_position(&saved, [480, 330]), Some([-2160, 155]));
     }
 
     #[test]

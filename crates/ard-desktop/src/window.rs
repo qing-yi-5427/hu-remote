@@ -5,6 +5,7 @@ use ard_links::window_size::{
 };
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand, pos2, vec2};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
@@ -19,6 +20,24 @@ use windows_sys::Win32::UI::{
 };
 
 const SETTLE: Duration = Duration::from_millis(225);
+
+// This attribute is write-only and scoped to our root HWND. We own its
+// default (FALSE). Leave the user's system-wide animation settings alone.
+fn suppress_transitions(hwnd: isize, suppress: bool) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let value = i32::from(suppress);
+    // SAFETY: DWM copies the BOOL during the call on the window's UI thread.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as HWND,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            (&raw const value).cast(),
+            size_of::<i32>() as u32,
+        ) >= 0
+    }
+}
 
 // Winit's undecorated window has no non-client border. Let Windows own
 // sizing and cursor selection so a resize never becomes a press on the Mac.
@@ -130,14 +149,18 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn enter_fullscreen(&self, ctx: &egui::Context, hwnd: isize) {
-        // Winit clamps an undecorated, maximized HWND to rcWork during
-        // WM_NCCALCSIZE, even when its outer bounds cover the entire monitor.
-        // Leave maximized first and retain it in the restore snapshot.
-        if self.maximized {
-            self.unmaximize(ctx, hwnd);
+    pub fn place_mini(&self, ctx: &egui::Context, hwnd: isize, size: Vec2) {
+        let pixels = ctx.pixels_per_point();
+        let client = [size.x, size.y].map(|n| (n * pixels).round() as u32);
+        if let Some(saved) = &self.saved
+            && let Some([x, y]) = saved.mini_position(hwnd, client)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(
+                x as f32 / pixels,
+                y as f32 / pixels,
+            )));
         }
-        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
     }
 
     pub fn unmaximize(&self, ctx: &egui::Context, hwnd: isize) {
@@ -230,6 +253,7 @@ fn apply_windowed_bounds(hwnd: isize, geometry: Geometry) -> bool {
 #[derive(Default)]
 pub struct Placement {
     after_fullscreen: Option<(Snapshot, Vec2)>,
+    transition_frame: Option<u64>,
     minimum_scale: Option<f32>,
     normal: Option<NormalBounds>,
     settle_until: Option<Instant>,
@@ -275,6 +299,26 @@ impl Remembered {
 }
 
 impl Placement {
+    fn skip_maximize_animation(&mut self, ctx: &egui::Context, hwnd: isize) {
+        // Avoid animating through a temporary ordinary window on the way
+        // to/from borderless. eframe applies commands after painting, so
+        // restore normal animations on the next frame, not in this call.
+        if self.transition_frame.is_some() || suppress_transitions(hwnd, true) {
+            self.transition_frame = Some(ctx.cumulative_frame_nr());
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn enter_fullscreen(&mut self, ctx: &egui::Context, hwnd: isize, snapshot: &Snapshot) {
+        // Winit clamps an undecorated maximized HWND to rcWork during
+        // WM_NCCALCSIZE. Leave maximized before entering borderless.
+        if snapshot.maximized {
+            self.skip_maximize_animation(ctx, hwnd);
+            snapshot.unmaximize(ctx, hwnd);
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+    }
+
     pub fn snapshot(&mut self, ctx: &egui::Context, hwnd: isize, mini: bool) -> Snapshot {
         if let Some((snapshot, _)) = self.after_fullscreen.take() {
             return snapshot;
@@ -329,6 +373,13 @@ impl Placement {
     }
 
     pub fn observe(&mut self, ctx: &egui::Context, hwnd: isize, special: bool, min: Vec2) {
+        if self
+            .transition_frame
+            .is_some_and(|start| start != ctx.cumulative_frame_nr())
+        {
+            suppress_transitions(hwnd, false);
+            self.transition_frame = None;
+        }
         // egui-winit stores the initial minimum in physical pixels. Reissue
         // it once after a move to a different scale. Its setter touches the
         // client size, so defer it while minimized, maximized or fullscreen.
@@ -402,6 +453,9 @@ impl Placement {
         snapshot: Snapshot,
         min: Vec2,
     ) {
+        if snapshot.maximized {
+            self.skip_maximize_animation(ctx, hwnd);
+        }
         // winit restores its saved WINDOWPLACEMENT on Fullscreen(false).
         // Maximize in the same batch so no ordinary window frame is painted.
         // Check on the first windowed frame, before processing another F11.
@@ -661,6 +715,27 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_animation_scope_ends_after_the_viewport_command_batch() {
+        let ctx = egui::Context::default();
+        let mut placement = Placement::default();
+        let minimum = vec2(740., 530.);
+        // Inject a successful pause on an earlier frame. A second toggle
+        // must extend it through all passes of the new command batch.
+        placement.transition_frame = Some(u64::MAX);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            placement.skip_maximize_animation(ctx, 0);
+            placement.observe(ctx, 0, true, minimum);
+            assert_eq!(placement.transition_frame, Some(ctx.cumulative_frame_nr()));
+        });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            placement.observe(ctx, 0, true, minimum);
+            assert!(placement.transition_frame.is_none());
+            placement.skip_maximize_animation(ctx, 0);
+            assert!(placement.transition_frame.is_none(), "no HWND to update");
+        });
+    }
+
+    #[test]
     fn fullscreen_mini_roundtrip_does_not_consume_a_pending_viewer_layout() {
         let preferred = Geometry {
             position: Some([-2400, 80]),
@@ -725,7 +800,7 @@ mod tests {
             let next = placement.snapshot(ctx, 0, false);
             assert_eq!(next.saved.as_ref(), Some(&saved));
             assert!(placement.after_fullscreen.is_none());
-            next.enter_fullscreen(ctx, 0);
+            placement.enter_fullscreen(ctx, 0, &next);
         });
         assert_eq!(
             output.viewport_output[&egui::ViewportId::ROOT].commands,
@@ -750,13 +825,13 @@ mod tests {
                 .native_pixels_per_point = Some(dpi);
             let mut placement = Placement::default();
             let output = ctx.run(input, |ctx| {
-                Snapshot {
+                let snapshot = Snapshot {
                     saved: None,
                     normal: None,
                     maximized: true,
                     mini: false,
-                }
-                .enter_fullscreen(ctx, 0);
+                };
+                placement.enter_fullscreen(ctx, 0, &snapshot);
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                 placement.apply_geometry(
                     ctx,

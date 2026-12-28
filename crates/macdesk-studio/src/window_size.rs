@@ -241,7 +241,7 @@ impl ViewerWindows {
                     return;
                 }
                 let geometry = temporary_bounds(&saved, window.hwnd(), fixed, mini);
-                restore_bounds(window, geometry);
+                restore_bounds(window, geometry, fixed.is_some() && !mini);
             }
         }
     }
@@ -254,16 +254,12 @@ impl ViewerWindows {
     pub(super) fn enter_mini(&mut self, window: &Window, fixed: Option<FixedWindow>) {
         // SW_RESTORE can put a moved maximized HWND back on the old monitor.
         // Select both the position and physical size before leaving maximized.
-        let position =
-            if window.is_maximized() && !Placement::normal_on_current_monitor(window.hwnd()) {
-                self.active(fixed.is_some())
-                    .current()
-                    .and_then(|saved| temporary_bounds(saved, window.hwnd(), fixed, false).position)
-                    .or_else(|| window.current_monitor().map(|m| m.position().into()))
-            } else {
-                None
-            };
-        let bounds = mini_bounds(position, window.scale_factor());
+        let mut bounds = mini_bounds(window.scale_factor());
+        bounds.position = match self.active(fixed.is_some()).current() {
+            Some(saved) => saved.mini_position(window.hwnd(), bounds.client),
+            None if window.is_maximized() => window.current_monitor().map(|m| m.position().into()),
+            None => None,
+        };
         window.set_maximized(false);
         apply_bounds(window, bounds);
         window.set_always_on_top(true);
@@ -281,7 +277,7 @@ impl ViewerWindows {
     }
 
     fn apply_geometry(&mut self, window: &Window, fixed: bool, geometry: Geometry) {
-        restore_bounds(window, geometry);
+        restore_bounds(window, geometry, fixed);
         self.active(fixed).restored(window.hwnd());
     }
 }
@@ -346,9 +342,9 @@ impl Frame {
     }
 }
 
-fn mini_bounds(position: Option<[i32; 2]>, scale: f64) -> Geometry {
+fn mini_bounds(scale: f64) -> Geometry {
     Geometry {
-        position,
+        position: None,
         client: LogicalSize::new(480., 330.)
             .to_physical::<u32>(scale)
             .into(),
@@ -383,24 +379,32 @@ fn temporary_bounds(
     })
 }
 
-fn restore_bounds(window: &Window, geometry: Geometry) {
+fn restore_bounds(window: &Window, geometry: Geometry, fixed: bool) {
     if window.is_maximized() {
         window.set_maximized(false);
     }
-    apply_bounds(window, geometry);
+    set_normal_bounds(window, geometry, fixed);
     if geometry.maximized {
         window.set_maximized(true);
     }
 }
 
 pub(super) fn apply_bounds(window: &Window, geometry: Geometry) {
+    set_normal_bounds(window, geometry, false);
+}
+
+fn set_normal_bounds(window: &Window, geometry: Geometry, fixed: bool) {
     if let Some(position) = geometry.position.map(PhysicalPosition::<i32>::from)
         && window.outer_position().ok() != Some(position)
     {
         window.set_outer_position(position);
     }
     let size = PhysicalSize::<u32>::from(geometry.client);
-    if window.inner_size() != size {
+    if fixed {
+        // Maximized moves skip the normal DPI callback. Recheck the minimum
+        // on the destination before maximizing again, while Tao can resize.
+        FixedWindow::correct_normal_size(window, size);
+    } else if window.inner_size() != size {
         window.set_inner_size(size);
     }
 }
@@ -410,15 +414,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mini_keeps_the_entry_monitor_and_its_dpi_after_a_maximized_move() {
-        let second = mini_bounds(Some([4136, 812]), 1.5);
-        assert_eq!(second.position, Some([4136, 812]));
+    fn mini_uses_the_entry_dpi_before_leaving_maximized() {
+        let second = mini_bounds(1.5);
         assert_eq!(second.client, [720, 495]);
         assert!(!second.maximized);
-        let first = mini_bounds(Some([-1751, -304]), 1.25);
-        assert_eq!(first.position, Some([-1751, -304]));
+        let first = mini_bounds(1.25);
         assert_eq!(first.client, [600, 413]);
-        assert_eq!(mini_bounds(None, 1.0).position, None);
+        assert_eq!(mini_bounds(1.0).position, None);
     }
 
     #[test]
@@ -487,6 +489,19 @@ mod tests {
     }
 
     #[test]
+    fn small_fixed_restore_after_a_maximized_move_needs_the_destination_minimum() {
+        let fixed = FixedWindow::parse("640x480:38").unwrap();
+        let source = fixed.client_size(1.0);
+        let target = fixed.at_new_dpi(source, 1.0, 1.5);
+        assert_eq!(target, PhysicalSize::new(640, 537));
+        let stale = FixedWindow::minimum(source, 1.0).to_physical::<u32>(1.5);
+        assert_eq!(stale.width, 660);
+        assert!(stale.width > target.width);
+        let updated = FixedWindow::minimum(target, 1.5).to_physical::<u32>(1.5);
+        assert_eq!(updated, PhysicalSize::new(640, 480));
+    }
+
+    #[test]
     fn fixed_minimum_tracks_dpi_and_fits_the_mini_window_on_either_display() {
         let fixed = FixedWindow::parse("3840x2160:38").unwrap();
         let limit = FixedWindow::minimum(fixed.client_size(1.5), 1.5);
@@ -494,7 +509,7 @@ mod tests {
         assert_eq!(limit.to_physical::<u32>(1.), PhysicalSize::new(440, 320));
         for scale in [1., 1.25, 1.5, 2.] {
             let min = limit.to_physical::<u32>(scale);
-            let [width, height] = mini_bounds(None, scale).client;
+            let [width, height] = mini_bounds(scale).client;
             assert!(min.width <= width && min.height <= height);
         }
     }
