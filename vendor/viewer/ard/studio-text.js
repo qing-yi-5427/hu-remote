@@ -35,6 +35,7 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
     let nextId = 0;
     let generation = 0;
     let polling = false;
+    let localSequence;
     let attached = false;
     // Receive-only sessions must not periodically overwrite a newer
     // Windows copy with an unchanged Mac pasteboard.
@@ -83,6 +84,12 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
         const reply = await readWindows(force, copy?.forwarded ? copy.id : undefined);
         if (!valid() || !usable(rfb) || !reply || requested?.resolve) return false;
         if (!force && activeCopy(rfb)) return false;
+        // Native reads advance the sequence checked by automatic writes.
+        // An older Mac read must not inherit this newer Windows sequence.
+        if (reply.sequence != null) {
+            if (!reply.remote && reply.sequence !== (localSequence ?? reply.baseline)) discardPolls(rfb);
+            localSequence = reply.sequence;
+        }
         if (paste && reply.remote) return true;
         images.observe(rfb, reply.sequence, toMac ? reply.image : null, reply.baseline);
         if (!toMac) return false;
@@ -100,6 +107,7 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
             text.includes('\0') || encoded.encode(text).byteLength > maxCharacters) return false;
         if (!paste || pendingCopy?.forwarded) finishCopy();
         images.textChanged();
+        discardPolls(rfb);
         rfb.forceClipboardPaste(text);
         // The remote clipboard is now expected to contain text, even if its
         // previous value put periodic requests into the image cooldown.
@@ -110,12 +118,19 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
     const images = systemImages(rfb => sync() && document.hasFocus() && usable(rfb), notify);
     let requested;
     const pendingPulls = new WeakMap();
+    function discardPolls(rfb) {
+        for (const pull of pendingPulls.get(rfb) ?? []) {
+            if (pull.id === undefined) pull.discard = true;
+        }
+    }
     function recordPull(rfb, owner) {
         const pulls = pendingPulls.get(rfb);
         if (!pulls) return;
-        const now = performance.now();
-        while (pulls.length && pulls[0].until <= now) pulls.shift();
-        pulls.push({id:owner?.id, until:owner?.deadline ?? now + copyWindowMs});
+        // ARD replies are ordered but carry no request ID. Preserve slots for
+        // expired reads so late replies cannot borrow the next request. Bound
+        // the backlog even when the Mac stops answering.
+        if (pulls.length >= 8) pulls.shift();
+        pulls.push({id:owner?.id, until:owner?.deadline ?? performance.now() + (owner ? 2200 : copyWindowMs)});
     }
     let nextRemoteRead = 0;
     let lastWriteWarning = -Infinity;
@@ -243,6 +258,8 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
     }
 
     function invalidate() {
+        discardPolls(current());
+        localSequence = undefined;
         finishCopy();
         stopLocalTransfers();
     }
@@ -273,7 +290,10 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
         requestRemote(rfb, false);
     };
     window.addEventListener('focus', poll);
-    window.addEventListener('blur', stopLocalTransfers);
+    window.addEventListener('blur', () => {
+        discardPolls(current());
+        stopLocalTransfers();
+    });
     const pollHandle = setInterval(poll, 350);
     window.addEventListener('pagehide', () => { clearInterval(pollHandle); invalidate(); cancel(); }, { once: true });
 
@@ -303,9 +323,10 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
         if (decode) rfb._ardHandleServerClipboard = function (...args) {
             // Empty responses have no text/image callback. Account for a
             // complete packet exactly once, excluding discard continuations.
-            const first = !this._ardClipboardSkip && pulls[0];
+            // Rechecks can share the same token in consecutive wire slots.
+            const count = this._ardClipboardSkip ? 0 : pulls.length;
             const done = decode.apply(this, args);
-            if (done && first && pulls[0] === first) pulls.shift();
+            if (done && count && pulls.length === count) pulls.shift();
             return done;
         };
         rfb._perchRemoteChanged = () => {
@@ -324,24 +345,33 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
         function acceptReply(copy = activeCopy(rfb)) {
             const pull = pulls.shift();
             const owner = requested?.rfb === rfb ? requested : copy;
-            if (!owner) return pull?.id === undefined;
-            if ((copy && !copy.requested) || owner.text !== undefined) return false;
-            if (pull?.id === owner.id) return true;
-            // If an earlier request went unanswered, recheck once within the
-            // original window rather than writing an ambiguous payload.
-            if (!owner.rechecked) {
-                owner.rechecked = true;
-                owner.pull = setTimeout(() => {
-                    if (!usable(rfb) || owner.text !== undefined ||
-                        (owner !== requested && owner !== activeCopy(rfb))) return;
-                    recordPull(rfb, owner);
+            if ((copy && !copy.requested) || owner?.text !== undefined) return false;
+            if (pull && !pull.discard && pull.until > performance.now() && pull.id === owner?.id) {
+                pull.discard = true; // Invalidate all rechecks of this same request.
+                return true;
+            }
+            // An older request may never answer. Recheck the newest live
+            // request only after consuming an ambiguous reply. Each retry
+            // replaces one older slot, so silence alone cannot cause a loop.
+            const target = pulls.at(-1);
+            if (target && !target.retry && !target.discard && target.id === owner?.id) {
+                target.retry = setTimeout(() => {
+                    target.retry = null;
+                    if (pulls.at(-1) !== target || target.discard || target.until <= performance.now() ||
+                        !usable(rfb) || owner?.text !== undefined) return;
+                    if (owner ? owner !== requested && owner !== activeCopy(rfb)
+                              : requested || activeCopy(rfb) || !sync() || !document.hasFocus()) return;
+                    // Keep a slot for the extra wire reply. A late duplicate
+                    // cannot become the result of a subsequent manual read.
+                    pulls.push(target);
                     rfb.requestRemoteClipboard();
                 }, copyFallbackMs);
             }
             return false;
         }
         const canAcceptImage = () => toWindows && !awaitRemoteChange && sync() && document.hasFocus() && usable(rfb);
-        rfb._perchAcceptImage = () => acceptReply() && !requested?.resolve && canAcceptImage();
+        rfb._perchAcceptImage = () => (pulls.length || requested || activeCopy(rfb) ? acceptReply() : true) &&
+            !requested?.resolve && canAcceptImage();
         rfb._perchRemoteImage = blob => {
             if (!canAcceptImage()) return;
             finishCopy();

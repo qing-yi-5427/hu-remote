@@ -933,3 +933,150 @@ test('copy retries are finite and persistent contention is reported', t => {
     f.rfb._writeClipboard('background text');
     strictEqual(f.writes().length,4);
 });
+
+function timedClipboard(t, opts) {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const f = copyFixture(t, opts);
+    f.advance = ms => { now += ms; t.mock.timers.tick(ms); };
+    f.local = async (sequence = 42) => {
+        f.refocus();
+        window.dispatchEvent(new Event('focus'));
+        const read = f.ipc.at(-1);
+        strictEqual(read.kind, 'read');
+        window.perchDeskClipboardResult({id:read.id, baseline:41, sequence, text:read.observe ? null : 'new Windows'});
+        await new Promise(resolve => setImmediate(resolve));
+    };
+    return f;
+}
+
+test('an overdue Mac copy cannot borrow a focus poll after Windows copied newer text', async t => {
+    const f = timedClipboard(t);
+    f.press();
+    f.blur();
+    f.advance(160);
+    f.advance(1740);
+    await f.local();
+    deepStrictEqual(f.sent, ['new Windows']);
+    strictEqual(f.pulls.length, 2);
+    f.rfb._writeClipboard('overdue');
+    deepStrictEqual(f.writes(), []);
+    f.rfb._writeClipboard('fresh');
+    deepStrictEqual(f.writes(), [{kind:'write', text:'fresh', force:false}]);
+    f.advance(200);
+    strictEqual(f.pulls.length, 2);
+});
+
+for (const toMac of [true, false]) {
+    test('an earlier ordinary read cannot overwrite a newer local sequence, toMac=' + toMac, async t => {
+        const f = timedClipboard(t, {toMac});
+        f.change();
+        await f.local();
+        f.rfb._writeClipboard('before Windows copy');
+        deepStrictEqual(f.writes(), []);
+        f.change();
+        f.rfb._writeClipboard('new Mac');
+        deepStrictEqual(f.writes().map(m => m.text), ['new Mac']);
+    });
+}
+
+test('an expired copy cannot become a manual Windows write or a manual panel result', async t => {
+    const f = timedClipboard(t);
+    f.press();
+    f.blur();
+    f.advance(160);
+    f.advance(1740);
+    strictEqual(f.pulls.length, 1);
+    f.refocus();
+    f.clip.requestRemote();
+    f.rfb._writeClipboard('expired');
+    deepStrictEqual(f.writes(), []);
+    f.rfb._writeClipboard('manual');
+    deepStrictEqual(f.writes(), [{kind:'write', text:'manual', force:true}]);
+    f.change();
+    f.blur();
+    f.advance(2000);
+    const panel = f.clip.receiveText(f.rfb, undefined, false);
+    f.rfb._writeClipboard('stale poll');
+    f.rfb._writeClipboard('panel');
+    deepStrictEqual(await panel, {outcome:'panel', text:'panel'});
+});
+
+test('a missing old reply gets a bounded recheck without leaving a phantom read', async t => {
+    const f = timedClipboard(t);
+    f.press();
+    f.blur();
+    f.advance(160);
+    f.advance(1740);
+    strictEqual(f.pulls.length, 1);
+    await f.local();
+    f.rfb._writeClipboard('ambiguous');
+    deepStrictEqual(f.writes(), []);
+    f.advance(160);
+    strictEqual(f.pulls.length, 3);
+    f.rfb._writeClipboard('confirmed');
+    f.rfb._writeClipboard('late duplicate');
+    deepStrictEqual(f.writes().map(m => m.text), ['confirmed']);
+    f.clip.requestRemote();
+    f.rfb._writeClipboard('next manual');
+    strictEqual(f.writes().at(-1).text, 'next manual');
+    strictEqual(f.writes().at(-1).force, true);
+});
+
+test('a focus change cancels an ambiguous automatic recheck, not the next explicit copy', async t => {
+    const f = timedClipboard(t);
+    f.change();
+    f.blur();
+    await f.local();
+    f.change();
+    f.rfb._writeClipboard('ambiguous');
+    f.blur();
+    f.advance(180);
+    strictEqual(f.pulls.length, 2);
+    deepStrictEqual(f.writes(), []);
+    f.refocus();
+    f.press();
+    f.change();
+    f.rfb._writeClipboard('old after blur');
+    f.rfb._writeClipboard('verified');
+    deepStrictEqual(f.writes().map(m => m.text), ['verified']);
+});
+
+test('the delayed duplicate of a recheck cannot be promoted to a later forced write', async t => {
+    const f = timedClipboard(t, {decode(text) { this._writeClipboard(text); return true; }});
+    f.change();
+    await f.local();
+    f.change();
+    f.rfb._ardHandleServerClipboard('old poll');
+    f.advance(160);
+    strictEqual(f.pulls.length, 3);
+    f.rfb._ardHandleServerClipboard('first valid');
+    f.clip.requestRemote();
+    f.rfb._ardHandleServerClipboard('duplicate of automatic response');
+    deepStrictEqual(f.writes(), [{kind:'write', text:'first valid', force:false}]);
+    f.rfb._ardHandleServerClipboard('explicit');
+    strictEqual(f.writes().at(-1).text, 'explicit');
+    strictEqual(f.writes().at(-1).force, true);
+});
+
+test('a silent Mac cannot create an unbounded retry loop or permanently block a fresh copy', t => {
+    const f = timedClipboard(t);
+    for (let i = 0; i < 24; ++i) f.change();
+    f.blur();
+    f.advance(2500);
+    strictEqual(f.pulls.length, 24);
+    f.refocus();
+    f.press();
+    f.change();
+    f.blur();
+    let answered = 24;
+    while (answered < f.pulls.length && answered < 34) {
+        answered++;
+        f.rfb._writeClipboard('fresh');
+        f.advance(160);
+    }
+    strictEqual(f.pulls.length <= 32, true);
+    deepStrictEqual(f.writes().map(m => m.text), ['fresh']);
+    f.advance(4000);
+    strictEqual(f.pulls.length, answered);
+});
