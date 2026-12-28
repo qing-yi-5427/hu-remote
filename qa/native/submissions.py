@@ -1,4 +1,4 @@
-"""Check GPU submissions against 60 Hz loopback AVC fixture send times.
+"""Check GPU submissions against 60 Hz loopback AVC or HEVC fixture send times.
 
 The sender timestamps the last packet of each frame. The receiver records
 successful D3D submissions, which do not establish monitor scanout.
@@ -28,14 +28,40 @@ def intervals_ns(points):
     return quantiles((b - a) / 1e6 for a, b in itertools.pairwise(points))
 
 
+def source_errors(session, peer, seconds):
+    count = 60 * seconds
+    problems = []
+    if (
+        session["offers"] != 1
+        or session.get("stripes") != peer["stripes"]
+        or [session.get("width"), session.get("height")] != list(peer["size"])
+    ):
+        problems.append("HP negotiation or geometry mismatch")
+    if session.get("rejectedFeedback") or session.get("acks") != peer["stripes"] * count:
+        problems.append("invalid or incomplete HP feedback")
+    if (
+        not session.get("workerStopped")
+        or session.get("phase") != "media-complete"
+        or session["frames"] != count
+        or len(peer["sent_ns"]) != count
+    ):
+        problems.append("incomplete or invalid media")
+    return problems
+
+
 def inspect_rows(rows, sent, stripes, hz, launch):
     """This fixture emits consecutive tokens starting at one, with no sparse frames."""
     if stripes not in (1, 4) or hz <= 0 or not sent:
         raise ValueError("missing clock or unsupported stripe geometry")
     seen = {}
     mixed = duplicates = out_of_order = 0
-    previous = -1
+    if any(b <= a for a, b in itertools.pairwise(sent)):
+        raise ValueError("non-increasing send clock")
+    previous = last_tick = -1
     for ticks, *tokens in rows:
+        if ticks < last_tick:
+            raise ValueError("non-monotonic submission clock")
+        last_tick = ticks
         index = (tokens[0] - 1) // stripes
         expected = [index * stripes + s + 1 for s in range(stripes)] + [0] * (4 - stripes)
         if not 0 <= index < len(sent) or tokens != expected:
@@ -71,14 +97,52 @@ def inspect_rows(rows, sent, stripes, hz, launch):
     return result
 
 
+def native_samples(window, peer, raw):
+    videos = [s["video"] for s in window["samples"] if s.get("video")]
+    backends = sorted({v.get("backend") or "unknown" for v in videos})
+    problems = []
+    if (
+        not videos
+        or "unknown" in backends
+        or any(
+            v["codec"].lower() != raw["mode"]
+            or v["pixels"] != peer["size"]
+            or v["stripes"] != peer["stripes"]
+            for v in videos
+        )
+    ):
+        problems.append("missing or inconsistent native video samples")
+    if raw.get("driver_enabled") is False and any(b.startswith("nvdec") for b in backends):
+        problems.append("NVDEC used with driver disabled")
+    if window.get("retries") or window.get("endings"):
+        problems.append("unexpected reconnect or premature termination")
+    return backends, problems
+
+
 def report(path, hz=None):
     raw = json.loads((path / "result.json").read_text(encoding="utf8"))
     peer = json.loads((path / "peer.json").read_text(encoding="utf8"))
     errors = list(raw["errors"])
-    if raw["source"] != "loopback" or raw["mode"] != "h264" or len(peer["sessions"]) != 1:
-        raise ValueError("requires one loopback H.264 session")
+    if (
+        raw["source"] != "loopback"
+        or raw["mode"] not in ("h264", "hevc")
+        or len(peer["sessions"]) != 1
+    ):
+        raise ValueError("requires one loopback H.264 or HEVC session")
     if peer["sessions"][0]["offers"] != 1:
         raise ValueError("ambiguous token sequence across negotiations")
+    errors.extend(
+        e for e in source_errors(peer["sessions"][0], peer, raw["seconds"]) if e not in errors
+    )
+    if raw["mode"] == "hevc" and (
+        not peer.get("hevc_vui") or raw.get("hevc_vui") != peer["hevc_vui"]
+    ):
+        errors.append("missing or inconsistent HEVC VUI")
+    backends = None
+    if raw["mode"] == "hevc" and raw["build"] == "native":
+        window = json.loads((path / "window.json").read_text(encoding="utf8"))
+        backends, problems = native_samples(window, peer, raw)
+        errors.extend(problems)
     rate = raw.get("qpc_hz") or hz
     if not rate:
         raise ValueError("missing QPC frequency")
@@ -86,14 +150,19 @@ def report(path, hz=None):
     value = inspect_rows(rows, peer["sent_ns"], peer["stripes"], rate, raw.get("started_ns"))
     if any(value[k] for k in ("reversed", "invalid", "missing")):
         errors.append("incomplete or out-of-order stripe sets")
-    if value["sent"] != raw["seconds"] * 60:
-        errors.append("source duration mismatch")
+    if value["launch_to_submit_ms"] is not None and value["launch_to_submit_ms"] < 0:
+        errors.append("submission precedes launch")
     return dict(
         build=raw["build"],
         mode=raw["mode"],
         sha256=raw["sha256"],
         errors=errors,
         media_sha256=peer["media_sha256"],
+        hevc_vui=peer.get("hevc_vui"),
+        acks=peer["sessions"][0].get("acks"),
+        driver_enabled=raw.get("driver_enabled"),
+        backends=backends,
+        interactive=raw.get("interactive"),
         size=peer["size"],
         stripes=peer["stripes"],
         **value,
@@ -109,7 +178,22 @@ def main():
     ap.add_argument("--output", type=Path)
     args = ap.parse_args()
     runs = [report(path, args.qpc_hz) for path in args.path]
-    if len({(r["media_sha256"], r["stripes"], tuple(r["size"]), r["sent"]) for r in runs}) != 1:
+    if (
+        len(
+            {
+                (
+                    r["mode"],
+                    r["media_sha256"],
+                    r["stripes"],
+                    tuple(r["size"]),
+                    r["sent"],
+                    json.dumps(r["hevc_vui"], sort_keys=True),
+                )
+                for r in runs
+            }
+        )
+        != 1
+    ):
         ap.error("unequal source dimensions, count, stripes or media content")
     data = json.dumps(runs, indent=2) + "\n"
     if args.output:

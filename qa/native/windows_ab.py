@@ -23,6 +23,7 @@ from pathlib import Path
 
 from lan import ROOT, resolve, summarize
 from process_tree import run
+from submissions import source_errors
 
 BASELINE = "afe4b018d4af2e4be7384762237f56ed6b0652a63a936007cc94b94a381aa8d8"
 
@@ -58,8 +59,16 @@ def peer(args, out, temp):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     size = tuple(map(int, args.size.split("x")))
     streams = None
-    if args.mode == "h264":
-        streams = {args.stripes: stream_units(size, args.stripes, args.numbered)}
+    if args.mode in ("h264", "hevc"):
+        streams = {
+            args.stripes: stream_units(size, args.stripes, args.numbered, hevc=args.mode == "hevc")
+        }
+        if args.mode == "hevc":
+            import hevc_fixture
+
+            streams[args.stripes], state["hevc_vui"] = hevc_fixture.prepare(
+                streams[args.stripes], size, args.hevc_vui
+            )
         digest = hashlib.sha256()
         for units in streams[args.stripes]:
             for data in units:
@@ -161,6 +170,7 @@ def peer(args, out, temp):
                         args.seconds,
                         args.stripes,
                         args.pause_ms,
+                        hevc=args.mode == "hevc",
                     )
                 else:
                     link = None
@@ -217,19 +227,12 @@ def check(result, rows, state, args):
                 errors.append("display or view-only policy")
             if s["keys"] or s["pointers"] or s["uploads"] or s["downloads"] or s["clipboardToMac"]:
                 errors.append("unexpected input or exchange")
-            if args.mode == "h264":
+            if args.mode in ("h264", "hevc"):
                 if args.media_only_route and (
                     s.get("encryptedVirtual") != 1 or not s.get("heldForDisplay")
                 ):
                     errors.append("unverified media-only display")
-                if s["offers"] != 1 or s.get("stripes") != args.stripes or not s["acks"]:
-                    errors.append("HP negotiation or feedback")
-                if (
-                    s.get("rejectedFeedback")
-                    or not s.get("workerStopped")
-                    or s["frames"] < 60 * args.seconds
-                ):
-                    errors.append("incomplete or invalid media")
+                errors.extend(source_errors(s, state, args.seconds))
             elif not s["frames"]:
                 errors.append("no fixture frames")
     return errors
@@ -250,6 +253,12 @@ def main():
     ap.add_argument("--pause-ms", type=int, default=0)
     ap.add_argument("--hz", type=int, default=60, choices=(30, 60, 90, 120, 144))
     ap.add_argument("--numbered", action="store_true")
+    ap.add_argument(
+        "--hevc-vui",
+        choices=("source", "p3"),
+        default="source",
+        help="synthetic HEVC parameter-set metadata",
+    )
     ap.add_argument("--media-only-route", action="store_true")
     ap.add_argument("--interactive", action="store_true")
     ap.add_argument(
@@ -277,8 +286,18 @@ def main():
         ap.error("automatic answers are restricted to native loopback")
     if args.media_only_route and (args.host or args.build != "native" or args.mode != "h264"):
         ap.error("media-only route checks the encrypted native H.264 loopback")
-    if bool(args.account) != bool(args.host) or (not args.host and args.mode == "hevc"):
-        ap.error("LAN and HEVC need both --account and --host")
+    if bool(args.account) != bool(args.host):
+        ap.error("LAN sessions need both --account and --host")
+    if args.hevc_vui != "source" and (args.host or args.mode != "hevc"):
+        ap.error("--hevc-vui applies only to the synthetic HEVC peer")
+    if not args.host and args.mode == "hevc" and (args.numbered or args.stripes != 4):
+        ap.error("HEVC uses four full-chroma stripes")
+    if args.mode in ("h264", "hevc") and args.hz != 60:
+        ap.error("--hz sets the RAW fixture rate. The encoded HP fixture runs at 60 Hz.")
+    if args.numbered and (
+        args.host or args.mode != "h264" or args.stripes != 1 or args.size != "1920x1080"
+    ):
+        ap.error("numbered frames require one local 1080p H.264 stripe")
     if not 2 <= args.seconds <= 86400 or not 0 <= args.pause_ms <= 30000:
         ap.error("time outside range")
     defaults = {
@@ -431,6 +450,7 @@ def main():
         seconds=args.seconds,
         source="LAN" if args.host else "loopback",
         requested_size=args.size if hp else None,
+        hevc_vui=state.get("hevc_vui") if state else None,
         requested_motion_hz=args.hz if not hp and not args.host else None,
         media_only_route=args.media_only_route,
         interactive=args.interactive,

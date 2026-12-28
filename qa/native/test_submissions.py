@@ -1,7 +1,7 @@
 import unittest
 
 from lan_present import presentation
-from submissions import inspect_rows, quantiles
+from submissions import inspect_rows, native_samples, quantiles, source_errors
 
 
 class Measurements(unittest.TestCase):
@@ -39,6 +39,57 @@ class Measurements(unittest.TestCase):
         self.assertEqual(r["after_first_second"]["interval_ms"]["n"], 1)
         self.assertEqual(r["all"]["interval_ms"]["n"], 61)
         self.assertEqual(quantiles(range(1, 101))["p99"], 99)
+
+    def test_clocks_and_peer_metadata_are_mandatory(self):
+        with self.assertRaises(ValueError):
+            inspect_rows([], [20, 10], 4, 1000, None)
+        with self.assertRaises(ValueError):
+            inspect_rows([(15, 1, 0, 0, 0), (14, 2, 0, 0, 0)], [10, 11], 1, 1000, None)
+        session = {
+            "offers": 1,
+            "stripes": 4,
+            "width": 3840,
+            "height": 2160,
+            "frames": 60,
+            "acks": 240,
+            "phase": "media-complete",
+            "workerStopped": True,
+        }
+        peer = {"size": (3840, 2160), "stripes": 4, "sent_ns": list(range(60))}
+        self.assertEqual(source_errors(session, peer, 1), [])
+        for k, bad in {
+            "offers": 0,
+            "stripes": 1,
+            "width": 1920,
+            "height": 1080,
+            "frames": 61,
+            "acks": 239,
+            "phase": "media",
+            "workerStopped": False,
+            "rejectedFeedback": 1,
+        }.items():
+            with self.subTest(k=k):
+                self.assertTrue(source_errors({**session, k: bad}, peer, 1))
+        self.assertTrue(source_errors(session, {**peer, "sent_ns": [1]}, 1))
+
+    def test_native_samples_match_negotiation_and_requested_backend_policy(self):
+        video = {"backend": "nvdec-d3d11", "codec": "Hevc", "stripes": 4, "pixels": [3840, 2160]}
+        window = {"samples": [{}, {"video": video}], "retries": 0, "endings": []}
+        peer = {"size": [3840, 2160], "stripes": 4}
+        raw = {"driver_enabled": True, "mode": "hevc"}
+        self.assertEqual(native_samples(window, peer, raw), (["nvdec-d3d11"], []))
+        for k, bad in (("samples", []), ("retries", 1), ("endings", [[33, "error"]])):
+            self.assertTrue(native_samples({**window, k: bad}, peer, raw)[1])
+        self.assertTrue(native_samples(window, peer, dict(raw, driver_enabled=False))[1])
+        for k, bad in (
+            ("backend", None),
+            ("codec", "H264"),
+            ("stripes", 1),
+            ("pixels", [1920, 1080]),
+        ):
+            with self.subTest(k=k):
+                sample = {"video": {**video, k: bad}}
+                self.assertTrue(native_samples(dict(window, samples=[sample]), peer, raw)[1])
 
     def test_missing_samples_are_unknown(self):
         r = inspect_rows([], [1, 2], 4, 100, None)

@@ -69,7 +69,7 @@ impl Probe {
                 match std::env::var("HU_QA_DISPLAY_ANSWER").as_deref() {
                     Ok("share") => Some(config::Session::Share),
                     Ok("virtual") => Some(config::Session::Virtual),
-                    Ok("h264") => Some(config::Session::HighPerformance),
+                    Ok("h264" | "hevc") => Some(config::Session::HighPerformance),
                     _ => None,
                 }
             } else {
@@ -136,7 +136,11 @@ impl Probe {
                 Ok(()) => match session {
                     config::Session::Share => "share",
                     config::Session::Virtual => "virtual",
-                    config::Session::HighPerformance => "h264",
+                    config::Session::HighPerformance => match app.config.profile.video_codec {
+                        profiles::VideoCodec::Hevc => "hevc",
+                        profiles::VideoCodec::H264 => "h264",
+                        profiles::VideoCodec::Auto => "auto",
+                    },
                     config::Session::Ask => unreachable!(),
                 },
                 Err(_) => {

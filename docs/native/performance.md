@@ -122,3 +122,35 @@ python -B qa/native/studio.py --mode hevc --density 4k --seconds 1800 --host $ma
 python -B qa/native/studio.py --mode hevc --density 4k --seconds 1800 --host $mac --account $accountFile --keep-awake --output .work/soak-lease
 python -B qa/native/soak.py .work/soak-no-lease .work/soak-lease --output .work/soak.json
 ```
+
+### Windows 4K 60 Hz 四条带 HEVC 4:4:4 回环
+
+复用 Android 生成的 3840×544 RExt 条带，每帧四条带，最后一条带裁至桌面底部。测试只在本地加密回环使用合成图案和静音。原始流的矩阵为 BT.709、范围为 limited，未注明原色与传递函数。可选的 `--hevc-vui p3` 通过 FFmpeg 的 `hevc_metadata` 将原色标为 Display P3，传递函数标为 sRGB。每次运行核对媒体摘要、参数集顺序、分辨率、色度格式和范围，逐字节核对 SPS 以外的 NAL。两种色标分别统计。修改元数据只用于定位兼容性，未对网络流改写或转码。
+
+初测 43–44 使用未补色标的同一流，摘要 `c277030c919397615ed6f877beeb404b83ead67fd44db3bfcb0b22d23b16ca7b`。旧原生候选连续建了五次会话，无法提交首帧。v0.3.5 对照版在 NVDEC 回调后也没有对应 DXGI 提交记录，不能据此判断 WebView2 的最终显示情况。这两轮均未通过。
+
+45–46 用显式 P3，摘要 `ed0cbe01803fa69d6d9f5559cc0390a98b7b493d828e91e2100a0603bc93d859`。8 秒内双方各提交 480 个唯一帧，另各重绘一次，均收到 1,920 个条带 ACK，未检出条带错配、倒序或缺帧。下表保留首秒，单位为毫秒。第一列从进程启动计时。最后一列从合成端发送最后一个视频包到 DXGI 接受提交，不含源端编码和面板扫描。
+
+| 测试客户端 | 启动至首次提交 | 提交间隔 P50 / P95 / P99 | 发送至提交 P50 / P95 / P99 |
+| --- | ---: | ---: | ---: |
+| 原生 QA 21147200 | 585.29 | 16.67 / 17.29 / 19.14 | 3.03 / 3.72 / 5.04 |
+| v0.3.5 插桩 75430c2e | 1011.67 | 16.65 / 17.57 / 27.21 | 3.23 / 3.83 / 6.67 |
+
+这两轮用于检查可用性，未控制 GPU 背景负载，需更长的交替测试才能比较性能。
+
+```powershell
+python -B android/tests/media-fixtures.py --hevc
+python -B qa/native/windows_ab.py --build native --mode hevc --hevc-vui p3 --seconds 8 --output .work/hevc-native
+python -B qa/native/windows_ab.py --build reference --mode hevc --hevc-vui p3 --seconds 8 --output .work/hevc-reference
+python -B qa/native/submissions.py .work/hevc-native .work/hevc-reference --output .work/hevc-pair.json
+```
+
+第 47 次使用 21147200 再跑未补色标的流，通过 QA 专用的静态错误码确认四次 `unsupported native video CICP`，均未提交首帧。修复 `04fd349` 后重新运行同一输入。三个场景均只有一次登录、一次协商，条带逐一 ACK，未发现缺帧、错拼、倒序、重连。三次各有一次相同标识的重绘。后端来自实际会话采样。
+
+| 轮次与设置 | 后端 | 有效帧 / 发送帧 | 提交间隔 P50 / P95 / P99，ms | 发送至提交 P50 / P95 / P99，ms | 稳态进程树平均 CPU 核 / 样本数 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 48，直接发起 | NVDEC + D3D11 | 480 / 480 | 16.66 / 17.41 / 18.04 | 2.98 / 3.58 / 3.90 | 0.10 / 13 |
+| 49，登录后选 HEVC | NVDEC + D3D11 | 300 / 300 | 16.65 / 17.37 / 21.31 | 2.95 / 3.15 / 3.27 | 0.16 / 7 |
+| 50，禁用 NVDEC | FFmpeg HEVC 4:4:4 + D3D11 | 300 / 300 | 16.68 / 17.56 / 19.41 | 6.51 / 7.26 / 25.45 | 1.43 / 6 |
+
+48–50 用 QA 程序 `fecd3bff48a284ed5144fcc9568dd9479ceec1e2b47037494e9ec5212a40f81a` 与含软件 HEVC 的动态库 `6022a365bd65b7dbe7ad2f35e289a855a893c8295deffdd121019f4148327d79`。复现时指定 `--exe` 到含同一动态库的目录，省略 `--hevc-vui p3`，第 49 和 50 次分别加 `--interactive` 和 `--no-nvdec` 并改为 5 秒。登录后选择由 QA 驱动批准，未实测人工鼠标点击。短时 CPU 样本只供定位。

@@ -196,6 +196,10 @@ impl Pending {
                     }
                 }
                 Notice::Failed { detail, .. } => {
+                    // Only a predefined &'static str. Failures may close the
+                    // stream before the next one-second sample is taken.
+                    #[cfg(feature = "qa")]
+                    eprintln!("HU:VIDEO_FAILURE:{detail}");
                     output.reset();
                     state.cursor_hidden = false;
                     state.failed = Some(detail);
