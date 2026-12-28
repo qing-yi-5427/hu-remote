@@ -9,6 +9,8 @@ use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2}
 mod clipboard_keys;
 mod controls;
 mod keys;
+#[cfg(test)]
+mod loopback;
 mod studio;
 #[cfg(test)]
 mod studio_tests;
