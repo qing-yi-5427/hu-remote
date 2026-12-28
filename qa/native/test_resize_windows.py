@@ -4,7 +4,16 @@ import struct
 import unittest
 from copy import deepcopy
 
-from resize_windows import BASELINE, TARGETS, Peer, caption, event_point, verify
+from resize_windows import (
+    BASELINE,
+    KEY_GROUPS,
+    TARGETS,
+    Peer,
+    TimedPeer,
+    caption,
+    event_point,
+    verify,
+)
 
 
 class WindowsResize(unittest.TestCase):
@@ -71,6 +80,24 @@ class WindowsResize(unittest.TestCase):
                 "workerStopTimeouts": 0,
             },
         }
+
+    def test_unexpected_keys_are_only_counted_by_class_and_edge(self):
+        peer = object.__new__(TimedPeer)
+        peer.stats = {"otherKeys": 0, "keys": 0}
+        peer.first_offer = None
+        peer.extra_keys = dict.fromkeys(KEY_GROUPS, 0)
+        for symbol, down in [(0xFFC5, 1), (0xFFE3, 0), (0xFF50, 1)]:
+            peer.key_event(struct.pack(">BBHI", 4, down, 0, symbol))
+        self.assertEqual(
+            peer.extra_keys,
+            dict(dict.fromkeys(KEY_GROUPS, 0), testDown=1, modifierUp=1, otherDown=1),
+        )
+        self.row["diagnosticKeys"] = peer.extra_keys
+        self.assertIn("keyboard evidence", verify(self.row))
+        self.row["peer"]["otherKeys"] = 3
+        self.assertEqual(verify(self.row), ["keyboard"])
+        peer.extra_keys["raw"] = 0
+        self.assertIn("keyboard evidence", verify(self.row))
 
     def test_physical_caption_and_signed_screen_coordinates(self):
         self.assertEqual([caption(dpi) for dpi in [96, 120, 144, 168, 192]], [38, 48, 57, 67, 76])

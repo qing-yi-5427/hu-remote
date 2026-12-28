@@ -37,6 +37,8 @@ node --test --test-concurrency=4 (Get-ChildItem vendor/viewer/ard/tests/*.js | W
 5. 调整窗口时保留上一幅画面和原逻辑尺寸。收到新尺寸后锁住指针直到新表面可见。没有得到新画面的尺寸请求最多追加一次同模式重试。HP 已接收媒体应答后停止像素请求，同时保留 AutoFBUpdate 以继续收到光标和布局。
 6. 调用方每轮更新等待虚拟屏资格、几何是否已变和实际接收进度，并送入 `Tick`。连接媒体最多 3 秒，首次 1110 等待 5 秒，仍在创建且已加密的虚拟屏可再等 5 秒。首次完整可见画面 5 秒，替换画面 2.5 秒，AVC 刷新 300 毫秒。30 秒内最多恢复三次，局部传输重开最多一次。自动 HEVC 才能启用兼容回退，GPU 队列压力重试保留原编码。备用呈现器必须由具备对应能力的平台显式启用。
 
+缩放时，共享核心自 `e9856a5` 起在读完候选应答后暂缓新反馈。1110、端口更新和仍在等待应答的阶段不受影响。媒体线程切换成功后清除旧反馈，拒绝后按原顺序发送。多个应答分别计数，沿用 512 条上限。接收和解码照常进行，已交给系统的发送无法撤回。跨连接隔离、拒绝恢复、提前到达的新帧和异步提交由 `hp_media::transport_tests` 的 UDP 回环覆盖。
+
 ## 首次协商与会话结束
 
 旧版依据见 `vendor/viewer/ard/ard-patch.js` 的 `awaitingVirtualOffer`、`_ardHpOnState` 与 `vendor/viewer/ard.html` 的 `ardApplySessionChoice`、`ardOnHpState` 和断开处理。显式 HEVC 必须使用高性能通道。自动选中的 HEVC 可以按原协商流程改用 H.264。

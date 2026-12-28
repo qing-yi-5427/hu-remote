@@ -326,14 +326,18 @@ python -B qa/native/lan_compare.py --output .work/lan-hevc --report-only
 `qa/native/high_rate.py` 固定 8 组各 4 轮，每轮 12 秒，按参考、原生、原生、参考的顺序逐次运行。AVC 为 60、90、120、144 Hz，HEVC 4:4:4 P3 为 60 和 120 Hz。以上视频带发送者报告。另两组分别在 AVC 60 和 120 Hz 发送 64 次合成点击。合计 37,152 个源帧和 512 次点击。参考程序使用正式版对应源码及相同的 DXGI 提交计时补丁。
 
 ```powershell
-python -B qa/native/test_high_rate.py
+python -B -m unittest discover -s qa/native -p "test_high_rate*.py"
 python -B qa/native/high_rate.py --capture --reference .work/reference/hu-remote.exe --native target/release/hu-remote.exe --root .work --first 96 --output .work/rates.json
 python -B qa/native/high_rate.py --root .work --first 96 --output .work/rates-rechecked.json --markdown .work/rates-rechecked.md
 ```
 
 第一条采集命令需要准备好两份带埋点的程序及各自的解码库，并使用尚未占用的连续 32 个目录编号。第二条汇总命令只读本地原始采集。两条命令都拒绝覆盖已有报告。可用 `--markdown` 从同一轮核对生成分组、逐轮延迟、合成点击、资源、节奏与异常表。Markdown 和 JSON 路径必须不同，均保留未通过的组。每个采集进程清除会改变媒体行为的 QA 环境参数。发送程序记录末包调用前后两端时间，进程树和显卡资源在独立进程采样。
 
+采集中断后，给相同的采集命令添加 `--resume`。只接受从首个编号开始的连续记录，逐份核对程序摘要、用例、进程退出和可读性，不覆盖、不重排。启动失败、子进程残留、超时或目录有空洞会停止。程序干净退出但媒体检查失败时，保留这次失败并继续，最后报告仍以非零状态退出。多次媒体协商会让帧标识从头计数，此时仅保留该轮输入和反馈等原始计数。缺少点击边沿也会导致后续按序号配对失真，缺失或错序时不输出点击延迟分位数。
+
 校验同时检查整组的版本与媒体路径、发送节奏配置、时间区间的先后、回执和相同条件下的窗口设置。不同样本的 P50、P95、P99 单独报告。校验失败组在汇总里保留每轮数据，不计算资源均值。即便结构检查全部通过，仍要逐轮复核发送抖动、背景负载和尾延迟。以上脚本不会验证实体面板刷新率或端到端光学时延。
+
+[独立采样结果](windows-high-rate-02.md)共 32 轮，6/8 组可比。A、B 程序摘要仍为 `75430c2e`、`d5d2e0d5`。可比组中原生 CPU 与工作集降低，共享显存略高。第 109 轮原生客户端 64 次点击只返回 63 对边沿。第 113 轮原生 GPU 输入队列溢出三次，四次协商共发送 1,395 帧。两次中断分别在 110 和 114 接续，未替换失败轮次。以上为早期程序的回环测量，不能证明新版或实际屏幕达标。
 
 ### 窗口重配与静止画面
 

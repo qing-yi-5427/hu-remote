@@ -51,6 +51,9 @@ class Peer(rx.ResizePeer):
         self.stats.setdefault("launchModes", []).append(rx.request_size(message))
 
 
+KEY_GROUPS = ("testDown", "testUp", "modifierDown", "modifierUp", "otherDown", "otherUp")
+
+
 class TimedPeer(Peer):
     """Observe only existing sends and rejected events, with no extra reads or waits."""
 
@@ -58,6 +61,19 @@ class TimedPeer(Peer):
         super().__init__(*args, **kwargs)
         self.answers = []
         self.next_answer = False
+        self.extra_keys = dict.fromkeys(KEY_GROUPS, 0)
+
+    def key_event(self, message):
+        prior = self.stats["otherKeys"]
+        super().key_event(message)
+        if self.stats["otherKeys"] == prior:
+            return
+        # This private desktop emits only F8. Keep anonymous counters for
+        # unexpected edges without storing key values, text or timings.
+        symbol = hp.number(message[4:8])
+        down = message[1] if message[0] == 4 else message[3]
+        group = "test" if symbol == rx.F8 else "modifier" if 0xFFE1 <= symbol <= 0xFFEE else "other"
+        self.extra_keys[group + ("Down" if down else "Up")] += 1
 
     def before_answer(self):
         super().before_answer()
@@ -361,6 +377,15 @@ def verify(row):
     errors = list(row["errors"])
     peer, driver, process = row["peer"], row["driver"], row["process"]
     errors.extend(rx.failures(peer))
+    if "diagnosticKeys" in row:
+        counts = row["diagnosticKeys"]
+        if (
+            not isinstance(counts, dict)
+            or set(counts) != set(KEY_GROUPS)
+            or any(type(x) is not int or x < 0 for x in counts.values())
+            or sum(counts.values()) != peer.get("otherKeys")
+        ):
+            errors.append("keyboard evidence")
     if any(
         peer.get(key, 0) != 0
         for key in (
@@ -563,6 +588,7 @@ def execute(
     }
     if trace:
         row["diagnosticClock"] = timing
+        row["diagnosticKeys"] = fixture.peer.extra_keys if fixture.peer else {}
     row["failures"] = verify(row)
     write(out / "resize.json", row)
     return row
