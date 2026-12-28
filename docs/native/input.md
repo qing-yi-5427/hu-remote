@@ -32,7 +32,7 @@ node --test vendor/viewer/ard/tests/test.studio-text.js vendor/viewer/ard/tests/
 
 ### 2026-12-29 图片粘贴与按键释放复查
 
-输入单元测试现有 53 项通过、3 项外部驱动。用 v0.3.5 的 `studio-text.js` 和 `studio-images.js` 驱动延迟的合成 PNG，新增 16 组差分，覆盖左右 Command、成功或失败、继续按住或提前松开 Command、随后按 A 或 B。旧版与 Rust 的按键、方向和顺序全部一致。
+输入单元测试现有 56 项通过、3 项外部驱动。用 v0.3.5 的 `studio-text.js` 和 `studio-images.js` 驱动延迟的合成 PNG，新增 16 组差分，覆盖左右 Command、成功或失败、继续按住或提前松开 Command、随后按 A 或 B。旧版与 Rust 的按键、方向和顺序全部一致。
 
 本地预编辑开始时，普通键、直通 Caps Lock 及菜单键等已按下的特殊键均先在 Mac 端释放。保留前台窗口的键盘观察，预编辑中由输入法接管的松键不会在远端重复，也不会导致后续快捷键失效。合成事件覆盖先 `Commit` 后 `Disabled`，以及 Windows 上可能出现的相反顺序，检查中、韩文和表情字符只提交一次。
 
@@ -48,6 +48,8 @@ node --test vendor/viewer/ard/tests/test.studio-text.js vendor/viewer/ard/tests/
 `studio-text.js` 的已按键集合会保留在本地切换输入法的 Caps Lock。原生初版只记录发往 Mac 的按键，差分发现按住该键再用 Command+C 会额外请求同步。修正后，在单独按住映射为 Command 的左、右 Ctrl 时，复制、剪切和粘贴仍可触发同步。若 Caps Lock 也处于按下状态，则只转发按键。新增 36 组差分覆盖 Caps Lock 默认或直通、未按或按住或提前松开、左右 Ctrl、C/X/V。双方的同步请求与实际字母按下和松开一致。
 
 Windows 剪贴板不含可用文字时，egui-winit 会省略 Ctrl+V 和 Shift+Insert 的按下事件。先前在同帧提前松开 Ctrl 会补出一对多余的 Ctrl，跨帧时也可能漏键。Studio 现在把窗口的粘贴动作标记和同帧快捷键观察结果配对，在实际按下的位置恢复按键。Ctrl+V 的读取仍须获授权，Shift+Insert 只发送原键。旧版对照新增 48 组，覆盖左右修饰键、同步开关、主键区和数字小键盘 Insert、同帧和跨帧、两种松开次序。按键顺序和请求次数一致。未取得完整窗口信息时沿用先前的有限回退。
+
+egui-winit 也会把有文本的组合键按下折叠为 Copy、Cut 或 Paste。Studio 现在用同一帧的窗口按下标记确认实体按键，保留至自己的松开事件。UI 命令和无匹配元数据的旧路径仍使用点按。另有 144 组对照覆盖 Ctrl+C、X、V，Ctrl 或 Shift 配合 Insert，以及 Shift+Delete，包含数字小键盘、左右修饰键、同步开关和两种松开次序，均核对按键与同步请求。测试使用内存剪贴板回复，未执行 Win32 读写。
 
 ### 2026-12-29 扩展键复核
 

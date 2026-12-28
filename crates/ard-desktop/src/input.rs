@@ -649,12 +649,13 @@ impl RemoteInput {
                     {
                         continue;
                     }
+                    let folded = keys::folded_identity(*key);
                     let identity = if !pressed
-                        && *key == Key::V
+                        && folded != *key
                         && self.studio.is_some()
-                        && self.pressed.contains_key(&Key::Paste)
+                        && self.pressed.contains_key(&folded)
                     {
-                        Key::Paste
+                        folded
                     } else {
                         physical_key.unwrap_or(*key)
                     };
@@ -816,6 +817,7 @@ impl RemoteInput {
                         _ => Key::V,
                     };
                     let observed = shortcuts.take(letter);
+                    let confirmed = self.studio.is_some() && native.matched && observed.is_some();
                     let pending = self.studio.as_mut().and_then(|s| s.pending_paste.take());
                     if self.studio.as_ref().is_some_and(|s| s.keys.composing) {
                         continue;
@@ -843,6 +845,12 @@ impl RemoteInput {
                         |(_, mods)| mods,
                     );
                     self.modifiers(send, mapped(local, observed.is_none() && key_win));
+                    if confirmed {
+                        // Keep the original key down until its own release.
+                        // Frame-end modifiers can belong to a later action.
+                        self.folded_press(send, sync, options.sync_clipboard, original, keypad);
+                        continue;
+                    }
                     if original == Key::V {
                         self.paste_pending_release = true;
                     }

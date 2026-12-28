@@ -133,16 +133,17 @@ for (const right of [false,true]) for (const letter of ['C','X','V']) {
 
 // egui-winit omits Paste on an empty or binary Windows clipboard.
 // noVNC receives the real down/up sequence even with sync disabled.
-for (const form of ['ctrl','insert','keypad'])
+for (const folded of [false,true])
+for (const form of folded ? ['ctrl','insert','keypad','copy','cut','copyInsert','copyKeypad','delete','deleteKeypad'] : ['ctrl','insert','keypad'])
 for (const sync of [false,true]) for (const right of [false,true])
 for (const modifierFirst of [false,true]) for (const split of [false,true]) {
     const reads=[], out=[];
     globalThis.window=Object.assign(new EventTarget(),{
         ipc:{postMessage(raw) {
             const m=JSON.parse(raw.slice('text-clipboard:'.length));
-            if(m.kind!=='read')assert.fail(m.kind);
+            if(m.kind!=='read' && m.kind!=='copy')assert.fail(m.kind);
             reads.push(m.kind);
-            queueMicrotask(()=>window.perchDeskClipboardResult({id:m.id,remote:true}));
+            if(m.kind==='read')queueMicrotask(()=>window.perchDeskClipboardResult({id:m.id,remote:true}));
         }},
     });
     const rfb=Object.assign(new EventTarget(),{
@@ -153,18 +154,21 @@ for (const modifierFirst of [false,true]) for (const split of [false,true]) {
     const clip=installStudioText({current:()=>rfb,sync:()=>sync,modifierLayout:'mco',notify(){}});
     clip.attach(rfb);
     const key=rfb._keyboard.onkeyevent;
-    const ctrl=form==='ctrl';
+    const letter={ctrl:'v',copy:'c',cut:'x'}[form];
+    const ctrl=!!letter || form.startsWith('copy');
     const mod=down=>key((ctrl?0xffe3:0xffe1)+Number(right),(ctrl?'Control':'Shift')+(right?'Right':'Left'),down);
-    const hot=down=>key(ctrl?118:getKeysym({key:'Insert',location:form==='keypad'?3:0}),
-        ctrl?'KeyV':form==='keypad'?'Numpad0':'Insert',down);
+    const keypad=form.toLowerCase().endsWith('keypad');
+    const label=form.startsWith('delete')?'Delete':'Insert';
+    const code=letter?'Key'+letter.toUpperCase():keypad?(label==='Insert'?'Numpad0':'NumpadDecimal'):label;
+    const hot=down=>key(letter?letter.charCodeAt(0):getKeysym({key:label,location:keypad?3:0}),code,down);
     mod(true); hot(true);
     if(modifierFirst)mod(false);
     hot(false);
     if(!modifierFirst)mod(false);
     await new Promise(resolve=>setImmediate(resolve));
     assert.equal(out.length,4);
-    assert.deepEqual(reads,ctrl&&sync?['read']:[]);
-    row('hiddenPaste',form,sync,right,modifierFirst,split,reads.length,out);
+    assert.deepEqual(reads,letter&&sync?[letter==='v'?'read':'copy']:[]);
+    row(folded?'foldedShortcut':'hiddenPaste',form,sync,right,modifierFirst,split,reads,out);
     window.dispatchEvent(new Event('pagehide'));
 }
 

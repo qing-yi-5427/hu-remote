@@ -149,6 +149,7 @@ pub(super) struct Frame {
     steps: VecDeque<Step>,
     pub side: Side,
     pub location: Location,
+    pub matched: bool,
     overflow: bool,
 }
 
@@ -631,7 +632,49 @@ impl SpecialKeys {
     }
 }
 
+/// These logical shortcuts have no physical key in egui's folded event.
+/// Distinguish them from a held physical C/X/V in another layout.
+pub(super) fn folded_identity(key: Key) -> Key {
+    match key {
+        Key::C => Key::Copy,
+        Key::X => Key::Cut,
+        Key::V => Key::Paste,
+        other => other,
+    }
+}
+
 impl RemoteInput {
+    pub(super) fn folded_press(
+        &mut self,
+        send: &mut impl FnMut(Output<'_>) -> bool,
+        sync: &mut impl FnMut(ClipboardAction) -> bool,
+        sync_clipboard: bool,
+        key: Key,
+        keypad: bool,
+    ) {
+        let Some(symbol) = keysym(key, self.mods.shift || self.mods.right & 1 != 0) else {
+            return;
+        };
+        if keypad
+            && matches!(key, Key::Insert | Key::Delete)
+            && let Some(s) = self.studio.as_mut()
+        {
+            let mapped = s.keys.press_keypad(key, symbol);
+            send(Output::Key(mapped, true));
+            return;
+        }
+        if key == Key::V {
+            self.paste_pending_release = true;
+        }
+        self.press(
+            send,
+            sync,
+            sync_clipboard,
+            Some(folded_identity(key)),
+            symbol,
+        );
+    }
+
     pub(super) fn native_keys(
         &mut self,
         frame: &mut Frame,
@@ -646,6 +689,7 @@ impl RemoteInput {
             return None;
         }
         frame.location = Location::Main;
+        frame.matched = false;
         while let Some(Step(side, change)) = frame.steps.pop_front() {
             frame.side = side;
             let change = match change {
@@ -662,6 +706,7 @@ impl RemoteInput {
                             || echo == location)
                 }) {
                     frame.location = location;
+                    frame.matched = true;
                     // egui does not carry Win. The frame-end key state may
                     // already describe a later shortcut in this same batch.
                     return Some(side.local().mac_cmd);
@@ -673,25 +718,13 @@ impl RemoteInput {
             }
             if let Change::FoldedPaste(key, local, location) = change {
                 self.modifiers(send, side.mapped(options.layout, local, false));
-                if key == Key::V {
-                    self.paste_pending_release = true;
-                    // No physical identity is available for this down.
-                    // Keep it distinct from an unrelated physical V.
-                    self.press(
-                        send,
-                        sync,
-                        options.sync_clipboard,
-                        Some(Key::Paste),
-                        u32::from(b'v'),
-                    );
-                } else if location == Location::Keypad {
-                    if let Some(s) = self.studio.as_mut() {
-                        let symbol = s.keys.press_keypad(Key::Insert, 0xff63);
-                        send(Output::Key(symbol, true));
-                    }
-                } else {
-                    self.press(send, sync, false, Some(Key::Insert), 0xff63);
-                }
+                self.folded_press(
+                    send,
+                    sync,
+                    options.sync_clipboard,
+                    key,
+                    location == Location::Keypad,
+                );
                 continue;
             }
             if options.send_modifiers {
