@@ -18,21 +18,120 @@ else:
     import lan_observe
     import probe
 
-BOOLEANS = """activeCadence directLayer encrypted forwardingFailed hardware lowLatency nativeSrtp parallelHevc
-    passed planarHevc resizing sampleVisible streaming""".split()
-NUMBERS = """assemblyMalformed assemblyP95Ms assemblySkipped assemblyStalls audioConcealed audioErrors
-    audioFrames audioQueueDrops audioRejected audioRestarts authMs backlog beforeKey catchUps
-    commits decoded decoderErrors decoderFailure decoderP95Ms displays drops failureCode failureMs
-    firstMs height holdMs holdReason holds interruptedAfterMs keyPictures lateStripes lost
-    mediaStops packetToCommitP50Ms packetToCommitP95Ms packetToCommitP99Ms payloadType peakPending
-    pendingCommits processingQueueSize receiveRetries referenceOnly rejected relayErrors renders
-    sampleMs sessionCode spreadCount spreadMaxUs stripes submitted supersededOutputs surfaceP95Ms
-    updates videoChanges videoRejected videoState width""".split()
-FORWARD = "tcpAccepted video audio videoFeedback audioFeedback failures unmatched malformed rejectedFeedback".split()
-SURFACE = """refreshHz presentations intervals seconds windowMs startGapMs endGapMs fps
-    medianMs p95Ms p99Ms maxMs over50ms ge1_5T ge2_5T ge3_5T""".split()
-MEASURES = """mainCpuPct totalPssKiB javaPssKiB nativePssKiB graphicsPssKiB
-    hostCpuPct hostGpuPct hostUsedVRAMMiB""".split()
+BOOLEANS = [
+    "activeCadence",
+    "directLayer",
+    "encrypted",
+    "forwardingFailed",
+    "hardware",
+    "lowLatency",
+    "nativeSrtp",
+    "parallelHevc",
+    "passed",
+    "planarHevc",
+    "resizing",
+    "sampleVisible",
+    "streaming",
+]
+NUMBERS = [
+    "assemblyMalformed",
+    "assemblyP95Ms",
+    "assemblySkipped",
+    "assemblyStalls",
+    "audioConcealed",
+    "audioErrors",
+    "audioFrames",
+    "audioQueueDrops",
+    "audioRejected",
+    "audioRestarts",
+    "authMs",
+    "backlog",
+    "beforeKey",
+    "catchUps",
+    "commits",
+    "decoded",
+    "decoderErrors",
+    "decoderFailure",
+    "decoderP95Ms",
+    "displays",
+    "drops",
+    "failureCode",
+    "failureMs",
+    "firstMs",
+    "height",
+    "holdMs",
+    "holdReason",
+    "holds",
+    "interruptedAfterMs",
+    "keyPictures",
+    "lateStripes",
+    "lost",
+    "mediaStops",
+    "packetToCommitP50Ms",
+    "packetToCommitP95Ms",
+    "packetToCommitP99Ms",
+    "payloadType",
+    "peakPending",
+    "pendingCommits",
+    "processingQueueSize",
+    "receiveRetries",
+    "referenceOnly",
+    "rejected",
+    "relayErrors",
+    "renders",
+    "sampleMs",
+    "sessionCode",
+    "spreadCount",
+    "spreadMaxUs",
+    "stripes",
+    "submitted",
+    "supersededOutputs",
+    "surfaceP95Ms",
+    "updates",
+    "videoChanges",
+    "videoRejected",
+    "videoState",
+    "width",
+]
+FORWARD = [
+    "tcpAccepted",
+    "video",
+    "audio",
+    "videoFeedback",
+    "audioFeedback",
+    "failures",
+    "unmatched",
+    "malformed",
+    "rejectedFeedback",
+]
+SURFACE = [
+    "refreshHz",
+    "presentations",
+    "intervals",
+    "seconds",
+    "windowMs",
+    "startGapMs",
+    "endGapMs",
+    "fps",
+    "medianMs",
+    "p95Ms",
+    "p99Ms",
+    "maxMs",
+    "over50ms",
+    "ge1_5T",
+    "ge2_5T",
+    "ge3_5T",
+]
+MEASURES = [
+    "mainCpuPct",
+    "totalPssKiB",
+    "javaPssKiB",
+    "nativePssKiB",
+    "graphicsPssKiB",
+    "hostCpuPct",
+    "hostGpuPct",
+    "hostUsedVRAMMiB",
+]
 check = probe.check
 
 
@@ -74,7 +173,8 @@ def row(raw, index):
         "mode": category(report, "mode", ("hevc", "auto", "h264")),
         "size": category(report, "size", ("1920x1080", "3840x2160")),
         "variant": category(report, "variant", ("baseline", "cadence", "parallel", "combined"))
-        if "variant" in report else "baseline",
+        if "variant" in report
+        else "baseline",
         "requestedSeconds": metric(report, "seconds"),
         "elapsedMs": metric(report, "elapsedMs"),
         "passed": flag(report, "passed"),
@@ -102,6 +202,9 @@ def row(raw, index):
         for value in ("n", "median", "max"):
             result[key + "_" + value] = metric(resources["measures"].get(key, {}), value)
     result.update(appSha256=app, observerSha256=observer, reportSha256=hashlib.sha256(raw).hexdigest())
+    for key in ("releaseMs", "mediaThreads", "releaseErrors", "videoStarts", "videoEnds"):
+        if key in android:
+            result["android_" + key] = metric(android, key)
     return result
 
 
@@ -115,11 +218,18 @@ def main():
     check(len({r["reportSha256"] for r in rows}) == len(rows), "duplicate report")
     # Exclusive create keeps an earlier result immutable on reruns.
     with args.output.open("x", encoding="utf-8", newline="") as output:
-        writer = csv.DictWriter(output, rows[0].keys(), lineterminator="\n")
+        columns = dict.fromkeys(key for report in rows for key in report)
+        writer = csv.DictWriter(output, columns, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
-    print(len(rows), "reports,", sum(r["passed"] for r in rows), "functional passes,",
-          sum(r["surface_valid"] for r in rows), "valid surface windows")
+    print(
+        len(rows),
+        "reports,",
+        sum(r["passed"] for r in rows),
+        "functional passes,",
+        sum(r["surface_valid"] for r in rows),
+        "valid surface windows",
+    )
 
 
 if __name__ == "__main__":

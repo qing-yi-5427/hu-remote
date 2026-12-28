@@ -50,8 +50,13 @@ class LanSummary(TestCase):
         self.assertEqual(row["hostCpuPct_max"], 92.1)
 
     def test_output_has_only_expected_categories_and_numbers(self):
-        for key, value in (("stage", "private"), ("commits", "=123"), ("commits", float("nan")),
-                           ("sampleVisible", 1), ("failureCode", False)):
+        for key, value in (
+            ("stage", "private"),
+            ("commits", "=123"),
+            ("commits", float("nan")),
+            ("sampleVisible", 1),
+            ("failureCode", False),
+        ):
             report = sample()
             report["android"][key] = value
             with self.assertRaises(probe.ProbeError):

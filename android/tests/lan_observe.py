@@ -60,10 +60,31 @@ BOOLEANS = {
     "lowLatency",
     "planarHevc",
     "directLayer",
+    "forwardingFailed",
+    "resizing",
+    "activeCadence",
+    "parallelHevc",
     "passed",
 }
 NUMBERS = {
     "sampleMs",
+    "interruptedAfterMs",
+    "failureCode",
+    "failureMs",
+    "releaseMs",
+    "mediaThreads",
+    "releaseErrors",
+    "videoStarts",
+    "videoEnds",
+    "holdReason",
+    "holdMs",
+    "holds",
+    "mediaStops",
+    "videoState",
+    "spreadCount",
+    "spreadMaxUs",
+    "lateStripes",
+    "supersededOutputs",
     "authMs",
     "firstMs",
     "displays",
@@ -159,9 +180,7 @@ def observation(raw):
     codes = re.findall(rb"(?m)^INSTRUMENTATION_CODE: (-?\d+)\s*$", raw)
     check(len(data) == len(codes) == 1 and len(data[0]) <= 4096, "no instrument result")
     row = json.loads(data[0])
-    check(
-        isinstance(row, dict) and row.get("stage") in STAGES, "invalid instrument stage"
-    )
+    check(isinstance(row, dict) and row.get("stage") in STAGES, "invalid instrument stage")
     for key, value in row.items():
         check(
             key == "stage"
@@ -185,9 +204,7 @@ def observation(raw):
 def block(pin, account):
     lines = account.splitlines()
     check(
-        len(pin) == 32
-        and len(lines) == 2
-        and all(0 < len(s) <= 63 and b"\0" not in s for s in lines),
+        len(pin) == 32 and len(lines) == 2 and all(0 < len(s) <= 63 and b"\0" not in s for s in lines),
         "invalid local inputs",
     )
     result = bytearray(160)
@@ -201,10 +218,7 @@ def block(pin, account):
 def private_v4(value):
     address = ipaddress.IPv4Address(value)
     check(
-        any(
-            address in ipaddress.ip_network(n)
-            for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
-        ),
+        any(address in ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")),
         "expected a private IPv4 LAN address",
     )
     return str(address)
@@ -217,11 +231,7 @@ def prepare_live(host, account, port):
         "use a two-line account file outside the checkout",
     )
     key = host.rstrip(".").lower() + "\n" + str(port)
-    pin = (
-        Path(os.environ["LOCALAPPDATA"])
-        / "PerchDesk/trusted-hosts"
-        / hashlib.sha256(key.encode()).hexdigest()
-    )
+    pin = Path(os.environ["LOCALAPPDATA"]) / "PerchDesk/trusted-hosts" / hashlib.sha256(key.encode()).hexdigest()
     check(
         pin.is_file() and pin.stat().st_size == 32,
         "requires a pre-existing trusted Mac identity",
@@ -270,13 +280,7 @@ def prepare_fixture(args):
         finally:
             if link:
                 link.close()
-            stats.update(
-                {
-                    k: v
-                    for k, v in server.stats.items()
-                    if k in FIXTURE and type(v) in (int, bool)
-                }
-            )
+            stats.update({k: v for k, v in server.stats.items() if k in FIXTURE and type(v) in (int, bool)})
 
     return ("127.0.0.1", 5900), block(pin, b"fixture\nfixture-pass"), serve
 
@@ -320,9 +324,7 @@ class Emulator(probe.Device):
         idle = self.shell(
             "sh",
             "-c",
-            shlex.quote(
-                f"if pidof {TARGET} >/dev/null; then echo busy; else echo idle; fi"
-            ),
+            shlex.quote(f"if pidof {TARGET} >/dev/null; then echo busy; else echo idle; fi"),
         )
         check(idle == "idle", "unexpected target process")
         return hashes
@@ -405,6 +407,9 @@ class Emulator(probe.Device):
             "size",
             args.size,
             "-e",
+            "variant",
+            args.variant,
+            "-e",
             "seconds",
             str(args.seconds),
             RUNNER,
@@ -442,9 +447,7 @@ class Emulator(probe.Device):
 def assess(report):
     android = report["android"]
     net = report["forward"]
-    if net["tcpAccepted"] != 1 or any(
-        net[k] for k in ("unmatched", "malformed", "failures", "rejectedFeedback")
-    ):
+    if net["tcpAccepted"] != 1 or any(net[k] for k in ("unmatched", "malformed", "failures", "rejectedFeedback")):
         return False
     if report["mismatchPin"]:
         return (
@@ -453,6 +456,8 @@ def assess(report):
             and report.get("fixtureStats", {}).get("authenticated") is False
         )
     if not android["passed"] or android.get("sampleMs", 0) < report["seconds"] * 1000:
+        return False
+    if android.get("failureCode", 0) != 0 or android.get("forwardingFailed", False):
         return False
     if report["synthetic"]:
         stats = report["fixtureStats"]
@@ -472,6 +477,20 @@ def assess(report):
             return False
     if report["mode"] in ("h264", "hevc", "auto"):
         expected = {"auto": (100, 123), "h264": (123,), "hevc": (100,)}
+        if "variant" in report:
+            variant = report["variant"]
+            if (
+                variant not in ("baseline", "cadence", "parallel", "combined")
+                or android.get("releaseErrors") != 0
+                or android.get("mediaThreads") != 0
+                or android.get("videoStarts", 0) <= 0
+                or android["videoStarts"] != android.get("videoEnds")
+                or android.get("activeCadence") is not (variant in ("cadence", "combined"))
+                or android.get("parallelHevc") is not (variant in ("parallel", "combined"))
+                or android.get("parallelHevc")
+                and (report["mode"] != "hevc" or not android.get("planarHevc"))
+            ):
+                return False
         return (
             android.get("payloadType") in expected[report["mode"]]
             and net["video"] > 0
@@ -485,11 +504,7 @@ def execute(args, report):
     device = Emulator(args.disposable_emulator)
     report["apk"] = device.verify()
     live = not args.fixture
-    peer, payload, server = (
-        prepare_live(args.host, args.account, args.port)
-        if live
-        else prepare_fixture(args)
-    )
+    peer, payload, server = prepare_live(args.host, args.account, args.port) if live else prepare_fixture(args)
     try:
         with ExitStack() as cleanup:
             forward = cleanup.enter_context(
@@ -503,8 +518,7 @@ def execute(args, report):
             before = int(time.monotonic() * 1000)
             surface = ObserverSurface(device.shell) if args.measure_surface else nullcontext()
             process = (
-                process_metrics.ProcessSampler(device.serial, TARGET)
-                if args.measure_process else nullcontext()
+                process_metrics.ProcessSampler(device.serial, TARGET) if args.measure_process else nullcontext()
             )
             try:
                 with surface, process:
@@ -522,9 +536,7 @@ def execute(args, report):
     finally:
         payload[:] = bytes(len(payload))
         report["mappingsRemoved"] = not device.adb("reverse", "--list")
-    report["passed"] = (
-        report["mappingsRemoved"] and report["temporaryRemoved"] and assess(report)
-    )
+    report["passed"] = report["mappingsRemoved"] and report["temporaryRemoved"] and assess(report)
 
 
 def main():
@@ -546,15 +558,15 @@ def main():
         action="store_true",
         help="sample main-process CPU, PSS and whole-host counters during instrumentation",
     )
+    parser.add_argument("--mode", required=True, choices=("original", "standard", "h264", "hevc", "auto"))
     parser.add_argument(
-        "--mode", required=True, choices=("original", "standard", "h264", "hevc", "auto")
+        "--variant",
+        choices=("baseline", "cadence", "parallel", "combined"),
+        default="baseline",
+        help="use an explicit experiment on an otherwise identical QA APK",
     )
-    parser.add_argument(
-        "--size", choices=("1920x1080", "3840x2160"), default="1920x1080"
-    )
-    parser.add_argument(
-        "--seconds", type=int, choices=range(5, 46), default=10, metavar="5..45"
-    )
+    parser.add_argument("--size", choices=("1920x1080", "3840x2160"), default="1920x1080")
+    parser.add_argument("--seconds", type=int, choices=range(5, 46), default=10, metavar="5..45")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     if (
@@ -562,19 +574,22 @@ def main():
         or bool(args.account) == args.fixture
         or args.measure_surface
         and args.mode not in ("h264", "auto", "hevc")
+        or args.variant != "baseline"
+        and args.mode not in ("h264", "auto", "hevc")
+        or args.variant in ("parallel", "combined")
+        and args.mode != "hevc"
         or args.mismatch_pin
         and not args.fixture
         or args.fixture
         and args.mode not in ("original", "h264", "hevc", "auto")
     ):
-        parser.error(
-            "use either an original/H.264/HEVC/auto fixture or one pinned Mac and its account file"
-        )
+        parser.error("use either an original/H.264/HEVC/auto fixture or one pinned Mac and its account file")
     report = {
         "utc": int(time.time()),
         "synthetic": args.fixture,
         "mismatchPin": args.mismatch_pin,
         "mode": args.mode,
+        "variant": args.variant,
         "size": args.size,
         "seconds": args.seconds,
         "passed": False,

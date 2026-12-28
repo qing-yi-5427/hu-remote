@@ -618,7 +618,7 @@ impl Stream {
                 );
                 if self.visible && !control.presented(generation) {
                     self.visible = false;
-                    output.call(generation, 9, [0; 3], &[])?;
+                    output.call(generation, 9, [1, 0, 0], &[])?;
                 }
             }
             4 => {
@@ -632,7 +632,7 @@ impl Stream {
                     output.call(generation, 8, [w.into(), h.into(), draw.into()], &[])?;
                 } else {
                     self.visible = false;
-                    output.call(generation, 9, [0; 3], &[])?;
+                    output.call(generation, 9, [2, 0, 0], &[])?;
                 }
             }
             5 => return Err(()),
@@ -835,7 +835,7 @@ impl Presenter<'_, '_> {
                 if let Some(s) = self.stream.as_mut() {
                     s.visible = false;
                     s.blocked = true;
-                    self.output.call(s.config.generation, 9, [0; 3], &[])?;
+                    self.output.call(s.config.generation, 9, [3, 0, 0], &[])?;
                 }
             }
             Work::Retry => {

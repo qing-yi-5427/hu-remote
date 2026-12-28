@@ -176,7 +176,7 @@ object HpLoopback {
     // paths, socket addresses or a process-wide error from a previous cycle.
     private fun audit(before: Map<String, Int>, link: Link): JSONObject {
         val tasks = File("/proc/self/task").listFiles()
-        val media = setOf("Hu AVC", "Hu Video", "Hu AAC", "Hu audio", "hu-relay", "hu-udp", "hu-present", "hu-media")
+        val media = setOf("Hu AVC", "Hu Video", "Hu AAC", "Hu audio", "hu-relay", "hu-udp", "hu-present", "hu-media", "hu-hevc")
         val names = tasks?.mapNotNull { runCatching { it.resolve("comm").readText().trim() }.getOrNull() }
         val portsFree = runCatching {
             val local = InetAddress.getByName("127.0.0.1")

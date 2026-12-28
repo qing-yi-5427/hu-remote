@@ -11,6 +11,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import top.qyvega.hu.input.InputTestActivity
 import top.qyvega.hu.media.DesktopSurface
+import top.qyvega.hu.media.MediaLifetime
 import top.qyvega.hu.media.NativePlayback
 import top.qyvega.hu.media.NativeVideo
 import top.qyvega.hu.media.PcmOutput
@@ -40,6 +41,10 @@ class LanObserve : Instrumentation() {
             val mode = checkNotNull(params.getString("mode"))
             val seconds = checkNotNull(params.getString("seconds")).toInt()
             val size = checkNotNull(params.getString("size"))
+            val variant = params.getString("variant") ?: "baseline"
+            check(variant in setOf("baseline", "cadence", "parallel", "combined"))
+            check(variant == "baseline" || mode in setOf("h264", "hevc", "auto"))
+            check(variant !in setOf("parallel", "combined") || mode == "hevc")
             check(mode in setOf("original","standard","h264","hevc","auto") && seconds in 5..45)
             check(size in setOf("1920x1080","3840x2160"))
             val dir = targetContext.cacheDir.resolve("qa-$nonce")
@@ -54,7 +59,7 @@ class LanObserve : Instrumentation() {
                     pin.writeBytes(login.pin)
                     check(pin.length() == 32L)
                     stage = "route"
-                    observe(dir, login, mode, seconds, size)
+                    observe(dir, login, mode, seconds, size, variant)
                 }
             } finally {
                 if (pipe.exists()) check(pipe.delete())
@@ -68,7 +73,7 @@ class LanObserve : Instrumentation() {
             Bundle().apply { putString("huLan",result.toString()) })
     }
 
-    private fun observe(dir: File, login: LanCredentials, mode: String, seconds: Int, size: String) {
+    private fun observe(dir: File, login: LanCredentials, mode: String, seconds: Int, size: String, variant: String) {
         val hp = mode in setOf("h264", "hevc", "auto")
         val options = JSONObject().put("user", login.name).put("auth","account").put("mode",when {
             hp -> "highperf"
@@ -81,7 +86,8 @@ class LanObserve : Instrumentation() {
         val settings = JSONObject().put("identityDir",dir.absolutePath)
             .put("host","127.0.0.2").put("port",15926)
         val start = SystemClock.elapsedRealtime()
-        val profile = Observation(hp, start)
+        val profile = Observation(hp, start, variant)
+        var began = 0L
         val tunnel = if (hp) LanDatagrams() else null
         var worker: Thread? = null
         val handle = RelayNative.start(settings.toString())
@@ -97,12 +103,16 @@ class LanObserve : Instrumentation() {
                 }.getOrDefault(5)
                 profile.ended.set(code)
             }
-            var began = 0L
             while (true) {
                 val now = SystemClock.elapsedRealtime()
-                check(profile.ended.get() < 0 && !profile.failed.get() && tunnel?.failed != true)
+                if (profile.ended.get() >= 0) profile.fail(5)
+                if (tunnel?.failed == true) profile.fail(6)
+                check(profile.failure.get() == 0)
                 if (profile.connected.get()) {
-                    check(!SessionNative.writable(handle,1))
+                    if (SessionNative.writable(handle,1)) {
+                        profile.fail(7)
+                        error("Unexpected write access")
+                    }
                     stage = if (hp) "video" else "desktop"
                 }
                 if (profile.shown.get()) {
@@ -112,13 +122,16 @@ class LanObserve : Instrumentation() {
                         result.put("sampleStartNs", System.nanoTime())
                     }
                     if (now - began >= seconds * 1000L) break
-                } else check(now - start <= 30_000L)
+                } else if (now - start > 30_000L) {
+                    profile.fail(8)
+                    error("Presentation timeout")
+                }
                 SystemClock.sleep(100)
             }
             result.put("sampleEndNs", System.nanoTime())
             result.put("sampleMs", SystemClock.elapsedRealtime()-began)
             stage = "verify"
-            check(profile.connected.get() && !profile.failed.get() && profile.ended.get() < 0)
+            check(profile.connected.get() && profile.failure.get() == 0 && profile.ended.get() < 0)
             val stats = profile.record()
             if (hp) {
                 check(stats.optBoolean("streaming") && stats.optBoolean("sampleVisible") &&
@@ -127,6 +140,8 @@ class LanObserve : Instrumentation() {
                 val actual = stats.optString("codec")
                 check(actual in setOf("h264", "hevc") && (mode == "auto" || mode == actual))
                 check(stats.optInt("commits",0) > 0)
+                check(stats.getBoolean("activeCadence") == (variant in setOf("cadence", "combined")))
+                check(stats.getBoolean("parallelHevc") == (variant in setOf("parallel", "combined")))
                 check(stats.optInt("decoderErrors") == 0 && stats.optInt("videoChanges") == 0)
                 check(stats.optInt("assemblyStalls",-1) == 0 && stats.optInt("rejected",-1) == 0)
             } else {
@@ -138,6 +153,10 @@ class LanObserve : Instrumentation() {
             try {
                 profile.record()
                 result.put("sessionCode",profile.ended.get())
+                    .put("forwardingFailed",tunnel?.failed == true)
+                if (began != 0L && !result.has("sampleMs")) {
+                    result.put("interruptedAfterMs",SystemClock.elapsedRealtime()-began)
+                }
             } finally {
                 try {
                     RelayNative.close(handle)
@@ -146,16 +165,36 @@ class LanObserve : Instrumentation() {
                     tunnel?.close()
                     worker?.join(5000)
                     check(worker?.isAlive != true)
+                    if (hp) profile.auditRelease()
                 }
             }
         }
     }
 
-    private inner class Observation(private val hp: Boolean, private val start: Long) : NativeEvents {
+    private inner class Observation(
+        private val hp: Boolean, private val start: Long, private val variant: String,
+    ) : NativeEvents {
         private var activity: Activity? = null
         @Volatile private var desktop: DesktopSurface? = null
         @Volatile private var playback: NativePlayback? = null
-        val failed = AtomicBoolean()
+        val failure = AtomicInteger()
+        private val initialVideo = MediaLifetime.avcStarts.get()
+        private val initialRelease = MediaLifetime.avcEnds.get()
+        private val initialErrors = MediaLifetime.releaseErrors.get()
+        private val hiddenReason = AtomicInteger()
+        private val held = AtomicInteger()
+        private val mediaStops = AtomicInteger()
+        private val videoState = AtomicInteger()
+        private val resizing = AtomicBoolean()
+        @Volatile private var failedAt = -1L
+        @Volatile private var heldAt = -1L
+
+        // Fixed reasons only. Never retain exceptions or event strings.
+        // 1 hide, 2 audio, 3 desktop GL, 4 unexpected RFB, 5 session
+        // ended, 6 UDP bridge, 7 writable, 8 no first visible picture.
+        fun fail(code: Int) {
+            if (failure.compareAndSet(0, code)) failedAt = SystemClock.elapsedRealtime() - start
+        }
         val shown = AtomicBoolean()
         val connected = AtomicBoolean()
         val ended = AtomicInteger(-1)
@@ -183,15 +222,17 @@ class LanObserve : Instrumentation() {
                 screen.setContentView(parent)
                 if (hp) {
                     playback = NativePlayback(screen, parent, handle, 1, { 0 },
-                        { x,y,_ -> reveal(x,y) }, { failed.set(true) }, { failed.set(true) },
+                        { x,y,_ -> reveal(x,y) }, { fail(1) }, { fail(2) },
                         audioOutput = { object : PcmOutput {
                             override fun pcm(packet: ByteArray) = Unit
                             override fun mute(value: Boolean) = Unit
                             override fun flush() = Unit
                             override fun close() = Unit
-                        } })
+                        } },
+                        cadence = variant in setOf("cadence", "combined"),
+                        parallel = variant in setOf("parallel", "combined"))
                 } else {
-                    desktop = DesktopSurface(screen,handle,1,::reveal,{ failed.set(true) },true).apply {
+                    desktop = DesktopSurface(screen,handle,1,::reveal,{ fail(3) },true).apply {
                         measure = { _,_,_ -> renders.incrementAndGet() }
                         parent.addView(this,-1,-1)
                     }
@@ -201,10 +242,19 @@ class LanObserve : Instrumentation() {
         }
 
         override fun frame() {
-            if (hp) failed.set(true) else desktop?.requestRender()
+            if (hp) fail(4) else desktop?.requestRender()
         }
 
         override fun media(generation: Long, kind: Int, first: Int, second: Int, third: Int, words: IntArray?) {
+            when (kind) {
+                9 -> {
+                    // 1 commit rejected, 2 placement rejected, 3 explicit
+                    // control-plane hold due to route or recovery.
+                    hiddenReason.compareAndSet(0, first)
+                    if (held.incrementAndGet() == 1) heldAt = SystemClock.elapsedRealtime() - start
+                }
+                10 -> mediaStops.incrementAndGet()
+            }
             playback?.command(generation,kind,first,second,third,words)
         }
 
@@ -215,7 +265,11 @@ class LanObserve : Instrumentation() {
                     connected.set(true)
                 }
                 8 -> displays.set(JSONArray(text).length())
-                16 -> activity?.runOnUiThread { playback?.state(number.toInt()) }
+                15 -> resizing.set(number != 0L)
+                16 -> {
+                    videoState.set(number.toInt())
+                    activity?.runOnUiThread { playback?.state(number.toInt()) }
+                }
             }
         }
 
@@ -224,6 +278,9 @@ class LanObserve : Instrumentation() {
             runOnMainSync { playback?.stats()?.let { data = it } }
             result.put("authMs",authMs).put("firstMs",firstMs).put("displays",displays.get())
                 .put("width",w).put("height",h).put("renders",renders.get())
+                .put("failureCode",failure.get()).put("failureMs",failedAt)
+                .put("holdReason",hiddenReason.get()).put("holdMs",heldAt).put("holds",held.get())
+                .put("mediaStops",mediaStops.get()).put("videoState",videoState.get()).put("resizing",resizing.get())
             if (hp && data.optBoolean("rendererConfirmed") && data.has("renderer")) {
                 result.put("directLayer", data.getString("renderer") == "SurfaceView")
             }
@@ -236,6 +293,28 @@ class LanObserve : Instrumentation() {
                 if (value is Number || value is Boolean) result.put(key,value)
             }
             return data
+        }
+
+        fun auditRelease() {
+            val started = SystemClock.elapsedRealtime()
+            val names = setOf("Hu Video", "Hu AAC", "Hu audio", "hu-hevc", "hu-present", "hu-media")
+            while (true) {
+                // Read only the instrumented process. No names leave it.
+                val threads = File("/proc/self/task").listFiles()?.takeIf { it.isNotEmpty() }
+                    ?.count { runCatching { it.resolve("comm").readText().trim() }.getOrNull() in names } ?: -1
+                val starts = MediaLifetime.avcStarts.get() - initialVideo
+                val ends = MediaLifetime.avcEnds.get() - initialRelease
+                val errors = MediaLifetime.releaseErrors.get() - initialErrors
+                val elapsed = SystemClock.elapsedRealtime() - started
+                val complete = threads == 0 && starts == ends && errors == 0
+                if (complete || errors != 0 || elapsed >= 3000) {
+                    result.put("releaseMs", elapsed).put("mediaThreads", threads)
+                        .put("videoStarts", starts).put("videoEnds", ends).put("releaseErrors", errors)
+                    check(complete && (!shown.get() || starts > 0))
+                    return
+                }
+                SystemClock.sleep(25)
+            }
         }
 
         fun stop() {
@@ -251,6 +330,7 @@ class LanObserve : Instrumentation() {
 
     companion object {
         private val SUMMARY = """streaming sampleVisible nativeSrtp encrypted width height stripes hardware lowLatency planarHevc decoderFailure
+            activeCadence spreadCount spreadMaxUs parallelHevc lateStripes supersededOutputs
             commits submitted decoded updates videoChanges audioFrames audioConcealed audioErrors decoderErrors
             referenceOnly catchUps peakPending assemblyStalls rejected beforeKey keyPictures assemblySkipped
             lost drops assemblyMalformed assemblyP95Ms receiveRetries videoRejected audioRejected

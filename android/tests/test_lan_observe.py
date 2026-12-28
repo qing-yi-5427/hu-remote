@@ -67,9 +67,7 @@ class LanSafety(TestCase):
         self.assertIsNone(bridge.packet(0, b"x" * 4097, (peer, 5000)))
         bridge.feedback(0, b"demo")
         bridge.udp[0].sendto.assert_not_called()
-        self.assertEqual(
-            bridge.packet(1, data, (peer, 5901)), b"\x01\x17\x0d\x00\x32" + data
-        )
+        self.assertEqual(bridge.packet(1, data, (peer, 5901)), b"\x01\x17\x0d\x00\x32" + data)
         self.assertIsNone(bridge.packet(1, data, (peer, 5931)))
         bridge.feedback(1, b"demo")
         bridge.udp[1].sendto.assert_called_once_with(b"demo", (peer, 5901))
@@ -80,13 +78,13 @@ class LanSafety(TestCase):
         main = component + "#167"
         direct = "SurfaceView[" + component + "](BLAST)#32"
         other = main.replace("input.InputTestActivity", "MainActivity")
-        self.assertEqual(sampler._layers("\n".join((other, main, direct))), [main, direct])
+        self.assertEqual(sampler._layers(f"{other}\n{main}\n{direct}"), [main, direct])
         start = 7_000_000_000
         end = start + 15_000_000_000
         for name, step in ((main, 20_000_000), (direct, 10_000_000)):
             slots = "\n".join(f"0 {t} 0" for t in range(start, end + 1, step))
             sampler.observe(name, f"{step}\n" + slots)
-        sample = dict(sampleMs=15000, passed=True, sampleVisible=True, directLayer=True)
+        sample = {"sampleMs": 15000, "passed": True, "sampleVisible": True, "directLayer": True}
         self.assertEqual(sampler.summarize(sample, start, end)["fps"], 100)
         sample["directLayer"] = False
         self.assertEqual(sampler.summarize(sample, start, end)["fps"], 50)
@@ -98,9 +96,7 @@ class LanSafety(TestCase):
 
     def test_report_has_no_untrusted_fields(self):
         def show(row, code=-1):
-            return (
-                f"INSTRUMENTATION_RESULT: huLan={json.dumps(row)}\nINSTRUMENTATION_CODE: {code}"
-            ).encode()
+            return (f"INSTRUMENTATION_RESULT: huLan={json.dumps(row)}\nINSTRUMENTATION_CODE: {code}").encode()
 
         summary = {
             "passed": True,
@@ -132,11 +128,7 @@ class LanSafety(TestCase):
         }
         self.assertTrue(lan_observe.assess(report))
         for code in (1, 2, 4, 5, -1):
-            self.assertFalse(
-                lan_observe.assess(
-                    dict(report, android={"passed": False, "sessionCode": code})
-                )
-            )
+            self.assertFalse(lan_observe.assess(dict(report, android={"passed": False, "sessionCode": code})))
         report["fixtureStats"]["authenticated"] = True
         self.assertFalse(lan_observe.assess(report))
 
@@ -157,12 +149,35 @@ class LanSafety(TestCase):
         self.assertFalse(lan_observe.assess(dict(report, mode="hevc")))
         self.assertTrue(lan_observe.assess(dict(report, mode="auto")))
         hevc = dict(report, android={**report["android"], "payloadType": 100})
+        for variant in ("baseline", "cadence", "parallel", "combined"):
+            actual = dict(
+                hevc["android"],
+                activeCadence=variant in ("cadence", "combined"),
+                videoStarts=1,
+                videoEnds=1,
+                mediaThreads=0,
+                releaseErrors=0,
+                planarHevc=True,
+                parallelHevc=variant in ("parallel", "combined"),
+            )
+            attempt = dict(hevc, android=actual, mode="hevc", variant=variant)
+            self.assertTrue(lan_observe.assess(attempt))
+            for field in ("activeCadence", "parallelHevc"):
+                wrong = {**actual, field: not actual[field]}
+                self.assertFalse(lan_observe.assess(dict(attempt, android=wrong)))
+            for metric in (
+                {"failureCode": 1},
+                {"forwardingFailed": True},
+                {"videoEnds": 0},
+                {"videoStarts": 0, "videoEnds": 0},
+                {"mediaThreads": 1},
+                {"releaseErrors": 1},
+            ):
+                self.assertFalse(lan_observe.assess(dict(attempt, android={**actual, **metric})))
         self.assertFalse(lan_observe.assess(hevc))
         self.assertTrue(lan_observe.assess(dict(hevc, mode="hevc")))
         self.assertTrue(lan_observe.assess(dict(hevc, mode="auto")))
         for key in ("keys", "pointers", "clipboardToMac", "rejectedFeedback"):
-            self.assertFalse(
-                lan_observe.assess(dict(report, fixtureStats={**stats, key: 1}))
-            )
+            self.assertFalse(lan_observe.assess(dict(report, fixtureStats={**stats, key: 1})))
         bridge.counters["unmatched"] = 1
         self.assertFalse(lan_observe.assess(report))
