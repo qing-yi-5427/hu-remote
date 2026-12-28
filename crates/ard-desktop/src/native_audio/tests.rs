@@ -20,6 +20,7 @@ fn silent(time: Instant, generation: u64, index: u32) -> AudioFrame {
         data: SILENCE.to_vec(),
         lost: 0,
         first_at: Instant::now(),
+        arrivals: Default::default(),
         stamp: stamp(time, index),
     }
 }

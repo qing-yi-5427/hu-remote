@@ -19,8 +19,8 @@ mod worker;
 
 pub use crate::hp_control::{StreamConfig, VideoCodec};
 pub use audio::{
-    AUDIO_CHANNELS, AUDIO_RATE, AUDIO_SAMPLES, AUDIO_SPECIFIC_CONFIG, AudioFrame, AudioStats,
-    MAX_CONCEALED_FRAMES, PcmRing, PlaybackStats,
+    AUDIO_CHANNELS, AUDIO_RATE, AUDIO_SAMPLES, AUDIO_SPECIFIC_CONFIG, AudioArrival, AudioFrame,
+    AudioStats, MAX_CONCEALED_FRAMES, PcmRing, PlaybackStats,
 };
 pub use capture::{Capture, CaptureError, CaptureQueue, CaptureStats};
 pub use color::{AvcColor, AvcGeometry, AvcMetadata, VideoColor};

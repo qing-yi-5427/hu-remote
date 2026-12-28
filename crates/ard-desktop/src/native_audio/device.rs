@@ -99,6 +99,8 @@ pub(super) struct Device {
     size: u32,
     frequency: u64,
     pub last_event: Instant,
+    #[cfg(feature = "qa")]
+    initial_qpc: Option<u64>,
 }
 
 impl Device {
@@ -149,6 +151,8 @@ impl Device {
                 size,
                 frequency,
                 last_event: Instant::now(),
+                #[cfg(feature = "qa")]
+                initial_qpc: None,
             })
         }
     }
@@ -164,6 +168,16 @@ impl Device {
         unsafe {
             self.last_event = Instant::now();
             let mut pos = 0;
+            #[cfg(feature = "qa")]
+            {
+                let mut qpc = 0;
+                self.clock.GetPosition(&mut pos, Some(&mut qpc))?;
+                if qpc != 0 {
+                    stats.device_elapsed_us =
+                        qpc.saturating_sub(*self.initial_qpc.get_or_insert(qpc)) / 10;
+                }
+            }
+            #[cfg(not(feature = "qa"))]
             self.clock.GetPosition(&mut pos, None)?;
             let position =
                 ((u128::from(pos) * u128::from(AUDIO_RATE)) / u128::from(self.frequency)) as u64;

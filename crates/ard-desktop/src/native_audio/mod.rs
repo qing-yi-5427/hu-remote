@@ -4,6 +4,8 @@
 mod decoder;
 mod device;
 mod playout;
+#[cfg(feature = "qa")]
+mod trace;
 
 use std::{
     collections::VecDeque,
@@ -56,6 +58,8 @@ pub struct AudioDiagnostics {
     pub device_buffer_samples: u32,
     pub device_padding_samples: u32,
     pub device_position_samples: u64,
+    #[cfg(feature = "qa")]
+    pub device_elapsed_us: u64,
     pub device_starts: u64,
     pub errors: u64,
     pub last_error: Option<AudioError>,
@@ -314,6 +318,8 @@ impl Playback {
 
 fn run(shared: &Shared) -> Result<(), AudioError> {
     let _com = Apartment::enter()?;
+    #[cfg(feature = "qa")]
+    let mut trace = trace::Trace::open();
     let mut playback = Playback {
         decoder: None,
         device: None,
@@ -342,13 +348,25 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
         if next != revision {
             revision = next;
             playback.reset();
+            #[cfg(feature = "qa")]
+            if let Some(t) = &mut trace {
+                t.reset(revision);
+            }
         }
         if let Some((stamp, at)) = shown {
             playback.pcm.shown(stamp, at);
+            #[cfg(feature = "qa")]
+            if let Some(t) = &mut trace {
+                t.shown(stamp, at, &playback.stats);
+            }
         }
         for frame in batch.drain(..) {
             if !shared.current(revision) {
                 break;
+            }
+            #[cfg(feature = "qa")]
+            if let Some(t) = &mut trace {
+                t.packet(&frame, &playback);
             }
             playback.input(frame);
         }
@@ -370,6 +388,12 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
             }
         }
         playback.pcm.stats(now, &mut playback.stats);
+        #[cfg(feature = "qa")]
+        if matches!(wake, Wake::Render)
+            && let Some(t) = &mut trace
+        {
+            t.render(now, &playback.stats);
+        }
         let mut inbox = shared.inbox.lock().unwrap();
         if shared.current(revision) {
             inbox.stats = playback.stats;

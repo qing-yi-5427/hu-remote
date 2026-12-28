@@ -16,6 +16,63 @@ pub const AUDIO_CHANNELS: usize = 2;
 pub const AUDIO_SAMPLES: usize = 480;
 pub const MAX_CONCEALED_FRAMES: u32 = 50;
 
+/// Timing of authenticated, sequential audio packets in this generation.
+/// Includes observations before the virtual-display gate opens. No media
+/// bytes, sender address, packet IDs or absolute timestamps cross the gate.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioArrival {
+    pub received: u64,
+    pub max_gap_us: u32,
+    pub variation_us: u32,
+}
+
+#[derive(Default)]
+struct ArrivalTracker {
+    high: AudioArrival,
+    last: Option<(u16, u32, Instant)>,
+    elapsed: i64,
+    low: i64,
+    high_water: i64,
+}
+
+impl ArrivalTracker {
+    fn observe(&mut self, seq: u16, timestamp: u32, at: Instant) -> AudioArrival {
+        self.high.received += 1;
+        let previous = self.last.replace((seq, timestamp, at));
+        let Some((prev, tick, time)) = previous else {
+            return self.high;
+        };
+        let gap = at.saturating_duration_since(time).as_micros();
+        if seq != prev.wrapping_add(1)
+            || timestamp.wrapping_sub(tick) != AUDIO_SAMPLES as u32
+            || at < time
+            || gap > 250_000
+        {
+            // Discontinuities and reordering don't establish path latency.
+            self.elapsed = 0;
+            self.low = 0;
+            self.high_water = 0;
+            return self.high;
+        }
+        self.high.max_gap_us = self.high.max_gap_us.max(gap as u32);
+        self.elapsed += gap as i64 - 10_000;
+        self.low = self.low.min(self.elapsed);
+        self.high_water = self.high_water.max(self.elapsed);
+        self.high.variation_us = self
+            .high
+            .variation_us
+            .max((self.high_water - self.low) as u32);
+        // Keep oscillator drift out of the measured jitter. A new window
+        // keeps the high-water statistics used for initial buffering.
+        if self.high.received.is_multiple_of(100) {
+            self.elapsed = 0;
+            self.low = 0;
+            self.high_water = 0;
+        }
+        self.high
+    }
+}
+
 /// One raw 10 ms AAC-ELD access unit, never ADTS. Reset the decoder, output
 /// reserve and any pending callbacks before playing a new generation.
 pub struct AudioFrame {
@@ -25,6 +82,7 @@ pub struct AudioFrame {
     pub data: Vec<u8>,
     pub lost: u32,
     pub first_at: Instant,
+    pub arrivals: AudioArrival,
     pub stamp: MediaStamp,
 }
 
@@ -49,6 +107,7 @@ pub(super) struct AudioReorder {
     highest: Option<i64>,
     next: Option<i64>,
     depth: usize,
+    arrivals: ArrivalTracker,
     waiting: Vec<(i64, AudioFrame)>,
     pub ready: VecDeque<AudioFrame>,
     pub stats: AudioStats,
@@ -61,6 +120,7 @@ impl AudioReorder {
             highest: None,
             next: None,
             depth,
+            arrivals: ArrivalTracker::default(),
             waiting: Vec::with_capacity(depth + 1),
             ready: VecDeque::with_capacity(depth + 1),
             stats: AudioStats::default(),
@@ -90,6 +150,7 @@ impl AudioReorder {
                     seq: packet.seq,
                     timestamp: packet.timestamp,
                     first_at: now,
+                    arrivals: self.arrivals.observe(packet.seq, packet.timestamp, now),
                     stamp,
                     data: packet.payload.to_vec(),
                     lost: 0,
@@ -223,6 +284,43 @@ impl PcmRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authenticated_arrival_variation_ignores_loss_discontinuities_and_wraps() {
+        let start = Instant::now();
+        let mut tracker = ArrivalTracker::default();
+        let mut observe = |n: u16, ms| {
+            tracker.observe(
+                (u16::MAX - 4).wrapping_add(n),
+                (u32::MAX - 1799).wrapping_add(u32::from(n) * 480),
+                start + std::time::Duration::from_millis(ms),
+            )
+        };
+        for n in 0..8 {
+            assert_eq!(observe(n, u64::from(n) * 10).variation_us, 0);
+        }
+        let prior = observe(8, 142);
+        assert_eq!(
+            prior,
+            AudioArrival {
+                received: 9,
+                max_gap_us: 72_000,
+                variation_us: 62_000
+            }
+        );
+        assert_eq!(observe(9, 143).variation_us, 62_000);
+        // Loss, reordered delivery, and a device restart do not count as
+        // evidence for a bigger network reserve.
+        assert_eq!(observe(15, 350).max_gap_us, 72_000);
+        assert_eq!(observe(14, 351).max_gap_us, 72_000);
+        assert_eq!(observe(16, 352).max_gap_us, 72_000);
+        assert_eq!(observe(17, 800).max_gap_us, 72_000);
+        let mut burst = ArrivalTracker::default();
+        for n in 0..7 {
+            burst.observe(n, u32::from(n) * 480, start);
+        }
+        assert_eq!(burst.high.variation_us, 60_000);
+    }
 
     #[test]
     fn pcm_underrun_rebuild_and_overflow_match_legacy() {

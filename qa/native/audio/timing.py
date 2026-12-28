@@ -1,0 +1,113 @@
+"""Replay time-only CSV from QA with the same received frames and device reads.
+
+Never loads media. Numeric values are microseconds or 48 kHz stereo pairs.
+Replaying consumption requests does not model a different WASAPI driver.
+"""
+import argparse
+import csv
+import json
+import math
+from pathlib import Path
+
+
+def summary(series):
+    if not series:
+        return None
+    series = sorted(series)
+    return dict(n=len(series), maximum=series[-1], **{
+        f"p{n}": series[math.ceil(len(series) * n / 100) - 1] for n in [50, 95, 99]
+    })
+
+
+def read(path):
+    with path.open(newline="", encoding="utf-8") as stream:
+        return [{k: v if k == "kind" else int(v) if v else None for k, v in row.items()}
+                for row in csv.DictReader(stream)]
+
+
+def replay(rows, initial=2880, match=False):
+    queue = 0
+    playing = False
+    target = initial
+    played = rendered = errors = discarded = 0
+    first = first_packet = None
+    revision = None
+    for r in rows:
+        if r["revision"] != revision:
+            revision = r["revision"]
+            queue = 0
+            target = initial
+            playing = False
+        if r["kind"] == "A":
+            first_packet = first_packet or r
+            for _ in range(1 + min(r["lost"], 50)):
+                queue += 480
+                if queue > 12_000:
+                    discarded += queue - target
+                    queue = target
+        if r["kind"] != "R":
+            continue
+        count = r["rendered"] - rendered
+        rendered = r["rendered"]
+        if count < 0:
+            raise ValueError("counter rollover or out-of-order rows")
+        while count:
+            n = min(count, 480)
+            playing = playing or queue >= target
+            if playing and queue < n:
+                errors += 1
+                target = min(target + 960, 4800)
+                playing = False
+            if playing:
+                queue -= n
+                played += n
+                first = first or r
+            count -= n
+        if match and (queue, played, errors) != (r["queued"], r["played"], r["underflows"]):
+            raise ValueError(f"Playback diverged at {r['at_us']} us, "
+                             f"expected queue={queue} played={played} underruns={errors}")
+    return dict(underflows=errors, dropped=discarded,
+                first_submit_us=first["at_us"] - first_packet["reference_us"] if first else None)
+
+
+def estimate(rows):
+    audio = [r for r in rows if r["kind"] == "A"]
+    video = [r for r in rows if r["kind"] == "V"]
+    renders = [r for r in rows if r["kind"] == "R"]
+    if not audio or not renders:
+        raise ValueError("No authorized audio or render observations")
+    played = next((r for r in renders if r["played"]), None)
+    before = [r for r in audio if played and r["at_us"] <= played["at_us"]]
+    first = audio[0]["reference_us"]
+    gaps = [b["reference_us"] - a["reference_us"] for a, b in zip(audio, audio[1:])
+            if a["revision"] == b["revision"]]
+    data = {
+        "arrivals": len(audio), "renders": len(renders),
+        "first_audio_minus_video_us": first - video[0]["at_us"] if video else None,
+        "before_gate_packets": max(0, audio[0]["packets"] - 1),
+        "first_play_after_arrival_us": played["at_us"] - first if played else None,
+        "before_play": {k: before[-1][k] for k in ("packets", "max_gap_us", "variation_us")} if before else None,
+        "gap_us": summary(gaps),
+        "dispatch_us": summary([r["at_us"] - r["reference_us"] for r in audio]),
+        "device_padding": summary([r["padding"] for r in renders]),
+        "clock_step_us": summary([b["clock_us"] - a["clock_us"] for a, b in zip(renders, renders[1:])
+                                  if a["revision"] == b["revision"]]),
+        "skew_us": summary([r["skew_us"] for r in renders if r["skew_us"] is not None]),
+        "underflows_us": [b["at_us"] - first for a, b in zip(renders, renders[1:])
+                          if a["underflows"] < b["underflows"]],
+        "reserve_ms": sorted(set(r["reserve"] // 48 for r in renders)),
+    }
+    return data
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("logs", type=Path, nargs="+")
+    parser.add_argument("--legacy", action="store_true",
+                        help="require sample-exact agreement with the initial 60 ms adaptive ring")
+    args = parser.parse_args()
+    for path in args.logs:
+        rows = read(path)
+        info = estimate(rows)
+        info["replay_at_ms"] = {n: replay(rows, n * 48, args.legacy and n == 60) for n in (60, 80, 100)}
+        print(path.name, json.dumps(info, ensure_ascii=False, indent=2))
