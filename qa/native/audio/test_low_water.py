@@ -1,7 +1,7 @@
 import unittest
 from pathlib import Path
 
-from low_water import Guard, project
+from low_water import Guard, QuarterGuard, project
 from test_demand import burst
 from water import load_prefix, replay
 
@@ -75,6 +75,43 @@ class LowWater(unittest.TestCase):
         self.assertEqual(projected["minimum_active_pairs"], 1635)
         self.assertEqual(projected["unverified_or_low_while_active"], 0)
         self.assertAlmostEqual(projected["simulated_growth_ms"], 40.1342)
+
+    def test_quarter_hz_policy_requires_clean_growth_across_twenty_four_seconds(self):
+        g = QuarterGuard(1056)
+        for _ in range(30):
+            self.assertEqual(g.observe(steady()), 0)
+        for _ in range(12):
+            self.assertEqual(g.observe(steady(low=2750)), 0)
+        high = steady(low=2750, mean=5200)
+        for n in range(7):
+            for _ in range(11):
+                self.assertEqual(g.observe(high), n * 250)
+            self.assertEqual(g.observe(high), (n + 1) * 250)
+        self.assertEqual(g.observe(steady(low=1625, mean=5200)), 0)
+        for _ in range(11):
+            self.assertEqual(g.observe(high), 0)
+        self.assertEqual(g.observe(high), 250)
+        self.assertEqual(g.observe({**high, "missing_clock": 1}), 0)
+        for _ in range(42):
+            self.assertEqual(g.observe(high), 0)
+
+    def test_quarter_hz_hypothetical_demand_keeps_prefetch_separate(self):
+        data = load_prefix(Path(__file__).with_name("soak64.water.csv"))
+        cold = project(data, seconds=5400, source_ppm=0, quarter=True)
+        self.assertEqual(cold["active_s"], 0)
+        self.assertEqual(cold["assumed_prefetch_pairs"], 0)
+        result = project(data, seconds=5400, source_ppm=17.243, quarter=True)
+        self.assertEqual(result["first_active_s"], 2344)
+        self.assertEqual(result["minimum_active_pairs"], 1731)
+        self.assertEqual(result["unverified_or_low_while_active"], 0)
+        self.assertEqual(result["assumed_prefetch_pairs"], 32)
+        self.assertEqual(result["projected_extra_consumption_pairs"], 2298)
+        self.assertAlmostEqual(result["simulated_growth_ms"], 45.2372)
+        fast = project(data, seconds=5400, source_ppm=80, quarter=True)
+        self.assertIsNotNone(fast["possible_overflow_s"])
+        self.assertIsNone(fast["simulated_growth_ms"])
+        with self.assertRaisesRegex(ValueError, "rate-controlled"):
+            project({**data, "drift": {}}, quarter=True)
 
     def test_discontinuous_or_incomplete_record_is_not_a_pattern(self):
         data = replay(burst(760))

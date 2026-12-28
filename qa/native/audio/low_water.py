@@ -70,7 +70,55 @@ class Guard:
         return self.rate
 
 
-def project(water, *, seconds=None, source_ppm=None):
+
+class QuarterGuard:
+    """0.25 Hz source increments, one decision per twelve 2-second bins."""
+    units_per_ppm = 48
+    step = 250
+    highest = 7 * step
+    interval = 12
+    prefetch = 32
+    max_step_demand = highest * interval * SECOND // 1000
+
+    def __init__(self, capacity):
+        self.minimum = capacity + FRAME + SPARE
+        self.baseline = []
+        self.recent = []
+        self.rate = 0
+
+    def observe(self, b, change=0):
+        if not regular(b):
+            self.rate = 0
+            self.baseline.clear()
+            self.recent.clear()
+            return self.rate
+        low = b["min_pairs"] + change
+        mean = b["sum_pairs"] // b["pulls"] + change
+        if len(self.baseline) < LEARN:
+            self.baseline.append((low, mean))
+            return 0
+        if low < self.minimum + self.max_step_demand:
+            self.recent.clear()
+            self.rate = 0
+            return 0
+
+        self.recent.append((low, mean))
+        if len(self.recent) < self.interval:
+            return self.rate
+        base_low = min(lo for lo, _ in self.baseline)
+        base_mean = sum(avg for _, avg in self.baseline) // LEARN
+        # Budget the full worst-case step and the one-time reserved input.
+        floor = max(self.minimum + self.max_step_demand + self.prefetch,
+                    base_low + FRAME)
+        headroom = min(min(lo for lo, _ in self.recent) - floor,
+                       min(avg for _, avg in self.recent) - base_mean - FRAME)
+        target = max(0, min(self.highest, headroom * 7 // FRAME * self.step))
+        self.rate += max(-self.step, min(self.step, target - self.rate))
+        self.recent.clear()
+        return self.rate
+
+
+def project(water, *, seconds=None, source_ppm=None, quarter=False):
     """Use measured watermarks or repeat a clean recorded envelope.
 
     Synthetic drift adds *whole* AAC units to the next interval only after
@@ -100,8 +148,11 @@ def project(water, *, seconds=None, source_ppm=None):
         buckets = (b for b in water["bins"] if not b["partial"])
         millippm = 0
 
-    guard = Guard(capacity)
-    consumed = paid = active = peak = unsafe = rejected = count = 0
+    if "drift" in water:
+        raise ValueError("rate-controlled demand cannot be used as an untreated source")
+    guard = QuarterGuard(capacity) if quarter else Guard(capacity)
+    scale = SCALE * (QuarterGuard.units_per_ppm if quarter else 1)
+    consumed = paid = active = peak = unsafe = rejected = count = prefetch = 0
     first = minimum = over_limit = None
     for b in buckets:
         growth = consumed * millippm // (1000 * SCALE * FRAME) * FRAME
@@ -110,14 +161,16 @@ def project(water, *, seconds=None, source_ppm=None):
         # rate debit and one extra arrival at the unknown block boundary.
         arrival = FRAME if millippm else 0
         if (b["max_pairs"] is not None
-                and b["max_pairs"] + growth + arrival - paid // SCALE > 12_000):
+                and b["max_pairs"] + growth + arrival - paid // scale > 12_000):
             over_limit = count * SECOND
             break
         consumed += b["consumed_pairs"]
         applied = guard.rate
         paid += applied * b["consumed_pairs"]
-        correction = (paid + SCALE - 1) // SCALE
-        change = growth - correction
+        correction = (paid + scale - 1) // scale
+        if applied and quarter:
+            prefetch = QuarterGuard.prefetch
+        change = growth - correction - prefetch
         if applied:
             if first is None:
                 first = count * SECOND
@@ -138,11 +191,13 @@ def project(water, *, seconds=None, source_ppm=None):
         "possible_overflow_s": over_limit,
         "rejected_intervals": rejected,
         "first_active_s": first, "active_s": active * SECOND,
-        "peak_ppm": peak, "minimum_required_pairs": guard.minimum,
+        "peak_ppm": peak * SCALE / scale, "minimum_required_pairs": guard.minimum,
+        "step_unit": "250_millihz" if quarter else "2_ppm",
+        "assumed_prefetch_pairs": prefetch,
         "minimum_active_pairs": minimum, "unverified_or_low_while_active": unsafe,
-        "projected_extra_consumption_pairs": paid / SCALE,
-        "additional_demand_ms": paid / SCALE / 48,
-        "simulated_growth_ms": ((consumed * millippm / 1000 - paid) / SCALE / 48
+        "projected_extra_consumption_pairs": paid / scale,
+        "additional_demand_ms": paid / scale / 48,
+        "simulated_growth_ms": ((consumed * millippm / 1000 / SCALE - paid / scale) / 48
                                 if scenario and over_limit is None else None),
     }
 
@@ -152,6 +207,7 @@ if __name__ == "__main__":
     cli.add_argument("source", type=Path, help="audio-N.csv, *.water.csv or continuity-N.json")
     cli.add_argument("--seconds", type=int, help="synthetic repeat duration")
     cli.add_argument("--source-ppm", type=float, help="synthetic positive drift")
+    cli.add_argument("--quarter", action="store_true", help="simulate 0.25 Hz changes every 24 s")
     args = cli.parse_args()
     if args.source.name.endswith(".water.csv"):
         water = load_prefix(args.source)
@@ -164,4 +220,5 @@ if __name__ == "__main__":
         if info["validation"] == "shape_only_interrupted":
             raise ValueError("interrupted audio precludes schedule projection")
         water = json.loads(args.source.read_text(encoding="utf-8"))["water"]
-    print(json.dumps(project(water, seconds=args.seconds, source_ppm=args.source_ppm), indent=2))
+    print(json.dumps(project(water, seconds=args.seconds, source_ppm=args.source_ppm,
+                             quarter=args.quarter), indent=2))
