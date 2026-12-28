@@ -1,0 +1,29 @@
+// Apply with -I only for the dedicated native x86_64 resize clock experiment.
+gradle.beforeProject { app ->
+    if (app.path != ':app') return
+    app.pluginManager.withPlugin('com.android.application') {
+        def props = app.providers
+        if (props.gradleProperty('huNative').getOrElse('false') != 'true' ||
+                props.gradleProperty('huObserve').isPresent() || props.gradleProperty('huProbe').isPresent()) {
+            throw new GradleException('The resize clock requires the single native debug instrument')
+        }
+        def qa = new File(app.projectDir, '../tests/resize_clock/debug')
+        def output = new File(app.projectDir, 'build/isolatedResizeClock')
+        def jni = new File(output, 'qaJni')
+        if (!new File(qa, 'ResizeClock.kt').isFile() || !new File(jni, 'x86_64/libhurelay.so').isFile()) {
+            throw new GradleException('Missing isolated JNI or debug clock source')
+        }
+        def components = app.extensions.getByName('androidComponents')
+        components.beforeVariants(components.selector().all()) { variant ->
+            if (variant.buildType != 'debug') variant.enable = false
+        }
+        components.finalizeDsl { android ->
+            app.layout.buildDirectory.set(output)
+            android.defaultConfig.applicationId = 'top.qyvega.hu.nativeqa.resizeclock'
+            android.defaultConfig.ndk.abiFilters.add('x86_64')
+            android.defaultConfig.manifestPlaceholders.huDebugPackage = 'top.qyvega.hu.nativeqa.resizeclock.debug'
+            android.sourceSets.main.jniLibs.setSrcDirs([jni])
+            android.sourceSets.debug.java.srcDir(qa)
+        }
+    }
+}

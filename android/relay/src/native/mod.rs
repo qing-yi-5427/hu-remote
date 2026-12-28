@@ -8,6 +8,8 @@ mod exchange;
 mod gl;
 mod input;
 mod media;
+#[cfg(all(target_os = "android", feature = "resize-clock"))]
+mod resize_clock;
 #[cfg(any(test, target_os = "android"))]
 mod texture;
 

@@ -179,6 +179,14 @@ class NativeResizeAndroidTest {
         val discover = prefs.flag("discover", false)
         val reconnect = prefs.flag("reconnect", true)
         val before = HpLoopback.lifetime()
+        // The isolated debug APK alone owns this class and JNI export. Do not
+        // load the native library into the AndroidTest class loader.
+        val clock = if (InstrumentationRegistry.getArguments().getString("huResizeClock") == "true") {
+            check(tracing && context.packageName == "top.qyvega.hu.nativeqa.resizeclock.debug")
+            Class.forName("top.qyvega.hu.ResizeClock", true, context.classLoader).also {
+                check(it.getMethod("begin").invoke(null) == true)
+            }
+        } else null
         try {
             prefs.set("sync", false)
             prefs.set("discover", false)
@@ -208,6 +216,14 @@ class NativeResizeAndroidTest {
                 InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
                     putString("huResizeV1", offsets)
                 })
+            }
+            if (clock != null) {
+                val values = LongArray(36)
+                if (clock.getMethod("take", LongArray::class.java).invoke(null, values) == true) {
+                    InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+                        putString("huFeedbackV1", values.joinToString("/"))
+                    })
+                }
             }
         }
     }
