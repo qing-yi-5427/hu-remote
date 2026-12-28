@@ -25,6 +25,9 @@ pub(super) struct Studio {
     pinch: Option<Pinch>,
     pub touch: super::touch::Touch,
     pub keys: super::keys::SpecialKeys,
+    // Image-only Ctrl+V has no egui keydown or Paste. Keep its modifier
+    // snapshot until V is released, never the clipboard contents.
+    pub pending_paste: Option<super::Modifiers>,
 }
 
 struct Pinch {
@@ -83,6 +86,7 @@ impl Studio {
         self.locked = false;
         self.virtual_active = false;
         self.enter = None;
+        self.pending_paste = None;
         self.touch = Default::default();
         self.keys.release(send);
         self.end_pinch(true, send);

@@ -343,6 +343,12 @@ impl RemoteInput {
         let mut ignore_text = None;
         let mut pointer = None;
         if let Some(s) = self.studio.as_mut() {
+            if s.keys.composing {
+                shortcuts = Default::default();
+            }
+            if !options.sync_clipboard || s.keys.composing {
+                s.pending_paste = None;
+            }
             s.tick(send);
         }
         self.touch_tick(screen, options.reverse_scroll, send);
@@ -527,6 +533,11 @@ impl RemoteInput {
                         continue;
                     }
                     let identity = physical_key.unwrap_or(*key);
+                    let pending_paste = if *key == Key::V {
+                        self.studio.as_mut().and_then(|s| s.pending_paste.take())
+                    } else {
+                        None
+                    };
                     // egui emits no Paste at all when Windows has no text.
                     // An observed keyup still confirms this was a real chord,
                     // even if Ctrl/Shift was released first. In Studio the
@@ -535,7 +546,9 @@ impl RemoteInput {
                         && matches!(key, Key::V | Key::Insert)
                         && !self.paste_pending_release
                         && !self.pressed.contains_key(&identity)
-                        && let Some((original, local)) = shortcuts.take(Key::V)
+                        && let Some((original, local)) = shortcuts
+                            .take(Key::V)
+                            .or_else(|| pending_paste.map(|m| (Key::V, m)))
                         && original == *key
                     {
                         self.modifiers(send, mapped(local, false));
@@ -627,6 +640,9 @@ impl RemoteInput {
                         match ime {
                             egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_) => {
                                 s.keys.composing = true;
+                                s.pending_paste = None;
+                                self.paste_pending_release = false;
+                                shortcuts = Default::default();
                                 for symbol in std::mem::take(&mut self.pressed).into_values() {
                                     send(Output::Key(symbol, false));
                                 }
@@ -658,6 +674,12 @@ impl RemoteInput {
                         _ => Key::V,
                     };
                     let observed = shortcuts.take(letter);
+                    let pending = self.studio.as_mut().and_then(|s| s.pending_paste.take());
+                    if self.studio.as_ref().is_some_and(|s| s.keys.composing) {
+                        continue;
+                    }
+                    let observed = observed
+                        .or_else(|| pending.filter(|_| letter == Key::V).map(|m| (Key::V, m)));
                     let original = observed.map_or(letter, |(key, _)| key);
                     let after = match events.get(index + 1) {
                         Some(Event::Key {
@@ -701,6 +723,15 @@ impl RemoteInput {
         }
         if self.captured && self.studio.is_some() {
             self.native_keys(&mut native, None, options, send);
+            if self.captured
+                && options.sync_clipboard
+                && !self.paste_pending_release
+                && let Some(s) = self.studio.as_mut()
+                && !s.keys.composing
+                && let Some((Key::V, mods)) = shortcuts.take(Key::V)
+            {
+                s.pending_paste = Some(mods);
+            }
         }
         if self.captured
             && options.send_modifiers

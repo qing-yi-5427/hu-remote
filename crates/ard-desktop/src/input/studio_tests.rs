@@ -659,3 +659,94 @@ fn js_v035() {
     assert!(counts["frame"] >= 90 && counts["wheel"] >= 768 && counts["native"] == 84);
     println!("v0.3.5 input differential: {counts:?}");
 }
+
+#[test]
+fn image_paste_honors_cross_frame_keydown_and_cancels_on_blur_or_ime() {
+    use Output::Key as Remote;
+    for interrupt in [
+        None,
+        Some("blur"),
+        Some("ime"),
+        Some("disabled"),
+        Some("paste"),
+    ] {
+        let mut h = Harness::default();
+        h.options.sync_clipboard = true;
+        let mut shortcuts = clipboard_keys::Frame::default();
+        shortcuts.push(Key::V, Modifiers::CTRL);
+        let mut invoked = 0;
+        let mut sync = |action| {
+            assert_eq!(action, ClipboardAction::BeforePaste);
+            invoked += 1;
+            false
+        };
+        let mut out = Vec::new();
+        let mut send = |event: Output<'_>| {
+            let Output::Key(symbol, down) = event else {
+                panic!("{event:?}")
+            };
+            out.push(Remote(symbol, down));
+            true
+        };
+        // Ctrl down + V down with a non-text clipboard. egui omitted
+        // both the V down and Paste callbacks.
+        h.input.process_events(
+            (&[], (Modifiers::CTRL, None)),
+            shortcuts,
+            &h.screen,
+            &h.options,
+            &mut send,
+            &mut sync,
+        );
+        assert_eq!(h.state().pending_paste, Some(Modifiers::CTRL));
+        let events = match interrupt {
+            Some("blur") => vec![Event::WindowFocused(false)],
+            Some("ime") => vec![
+                Event::Ime(egui::ImeEvent::Enabled),
+                Event::Copy,
+                Event::Cut,
+                Event::Paste(String::new()),
+                Event::Ime(egui::ImeEvent::Disabled),
+            ],
+            Some("paste") => vec![Event::Paste(String::new())],
+            Some("disabled") => {
+                h.options.sync_clipboard = false;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+        h.input.process_events(
+            (&events, (Modifiers::NONE, None)),
+            Default::default(),
+            &h.screen,
+            &h.options,
+            &mut send,
+            &mut sync,
+        );
+        // Ctrl up first, then V up in a subsequent frame. A second
+        // unmatched release cannot cause another upload.
+        h.options.sync_clipboard = true;
+        h.input.process_events(
+            (
+                &[key(Key::V, false), key(Key::V, false)],
+                (Modifiers::NONE, None),
+            ),
+            Default::default(),
+            &h.screen,
+            &h.options,
+            &mut send,
+            &mut sync,
+        );
+        assert_eq!(
+            invoked,
+            usize::from(matches!(interrupt, None | Some("paste"))),
+            "{interrupt:?}"
+        );
+        assert_eq!(h.state().pending_paste, None);
+        assert!(
+            out.iter().all(|event| matches!(event, Remote(COMMAND, _))),
+            "{out:?}"
+        );
+        assert_eq!(out.last(), Some(&Remote(COMMAND, false)));
+    }
+}
