@@ -2,7 +2,7 @@
 //! reserve rebuilds and latency-cap discards.
 
 use super::{AudioDiagnostics, Stereo};
-use ard_core::hp_media::{AUDIO_RATE, AUDIO_SAMPLES, AvSync, MediaStamp, PcmRing};
+use ard_core::hp_media::{AUDIO_RATE, AUDIO_SAMPLES, AudioArrival, AvSync, MediaStamp, PcmRing};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -87,6 +87,10 @@ impl Playout {
         {
             self.marks.pop_front();
         }
+    }
+
+    pub fn observe_arrival(&mut self, arrival: AudioArrival) {
+        self.ring.observe_arrival(arrival);
     }
 
     pub fn write(&mut self, samples: &[Stereo; AUDIO_SAMPLES], stamp: Option<MediaStamp>) {

@@ -226,6 +226,25 @@ impl PcmRing {
         self.target
     }
 
+    /// Select the smallest existing reserve covering the jitter observed
+    /// before playback or while rebuilding. Six 10 ms access units span
+    /// 50 ms between their first and last arrivals. During active playback
+    /// there is no retiming, pause, or discard to raise the reserve.
+    pub fn observe_arrival(&mut self, arrival: AudioArrival) {
+        if self.playing {
+            return;
+        }
+        let variation = arrival
+            .variation_us
+            .max(arrival.max_gap_us.saturating_sub(10_000));
+        let blocks = match variation {
+            0..=50_000 => 6,
+            50_001..=70_000 => 8,
+            _ => 10,
+        };
+        self.target = self.target.max(blocks * AUDIO_SAMPLES).min(self.max_target);
+    }
+
     pub fn reset(&mut self) {
         self.start = 0;
         self.len = 0;
@@ -284,6 +303,50 @@ impl PcmRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_reserve_only_changes_at_a_playback_boundary() {
+        for (gap, variation, expected) in [
+            (0, 0, 6),
+            (15_000, 8_000, 6),
+            (60_000, 50_000, 6),
+            (61_000, 51_000, 8),
+            (69_000, 59_000, 8),
+            (72_000, 62_000, 8),
+            (80_000, 70_000, 8),
+            (81_000, 71_000, 10),
+            (95_000, 85_000, 10),
+        ] {
+            let arrival = AudioArrival {
+                received: 32,
+                max_gap_us: gap,
+                variation_us: variation,
+            };
+            let mut ring = PcmRing::default();
+            let mut block = [[0.0; 2]; AUDIO_SAMPLES];
+            ring.observe_arrival(arrival);
+            assert_eq!(ring.target(), expected * AUDIO_SAMPLES);
+            for i in 0..expected {
+                ring.write(&[[i as f32, -1.0]; AUDIO_SAMPLES]);
+                assert_eq!(ring.read(&mut block), i + 1 == expected);
+            }
+            ring.observe_arrival(AudioArrival {
+                variation_us: 200_000,
+                ..arrival
+            });
+            assert_eq!(ring.target(), expected * AUDIO_SAMPLES);
+            for i in 1..expected {
+                assert!(ring.read(&mut block));
+                assert!(block.iter().all(|&sample| sample == [i as f32, -1.0]));
+            }
+            assert_eq!(ring.stats.dropped, 0);
+            assert_eq!(ring.stats.underruns, 0);
+            assert!(!ring.read(&mut block));
+            assert_eq!(ring.stats.underruns, 1);
+            ring.reset();
+            assert_eq!(ring.target(), 6 * AUDIO_SAMPLES);
+        }
+    }
 
     #[test]
     fn authenticated_arrival_variation_ignores_loss_discontinuities_and_wraps() {

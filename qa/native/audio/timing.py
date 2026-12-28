@@ -39,15 +39,15 @@ def control(samples):
         "minimum_us": floor,
         "peak_estimate_us": peak,
         "span_us": max(estimates) - min(estimates) if estimates else None,
-        "rise_us": max((b - a for a, b in itertools.pairwise(estimates)), default=None),
+        "rise_us": max((max(b - a, 0) for a, b in itertools.pairwise(estimates)), default=None),
     }
 
 
 def reserve(variation_us):
-    # Cover the measured excursion plus one AAC block and one endpoint pull.
-    if variation_us > 60_000:
+    # Six AAC units cover 50 ms from first to last arrival.
+    if variation_us > 70_000:
         return 4800
-    if variation_us > 40_000:
+    if variation_us > 50_000:
         return 3840
     return 2880
 
@@ -68,7 +68,7 @@ def replay(rows, initial=2880, match=False, adaptive=False):
         if r["kind"] == "A":
             first_packet = first_packet or r
             if adaptive and not playing:
-                target = max(target, reserve(r["variation_us"]))
+                target = max(target, reserve(max(r["variation_us"], r["max_gap_us"] - 10_000)))
             for _ in range(1 + min(r["lost"], 50)):
                 queue += 480
                 if queue > 12_000:
@@ -161,7 +161,10 @@ def estimate(rows):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("logs", type=Path, nargs="+")
-    parser.add_argument("--legacy", action="store_true",
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--adaptive", action="store_true",
+                        help="require sample-exact agreement with measured startup reserve")
+    checks.add_argument("--legacy", action="store_true",
                         help="require sample-exact agreement with the initial 60 ms adaptive ring")
     args = parser.parse_args()
     for path in args.logs:
@@ -172,5 +175,5 @@ if __name__ == "__main__":
             if sidecar.exists():
                 info["handshake_rtt"] = control(read(sidecar))
         info["replay_at_ms"] = {n: replay(rows, n * 48, args.legacy and n == 60) for n in (60, 80, 100)}
-        info["predicted_adaptive"] = replay(rows, adaptive=True)
+        info["predicted_adaptive"] = replay(rows, match=args.adaptive, adaptive=True)
         print(path.name, json.dumps(info, ensure_ascii=False, indent=2))

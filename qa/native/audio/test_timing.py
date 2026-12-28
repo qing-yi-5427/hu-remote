@@ -42,7 +42,7 @@ class PullTiming(unittest.TestCase):
         self.assertGreater(replay(long, adaptive=True)["underflows"], 0)
 
     def test_reserve_has_no_other_steps(self):
-        self.assertEqual([reserve(n) // 48 for n in [0, 40_000, 40_001, 60_000, 60_001, 500_000]],
+        self.assertEqual([reserve(n) // 48 for n in [0, 50_000, 50_001, 70_000, 70_001, 500_000]],
                          [60, 60, 80, 80, 100, 100])
 
     def test_device_uses_written_sample_sequence(self):

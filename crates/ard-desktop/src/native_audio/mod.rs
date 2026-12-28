@@ -345,6 +345,7 @@ impl Playback {
                 }
             }
         }
+        self.pcm.observe_arrival(frame.arrivals);
         let missing = frame.conceal_samples() / AUDIO_SAMPLES;
         self.pcm.conceal(missing);
         self.stats.concealed += missing as u64;
