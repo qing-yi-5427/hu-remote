@@ -246,3 +246,231 @@ fn local_zoom_uses_absolute_logical_scale_and_bounds_pan() {
     assert_eq!(screen.map(screen.clip.min), (0, 200));
     assert!(Screen::place_zoomed(h.screen.clip, [800, 600], 1.5, f32::NAN, &mut pan).is_none());
 }
+
+fn finger(id: u64, phase: egui::TouchPhase, x: f32, y: f32) -> Event {
+    Event::Touch {
+        device_id: egui::TouchDeviceId(7),
+        id: egui::TouchId(id),
+        phase,
+        pos: pos2(x, y),
+        force: None,
+    }
+}
+
+#[test]
+fn touch_discards_only_winit_echo_and_trackpad_points_start_at_center() {
+    use Output::Pointer;
+    use egui::TouchPhase::*;
+    let mut h = Harness::default();
+    h.input.captured = false;
+    h.state().config.trackpad = true;
+    let p = pos2(28.0, 36.0);
+    assert!(
+        h.frame(
+            0.0,
+            &[
+                finger(1, Start, 28.0, 36.0),
+                Event::PointerMoved(p),
+                button(p, true)
+            ]
+        )
+        .is_empty()
+    );
+    assert!(h.input.captured);
+    assert_eq!(
+        h.frame(
+            0.1,
+            &[
+                finger(1, Move, 31.0, 38.0),
+                Event::PointerMoved(pos2(31.0, 38.0))
+            ]
+        ),
+        [Pointer(203, 152, 0)]
+    );
+    assert_eq!(
+        h.frame(
+            0.2,
+            &[
+                finger(1, End, 31.0, 38.0),
+                button(pos2(31.0, 38.0), false),
+                Event::PointerGone,
+                Event::PointerMoved(p),
+                button(p, true),
+                button(p, false)
+            ]
+        ),
+        [
+            Pointer(203, 152, 1),
+            Pointer(203, 152, 0),
+            Pointer(28, 36, 0),
+            Pointer(28, 36, 1),
+            Pointer(28, 36, 0)
+        ]
+    );
+    assert!(h.input.ui_pointer(&h.screen).is_none());
+}
+
+#[test]
+fn trackpad_centroid_scroll_decelerates_and_new_motion_cancels_inertia() {
+    use Output::Pixels;
+    use egui::TouchPhase::*;
+    let mut h = Harness::default();
+    h.state().config.trackpad = true;
+    assert_eq!(
+        h.frame(
+            0.0,
+            &[
+                finger(1, Start, 50.0, 80.0),
+                finger(2, Start, 250.0, 80.0),
+                finger(1, Move, 50.0, 100.0),
+                finger(2, Move, 250.0, 100.0)
+            ]
+        ),
+        [Pixels(200, 150, 0.0, -10.0), Pixels(200, 150, 0.0, -10.0)]
+    );
+    assert!(
+        h.frame(
+            0.05,
+            &[finger(1, End, 50.0, 100.0), finger(2, End, 250.0, 100.0)]
+        )
+        .is_empty()
+    );
+    assert_eq!(h.frame(0.07, &[]), [Pixels(200, 150, 0.0, -8.2)]);
+    assert!(h.frame(0.08, &[finger(1, Start, 50.0, 80.0)]).is_empty());
+    assert!(h.frame(1.0, &[finger(1, Cancel, 50.0, 80.0)]).is_empty());
+}
+
+#[test]
+fn trackpad_pinch_never_turns_into_a_tap_or_a_remote_magnify() {
+    use egui::TouchPhase::*;
+    let mut h = Harness::default();
+    h.state().config.trackpad = true;
+    h.state().magnify = true;
+    assert!(
+        h.frame(
+            0.0,
+            &[
+                finger(1, Start, 50.0, 80.0),
+                finger(2, Start, 150.0, 80.0),
+                finger(2, Move, 175.0, 80.0),
+                finger(1, End, 50.0, 80.0),
+                finger(2, End, 175.0, 80.0)
+            ]
+        )
+        .is_empty()
+    );
+    assert_eq!(h.input.take_zoom(), Some(1.25));
+}
+
+#[test]
+fn three_finger_bindings_are_mac_roles_and_a_keyboard_request_is_one_shot() {
+    use egui::TouchPhase::*;
+    let mut h = Harness::default();
+    h.state().config.trackpad = true;
+    let start = [
+        finger(1, Start, 50.0, 80.0),
+        finger(2, Start, 150.0, 80.0),
+        finger(3, Start, 250.0, 80.0),
+    ];
+    let end = [
+        finger(1, End, 50.0, 80.0),
+        finger(2, End, 150.0, 80.0),
+        finger(3, End, 250.0, 80.0),
+    ];
+    let moves = [
+        finger(1, Move, 25.0, 80.0),
+        finger(2, Move, 125.0, 80.0),
+        finger(3, Move, 225.0, 80.0),
+    ];
+    assert!(h.frame(0.0, &start).is_empty());
+    assert!(h.frame(0.1, &moves).is_empty());
+    assert_eq!(
+        h.frame(0.2, &end),
+        [
+            Output::Key(CONTROL, true),
+            Output::Key(0xff51, true),
+            Output::Key(0xff51, false),
+            Output::Key(CONTROL, false)
+        ]
+    );
+    assert!(!h.input.take_keyboard_request());
+    h.frame(0.3, &start);
+    h.frame(0.4, &end);
+    assert!(h.input.take_keyboard_request());
+    assert!(!h.input.take_keyboard_request());
+}
+
+#[test]
+fn direct_drag_long_press_double_tap_and_cancellation_release_cleanly() {
+    use Output::Pointer;
+    use egui::TouchPhase::*;
+    let mut h = Harness::default();
+    let start = finger(1, Start, 50.0, 80.0);
+    assert_eq!(
+        h.frame(0.0, &[start.clone(), finger(1, Move, 100.0, 85.0)]),
+        [Pointer(50, 80, 0), Pointer(50, 80, 1), Pointer(100, 85, 1)]
+    );
+    assert_eq!(
+        h.frame(0.1, &[finger(1, Cancel, 100.0, 85.0)]),
+        [Pointer(100, 85, 0)]
+    );
+    h.frame(1.0, &[start]);
+    assert_eq!(h.frame(2.0, &[]), [Pointer(50, 80, 0), Pointer(50, 80, 4)]);
+    assert_eq!(
+        h.frame(2.1, &[Event::WindowFocused(false)]),
+        [Pointer(50, 80, 0)]
+    );
+    assert_eq!(
+        h.frame(
+            3.0,
+            &[finger(1, Start, 120.0, 100.0), finger(1, End, 120.0, 100.0)]
+        ),
+        [
+            Pointer(120, 100, 0),
+            Pointer(120, 100, 1),
+            Pointer(120, 100, 0)
+        ]
+    );
+    assert_eq!(
+        h.frame(
+            3.1,
+            &[finger(1, Start, 126.0, 102.0), finger(1, End, 126.0, 102.0)]
+        ),
+        [Pointer(120, 100, 1), Pointer(120, 100, 0)]
+    );
+}
+
+#[test]
+fn direct_two_finger_timeout_selects_pinch_and_uses_capability_or_ctrl_fallback() {
+    use Output::{Magnify, Scroll};
+    use egui::TouchPhase::*;
+    let events = [
+        finger(1, Start, 100.0, 80.0),
+        finger(2, Start, 200.0, 80.0),
+        finger(2, Move, 300.0, 80.0),
+    ];
+    for supported in [true, false] {
+        let mut h = Harness::default();
+        h.state().magnify = supported;
+        assert!(h.frame(0.0, &events).is_empty());
+        let out = h.frame(0.06, &[]);
+        let end = h.frame(
+            0.1,
+            &[finger(1, End, 100.0, 80.0), finger(2, End, 300.0, 80.0)],
+        );
+        if supported {
+            assert_eq!(out, [Magnify(150, 80, 1, 2.0)]);
+            assert_eq!(end, [Magnify(150, 80, 4, 1.0)]);
+        } else {
+            assert_eq!(
+                out,
+                [
+                    Output::Key(CONTROL, true),
+                    Scroll(150, 80, 0, -1),
+                    Output::Key(CONTROL, false)
+                ]
+            );
+            assert!(end.is_empty());
+        }
+    }
+}

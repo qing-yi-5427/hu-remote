@@ -23,6 +23,7 @@ pub(super) struct Studio {
     pub zoom: Option<f32>,
     pub magnify: bool,
     pinch: Option<Pinch>,
+    pub touch: super::touch::Touch,
 }
 
 struct Pinch {
@@ -81,6 +82,7 @@ impl Studio {
         self.locked = false;
         self.virtual_active = false;
         self.enter = None;
+        self.touch = Default::default();
         self.end_pinch(true, send);
     }
 
@@ -106,6 +108,7 @@ impl Studio {
         } else {
             self.lock = None;
         }
+        self.touch.schedule(ctx, self.now);
         if let Some(deadline) = self.pinch.as_ref().and_then(|p| p.deadline) {
             ctx.request_repaint_after(Duration::from_secs_f64((deadline - self.now).max(0.0)));
         }

@@ -11,6 +11,7 @@ mod controls;
 mod studio;
 #[cfg(test)]
 mod studio_tests;
+mod touch;
 pub use controls::StudioControls;
 
 pub const SHIFT: u32 = 0xffe1;
@@ -291,8 +292,13 @@ impl RemoteInput {
         if let Some(s) = self.studio.as_mut() {
             s.tick(send);
         }
+        self.touch_tick(screen, options.reverse_scroll, send);
+        let mut skip_before = 0;
         // Collapse sequential motion without moving a press, release, or wheel event out of order.
         for (index, event) in events.iter().enumerate() {
+            if index < skip_before {
+                continue;
+            }
             if let Some(s) = self.studio.as_mut()
                 && s.locked
             {
@@ -392,6 +398,10 @@ impl RemoteInput {
                             self.modifiers(send, MacModifiers::default());
                         }
                     }
+                }
+                Event::Touch { phase, pos, .. } if self.studio.is_some() => {
+                    skip_before = index + 1 + touch::echoes(&events[index + 1..], *phase, *pos);
+                    self.touch_event(event, screen, options.reverse_scroll, send);
                 }
                 Event::Zoom(ratio) if self.studio.is_some() => {
                     if let Some(pos) = self
