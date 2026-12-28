@@ -680,3 +680,13 @@ python -B android/tests/audio_compare.py --disposable-emulator emulator-5588 --r
 python -B android/tests/audio_compare.py --disposable-emulator emulator-5588 --refresh 120 --pairs 2 --windows 2 --start-ms 60 --output android/.qa/cold-60.json
 python -B android/tests/audio_summary.py --output android/.qa/cold-audio.csv android/.qa/cold-40.json android/.qa/cold-60.json
 ```
+
+### 进程采样缺口
+
+q34 第二组的 A1 原始记录只能确定 10 个采样点中缺了一个应用读数，无法断定发生在启动、退出还是处理中。后续 `process_metrics.py` 在进程统计中增加总尝试次数、失败位置和固定类别。类别包括进程查找、进程统计、进程替换、时钟计数和内存。无需额外 ADB 请求，不保留 PID、错误文本、设备编号或命令。发现进程起始时间改变、时钟反向、总 PSS 缺失时，保留已有数据，标记该轮不完整，阻止参加有效配对。首个正常读数用于建立 CPU 基准，不虚构 CPU 利用率。旧记录无法补出这些诊断字段。
+
+```powershell
+python -B -m unittest android.tests.test_process_metrics android.tests.test_native_compare android.tests.test_hp_compare
+```
+
+离线 14 项通过，包含缺失读数、时钟异常、同 PID 重启、跨进程采样、脱敏及配对拒绝。实测样本待下一轮补充。

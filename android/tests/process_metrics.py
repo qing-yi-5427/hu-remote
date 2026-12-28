@@ -9,6 +9,7 @@ import statistics
 import subprocess
 import threading
 import time
+from collections import Counter
 
 if __package__:
     from . import standard_compare as standard
@@ -76,7 +77,8 @@ class ProcessSampler:
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.points = []
-        self.missing = 0
+        self.attempts = 0
+        self.failed = []
         self.gpu = True
 
     def __enter__(self):
@@ -88,13 +90,52 @@ class ProcessSampler:
         self.thread.join(timeout=10)
 
     def report(self):
+        points = tuple(self.points)
+        failed = tuple(self.failed)
         return {
             "scope": "instrumentation",
-            "samples": len(self.points),
-            "partial": self.thread.is_alive() or self.missing > 0,
-            "failedReads": self.missing,
-            "measures": aggregate(self.points),
+            "samples": len(points),
+            "attempts": self.attempts,
+            "partial": self.thread.is_alive() or bool(failed),
+            "failedReads": len(failed),
+            "firstFailedAttempt": failed[0][0] if failed else None,
+            "lastFailedAttempt": failed[-1][0] if failed else None,
+            "readFailures": dict(Counter(stage for _, stage in failed)),
+            "measures": aggregate(points),
         }
+
+    def _application(self, previous, hz, row):
+        # A missing or restarted target invalidates this run. Keep the
+        # sampling position and a fixed code only, never a PID or stderr.
+        self.attempts += 1
+        stage = "pid"
+        try:
+            pid = self.dev.shell("pidof", self.package, timeout=2)
+            if not re.fullmatch(r"[0-9]{1,9}", pid):
+                raise ValueError
+            stage = "stat"
+            stamp = task_time(self.dev, self.package, pid)
+            if stamp is None:
+                raise ValueError
+            if previous is not None:
+                stage = "restart"
+                old_pid, old = previous
+                if old_pid != pid or old[0] != stamp[0]:
+                    raise ValueError
+                stage = "ticks"
+                pct = cpu(old, stamp, hz)
+                if pct is None:
+                    raise ValueError
+                row["mainCpuPct"] = pct
+            stage = "memory"
+            memory = pss(self.dev.shell("dumpsys", "meminfo", self.package, timeout=2))
+            if "totalPssKiB" not in memory:
+                raise ValueError
+            row.update(memory)
+            return pid, stamp
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.failed.append((self.attempts, stage))
+            return None
 
     def _run(self):
         def host():
@@ -112,18 +153,7 @@ class ProcessSampler:
         # Poll infrequently and avoid the instrumentation launch race.
         while not self.stop.wait(1.5):
             row = {}
-            try:
-                pid = self.dev.shell("pidof", self.package, timeout=2)
-                stamp = task_time(self.dev, self.package, pid)
-                if stamp is not None and previous and stamp[0] == previous[0]:
-                    pct = cpu(previous, stamp, hz)
-                    if pct is not None:
-                        row["mainCpuPct"] = pct
-                previous = stamp
-                row.update(pss(self.dev.shell("dumpsys", "meminfo", self.package, timeout=2)))
-            except (OSError, ValueError, subprocess.SubprocessError):
-                self.missing += 1
-                previous = None
+            previous = self._application(previous, hz, row)
             end = host()
             if start and end and 0 <= end[0] - start[0] <= end[1] - start[1] and end[1] > start[1]:
                 row["hostCpuPct"] = round(100 * (1 - (end[0] - start[0]) / (end[1] - start[1])), 3)
