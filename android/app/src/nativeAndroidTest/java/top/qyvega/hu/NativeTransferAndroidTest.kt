@@ -42,8 +42,8 @@ class NativeTransferAndroidTest {
             if (kind in 11..13) transfers.add(kind to number)
         }
 
-        fun take(kind: Int): Long {
-            val reply = checkNotNull(transfers.poll(10,TimeUnit.SECONDS))
+        fun take(kind: Int, seconds: Long = 10): Long {
+            val reply = checkNotNull(transfers.poll(seconds,TimeUnit.SECONDS))
             assertEquals(kind,reply.first)
             return reply.second
         }
@@ -104,6 +104,12 @@ class NativeTransferAndroidTest {
                 SessionNative.run(id,1,options.toString(),"fixture-pass".toByteArray(),events)
             }
             assertTrue(events.ready.await(10,TimeUnit.SECONDS))
+            if (InstrumentationRegistry.getArguments().getString("huLargeExchange") == "true") {
+                largeExchange(context, id, ::send) { events.take(it, 90) }
+                route.close()
+                worker.get(5,TimeUnit.SECONDS)
+                return
+            }
             val contents = ByteArray(1024 * 1024 + 37) { ((it * 31 + it / 73) and 255).toByte() }
             val reads = AtomicInteger()
             val partial = object : ByteArrayInputStream(contents) {
