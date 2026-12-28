@@ -38,6 +38,8 @@ def write(path, value):
 def peer(args, out, temp, clicks=None):
     if args.host:
         host_pin.stage(temp, args.host, args.port)
+        if args.keep_awake:
+            host_pin.stage(temp, args.host, 22, ssh=True)
         username, password = args.account.read_text(encoding="utf-8-sig").splitlines()[:2]
         yield args.host, args.port, username, password, None
         return
@@ -299,6 +301,7 @@ def main():
     ap.add_argument("--exe", type=Path)
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--host")
+    ap.add_argument("--keep-awake", action="store_true", help="request the pinned Mac display lease")
     ap.add_argument("--port", type=int, default=5900)
     ap.add_argument("--account", type=Path)
     ap.add_argument("--mode", choices=("h264", "hevc", "share", "virtual"), default="h264")
@@ -418,6 +421,8 @@ def main():
         ap.error("media-only route checks the encrypted native H.264 loopback")
     if bool(args.account) != bool(args.host):
         ap.error("LAN sessions need both --account and --host")
+    if args.keep_awake and (not args.host or not hp or args.build not in ("reference", "native")):
+        ap.error("--keep-awake requires a pinned Mac and a high-performance QA client")
     if args.hevc_vui != "source" and (args.host or args.mode != "hevc"):
         ap.error("--hevc-vui applies only to the synthetic HEVC peer")
     if not args.host and args.mode == "hevc" and (args.numbered or args.stripes != 4):
@@ -490,11 +495,13 @@ def main():
                     "0",
                 ]
             )
-        if args.monitors or clicks:
+        if args.monitors or clicks or args.host:
             argv.extend(["--clipboard-to-mac", "0", "--clipboard-to-windows", "0"])
         if hp:
             argv.extend(["--codec", initial_codec, "--native-gpu", "0" if args.no_nvdec else "1"])
         if args.host:
+            if args.keep_awake:
+                argv.extend(["--keep-awake", "1"])
             try:
                 argv.extend(["--discovery-ip", args.discovery_ip or resolve(host)])
             except OSError:
@@ -619,6 +626,7 @@ def main():
         mode=args.mode,
         seconds=args.seconds,
         source="LAN" if args.host else "loopback",
+        keep_awake=args.keep_awake,
         discovery_hint_provided=args.discovery_ip is not None,
         requested_size=args.size if hp else None,
         hevc_vui=state.get("hevc_vui") if state else None,

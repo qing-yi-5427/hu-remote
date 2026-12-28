@@ -265,3 +265,16 @@ python -B qa/native/cadence.py $firstRun $secondRun --echo .work/echo.json --out
 | 64 | 524.2908 | 1.92 / 4.62 | 63.44 | 121 / 74.83 | 524.2885 | 81 / 88 |
 
 每轮仅前 16,384 条音频线程记录可作上述比较。前缀中所有音频包长间隔均在 5 ms 内再收到音频包，设备渲染没有超过 20 ms 的间隔。另在关闭会话后对同一对端测量 40 秒，Windows 通过有线网络连接，Mac 回程使用 Wi-Fi。1,085 次 ICMP 请求有 9 次未成功，其余往返 P50 / P95 / P99 为 2 / 50 / 107 ms，最大 308 ms。69 次超过 35 ms 的响应结束时刻拟合周期 523.80 ms，残差绝对值中位数 20.65 ms，显著大于会话内的拟合误差。结果支持进一步做有线与无线链路对照，未隔离网络、Mac 发送和 Windows 接收环节。未更改网络、路由或电源设置。
+
+### 真实 Mac 上的 Windows 顺序对照
+
+`qa/native/lan_compare.py` 依次启动带相同 DXGI 记录点的 v0.3.5、原生、原生、v0.3.5。四次均使用隔离的 Windows 桌面和临时资料目录，只读并关闭两个方向的剪贴板。旧版向自己的 WebView2 请求静音。原生版检查 WASAPI 静音标志。两版均请求 4K 高性能虚拟屏和 GPU 直通。使用前应已在本机核对这个 Mac 的 ARD 和 SSH 公钥，并准备仓库外的专用测试账号文件。仅使用已确认的私网地址作为 `.local` 发现提示。
+
+```powershell
+uv run --with pywin32 --with psutil --with paramiko python -B qa/native/lan_compare.py --host $mac --account $accountFile --discovery-ip $ip --native $nativeQaExe --reference $referenceQaExe --mode hevc --keep-awake --seconds 60 --output .work/lan-hevc
+python -B qa/native/lan_compare.py --output .work/lan-hevc --report-only
+```
+
+程序在每次首次提交后等待 8 秒，通过已固定公钥的 SSH 通道采集 51 个 CoreGraphics 读数。Mac 侧需要已有的 Python 3，探测只经标准输入传送，显示器编号在每次采集内重新分配。刷新率未知、没有活动 4K 显示器、采样越过呈现窗口、显示模式变化及资源计数缺失都会标记为待查。即使读数稳定，这段观测也不能证明某个物理显示器就是远程视频源。
+
+每次单列所有成功提交、前后条带标识有变化的提交、启动至首次提交、变化间隔超过 50 ms 的次数。资源统计只使用首个提交后 3 秒至末次提交前 1 秒之间的完整采样区间。同时记录主机和后台负载。真实桌面内容与 Wi-Fi 状态不可重复，不能据此反推丢帧或点击至可见的延迟。原生路径额外检查解码器、条带、音频连续性与保活状态，旧版缺少对应的会话内计数。
