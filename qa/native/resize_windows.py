@@ -32,8 +32,19 @@ sys.path.insert(0, str(ROOT / "android/tests"))
 import hp_fixture as hp
 import resize_fixture as rx
 
+# 1536 x 864 maps exactly to 1024 x 576 CSS pixels at the local 150% DPI.
+# Keep 1280 x 720 as the default stress case for fractional layout.
+TARGETS = {"720p": rx.TARGET, "864p": (1536, 864)}
+RATES = (60, 120)
+
 
 class Peer(rx.ResizePeer):
+    def dispatch(self, message):
+        if message[0] == 29:
+            # Preserve even a rejected size without saving arbitrary wire bytes.
+            self.stats.setdefault("requestModes", []).append(rx.request_size(message))
+        super().dispatch(message)
+
     def virtual_request(self, message):
         self.stats.setdefault("launchModes", []).append(rx.request_size(message))
 
@@ -162,9 +173,9 @@ class Driver:
             check()
             return tuple(gui.GetClientRect(root)[2:])
 
-        def center(width, height):
+        def center(width, height, dx=0):
             check()
-            x, y = gui.ClientToScreen(root, (width // 2, caption(self.dpi) + height // 2))
+            x, y = gui.ClientToScreen(root, (width // 2 + dx, caption(self.dpi) + height // 2))
             return event_point(*gui.ScreenToClient(target, (x, y)))
 
         def resize(width, height):
@@ -196,17 +207,20 @@ class Driver:
         post(con.WM_MOUSEMOVE, 0, old)
         post(con.WM_LBUTTONDOWN, con.MK_LBUTTON, old)
         self.until("drag-start", lambda: s["dragDown"] == 1)
-        resize(*rx.TARGET)
+        width, height = self.fixture.target
+        resize(width, height)
         self.wait(0.42)
-        point = center(*rx.TARGET)
+        point = center(width, height)
         post(con.WM_LBUTTONUP, 0, point)
         self.until("first-reoffer", peer.pending.is_set)
 
         # Negatives come before F8, the only event that releases the peer's
         # unchanged answer. Keep a button down until that stream is running.
-        post(con.WM_MOUSEMOVE, 0, point)
-        post(con.WM_LBUTTONDOWN, con.MK_LBUTTON, point)
-        wheel = gui.ClientToScreen(root, (640, 360 + caption(self.dpi)))
+        dx = 5 if self.fixture.motion else 0
+        drag = center(width, height, dx)
+        post(con.WM_MOUSEMOVE, 0, drag)
+        post(con.WM_LBUTTONDOWN, con.MK_LBUTTON, drag)
+        wheel = gui.ClientToScreen(root, (width // 2 + dx, height // 2 + caption(self.dpi)))
         post(con.WM_MOUSEWHEEL, 120 << 16 | con.MK_LBUTTON, event_point(*wheel))
         self.wait(0.1)
         key = (win32api.MapVirtualKey(con.VK_F8, 0) << 16) | 1
@@ -219,6 +233,11 @@ class Driver:
                 s["f8WhilePending"] and s["offers"] == 2 and s["frames"] >= s["initialFrames"] + 24
             ),
         )
+        if self.fixture.motion:
+            # Same buttons and timing, but also exercise movement during the
+            # blocked chord. The post-resize click always stays at the center.
+            point = center(width, height, 9)
+            post(con.WM_MOUSEMOVE, con.MK_LBUTTON, point)
         post(con.WM_RBUTTONDOWN, con.MK_LBUTTON | con.MK_RBUTTON, point)
         post(con.WM_LBUTTONUP, con.MK_RBUTTON, point)
         post(con.WM_RBUTTONUP, 0, point)
@@ -226,22 +245,25 @@ class Driver:
         before = s["frames"]
         self.until("resized-picture", lambda: s["frames"] >= before + 90)
         self.phase = "center-click"
-        point = center(*rx.TARGET)
+        point = center(width, height)
         post(con.WM_MOUSEMOVE, 0, point)
         post(con.WM_LBUTTONDOWN, con.MK_LBUTTON, point)
         post(con.WM_LBUTTONUP, 0, point)
         self.until("click-release", peer.clicked.is_set)
         # 22 physical points must not trigger an extra request on window@1.
-        resize(1302, 720)
+        resize(width + 22, height)
         self.wait(0.65)
         self.phase = "complete"
 
 
 class Fixture:
-    def __init__(self, *, drain_before_answer=False):
+    def __init__(self, *, drain_before_answer=False, target="720p", hz=60, motion=False):
         self.drain_before_answer = drain_before_answer
+        self.target = TARGETS[target]
+        self.hz = hz
+        self.motion = motion
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        self.media = rx.streams()
+        self.media = rx.streams(self.target)
         self.peer = None
         self.ended = threading.Event()
         self.stop = threading.Event()
@@ -281,6 +303,8 @@ class Fixture:
                             require_drag=True,
                             require_click=True,
                             drain_before_answer=self.drain_before_answer,
+                            target=self.target,
+                            video_hz=self.hz,
                         )
                         self.peer.run()
                     finally:
@@ -307,6 +331,8 @@ def verify(row):
         )
     ):
         errors.append("feedback")
+    if type(peer.get("drainBeforeAnswer")) is not bool:
+        errors.append("queue evidence")
     if peer.get("drainBeforeAnswer") is True:
         for key in ("queuedAudioFeedback", "queuedVideoFeedback", "rejectedBeforeAnswer"):
             if type(peer.get(key)) is not int or peer[key] < 0:
@@ -318,7 +344,22 @@ def verify(row):
     if driver["phase"] != "complete":
         errors.append("window sequence")
     margin = caption(row["dpi"])
-    if driver["bounds"] != [[w, h + margin] for w, h in (rx.INITIAL, rx.TARGET, (1302, 720))]:
+    target = TARGETS.get(row["target"])
+    if target is None:
+        errors.append("unknown target")
+        target = rx.TARGET
+    w, h = target
+    if row.get("requestModes") != [list(target), list(target)]:
+        errors.append("requested size")
+    if (
+        type(row.get("motion")) is not bool
+        or type(row.get("videoHz")) is not int
+        or row.get("videoHz") not in RATES
+    ):
+        errors.append("incomplete driver metadata")
+    if peer.get("unchangedFrames", 0) < 24 or peer.get("finalFrames", 0) < 90:
+        errors.append("short video phase")
+    if driver["bounds"] != [[x, y + margin] for x, y in (rx.INITIAL, target, (w + 22, h))]:
         errors.append("window bounds")
     if peer.get("requireDrag") is not True or peer.get("requireClick") is not True:
         errors.append("disabled interaction")
@@ -340,8 +381,8 @@ def verify(row):
     return sorted(set(errors))
 
 
-def execute(exe, sha, build, out, *, drain_before_answer=False):
-    fixture = Fixture(drain_before_answer=drain_before_answer)
+def execute(exe, sha, build, out, *, drain_before_answer=False, target="720p", hz=60, motion=False):
+    fixture = Fixture(drain_before_answer=drain_before_answer, target=target, hz=hz, motion=motion)
     with tempfile.TemporaryDirectory() as directory, fixture.listen() as port:
         client, dpi = stage(directory, port)
         driver = Driver(fixture, build == "release", client, dpi)
@@ -430,6 +471,10 @@ def execute(exe, sha, build, out, *, drain_before_answer=False):
         "process": process,
         "driver": {"phase": driver.phase, "bounds": [list(b) for b in driver.bounds]},
         "launchModes": [list(m) for m in stats.get("launchModes", [])],
+        "requestModes": [list(m) for m in stats.get("requestModes", [])],
+        "target": target,
+        "motion": motion,
+        "videoHz": stats.get("videoHz"),
         "errors": driver.errors + fixture.errors,
         "exchange": any(
             stats.get(k) for k in ("uploads", "downloads", "imageFromMac", "imageToMac")
@@ -451,6 +496,13 @@ def main():
         help="Check already queued feedback under the current answer before replacing it. "
         "Packets received after the new answer remain subject to the original strict checks.",
     )
+    parser.add_argument("--target", choices=TARGETS, default="720p")
+    parser.add_argument("--hz", type=int, choices=RATES, default=60)
+    parser.add_argument(
+        "--motion",
+        action="store_true",
+        help="Move across the pending button chord, and return to the center after resize.",
+    )
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
     sha = hashlib.sha256(exe.read_bytes()).hexdigest()
@@ -458,7 +510,16 @@ def main():
         parser.error("wrong build identity")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    row = execute(exe, sha, args.build, out, drain_before_answer=args.drain_before_answer)
+    row = execute(
+        exe,
+        sha,
+        args.build,
+        out,
+        drain_before_answer=args.drain_before_answer,
+        target=args.target,
+        hz=args.hz,
+        motion=args.motion,
+    )
     print(json.dumps(row))
     return int(bool(row["failures"]))
 

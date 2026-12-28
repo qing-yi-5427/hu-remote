@@ -61,6 +61,8 @@ def stream_units(size, stripes, numbered=False, *, hevc=False):
             mode = " --uhd" if size == (3840, 2160) else " --tablet"
         if size == (1280, 720) and stripes == 1:
             mode = " --resize"
+        if size == (1536, 864) and stripes == 1:
+            mode = " --resize-aligned"
         if hevc:
             mode = " --hevc"
         raise SystemExit(f"Generate the synthetic media with android/tests/media-fixtures.py{mode} first.")

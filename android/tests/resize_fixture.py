@@ -1,9 +1,10 @@
 """Shared encrypted HP resize peer for isolated Windows and Android tests.
 
 Generate the initial 1080p stream with media-fixtures.py and the second
-stream with media-fixtures.py --resize. An F8 press and release authorize
-the first unchanged answer. Only the retry gets the 1280x720 display and
-matching stream. No account data, keystroke logs or video are recorded.
+stream with --resize (1280x720) or --resize-aligned (1536x864).
+An F8 press and release authorize the first unchanged answer. Only the retry
+gets the target display and matching stream. No account data, keystroke logs
+or video are recorded.
 """
 
 import struct
@@ -21,8 +22,8 @@ F8 = 0xFFC5
 DEBOUNCE_MS = 250
 
 
-def streams():
-    return {size: hp.stream_units(size, 1) for size in (INITIAL, TARGET)}
+def streams(target=TARGET):
+    return {size: hp.stream_units(size, 1) for size in (INITIAL, target)}
 
 
 def request_size(message):
@@ -87,9 +88,10 @@ def failures(stats):
 
 class ResizePeer(hp.HighPerformance):
     def __init__(self, client, key, report, link, media, *, require_drag=False, require_click=False,
-                 drain_before_answer=False):
-        super().__init__(client, key, report, link, INITIAL, {1: media[INITIAL]}, 35, 1)
-        self.target_stream = media[TARGET]
+                 drain_before_answer=False, target=TARGET, video_hz=60):
+        super().__init__(client, key, report, link, INITIAL, {1: media[INITIAL]}, 35, 1, video_hz=video_hz)
+        self.target = target
+        self.target_stream = media[target]
         self.pending = threading.Event()
         self.resized = threading.Event()
         self.clicked = threading.Event()
@@ -161,7 +163,7 @@ class ResizePeer(hp.HighPerformance):
         if self.stats["retryAnswered"]:
             if mask:
                 self.stats["clickDown"] += 1
-                self.stats["centerClick"] = (x, y) == (TARGET[0] // 2, TARGET[1] // 2)
+                self.stats["centerClick"] = (x, y) == (self.target[0] // 2, self.target[1] // 2)
             else:
                 self.stats["clickUp"] += 1
                 self.clicked.set()
@@ -177,7 +179,7 @@ class ResizePeer(hp.HighPerformance):
         requests, offers = self.stats["requestCount"], self.stats["offers"]
         if tag == 29:
             hp.check(self.stats["encrypted"] and requests < 2 and offers == requests + 1, "resize-order")
-            hp.check(request_size(message) == TARGET, "resize-geometry")
+            hp.check(request_size(message) == self.target, "resize-geometry")
             hp.check(self.stats["buttons"] == 0, "resize-during-drag")
             self.stats["requestCount"] += 1
         elif tag == 28:
@@ -189,9 +191,9 @@ class ResizePeer(hp.HighPerformance):
                 self.pending.set()
                 return
             if offers == 2:
-                self.size = TARGET
+                self.size = self.target
                 self.streams = {1: self.target_stream}
-                self.send(hp.update(hp.display_info(TARGET)))
+                self.send(hp.update(hp.display_info(self.target)))
             super().dispatch(message)
             if offers == 2:
                 sent = self.stats["offerEvents"][2]["frames"]

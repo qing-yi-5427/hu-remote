@@ -1,9 +1,10 @@
 """Acceptance logic only. Never creates a window or a media session."""
 
+import struct
 import unittest
 from copy import deepcopy
 
-from resize_windows import BASELINE, caption, event_point, verify
+from resize_windows import BASELINE, TARGETS, Peer, caption, event_point, verify
 
 
 class WindowsResize(unittest.TestCase):
@@ -14,6 +15,10 @@ class WindowsResize(unittest.TestCase):
             "dpi": 144,
             "errors": [],
             "launchModes": [[1920, 1080]],
+            "requestModes": [[1280, 720], [1280, 720]],
+            "target": "720p",
+            "videoHz": 60,
+            "motion": False,
             "exchange": False,
             "driver": {"phase": "complete", "bounds": [[1920, 1137], [1280, 777], [1302, 777]]},
             "process": {
@@ -39,6 +44,7 @@ class WindowsResize(unittest.TestCase):
                 "videoFeedback": 200,
                 "audioFeedback": 33,
                 "rejectedFeedback": 0,
+                "drainBeforeAnswer": False,
                 "f8WhilePending": True,
                 "keyDown": 1,
                 "keyUp": 1,
@@ -127,6 +133,64 @@ class WindowsResize(unittest.TestCase):
             self.assertIn("queue evidence", verify(row))
         peer["drainBeforeAnswer"] = False
         self.assertIn("queue evidence", verify(self.row))
+
+    def test_peer_checks_the_center_of_the_negotiated_surface(self):
+        for mode, expected, rate in [("720p", (640, 360), 60), ("864p", (768, 432), 120)]:
+            with self.subTest(mode=mode):
+                target = TARGETS[mode]
+                options = {} if mode == "720p" else {"target": target, "video_hz": rate}
+                peer = Peer(
+                    None,
+                    None,
+                    lambda: None,
+                    None,
+                    {(1920, 1080): [1], target: [2]},
+                    require_click=True,
+                    **options,
+                )
+                self.assertEqual(peer.stats["videoHz"], rate)
+                self.assertEqual(peer.target_stream, [2])
+                peer.stats.update(retryAnswered=True)
+                peer.size = target
+                for offset in (-1, 0):
+                    for button in (1, 0):
+                        peer.pointer(
+                            struct.pack(">BBHH", 5, button, expected[0] + offset, expected[1])
+                        )
+                    self.assertEqual(peer.stats["centerClick"], offset == 0)
+                self.assertTrue(peer.clicked.is_set())
+
+    def test_aligned_surface_has_its_own_exact_boundaries(self):
+        self.row.update(
+            target="864p",
+            videoHz=120,
+            motion=True,
+            requestModes=[[1536, 864], [1536, 864]],
+        )
+        self.assertIn("window bounds", verify(self.row))
+        self.row["driver"]["bounds"] = [[1920, 1137], [1536, 921], [1558, 921]]
+        self.assertFalse(verify(self.row))
+        self.row["requestModes"][0][0] = 1538
+        self.assertIn("requested size", verify(self.row))
+
+    def test_partial_traces_and_missing_phases_cannot_pass(self):
+        for key, wrong in (
+            ("requestModes", [[1280, 720]]),
+            ("requestModes", [[1282, 720], [1280, 720]]),
+            ("target", "custom"),
+            ("motion", 1),
+            ("videoHz", None),
+            ("videoHz", 60.0),
+        ):
+            with self.subTest(key=key):
+                self.assertTrue(verify(dict(self.row, **{key: wrong})))
+        missing = deepcopy(self.row)
+        del missing["peer"]["drainBeforeAnswer"]
+        self.assertIn("queue evidence", verify(missing))
+        for key, wrong in (("unchangedFrames", 23), ("finalFrames", 89)):
+            row = deepcopy(self.row)
+            row["peer"][key] = wrong
+            self.assertIn("short video phase", verify(row))
 
     def test_restored_size_and_process_ownership_are_independent(self):
         self.row["launchModes"] = [[1680, 1024]]

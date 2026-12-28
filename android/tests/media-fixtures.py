@@ -149,6 +149,7 @@ def main():
     mode.add_argument("--tablet", action="store_true", help="also generate 2728x1818 and 3408x2272")
     mode.add_argument("--uhd", action="store_true", help="only generate 3840x2160 single and four-stripe media")
     mode.add_argument("--resize", action="store_true", help="only generate the 1280x720 HP replacement stream")
+    mode.add_argument("--resize-aligned", action="store_true", help="only generate the 1536x864 HP replacement stream")
     mode.add_argument("--numbered", action="store_true", help="only generate media-numbered.bin")
     mode.add_argument("--hevc-p3", action="store_true", help="only the 640x384 lossless 4:4:4 P3 sample")
     mode.add_argument("--hevc", action="store_true", help="only four-stripe Main and 4:4:4 8-bit HEVC")
@@ -162,6 +163,9 @@ def main():
             hevc(1920, 1080, chroma)
         hevc(3840, 2160, 444)
         hevc(640, 384, 444, display_p3=True)
+        return
+    if args.resize_aligned:
+        encode("media-full-1536x864.bin", 1536, 864, 1)
         return
     if args.resize:
         encode("media-full-1280x720.bin", 1280, 720, 1)
