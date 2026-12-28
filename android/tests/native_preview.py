@@ -2,7 +2,8 @@
 
 By default, refuse any existing install or retained data. --upgrade-from
 requires the exact prior QA APK, matching package and verified certificate.
-Keep an upgraded installation. Record only counts and timings, never device
+--rollback-to requires the current preview and the prior validation record.
+Keep an upgraded installation. Record only hashes, counters and timings, never device
 identifiers, paths, window titles or accessibility text.
 """
 
@@ -61,25 +62,43 @@ def verify_device(device, prior=None):
         check(absent(device), "preview installation or data already present")
 
 
-def preflight_upgrade(device, prior):
+def preflight_upgrade(device, prior, target):
     verify_manifest(probe.run(probe.aapt(), "dump", "xmltree", "--file", "AndroidManifest.xml", prior))
     expected = upgrade.digest(prior)
-    probe.run(sys.executable, "-B", Path(__file__).parents[1] / "tools/apk_signatures.py", prior, APK, timeout=60)
+    probe.run(sys.executable, "-B", Path(__file__).parents[1] / "tools/apk_signatures.py", prior, target, timeout=60)
     check(upgrade.digest(prior) == expected, "previous QA build changed")
     check(upgrade.installed(device, APP) == expected, "installed preview differs from the supplied QA APK")
     return expected
 
 
-def run(device, record, prior=None):
+def rollback_digest(path):
+    data = json.loads(path.read_bytes())
+    check(data.get("passed") is True and data.get("emulator") is True and data.get("unchanged") is True,
+          "missing verified preview record")
+    expected = data["apkAndSourceSha256"]["app-preview.apk"]
+    check(re.fullmatch("[0-9a-f]{64}", expected), "malformed preview digest")
+    return expected
+
+
+def run(device, record, prior=None, rollback=None, reference=None):
+    check((rollback is None) == (reference is None), "a rollback requires its validation record")
+    check(rollback is None or prior is None, "choose either an upgrade or a rollback")
+    target = rollback or APK
+    if rollback:
+        prior = APK
     verify_device(device, prior)
-    verify_manifest(probe.run(probe.aapt(), "dump", "xmltree", "--file", "AndroidManifest.xml", APK))
-    sha = upgrade.digest(APK)
+    sha = upgrade.digest(target)
+    if rollback:
+        check(sha == rollback_digest(reference) and sha != upgrade.digest(prior),
+              "rollback target differs from its previous validation")
+    verify_manifest(probe.run(probe.aapt(), "dump", "xmltree", "--file", "AndroidManifest.xml", target))
     flags = []
     if prior:
-        record["priorSha256"] = preflight_upgrade(device, prior)
+        record["priorSha256"] = preflight_upgrade(device, prior, target)
         flags.append("-r")
+    check(upgrade.digest(target) == sha, "target QA build changed")
     record.update(stage="install", apkSha256=sha)
-    check("Success" in device.adb("install", *flags, "--user", "0", str(APK), timeout=40),
+    check("Success" in device.adb("install", *flags, "--user", "0", str(target), timeout=40),
           "preview installation failed")
     try:
         check(upgrade.installed(device, APP) == sha, "installed preview changed")
@@ -114,13 +133,15 @@ def main():
     parser.add_argument("--disposable-emulator", required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--upgrade-from", type=Path, help="Exact previous QA APK. Keep the upgraded preview.")
+    parser.add_argument("--rollback-to", type=Path, help="Install a verified earlier preview over the current build.")
+    parser.add_argument("--reference", type=Path, help="Matching native_validate.py summary for --rollback-to.")
     args = parser.parse_args()
     check(re.fullmatch(r"emulator-\d{4,5}", args.disposable_emulator), "expected emulator identifier")
     report = dict(emulator=True, passed=False, stage="preflight")
     args.report.parent.mkdir(parents=True, exist_ok=True)
     with args.report.open("x", encoding="utf-8", newline="\n") as output:
         try:
-            run(probe.Device(None, args.disposable_emulator), report, args.upgrade_from)
+            run(probe.Device(None, args.disposable_emulator), report, args.upgrade_from, args.rollback_to, args.reference)
         finally:
             json.dump(report, output, indent=2)
             output.write("\n")
