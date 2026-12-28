@@ -205,7 +205,8 @@ impl Dialog {
     /// Audio previews are immediate. A backdrop click or Escape restores the
     /// values from before opening, just like the explicit cancel button.
     pub(super) fn show(&mut self, ctx: &Context, app: &mut Studio) -> bool {
-        let outcome = self.editor(ctx, app.content(ctx), |dialog, ui| dialog.options(ui, app));
+        let content = app.content(ctx);
+        let outcome = self.editor(ctx, content, |dialog, ui| dialog.options(ui, app));
         let apply = outcome.inner.0.clicked();
         let cancel = outcome.inner.1.clicked();
         let Some(viewer) = &mut app.viewer else {
