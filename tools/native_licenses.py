@@ -143,8 +143,14 @@ def notices(crates):
 def overview():
     rows = json.loads(legacy.read(legacy.LICENSES / "overview.json"))
     for row in rows:
-        if row["name"] == "libav.js / FFmpeg":
-            row.update(name="FFmpeg 9.0 · hu-avcodec-aac.dll", license="LGPL-2.1-or-later")
+        if row["name"] == "noVNC / noVNC-ARD":
+            row["usage"] = "屏幕共享协议与 RTP 组帧的 Rust 移植来源"
+        elif row["name"] == "libav.js / FFmpeg":
+            row.update(
+                name="FFmpeg 9.0 · hu-avcodec-aac.dll",
+                usage="AAC-ELD 音频解码及可选的 HEVC 视频解码",
+                license="LGPL-2.1-or-later",
+            )
     return rows
 
 

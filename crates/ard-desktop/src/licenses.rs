@@ -413,6 +413,18 @@ mod tests {
                 .any(|e| e.name.contains("WebView2") || e.name.contains("libav.js"))
         );
         assert!(!SUMMARY.contains("libav.js"));
+        let overview = OVERVIEW.as_ref().unwrap();
+        assert!(
+            overview
+                .iter()
+                .any(|row| { row.name.contains("noVNC-ARD") && row.usage.contains("Rust") })
+        );
+        let decoder = overview
+            .iter()
+            .find(|row| row.name.contains("hu-avcodec-aac.dll"))
+            .unwrap();
+        assert_eq!(decoder.license, ffmpeg.license);
+        assert!(decoder.usage.contains("AAC-ELD") && decoder.usage.contains("HEVC"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 [
   {
     "name": "noVNC / noVNC-ARD",
-    "usage": "屏幕共享协议与 RTP 组帧",
+    "usage": "屏幕共享协议与 RTP 组帧的 Rust 移植来源",
     "license": "MPL-2.0"
   },
   {
@@ -21,7 +21,7 @@
   },
   {
     "name": "FFmpeg 9.0 · hu-avcodec-aac.dll",
-    "usage": "AAC-ELD 音频解码",
+    "usage": "AAC-ELD 音频解码及可选的 HEVC 视频解码",
     "license": "LGPL-2.1-or-later"
   },
   {
