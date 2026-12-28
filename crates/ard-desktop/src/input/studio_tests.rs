@@ -162,6 +162,31 @@ pub(crate) fn interrupted_image_fixture(c: &SessionControl, mut barrier: impl Fn
         assert!(h.input.pressed.is_empty());
         assert_eq!(h.input.mods, MacModifiers::default());
         assert!(!h.input.captured);
+        if matches!(reason, ReadOnly | Disconnected) {
+            // Session permission can disappear before a stale UI snapshot
+            // switches mode. A fresh click may not reacquire observation.
+            h.options.read_only = false;
+            let raw = egui::RawInput {
+                focused: true,
+                events: vec![
+                    Event::PointerButton {
+                        pos: h.hover,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                    key(Key::Num5, true),
+                ],
+                ..Default::default()
+            };
+            let _ = egui::Context::default().run(raw, |ctx| {
+                h.input.process(ctx, c, &h.screen, &h.options, &mut clip);
+                assert!(!h.input.captured && h.input.buttons == 0);
+                h.state().locked = true; // stale synthetic grab, never an OS handle
+                assert!(!h.input.set_pointer_lock(ctx, c, true));
+                assert!(!h.input.pointer_locked());
+            });
+        }
         if reason == ReadOnly {
             c.set_view_only(false).unwrap();
         }
@@ -606,6 +631,146 @@ fn direct_two_finger_timeout_selects_pinch_and_uses_capability_or_ctrl_fallback(
 }
 
 #[test]
+fn keypad_and_main_rows_can_be_held_together_and_numlock_can_change_before_release() {
+    let mut h = Harness::default();
+    for vk in [0x37, 0x67] {
+        h.state().keys.capture.simulate(vk, true, false, false, 0);
+    }
+    let down = [key(Key::Num7, true), Event::Text("7".into())];
+    assert_eq!(
+        h.frame(0.1, &[down.clone(), down].concat()),
+        [Output::Key(55, true), Output::Key(0xffb7, true)]
+    );
+    // NumLock changed. Only the keypad symbol should be released.
+    h.state()
+        .keys
+        .capture
+        .simulate_flags(0x24, false, 0x47 << 16, 1);
+    assert_eq!(
+        h.frame(0.2, &[key(Key::Home, false)]),
+        [Output::Key(0xffb7, false)]
+    );
+    h.state()
+        .keys
+        .capture
+        .simulate(0x67, false, false, false, 2);
+    assert!(h.frame(0.3, &[key(Key::Num7, false)]).is_empty());
+    h.state()
+        .keys
+        .capture
+        .simulate(0x37, false, false, false, 3);
+    assert_eq!(
+        h.frame(0.4, &[key(Key::Num7, false)]),
+        [Output::Key(55, false)]
+    );
+    assert!(h.input.pressed.is_empty() && h.state().keys.is_empty());
+}
+
+#[test]
+fn keypad_center_and_decimal_keep_the_pressed_mapping_until_release_or_blur() {
+    let mut h = Harness::default();
+    let capture = &mut h.state().keys.capture;
+    capture.simulate(0x65, true, false, false, 0);
+    capture.simulate(12, false, false, false, 1);
+    assert_eq!(
+        h.frame(0.0, &[key(Key::Num5, true)]),
+        [Output::Key(0xffb5, true), Output::Key(0xffb5, false)]
+    );
+    let capture = &mut h.state().keys.capture;
+    capture.simulate(12, true, false, false, 2);
+    capture.simulate(0x65, false, false, false, 3);
+    assert_eq!(
+        h.frame(0.1, &[key(Key::Num5, false)]),
+        [Output::Key(0xff9d, true), Output::Key(0xff9d, false)]
+    );
+    h.state().keys.capture.simulate(0x6e, true, false, false, 4);
+    assert_eq!(
+        h.frame(0.2, &[key(Key::Comma, true), Event::Text(",".into())]),
+        [Output::Key(0xffac, true)]
+    );
+    h.state().keys.capture.simulate(0x6e, true, false, true, 5);
+    assert_eq!(
+        h.frame(0.3, &[key(Key::Period, true), Event::Text(".".into())]),
+        [Output::Key(0xffac, true)]
+    );
+    assert_eq!(
+        h.frame(0.4, &[Event::WindowFocused(false)]),
+        [Output::Key(0xffac, false)]
+    );
+    assert!(h.state().keys.is_empty() && !h.input.captured);
+}
+
+#[test]
+fn keypad_center_suppresses_only_the_physical_winit_fallback() {
+    let mut h = Harness::default();
+    let capture = &mut h.state().keys.capture;
+    capture.simulate(0x35, true, false, false, 0);
+    capture.simulate_flags(12, true, 0x4c << 16, 1);
+    capture.simulate_flags(12, true, (0x4c << 16) | (1 << 30), 2);
+    capture.simulate_flags(12, false, 0x4c << 16, 3);
+    assert_eq!(
+        h.frame(
+            0.0,
+            &[
+                key(Key::Num5, true),
+                Event::Text("5".into()),
+                key(Key::Num5, true),
+                key(Key::Num5, true),
+                key(Key::Num5, false),
+            ]
+        ),
+        [
+            Output::Key(53, true),
+            Output::Key(0xff9d, true),
+            Output::Key(0xff9d, false),
+        ]
+    );
+    h.state()
+        .keys
+        .capture
+        .simulate(0x35, false, false, false, 4);
+    assert_eq!(
+        h.frame(0.1, &[key(Key::Num5, false)]),
+        [Output::Key(53, false)]
+    );
+    // A missing physical echo must not consume unrelated events.
+    let capture = &mut h.state().keys.capture;
+    capture.simulate_flags(12, true, 0x4c << 16, 5);
+    capture.simulate_flags(12, false, 0x4c << 16, 6);
+    capture.simulate(0x67, true, false, false, 7);
+    capture.simulate(0x67, false, false, false, 8);
+    assert_eq!(
+        h.frame(0.2, &[key(Key::Num7, true), key(Key::Num7, false)]),
+        [
+            Output::Key(0xff9d, true),
+            Output::Key(0xff9d, false),
+            Output::Key(0xffb7, true),
+            Output::Key(0xffb7, false)
+        ]
+    );
+    assert!(h.input.pressed.is_empty() && h.state().keys.is_empty());
+}
+
+#[test]
+fn keypad_location_does_not_override_keyboard_pointer_or_unrelated_shortcuts() {
+    let mut h = Harness::default();
+    h.state().config.keyboard_pointer = true;
+    h.state().keys.capture.simulate(13, true, true, false, 0);
+    assert!(h.frame(0.1, &[key(Key::Enter, true)]).is_empty());
+    h.state().keys.capture.simulate(13, false, true, false, 1);
+    assert!(matches!(
+        h.frame(0.2, &[key(Key::Enter, false)]).as_slice(),
+        [Output::Pointer(_, _, 1), Output::Pointer(_, _, 0)]
+    ));
+    h.state().keys.capture.simulate(0x6a, true, false, false, 3);
+    assert_eq!(
+        h.frame(0.3, &[key(Key::C, true), key(Key::C, false)]),
+        [Output::Key(99, true), Output::Key(99, false)]
+    );
+    assert!(h.input.pressed.is_empty() && h.state().keys.is_empty());
+}
+
+#[test]
 fn ime_owns_special_keyups_and_releases_previous_shortcuts_exactly_once() {
     use egui::ImeEvent::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_APPS, VK_CAPITAL};
@@ -725,6 +890,36 @@ fn js_v035() {
                 r[5],
                 "{line}"
             ),
+            "location" => {
+                let mut h = Harness::default();
+                let vk = r[1].as_u64().unwrap() as u16;
+                let flags = ((r[2].as_u64().unwrap() as isize) << 16)
+                    | (isize::from(r[3].as_bool().unwrap()) << 24);
+                let label = r[4].as_str().unwrap();
+                let symbol = r[6].as_u64().unwrap() as u32;
+                let capture = &mut h.state().keys.capture;
+                capture.simulate_flags(vk, true, flags, 0);
+                capture.simulate_flags(vk, false, flags, 10);
+                let mut events = vec![];
+                if !r[5].as_bool().unwrap() {
+                    let logical = Key::from_name(label);
+                    if let Some(k) = logical {
+                        events.push(key(k, true));
+                    }
+                    if label.len() == 1 {
+                        events.push(Event::Text(label.into()));
+                    }
+                    if let Some(k) = logical {
+                        events.push(key(k, false));
+                    }
+                }
+                assert_eq!(
+                    h.frame(0.0, &events),
+                    [Output::Key(symbol, true), Output::Key(symbol, false)],
+                    "{line}"
+                );
+                assert!(h.input.pressed.is_empty() && h.state().keys.is_empty());
+            }
             "native" => {
                 let mut h = Harness::default();
                 h.options.layout = ModifierLayout::from_code(r[1].as_str().unwrap()).unwrap();
@@ -840,6 +1035,7 @@ fn js_v035() {
     }
     assert!(counts["frame"] >= 90 && counts["wheel"] >= 768 && counts["native"] == 84);
     assert_eq!(counts["paste"], 16);
+    assert_eq!(counts["location"], 64);
     println!("v0.3.5 input differential: {counts:?}");
 }
 

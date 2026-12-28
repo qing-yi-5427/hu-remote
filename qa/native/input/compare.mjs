@@ -25,6 +25,41 @@ await import('../../../vendor/viewer/ard/ard-patch.js');
 const {installStudioText}=await import('../../../vendor/viewer/ard/studio-text.js');
 const {controls,parseShortcut}=await import('../../../vendor/viewer/ard/desk-controls.js');
 
+// Windows gives egui the same logical key for both locations. Compare
+// the original DOM lookup, including Apple legacy keysym normalization.
+const {getKeysym}=await import('../../../vendor/viewer/noVNC/core/input/util.js');
+const {ardKeysym}=await import('../../../vendor/viewer/ard/keysyms.js');
+function locationKey(vk,scan,extended,key,location,native=false) {
+    const expected=ardKeysym(getKeysym({key,location}));
+    assert.ok(Number.isInteger(expected),key);
+    row('location',vk,scan,extended,key,native,expected);
+}
+for (let i=0;i<10;i++) {
+    locationKey(0x30+i,0x02+i,false,String(i),0);
+    locationKey(0x60+i,0,false,String(i),3);
+}
+for (const [vk,scan,key] of [
+    [0x24,0x47,'Home'], [0x26,0x48,'ArrowUp'], [0x21,0x49,'PageUp'],
+    [0x25,0x4b,'ArrowLeft'], [0x27,0x4d,'ArrowRight'], [0x23,0x4f,'End'],
+    [0x28,0x50,'ArrowDown'], [0x22,0x51,'PageDown'], [0x2d,0x52,'Insert'],
+    [0x2e,0x53,'Delete'],
+]) {
+    locationKey(vk,scan,false,key,3);
+    locationKey(vk,scan,true,key,0);
+}
+locationKey(13,0x1c,false,'Enter',0);
+locationKey(13,0x1c,true,'Enter',3);
+locationKey(12,0x4c,false,'Clear',3,true);
+for (const [vk,key] of [
+    [0x6a,'*'],[0x6b,'+'],[0x6c,','],[0x6d,'-'],[0x6e,'.'],[0x6e,','],[0x6f,'/'],[0x92,'='],
+]) locationKey(vk,0,vk===0x6f,key,3);
+locationKey(0xa6,0,true,'BrowserBack',0);
+for (const [vk,key] of [
+    [0x29,'Select'],[0x2b,'Execute'],[0xa7,'BrowserForward'],[0xa8,'BrowserRefresh'],
+    [0xa9,'BrowserStop'],[0xaa,'BrowserSearch'],[0xab,'BrowserFavorites'],[0xac,'BrowserHome'],
+    [0xb4,'LaunchMail'],[0xb5,'LaunchMediaPlayer'],[0xb6,'LaunchApplication1'],[0xb7,'LaunchApplication2'],
+]) locationKey(vk,0,true,key,0,true);
+
 const modifiers=['Cmd','Ctrl','Opt','Shift'];
 const labels=['Space','Tab','Enter','Esc','Up','Down','Left','Right','Backspace','Delete','Home','End',
     ...Array.from({length:24},(_,i)=>'F'+(i+1)),

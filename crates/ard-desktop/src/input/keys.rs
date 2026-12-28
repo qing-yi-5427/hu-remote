@@ -10,7 +10,7 @@ use super::{
 };
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -117,17 +117,118 @@ impl Side {
 enum Change {
     Modifier,
     Special { symbol: u32, down: bool, solo: bool },
-    // Anonymous ordering boundary before egui's ordinary key event.
-    Boundary(bool),
+    // Preserve only the keypad location and direction of an ordinary key.
+    // The observer never retains its virtual key, scan code or character.
+    Boundary { down: bool, location: Location },
 }
 #[derive(Clone, Copy)]
 struct Step(Side, Change);
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Location {
+    #[default]
+    Main,
+    Keypad,
+    // With NumLock off, VK_CLEAR is forwarded as a special key. Winit
+    // also reports its physical Numpad5 to egui as a second, printable 5.
+    ClearEcho,
+}
 
 #[derive(Default)]
 pub(super) struct Frame {
     steps: VecDeque<Step>,
     pub side: Side,
+    pub location: Location,
     overflow: bool,
+}
+
+impl Frame {
+    /// egui has no Key for several printing operators. A text-only event
+    /// may use the next keypad location, never a later unrelated key.
+    pub fn keypad_text(&self, text: &str) -> bool {
+        matches!(text.as_bytes(), [b'*' | b',' | b'.' | b'='])
+            && self.steps.iter().find_map(|Step(_, change)| match change {
+                Change::Boundary { down, location } => Some(*location == Location::Keypad && *down),
+                _ => None,
+            }) == Some(true)
+    }
+}
+
+fn keypad_location(vk: u16, flags: isize) -> bool {
+    let extended = flags & (1 << 24) != 0;
+    match vk {
+        VK_NUMPAD0..=VK_DIVIDE | VK_OEM_NEC_EQUAL => true,
+        VK_RETURN => extended,
+        VK_HOME | VK_END | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT
+        | VK_INSERT | VK_DELETE => !extended && matches!(flags >> 16 & 0xff, 0x47..=0x53),
+        _ => false,
+    }
+}
+
+/// Match noVNC's DOMKeyTable at location 3. Use the layout-dependent
+/// symbol already supplied by egui, including the locale's decimal mark.
+pub(super) fn keypad_symbol(symbol: u32) -> Option<u32> {
+    match symbol {
+        0x2a..=0x39 | 0x3d => Some(0xff80 + symbol),
+        0xff0d => Some(0xff8d),
+        0xff50..=0xff57 => Some(symbol + 0x45),
+        0xff63 => Some(0xff9e),
+        0xffff => Some(0xff9f),
+        _ => None,
+    }
+}
+
+pub(super) fn keypad_key(key: Key) -> bool {
+    // Reject location hints that cannot match this egui event. A hidden
+    // system shortcut might have generated no egui event at all.
+    matches!(
+        key,
+        Key::Num0
+            | Key::Num1
+            | Key::Num2
+            | Key::Num3
+            | Key::Num4
+            | Key::Num5
+            | Key::Num6
+            | Key::Num7
+            | Key::Num8
+            | Key::Num9
+            | Key::Plus
+            | Key::Minus
+            | Key::Period
+            | Key::Comma
+            | Key::Slash
+            | Key::Equals
+            | Key::Enter
+            | Key::Insert
+            | Key::Delete
+            | Key::ArrowDown
+            | Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::ArrowUp
+            | Key::Home
+            | Key::End
+            | Key::PageDown
+            | Key::PageUp
+    )
+}
+
+// egui may omit a physical identity for the keypad decimal key. NumLock
+// can change before release. Keep this slot independent of the main keys.
+fn keypad_slot(key: Key) -> Key {
+    match key {
+        Key::Insert => Key::Num0,
+        Key::End => Key::Num1,
+        Key::ArrowDown => Key::Num2,
+        Key::PageDown => Key::Num3,
+        Key::ArrowLeft => Key::Num4,
+        Key::ArrowRight => Key::Num6,
+        Key::Home => Key::Num7,
+        Key::ArrowUp => Key::Num8,
+        Key::PageUp => Key::Num9,
+        Key::Delete | Key::Comma => Key::Period,
+        other => other,
+    }
 }
 
 #[derive(Default)]
@@ -199,6 +300,19 @@ impl Pending {
             VK_NUMLOCK => 0xff7f,
             VK_APPS => 0xff67,
             VK_HELP => 0xff6a,
+            VK_SELECT => 0xff60,
+            VK_EXECUTE => 0xff62,
+            // Browser Back already arrives as an egui Key.
+            VK_BROWSER_FORWARD => 0x1008ff27,
+            VK_BROWSER_REFRESH => 0x1008ff29,
+            VK_BROWSER_STOP => 0x1008ff28,
+            VK_BROWSER_SEARCH => 0x1008ff1b,
+            VK_BROWSER_FAVORITES => 0x1008ff30,
+            VK_BROWSER_HOME => 0x1008ff18,
+            VK_LAUNCH_MAIL => 0x1008ff19,
+            VK_LAUNCH_MEDIA_SELECT => 0x1008ff32,
+            VK_LAUNCH_APP1 => 0x1008ff33,
+            VK_LAUNCH_APP2 => 0x1008ff1d,
             VK_SNAPSHOT => 0xff61,
             VK_PAUSE => 0xff13,
             VK_CLEAR => 0xff9d,
@@ -210,21 +324,33 @@ impl Pending {
             VK_MEDIA_NEXT_TRACK => 0x1008ff17,
             VK_MEDIA_STOP => 0x1008ff15,
             _ => {
-                self.push(Change::Boundary(down));
+                self.push(Change::Boundary {
+                    down,
+                    location: if keypad_location(vk, flags) {
+                        Location::Keypad
+                    } else {
+                        Location::Main
+                    },
+                });
                 return;
             }
         };
-        if repeat {
-            return;
+        if !repeat {
+            if symbol == CAPS && down {
+                self.current.caps = !self.current.caps;
+            }
+            self.push(Change::Special {
+                symbol,
+                down,
+                solo: self.current.left | self.current.right == 0,
+            });
         }
-        if symbol == CAPS && down {
-            self.current.caps = !self.current.caps;
+        if vk == VK_CLEAR && !extended && flags >> 16 & 0xff == 0x4c {
+            self.push(Change::Boundary {
+                down,
+                location: Location::ClearEcho,
+            });
         }
-        self.push(Change::Special {
-            symbol,
-            down,
-            solo: self.current.left | self.current.right == 0,
-        });
     }
 
     fn drain(&mut self) -> Frame {
@@ -288,9 +414,19 @@ impl Capture {
         repeat: bool,
         time: u32,
     ) -> Modifiers {
+        let flags = (isize::from(right) << 24) | (isize::from(repeat) << 30);
+        self.simulate_flags(vk, down, flags, time)
+    }
+    #[cfg(test)]
+    pub(super) fn simulate_flags(
+        &mut self,
+        vk: u16,
+        down: bool,
+        flags: isize,
+        time: u32,
+    ) -> Modifiers {
         assert_eq!(self.0, 0);
         let mut pending = self.1.get_or_insert_with(Default::default).borrow_mut();
-        let flags = (isize::from(right) << 24) | (isize::from(repeat) << 30);
         pending.observe(vk, down, flags, time);
         pending.current.local()
     }
@@ -373,18 +509,33 @@ pub(super) struct SpecialKeys {
     pub capture: Capture,
     pub composing: bool,
     held: BTreeSet<u32>,
+    keypad: BTreeMap<Key, u32>,
 }
 
 impl SpecialKeys {
     pub fn is_empty(&self) -> bool {
-        self.held.is_empty()
+        self.held.is_empty() && self.keypad.is_empty()
+    }
+    pub fn press_keypad(&mut self, identity: Key, symbol: u32) -> u32 {
+        let mapped = keypad_symbol(symbol).unwrap_or(symbol);
+        *self.keypad.entry(keypad_slot(identity)).or_insert(mapped)
+    }
+    pub fn release_keypad(&mut self, identity: Key) -> Option<u32> {
+        let slot = keypad_slot(identity);
+        self.keypad
+            .remove(&slot)
+            .or_else(|| (slot == Key::Num5 && self.held.remove(&0xff9d)).then_some(0xff9d))
     }
     pub fn forget_unsent(&mut self) {
+        self.keypad.clear();
         self.held.clear();
     }
     /// The IME may consume the physical keyup. Keep observing this HWND
     /// so the next shortcut after composition still has left/right identity.
     pub fn release_held(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
+        for symbol in std::mem::take(&mut self.keypad).into_values() {
+            send(Output::Key(symbol, false));
+        }
         for symbol in std::mem::take(&mut self.held) {
             send(Output::Key(symbol, false));
         }
@@ -400,7 +551,7 @@ impl RemoteInput {
     pub(super) fn native_keys(
         &mut self,
         frame: &mut Frame,
-        before: Option<bool>,
+        before: Option<(bool, bool)>,
         options: &InputOptions,
         send: &mut impl FnMut(Output<'_>) -> bool,
     ) -> Option<bool> {
@@ -409,10 +560,14 @@ impl RemoteInput {
             self.release_with(send);
             return None;
         }
+        frame.location = Location::Main;
         while let Some(Step(side, change)) = frame.steps.pop_front() {
             frame.side = side;
-            if let Change::Boundary(down) = change {
-                if Some(down) == before {
+            if let Change::Boundary { down, location } = change {
+                if before.is_some_and(|(pressed, is_five)| {
+                    pressed == down && (location != Location::ClearEcho || is_five)
+                }) {
+                    frame.location = location;
                     // egui does not carry Win. The frame-end key state may
                     // already describe a later shortcut in this same batch.
                     return Some(side.local().mac_cmd);
@@ -434,7 +589,7 @@ impl RemoteInput {
                         continue;
                     }
                     if symbol == CAPS && !s.config.caps_lock_passthrough {
-                        if solo && self.pressed.is_empty() && s.keys.held.is_empty() {
+                        if solo && self.pressed.is_empty() && s.keys.is_empty() {
                             studio::send_chord(&[CONTROL, 32], send);
                         }
                     } else {
@@ -443,6 +598,11 @@ impl RemoteInput {
                     }
                 } else if s.keys.held.remove(&symbol) {
                     send(Output::Key(symbol, false));
+                } else if symbol == 0xff9d
+                    && let Some(held) = s.keys.release_keypad(Key::Num5)
+                {
+                    // NumLock changed between Numpad5 and Clear.
+                    send(Output::Key(held, false));
                 }
             }
         }

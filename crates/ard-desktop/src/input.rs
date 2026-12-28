@@ -210,7 +210,10 @@ impl RemoteInput {
         options: &InputOptions,
         clipboard: &mut Clipboard,
     ) {
-        if options.read_only || options.blocked {
+        if options.read_only
+            || options.blocked
+            || self.studio.is_some() && !control.accepts_keyboard_input()
+        {
             clipboard.cancel_image_paste();
             self.release(control);
             return;
@@ -444,20 +447,42 @@ impl RemoteInput {
                 self.set_pointer(send, position, false);
             }
             let mut key_win = win;
+            let mut keypad = false;
             if self.captured && self.studio.is_some() {
                 let boundary = match event {
                     Event::Key { pressed, .. } => Some(*pressed),
                     Event::Copy | Event::Cut | Event::Paste(_) => Some(true),
+                    Event::Text(text) if ignore_text != Some(index) && native.keypad_text(text) => {
+                        Some(true)
+                    }
                     _ => None,
                 };
-                if boundary.is_some() {
+                if let Some(pressed) = boundary {
+                    let is_five = matches!(event, Event::Key { key: Key::Num5, .. });
                     key_win = self
-                        .native_keys(&mut native, boundary, options, send)
+                        .native_keys(&mut native, Some((pressed, is_five)), options, send)
                         .unwrap_or(win);
+                    if native.location == keys::Location::ClearEcho {
+                        continue;
+                    }
+                    keypad = native.location == keys::Location::Keypad
+                        && match event {
+                            Event::Key { key, .. } => keys::keypad_key(*key),
+                            _ => true,
+                        };
                 }
             }
             let side = native.side;
             let mapped = |local, win| side.mapped(options.layout, local, win);
+            let local_symbol = |key, shift| {
+                keysym(key, shift).map(|sym| {
+                    if keypad {
+                        keys::keypad_symbol(sym).unwrap_or(sym)
+                    } else {
+                        sym
+                    }
+                })
+            };
             match event {
                 Event::PointerButton {
                     pos,
@@ -623,7 +648,7 @@ impl RemoteInput {
                         && original == *key
                     {
                         self.modifiers(send, mapped(local, false));
-                        if let Some(symbol) = keysym(original, local.shift) {
+                        if let Some(symbol) = local_symbol(original, local.shift) {
                             let studio_paste = self.studio.is_some()
                                 && options.sync_clipboard
                                 && original == Key::V;
@@ -661,6 +686,15 @@ impl RemoteInput {
                             None => keysym(*key, modifiers.shift),
                         });
                         if let Some(symbol) = symbol {
+                            if keypad
+                                && let Some(mapped) = self
+                                    .studio
+                                    .as_mut()
+                                    .map(|s| s.keys.press_keypad(identity, symbol))
+                            {
+                                send(Output::Key(mapped, true));
+                                continue;
+                            }
                             let symbol = if let Some(s) = self.studio.as_ref() {
                                 self.pressed.get(&identity).copied().unwrap_or_else(|| {
                                     side.normalize(
@@ -686,7 +720,14 @@ impl RemoteInput {
                             );
                         }
                     } else {
-                        if let Some(symbol) = self.pressed.remove(&identity) {
+                        let released = if keypad {
+                            self.studio
+                                .as_mut()
+                                .and_then(|s| s.keys.release_keypad(identity))
+                        } else {
+                            self.pressed.remove(&identity)
+                        };
+                        if let Some(symbol) = released {
                             send(Output::Key(symbol, false));
                         } else if *key == Key::V && modifiers.ctrl && !self.paste_pending_release {
                             // The desktop integration omits Paste when Windows has no text.
@@ -700,7 +741,16 @@ impl RemoteInput {
                 Event::Text(text) if self.captured && ignore_text != Some(index) => {
                     if let Some(s) = self.studio.as_ref() {
                         if !s.keys.composing {
-                            keys::text_chunks(text, send);
+                            // egui exposes keypad multiply as Text only. Match the
+                            // observed keypad location without collecting characters.
+                            if keypad
+                                && let [ch] = text.as_bytes()
+                                && let Some(symbol) = keys::keypad_symbol(u32::from(*ch))
+                            {
+                                studio::send_chord(&[symbol], send);
+                            } else {
+                                keys::text_chunks(text, send);
+                            }
                         }
                     } else {
                         send(Output::Text(text));
@@ -776,7 +826,7 @@ impl RemoteInput {
                     if original == Key::V {
                         self.paste_pending_release = true;
                     }
-                    if let Some(symbol) = keysym(original, local.shift) {
+                    if let Some(symbol) = local_symbol(original, local.shift) {
                         let sync_chord =
                             options.sync_clipboard && (observed.is_some() || letter != Key::V);
                         self.press(send, sync, sync_chord, None, symbol);

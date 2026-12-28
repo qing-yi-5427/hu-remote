@@ -211,6 +211,10 @@ impl RemoteInput {
         if self.studio.is_none() {
             return false;
         }
+        if enabled && !control.accepts_input() {
+            self.release(control);
+            return false;
+        }
         if self.pointer_locked() == enabled {
             return true;
         }
