@@ -83,6 +83,8 @@ import { FIXED_WINDOW_DEFAULT, fixedWindowCss, parseFixedWindow } from './ard/st
             if (mini.getAttribute('aria-pressed') !== 'true') {
                 // Freeze the display request before Windows resizes the WebView.
                 window.dispatchEvent(new CustomEvent('deskministate', {detail:{active:true}}));
+            } else {
+                window.dispatchEvent(new Event('deskminirestore'));
             }
             send('mini');
         });

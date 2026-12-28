@@ -318,27 +318,29 @@
                 // resize notifications locally, then resume following manual resizes.
                 ardFollowTimer = setTimeout(() => {
                     ardFollowTimer = null;
-                    // The host can acknowledge before WebView receives its normal bounds.
-                    if (ardExpectedRestore && ardLastMiniClient &&
-                        window.innerWidth === ardLastMiniClient.width && window.innerHeight === ardLastMiniClient.height &&
-                        (Math.abs(window.innerWidth - ardExpectedRestore.width) > 1 ||
-                         Math.abs(window.innerHeight - ardExpectedRestore.height) > 1)) return;
+                    // Only suppress the host's own restore. F11, maximize or a
+                    // drag can replace it within this same debounce interval.
+                    const follow = document.documentElement.classList.contains('deskFullscreen') ||
+                        (ardExpectedRestore && (Math.abs(window.innerWidth - ardExpectedRestore.width) > 1 ||
+                                                Math.abs(window.innerHeight - ardExpectedRestore.height) > 1));
+                    // The host can acknowledge before WebView leaves its mini bounds.
+                    if (follow && ardLastMiniClient && window.innerWidth === ardLastMiniClient.width &&
+                        window.innerHeight === ardLastMiniClient.height) return;
                     ardRestoringWindow = false;
                     ardMiniDisplay = null;
-                    ardRestoredDisplay = ardWindowDisplay();
+                    ardLastMiniClient = null;
                     document.documentElement.classList.remove('deskMini');
-                    if (UI.rfb && UI.getSetting('resize') === 'remote') {
-                        UI.rfb._ardRestoredScreenSize = UI.rfb._screenSize();
+                    ardRestoredDisplay = follow ? null : ardWindowDisplay();
+                    if (UI.rfb) {
+                        UI.rfb._ardRestoredScreenSize = !follow && UI.getSetting('resize') === 'remote'
+                            ? UI.rfb._screenSize() : null;
                     }
                     UI.applyResizeMode();
+                    if (follow) ardFollowResize();
                 }, ARD_FOLLOW_DEBOUNCE_MS);
                 return;
             }
-            if (ardMiniDisplay) {
-                ardLastMiniClient = { width:window.innerWidth, height:window.innerHeight };
-                return;
-            }
-            if (!ardResizeToWindow) return;
+            if (ardMiniDisplay || !ardResizeToWindow) return;
             ardFollowTimer = setTimeout(() => { ardFollowTimer = null; ardFollowResize(); },
                                         ARD_FOLLOW_DEBOUNCE_MS);
         }
@@ -352,13 +354,16 @@
                 document.documentElement.classList.add('deskMini');
                 UI.applyResizeMode();
             } else if (ardMiniDisplay) {
-                if (detail.normalWidth && detail.normalHeight) {
-                    ardExpectedRestore = { width:detail.normalWidth, height:detail.normalHeight };
-                }
+                ardExpectedRestore = detail.normalWidth && detail.normalHeight
+                    ? { width:detail.normalWidth, height:detail.normalHeight } : null;
                 ardRestoringWindow = true;
                 ardFollowSchedule();
             }
         }
+        window.addEventListener('deskminirestore', () => {
+            // Capture before IPC. WebView can deliver the new bounds before the host reply.
+            ardLastMiniClient = { width:window.innerWidth, height:window.innerHeight };
+        });
         window.addEventListener('deskministate', ({detail}) => ardSetMini(detail));
         if (window.deskMiniState?.active) ardSetMini(window.deskMiniState);
 
