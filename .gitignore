@@ -49,3 +49,7 @@ target/
 **/key.properties
 /android/.qa/
 /android/relay/target/
+!/docs/
+/docs/*
+!/docs/native/
+!/qa/native/
