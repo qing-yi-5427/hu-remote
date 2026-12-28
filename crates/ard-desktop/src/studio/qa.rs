@@ -18,6 +18,7 @@ pub(super) struct Probe {
     answered: Vec<&'static str>,
     pub(super) quiet: bool,
     first: Option<Duration>,
+    first_route: Option<&'static str>,
     connected: Option<Duration>,
     captured: bool,
     samples: Option<Samples>,
@@ -88,6 +89,7 @@ impl Probe {
             },
             answered: Vec::new(),
             first: None,
+            first_route: None,
             quiet: true,
             connected: None,
             captured: false,
@@ -199,8 +201,17 @@ impl Probe {
             || ctx.input(|i| i.viewport().close_requested());
         if let Some(v) = app.viewer.as_ref() {
             self.connected.get_or_insert(elapsed);
-            if v.has_frame() {
-                self.first.get_or_insert(elapsed);
+            if self.first.is_none() && v.has_frame() {
+                self.first = Some(elapsed);
+                self.first_route = Some(if v.player.is_some() {
+                    "video"
+                } else if !app.standard_retry {
+                    "rfb"
+                } else if v.control.virtual_login_granted() {
+                    "standard-granted"
+                } else {
+                    "standard-unconfirmed"
+                });
             }
             if now >= self.next || done {
                 self.next = now + Duration::from_millis(1000);
@@ -267,7 +278,7 @@ impl Probe {
                 "content_px":[physical.x as u32,physical.y as u32],"ppp":ctx.pixels_per_point(),
                 "chrome": self.chrome.as_ref().map(chrome::Chrome::report),
                 "connected_ms":self.connected.map(|t|t.as_millis()),"first_ready_ms":self.first.map(|t|t.as_millis()),
-                "ended":app.viewer.is_none(),"retries":app.failures,
+                "first_route":self.first_route,"ended":app.viewer.is_none(),"retries":app.failures,
                 "display_answers":self.answered, "endings": self.endings});
             if let Some(stream) = self.samples.take() {
                 let _ = stream.finish(&self.root, result);

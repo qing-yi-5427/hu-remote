@@ -273,13 +273,12 @@ impl Studio {
         if self.failures == 0 {
             self.standard_retry = false;
         }
-        self.reap();
+        self.reap(ctx);
         if let Some(worker) = &self.retiring {
             if worker.expired() {
                 return Err(t("上次会话的视频设备仍在关闭，请稍后重试。").into());
             }
             self.config.autostart = true;
-            ctx.request_repaint_after(Duration::from_millis(16));
             return Ok(());
         }
         self.form.hide(ctx);
@@ -312,7 +311,7 @@ impl Studio {
         Ok(())
     }
 
-    fn reap(&mut self) {
+    fn reap(&mut self, ctx: &egui::Context) {
         if self.retiring.as_ref().is_some_and(media::Retiring::done)
             && let Some(worker) = self.retiring.take()
         {
@@ -322,6 +321,10 @@ impl Studio {
                 #[cfg(feature = "qa")]
                 self.config.signal("WORKER_RETIRED");
             }
+        } else if self.retiring.as_ref().is_some_and(|w| !w.expired()) {
+            // A manual recovery form or a static RFB frame may have no other
+            // invalidations after disconnect. Drain even then, without a wait.
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
 
@@ -431,7 +434,7 @@ impl Studio {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        self.reap();
+        self.reap(ctx);
         self.selection.poll();
         if self.config.autostart || self.retry_at.is_some_and(|at| Instant::now() >= at) {
             self.config.autostart = false;

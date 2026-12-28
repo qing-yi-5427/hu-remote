@@ -156,3 +156,17 @@ python -B tools/package_native.py --verify dist/native/preview-x64
 ```powershell
 python -B qa/native/codec_matrix.py --aac $qaAacExe --compat $qaHevcExe --hardware-hevc yes --output .work/codec-matrix
 ```
+
+### 高性能启动超时及回退
+
+原生客户端从视频进入 Streaming 起计算 60 秒稳定期。加密的虚拟屏仍在启动时，首次等待 Message 1 到期后最多多等 5 秒。仍然超时且已开启自动重连时，只按原设置再试一次，两次连接之间至少间隔 6 秒。显式 HEVC 保留这一条重试路径，其余高性能故障不能自动改用 H.264 或标准画面。
+
+自动或 H.264 会话只有在服务器授予虚拟登录时才允许转为标准虚拟屏。未收到 Message 1、仍在首次协商且不满足继续等待条件时可在同一连接上切换。其他可恢复的高性能故障要先断开并重新申请虚拟登录，后续手动登录仍按原配置。仅展示过已确认的高性能虚拟画面不会授予普通屏幕权限。切换会撤销旧画面、停止音频并收回视频线程，重拨窗口显示倒计时和尝试次数。
+
+Windows 与 Android 使用 `android/tests/native_startup.py` 的相同六个加密回环场景，并注入普通画面检测误显示。以下工具对正式版只检查网络行为、进程和运行时模块。原生 QA 版另检查首帧路径、终止原因、重试次数和媒体线程退出。在回环中观测到同一连接恢复，不代表当前局域网 Mac 会批准标准虚拟登录。
+
+```powershell
+python -B qa/native/hp_lifecycle.py --build release --output .work/hp-startup-release
+python -B qa/native/hp_lifecycle.py --build native --output .work/hp-startup-native
+python -B qa/native/hp_lifecycle.py --build package --exe $nativeExe --output .work/hp-startup-package
+```
