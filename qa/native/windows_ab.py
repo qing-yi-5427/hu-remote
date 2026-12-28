@@ -1,7 +1,8 @@
 """Run the same Studio command on a pinned Mac or the encrypted test peer.
 
 The test peer always binds loopback and uses its own synthetic account.
-No remote debugger, user profiles, input injection or desktop switching.
+No remote debugger, user profiles, global input or desktop switching.
+--clicks posts to the test window only and cannot select any LAN host.
 """
 
 import argparse
@@ -34,7 +35,7 @@ def write(path, value):
 
 
 @contextmanager
-def peer(args, out, temp):
+def peer(args, out, temp, clicks=None):
     if args.host:
         host_pin.stage(temp, args.host, args.port)
         username, password = args.account.read_text(encoding="utf-8-sig").splitlines()[:2]
@@ -58,9 +59,17 @@ def peer(args, out, temp):
     size = tuple(map(int, args.size.split("x")))
     streams = None
     if args.mode in ("h264", "hevc"):
-        streams = {
-            args.stripes: stream_units(size, args.stripes, args.numbered, hevc=args.mode == "hevc")
-        }
+        if clicks is not None:
+            from hp_clicks.markers import AdaptiveStream, bank
+
+            streams = {args.stripes: bank()}
+            state["clicks"] = clicks.data
+        else:
+            streams = {
+                args.stripes: stream_units(
+                    size, args.stripes, args.numbered, hevc=args.mode == "hevc"
+                )
+            }
         if args.mode == "hevc":
             import hevc_fixture
 
@@ -72,6 +81,8 @@ def peer(args, out, temp):
             for data in units:
                 digest.update(len(data).to_bytes(4, "big"))
                 digest.update(data)
+        if clicks is not None:
+            streams[args.stripes] = AdaptiveStream(streams[args.stripes], clicks)
         state.update(
             media_sha256=digest.hexdigest(),
             size=size,
@@ -142,6 +153,11 @@ def peer(args, out, temp):
             if self.preselected:
                 check(message[0] != 29, "duplicate-virtual-request")
             return super().dispatch(message)
+
+        def pointer(self, message):
+            if clicks is not None:
+                clicks.pointer(message)
+            return super().pointer(message)
 
         def sent_at(self, label, prior):
             now = super().sent_at(label, prior)
@@ -232,11 +248,22 @@ def check(result, rows, state, args):
             if s.get("error") or not s["authenticated"] or not s["encrypted"]:
                 errors.append("protocol")
             if s["virtual"] != (args.mode != "share") or bool(s.get("control")) != bool(
-                args.chrome
+                args.chrome or args.clicks
             ):
                 errors.append("display or view-only policy")
-            if s["keys"] or s["pointers"] or s["uploads"] or s["downloads"] or s["clipboardToMac"]:
+            if (
+                s["keys"]
+                or (s["pointers"] and not args.clicks)
+                or s["uploads"]
+                or s["downloads"]
+                or s["clipboardToMac"]
+            ):
                 errors.append("unexpected input or exchange")
+            if args.clicks and (
+                s.get("left") != args.clicks
+                or any(s.get(k) for k in ("buttons", "right", "middle", "outOfBounds"))
+            ):
+                errors.append("button count, bounds or release")
             if args.mode in ("h264", "hevc"):
                 if args.media_only_route and (
                     s.get("encryptedVirtual") != 1 or not s.get("heldForDisplay")
@@ -268,6 +295,7 @@ def main():
         help="use synthetic per-source SRs and 48/24 kHz audio/video clocks on HP loopback",
     )
     ap.add_argument("--numbered", action="store_true")
+    ap.add_argument("--clicks", type=int, default=0, help="private-desktop 4K AVC marker responses")
     ap.add_argument(
         "--hevc-vui",
         choices=("source", "p3"),
@@ -310,6 +338,27 @@ def main():
     host_pin.check_hint(ap, args.host, args.discovery_ip)
     if args.build == "package" and (not args.exe or args.host or args.account):
         ap.error("--build package requires --exe and the silent loopback peer")
+    clicks = None
+    if args.clicks:
+        if (
+            args.host
+            or args.account
+            or args.build not in ("native", "reference")
+            or args.mode != "h264"
+            or args.size != "3840x2160"
+            or args.stripes != 4
+            or args.no_nvdec
+            or args.interactive
+            or args.auto_codec
+            or args.media_only_route
+            or args.pause_ms
+            or args.numbered
+            or not 1 <= args.clicks <= min(1024, (args.seconds - 3) * 10)
+        ):
+            ap.error("--clicks requires 4K AVC, synthetic loopback, DXGI tracing and enough time")
+        from hp_clicks.driver import Clicks
+
+        clicks = Clicks(args.clicks, args.build, args.hz)
     if args.monitors and (
         args.host
         or args.account
@@ -370,7 +419,10 @@ def main():
         ap.error("published v0.3.5 hash mismatch")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    with tempfile.TemporaryDirectory(prefix="hu-pair-") as temp, peer(args, out, temp) as remote:
+    with (
+        tempfile.TemporaryDirectory(prefix="hu-pair-") as temp,
+        peer(args, out, temp, clicks) as remote,
+    ):
         host, port, user, password, state = remote
         if args.theme != "system":
             appearance = Path(temp) / "PerchDesk/appearance.json"
@@ -394,7 +446,7 @@ def main():
             "--session",
             "ask" if args.interactive else ("highperf" if hp else args.mode),
             "--view-only",
-            "0" if args.chrome else "1",
+            "0" if args.chrome or clicks else "1",
             "--credentials-stdin",
             "1",
             "--autostart",
@@ -413,7 +465,7 @@ def main():
                     "0",
                 ]
             )
-        if args.monitors:
+        if args.monitors or clicks:
             argv.extend(["--clipboard-to-mac", "0", "--clipboard-to-windows", "0"])
         if hp:
             argv.extend(["--codec", initial_codec, "--native-gpu", "0" if args.no_nvdec else "1"])
@@ -456,8 +508,15 @@ def main():
                 signal == "AUTHENTICATED" and elapsed >= t + args.seconds for signal, t in events
             ) or any(signal == "MANUAL" for signal, _ in events)
 
+        probe = preview.probe(exe, env)
         result, rows = run(
-            argv, env, cred, args.seconds + 22 + args.pause_ms / 1000, out / "process.log", finished
+            argv,
+            env,
+            cred,
+            args.seconds + 22 + args.pause_ms / 1000,
+            out / "process.log",
+            finished,
+            private_driver=clicks,
         )
     errors = check(result, rows, state, args)
     if args.monitors:
@@ -519,12 +578,18 @@ def main():
         and (not (out / "present.bin").exists() or not (out / "present.bin").stat().st_size)
     ):
         errors.append("no DXGI submission log")
+    if clicks and (
+        clicks.data["errors"]
+        or any(len(clicks.data[k]) != args.clicks for k in ("posted_ns", "down_ns", "up_ns"))
+    ):
+        errors.append("incomplete synthetic click sequence")
     if package is not None:
         runtime, problems = preview.observations(rows, out, hp=hp, no_nvdec=args.no_nvdec)
         result.update(package=package, runtime=runtime)
         errors.extend(problems)
     result.update(
         build=args.build,
+        probe=probe,
         mode=args.mode,
         seconds=args.seconds,
         source="LAN" if args.host else "loopback",
@@ -541,6 +606,7 @@ def main():
         backends=backends,
         chrome=args.chrome,
         monitors=args.monitors,
+        clicks=args.clicks,
         language=args.language,
         theme=args.theme,
         driver_enabled=not args.no_nvdec,

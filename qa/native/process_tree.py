@@ -214,8 +214,10 @@ def close_child(desktop, pid, signals):
     return any(sent)
 
 
-def run(argv, env, credentials, deadline_s, log, finished=None, sample_ms=500):
-    """Only send WM_CLOSE to the reported window after verifying the original child PID."""
+def run(
+    argv, env, credentials, deadline_s, log, finished=None, sample_ms=500, *, private_driver=None
+):
+    """Verify the child PID before WM_CLOSE. Optional QA drivers stay on the private desktop."""
     with isolated() as (name, desktop, group):
         with log.open("wb") as output:
             rd, wr = os.pipe()
@@ -266,6 +268,8 @@ def run(argv, env, credentials, deadline_s, log, finished=None, sample_ms=500):
                         )
                         if exited:
                             break
+                        if private_driver is not None:
+                            private_driver.observe(desktop, group, pid, signals)
                         rows.append(dict(sampler.read(), sampled_ns=time.perf_counter_ns()))
                         if elapsed >= deadline_s or (finished and finished(events, elapsed)):
                             timed_out = elapsed >= deadline_s
@@ -297,6 +301,8 @@ def run(argv, env, credentials, deadline_s, log, finished=None, sample_ms=500):
                     "children_left": remain,
                 }, rows
             finally:
+                if private_driver is not None:
+                    private_driver.finish()
                 if win32event.WaitForSingleObject(ph, 0) == win32event.WAIT_TIMEOUT:
                     process.TerminateProcess(ph, 127)
                     win32event.WaitForSingleObject(ph, 3000)

@@ -69,7 +69,7 @@ def source_errors(session, peer, seconds):
     return problems
 
 
-def inspect_rows(rows, sent, stripes, hz, launch, video_hz=60):
+def inspect_rows(rows, sent, stripes, hz, launch, video_hz=60, clicks=None):
     """This fixture emits consecutive tokens starting at one, with no sparse frames."""
     if video_hz <= 0 or stripes not in (1, 4) or hz <= 0 or not sent:
         raise ValueError("missing clock or unsupported stripe geometry")
@@ -111,6 +111,11 @@ def inspect_rows(rows, sent, stripes, hz, launch, video_hz=60):
         "launch_to_submit_ms": (first - launch) / 1e6 if first is not None and launch else None,
         "send_interval_ms": intervals_ns(sent),
     }
+    if clicks is not None:
+        from hp_clicks.timing import pairs
+
+        data, expected = clicks
+        result["clicks"], result["click_errors"] = pairs(data, sent, seen, expected, quantiles)
     # Keep startup in the full population. Separately show the same steady
     # slice on both sides, indexed by the source sequence, including gaps.
     for label, start in [("all", 0), ("after_first_second", video_hz)]:
@@ -182,9 +187,27 @@ def report(path, hz=None):
     if not rate:
         raise ValueError("missing QPC frequency")
     rows = struct.iter_unpack("<5q", (path / "present.bin").read_bytes())
+    count = raw.get("clicks", 0)
+    if type(count) is not int or not 0 <= count <= 1024 or bool(count) != ("clicks" in peer):
+        raise ValueError("inconsistent click fixture")
     value = inspect_rows(
-        rows, peer["sent_ns"], peer["stripes"], rate, raw.get("started_ns"), video_hz
+        rows,
+        peer["sent_ns"],
+        peer["stripes"],
+        rate,
+        raw.get("started_ns"),
+        video_hz,
+        clicks=(peer["clicks"], count) if count else None,
     )
+    errors.extend(value.pop("click_errors", []))
+    if count and (
+        raw["build"] not in ("reference", "native")
+        or raw["mode"] != "h264"
+        or peer["size"] != [3840, 2160]
+        or peer["stripes"] != 4
+        or value["clicks"]["focus_notifications"] is not (raw["build"] == "native")
+    ):
+        errors.append("inconsistent private click driver or media")
     if any(value[k] for k in ("reversed", "invalid", "missing")):
         errors.append("incomplete or out-of-order stripe sets")
     if value["launch_to_submit_ms"] is not None and value["launch_to_submit_ms"] < 0:
@@ -193,6 +216,7 @@ def report(path, hz=None):
         build=raw["build"],
         mode=raw["mode"],
         sha256=raw["sha256"],
+        probe=raw.get("probe"),
         errors=errors,
         media_sha256=peer["media_sha256"],
         hevc_vui=peer.get("hevc_vui"),
@@ -229,6 +253,7 @@ def main():
                     r["sent"],
                     r["video_hz"],
                     r["sender_reports"],
+                    r.get("clicks", {}).get("requested", 0),
                     json.dumps(r["hevc_vui"], sort_keys=True),
                 )
                 for r in runs
