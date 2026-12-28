@@ -1593,6 +1593,55 @@ mod launcher_tests {
     }
 
     #[test]
+    fn minimum_launcher_keeps_both_routes_and_cancel_inside_the_window() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let message = "Primary address: Connection refused. Check the port and Screen Sharing on your Mac. (10061)\nFallback address: Mac not found. Check the hostname or use the IP address. (11001)";
+        app.fail(message);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.studio = Some(receiver);
+        app.studio_progress = "long-host.".repeat(24);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.studio_cancel = Some(cancel.clone());
+        first_screen(&mut app, &ctx);
+        let tree = first_screen(&mut app, &ctx);
+        let bounds = |label: &str| {
+            let rect = tree
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.value() == Some(label) || node.label() == Some(label))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            assert!(
+                rect.x1 <= f64::from(super::HOME_MIN.x) && rect.y1 <= f64::from(super::HOME_MIN.y),
+                "{rect:?}"
+            );
+            rect
+        };
+        let note = bounds(message);
+        let button = bounds(super::t("取消"));
+        assert!(note.y1 <= button.y0 && button.x0 > note.x0);
+        let pos = egui::pos2(
+            ((button.x0 + button.x1) / 2.0) as f32,
+            ((button.y0 + button.y1) / 2.0) as f32,
+        );
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, super::HOME_MIN)),
+                    events: click_at(pos, pressed),
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &mut eframe::Frame::_new_kittest()),
+            );
+        }
+        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+        drop(sender);
+    }
+
+    #[test]
     fn home_appearance_works_without_profiles_and_survives_restart() {
         use ard_links::appearance::{self, Appearance};
         let directory = tempfile::tempdir().unwrap();

@@ -593,3 +593,7 @@ JSON 预览	JSON preview
 手动输入	Enter manually
 IP、主机名或 vnc:// 地址	IP address, hostname, or vnc:// address
 请只输入主机和端口，例如 vnc://Mac.local 或 Mac.local:5900	Enter only the host and optional port, such as vnc://Mac.local or Mac.local:5900
+找不到这台 Mac。请检查主机名，或改用 IP 地址。	Mac not found. Check the hostname or use the IP address.
+连接被拒绝。请检查端口和 Mac 的屏幕共享设置。	Connection refused. Check the port and Screen Sharing on your Mac.
+连接超时。请确认 Mac 已唤醒并且网络可用。	Connection timed out. Check that your Mac is awake and online.
+无法到达这台 Mac。请检查网络和连接地址。	Mac unreachable. Check your network and the address.

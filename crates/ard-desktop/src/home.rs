@@ -573,11 +573,11 @@ impl App {
         let mut action = FormAction::None;
         let mut enter_login = false;
         let mut address_focus = false;
-        let footer_space = if self.preference_error.is_some() || self.status.is_some() {
-            115.
-        } else {
-            62.
-        };
+        // Leave room for the primary and fallback failures without moving
+        // Connect or Cancel below the window at the minimum launcher size.
+        const MESSAGE_HEIGHT: f32 = 72.;
+        let has_notice = self.preference_error.is_some() || self.status.is_some();
+        let footer_space = 62. + if has_notice { MESSAGE_HEIGHT + 5. } else { 0. };
         let max_height = (ui.available_height() - footer_space).max(100.);
         let scroll_id = egui::Id::new(("fields", &self.profile.id));
         let mut scroll = egui::ScrollArea::vertical()
@@ -688,8 +688,8 @@ impl App {
         });
         let mut discarded = false;
         ui.add_space(3.);
-        if self.preference_error.is_some() || self.status.is_some() {
-            ui.horizontal(|ui| {
+        if has_notice {
+            ui.horizontal_top(|ui| {
                 if self.preference_error.is_some() {
                     if ui.button(t("放弃更改")).clicked() {
                         self.discard_preferences();
@@ -703,15 +703,21 @@ impl App {
                     }
                 }
                 if let Some(status) = &self.status {
-                    let text = egui::RichText::new(&status.text)
-                        .color(if status.error {
-                            palette(ui).danger
-                        } else {
-                            palette(ui).good
-                        })
-                        .size(13.);
-                    ui.add(egui::Label::new(text).truncate())
-                        .on_hover_text(&status.text);
+                    let color = if status.error {
+                        palette(ui).danger
+                    } else if self.retry_at.is_some() {
+                        palette(ui).muted
+                    } else {
+                        palette(ui).good
+                    };
+                    egui::ScrollArea::vertical()
+                        .id_salt(("connection-notice", &status.text))
+                        .max_height(MESSAGE_HEIGHT)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let text = egui::RichText::new(&status.text).size(13.).color(color);
+                            ui.add(egui::Label::new(text).wrap().selectable(true));
+                        });
                 }
             });
         }
@@ -723,7 +729,6 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     if connecting {
-                        ui.spinner();
                         let text = if let Some(when) = self.retry_at {
                             ctx.request_repaint_after(std::time::Duration::from_millis(250));
                             let seconds = when
@@ -737,20 +742,15 @@ impl App {
                         } else {
                             tf("正在连接 {}", &[&self.label])
                         };
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(text).color(palette(ui).muted))
-                                .truncate(),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::button(ui, t("取消"), false).clicked() {
-                                action = FormAction::Cancel;
-                            }
-                        });
+                        if connection_progress(ui, &text, true) {
+                            action = FormAction::Cancel;
+                        }
                     } else if self.studio.is_some() {
-                        ui.spinner();
-                        theme::hint(ui, &self.studio_progress);
-                        if let Some(cancel) = &self.studio_cancel
-                            && theme::button(ui, t("取消"), false).clicked()
+                        if connection_progress(
+                            ui,
+                            &self.studio_progress,
+                            self.studio_cancel.is_some(),
+                        ) && let Some(cancel) = &self.studio_cancel
                         {
                             cancel.store(true, std::sync::atomic::Ordering::Release);
                             self.remember_after_login = false;
@@ -1484,6 +1484,21 @@ fn row(
             },
         );
     });
+}
+
+/// Reserve the action before measuring a potentially long host name.
+fn connection_progress(ui: &mut Ui, message: &str, can_cancel: bool) -> bool {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let cancel = can_cancel && theme::button(ui, t("取消"), false).clicked();
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.spinner();
+            let text = egui::RichText::new(message).color(palette(ui).muted);
+            ui.add(egui::Label::new(text).truncate())
+                .on_hover_text(message);
+        });
+        cancel
+    })
+    .inner
 }
 
 fn show_notice(ui: &mut Ui, notice: &Notice) {
