@@ -1,16 +1,25 @@
 //! Optional ARD status panel data. Do not log, serialize, or retain it after
 //! the session. A large or malformed avatar never prevents a usable desktop.
 use crate::SessionControl;
-use crate::wire::{MAX_TEXT, ReadWire, invalid};
+use crate::wire::{ReadWire, invalid};
 use flate2::read::ZlibDecoder;
 use std::{
     io::{self, Read},
     sync::Arc,
 };
 
+// v0.3.5 accepts at most 1 MiB of compressed avatar data, and skips
+// larger representations while the entire 1102 record fits noVNC's
+// 40 MiB receive queue. Neither limit is an image pixel budget.
+const AVATAR_WIRE: usize = 1024 * 1024;
+const AVATAR_PNG: usize = 32 * 1024;
+const USER_INFO_WIRE: usize = 40 * 1024 * 1024;
+
 #[derive(Default, Clone)]
 pub struct RemoteInfo {
     pub username: String,
+    /// At most 32 KiB, signature checked. Bound dimensions and decoded
+    /// pixel buffers separately at the platform's image decoder.
     pub avatar_png: Option<Arc<[u8]>>,
     pub device_version: Option<u16>,
     pub input: Option<InputSource>,
@@ -41,18 +50,24 @@ pub(crate) fn user(reader: &mut impl Read) -> io::Result<(String, Option<Arc<[u8
     let count = usize::from(reader.u16()?);
     let name = text(&reader.read_bytes(count, u16::MAX as usize)?);
     let size = reader.u32()? as usize;
-    if size > MAX_TEXT {
+    if size > USER_INFO_WIRE - 10 - count {
         return Err(invalid("Mac 用户信息超过允许的大小。"));
     }
-    reader.skip(4)?;
-    let compressed = reader.read_bytes(size, MAX_TEXT)?;
+    reader.skip(4)?; // image encoding
+    if size > AVATAR_WIRE {
+        // Stay on the authenticated reader. The next rectangle may already
+        // follow this optional avatar in the same encrypted record.
+        reader.skip(size)?;
+        return Ok((name, None));
+    }
+    let compressed = reader.read_bytes(size, AVATAR_WIRE)?;
     let mut png = Vec::new();
     let avatar = if !compressed.is_empty()
         && ZlibDecoder::new(&compressed[..])
-            .take(32769)
+            .take((AVATAR_PNG + 1) as u64)
             .read_to_end(&mut png)
             .is_ok()
-        && png.len() <= 32768
+        && png.len() <= AVATAR_PNG
         && png.starts_with(b"\x89PNG\r\n\x1a\n")
     {
         Some(Arc::from(png))
@@ -94,6 +109,60 @@ mod tests {
         for n in 0..11 {
             assert!(keyboard(&bytes[..n]).is_err());
         }
+    }
+
+    #[test]
+    fn oversized_optional_avatar_preserves_the_next_authenticated_rectangle() {
+        use crate::wire::{Inbound, Tunnel};
+        let body = AVATAR_WIRE + 1;
+        let mut record = vec![0, 1, b'A'];
+        record.extend((body as u32).to_be_bytes());
+        record.extend([0; 4]);
+        record.resize(record.len() + body, 0xfe);
+        record.extend(1109u32.to_be_bytes());
+        record.extend([0, 9, 0, 2, 0, 0, 0, 8, 0, 1, b'K']);
+        let mut encrypted = Vec::new();
+        let make = || Tunnel::new(&[34; 16], [17; 16]);
+        make().write(&mut encrypted, &record).unwrap();
+        let mut reader = Inbound {
+            inner: encrypted.as_slice(),
+            tunnel: Some(make()),
+        };
+        assert_eq!(user(&mut reader).unwrap(), ("A".to_owned(), None));
+        assert_eq!(reader.u32().unwrap(), 1109);
+        let count = reader.u16().unwrap();
+        let info = keyboard(&reader.read_bytes(count.into(), 64).unwrap()).unwrap();
+        assert_eq!((info.sources, info.flags, info.name.as_str()), (2, 8, "K"));
+    }
+
+    #[test]
+    fn skipped_avatar_is_bounded_and_a_short_record_still_stops_parsing() {
+        let header = |size: u32| {
+            let mut h = vec![0, 1, b'B'];
+            h.extend(size.to_be_bytes());
+            h.extend([0; 4]);
+            h
+        };
+        let max = USER_INFO_WIRE - 11;
+        let h = header(max as u32);
+        let mut body = h
+            .as_slice()
+            .chain(io::repeat(0).take(max as u64))
+            .chain(&b"tail"[..]);
+        assert_eq!(user(&mut body).unwrap(), ("B".into(), None));
+        assert_eq!(body.array::<4>().unwrap(), *b"tail");
+        for too_large in [max as u32 + 1, u32::MAX] {
+            let h = header(too_large);
+            assert_eq!(
+                user(&mut h.as_slice()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let h = header((AVATAR_WIRE + 1) as u32);
+        assert_eq!(
+            user(&mut h.as_slice()).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]
