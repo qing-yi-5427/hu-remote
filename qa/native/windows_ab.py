@@ -9,11 +9,13 @@ import hashlib
 import itertools
 import json
 import os
+import select
 import shutil
 import socket
 import sys
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -39,7 +41,15 @@ def peer(args, out, temp):
         return
     sys.path.insert(0, str(ROOT / "android/tests"))
     from cryptography.hazmat.primitives.asymmetric import rsa
-    from hp_fixture import HighPerformance, Link, Session, listen, stream_units
+    from hp_fixture import (
+        HighPerformance,
+        Link,
+        Session,
+        introduction,
+        listen,
+        stream_units,
+    )
+    from mac_fixture import check, client_message, update
 
     state = {"sessions": [], "sent_ns": [], "errors": []}
     stop = threading.Event()
@@ -56,6 +66,48 @@ def peer(args, out, temp):
         state.update(media_sha256=digest.hexdigest(), size=size, stripes=args.stripes)
 
     class Measured(HighPerformance):
+        preselected = args.media_only_route
+
+        def login(self):
+            super().login()
+            if self.preselected:
+                # No Session Select, so the client must observe until it
+                # receives an encrypted virtual DisplayInfo2 on this route.
+                check(not self.stats.get("virtualRequest"), "virtual-before-tunnel")
+                message = client_message(self.read)
+                check(message[0] == 29, "missing-encrypted-virtual-request")
+                self.stats.update(virtualRequest=True, virtual=True, encryptedVirtual=1)
+
+        def frame(self):
+            if not self.preselected:
+                return super().frame()
+            if self.started:
+                return
+            self.started = True
+            hello = bytearray(introduction(self.size, self.link.ports))
+            # DisplayInfo2 and the virtual display have identical geometry.
+            # Message 1 is valid, but the initial flags identify the console.
+            start = 4 + 14  # FramebufferUpdate, rect, length
+            end = start + int.from_bytes(hello[start - 2 : start], "big")
+            display = hello[4:end]
+            hello[start + 14 : start + 18] = (6).to_bytes(4, "big")
+            self.send(hello)
+            deadline = time.monotonic() + 0.45
+            while select.select([self.client], [], [], max(0, deadline - time.monotonic()))[0]:
+                message = client_message(self.read)
+                check(message[0] != 28, "offered-console-media")
+                self.dispatch(message)
+                check(not self.stats.get("control"), "early-control")
+                if time.monotonic() >= deadline:
+                    break
+            self.stats.update(heldForDisplay=True, phase="waiting-offer")
+            self.send(update(display))
+
+        def dispatch(self, message):
+            if self.preselected:
+                check(message[0] != 29, "duplicate-virtual-request")
+            return super().dispatch(message)
+
         def sent_at(self, label, prior):
             now = super().sent_at(label, prior)
             if label == "peakFrameSendGapUs":
@@ -139,6 +191,10 @@ def check(result, rows, state, args):
             if s["keys"] or s["pointers"] or s["uploads"] or s["downloads"] or s["clipboardToMac"]:
                 errors.append("unexpected input or exchange")
             if args.mode == "h264":
+                if args.media_only_route and (
+                    s.get("encryptedVirtual") != 1 or not s.get("heldForDisplay")
+                ):
+                    errors.append("unverified media-only display")
                 if s["offers"] != 1 or s.get("stripes") != args.stripes or not s["acks"]:
                     errors.append("HP negotiation or feedback")
                 if (
@@ -167,8 +223,14 @@ def main():
     ap.add_argument("--pause-ms", type=int, default=0)
     ap.add_argument("--hz", type=int, default=60, choices=(30, 60, 90, 120, 144))
     ap.add_argument("--numbered", action="store_true")
+    ap.add_argument("--media-only-route", action="store_true")
+    ap.add_argument("--interactive", action="store_true")
     ap.add_argument("--no-nvdec", action="store_true")
     args = ap.parse_args()
+    if args.interactive and (args.host or args.build != "native"):
+        ap.error("automatic answers are restricted to native loopback")
+    if args.media_only_route and (args.host or args.build != "native" or args.mode != "h264"):
+        ap.error("media-only route checks the encrypted native H.264 loopback")
     if bool(args.account) != bool(args.host) or (not args.host and args.mode == "hevc"):
         ap.error("LAN and HEVC need both --account and --host")
     if not 2 <= args.seconds <= 86400 or not 0 <= args.pause_ms <= 30000:
@@ -203,7 +265,7 @@ def main():
             "--host",
             host,
             "--session",
-            "highperf" if hp else args.mode,
+            "ask" if args.interactive else ("highperf" if hp else args.mode),
             "--view-only",
             "1",
             "--credentials-stdin",
@@ -227,6 +289,9 @@ def main():
             PERCHDESK_QA_HEVC_TIMINGS=str(out / "gpu.jsonl"),
             HU_QA_PRESENT_LOG=str(out / "present.bin"),
         )
+        env.pop("HU_QA_DISPLAY_ANSWER", None)
+        if args.interactive:
+            env["HU_QA_DISPLAY_ANSWER"] = args.mode
         # Limit the browser argument to the reference child on LAN only.
         # Its WebAudio context can still decode, but must not play Mac sounds
         # on the user's speakers. Native QA mutes its own WASAPI frames.
@@ -248,6 +313,11 @@ def main():
             argv, env, cred, args.seconds + 22 + args.pause_ms / 1000, out / "process.log", finished
         )
     errors = check(result, rows, state, args)
+    if args.interactive:
+        report = out / "window.json"
+        ui = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else {}
+        if ui.get("display_answers") != [args.mode] or ui.get("first_ready_ms") is None:
+            errors.append("post-login display selection")
     if (
         hp
         and args.build != "release"
@@ -259,7 +329,10 @@ def main():
         mode=args.mode,
         seconds=args.seconds,
         source="LAN" if args.host else "loopback",
-        requested_size=args.size,
+        requested_size=args.size if hp else None,
+        requested_motion_hz=args.hz if not hp and not args.host else None,
+        media_only_route=args.media_only_route,
+        interactive=args.interactive,
         driver_enabled=not args.no_nvdec,
         browser_mute_requested=bool(args.host and args.build != "native"),
         sha256=digest,

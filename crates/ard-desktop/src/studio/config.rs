@@ -167,7 +167,7 @@ impl Config {
             *password = credentials.password;
         }
         let requester = get("--requester").unwrap_or_default().to_string();
-        Ok(Self {
+        let mut config = Self {
             autostart: on("--autostart")
                 && if login == Login::Account {
                     !password.is_empty() && !profile.username.is_empty()
@@ -186,7 +186,9 @@ impl Config {
             direct_gpu: get("--native-gpu") != Some("0")
                 && std::env::var_os("HU_REMOTE_DISABLE_NVDEC").is_none(),
             language: std::env::var("PERCHDESK_LANGUAGE").ok(),
-        })
+        };
+        config.resolve_fixed_session();
+        Ok(config)
     }
 
     pub fn signal(&self, value: &str) {
@@ -202,7 +204,9 @@ impl Config {
         self.is_virtual() && self.session == Session::HighPerformance && !self.profile.ssh
     }
 
-    pub fn plan(&mut self) -> Result<Plan, String> {
+    // Resolve this before creating the viewport as well as after any
+    // manual size edits. A fixed content window starts on a virtual route.
+    fn resolve_fixed_session(&mut self) {
         if self.login == Login::Account
             && self.session == Session::Ask
             && self.profile.virtual_resolution == VirtualResolution::FixedWindow
@@ -213,6 +217,10 @@ impl Config {
                 Session::HighPerformance
             };
         }
+    }
+
+    pub fn plan(&mut self) -> Result<Plan, String> {
+        self.resolve_fixed_session();
         let mut profile = self.profile.clone();
         profile.virtual_display = self.is_virtual();
         profile.screen = if profile.virtual_display {
@@ -294,6 +302,21 @@ mod tests {
         assert!(load("--password forbidden", &[]).is_err());
         assert!(load("--host", &[]).is_err());
     }
+    #[test]
+    fn fixed_content_is_resolved_before_initial_window_placement() {
+        let args = "--density fixed-window --content-width 1280 --content-height 720";
+        let direct = load(args, &[]).unwrap();
+        assert_eq!(direct.session, Session::HighPerformance);
+        let size = direct.fixed_size().unwrap();
+        assert_eq!((size.width, size.height), (1280, 720));
+        let ssh = load(&format!("{args} --ssh-host relay --ssh-user test"), &[]).unwrap();
+        assert_eq!(ssh.session, Session::Virtual);
+        assert_eq!(ssh.fixed_size(), Some(size));
+        let explicit = load(&format!("{args} --session share"), &[]).unwrap();
+        assert!(explicit.fixed_size().is_none());
+        assert_eq!(load("--density 4k", &[]).unwrap().session, Session::Ask);
+    }
+
     #[test]
     fn ssh_and_requested_observe_are_distinct_routes() {
         let config = load("--session highperf --ssh-host relay --ssh-user test", &[]).unwrap();

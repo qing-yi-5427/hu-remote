@@ -121,3 +121,68 @@ impl Studio {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(args: &str) -> Config {
+        Config::parse(
+            format!("--host fixture.local {args}")
+                .split_whitespace()
+                .map(str::to_owned),
+            &[][..],
+        )
+        .unwrap()
+    }
+
+    fn offer() -> DisplayOffer {
+        DisplayOffer {
+            console_user: String::new(),
+            shared: true,
+            high_performance: true,
+            virtual_display: false,
+        }
+    }
+
+    #[test]
+    fn only_choose_a_mode_present_in_the_offer_and_on_this_transport() {
+        let (answer, _) = mpsc::sync_channel(1);
+        let question = Question {
+            offer: offer(),
+            session: Session::Share,
+            answer,
+        };
+        assert!(question.allows(Session::Share, true));
+        assert!(question.allows(Session::HighPerformance, false));
+        assert!(!question.allows(Session::HighPerformance, true));
+        assert!(!question.allows(Session::Virtual, false));
+        assert!(!question.allows(Session::Ask, false));
+    }
+
+    #[test]
+    fn dropping_a_login_question_cancels_only_that_login() {
+        let mut selection = Selection::default();
+        let ctx = Context::default();
+        let previous = selection.handler(&config(""), &ctx).unwrap();
+        let next = selection.handler(&config(""), &ctx).unwrap();
+        assert!(matches!(previous(offer()), Err(Error::Cancelled)));
+        let task = std::thread::spawn(move || next(offer()));
+        let rx = selection.waiting.take().unwrap();
+        let question = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(question.session, Session::Share);
+        drop(question);
+        assert!(matches!(task.join().unwrap(), Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn consent_does_not_open_an_account_display_question() {
+        let ctx = Context::default();
+        let mut selection = Selection::default();
+        for mode in ["observe", "control"] {
+            let config = config(&format!("--consent {mode} --requester Test"));
+            assert!(selection.handler(&config, &ctx).is_none());
+            assert!(selection.waiting.is_none());
+        }
+    }
+}

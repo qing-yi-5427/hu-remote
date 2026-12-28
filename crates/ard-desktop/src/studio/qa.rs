@@ -8,6 +8,8 @@ pub(super) struct Probe {
     started: Instant,
     duration: Duration,
     shot: bool,
+    answer: Option<config::Session>,
+    answered: Vec<&'static str>,
     pub(super) quiet: bool,
     first: Option<Duration>,
     connected: Option<Duration>,
@@ -37,6 +39,24 @@ impl Probe {
             started: now,
             duration: Duration::from_secs(duration.clamp(2, 86400)),
             shot,
+            answer: if config.profile.host == "127.0.0.1"
+                && config.profile.username == "fixture"
+                && config.profile.fallback.is_empty()
+                && config.discovery.is_none()
+                && !config.profile.ssh
+                && config.profile.read_only
+                && config.session == config::Session::Ask
+            {
+                match std::env::var("HU_QA_DISPLAY_ANSWER").as_deref() {
+                    Ok("share") => Some(config::Session::Share),
+                    Ok("virtual") => Some(config::Session::Virtual),
+                    Ok("h264") => Some(config::Session::HighPerformance),
+                    _ => None,
+                }
+            } else {
+                None
+            },
+            answered: Vec::new(),
             first: None,
             quiet: true,
             connected: None,
@@ -46,8 +66,27 @@ impl Probe {
         })
     }
 
-    pub(super) fn tick(&mut self, app: &Studio, ctx: &egui::Context) {
+    pub(super) fn tick(&mut self, app: &mut Studio, ctx: &egui::Context) {
         let elapsed = self.started.elapsed();
+        if let Some(session) = self.answer
+            && let Some(q) = &mut app.selection.question
+            && (session != config::Session::HighPerformance || app.probe.is_none())
+        {
+            q.session = session;
+            let result = match app.answer(ctx) {
+                Ok(()) => match session {
+                    config::Session::Share => "share",
+                    config::Session::Virtual => "virtual",
+                    config::Session::HighPerformance => "h264",
+                    config::Session::Ask => unreachable!(),
+                },
+                Err(_) => {
+                    self.answer = None;
+                    "failed"
+                }
+            };
+            self.answered.push(result);
+        }
         if self.shot
             && !self.captured
             && app.viewer.is_none()
@@ -127,7 +166,7 @@ impl Probe {
                 "content_px":[physical.x as u32,physical.y as u32],"ppp":ctx.pixels_per_point(),
                 "connected_ms":self.connected.map(|t|t.as_millis()),"first_ready_ms":self.first.map(|t|t.as_millis()),
                 "ended":app.viewer.is_none(),"retries":app.failures,
-                "samples":self.samples});
+                "samples":self.samples, "display_answers":self.answered});
             let _ = std::fs::write(
                 self.root.join("window.json"),
                 serde_json::to_vec_pretty(&result).unwrap(),
