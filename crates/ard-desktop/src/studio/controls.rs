@@ -79,7 +79,7 @@ impl Controls {
     pub fn menu(&mut self, ui: &mut Ui, viewer: &mut Viewer) {
         if self.may_control {
             let mut view = viewer.profile.read_only;
-            if ui.checkbox(&mut view, t("仅查看")).changed() {
+            if theme::menu_check(ui, &mut view, t("仅查看")).changed() {
                 viewer.prepare_dialog();
                 match viewer.control.set_view_only(view) {
                     Ok(()) => viewer.profile.read_only = view,
@@ -97,7 +97,7 @@ impl Controls {
                 self.lock_requested = true;
                 ui.close();
             }
-            ui.checkbox(&mut viewer.profile.reverse_scroll, t("反向滚动"));
+            theme::menu_check(ui, &mut viewer.profile.reverse_scroll, t("反向滚动"));
         }
         if ui.button(t("输入与后台")).clicked() {
             if let Some(saved) = viewer.input.studio() {

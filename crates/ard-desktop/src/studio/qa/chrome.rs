@@ -1,0 +1,234 @@
+//! Drive egui events only in the disposable desktop of the local synthetic
+//! peer. Never synthesize system input or capture a LAN session.
+use super::{BAR, Config, Studio, config::Session, egui, json};
+use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Response};
+use std::{
+    collections::HashMap,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+enum Step {
+    Capture(&'static str),
+    Click(&'static str),
+    Scroll,
+    Key(Key),
+    End,
+}
+
+const STEPS: &[Step] = &[
+    Step::Capture("toolbar"),
+    Step::Click("tools"),
+    Step::Capture("menu"),
+    Step::Scroll,
+    Step::Capture("menu-end"),
+    Step::Click("display"),
+    Step::Capture("settings"),
+    Step::Key(Key::Escape),
+    Step::Click("mini"),
+    Step::Capture("mini"),
+    Step::Click("mini"),
+    Step::Capture("restored"),
+    Step::Key(Key::F11),
+    Step::Key(Key::F10),
+    Step::Capture("pinned"),
+    Step::Key(Key::F10),
+    Step::Key(Key::F11),
+    Step::Capture("returned"),
+    Step::End,
+];
+
+#[derive(Default)]
+pub(super) struct Chrome {
+    targets: HashMap<&'static str, egui::Rect>,
+    pending: Vec<Event>,
+    up: Option<Event>,
+    step: usize,
+    after: Option<Instant>,
+    sent: bool,
+    report: Vec<serde_json::Value>,
+    drag: f32,
+    scrolls: u32,
+    clip: Option<egui::Rect>,
+    wheel_targets: Vec<[f32; 3]>,
+}
+
+fn fixture(config: &Config) -> bool {
+    config.profile.host == "127.0.0.1"
+        && config.profile.username == "fixture"
+        && *config.password == "fixture-pass"
+        && config.profile.fallback.is_empty()
+        && config.discovery.is_none()
+        && !config.profile.ssh
+        && !config.profile.clipboard
+        && !config.profile.clipboard_to_mac
+        && !config.profile.clipboard_to_windows
+        && config.session == Session::Virtual
+}
+
+pub(in crate::studio) fn target(
+    qa: &mut Option<super::Probe>,
+    name: &'static str,
+    response: &Response,
+) {
+    if let Some(c) = qa.as_mut().and_then(|p| p.chrome.as_mut()) {
+        if name == "display" && response.interact_rect.contains(response.rect.center()) {
+            c.clip = Some(response.interact_rect);
+        } else if name == "display" {
+            c.clip = None;
+        }
+        c.targets.insert(name, response.rect);
+    }
+}
+
+pub(in crate::studio) fn drag(qa: &mut Option<super::Probe>, available: f32) {
+    if let Some(c) = qa.as_mut().and_then(|p| p.chrome.as_mut()) {
+        c.drag = available;
+    }
+}
+
+impl Chrome {
+    pub(super) fn new(cfg: &Config) -> Option<Self> {
+        let desktop = std::env::var("HU_QA_PRIVATE_DESKTOP").ok()?;
+        let tag = desktop.strip_prefix("HuAB_")?;
+        (std::env::var("HU_QA_CHROME").as_deref() == Ok("1")
+            && tag.len() == 32
+            && tag.bytes().all(|ch| ch.is_ascii_hexdigit())
+            && fixture(cfg))
+        .then(Self::default)
+    }
+
+    pub(super) fn report(&self) -> serde_json::Value {
+        json!({"done":matches!(STEPS[self.step],Step::End), "step":self.step, "samples":self.report, "wheel":self.scrolls, "wheel_targets":self.wheel_targets})
+    }
+
+    pub(super) fn input(&mut self, raw: &mut RawInput) {
+        if self.pending.is_empty() {
+            raw.events.extend(self.up.take());
+        } else {
+            raw.events.append(&mut self.pending);
+        }
+    }
+
+    pub(super) fn tick(&mut self, app: &Studio, ctx: &Context, root: &Path) {
+        if !fixture(&app.config)
+            || !app.viewer.as_ref().is_some_and(|v| {
+                v.has_frame()
+                    && v.control.display_size() == (960, 600)
+                    && v.control.peer_addr().is_ok_and(|p| p.ip().is_loopback())
+            })
+            || matches!(STEPS[self.step], Step::End)
+        {
+            return;
+        }
+        let now = Instant::now();
+        let after = self.after.get_or_insert(now + Duration::from_millis(300));
+        ctx.request_repaint_after(Duration::from_millis(16));
+        if *after > now {
+            return;
+        }
+        match STEPS[self.step] {
+            Step::Click(_) | Step::Scroll => {
+                let (name, scroll_only) = match STEPS[self.step] {
+                    Step::Click(name) => (name, false),
+                    _ => ("display", true),
+                };
+                let Some(rect) = self.targets.get(name) else {
+                    return;
+                };
+                let pos = rect.center();
+                if name == "display" && self.clip.is_none() {
+                    let Some(tools) = self.targets.get("tools") else {
+                        return;
+                    };
+                    if !egui::Popup::is_any_open(ctx) || self.scrolls > 8 {
+                        return;
+                    }
+                    // Aim into the visible menu body. A nested submenu can
+                    // legitimately consume scroll events over its own items.
+                    let at = Pos2::new(tools.center().x, ctx.content_rect().center().y + BAR * 0.5);
+                    self.wheel_targets.push([at.x, at.y, pos.y]);
+                    self.pending.extend([
+                        Event::PointerMoved(at),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0., -140.),
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]);
+                    self.scrolls += 1;
+                    self.after = Some(now + Duration::from_millis(300));
+                    return;
+                }
+                if !ctx.content_rect().contains(pos) {
+                    return;
+                }
+                if !scroll_only {
+                    let button = |pressed| Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    };
+                    self.pending
+                        .extend([Event::PointerMoved(pos), button(true)]);
+                    self.up = Some(button(false));
+                }
+            }
+            Step::Key(key) => {
+                let key = |pressed| Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                };
+                self.pending.extend([Event::PointerGone, key(true)]);
+                self.up = Some(key(false));
+            }
+            Step::Capture(label) => {
+                let image = ctx.input(|i| {
+                    i.raw.events.iter().find_map(|e| match e {
+                        Event::Screenshot { image, .. } => Some(image.clone()),
+                        _ => None,
+                    })
+                });
+                if !self.sent {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+                        "chrome",
+                    )));
+                    self.sent = true;
+                    return;
+                }
+                let Some(shot) = image else { return };
+                let h = if matches!(label, "settings" | "menu" | "menu-end") {
+                    shot.height()
+                } else {
+                    ((BAR * ctx.pixels_per_point()).round() as usize).min(shot.height())
+                };
+                let rgba = shot.pixels[..h * shot.width()]
+                    .iter()
+                    .flat_map(|p| p.to_srgba_unmultiplied())
+                    .collect::<Vec<_>>();
+                let ok = image::save_buffer(
+                    root.join(format!("{label}.png")),
+                    &rgba,
+                    shot.width() as u32,
+                    h as u32,
+                    image::ColorType::Rgba8,
+                )
+                .is_ok();
+                self.report
+                    .push(json!({"name":label,"ok":ok,"size":shot.size,
+                    "popup":egui::Popup::is_any_open(ctx),"display":app.display.is_some(),
+                    "mini":app.mode.mini,"full":app.mode.fullscreen,"pin":app.bar_pinned,
+                    "drag":self.drag}));
+                self.sent = false;
+                self.pending.push(Event::PointerMoved(Pos2::new(3., 3.)));
+            }
+            Step::End => return,
+        }
+        self.step += 1;
+        self.after = Some(now + Duration::from_millis(260));
+    }
+}

@@ -73,182 +73,222 @@ impl Studio {
             return;
         };
         let ctx = ui.ctx().clone();
-        let wide = ui.available_width() > 570.;
-        if theme::command(ui, Glyph::Window, "")
-            .on_hover_text(t("置顶小窗"))
-            .clicked()
-        {
-            *action = Some(Action::Mini);
+        let width = ctx.content_rect().width();
+        let quick = width > 720.;
+        let mini_button = width >= 320. && !self.mode.fullscreen;
+        if mini_button {
+            let mini = theme::command(ui, Glyph::Window, "").on_hover_text(t("置顶小窗"));
+            #[cfg(feature = "qa")]
+            qa::chrome::target(&mut self.qa, "mini", &mini);
+            if mini.clicked() {
+                *action = Some(Action::Mini);
+            }
         }
-        if !v.profile.read_only {
+        if quick && !v.profile.read_only {
             if let Some(exchange) = &mut self.exchange {
                 exchange.send_button(ui, &v.control, &v.profile);
             }
-            v.keys_menu(ui, action, if wide { t("按键") } else { "" });
-            v.clipboard_menu(ui, &ctx, if wide { t("剪贴板") } else { "" });
+            v.keys_menu(ui, action, t("按键"));
+            v.clipboard_menu(ui, &ctx, t("剪贴板"));
         }
-        theme::command_menu(ui, Glyph::More, t("工具"), |ui| {
-            ui.set_min_width(232.);
-            if !v.profile.read_only
-                && let Some(exchange) = &mut self.exchange
-            {
-                exchange.menu(ui, &v.control, &v.profile);
-                ui.separator();
-            }
-            self.controls.menu(ui, v);
-            ui.separator();
-            if ui.button(t("适应窗口 / 原始像素")).clicked() {
-                v.toggle_actual();
-                ui.close();
-            }
-            if ui.button(t("刷新画面")).clicked() {
-                let _ = if v.player.is_some() {
-                    v.control.request_intra()
-                } else {
-                    v.control.refresh()
-                };
-                ui.close();
-            }
-            if !self.config.is_virtual() && !self.monitors.is_empty() {
-                ui.menu_button(t("显示器"), |ui| {
-                    if ui
-                        .selectable_label(self.selected.is_none(), t("所有显示器"))
-                        .clicked()
+        let title = if width >= 395. { t("工具") } else { "" };
+        let tools = theme::command_menu(ui, Glyph::More, title, |ui| {
+            ui.set_width((width - 24.).clamp(134., 232.));
+            theme::menu_scroll(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("studio-menu")
+                .max_height((ctx.content_rect().height() - BAR - 31.).max(60.))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if !mini_button && !self.mode.fullscreen && ui.button(t("置顶小窗")).clicked()
                     {
-                        let _ = v.control.select_display(None);
+                        *action = Some(Action::Mini);
                         ui.close();
                     }
-                    for (i, monitor) in self.monitors.iter().enumerate() {
-                        let name = format!(
-                            "{} {} · {} × {} {}",
-                            t("显示器"),
-                            i + 1,
-                            monitor.width,
-                            monitor.height,
-                            if monitor.main { t("主显示器") } else { "" }
-                        );
-                        if ui
-                            .selectable_label(self.selected == Some(monitor.id), name)
-                            .clicked()
-                        {
-                            let _ = v.control.select_display(Some(monitor.id));
-                            ui.close();
+                    if !quick && !v.profile.read_only {
+                        v.keys_menu(ui, action, t("按键"));
+                        v.clipboard_menu(ui, &ctx, t("剪贴板"));
+                        ui.separator();
+                    }
+                    if !v.profile.read_only
+                        && let Some(exchange) = &mut self.exchange
+                    {
+                        exchange.menu(ui, &v.control, &v.profile);
+                        ui.separator();
+                    }
+                    self.controls.menu(ui, v);
+                    ui.separator();
+                    if ui.button(t("适应窗口 / 原始像素")).clicked() {
+                        v.toggle_actual();
+                        ui.close();
+                    }
+                    if ui.button(t("刷新画面")).clicked() {
+                        let _ = if v.player.is_some() {
+                            v.control.request_intra()
+                        } else {
+                            v.control.refresh()
+                        };
+                        ui.close();
+                    }
+                    if !self.config.is_virtual() && !self.monitors.is_empty() {
+                        ui.menu_button(t("显示器"), |ui| {
+                            if ui
+                                .selectable_label(self.selected.is_none(), t("所有显示器"))
+                                .clicked()
+                            {
+                                let _ = v.control.select_display(None);
+                                ui.close();
+                            }
+                            for (i, monitor) in self.monitors.iter().enumerate() {
+                                let name = format!(
+                                    "{} {} · {} × {} {}",
+                                    t("显示器"),
+                                    i + 1,
+                                    monitor.width,
+                                    monitor.height,
+                                    if monitor.main { t("主显示器") } else { "" }
+                                );
+                                if ui
+                                    .selectable_label(self.selected == Some(monitor.id), name)
+                                    .clicked()
+                                {
+                                    let _ = v.control.select_display(Some(monitor.id));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                    if self.config.is_virtual() && {
+                        let display = ui.button(t("显示与音频设置"));
+                        #[cfg(feature = "qa")]
+                        qa::chrome::target(&mut self.qa, "display", &display);
+                        display.clicked()
+                    } {
+                        v.prepare_dialog();
+                        self.display = Some(display::Dialog::new(
+                            &self.config,
+                            self.local_cursor,
+                            self.muted,
+                            self.volume,
+                        ));
+                        ui.close();
+                    }
+                    ui.menu_button(t("会话诊断"), |ui| {
+                        ui.set_min_width(230.);
+                        ui.ctx().request_repaint_after(Duration::from_millis(500));
+                        if let Some(player) = &v.player {
+                            let status = player.status.lock().unwrap();
+                            ui.label(format!("{:?}", self.state));
+                            if let Some(p) = status.last {
+                                let cfg = p.stream;
+                                let video = cfg.answer.video;
+                                ui.label(format!(
+                                    "{:?} · {} · {} × {} · {} {}",
+                                    cfg.codec,
+                                    p.backend,
+                                    video.width,
+                                    video.height,
+                                    video.stripes,
+                                    t("分区")
+                                ));
+                                ui.label(format!(
+                                    "{} {} · {} {}",
+                                    p.queue.decoded,
+                                    t("解码"),
+                                    p.queue.commits,
+                                    t("提交")
+                                ));
+                            }
+                            if let Some([a, b, c]) = status.quantiles() {
+                                ui.label(format!("P50/95/99  {a:.1}/{b:.1}/{c:.1} ms"));
+                            }
+                            if let Some(net) = &status.network {
+                                ui.label(format!(
+                                    "UDP {} · {} {}",
+                                    net.packets.iter().sum::<u64>(),
+                                    net.assembly.skipped,
+                                    t("跳过")
+                                ));
+                            }
+                            if let Some(error) = status.failed {
+                                ui.label(error);
+                            }
+                            let audio = player.audio.stats();
+                            ui.label(format!(
+                                "AAC-ELD {} · {} {}",
+                                audio.decoded,
+                                audio.underflows,
+                                t("欠载")
+                            ));
+                            ui.label(format!(
+                                "{} {} · {} {} · {} {}",
+                                t("接收"),
+                                audio.received,
+                                t("拒绝"),
+                                audio.rejected,
+                                t("丢弃"),
+                                audio.queue_drops
+                            ));
+                            ui.label(format!(
+                                "{} {} · {} {:.0}%",
+                                t("音频流"),
+                                audio.generation.unwrap_or(0),
+                                if audio.muted {
+                                    t("静音")
+                                } else {
+                                    t("音量")
+                                },
+                                audio.volume * 100.
+                            ));
+                            if let Some(us) = audio.av_skew_us {
+                                ui.label(format!("A/V {:.1} ms", us as f64 / 1000.));
+                            }
+                        } else {
+                            v.diagnostics(ui);
                         }
+                        if let Some(info) = v.control.remote_info() {
+                            if let Some(keyboard) = info.input {
+                                ui.label(keyboard.name);
+                            }
+                            if !info.username.is_empty() {
+                                ui.label(info.username);
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if ui.button(t("开源许可")).clicked() {
+                        self.licenses = Some(licenses::Page::new(false));
+                        ui.close();
+                    }
+                    if ui.button(t("断开连接")).clicked() {
+                        *action = Some(Action::Return);
+                        ui.close();
                     }
                 });
-            }
-            if self.config.is_virtual() && ui.button(t("显示与音频设置")).clicked() {
-                v.prepare_dialog();
-                self.display = Some(display::Dialog::new(
-                    &self.config,
-                    self.local_cursor,
-                    self.muted,
-                    self.volume,
-                ));
-                ui.close();
-            }
-            ui.menu_button(t("会话诊断"), |ui| {
-                ui.set_min_width(230.);
-                ui.ctx().request_repaint_after(Duration::from_millis(500));
-                if let Some(player) = &v.player {
-                    let status = player.status.lock().unwrap();
-                    ui.label(format!("{:?}", self.state));
-                    if let Some(p) = status.last {
-                        let cfg = p.stream;
-                        let video = cfg.answer.video;
-                        ui.label(format!(
-                            "{:?} · {} · {} × {} · {} {}",
-                            cfg.codec,
-                            p.backend,
-                            video.width,
-                            video.height,
-                            video.stripes,
-                            t("分区")
-                        ));
-                        ui.label(format!(
-                            "{} {} · {} {}",
-                            p.queue.decoded,
-                            t("解码"),
-                            p.queue.commits,
-                            t("提交")
-                        ));
-                    }
-                    if let Some([a, b, c]) = status.quantiles() {
-                        ui.label(format!("P50/95/99  {a:.1}/{b:.1}/{c:.1} ms"));
-                    }
-                    if let Some(net) = &status.network {
-                        ui.label(format!(
-                            "UDP {} · {} {}",
-                            net.packets.iter().sum::<u64>(),
-                            net.assembly.skipped,
-                            t("跳过")
-                        ));
-                    }
-                    if let Some(error) = status.failed {
-                        ui.label(error);
-                    }
-                    let audio = player.audio.stats();
-                    ui.label(format!(
-                        "AAC-ELD {} · {} {}",
-                        audio.decoded,
-                        audio.underflows,
-                        t("欠载")
-                    ));
-                    ui.label(format!(
-                        "{} {} · {} {} · {} {}",
-                        t("接收"),
-                        audio.received,
-                        t("拒绝"),
-                        audio.rejected,
-                        t("丢弃"),
-                        audio.queue_drops
-                    ));
-                    ui.label(format!(
-                        "{} {} · {} {:.0}%",
-                        t("音频流"),
-                        audio.generation.unwrap_or(0),
-                        if audio.muted {
-                            t("静音")
-                        } else {
-                            t("音量")
-                        },
-                        audio.volume * 100.
-                    ));
-                    if let Some(us) = audio.av_skew_us {
-                        ui.label(format!("A/V {:.1} ms", us as f64 / 1000.));
-                    }
-                } else {
-                    v.diagnostics(ui);
-                }
-                if let Some(info) = v.control.remote_info() {
-                    if let Some(keyboard) = info.input {
-                        ui.label(keyboard.name);
-                    }
-                    if !info.username.is_empty() {
-                        ui.label(info.username);
-                    }
-                }
-            });
-            ui.separator();
-            if ui.button(t("开源许可")).clicked() {
-                self.licenses = Some(licenses::Page::new(false));
-                ui.close();
-            }
-            if ui.button(t("断开连接")).clicked() {
-                *action = Some(Action::Return);
-                ui.close();
-            }
         });
+        #[cfg(feature = "qa")]
+        qa::chrome::target(&mut self.qa, "tools", &tools.response);
+        tools.response.on_hover_text(t("工具"));
     }
 
     fn bar(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
         let ctx = ui.ctx().clone();
         ui.spacing_mut().item_spacing.x = 3.;
         ui.horizontal_centered(|ui| {
+            let width = ctx.content_rect().width();
+            let caption = if width > 565. {
+                43.
+            } else {
+                ((width - 78.) / 4. - 3.).clamp(21., 34.)
+            };
             ui.add_space(9.);
-            ui.image((self.icon.id(), vec2(23., 23.)));
-            ui.add_space(4.);
-            ui.strong(t("互"));
+            if width >= 272. {
+                ui.image((self.icon.id(), vec2(23., 23.)));
+            }
+            if width >= 350. {
+                ui.add_space(4.);
+                ui.strong(t("互"));
+            }
             let drag = ui.available_rect_before_wrap();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -268,7 +308,7 @@ impl Studio {
                         "切换全屏 (F11)",
                     ),
                 ] {
-                    if theme::chromebutton(ui, icon, t(label), vec2(40., BAR)).clicked() {
+                    if theme::chromebutton(ui, icon, t(label), vec2(caption, BAR)).clicked() {
                         match icon {
                             TitleIcon::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
                             TitleIcon::Min => {
@@ -284,6 +324,8 @@ impl Studio {
                 }
                 let mut r = drag;
                 r.max.x = ui.available_rect_before_wrap().max.x;
+                #[cfg(feature = "qa")]
+                qa::chrome::drag(&mut self.qa, r.width());
                 if r.width() > 0. {
                     let resp = ui.interact(r, ui.id().with("title"), Sense::click_and_drag());
                     if resp.double_clicked() {
@@ -302,7 +344,18 @@ impl Studio {
         if self.viewer.is_none() && window::fullscreen_pressed(ctx) {
             action = Some(Action::Fullscreen);
         }
-        if self.mode.fullscreen && ctx.input(|i| i.key_pressed(egui::Key::F10)) {
+        if self.mode.fullscreen
+            && self.display.is_none()
+            && self.licenses.is_none()
+            && !self.controls.blocking()
+            && !self.exchange.as_ref().is_some_and(|e| e.blocking())
+            && !egui::Popup::is_any_open(ctx)
+            && !self
+                .viewer
+                .as_ref()
+                .is_some_and(|v| v.editing_text() || v.input.win_held())
+            && ctx.input(|i| i.key_pressed(egui::Key::F10) && i.modifiers.is_none())
+        {
             self.bar_pinned = !self.bar_pinned;
         }
         if !self.mode.fullscreen || self.viewer.is_none() {

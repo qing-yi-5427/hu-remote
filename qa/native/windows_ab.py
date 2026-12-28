@@ -186,7 +186,9 @@ def check(result, rows, state, args):
         for s in state["sessions"]:
             if s.get("error") or not s["authenticated"] or not s["encrypted"]:
                 errors.append("protocol")
-            if s["virtual"] != (args.mode != "share") or s.get("control"):
+            if s["virtual"] != (args.mode != "share") or bool(s.get("control")) != bool(
+                args.chrome
+            ):
                 errors.append("display or view-only policy")
             if s["keys"] or s["pointers"] or s["uploads"] or s["downloads"] or s["clipboardToMac"]:
                 errors.append("unexpected input or exchange")
@@ -225,8 +227,27 @@ def main():
     ap.add_argument("--numbered", action="store_true")
     ap.add_argument("--media-only-route", action="store_true")
     ap.add_argument("--interactive", action="store_true")
+    ap.add_argument(
+        "--chrome",
+        type=int,
+        nargs=2,
+        metavar=("WIDTH", "HEIGHT"),
+        help="Drive native Studio menus in a disposable synthetic virtual session",
+    )
+    ap.add_argument("--language", choices=["zh-CN", "en"], default="zh-CN")
+    ap.add_argument("--theme", choices=["light", "dark", "system"], default="system")
     ap.add_argument("--no-nvdec", action="store_true")
     args = ap.parse_args()
+    if args.chrome and (
+        args.host
+        or args.account
+        or args.build != "native"
+        or args.interactive
+        or args.mode != "virtual"
+        or args.seconds < 7
+        or not (640 <= args.chrome[0] <= 2560 and 480 <= args.chrome[1] <= 1440)
+    ):
+        ap.error("--chrome requires a native loopback virtual session of at least seven seconds")
     if args.interactive and (args.host or args.build != "native"):
         ap.error("automatic answers are restricted to native loopback")
     if args.media_only_route and (args.host or args.build != "native" or args.mode != "h264"):
@@ -249,6 +270,10 @@ def main():
     hp = args.mode in ("h264", "hevc")
     with tempfile.TemporaryDirectory(prefix="hu-pair-") as temp, peer(args, out, temp) as remote:
         host, port, user, password, state = remote
+        if args.theme != "system":
+            appearance = Path(temp) / "PerchDesk/appearance.json"
+            appearance.parent.mkdir(exist_ok=True)
+            write(appearance, args.theme)
         argv = [
             str(exe),
             "--studio",
@@ -261,18 +286,31 @@ def main():
             "--port",
             str(port),
             "--density",
-            "4k" if args.size == "3840x2160" else "physical",
+            "fixed-window" if args.chrome else ("4k" if args.size == "3840x2160" else "physical"),
             "--host",
             host,
             "--session",
             "ask" if args.interactive else ("highperf" if hp else args.mode),
             "--view-only",
-            "1",
+            "0" if args.chrome else "1",
             "--credentials-stdin",
             "1",
             "--autostart",
             "1",
         ]
+        if args.chrome:
+            argv.extend(
+                [
+                    "--content-width",
+                    str(args.chrome[0]),
+                    "--content-height",
+                    str(args.chrome[1]),
+                    "--clipboard-to-mac",
+                    "0",
+                    "--clipboard-to-windows",
+                    "0",
+                ]
+            )
         if hp:
             argv.extend(["--codec", args.mode, "--native-gpu", "0" if args.no_nvdec else "1"])
         if args.host:
@@ -283,12 +321,15 @@ def main():
         env = dict(
             os.environ,
             LOCALAPPDATA=temp,
-            PERCHDESK_LANGUAGE="zh-CN",
+            PERCHDESK_LANGUAGE=args.language,
             HU_QA_NATIVE_OUTPUT=str(out),
             HU_QA_NATIVE_SECONDS=str(args.seconds + 18),
             PERCHDESK_QA_HEVC_TIMINGS=str(out / "gpu.jsonl"),
             HU_QA_PRESENT_LOG=str(out / "present.bin"),
         )
+        env.pop("HU_QA_CHROME", None)
+        if args.chrome:
+            env["HU_QA_CHROME"] = "1"
         env.pop("HU_QA_DISPLAY_ANSWER", None)
         if args.interactive:
             env["HU_QA_DISPLAY_ANSWER"] = args.mode
@@ -313,6 +354,36 @@ def main():
             argv, env, cred, args.seconds + 22 + args.pause_ms / 1000, out / "process.log", finished
         )
     errors = check(result, rows, state, args)
+    if args.chrome:
+        report = out / "window.json"
+        ui = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else {}
+        chrome = ui.get("chrome") or {}
+        samples = {s["name"]: s for s in chrome.get("samples", [])}
+        if (
+            not chrome.get("done")
+            or len(samples) != 8
+            or not all(s["ok"] for s in samples.values())
+        ):
+            errors.append("incomplete window sequence")
+        else:
+            if (
+                not samples["menu"]["popup"]
+                or not samples["menu-end"]["popup"]
+                or not samples["settings"]["display"]
+            ):
+                errors.append("menus inaccessible")
+            if not samples["mini"]["mini"] or samples["restored"]["mini"]:
+                errors.append("mini state")
+            if not samples["pinned"]["full"] or not samples["pinned"]["pin"]:
+                errors.append("fullscreen toolbar pin")
+            if samples["returned"]["full"] or samples["returned"]["pin"]:
+                errors.append("fullscreen restore")
+            if ui["content_px"] != args.chrome or any(
+                samples[k]["size"] != samples["toolbar"]["size"] for k in ["restored", "returned"]
+            ):
+                errors.append("window geometry")
+            if min(s["drag"] for s in samples.values()) < 24:
+                errors.append("insufficient caption drag area")
     if args.interactive:
         report = out / "window.json"
         ui = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else {}
@@ -333,6 +404,9 @@ def main():
         requested_motion_hz=args.hz if not hp and not args.host else None,
         media_only_route=args.media_only_route,
         interactive=args.interactive,
+        chrome=args.chrome,
+        language=args.language,
+        theme=args.theme,
         driver_enabled=not args.no_nvdec,
         browser_mute_requested=bool(args.host and args.build != "native"),
         sha256=digest,

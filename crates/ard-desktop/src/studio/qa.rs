@@ -1,4 +1,5 @@
-//! Opt-in native tests. Only save UI pixels for a disconnected dummy form.
+//! QA screenshots require a disconnected dummy form or the isolated loopback chrome test.
+pub(super) mod chrome;
 use super::*;
 use serde_json::json;
 use std::path::PathBuf;
@@ -7,6 +8,7 @@ pub(super) struct Probe {
     root: PathBuf,
     started: Instant,
     duration: Duration,
+    chrome: Option<chrome::Chrome>,
     shot: bool,
     account_form: bool,
     form_end: bool,
@@ -49,6 +51,7 @@ impl Probe {
             root,
             started: now,
             duration: Duration::from_secs(duration.clamp(2, 86400)),
+            chrome: chrome::Chrome::new(config),
             shot,
             form_end: shot && std::env::var_os("HU_QA_FORM_END").is_some(),
             account_form: shot && std::env::var_os("HU_QA_ACCOUNT_FORM").is_some(),
@@ -99,7 +102,16 @@ impl Probe {
         self.shot && self.form_end
     }
 
+    pub(super) fn input(&mut self, raw: &mut egui::RawInput) {
+        if let Some(chrome) = &mut self.chrome {
+            chrome.input(raw);
+        }
+    }
+
     pub(super) fn tick(&mut self, app: &mut Studio, ctx: &egui::Context) {
+        if let Some(chrome) = &mut self.chrome {
+            chrome.tick(app, ctx, &self.root);
+        }
         let elapsed = self.started.elapsed();
         // A prompt may be edited or submitted between the capture request
         // and the returned frame. Permanently disarm both triggers on input.
@@ -212,6 +224,7 @@ impl Probe {
             let physical = (app.content(ctx) * ctx.pixels_per_point()).round();
             let result = json!({"ui_capture":self.captured,"elapsed_ms":elapsed.as_millis(),
                 "content_px":[physical.x as u32,physical.y as u32],"ppp":ctx.pixels_per_point(),
+                "chrome": self.chrome.as_ref().map(chrome::Chrome::report),
                 "connected_ms":self.connected.map(|t|t.as_millis()),"first_ready_ms":self.first.map(|t|t.as_millis()),
                 "ended":app.viewer.is_none(),"retries":app.failures,
                 "samples":self.samples, "display_answers":self.answered, "endings": self.endings});

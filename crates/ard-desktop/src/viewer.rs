@@ -750,10 +750,7 @@ impl Viewer {
 
     pub(crate) fn clipboard_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, label: &str) {
         theme::command_menu(ui, Glyph::Clipboard, label, |ui| {
-            if ui
-                .checkbox(&mut self.profile.clipboard, t("同步文本"))
-                .changed()
-            {
+            if theme::menu_check(ui, &mut self.profile.clipboard, t("同步文本")).changed() {
                 self.update_clipboard_focus(ctx);
                 self.notice(
                     ctx,
@@ -807,28 +804,33 @@ impl Viewer {
         label: &str,
     ) {
         theme::command_menu(ui, Glyph::Keyboard, label, |ui| {
-            if ui.button(t("输入文字…")).clicked() {
-                self.text_entry = true;
-                ui.close();
-            }
-            if self.password_enabled
-                && ui
-                    .add_enabled(self.can_type(), egui::Button::new(t("输入 Mac 密码…")))
-                    .clicked()
-            {
-                *action = Some(Action::Unlock);
-                ui.close();
-            }
-            if let Some(pref) = self.input.studio() {
-                let labels = pref.shortcuts.clone();
-                if ui.button(t("切换输入源")).clicked() {
-                    self.input.switch_input_source(&self.control);
-                    ui.close();
-                }
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(320.)
-                    .show(ui, |ui| {
+            let bounds = ui.ctx().content_rect().size();
+            ui.set_width((bounds.x - 30.).clamp(135., 280.));
+            theme::menu_scroll(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("keys-menu")
+                .max_height((bounds.y - 70.).clamp(70., 590.))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if ui.button(t("输入文字…")).clicked() {
+                        self.text_entry = true;
+                        ui.close();
+                    }
+                    if self.password_enabled
+                        && ui
+                            .add_enabled(self.can_type(), egui::Button::new(t("输入 Mac 密码…")))
+                            .clicked()
+                    {
+                        *action = Some(Action::Unlock);
+                        ui.close();
+                    }
+                    if let Some(pref) = self.input.studio() {
+                        let labels = pref.shortcuts.clone();
+                        if ui.button(t("切换输入源")).clicked() {
+                            self.input.switch_input_source(&self.control);
+                            ui.close();
+                        }
+                        ui.separator();
                         for label in labels {
                             if ui.button(&label).clicked() {
                                 if !self.input.shortcut(&self.control, &label) {
@@ -837,29 +839,29 @@ impl Viewer {
                                 ui.close();
                             }
                         }
-                    });
-                ui.separator();
-            }
-            for (label, modifiers, symbol) in [
-                (t("⌘ + 空格    Spotlight"), &[input::COMMAND][..], 0x20),
-                (t("⌘ + Tab    切换应用"), &[input::COMMAND][..], 0xff09),
-                (t("⌘ + 反引号    切换窗口"), &[input::COMMAND][..], 0x60),
-                (
-                    t("⌘ + Option + Esc    强制退出"),
-                    &[input::COMMAND, input::OPTION][..],
-                    0xff1b,
-                ),
-                (
-                    t("⌘ + Control + Q    锁定屏幕"),
-                    &[input::COMMAND, input::CONTROL][..],
-                    u32::from(b'q'),
-                ),
-            ] {
-                if ui.button(label).clicked() {
-                    self.input.chord(&self.control, modifiers, symbol);
-                    ui.close();
-                }
-            }
+                        ui.separator();
+                    }
+                    for (label, modifiers, symbol) in [
+                        (t("⌘ + 空格    Spotlight"), &[input::COMMAND][..], 0x20),
+                        (t("⌘ + Tab    切换应用"), &[input::COMMAND][..], 0xff09),
+                        (t("⌘ + 反引号    切换窗口"), &[input::COMMAND][..], 0x60),
+                        (
+                            t("⌘ + Option + Esc    强制退出"),
+                            &[input::COMMAND, input::OPTION][..],
+                            0xff1b,
+                        ),
+                        (
+                            t("⌘ + Control + Q    锁定屏幕"),
+                            &[input::COMMAND, input::CONTROL][..],
+                            u32::from(b'q'),
+                        ),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.input.chord(&self.control, modifiers, symbol);
+                            ui.close();
+                        }
+                    }
+                });
         })
         .response
         .on_hover_text(t("Mac 快捷键与文字输入"));

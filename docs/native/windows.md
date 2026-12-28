@@ -111,3 +111,16 @@ uv run --with paramiko python -B qa/keep_awake_ssh_loopback.py --peer
 ```
 
 第二条命令使用不可解析的 `configured.invalid` 作为保存的名称、一个随机回环端口作为真实对端。测量两次续租、关闭时 EOF、认证拒绝、主机密钥变化前没有提交账户，以及异常断开后约 30 秒重新建立租约。两个入口均检查临时配置内仅存在预期的一个 SSH 身份文件。测试服务只响应续租协议，未执行真实远程命令。LAN 长测另用 `qa/native/studio.py --keep-awake`，从本地配置复制已有的桌面和 SSH 身份到临时目录。
+
+### 窗口、菜单和快捷键
+
+`--chrome` 只用于本机回环合成的 960×600 普通虚拟桌面、固定夹具身份和独立 Windows 桌面。脚本在测试子进程的 egui 输入队列中提供点击、滚轮、Esc、F11 和 F10。真实键盘、系统鼠标和剪贴板不参与。只保留合成窗口的菜单、设置页及其他时刻的标题条。该选项不接受 LAN 参数。
+
+```powershell
+python -B qa/native/windows_ab.py --build native --mode virtual --seconds 8 --chrome 640 480 --language en --theme light --output .work/chrome-en-small
+python -B qa/native/windows_ab.py --build native --mode virtual --seconds 8 --chrome 640 480 --theme dark --output .work/chrome-zh-small
+python -B qa/native/windows_ab.py --build native --mode virtual --seconds 8 --chrome 1280 720 --language en --theme dark --output .work/chrome-en
+python -B qa/native/windows_ab.py --build native --mode virtual --seconds 8 --chrome 1280 720 --theme light --output .work/chrome-zh
+```
+
+150% 缩放，窗口内 4 组各 8 秒。标题栏最小可拖动宽度依次为 112.5、115.7、235.8、239.0 DIP。640×480 小窗的快捷入口收进菜单，滚动两次到显示设置。大窗无需滚动。按 Esc 关闭设置后点两次置顶小窗，F11 进入全屏、F10 固定并取消、F11 退出。四组均还原窗口和内容区，合成同伴均未收到按键、指针、文件或剪贴板操作。前一轮英文测试的滚轮落点停在嵌套菜单入口，未进入设置。复测把落点放到菜单主体内，便于复现。菜单上滚动条常显，未选中框单独描边。这里没有覆盖系统级键盘钩子、物理拖拽或跨屏移动。

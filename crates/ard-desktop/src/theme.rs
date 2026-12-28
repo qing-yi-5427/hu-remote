@@ -382,6 +382,28 @@ pub fn command(ui: &mut Ui, glyph: Glyph, label: &str) -> Response {
     response
 }
 
+/// egui deliberately removes borders from menu buttons. In both of our
+/// palettes a checkbox uses the same fill as the menu itself, so restore
+/// the outline specifically around its indicator.
+pub fn menu_check(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
+    ui.scope(|ui| {
+        let colors = palette(ui);
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.bg_stroke = Stroke::new(1.0_f32, colors.underline);
+        widgets.hovered.bg_stroke = Stroke::new(1.0_f32, colors.accent);
+        widgets.active.bg_stroke = widgets.hovered.bg_stroke;
+        ui.checkbox(checked, label)
+    })
+    .inner
+}
+
+pub fn menu_scroll(ui: &mut Ui) {
+    ui.spacing_mut().scroll = egui::style::ScrollStyle {
+        foreground_color: true,
+        ..egui::style::ScrollStyle::solid()
+    };
+}
+
 pub fn command_menu<R>(
     ui: &mut Ui,
     glyph: Glyph,

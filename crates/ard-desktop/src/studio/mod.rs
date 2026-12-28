@@ -673,6 +673,13 @@ fn virtual_retries_leave_time_for_window_server_to_retire_the_display() {
 }
 
 impl eframe::App for Studio {
+    #[cfg(feature = "qa")]
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(qa) = self.qa.as_mut() {
+            qa.input(input);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if self.first_update {
             self.first_update = false;
