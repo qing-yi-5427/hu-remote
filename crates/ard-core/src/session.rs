@@ -1759,11 +1759,92 @@ mod tests {
         rfb.no_frame();
     }
 
+    fn setup_rectangle(login: [u8; 16], key: [u8; 16], iv: [u8; 16]) -> Vec<u8> {
+        use aes::cipher::{BlockEncrypt, KeyInit};
+        let mut rect = vec![0; 8];
+        rect.extend_from_slice(&1103i32.to_be_bytes());
+        rect.extend_from_slice(&1u32.to_be_bytes());
+        for block in [key, iv] {
+            let mut block = block.into();
+            aes::Aes128::new(&login.into()).encrypt_block(&mut block);
+            rect.extend_from_slice(&block);
+        }
+        rect
+    }
+
+    #[test]
+    fn first_encrypted_raster_requires_its_own_complete_coverage() {
+        for virtual_login in [true, false] {
+            for stage in ["earlier", "before", "after", "partial", "empty"] {
+                let mut rfb = MemoryRfb::new();
+                if virtual_login {
+                    Arc::get_mut(&mut rfb.shared).unwrap().advanced.route =
+                        Some(crate::video::Route::new(true, None, None).unwrap());
+                }
+                let (login, key, iv) = ([3; 16], [5; 16], [7; 16]);
+                rfb.protocol = Protocol::new(2, 1, Some(login.into())).unwrap();
+                let setup = setup_rectangle(login, key, iv);
+                let mut pixels = vec![0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0];
+                if stage == "partial" {
+                    pixels[5] = 1;
+                    pixels.extend_from_slice(&OLD_PIXELS[..4]);
+                } else {
+                    pixels.extend_from_slice(&OLD_PIXELS);
+                }
+                let mut plain = |rects: &[&[u8]]| {
+                    let mut message = vec![0, 0, 0, rects.len() as u8];
+                    for rect in rects {
+                        message.extend_from_slice(rect);
+                    }
+                    let mut reader = Inbound {
+                        inner: message.as_slice(),
+                        tunnel: None,
+                    };
+                    rfb.protocol
+                        .read_message(&mut reader, &rfb.outbound, &rfb.shared)
+                        .unwrap();
+                    assert!(reader.inner.is_empty());
+                    rfb.no_frame();
+                };
+                match stage {
+                    "earlier" | "partial" => {
+                        plain(&[&pixels]);
+                        plain(&[&setup]);
+                    }
+                    "before" => plain(&[&pixels, &setup]),
+                    "after" => plain(&[&setup, &pixels]),
+                    _ => plain(&[&setup]),
+                }
+                let response = std::mem::take(&mut rfb.outbound.lock().unwrap().inner);
+                assert_eq!(&response[..8], &[18, 0, 0, 2, 0, 1, 0, 0]);
+                let mut encrypted = Inbound {
+                    inner: &response[8..],
+                    tunnel: Some(Tunnel::new(&key, iv)),
+                };
+                if stage != "empty" {
+                    let mut request = [0; 26];
+                    encrypted.read_exact(&mut request).unwrap();
+                    assert_eq!(&request[..10], &[3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
+                    assert_eq!(&request[10..14], &[9, 0, 0, 1]);
+                }
+                assert!(encrypted.inner.is_empty());
+                rfb.receive(&[(0, [1, 0, 1, 1], &[20, 0, 0, 0])]).unwrap();
+                rfb.no_frame();
+                // The old left tile must not become a valid CopyRect source.
+                rfb.receive(&[(1, [1, 0, 1, 1], &[0, 0, 0, 0])]).unwrap();
+                rfb.no_frame();
+                rfb.receive(&[(0, [0, 0, 1, 1], &[21, 0, 0, 0])]).unwrap();
+                rfb.no_frame();
+                rfb.receive(&[(0, [1, 0, 1, 1], &[22, 0, 0, 0])]).unwrap();
+                assert_eq!(rfb.frame().bgra, [21, 0, 0, 255, 22, 0, 0, 255]);
+            }
+        }
+    }
+
     #[test]
     fn virtual_request_is_sent_once_after_tunnel_ack_when_login_was_not_granted() {
         use crate::hp_control::{DisplayRequest, VideoCodec, virtual_display_message};
         use crate::video::{Route, VideoOptions};
-        use aes::cipher::{BlockEncrypt, KeyInit};
         use std::io::Read;
 
         let size = Some(DisplayRequest::new(1920, 1080, 2));
@@ -1790,14 +1871,7 @@ mod tests {
             let iv = [7; 16];
             rfb.protocol = Protocol::new(2, 1, Some(login.into())).unwrap();
             let mut message = vec![0, 0, 0, 1];
-            message.extend_from_slice(&[0; 8]);
-            message.extend_from_slice(&1103i32.to_be_bytes());
-            message.extend_from_slice(&1u32.to_be_bytes());
-            for block in [key, iv] {
-                let mut block = block.into();
-                aes::Aes128::new(&login.into()).encrypt_block(&mut block);
-                message.extend_from_slice(&block);
-            }
+            message.extend(setup_rectangle(login, key, iv));
             let mut reader = Inbound {
                 inner: message.as_slice(),
                 tunnel: None,

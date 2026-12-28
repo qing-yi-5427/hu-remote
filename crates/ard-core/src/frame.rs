@@ -214,6 +214,29 @@ impl Pixels {
             self.data.clear();
             self.data.resize(count * 4, 0);
         }
+        self.begin_raster(count);
+        Ok(true)
+    }
+
+    /// Pixel coverage belongs to one display epoch. Rectangles in the
+    /// outer update carrying the tunnel acknowledgement cannot count
+    /// towards the first encrypted picture, including CopyRect sources.
+    pub(crate) fn discard_setup_raster(&mut self) -> bool {
+        let count = self.full().area();
+        if count == 0
+            || self
+                .coverage
+                .as_ref()
+                .is_some_and(|c| c.missing == count && !c.invalid_copy)
+        {
+            return false;
+        }
+        self.data.fill(0);
+        self.begin_raster(count);
+        true
+    }
+
+    fn begin_raster(&mut self, count: usize) {
         self.data[3..]
             .iter_mut()
             .step_by(4)
@@ -224,7 +247,6 @@ impl Pixels {
             invalid_copy: false,
             copy_refresh_requested: false,
         });
-        Ok(true)
     }
 
     pub(crate) fn complete(&self) -> bool {

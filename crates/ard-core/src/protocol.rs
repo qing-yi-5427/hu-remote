@@ -942,6 +942,13 @@ impl Protocol {
                     eprintln!("HU:ROUTE:{} encrypted", route.now());
                 }
             }
+            if self.pixels.discard_setup_raster() {
+                // Preserve the compression streams, reset screen-dependent
+                // references, and request one complete in-tunnel image.
+                self.codecs.resized();
+                self.damage.clear();
+                refresh |= shared.advanced.rfb_allowed();
+            }
             self.publish_cursor(shared);
         }
         if self.codecs.stats.pixels != 0 {
