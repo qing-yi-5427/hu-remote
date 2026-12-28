@@ -11,7 +11,7 @@ try {
     }
     Invoke-HuExchangeCheck node @('--test','vendor/viewer/ard/tests/test.mirra-transfer.js','vendor/viewer/ard/tests/test.studio-images.js','vendor/viewer/ard/tests/test.studio-text.js','vendor/viewer/ard/tests/test.windows-save.js')
     Invoke-HuExchangeCheck node @('qa/native/exchange-reference.mjs')
-    Invoke-HuExchangeCheck cargo @('test','--locked','-p','ard-core','--','exchange::','session::tests::image_preparation','session::tests::upload_','session::tests::download_','session::tests::cancelled_staging')
+    Invoke-HuExchangeCheck cargo @('test','--locked','-p','ard-core','--','exchange::','session::tests::image_preparation','session::tests::upload_','session::tests::download_','session::tests::cancelled_staging','session::tests::clipboard_')
     Invoke-HuExchangeCheck cargo @('test','--locked','-p','macdesk-studio','--no-default-features','image_clipboard::')
     Invoke-HuExchangeCheck cargo @('test','--locked','-p','ard-desktop','--no-default-features','--','input::','clipboard::','studio::exchange::')
     Invoke-HuExchangeCheck node @('qa/native/input/compare.mjs')

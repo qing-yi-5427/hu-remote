@@ -45,6 +45,69 @@ impl Default for Harness {
     }
 }
 
+/// Exercise the production input gate with a real session queue and no
+/// window. No branch below can reach the Windows clipboard backend.
+pub(crate) fn interrupted_image_fixture(c: &SessionControl, mut barrier: impl FnMut()) {
+    use crate::studio::exchange::ImageSync;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Exit {
+        Blur,
+        Blocked,
+        Unsynced,
+        Teardown,
+        ReadOnly,
+        Disconnected,
+    }
+    use Exit::*;
+    for reason in [Blur, Blocked, Unsynced, Teardown, ReadOnly, Disconnected] {
+        let mut h = Harness::default();
+        let mut clip = Clipboard::new(0);
+        let images = ImageSync::default();
+        assert!(!images.paste(12));
+        clip.bind_images(images.clone());
+        deferred::pending_fixture(&mut h.input, &mut clip);
+        assert_eq!(images.pending_paste(), Some(12));
+        if reason == Disconnected {
+            c.disconnect();
+            assert!(!c.accepts_input());
+        } else {
+            c.key(COMMAND, true).unwrap();
+            // Ensure the key has already reached the wire when the control
+            // permission is revoked. A queued key may simply be dropped.
+            barrier();
+        }
+        if reason == Teardown {
+            h.input.release(c);
+        } else {
+            h.options.blocked = reason == Blocked;
+            h.options.read_only = reason == ReadOnly;
+            h.options.sync_clipboard = reason != Unsynced;
+            if reason == ReadOnly {
+                c.set_view_only(true).unwrap();
+                assert!(!c.accepts_input());
+            }
+            let raw = egui::RawInput {
+                focused: reason != Blur,
+                ..Default::default()
+            };
+            let _ = egui::Context::default().run(raw, |ctx| {
+                h.input.process(ctx, c, &h.screen, &h.options, &mut clip);
+            });
+        }
+        assert!(images.pending_paste().is_none());
+        assert!(h.input.deferred.is_none());
+        assert!(h.input.pressed.is_empty());
+        assert_eq!(h.input.mods, MacModifiers::default());
+        assert!(!h.input.captured);
+        if reason == ReadOnly {
+            c.set_view_only(false).unwrap();
+        }
+        if reason != Disconnected {
+            barrier();
+        }
+    }
+}
+
 impl Harness {
     fn state(&mut self) -> &mut studio::Studio {
         self.input.studio.as_deref_mut().unwrap()
@@ -545,6 +608,16 @@ fn js_v035() {
                 r[2],
                 "{line}"
             ),
+            "paste" => assert_eq!(
+                json!(deferred::vector(
+                    r[1].as_bool().unwrap(),
+                    r[2].as_bool().unwrap(),
+                    r[3].as_bool().unwrap(),
+                    r[4].as_u64().unwrap() as u32
+                )),
+                r[5],
+                "{line}"
+            ),
             "native" => {
                 let mut h = Harness::default();
                 h.options.layout = ModifierLayout::from_code(r[1].as_str().unwrap()).unwrap();
@@ -659,6 +732,7 @@ fn js_v035() {
         }
     }
     assert!(counts["frame"] >= 90 && counts["wheel"] >= 768 && counts["native"] == 84);
+    assert_eq!(counts["paste"], 16);
     println!("v0.3.5 input differential: {counts:?}");
 }
 
@@ -678,7 +752,7 @@ fn image_paste_honors_cross_frame_keydown_and_cancels_on_blur_or_ime() {
         shortcuts.push(Key::V, Modifiers::CTRL);
         let mut invoked = 0;
         let mut sync = |action| {
-            assert_eq!(action, ClipboardAction::BeforePaste);
+            assert!(matches!(action, ClipboardAction::BeforePaste(_)));
             invoked += 1;
             false
         };

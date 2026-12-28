@@ -70,6 +70,44 @@ pub(super) enum Send {
 pub(super) struct Publish {
     pub sequence: u32,
     pub kind: Send,
+    started: Instant,
+}
+
+impl Publish {
+    pub fn current(self, sequence: u32, now: Instant) -> bool {
+        self.sequence == sequence
+            && (self.kind != Send::Paste
+                || now.saturating_duration_since(self.started) < PASTE_TIMEOUT)
+    }
+}
+
+pub(crate) const PASTE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The input owner can be released by a menu or capture change before
+/// another clipboard poll. Revoke only its original image operation.
+pub(crate) struct PasteGuard {
+    owner: ImageSync,
+    sequence: u32,
+    revision: u64,
+}
+
+impl PasteGuard {
+    pub(crate) fn current(&self) -> bool {
+        self.owner.0.borrow().generation() == self.revision
+    }
+}
+
+impl Drop for PasteGuard {
+    fn drop(&mut self) {
+        let mut f = self.owner.0.borrow_mut();
+        if f.generation() == self.revision
+            && (f.ready_paste == Some(self.sequence)
+                || f.publishing
+                    .is_some_and(|p| p.kind == Send::Paste && p.sequence == self.sequence))
+        {
+            f.invalidate(false);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -92,6 +130,9 @@ pub(super) struct Flow {
 }
 
 impl Flow {
+    pub fn generation(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
     fn arm(&mut self, kind: Read, sequence: u32, now: Instant) {
         if !kind.panel() {
             for ticket in self.reads.iter_mut().filter(|t| !t.kind.panel()) {
@@ -223,7 +264,11 @@ impl Flow {
             self.ready_paste = None;
             self.retire(false);
         }
-        self.publishing = Some(Publish { sequence, kind });
+        self.publishing = Some(Publish {
+            sequence,
+            kind,
+            started: Instant::now(),
+        });
     }
     pub fn complete(&mut self, sequence: u32, hash: [u8; 32]) {
         let Some(p) = self.publishing.take_if(|job| job.sequence == sequence) else {
@@ -309,6 +354,24 @@ impl ImageSync {
         }
         f.queue(seq, Send::Paste);
         false
+    }
+    pub(crate) fn guard(&self, sequence: u32) -> PasteGuard {
+        PasteGuard {
+            owner: self.clone(),
+            sequence,
+            revision: self.0.borrow().generation(),
+        }
+    }
+
+    pub(crate) fn pending_paste(&self) -> Option<u32> {
+        self.0
+            .borrow()
+            .publishing
+            .filter(|p| p.kind == Send::Paste)
+            .map(|p| p.sequence)
+    }
+    pub(crate) fn paste_timeout(&self) {
+        self.0.borrow_mut().notice = Some("未能同步本地图片，已取消粘贴。");
     }
     pub(crate) fn take_paste(&self) -> Option<u32> {
         self.0.borrow_mut().ready_paste.take()

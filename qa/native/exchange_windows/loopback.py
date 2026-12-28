@@ -38,6 +38,19 @@ class ExchangePeer(Session):
         super().transfer(message)
 
     def key_event(self, message):
+        expected = [(0xFFEB, 1), (118, 1), (118, 0), (0xFFEB, 0), (98, 1), (98, 0)]
+        index = self.stats["keys"]
+        if index < len(expected):
+            check(
+                (number(message[4:8]), message[1]) == expected[index], "paste-key-order"
+            )
+        # Finder occupies keys 6..11. Interrupted image pastes may release
+        # only the Command key that was down when image work started.
+        if index >= 12:
+            check(
+                (number(message[4:8]), message[1]) == (0xFFEB, 1 - index % 2),
+                "interrupted-paste",
+            )
         if number(message[4:8]) == 118 and message[1]:
             check(self.image is not None, "paste-before-image")
             self.stats["imagePaste"] = True
@@ -98,7 +111,7 @@ def main():
     ), stats
     assert stats["imagePaste"] and stats["finderCopies"] == 1, stats
     assert stats["cancelRequested"] and stats["cancelled"], stats
-    assert stats["keys"] == 10 and stats["held"] == 0, stats
+    assert stats["keys"] == 22 and stats["held"] == 0, stats
     assert stats["horizontal"] == stats["vertical"] == 1, stats
     assert stats["pinch"]["closed"] == 1, stats
     assert [u["bytes"] for u in stats["uploads"]] == [0, 32769, 2097153], stats
@@ -122,6 +135,7 @@ def main():
                     "downloads",
                     "cancelled",
                     "pinch",
+                    "keys",
                     "held",
                 )
             },

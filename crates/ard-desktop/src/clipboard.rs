@@ -19,6 +19,13 @@ const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 type Sequence = Option<NonZeroU32>;
 
+pub(crate) enum PasteState {
+    Waiting,
+    Ready,
+    Failed,
+    Inactive,
+}
+
 pub enum ClipboardReply {
     Text(Zeroizing<String>),
     Missing,
@@ -288,22 +295,46 @@ impl Clipboard {
         }
     }
 
-    pub(crate) fn image_paste_ready(&self, control: &SessionControl) -> bool {
-        let Some(expected) = self.images.as_ref().and_then(ImageSync::take_paste) else {
-            return false;
+    pub(crate) fn accepts_local_keys(&self, control: &SessionControl) -> bool {
+        self.state.active && control.accepts_input() && foreground(self.owner)
+    }
+
+    pub(crate) fn image_guard(&self, sequence: u32) -> Option<crate::studio::exchange::PasteGuard> {
+        self.images.as_ref().map(|images| images.guard(sequence))
+    }
+
+    pub(crate) fn image_authorized(&self, control: &SessionControl, sequence: u32) -> bool {
+        self.send_allowed(control) && raw::seq_num().map(NonZeroU32::get) == Some(sequence)
+    }
+
+    pub(crate) fn image_pending(&self, control: &SessionControl) -> Option<u32> {
+        let sequence = self.images.as_ref()?.pending_paste()?;
+        self.image_authorized(control, sequence).then_some(sequence)
+    }
+
+    pub(crate) fn image_paste_state(&self, control: &SessionControl, sequence: u32) -> PasteState {
+        let Some(images) = &self.images else {
+            return PasteState::Inactive;
         };
-        self.state.active
-            && self.to_mac
-            && control.accepts_input()
-            && self.owner.is_some_and(|owner| {
-                // SAFETY: foreground identity only. Never redirect a deferred
-                // paste after Alt+Tab or after the user has made a newer copy.
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize
-                        == owner.get()
-                }
-            })
-            && raw::seq_num().map(NonZeroU32::get) == Some(expected)
+        if !self.send_allowed(control) {
+            return PasteState::Inactive;
+        }
+        if raw::seq_num().map(NonZeroU32::get) != Some(sequence) {
+            return PasteState::Failed;
+        }
+        if images.take_paste() == Some(sequence) {
+            PasteState::Ready
+        } else if images.pending_paste() == Some(sequence) {
+            PasteState::Waiting
+        } else {
+            PasteState::Failed
+        }
+    }
+
+    pub(crate) fn image_paste_timeout(&self) {
+        if let Some(images) = &self.images {
+            images.paste_timeout();
+        }
     }
 
     pub fn directions(mut self, to_mac: bool, to_windows: bool) -> Self {
@@ -418,13 +449,34 @@ impl Clipboard {
     }
 
     pub fn copied_on_mac(&mut self, ctx: &egui::Context, control: &SessionControl) {
-        if !self.to_windows || !self.state.active {
-            return;
+        if self.to_windows && self.state.active {
+            self.record_copy(ctx, control, raw::seq_num());
         }
+    }
+
+    /// A Copy queued behind a Paste may be forwarded only into its original
+    /// session. Do not let a delayed reply claim a newer Windows copy.
+    pub(crate) fn copied_if_current(
+        &mut self,
+        ctx: &egui::Context,
+        control: &SessionControl,
+        sequence: u32,
+    ) {
+        let expected = NonZeroU32::new(sequence);
+        if self.to_windows
+            && self.accepts_local_keys(control)
+            && expected.is_some()
+            && raw::seq_num() == expected
+        {
+            self.record_copy(ctx, control, expected);
+        }
+    }
+
+    fn record_copy(&mut self, ctx: &egui::Context, control: &SessionControl, sequence: Sequence) {
         let delay = Duration::from_millis(160);
         let now = Instant::now();
         self.note_activity(now);
-        self.state.mac_copy(raw::seq_num(), now + delay);
+        self.state.mac_copy(sequence, now + delay);
         if let Some(images) = &self.images {
             images.pause();
         }

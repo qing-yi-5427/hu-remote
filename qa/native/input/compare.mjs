@@ -58,6 +58,57 @@ for(const layout of ['cmo','com','mco','moc','ocm','omc'])for(const pass of [fal
     window.dispatchEvent(new Event('pagehide'));
 }
 
+// Defer the OS reply until the entire keyboard burst has arrived. Exercise
+// the real v0.3.5 JS serialization and PNG sender with an in-memory response.
+const originalFetch=globalThis.fetch;
+const png=Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c636000000002000148afa4710000000049454e44ae426082','hex');
+try {
+    for(const ok of [false,true])for(const right of [false,true])for(const hold of [false,true])for(const letter of [97,98]){
+        const keys=[],reads=[],images=[];
+        const completed=Promise.withResolvers();
+        globalThis.fetch=async (path,{headers})=>{
+            assert.equal(path,'clipboard-image');
+            assert.equal(headers['X-Perch-Clipboard-Sequence'],'32');
+            assert.equal(headers['X-Perch-Clipboard-Paste'],'1');
+            return ok?new Response(png):new Response(null,{status:422});
+        };
+        globalThis.window=Object.assign(new EventTarget(),{
+            ipc:{postMessage(raw){reads.push(JSON.parse(raw.slice('text-clipboard:'.length)));}},
+        });
+        const cmd=0xffeb+Number(right);
+        const record=(sym,code,down)=>{
+            keys.push([sym,down]);
+            if(!down&&sym===(hold?cmd:letter))completed.resolve();
+        };
+        const rfb=Object.assign(new EventTarget(),{
+            _rfbAppleARD:true,_ardEncryptionEnabled:true,_rfbConnectionState:'connected',
+            _asyncClipboard:{},_keyboard:{onkeyevent:record},sendKey:record,requestRemoteClipboard(){},
+            _sock:{sQpushBytes(bytes){images.push([bytes[0],keys.length]);},flush(){}},
+        });
+        const clip=installStudioText({current:()=>rfb,sync:()=>true,modifierLayout:'mco',notify(){}});
+        clip.attach(rfb);
+        const key=rfb._keyboard.onkeyevent;
+        const ctrl=down=>key(right?0xffe4:0xffe3,right?'ControlRight':'ControlLeft',down);
+        ctrl(true);
+        key(118,'KeyV',true); key(118,'KeyV',false);
+        if(!hold)ctrl(false);
+        const code=letter===97?'KeyA':'KeyB';
+        key(letter,code,true); key(letter,code,false);
+        if(hold)ctrl(false);
+        await Promise.resolve();
+        assert.deepEqual(keys,[[cmd,true]]);
+        assert.equal(reads.length,1);
+        window.perchDeskClipboardResult({id:reads[0].id,sequence:32,image:32,baseline:31});
+        const watchdog=setTimeout(()=>completed.reject(Error('missing queued key')),2000);
+        try {await completed.promise;} finally {clearTimeout(watchdog);}
+        assert.deepEqual(images,ok?[[31,1]]:[]);
+        row('paste',ok,right,hold,letter,keys);
+        window.dispatchEvent(new Event('pagehide'));
+    }
+} finally {
+    globalThis.fetch=originalFetch;
+}
+
 globalThis.window=globalThis;
 const wheel={_rfbAppleARD:true,_rfbConnectionState:'connected',_pointerOffset:()=>({x:50,y:80}),_pointerPosition:(x,y)=>({x,y})};
 let normalized;

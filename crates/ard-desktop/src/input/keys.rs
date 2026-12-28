@@ -376,6 +376,12 @@ pub(super) struct SpecialKeys {
 }
 
 impl SpecialKeys {
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+    pub fn forget_unsent(&mut self) {
+        self.held.clear();
+    }
     pub fn release(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
         for symbol in std::mem::take(&mut self.held) {
             send(Output::Key(symbol, false));

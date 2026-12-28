@@ -68,6 +68,53 @@ fn disable_or_newer_clipboard_revokes_workers_and_pending_paste() {
 }
 
 #[test]
+fn stale_paste_guards_cannot_cancel_a_new_generation_or_publish_after_timeout() {
+    let x = ImageSync::default();
+    assert!(!x.paste(11));
+    let stale = x.guard(11);
+    assert!(stale.current());
+    let req = x.0.borrow().publishing.unwrap();
+    assert!(req.current(11, Instant::now()));
+    assert!(!req.current(12, Instant::now()));
+    assert!(!req.current(11, Instant::now() + PASTE_TIMEOUT));
+    x.new_text();
+    assert!(!x.paste(11));
+    assert!(!stale.current());
+    drop(stale);
+    assert_eq!(x.pending_paste(), Some(11));
+    let guard = x.guard(11);
+    drop(guard);
+    assert!(x.pending_paste().is_none());
+    x.0.borrow_mut().complete(11, [7; 32]);
+    assert!(x.take_paste().is_none());
+    assert!(!x.paste(12));
+    let guard = x.guard(12);
+    x.0.borrow_mut().complete(12, [25; 32]);
+    drop(guard);
+    assert!(x.take_paste().is_none());
+    assert!(x.paste(12)); // already submitted to the same session
+}
+
+#[test]
+fn each_attempt_gets_one_busy_retry_even_if_the_clipboard_did_not_change() {
+    let mut exchange = Exchange::new(0);
+    for _ in 0..2 {
+        assert!(!exchange.images.paste(32));
+        exchange.failure(Kind::LocalImage(32), Failure::Busy);
+        let generation = exchange.images.0.borrow().generation();
+        assert_eq!(exchange.retry.map(|r| r.0), Some(generation));
+        assert_eq!(exchange.images.pending_paste(), Some(32));
+        exchange.images.cancel_paste();
+    }
+    assert!(!exchange.images.paste(32));
+    for _ in 0..2 {
+        exchange.failure(Kind::LocalImage(32), Failure::Busy);
+    }
+    assert!(exchange.retry.is_none());
+    assert!(exchange.images.pending_paste().is_none());
+}
+
+#[test]
 fn explicit_paste_of_baseline_waits_for_image_then_fires_once() {
     let x = ImageSync::default();
     x.start(Some(22));
@@ -275,11 +322,7 @@ fn encrypted_loopback() {
     c.request_clipboard().unwrap();
     assert!(matches!(next(),Event::Clipboard(text) if text=="Hu→Mac"));
     let png = super::isolated::PNG;
-    c.clipboard_image_prepared(PreparedClipboardImage::prepare(png).unwrap())
-        .unwrap();
-    for (symbol, down) in [(0xffeb, true), (118, true), (118, false), (0xffeb, false)] {
-        c.key(symbol, down).unwrap();
-    }
+    crate::input::queued_image_fixture(c, PreparedClipboardImage::prepare(png).unwrap());
     assert!(exchange.images.begin_manual(Read::Image, 0, Instant::now()));
     c.request_image().unwrap();
     let Event::Studio(image) = next() else {
@@ -407,5 +450,9 @@ fn encrypted_loopback() {
         c.download_file("/Users/fixture/forbidden.txt".to_owned())
             .is_err()
     );
-    c.disconnect();
+    c.set_view_only(false).unwrap();
+    crate::input::interrupted_image_fixture(c, || {
+        c.request_clipboard().unwrap();
+        assert!(matches!(next(), Event::Clipboard(_)));
+    });
 }

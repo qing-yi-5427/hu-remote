@@ -12,7 +12,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 mod worker;
-pub(crate) use sync::{ImageSync, Read};
+pub(crate) use sync::{ImageSync, PASTE_TIMEOUT, PasteGuard, Read};
 
 use crate::{i18n::t, profiles::Profile};
 use ard_core::{SessionControl, StudioEvent};
@@ -87,7 +87,7 @@ pub(crate) struct Exchange {
     receipt: Option<Receipt>,
     draft: Zeroizing<String>,
     message: String,
-    retry: Option<(u32, Instant)>,
+    retry: Option<(u64, Instant)>,
 }
 
 impl Exchange {
@@ -360,8 +360,8 @@ impl Exchange {
                 if manual {
                     self.status("Windows 剪贴板已更新，保留了新内容。");
                 }
-            } else if let Some((seq, when)) = self.retry
-                && seq == job.sequence
+            } else if let Some((revision, when)) = self.retry
+                && revision == self.images.0.borrow().generation()
                 && now < when
             {
                 ctx.request_repaint_after(when - now);
@@ -487,7 +487,7 @@ impl Exchange {
                 let valid = match kind {
                     Kind::ImagePath => self.page == Some(Page::Clipboard),
                     Kind::LocalImage(seq) => {
-                        request.is_some_and(|p| p.sequence == seq)
+                        request.is_some_and(|p| p.current(seq, Instant::now()))
                             && raw::seq_num().map(|n| n.get()) == Some(seq)
                     }
                     _ => false,
@@ -547,8 +547,9 @@ impl Exchange {
             let Some(job) = f.publishing.filter(|j| j.sequence == seq) else {
                 return;
             };
-            if err == Failure::Busy && self.retry.is_none_or(|r| r.0 != seq) {
-                self.retry = Some((seq, Instant::now() + Duration::from_millis(750)));
+            let revision = f.generation();
+            if err == Failure::Busy && self.retry.is_none_or(|r| r.0 != revision) {
+                self.retry = Some((revision, Instant::now() + Duration::from_millis(750)));
                 return;
             }
             f.publishing = None;

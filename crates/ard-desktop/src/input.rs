@@ -8,12 +8,17 @@ use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2}
 #[path = "clipboard_keys.rs"]
 mod clipboard_keys;
 mod controls;
+mod deferred;
+#[cfg(test)]
+pub(crate) use deferred::queued_image_fixture;
 mod keys;
 #[cfg(test)]
 mod loopback;
 mod studio;
 #[cfg(test)]
 mod studio_tests;
+#[cfg(test)]
+pub(crate) use studio_tests::interrupted_image_fixture;
 mod touch;
 pub use controls::StudioControls;
 
@@ -93,7 +98,7 @@ impl Output<'_> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum ClipboardAction {
-    BeforePaste,
+    BeforePaste(deferred::Origin),
     AfterCopy,
 }
 
@@ -108,6 +113,7 @@ pub struct RemoteInput {
     captured: bool,
     shortcuts: clipboard_keys::Capture,
     paste_pending_release: bool,
+    deferred: Option<deferred::Pending>,
     studio: Option<Box<studio::Studio>>,
 }
 
@@ -143,6 +149,7 @@ impl RemoteInput {
     }
 
     fn release_with(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
+        self.forget_deferred();
         for symbol in std::mem::take(&mut self.pressed).into_values() {
             send(Output::Key(symbol, false));
         }
@@ -209,21 +216,19 @@ impl RemoteInput {
             return;
         }
         let send = &mut |event: Output<'_>| event.send(control);
-        if self.studio.is_some() {
-            if !self.captured || !options.sync_clipboard || !ctx.input(|i| i.focused) {
-                clipboard.cancel_image_paste();
-            } else if clipboard.image_paste_ready(control) {
-                self.complete_image_paste(send);
+        if self.studio.is_some()
+            && (!self.captured
+                || !options.sync_clipboard
+                || !ctx.input(|i| i.focused)
+                || !control.accepts_input())
+        {
+            clipboard.cancel_image_paste();
+            if self.deferred.is_some() {
+                self.release(control);
+                return;
             }
         }
         let shortcuts = self.shortcuts.drain();
-        let sync = &mut |action| match action {
-            ClipboardAction::BeforePaste => clipboard.paste(control),
-            ClipboardAction::AfterCopy => {
-                clipboard.copied_on_mac(ctx, control);
-                true
-            }
-        };
         let clipboard_frame = ctx.input(|input| {
             if !input.focused {
                 self.release_with(send);
@@ -238,28 +243,29 @@ impl RemoteInput {
             }
             let state = (input.modifiers, input.pointer.hover_pos());
             let events = &input.raw.events;
-            if options.sync_clipboard
-                && events.iter().any(|event| {
-                    matches!(
-                        event,
-                        Event::Copy
-                            | Event::Cut
-                            | Event::Paste(_)
-                            | Event::Key {
-                                key: Key::C | Key::V | Key::X,
-                                pressed: true,
-                                ..
-                            }
-                    ) || self.studio.is_some()
-                        && matches!(
+            if self.deferred.is_some()
+                || options.sync_clipboard
+                    && events.iter().any(|event| {
+                        matches!(
                             event,
-                            Event::Key {
-                                key: Key::V,
-                                pressed: false,
-                                ..
-                            }
-                        )
-                })
+                            Event::Copy
+                                | Event::Cut
+                                | Event::Paste(_)
+                                | Event::Key {
+                                    key: Key::C | Key::V | Key::X,
+                                    pressed: true,
+                                    ..
+                                }
+                        ) || self.studio.is_some()
+                            && matches!(
+                                event,
+                                Event::Key {
+                                    key: Key::V,
+                                    pressed: false,
+                                    ..
+                                }
+                            )
+                    })
             {
                 // The application clipboard owns both sync directions. The
                 // text carried by egui's Paste is never typed or retained.
@@ -272,30 +278,62 @@ impl RemoteInput {
                     .collect();
                 return Some((owned, state));
             }
-            self.process_events((events, state), shortcuts, screen, options, send, sync);
+            // Every clipboard edge is handled outside this context lock.
+            self.process_events(
+                (events, state),
+                shortcuts,
+                screen,
+                options,
+                send,
+                &mut |_| false,
+            );
             None
         });
         if let Some((events, state)) = clipboard_frame {
-            self.process_events((&events, state), shortcuts, screen, options, send, sync);
+            let blur = events
+                .iter()
+                .any(|event| matches!(event, Event::WindowFocused(false)));
+            if blur && self.deferred.is_some() {
+                clipboard.cancel_image_paste();
+                self.release(control);
+                return;
+            }
+            let composing = events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Ime(egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_))
+                )
+            });
+            let mut route = deferred::Route {
+                ctx,
+                control,
+                clipboard,
+                pending: self.deferred.take(),
+                lost: false,
+            };
+            route.poll(composing);
+            if !route.lost {
+                let callbacks = std::cell::RefCell::new(route);
+                self.process_events(
+                    (&events, state),
+                    shortcuts,
+                    screen,
+                    options,
+                    &mut |event| callbacks.borrow_mut().output(event),
+                    &mut |action| callbacks.borrow_mut().sync(action),
+                );
+                route = callbacks.into_inner();
+            }
+            if route.pending.is_some() && !route.lost && self.captured && composing {
+                route.poll(true);
+            }
+            self.deferred = route.pending;
+            if route.lost || self.deferred.is_some() && (!self.captured || blur) {
+                clipboard.cancel_image_paste();
+                self.release(control);
+            }
         }
         self.finish_studio(ctx, screen);
-    }
-
-    // The clipboard worker has queued the image before this callback.
-    // Reuse a still-held Command or synthesize a plain chord. Never type
-    // into another gesture that started while the clipboard was busy.
-    fn complete_image_paste(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
-        if !self.pressed.is_empty()
-            || self.buttons != 0
-            || self.studio.as_ref().is_none_or(|s| s.keys.composing)
-        {
-            return;
-        }
-        if self.mods.command_only() {
-            studio::send_chord(&[u32::from(b'v')], send);
-        } else if self.mods == MacModifiers::default() {
-            studio::send_chord(&[COMMAND, u32::from(b'v')], send);
-        }
     }
 
     // An ordinary keydown owns its key until release. egui has already
@@ -308,8 +346,21 @@ impl RemoteInput {
         identity: Option<Key>,
         symbol: u32,
     ) {
-        let command = sync_clipboard && self.mods.command_only();
-        if command && symbol == u32::from(b'v') && !sync(ClipboardAction::BeforePaste) {
+        let held = identity.and_then(|key| self.pressed.get(&key).copied().map(|old| (key, old)));
+        // Studio syncs a plain Command chord only. A second held letter or
+        // native special key is part of the remote shortcut, not a copy.
+        let command = sync_clipboard
+            && self.mods.command_only()
+            && self.studio.as_ref().is_none_or(|s| {
+                s.keys.is_empty() && self.pressed.len() == usize::from(held.is_some())
+            });
+        if command
+            && symbol == u32::from(b'v')
+            && !sync(ClipboardAction::BeforePaste(deferred::Origin {
+                modifiers: self.mods,
+                held,
+            }))
+        {
             return;
         }
         if let Some(identity) = identity
@@ -322,7 +373,11 @@ impl RemoteInput {
         if identity.is_none() {
             send(Output::Key(symbol, false));
         }
-        if sent && command && (symbol == u32::from(b'c') || symbol == u32::from(b'x')) {
+        if sent
+            && command
+            && (held.is_none() || self.studio.is_none())
+            && (symbol == u32::from(b'c') || symbol == u32::from(b'x'))
+        {
             sync(ClipboardAction::AfterCopy);
         }
     }
@@ -1211,7 +1266,7 @@ mod keyboard_tests {
             },
             &mut |event| {
                 output.borrow_mut().push(match event {
-                    ClipboardAction::BeforePaste => Paste,
+                    ClipboardAction::BeforePaste(_) => Paste,
                     ClipboardAction::AfterCopy => Copied,
                 });
                 clipboard.unwrap()

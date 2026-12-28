@@ -70,6 +70,8 @@ pub(super) enum Done {
     Prepared(PreparedClipboardImage, [u8; 32]),
     Published(u32, [u8; 32]),
     Ignored([u8; 32]),
+    // The owner was revoked before we could publish or report failure.
+    Superseded,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Failure {
@@ -237,19 +239,21 @@ impl Worker {
     }
 
     pub fn poll(&self) -> Option<Result<Done>> {
-        match self.result.try_recv() {
-            Ok(outcome) => {
-                let stale = matches!(self.kind, Kind::LocalImage(_) | Kind::Publish(_))
-                    && self.revision.load(Ordering::Acquire) != self.version;
-                Some(if stale && !matches!(outcome, Ok(Done::Published(..))) {
-                    Err(Failure::Cancelled)
-                } else {
-                    outcome
-                })
+        let outcome = match self.result.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(Failure::Invalid("操作失败。")),
+        };
+        // The user can cancel and retry without changing the OS sequence.
+        // A stale read must *not* clear or exhaust the new paste's retry.
+        let stale = self.revision.load(Ordering::Acquire) != self.version;
+        Some(match self.kind {
+            Kind::LocalImage(_) if stale => Ok(Done::Superseded),
+            Kind::Publish(_) if stale && !matches!(outcome, Ok(Done::Published(..))) => {
+                Err(Failure::Cancelled)
             }
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(Failure::Invalid("操作失败。"))),
-        }
+            _ => outcome,
+        })
     }
 }
 
@@ -258,4 +262,33 @@ fn prepare(data: Vec<u8>) -> Result<Done> {
     let payload =
         PreparedClipboardImage::prepare(&bytes).map_err(|e| Failure::Fault(e.to_string()))?;
     Ok(Done::Prepared(payload, Sha256::digest(&*bytes).into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_image_worker_cannot_fail_same_sequence_retry() {
+        for disconnected in [false, true] {
+            let images = ImageSync::default();
+            assert!(!images.paste(11));
+            let (tx, result) = mpsc::sync_channel(1);
+            let work = Worker {
+                kind: Kind::LocalImage(11),
+                result,
+                live: Arc::new(AtomicBool::new(true)),
+                revision: images.0.borrow().revision.clone(),
+                version: images.0.borrow().generation(),
+            };
+            images.cancel_paste();
+            assert!(!images.paste(11));
+            if !disconnected {
+                tx.send(Err(Failure::Busy)).unwrap();
+            }
+            drop(tx);
+            assert!(matches!(work.poll(), Some(Ok(Done::Superseded))));
+            assert_eq!(images.pending_paste(), Some(11));
+        }
+    }
 }
