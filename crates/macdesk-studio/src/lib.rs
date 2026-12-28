@@ -1,5 +1,6 @@
 #[cfg(feature = "legacy")]
 mod avc;
+pub mod avc_native;
 #[cfg(feature = "legacy")]
 mod bridge;
 #[cfg(feature = "legacy")]

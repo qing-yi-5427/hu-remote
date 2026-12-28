@@ -27,6 +27,9 @@ use windows_core::{Interface, s};
 
 use super::*;
 
+#[path = "avc_native/presenter.rs"]
+pub(crate) mod avc;
+
 #[path = "hevc_gpu_color.rs"]
 mod display_color;
 
@@ -730,6 +733,11 @@ impl Atlas {
         layers: usize,
         kind: NativeFormat,
     ) -> Report<Self> {
+        let width = if kind == NativeFormat::Avc420 {
+            width.next_multiple_of(2)
+        } else {
+            width
+        };
         if layers < 2 || layers > atlas_limit(width, rows) {
             return Err("native video surface pool too small");
         }
@@ -1500,7 +1508,7 @@ impl Presenter {
             self.wide_white.unwrap_or(1.0).to_bits(),
         ]);
         if self.kind == NativeFormat::Avc420 {
-            constants[7] = self.width.into();
+            constants[7] = u32::from(self.width).next_multiple_of(2);
         }
         for (index, frame) in active.iter().enumerate() {
             if let Some(frame) = frame {
