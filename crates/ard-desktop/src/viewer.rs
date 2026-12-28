@@ -329,9 +329,13 @@ impl Viewer {
         self.clipboard.update_focus(ctx, &self.control, false);
     }
 
-    pub fn type_verified_password(&mut self, value: &str) {
+    pub fn type_verified_password(
+        &mut self,
+        value: &str,
+        permit: &ard_core::ExchangePermit,
+    ) -> bool {
         self.prepare_dialog();
-        let _ = self.control.type_text(value);
+        self.control.type_text_with_permit(value, permit).is_ok()
     }
 
     pub fn ui(&mut self, ctx: &egui::Context, mode: Mode, modal_open: bool) -> Option<Action> {

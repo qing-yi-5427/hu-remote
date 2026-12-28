@@ -402,7 +402,11 @@ impl Studio {
             }
             Some(Action::Fullscreen) => self.fullscreen(ctx),
             Some(Action::Mini) => self.mini(ctx),
-            Some(Action::Unlock) => self.controls.password(),
+            Some(Action::Unlock) => {
+                if let Some(viewer) = self.viewer.as_ref().filter(|v| v.can_type()) {
+                    self.controls.password(&viewer.control);
+                }
+            }
             _ => (),
         }
     }

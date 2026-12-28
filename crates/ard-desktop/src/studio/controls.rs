@@ -1,6 +1,7 @@
 //! Session-specific input preferences, verification and background timeout.
 use super::{Login, Studio, Viewer, theme};
 use crate::{i18n::t, input::StudioControls};
+use ard_core::{ExchangePermit, SessionControl};
 use eframe::egui::{self, Context, Ui};
 use std::{
     path::PathBuf,
@@ -11,12 +12,58 @@ use std::{
 #[derive(Default)]
 pub(super) struct Controls {
     draft: Option<Draft>,
-    confirm: bool,
-    verify: Option<Receiver<Result<(), String>>>,
+    confirm: Option<PasswordTarget>,
+    verify: Option<Verification>,
     hidden: Option<Instant>,
     lock_requested: bool,
     can_type_password: bool,
     may_control: bool,
+}
+
+// Bind the prompt before it opens. A successful Windows Hello response
+// must never be reused for a replacement connection or picture.
+struct PasswordTarget {
+    permit: ExchangePermit,
+    display: Option<u32>,
+    size: (u16, u16),
+    generation: Option<u64>,
+}
+
+impl PasswordTarget {
+    fn capture(c: &SessionControl) -> Option<Self> {
+        let target = Self {
+            permit: c.exchange_permit()?,
+            display: c.reported_display(),
+            size: c.display_size(),
+            generation: c.video_config().map(|s| s.generation),
+        };
+        target.matches(c).then_some(target)
+    }
+
+    fn matches(&self, c: &SessionControl) -> bool {
+        self.display == c.reported_display()
+            && self.size == c.display_size()
+            && self.generation == c.video_config().map(|s| s.generation)
+            && c.accepts_input()
+            && self.permit.valid_for(c)
+    }
+}
+
+struct Verification {
+    target: PasswordTarget,
+    result: Receiver<Result<(), String>>,
+}
+
+impl Verification {
+    fn poll(&self, c: &SessionControl) -> Option<Result<ExchangePermit, String>> {
+        Some(match self.result.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(t("验证已取消。").into()),
+            Ok(Err(message)) => Err(message),
+            Ok(Ok(())) if self.target.matches(c) => Ok(self.target.permit.clone()),
+            Ok(Ok(())) => Err(t("会话已改变，未输入密码。").into()),
+        })
+    }
 }
 
 struct Draft {
@@ -59,7 +106,7 @@ impl Controls {
     }
 
     pub fn blocking(&self) -> bool {
-        self.draft.is_some() || self.confirm || self.verify.is_some()
+        self.draft.is_some() || self.confirm.is_some() || self.verify.is_some()
     }
 
     pub fn expired(&mut self, ctx: &Context, minimized: bool, viewer: &Viewer) -> bool {
@@ -77,9 +124,13 @@ impl Controls {
         now >= deadline
     }
 
-    pub fn password(&mut self) {
-        if self.can_type_password && !self.blocking() {
-            self.confirm = true;
+    fn can_confirm(&self) -> bool {
+        self.can_type_password && !self.blocking()
+    }
+
+    pub fn password(&mut self, c: &SessionControl) {
+        if self.can_confirm() {
+            self.confirm = PasswordTarget::capture(c);
         }
     }
 
@@ -280,38 +331,69 @@ impl Studio {
         {
             tools.draft = None;
         }
-        if tools.confirm {
+        if let Some(target) = tools.confirm.take() {
             let (send, close) = crate::viewer::confirm_password(ctx);
-            if send && v.can_type() && v.control.accepts_input() && tools.can_type_password {
+            if !target.matches(&v.control) || !v.can_type() || !tools.can_type_password {
+                v.show_notice(ctx, t("会话已改变，未输入密码。"));
+            } else if send {
                 let hwnd = self.hwnd;
-                tools.verify = Some(crate::background(ctx, move || {
-                    ard_links::verify_user(hwnd, t("验证身份以在 Mac 中输入密码"))
-                }));
+                tools.verify = Some(Verification {
+                    target,
+                    result: crate::background(ctx, move || {
+                        ard_links::verify_user(hwnd, t("验证身份以在 Mac 中输入密码"))
+                    }),
+                });
+            } else if !close {
+                tools.confirm = Some(target);
             }
-            tools.confirm &= !close && !send;
         }
-        if let Some(verification) = tools.verify.as_ref() {
-            let result = match verification.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => Err(t("验证已取消。").into()),
-            };
+        if let Some(result) = tools.verify.as_ref().and_then(|vfy| vfy.poll(&v.control)) {
             tools.verify = None;
             match result {
-                Ok(())
-                    if tools.can_type_password
-                        && self.config.login == Login::Account
-                        && v.can_type()
-                        && v.control.accepts_input()
-                        && !self.resizing
-                        && !self.minimized =>
-                {
-                    v.type_verified_password(&self.config.password)
+                Ok(permit) => {
+                    if !tools.can_type_password
+                        || self.config.login != Login::Account
+                        || !v.can_type()
+                        || !v.control.accepts_input()
+                        || self.resizing
+                        || self.minimized
+                        || !v.type_verified_password(&self.config.password, &permit)
+                    {
+                        v.show_notice(ctx, t("会话已改变，未输入密码。"));
+                    }
                 }
                 Err(message) => v.show_notice(ctx, message),
-                Ok(()) => v.show_notice(ctx, t("会话已改变，未输入密码。")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn delayed_verification_fixture(
+    c: &SessionControl,
+) -> impl FnOnce(&SessionControl) + use<> {
+    let mut controls = Controls::default();
+    for login in [Login::Control, Login::Observe] {
+        controls.start(login, false, true);
+        controls.password(c);
+        assert!(controls.confirm.is_none());
+    }
+    controls.start(Login::Account, false, true);
+    controls.password(c);
+    let mut target = controls.confirm.take().unwrap();
+    assert!(target.matches(c));
+    let actual = target.display;
+    target.display = if actual.is_some() { None } else { Some(7) };
+    assert!(!target.matches(c));
+    target.display = actual;
+    let (tx, result) = std::sync::mpsc::channel();
+    let verification = Verification { target, result };
+    assert!(verification.poll(c).is_none());
+    move |c| {
+        assert!(c.accepts_input() && c.exchange_permit().is_some());
+        tx.send(Ok(())).unwrap();
+        assert!(matches!(verification.poll(c), Some(Err(_))));
+        assert!(verification.poll(c).is_none());
     }
 }
 
@@ -361,8 +443,7 @@ mod tests {
         for login in [Login::Account, Login::Control, Login::Observe] {
             for view in [true, false] {
                 controls.start(login, view, true);
-                controls.password();
-                assert_eq!(controls.confirm, login == Login::Account && !view);
+                assert_eq!(controls.can_confirm(), login == Login::Account && !view);
             }
         }
     }

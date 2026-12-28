@@ -682,6 +682,7 @@ fn encrypted_loopback() {
             .images
             .begin_manual(Read::Image, 11, Instant::now())
     );
+    let complete_hello = crate::studio::controls::delayed_verification_fixture(c);
     assert!(c.set_view_only(true).is_ok());
     assert!(
         c.clipboard_image_prepared(PreparedClipboardImage::prepare(png).unwrap())
@@ -692,6 +693,7 @@ fn encrypted_loopback() {
             .is_err()
     );
     c.set_view_only(false).unwrap();
+    complete_hello(c);
     // A final event from the old grant can arrive before the next setup.
     exchange.open(Page::Upload, &profile);
     exchange.progress = Some(Progress::new(true, "old.bin".into(), 0));
