@@ -48,6 +48,7 @@ pub(super) struct Journal {
     through: u64,
     saved: u64,
     history: VecDeque<(u64, Row)>,
+    clocks: super::trend::Clocks,
 }
 
 impl Journal {
@@ -128,6 +129,7 @@ impl Journal {
 
     pub(super) fn observe(&mut self, r: Row, out: &mut impl Write) -> Result<()> {
         let reason = self.measure(&r);
+        self.clocks.observe(&r);
         if reason != 0 {
             self.triggers += 1;
             if self.sequence > self.through {
@@ -160,12 +162,21 @@ impl Journal {
     pub(super) fn finish(&self, path: &Path, complete: bool) -> Result<()> {
         let mut file = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
         let wait = self.wait;
+        let clocks = self.clocks.summary(
+            complete
+                && self.starts == 1
+                && self.lost == 0
+                && self.interrupted == 0
+                && self.underflows == 0
+                && self.zero_padding == 0,
+        );
         let data = serde_json::json!({
             "schema": 1,
             "complete": complete,
             "rows": self.sequence,
             "prefix_rows": self.sequence.min(super::CAPACITY as u64),
             "duration_us": self.last_us,
+            "clocks": clocks,
             "authorized_audio": self.audio,
             "lost": self.lost,
             "arrival_reversals": self.reordered,

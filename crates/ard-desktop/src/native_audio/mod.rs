@@ -441,7 +441,7 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
             playback.pcm.shown(stamp, at);
             #[cfg(feature = "qa")]
             if let Some(t) = &mut trace {
-                t.shown(stamp, at, &playback.stats);
+                t.shown(stamp, at, &playback);
             }
         }
         for frame in batch.drain(..) {

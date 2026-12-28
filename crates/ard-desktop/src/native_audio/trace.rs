@@ -4,6 +4,8 @@
 
 #[path = "continuity.rs"]
 mod continuity;
+#[path = "trend.rs"]
+mod trend;
 
 use super::{AudioDiagnostics, AudioFrame, Playback, deferral::WaitStats, device::Wake};
 use ard_core::hp_media::{ControlTiming, MediaStamp};
@@ -150,11 +152,15 @@ impl Trace {
         self.push(r);
     }
 
-    pub fn shown(&mut self, stamp: MediaStamp, at: Instant, stats: &AudioDiagnostics) {
+    pub fn shown(&mut self, stamp: MediaStamp, at: Instant, playback: &Playback) {
         if self.tx.is_none() {
             return;
         }
-        let mut r = self.row('V', at, stamp.media_at, stats);
+        // The cached diagnostics belong to the preceding worker turn.
+        // Snapshot only after associating this actual video observation.
+        let mut stats = playback.stats;
+        playback.pcm.stats(at, &mut stats);
+        let mut r = self.row('V', at, stamp.media_at, &stats);
         r.correlated = stamp.sender_ntp.is_some();
         self.push(r);
     }
