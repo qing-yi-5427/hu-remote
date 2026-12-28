@@ -40,14 +40,44 @@ impl AccessFlag {
     }
 }
 
+/// Stored only inside the originating session. Callers crossing session
+/// boundaries use ExchangePermit, which also checks the owner's identity.
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct WriteGrant {
+    view: u64,
+    display: Option<u64>,
+}
+
+impl WriteGrant {
+    pub(crate) fn capture(shared: &Shared) -> Self {
+        let access = &shared.advanced;
+        Self {
+            view: access.view_only.revision(),
+            display: access.route.as_ref().map(|r| r.exchange_revision()),
+        }
+    }
+
+    pub(crate) fn valid(self, shared: &Shared) -> bool {
+        !shared.closed.load(Ordering::Acquire)
+            && shared.advanced.writable().is_ok()
+            && self.view == shared.advanced.view_only.revision()
+            && self.display
+                == shared
+                    .advanced
+                    .route
+                    .as_ref()
+                    .map(|r| r.exchange_revision())
+    }
+}
+
 /// A revocable snapshot of one authenticated, writable ARD session.
 /// It does not extend the lifetime of that session. Recheck before publishing
 /// a result, in addition to the platform's focus, file and clipboard checks.
 #[derive(Clone)]
 pub struct ExchangePermit {
     owner: Weak<Shared>,
-    view: u64,
-    display: Option<u64>,
+    pub(super) grant: WriteGrant,
 }
 
 impl ExchangePermit {
@@ -58,15 +88,7 @@ impl ExchangePermit {
 
     pub fn valid(&self) -> bool {
         self.owner.upgrade().is_some_and(|shared| {
-            !shared.closed.load(Ordering::Acquire)
-                && shared.require_exchange().is_ok()
-                && self.view == shared.advanced.view_only.revision()
-                && self.display
-                    == shared
-                        .advanced
-                        .route
-                        .as_ref()
-                        .map(|r| r.exchange_revision())
+            shared.native && shared.advanced.enabled && self.grant.valid(&shared)
         })
     }
 }
@@ -76,11 +98,9 @@ impl SessionControl {
     /// A read-only transition or loss of display ownership, even a brief one,
     /// invalidates a permit permanently.
     pub fn exchange_permit(&self) -> Option<ExchangePermit> {
-        let access = &self.shared.advanced;
         let permit = ExchangePermit {
             owner: std::sync::Arc::downgrade(&self.shared),
-            view: access.view_only.revision(),
-            display: access.route.as_ref().map(|r| r.exchange_revision()),
+            grant: WriteGrant::capture(&self.shared),
         };
         permit.valid().then_some(permit)
     }

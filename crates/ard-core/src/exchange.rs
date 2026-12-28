@@ -27,6 +27,7 @@
 use crate::{
     Error, StudioEvent,
     frame::Inflate,
+    session::WriteGrant,
     wire::{MAX_TEXT, ReadWire, invalid},
 };
 use flate2::{Compression, write::ZlibEncoder};
@@ -40,20 +41,20 @@ use zeroize::Zeroizing;
 pub(crate) struct Reads(std::collections::VecDeque<ReadKind>);
 
 enum ReadKind {
-    Automatic,
-    Image(Instant),
+    Automatic(WriteGrant),
+    Image(Instant, WriteGrant),
     Expired,
 }
 
 impl Reads {
-    pub fn push(&mut self, image: bool) -> Result<(), Error> {
+    pub fn push(&mut self, image: bool, grant: WriteGrant) -> Result<(), Error> {
         if self.0.len() >= 64 {
             return Err(Error::QueueFull);
         }
         self.0.push_back(if image {
-            ReadKind::Image(Instant::now() + Duration::from_secs(10))
+            ReadKind::Image(Instant::now() + Duration::from_secs(10), grant)
         } else {
-            ReadKind::Automatic
+            ReadKind::Automatic(grant)
         });
         Ok(())
     }
@@ -61,15 +62,15 @@ impl Reads {
     /// body could belong to any later live pasteboard read.
     pub fn has_live(&self, now: Instant) -> bool {
         self.0.iter().any(|slot| match slot {
-            ReadKind::Automatic => true,
-            ReadKind::Image(deadline) => now < *deadline,
+            ReadKind::Automatic(_) => true,
+            ReadKind::Image(deadline, _) => now < *deadline,
             ReadKind::Expired => false,
         })
     }
 
     pub fn next_expiry(&self, now: Instant) -> Option<Duration> {
         self.0.iter().find_map(|item| match item {
-            ReadKind::Image(end) => Some(end.saturating_duration_since(now)),
+            ReadKind::Image(end, _) => Some(end.saturating_duration_since(now)),
             _ => None,
         })
     }
@@ -91,11 +92,17 @@ impl Reads {
     pub fn expire(&mut self) -> usize {
         // UI replies are FIFO too. An earlier unanswered text request
         // cannot consume the notification for a later timed-out image.
-        let first = self
-            .0
-            .iter()
-            .position(|item| matches!(item,ReadKind::Image(deadline) if *deadline<=Instant::now()));
+        let first = self.0.iter().position(
+            |item| matches!(item,ReadKind::Image(deadline, _) if *deadline<=Instant::now()),
+        );
         first.map_or(0, |i| self.retire(i + 1))
+    }
+
+    pub fn grant(&self) -> Option<WriteGrant> {
+        match self.0.front()? {
+            ReadKind::Image(_, grant) | ReadKind::Automatic(grant) => Some(*grant),
+            ReadKind::Expired => None,
+        }
     }
 
     /// Inspect without consuming while the reader drains the authenticated
@@ -103,7 +110,7 @@ impl Reads {
     pub fn front(&self) -> (bool, Option<bool>) {
         let image = match self.0.front() {
             Some(ReadKind::Expired) => None,
-            Some(ReadKind::Image(_)) => Some(true),
+            Some(ReadKind::Image(..)) => Some(true),
             _ => Some(false),
         };
         (!self.0.is_empty(), image)
@@ -388,6 +395,7 @@ enum Sent {
 
 pub(crate) struct Job {
     pub id: u32,
+    grant: Option<WriteGrant>,
     sent: Sent,
     name: String,
     first: Option<Vec<u8>>,
@@ -408,6 +416,14 @@ fn id() -> Result<u32, Error> {
 }
 
 impl Job {
+    pub fn bind(&mut self, grant: WriteGrant) {
+        self.grant = Some(grant);
+    }
+
+    pub fn authorized(&self, shared: &crate::session::Shared) -> bool {
+        self.grant.is_some_and(|g| g.valid(shared))
+    }
+
     pub fn upload(
         name: String,
         folder: String,
@@ -461,6 +477,7 @@ impl Job {
         let id = id()?;
         Ok(Self {
             id,
+            grant: None,
             sent: Sent::Nothing,
             first: Some(upload_header(
                 id,
@@ -495,6 +512,7 @@ impl Job {
         let id = id()?;
         Ok(Self {
             id,
+            grant: None,
             sent: Sent::Nothing,
             name,
             first: Some(begin(id, &path, false)),
@@ -1018,11 +1036,13 @@ mod tests {
     #[test]
     fn missing_image_reply_leaves_the_live_request_waiting_for_a_distinct_response() {
         let mut reads = Reads::default();
-        reads.0.push_back(ReadKind::Image(Instant::now()));
+        reads
+            .0
+            .push_back(ReadKind::Image(Instant::now(), WriteGrant::default()));
         assert!(!reads.has_live(Instant::now()));
         assert_eq!(reads.expire(), 1);
         assert!(!reads.has_live(Instant::now()));
-        reads.push(false).unwrap();
+        reads.push(false, WriteGrant::default()).unwrap();
         assert!(reads.has_live(Instant::now()));
         // The peer skipped the image reply. Reject the ambiguous reply,
         // preserving the live text slot and its original position.
@@ -1052,16 +1072,20 @@ mod tests {
         assert!(find_image(&data).is_err());
         assert!(image_message(b"not an image").is_err());
         let mut reads = Reads::default();
-        reads.0.push_back(ReadKind::Image(Instant::now()));
-        reads.push(false).unwrap();
-        reads.push(true).unwrap();
+        reads
+            .0
+            .push_back(ReadKind::Image(Instant::now(), WriteGrant::default()));
+        reads.push(false, WriteGrant::default()).unwrap();
+        reads.push(true, WriteGrant::default()).unwrap();
         assert_eq!(reads.expire(), 1);
         assert_eq!(reads.reply(), None);
         assert_eq!(reads.reply(), Some(false));
         assert_eq!(reads.reply(), Some(true));
-        reads.push(false).unwrap();
-        reads.0.push_back(ReadKind::Image(Instant::now()));
-        reads.push(false).unwrap();
+        reads.push(false, WriteGrant::default()).unwrap();
+        reads
+            .0
+            .push_back(ReadKind::Image(Instant::now(), WriteGrant::default()));
+        reads.push(false, WriteGrant::default()).unwrap();
         assert_eq!(reads.front(), (true, Some(false)));
         assert_eq!(reads.expire(), 2);
         assert_eq!(reads.expire(), 0);

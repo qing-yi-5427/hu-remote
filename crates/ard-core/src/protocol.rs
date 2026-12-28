@@ -12,7 +12,7 @@ use crate::display::{DisplayInfo, select_message};
 use crate::exchange::{PASTEBOARD_TEXT, text_message};
 use crate::frame::{Codecs, Inflate, Pixels};
 use crate::gestures;
-use crate::session::Shared;
+use crate::session::{Shared, WriteGrant};
 use crate::video::Signal;
 use crate::wire::{Inbound, MAX_TEXT, Outbound, ReadWire, Tunnel, invalid};
 use crate::{Cursor, Error, Event, FrameQuality, Rect};
@@ -32,6 +32,67 @@ type TunnelMaterial = (Zeroizing<[u8; 16]>, Zeroizing<[u8; 16]>);
 
 fn send(writer: &Mutex<Outbound<impl Write>>, data: &[u8]) -> io::Result<()> {
     writer.lock().unwrap().send(data)
+}
+
+/// Encoding and waiting for a busy writer can both outlive the grant.
+fn send_authorized(
+    writer: &Mutex<Outbound<impl Write>>,
+    shared: &Shared,
+    grant: WriteGrant,
+    data: &[u8],
+) -> io::Result<()> {
+    let mut out = writer.lock().unwrap();
+    if grant.valid(shared) {
+        out.send(data)?;
+    }
+    Ok(())
+}
+
+fn request_clipboard(
+    writer: &Mutex<Outbound<impl Write>>,
+    shared: &Shared,
+    grant: WriteGrant,
+    image: bool,
+    explicit: bool,
+) -> Result<(), Error> {
+    let mut out = writer.lock().unwrap();
+    if !grant.valid(shared) {
+        drop(out);
+        // The explicit caller has already armed a slot. Retire all earlier
+        // reads before reporting this unsent request, preserving FIFO order.
+        if shared.advanced.enabled && explicit {
+            shared.retire_reads(|reads| reads.cancel() + 1);
+        }
+        return Ok(());
+    }
+    if shared.advanced.enabled {
+        shared.advanced.reads.lock().unwrap().push(image, grant)?;
+    }
+    out.send(&clipboard_request(
+        shared.clipboard_id.load(Ordering::Acquire),
+    ))?;
+    Ok(())
+}
+
+const CANCELLED: &str = "传输已取消。";
+
+fn cancel_transfer(
+    writer: &Mutex<Outbound<impl Write>>,
+    shared: &Shared,
+    id: u32,
+    reason: &'static str,
+) -> io::Result<()> {
+    let mut active = shared.advanced.transfer.lock().unwrap();
+    if let Some(job) = active.as_ref().filter(|j| j.id == id) {
+        let message = job.remote_cancel();
+        *active = None;
+        drop(active);
+        if let Some(message) = message {
+            send(writer, &message)?;
+        }
+        shared.send_event(Event::Studio(StudioEvent::TransferError(reason.to_owned())));
+    }
+    Ok(())
 }
 
 fn full_request(width: u16, height: u16, incremental: bool) -> [u8; 10] {
@@ -213,16 +274,18 @@ pub(crate) enum Input {
         delta_y: i16,
         geometry: u32,
     },
-    TypeText(Zeroizing<String>),
-    Clipboard(Zeroizing<String>),
+    TypeText(Zeroizing<String>, WriteGrant),
+    Clipboard(Zeroizing<String>, WriteGrant),
     ClipboardSync {
         enabled: bool,
         caller_requests: bool,
     },
-    RequestClipboard,
-    RequestImage,
+    RequestClipboard {
+        image: bool,
+        grant: WriteGrant,
+    },
     TimeoutImage,
-    ClipboardImage(Zeroizing<Vec<u8>>),
+    ClipboardImage(Zeroizing<Vec<u8>>, WriteGrant),
     FileChunk(u32, Vec<u8>, Option<Box<StudioEvent>>),
     FinishDownload(crate::DownloadToken),
     CancelTransfer(u32),
@@ -292,8 +355,7 @@ impl Input {
                         | Self::CancelTransfer(_)
                         | Self::TimeoutTransfer(..)
                         | Self::TimeoutImage
-                        | Self::RequestClipboard
-                        | Self::RequestImage
+                        | Self::RequestClipboard { .. }
                 )
             {
                 return Ok(());
@@ -429,7 +491,7 @@ impl Input {
                 }
                 send(writer, &key_event(keysym, pressed))?;
             }
-            Self::TypeText(text) => {
+            Self::TypeText(text, grant) => {
                 let mut data = Zeroizing::new(Vec::with_capacity(text.len() * 16));
                 let mut chars = text.chars().peekable();
                 while let Some(ch) = chars.next() {
@@ -446,7 +508,7 @@ impl Input {
                     data.extend_from_slice(&key_event(symbol, true));
                     data.extend_from_slice(&key_event(symbol, false));
                 }
-                send(writer, &data)?;
+                send_authorized(writer, shared, grant, &data)?;
             }
             Self::Scroll {
                 x,
@@ -470,54 +532,44 @@ impl Input {
                 }
             }
             Self::Scroll { .. } => (),
-            Self::Clipboard(text) => {
+            Self::Clipboard(text, grant) => {
                 if shared.native {
-                    send(
+                    send_authorized(
                         writer,
+                        shared,
+                        grant,
                         &text_message(shared.clipboard_id.load(Ordering::Acquire), &text)?,
                     )?;
                 } else {
                     let mut data = Zeroizing::new(vec![6, 0, 0, 0]);
                     data.extend_from_slice(&(text.chars().count() as u32).to_be_bytes());
                     data.extend(text.chars().map(|ch| ch as u8));
-                    send(writer, &data)?;
+                    send_authorized(writer, shared, grant, &data)?;
                 }
             }
-            Self::RequestClipboard | Self::RequestImage => {
-                if shared.advanced.enabled {
-                    if shared.advanced.writable().is_err() {
-                        // The caller already armed a slot. Previous reads are no longer
-                        // authorized. Retire them first, then this unsent request.
-                        shared.retire_reads(|reads| reads.cancel() + 1);
-                        return Ok(());
-                    }
-                    shared
-                        .advanced
-                        .reads
-                        .lock()
-                        .unwrap()
-                        .push(matches!(self, Self::RequestImage))?;
-                }
-                send(
-                    writer,
-                    &clipboard_request(shared.clipboard_id.load(Ordering::Acquire)),
-                )?;
+            Self::RequestClipboard { image, grant } => {
+                request_clipboard(writer, shared, grant, image, true)?;
             }
             Self::TimeoutImage => shared.retire_reads(crate::exchange::Reads::expire),
-            Self::ClipboardImage(mut data) => {
+            Self::ClipboardImage(mut data, grant) => {
                 data[4..8]
                     .copy_from_slice(&shared.clipboard_id.load(Ordering::Acquire).to_be_bytes());
-                send(writer, &data)?;
+                send_authorized(writer, shared, grant, &data)?;
             }
             Self::FileChunk(id, bytes, progress) => {
                 // The HP gate can close between dequeue and write. Silently
                 // dropping a queued slice would leave an incomplete transfer.
-                if shared.advanced.writable().is_err() {
-                    return Self::CancelTransfer(id).send(writer, shared, state);
-                }
                 let mut active = shared.advanced.transfer.lock().unwrap();
                 if let Some(job) = active.as_mut().filter(|job| job.id == id) {
-                    send(writer, &bytes)?;
+                    let mut out = writer.lock().unwrap();
+                    if !job.authorized(shared) {
+                        drop(out);
+                        drop(active);
+                        cancel_transfer(writer, shared, id, CANCELLED)?;
+                        return Ok(());
+                    }
+                    out.send(&bytes)?;
+                    drop(out);
                     job.did_send();
                     drop(active);
                     if let Some(progress) = progress {
@@ -526,24 +578,8 @@ impl Input {
                 }
             }
             Self::FinishDownload(token) => shared.publish_staging(token),
-            Self::CancelTransfer(id) | Self::TimeoutTransfer(id, _) => {
-                let mut active = shared.advanced.transfer.lock().unwrap();
-                if let Some(job) = active.as_ref()
-                    && job.id == id
-                {
-                    let message = job.remote_cancel();
-                    *active = None;
-                    drop(active);
-                    if let Some(message) = message {
-                        send(writer, &message)?;
-                    }
-                    let reason = match self {
-                        Self::TimeoutTransfer(_, reason) => reason,
-                        _ => "传输已取消。",
-                    };
-                    shared.send_event(Event::Studio(StudioEvent::TransferError(reason.to_owned())));
-                }
-            }
+            Self::CancelTransfer(id) => cancel_transfer(writer, shared, id, CANCELLED)?,
+            Self::TimeoutTransfer(id, reason) => cancel_transfer(writer, shared, id, reason)?,
             Self::ClipboardSync {
                 enabled,
                 caller_requests,
@@ -702,17 +738,39 @@ impl Protocol {
                 if !(8..=MAX_TEXT).contains(&len) {
                     return Err(invalid("Mac 文件传输消息超过允许的大小。").into());
                 }
-                let mut active = shared.advanced.transfer.lock().unwrap();
-                if active.is_none() {
-                    drop(active);
+                let snapshot = shared
+                    .advanced
+                    .transfer
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|job| (job.id, job.authorized(shared)));
+                let Some((id, authorized)) = snapshot else {
                     reader.skip(len)?;
                     return Ok(());
+                };
+                if !authorized {
+                    reader.skip(len)?;
+                    cancel_transfer(writer, shared, id, CANCELLED)?;
+                    return Ok(());
                 }
-                drop(active);
-                let data = reader.read_bytes(len, MAX_TEXT)?;
-                active = shared.advanced.transfer.lock().unwrap();
-                if let Some(job) = active.as_mut() {
-                    let (event, cancel) = match job.receive(&data) {
+                // Never hold the job mutex while waiting for the peer. Both
+                // the operation and its authority can change during that read.
+                let data = Zeroizing::new(reader.read_bytes(len, MAX_TEXT)?);
+                let mut active = shared.advanced.transfer.lock().unwrap();
+                if let Some(job) = active.as_mut().filter(|j| j.id == id) {
+                    if !job.authorized(shared) {
+                        drop(active);
+                        cancel_transfer(writer, shared, id, CANCELLED)?;
+                        return Ok(());
+                    }
+                    let result = job.receive(&data);
+                    if !job.authorized(shared) {
+                        drop(active);
+                        cancel_transfer(writer, shared, id, CANCELLED)?;
+                        return Ok(());
+                    }
+                    let (event, cancel) = match result {
                         Ok(None) => return Ok(()),
                         Ok(Some(progress @ StudioEvent::TransferProgress { .. })) => {
                             drop(active);
@@ -1018,6 +1076,7 @@ impl Protocol {
         writer: &Mutex<Outbound<impl Write>>,
         shared: &Shared,
     ) -> Result<(), Error> {
+        let grant = WriteGrant::capture(shared);
         reader.skip(1)?;
         let len = reader.u16()? as usize;
         let data = reader.read_bytes(len, u16::MAX as usize)?;
@@ -1027,14 +1086,14 @@ impl Protocol {
         let status = u16::from_be_bytes([data[2], data[3]]);
         match status {
             1 => return Err(Error::RemoteEnded),
-            2 if reader.tunnel.is_some() && shared.clipboard_sync.load(Ordering::Acquire) => {
+            2 if reader.tunnel.is_some()
+                && shared.clipboard_sync.load(Ordering::Acquire)
+                && grant.valid(shared) =>
+            {
                 if shared.clipboard_caller_requests.load(Ordering::Acquire) {
                     shared.send_event(Event::ClipboardChanged);
                 } else {
-                    send(
-                        writer,
-                        &clipboard_request(shared.clipboard_id.load(Ordering::Acquire)),
-                    )?;
+                    request_clipboard(writer, shared, grant, false, false)?;
                 }
             }
             4 if self.pixels.width > 0 && self.pixels.height > 0 => {
@@ -1067,6 +1126,7 @@ impl Protocol {
         reader: &mut Inbound<impl Read>,
         shared: &Shared,
     ) -> io::Result<()> {
+        let mut grant = WriteGrant::capture(shared);
         reader.skip(3)?;
         let id = reader.u32()?;
         let plain = reader.u32()? as usize;
@@ -1076,11 +1136,13 @@ impl Protocol {
         }
         let advanced = shared.advanced.enabled;
         let (tracked, image) = if advanced {
-            shared.advanced.reads.lock().unwrap().front()
+            let reads = shared.advanced.reads.lock().unwrap();
+            grant = reads.grant().unwrap_or(grant);
+            reads.front()
         } else {
             (false, Some(false))
         };
-        let Some(image) = image.filter(|_| !advanced || shared.advanced.writable().is_ok()) else {
+        let Some(image) = image.filter(|_| !advanced || grant.valid(shared)) else {
             reader.skip(size)?;
             shared.complete_read(tracked, None);
             return Ok(());
@@ -1121,7 +1183,7 @@ impl Protocol {
             }
         };
         if advanced {
-            shared.complete_read(tracked, Some((id, reply)));
+            shared.complete_read(tracked, Some((id, reply, grant)));
         } else {
             shared.clipboard_id.store(id, Ordering::Release);
             if matches!(reply, Event::Clipboard(_))

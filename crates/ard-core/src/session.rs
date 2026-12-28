@@ -1,6 +1,6 @@
 mod access;
-pub(crate) use access::AccessFlag;
 pub use access::ExchangePermit;
+pub(crate) use access::{AccessFlag, WriteGrant};
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read};
@@ -188,11 +188,24 @@ impl SessionControl {
     }
 
     pub fn type_text(&self, text: &str) -> Result<(), Error> {
+        self.enqueue_text(text, WriteGrant::capture(&self.shared))
+    }
+
+    /// For text authorized by an earlier confirmation, retain that exact
+    /// authority through the writer, including while another send is blocked.
+    pub fn type_text_with_permit(&self, text: &str, permit: &ExchangePermit) -> Result<(), Error> {
+        if !permit.valid_for(self) {
+            return Err(Error::Input("控制权限已改变，请重新确认。"));
+        }
+        self.enqueue_text(text, permit.grant)
+    }
+
+    fn enqueue_text(&self, text: &str, grant: WriteGrant) -> Result<(), Error> {
         if text.chars().take(4097).count() > 4096 {
             return Err(Error::Input("一次最多可键入 4096 个字符。"));
         }
         self.shared
-            .queue(Input::TypeText(Zeroizing::new(text.to_owned())))
+            .queue(Input::TypeText(Zeroizing::new(text.to_owned()), grant))
     }
 
     pub fn scroll(&self, x: u16, y: u16, delta_x: i16, delta_y: i16) -> Result<(), Error> {
@@ -216,6 +229,7 @@ impl SessionControl {
     }
 
     fn enqueue_clipboard(&self, text: &str, automatic: bool) -> Result<(), Error> {
+        let grant = WriteGrant::capture(&self.shared);
         if text.len() > MAX_TEXT {
             return Err(Error::Input("剪贴板文本超过 1 MiB。"));
         }
@@ -224,8 +238,10 @@ impl SessionControl {
                 "VNC 专用密码模式下，剪贴板仅支持 Latin-1 字符。",
             ));
         }
-        self.shared
-            .enqueue(Input::Clipboard(Zeroizing::new(text.to_owned())), automatic)
+        self.shared.enqueue(
+            Input::Clipboard(Zeroizing::new(text.to_owned()), grant),
+            automatic,
+        )
     }
 
     pub fn supports_magnify(&self) -> bool {
@@ -296,9 +312,11 @@ impl SessionControl {
     }
 
     pub fn clipboard_image(&self, data: Vec<u8>) -> Result<(), Error> {
+        let grant = WriteGrant::capture(&self.shared);
         self.shared.require_exchange()?;
         let data = Zeroizing::new(data);
-        self.clipboard_image_prepared(crate::PreparedClipboardImage::prepare(&data)?)
+        let image = crate::PreparedClipboardImage::prepare(&data)?;
+        self.shared.queue(Input::ClipboardImage(image.0, grant))
     }
 
     /// Defer this call until focus, clipboard generation and the intended
@@ -308,12 +326,18 @@ impl SessionControl {
         image: crate::PreparedClipboardImage,
     ) -> Result<(), Error> {
         self.shared.require_exchange()?;
-        self.shared.queue(Input::ClipboardImage(image.0))
+        self.shared.queue(Input::ClipboardImage(
+            image.0,
+            WriteGrant::capture(&self.shared),
+        ))
     }
 
     pub fn request_image(&self) -> Result<(), Error> {
         self.shared.require_exchange()?;
-        self.shared.queue(Input::RequestImage)
+        self.shared.queue(Input::RequestClipboard {
+            image: true,
+            grant: WriteGrant::capture(&self.shared),
+        })
     }
 
     pub fn upload_file(
@@ -325,6 +349,7 @@ impl SessionControl {
     ) -> Result<(), Error> {
         self.shared.require_exchange()?;
         self.shared.start_transfer(
+            WriteGrant::capture(&self.shared),
             30,
             crate::exchange::Job::upload(name, folder, data, modified_seconds)?,
         )
@@ -344,6 +369,7 @@ impl SessionControl {
     ) -> Result<(), Error> {
         self.shared.require_exchange()?;
         self.shared.start_transfer(
+            WriteGrant::capture(&self.shared),
             30,
             crate::exchange::Job::upload_reader(name, folder, size, modified_seconds, reader)?,
         )
@@ -351,8 +377,11 @@ impl SessionControl {
 
     pub fn download_file(&self, path: String) -> Result<(), Error> {
         self.shared.require_exchange()?;
-        self.shared
-            .start_transfer(14, crate::exchange::Job::download(path)?)
+        self.shared.start_transfer(
+            WriteGrant::capture(&self.shared),
+            14,
+            crate::exchange::Job::download(path)?,
+        )
     }
 
     /// Download a single regular file to a caller-owned, private staging
@@ -371,8 +400,9 @@ impl SessionControl {
         stage: W,
     ) -> Result<crate::DownloadReceipt<W>, Error> {
         self.shared.require_exchange()?;
+        let grant = WriteGrant::capture(&self.shared);
         let (request, receipt) = crate::exchange::Job::download_writer(path, stage)?;
-        self.shared.start_transfer(14, request)?;
+        self.shared.start_transfer(grant, 14, request)?;
         Ok(receipt)
     }
 
@@ -399,7 +429,10 @@ impl SessionControl {
         if !self.shared.native {
             return Err(Error::Input("VNC 模式会在远端发送文本时自动接收。"));
         }
-        self.shared.queue(Input::RequestClipboard)
+        self.shared.queue(Input::RequestClipboard {
+            image: false,
+            grant: WriteGrant::capture(&self.shared),
+        })
     }
 
     pub fn set_clipboard_sync(&self, enabled: bool) -> Result<(), Error> {
@@ -627,7 +660,7 @@ impl Shared {
         }
     }
 
-    pub(crate) fn complete_read(&self, tracked: bool, result: Option<(u32, Event)>) {
+    pub(crate) fn complete_read(&self, tracked: bool, result: Option<(u32, Event, WriteGrant)>) {
         let mut reads = self.advanced.reads.lock().unwrap();
         if tracked && reads.reply().is_none() {
             // Timeout or revocation already emitted its terminal event.
@@ -648,7 +681,7 @@ impl Shared {
             return;
         }
         let event = match result {
-            Some((id, event)) if self.advanced.writable().is_ok() => {
+            Some((id, event, grant)) if grant.valid(self) => {
                 self.clipboard_id.store(id, Ordering::Release);
                 event
             }
@@ -761,6 +794,7 @@ impl Shared {
 
     fn start_transfer(
         self: &Arc<Self>,
+        grant: WriteGrant,
         command: u8,
         mut request: crate::exchange::Job,
     ) -> Result<(), Error> {
@@ -778,6 +812,10 @@ impl Shared {
         if active.is_some() {
             return Err(Error::Input("请等当前文件传输完成。"));
         }
+        if !grant.valid(self) {
+            return Err(Error::Input("控制权限已改变，请重新发起传输。"));
+        }
+        request.bind(grant);
         let session = Arc::downgrade(self);
         request.activate(move || {
             if let Some(shared) = session.upgrade() {
@@ -802,7 +840,7 @@ impl Shared {
             }
             let mut active = self.advanced.transfer.lock().unwrap();
             let Some(job) = active.as_mut() else { return };
-            let Some(event) = job.publish_staging(token, self.advanced.writable().is_ok()) else {
+            let Some(event) = job.publish_staging(token, job.authorized(self)) else {
                 return;
             };
             *active = None;
@@ -882,12 +920,14 @@ impl Shared {
                 return Ok(());
             }
         }
-        let new_clipboard = matches!(&input, Input::Clipboard(_) | Input::ClipboardImage(_));
+        let new_clipboard = matches!(&input, Input::Clipboard(..) | Input::ClipboardImage(..));
         let clipboard_full = new_clipboard
             && pending
                 .queue
                 .iter()
-                .filter(|item| matches!(item.input, Input::Clipboard(_) | Input::ClipboardImage(_)))
+                .filter(|item| {
+                    matches!(item.input, Input::Clipboard(..) | Input::ClipboardImage(..))
+                })
                 .count()
                 >= 4;
         if pending.queue.len() == INPUT_LIMIT
@@ -949,7 +989,7 @@ impl Shared {
             if self.advanced.enabled {
                 let mut active = self.advanced.transfer.lock().unwrap();
                 if let Some(job) = active.as_mut() {
-                    if self.advanced.writable().is_err() {
+                    if !job.authorized(self) {
                         return Some(Input::CancelTransfer(job.id));
                     }
                     match job.staging_ready(now) {
@@ -2110,6 +2150,7 @@ mod tests {
         let first = job.next(Instant::now());
         let chunk = job.next(Instant::now());
         let cancel = job.cancel();
+        job.bind(WriteGrant::capture(&rfb.shared));
         *rfb.shared.advanced.transfer.lock().unwrap() = Some(job);
         let send = |rfb: &MemoryRfb, step, p: &mut PointerState| {
             let crate::exchange::Step::Send(bytes, _) = step else {
@@ -2268,6 +2309,7 @@ mod tests {
             rfb.write_input(rfb.next_transfer());
         }
         let (tracked, kind) = rfb.shared.advanced.reads.lock().unwrap().front();
+        let grant = WriteGrant::capture(&rfb.shared);
         assert!(tracked && kind == Some(true));
         c.set_view_only(true).unwrap();
         rfb.write_input(rfb.next_transfer());
@@ -2282,7 +2324,7 @@ mod tests {
         c.request_image().unwrap();
         rfb.write_input(rfb.next_transfer());
         rfb.shared
-            .complete_read(tracked, Some((4, Event::Clipboard("stale".into()))));
+            .complete_read(tracked, Some((4, Event::Clipboard("stale".into()), grant)));
         assert!(rfb.events.try_recv().is_err()); // decoding began before revocation
         rfb.receive_encrypted(&crate::exchange::text_message(5, "old").unwrap())
             .unwrap();
@@ -2747,7 +2789,13 @@ mod tests {
                 })
                 .unwrap();
             old.shared
-                .enqueue(Input::Clipboard(Zeroizing::new("old".into())), true)
+                .enqueue(
+                    Input::Clipboard(
+                        Zeroizing::new("old".into()),
+                        WriteGrant::capture(&old.shared),
+                    ),
+                    true,
+                )
                 .unwrap();
             old.shared
                 .stop(Some(Error::Io(io::ErrorKind::ConnectionReset.into())));
@@ -2811,7 +2859,12 @@ mod tests {
     #[test]
     fn automatic_text_merges_without_displacing_manual_text_or_key_release() {
         let rfb = MemoryRfb::new();
-        let text = |s: &str| Input::Clipboard(Zeroizing::new(s.to_owned()));
+        let text = |s: &str| {
+            Input::Clipboard(
+                Zeroizing::new(s.to_owned()),
+                WriteGrant::capture(&rfb.shared),
+            )
+        };
         for i in 0..20 {
             rfb.shared.enqueue(text(&i.to_string()), true).unwrap();
         }
@@ -2828,7 +2881,7 @@ mod tests {
         let mut geometry = rfb.shared.geometry().2;
         for expected in ["19", "manual", "two", "three"] {
             assert!(
-                matches!(rfb.shared.receive_input(&mut geometry),Some(Input::Clipboard(s)) if s.as_str()==expected)
+                matches!(rfb.shared.receive_input(&mut geometry),Some(Input::Clipboard(s, _)) if s.as_str()==expected)
             );
         }
         assert!(matches!(
@@ -2853,7 +2906,7 @@ mod tests {
         control.set_clipboard_notifications(false).unwrap();
         let mut geometry = rfb.shared.geometry().2;
         assert!(
-            matches!(rfb.shared.receive_input(&mut geometry), Some(Input::Clipboard(s)) if s.as_str()=="before paste")
+            matches!(rfb.shared.receive_input(&mut geometry), Some(Input::Clipboard(s, _)) if s.as_str()=="before paste")
         );
         assert!(matches!(
             rfb.shared.receive_input(&mut geometry),

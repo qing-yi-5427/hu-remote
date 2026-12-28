@@ -1,5 +1,7 @@
 //! Reproduce v0.3.5 input behavior before and after a resize on an in-memory
 //! transport. Reference bytes come from qa/native/wire-reference.mjs.
+mod revocation;
+
 use super::*;
 use crate::{
     display::DisplayInfo,
@@ -29,6 +31,9 @@ fn opening(granted: bool) -> (MemoryRfb, SessionControl, StreamConfig) {
     let video = VideoOptions::new(VideoCodec::H264, Arc::new(|_| {}));
     let access = &mut Arc::get_mut(&mut rfb.shared).unwrap().advanced;
     access.enabled = true;
+    for tag in [14, 30, 32, 34] {
+        access.bitmap[tag / 8] |= 0x80 >> (tag % 8);
+    }
     access.route = Some(Route::new(granted, Some(video), Some(CURRENT)).unwrap());
     let shared = &rfb.shared;
     let route = shared.advanced.route.as_ref().unwrap();
