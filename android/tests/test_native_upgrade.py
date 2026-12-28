@@ -1,12 +1,24 @@
 """No-device guard tests for the isolated in-place update."""
 
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-import native_upgrade as upgrade
+if __package__:
+    from . import native_upgrade as upgrade
+else:
+    import native_upgrade as upgrade
 
 
 class UpgradeGuards(unittest.TestCase):
+    def test_cached_output_paths_are_not_shared_with_the_reference_builds(self):
+        with patch.object(upgrade, "verify_reference"), patch.object(upgrade, "validate"), \
+                patch.object(upgrade.subprocess, "run") as run:
+            upgrade.build()
+        self.assertEqual(run.call_count, 2)
+        for project, call in zip((upgrade.BASE, upgrade.CURRENT), run.call_args_list):
+            args = call.args[0]
+            self.assertEqual(args[args.index("--project-cache-dir") + 1], project / ".gradle/isolatedUpgrade")
+
     def test_package_allowlist_is_exact(self):
         for name in (upgrade.APP, upgrade.TEST):
             self.assertEqual(upgrade.package_name(f'    A: package="{name}"'), name)

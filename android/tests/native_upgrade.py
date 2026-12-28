@@ -74,6 +74,11 @@ def build():
             "--no-daemon",
             "--console=plain",
             "--max-workers=2",
+            # AGP also tracks output ownership in the project cache. A
+            # separate buildDirectory alone can delete the ordinary debug
+            # APK when :app:packageDebug first runs with this QA root.
+            "--project-cache-dir",
+            project / ".gradle/isolatedUpgrade",
             "-I",
             root / "isolated.gradle",
             f"-PhuUpgradeRoot={root}",
