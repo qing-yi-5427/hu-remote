@@ -1,0 +1,38 @@
+{
+  "synthetic": true,
+  "emulator": true,
+  "bytesPerDirection": 134217728,
+  "passed": true,
+  "uploadMs": 2409,
+  "downloadMs": 1237,
+  "saveMs": 77,
+  "initial": {
+    "rssKiB": 145968,
+    "highWaterKiB": 145968,
+    "pssKiB": 38003,
+    "nativeAllocatedKiB": 10476
+  },
+  "uploaded": {
+    "rssKiB": 149396,
+    "highWaterKiB": 149396,
+    "pssKiB": 39553,
+    "nativeAllocatedKiB": 10484
+  },
+  "downloaded": {
+    "rssKiB": 148396,
+    "highWaterKiB": 149652,
+    "pssKiB": 37611,
+    "nativeAllocatedKiB": 10485
+  },
+  "saved": {
+    "rssKiB": 146068,
+    "highWaterKiB": 149652,
+    "pssKiB": 35243,
+    "nativeAllocatedKiB": 10486
+  },
+  "highWaterIncreaseKiB": 3684,
+  "checked": 134217728,
+  "chunks": 4096,
+  "encrypted": true,
+  "reportSha256": "e9990a35388513cad56ec5bb76e57bcf0968b353900ce05b54e2f98e233c89be"
+}

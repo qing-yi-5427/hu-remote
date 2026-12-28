@@ -913,3 +913,120 @@ python -B android/tests/audio_compare.py --disposable-emulator emulator-5588 --r
 * [加密 128 MiB 双向](../../android/tests/results/avd-large-q35.json)使用 `large_exchange.py`，逐字节检查 4096 块。单次上传 2036 ms、下载 1238 ms、保存 74 ms，进程 RSS 高水位增量 3712 KiB。
 * [媒体恢复记录](../../android/tests/results/avd-reoffer-q35.json)使用 `tablet.py --native --media-only --media-cycles 1 --media-pause-ms 4500 --require-reoffer --measure-udp --measure-surface`。计划停发 4500 ms，客户端在 3038 ms 触发重新协商，提前结束停发。两次协商、恢复后的稳定窗口、连接关闭和资源回收都符合预期。无拒绝反馈、解码错误、音频错误或音频欠载。
 * 以上脚本还需 `--disposable-emulator emulator-5588 --report <新报告路径>`。视频和音频原始报告按顺序分别交给 `hp_summary.py` 和 `audio_summary.py`，均使用 `--output <新 CSV 路径>`。新增防误操作和时序校验后 Python 回归为 326 项通过。专用模拟器已关闭，端口映射为空。q35 不含后续共享层提交 `601a9a2`、`ffb87fa`、`ac2f00e`，需另行三架构构建和设备回归。
+
+## 阶段二十二，Android 原生候选 q36
+
+共享核心基线 `83b3c3b64e70b42a90c4c64b5f589d3817452f6c`，应用确认输入提交 `df7e804`，本次构建使用 `62daffa2c96c1d0001d7f1d1812839028999cc0f`。核对两个提交的 `crates/ard-core` 树一致，包含 q35 之后的权限失效、文件传输和首帧确认修复。保持开发签名、`top.qyvega.hu.nativeqa.preview`、0.3.5 和版本码 3005。候选号单独写入交付清单。
+
+### 确认输入
+
+旧版“解锁 Mac”在本机验证通过后经普通按键路径输入。现在点击菜单项、显示确认框之前，原生端向本次账户登录申请 `TypingPermit`。同一个活动会话、连接、桌面、画面代次及可写权限必须从确认时一直匹配到 Rust 获得发送锁。许可只用一次，重新打开会替换先前的许可。仅观看切换后恢复、连接变更、同尺寸换屏、尺寸改回原值和 HP 换代都需要重新确认。此检查只能确定桌面，无法识别 Mac 前台控件，保留用户核对输入焦点的提示及系统身份验证。
+
+输入覆盖层恢复焦点后仍需检测拖动、待决粘贴或修饰键，避免被识别成快捷键。保留 1–63 字节 UTF-8、CRLF 合并、Tab、Latin-1 及非 BMP 字符。JNI 参数和临时原生缓冲在用后清零。现有会话持有的登录对象不额外复制到确认回调。普通 IME、快捷键和重配中的普通 F8 按原路径处理。合成回环直接验证发送边界，不请求用户凭据，不触发设备生物识别，不对真实 Mac 做解锁操作。
+
+### 构建与验包
+
+```powershell
+./android/build-native.ps1 -Offline -ReuseAac -MaxWorkers 4 -IncludeTests -IncludeProbe -IncludeObserver
+python -B -m unittest discover -s android/tests -p 'test_*.py'
+```
+
+首次构建需要按前文准备解码器，省略 `-ReuseAac`。本次复用已验证的可替换库和完整源码包。Rust 主机 36 项、Kotlin 273 项、Python 341 项通过。主机与 Android x86_64 的 Clippy 按警告即错误执行，旧版 Kotlin 兼容路径独立编译通过。三种 ABI、六个库的摘要、JNI 入口、DEX、APK 与 ELF 的 16 KiB 对齐、第三方说明和五个 APK 签名均经构建检查。额外的发行目录校验工具只依赖 Python 标准库，完整 SDK 复核还需要 JDK 和 Android SDK Build Tools。
+
+### 独立交付和回退
+
+`native_preview.py --upgrade-from` 要求设备已装文件摘要与提供的旧 APK 一致。回退模式从之前通过的设备记录提取预览 APK 摘要，检查已安装的当前包、目标签名和应用 ID，并只用 `-r` 原地替换。每一步分别要求系统报告冷启动、预览活动持有焦点、可操作主页且无 WebView。仅当最终的升级记录与两个 APK 完全匹配时，`prepare_delivery.py` 才会生成目录。所有输出为本地开发预览。
+
+```powershell
+$old = 'android/.qa/rollback-q35/app-preview.apk'
+$avd = 'emulator-5588'
+python -B android/tests/native_preview.py --disposable-emulator $avd --upgrade-from $old --report android/.qa/first.json
+python -B android/tests/native_preview.py --disposable-emulator $avd --rollback-to $old --reference android/tests/results/avd-validation-q35.json --report android/.qa/back.json
+python -B android/tests/native_preview.py --disposable-emulator $avd --upgrade-from $old --report android/.qa/again.json
+python -B android/tools/prepare_delivery.py --candidate q36 --core 83b3c3b64e70b42a90c4c64b5f589d3817452f6c --build 62daffa2c96c1d0001d7f1d1812839028999cc0f --previous $old --observed android/.qa/again.json
+```
+
+要求已有旧包的专用离线 HuNativeQA 模拟器，输出路径和交付目录须为空缺。需复现构建时，先取得本候选的受版本控制源码、签名环境及前一预览 APK。回退材料保留在本机 `android/.qa/rollback-q35`，不在版本库提交二进制文件或签名凭据。交付包可按[随包说明](android-preview.md)在不依赖仓库和设备的环境中重验。独立校验的信任起点为从交付记录另取得的 `SHA256SUMS` 摘要，不能用同目录文件自证来源。
+
+本机交付目录为 `dist/native/android-q36`。[交付记录](../../android/tests/results/avd-delivery-q36.json)把独立核对的清单摘要、六个 ABI 库摘要与最后一次冷启动记录关联。APK 大小 18,233,330 字节，SHA-256 为 `276acfc3e4ceb9060226914aaf68970ac68d0835003893330acb000163b9ea51`。伴随源码包为 12,060,700 字节，保留动态可替换的 FFmpeg 9.0 AAC-ELD 和 HEVC 解码实现、完整源码及重建说明。
+
+```powershell
+python -B dist/native/android-q36/verify/check_delivery.py --expected 35145049c7c031014aee30624e3551ab92f3674b4a310d9658e7641cee648ba8
+```
+
+[原地升级、回退、再升级](../../android/tests/results/avd-preview-q36.json)均通过。已安装 SHA-256 依次确认为 q36、q35、q36。三次冷启动的系统 TotalTime 分别为 401、268、255 ms，WaitTime 为 409、273、258 ms。三次都找到 75 个节点、19 个非空标签和 11 个可操作控件。没有卸载或清除数据。此结果只验证同签名开发包和专用模拟器，不代表已完成正式包升级或用户资料迁移。
+
+### 三次同条件功能套件
+
+沿用阶段二十一的 `native_validate.py` 命令，使用 6 个虚拟 CPU 的专用 HuNativeQA，API 35、x86_64、2160 × 1440、密度 260、面板模式 120 Hz，离线并仅接合成对端。调试应用和测试包承担以下场景，签名预览只做上面的独立验证。本轮没有访问真实 Mac 或真机。三轮 APK 和源码摘要逐轮入档。
+
+| 顺序和证据 | 通过 / 总数 | 重配应答前已入队视频反馈 | 应答后拒绝旧反馈 | 1080p 提交 Hz | 首包至提交 P50 / P95 / P99 毫秒 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [q36](../../android/tests/results/avd-failed-q36.json) | 45 / 46 | 0 | 1 | 59.8 | 33.569 / 56.833 / 59.474 |
+| [q36a](../../android/tests/results/avd-failed-q36a.json) | 44 / 46 | 1 | 3 | 4.3 | 976.357 / 1247.671 / 1267.305 |
+| [q36b 冷启动模拟器](../../android/tests/results/avd-validation-q36b.json) | 46 / 46 | 1 | 0 | 59.8 | 26.240 / 42.059 / 44.455 |
+
+* 首轮测试代码误将重配未完成时的拒绝断言同时放在稳定画面之后。修正后要求稳定画面可申请新许可，保留重配中拒绝和旧许可失效的检查。首轮没有保留具体断言栈，不能直接据此断定唯一原因。首轮的应答后旧反馈另记为失败。提交 `c9d1a3c` 只重建了测试 APK，测试包摘要从 `493920d1…` 变为 `d3ee0b84…`，其余五件交付和测试输入字节未变。打包校验按 `a6a7a01` 将测试源码与实际签名包输入分开核对。
+* q36a 的两个失败项涉及 HP 回环和硬件键盘、IME、鼠标与会话作用域。1080p 音频累计欠载 125 次，其中采样窗 96 次，音频队列累计丢弃 143 次。只供参考解码的图片累计 316，采样窗 259。没有视频或音频解码错误，也没有接收拒绝。夹具最大发帧间距为 17.524 ms，应用收到首包至进入解码路径 P95 为 39.118 ms，进入解码路径到返回回执 P95 为 1284.168 ms。后者包含排队、解码、回调和调度，不能归结为单独的硬件耗时。各分位数取样集合不同，不能相加。
+* q36b 与 q36a 的六件摘要一致。171.3 秒跑完 46 项，无跳过。1080p 单带 AVC 窗口 5280 ms，解码 60 Hz，音频 100 帧每秒，窗口内无仅参考解码、音频欠载或队列丢弃。三次均由合成对端确认 112 个顺序按键边沿和显示选择 `31 → 50 → 150 → 142 → 231 → 全部`。访客、协商超时及显示器用例均未报告夹具失败。q36b 连续上传 32 项，共 131,568 字节。
+* [大文件单独复核](../../android/tests/results/avd-large-q36.json)用 `large_exchange.py` 在加密回环上传及下载各 128 MiB，逐字节检查 4096 块。单次上传、下载、保存为 2409、1237、77 ms，应用 RSS 高水位增加 3684 KiB。真实文档提供方、远端卷及元数据兼容性仍待实机验证。
+
+### 重配仍未稳定
+
+[套件三次完整计数](../../android/tests/results/avd-resize-q36.csv)均以 1920 × 1080 开始，拖动后申请 1280 × 720。第一次申请要等双方见到 F8 按下和抬起才应答原尺寸。第二次申请返回目标尺寸，随后只接收一次中心点击。q36b 拖动保持 730 ms。指针、手势和已确认输入在切换期间受限，普通 F8 有效，22 点的小幅变化不触发下一轮申请。
+
+使用同一测试应用，继续做两组独立四轮试验。判定仍按切换应答后旧反馈即失败。应答前非阻塞读取已经到达的反馈时，逐包按上代的完整规则检查，只有验证通过才计入对应的已排队栏。
+
+| 分组 | 四次应答后旧反馈拒绝数 | 结果 |
+| --- | --- | --- |
+| [原样时序加双端时间戳](../../android/tests/results/avd-resize-trace-q36.csv) | 5、8、0、1 | 四次均失败。第三轮在拖动期间意外收到新协商，尚未应答第二次，不能记作成功 |
+| [额外停发 40 ms](../../android/tests/results/avd-resize-quiet-q36.csv) | 0、3、8、3 | 仅第一轮观测项全部满足，四轮都明确排除在验收之外 |
+
+原样时序第 1、4 轮使用应答前队列检查，第 2、3 轮使用历史边界。第一轮的旧反馈出现在第三次应答后 30.863–30.905 ms，第二轮出现在第二次应答后 10.629–42.209 ms 和第三次应答后 0.277–21.177 ms，第四轮出现在第二次应答后 10.735 ms。单独停发组四次均启用应答前队列检查，只在旧媒体停发与该检查之间额外等待，实际等待 40.040–40.497 ms。
+
+主机列以 `time.monotonic_ns` 测量写完应答到对端测试代码处理反馈的间隔。Android 列以 `SystemClock.elapsedRealtimeNanos` 记录本轮操作开始、首帧、按下、释放、重配待决、F8、同尺寸新代、目标切换及稳定时刻，互动期间不回传这些标记。两端时钟不可直接相减。这里没有观测到客户端收齐应答或发出某个反馈包的精确时刻。
+
+共享层 `hp_control/session/mod.rs` 的 `change_stream` 在普通尺寸变化期间保留上代反馈，恢复协商才停发。对应单测为 `ordinary_resize_preserves_feedback_but_recovery_retires_it`。合成对端写出应答即更换校验代次，Android 的加密控制连接和媒体回环桥分别走 15934 与 15935，跨连接在途反馈可以晚于应答被处理。此解释未能区分在途反馈、客户端迟发或调度阻塞。保留所有失败，未修改核心策略、图像质量或判据。
+
+```powershell
+# 原样时间戳的第二、三轮在命令中另加 --legacy-feedback-cutoff
+python -B android/tests/native_resize.py --disposable-emulator emulator-5588 --trace-handover --report android/.qa/trace1.json
+python -B android/tests/native_resize.py --disposable-emulator emulator-5588 --trace-handover --diagnose-quiet --report android/.qa/quiet1.json
+# 每次使用新文件，按时间顺序从各组四个文件导出
+$traces = 1..4 | ForEach-Object { "android/.qa/trace$_.json" }
+$quiet = 1..4 | ForEach-Object { "android/.qa/quiet$_.json" }
+python -B android/tests/resize_summary.py --timing --output android/.qa/trace.csv @traces
+python -B android/tests/resize_summary.py --timing --quiet-only --output android/.qa/quiet.csv @quiet
+```
+
+### 媒体恢复与模拟器负载
+
+[单端媒体记录](../../android/tests/results/avd-media-q36.json)按执行顺序保留 11 次原始报告的 SHA-256、实际采样窗和失败标记。前 3 次属于上方功能套件。第 4 至 11 次均为 1080p60 单带 H.264、独立合成媒体回环，采用默认图像质量和同一调试应用。停发场景要求重新协商并稳定恢复，未设置提交或呈现速率条件。双窗口场景每窗至少 5 秒，要求提交至少 58 Hz，SurfaceFlinger 至少 55 Hz，间隔超过 50 ms 的次数为零，另要求连续性检查通过。
+
+| 序号 | 条件 | 提交 Hz | SurfaceFlinger Hz | 欠载累计 | 首包至提交 P95 毫秒 | 结果和边界 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| 4 | 重启前停发 | 8.5 | 6.15 | 107 | 490.154 | 3390 ms 触发重新协商，功能恢复，队列丢弃 104 次 |
+| 5 | 重启前双窗 | 9.4 / 5.4 | 覆盖不足 | 312 | 773.453 / 877.780 | 失败，队列丢弃 397 次，资源样本不全 |
+| 6 | 冷启动后双窗 | 60.1 / 60.1 | 55.72 / 51.13 | 0 | 41.177 / 58.662 | 第一窗有一次间隔超过 50 ms，第二窗呈现速率未达标 |
+| 7 | 停发，首次测时探针 | 60 | 55.66 | 2 | 38.445 | 3047 ms 触发重新协商，稳定窗内无欠载，资源样本失效 |
+| 8 | 双窗，首次测时探针 | 60 / 59.9 | 56.72 / 59.11 | 0 | 48.279 / 48.922 | 一轮双窗通过，资源样本失效 |
+| 9 | 停发，分开测时 | 59.9 | 56.95 | 1 | 47.417 | 3050 ms 触发重新协商，稳定窗内无欠载，资源样本不全 |
+| 10 | 双窗，分开测时 | 60 / 60.1 | 55.26 / 58.06 | 0 | 49.170 / 50.383 | 一轮双窗通过，资源样本完整 |
+| 11 | 重复双窗 | 60.3 / 59.9 | 54.51 / 54.73 | 0 | 52.702 / 57.409 | 两窗呈现速率未达标 |
+
+第 5、6、11 次各计划运行两个独立进程，首个进程未满足门槛即停止。原始数据保留 `requestedCycles=2` 与 `complete=false`。第 8、10 次各只计划一个进程。停发试验请求 4500 ms，重新协商打断停发。三次重新协商均成功，首轮音画严重退化仍然保留。表内呈现数据来自 SurfaceFlinger，提交速率来自应用回执，首包至提交不含 Mac 采集、编码、传输至首包以及屏幕扫描，不能作为完整端到端延迟。
+
+第 5、6 次主机 CPU 中位数为 32.325% 和 30.968%，主机 GPU 均为 4%，主机视频解码引擎均为 1%。应用主进程 CPU 中位数为 244.759% 和 97.266%，以单核为 100%，前者缺一次进程样本。进入解码路径至回执 P95 分别为 796.225 / 875.120 ms 与 16.732 / 28.580 ms。第 4 至 11 次均未观察到模拟器 UDP 接收缓冲错误增长。模拟器将视频 MediaCodec 标为硬件、音频 MediaCodec 标为软件。NVIDIA 读数是整机利用率，无法据此确认某一路视频的实际解码设备。主机一次约 5.75 核的 QEMU 观察在冷启动阶段，不能倒推故障阶段。
+
+第 7、8 次尝试用应用身份同时读取进程统计和来宾开机时间，系统拒绝后均记为不完整，不能用于资源对照。现有脚本独立读取专用模拟器的公开时钟，仅保留测量间隔。第 10 次共 9 次读取，来宾间隔 14.300 秒，主机间隔界限为 14.260–14.337 秒。第 11 次共 10 次读取，来宾间隔 15.960 秒，主机界限为 15.924–16.005 秒。这两次不支持持续大幅时钟漂移的推测，未覆盖第 5 次故障时段。当前证据表明问题可随模拟器重启显著变化，尚未确认根因。
+
+```powershell
+$common = @('--disposable-emulator', 'emulator-5588', '--native', '--media-only', '--measure-udp', '--measure-surface', '--measure-process', '--measure-host-decoder')
+# 第 9 至 11 次另加 --measure-guest-clock
+python -B android/tests/tablet.py @common --media-cycles 1 --media-pause-ms 4500 --require-reoffer --report android/.qa/reoffer.json
+# 一轮双窗用 --media-cycles 1，重复双窗用 2
+python -B android/tests/tablet.py @common --media-cycles 2 --media-windows 2 --media-size 1920x1080 --fresh-process --min-commit-hz 58 --min-surface-hz 55 --max-surface-over50ms 0 --require-continuity --report android/.qa/pressure.json
+python -B android/tests/media_summary.py --output android/.qa/media.json android/.qa/reoffer.json android/.qa/pressure.json
+```
+
+导出工具逐一复查原报告中的性能约束，不合并两轮计数，不将功能恢复标作性能验收。上述试验均为专用模拟器合成负载，不能替代同版本新旧实现 A/B、真机、真实 Mac、长稳、4K 高刷或音画同步验收。q36 仅交付本机开发预览。专用模拟器已正常关闭，确认无遗留端口映射。

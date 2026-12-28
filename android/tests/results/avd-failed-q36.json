@@ -1,0 +1,48 @@
+{
+  "emulator": true,
+  "synthetic": true,
+  "passed": false,
+  "stage": "instrumentation",
+  "apkAndSourceSha256": {
+    "app-preview.apk": "276acfc3e4ceb9060226914aaf68970ac68d0835003893330acb000163b9ea51",
+    "hu-android-aac-source.zip": "ec38adeb86c92da1218b4be7912a480cb3bc85416c539d4a27066034ca283fac",
+    "app-debug.apk": "922d01eea3f1c5a4981433472a045f07d28c0475d9f229f044afe2d7c65c27eb",
+    "app-debug-androidTest.apk": "493920d12007fd037f11c0eb9b5f629404cdecc12c89bcea2d5be38d21146d7b",
+    "hu-offline-probe-debug.apk": "b911898d523eb6a29ce2fea47aba6178d0ed0a71bebb879316fcba24c746c411",
+    "hu-lan-observer-debug.apk": "f0f4b8c365a7df6c0237e9a0982c50a12121eaa21709f93ca6a973a283ea51ba"
+  },
+  "kotlin": {
+    "tests": 273,
+    "errors": 0,
+    "failures": 0,
+    "skipped": 0
+  },
+  "device": {
+    "api": 35,
+    "abi": "x86_64",
+    "viewport": "2160x1440",
+    "density": 260
+  },
+  "unchanged": true,
+  "observedAndroidTests": {
+    "passed": 45,
+    "expected": 46,
+    "nonSuccesses": 1
+  },
+  "displaySelections": [
+    31,
+    50,
+    150,
+    142,
+    231,
+    null
+  ],
+  "confirmedEdges": 112,
+  "fixtureFailures": {
+    "resize": [
+      "feedback"
+    ],
+    "startup": [],
+    "guest": []
+  }
+}
