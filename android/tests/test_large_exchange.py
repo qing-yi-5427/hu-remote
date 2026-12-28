@@ -22,11 +22,16 @@ class LargeExchangeTest(unittest.TestCase):
     def test_missing_reordered_and_truncated_data_are_rejected(self):
         peer = large.Peer(None, None)
         peer.upload = {"job": 1, "name": b"native.dat", "length": large.LIMIT}
-        chunk = large.mac.file_message(102, 1, large.mac.u32(32768) + peer.document[0:32768])
+        chunk = large.mac.file_message(
+            102, 1, large.mac.u32(32768) + peer.document[0:32768]
+        )
         peer.transfer(chunk)
         self.assertEqual(peer.checked, 32768)
         for packet in (
-            chunk, chunk[:-1], large.mac.file_message(104, 1), large.mac.file_message(1, 1),
+            chunk,
+            chunk[:-1],
+            large.mac.file_message(104, 1),
+            large.mac.file_message(1, 1),
             large.mac.file_message(102, 1, large.mac.u32(0)),
         ):
             with self.assertRaises(large.mac.ProtocolError):
@@ -41,6 +46,11 @@ class LargeExchangeTest(unittest.TestCase):
         self.assertEqual(parsed["initial"]["pssKiB"], 6)
         self.assertEqual(parsed["saved"]["nativeAllocatedKiB"], 19)
         self.assertEqual(parsed["highWaterIncreaseKiB"], 12)
-        for malformed in (values[:-3], values + "/20", values + "\n", values.replace("/9/", "/0/")):
+        for malformed in (
+            values[:-3],
+            values + "/20",
+            values + "\n",
+            values.replace("/9/", "/0/"),
+        ):
             with self.assertRaises(ValueError):
                 large.parse(malformed)

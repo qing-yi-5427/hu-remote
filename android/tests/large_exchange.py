@@ -37,7 +37,9 @@ class Document:
         start, end = key.start, key.stop
         mac.check(0 <= start < end <= LIMIT and end - start <= 131072, "invalid-slice")
         first, last = start // BLOCK, (end - 1) // BLOCK
-        data = b"".join(struct.pack("<I", i) + PATTERN[4:] for i in range(first, last + 1))
+        data = b"".join(
+            struct.pack("<I", i) + PATTERN[4:] for i in range(first, last + 1)
+        )
         return data[start % BLOCK : end - first * BLOCK]
 
 
@@ -52,15 +54,24 @@ class Peer(mac.Session):
         mac.check(version == 1, "version")
         body = message[14:]
         if command == 1:
-            mac.check(self.last_file and not self.stats["downloads"], "unexpected-download")
-            mac.check(body[10:] == b"/Users/fixture/Downloads/native.dat\0", "download-name")
+            mac.check(
+                self.last_file and not self.stats["downloads"], "unexpected-download"
+            )
+            mac.check(
+                body[10:] == b"/Users/fixture/Downloads/native.dat\0", "download-name"
+            )
             return super().transfer(message)
         if command == 2:
-            mac.check(self.upload is None and self.last_file is None, "unexpected-upload")
+            mac.check(
+                self.upload is None and self.last_file is None, "unexpected-upload"
+            )
             return super().transfer(message)
         mac.check(self.upload is not None and self.upload["job"] == job, "upload-id")
         if command == 100:
-            mac.check(mac.number(body[8:16]) == LIMIT and "length" not in self.upload, "length")
+            mac.check(
+                mac.number(body[8:16]) == LIMIT and "length" not in self.upload,
+                "length",
+            )
             self.upload["length"] = LIMIT
         elif command == 101:
             mac.check("name" not in self.upload, "duplicate-name")
@@ -84,8 +95,10 @@ class Peer(mac.Session):
 
     def passed(self):
         return (
-            self.stats.get("closed") and not self.stats.get("error")
-            and self.stats["authenticated"] and self.stats["encrypted"]
+            self.stats.get("closed")
+            and not self.stats.get("error")
+            and self.stats["authenticated"]
+            and self.stats["encrypted"]
             and self.stats["uploads"] == [{"bytes": LIMIT}]
             and self.stats["downloads"] == [{"bytes": LIMIT, "echoed": True}]
             and self.checked == LIMIT
@@ -103,7 +116,9 @@ def parse(raw):
         if min(section) <= 0:
             raise ValueError("Empty memory observation")
         data[caption] = dict(zip(names, section, strict=True))
-    data["highWaterIncreaseKiB"] = data["saved"]["highWaterKiB"] - data["initial"]["highWaterKiB"]
+    data["highWaterIncreaseKiB"] = (
+        data["saved"]["highWaterKiB"] - data["initial"]["highWaterKiB"]
+    )
     return data
 
 
@@ -111,7 +126,12 @@ def run(tablet, report):
     if not tablet.native:
         raise ValueError("Native QA package required")
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    state = {"synthetic": True, "emulator": True, "bytesPerDirection": LIMIT, "passed": False}
+    state = {
+        "synthetic": True,
+        "emulator": True,
+        "bytesPerDirection": LIMIT,
+        "passed": False,
+    }
     with ExitStack() as stack:
         server = stack.enter_context(socket.socket())
         server.bind(("127.0.0.1", 0))
@@ -140,7 +160,17 @@ def run(tablet, report):
         completed = False
         try:
             result = tablet.test(
-                ["-e", "huMacFixture", "true", "-e", "huLargeExchange", "true", "-e", "class", TEST],
+                [
+                    "-e",
+                    "huMacFixture",
+                    "true",
+                    "-e",
+                    "huLargeExchange",
+                    "true",
+                    "-e",
+                    "class",
+                    TEST,
+                ],
                 1,
                 timeout=220,
                 exchange_metrics=True,
@@ -156,7 +186,11 @@ def run(tablet, report):
             worker.join(2)
             if not worker.is_alive() and len(peers) == 1:
                 peer = peers[0]
-                state.update(checked=peer.checked, chunks=peer.chunks, encrypted=peer.stats["encrypted"])
+                state.update(
+                    checked=peer.checked,
+                    chunks=peer.chunks,
+                    encrypted=peer.stats["encrypted"],
+                )
                 state["passed"] = bool(completed and peer.passed())
             if report:
                 report.parent.mkdir(exist_ok=True, parents=True)
