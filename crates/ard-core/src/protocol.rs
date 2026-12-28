@@ -834,6 +834,10 @@ impl Protocol {
             drop(outbound);
             if let Some(route) = &shared.advanced.route {
                 route.encrypted();
+                #[cfg(feature = "qa")]
+                if std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some() {
+                    eprintln!("HU:ROUTE:{} encrypted", route.now());
+                }
             }
             self.publish_cursor(shared);
         }
@@ -894,6 +898,13 @@ impl Protocol {
             .store(info.current, Ordering::Release);
         if let Some(route) = &shared.advanced.route {
             let action = route.display_info(&info, (width, height));
+            #[cfg(feature = "qa")]
+            if std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some() {
+                eprintln!(
+                    "HU:ROUTE:{} display v{} flags={} {}x{} rect={}x{} action={action:?}",
+                    route.now(), info.version, info.flags, info.width, info.height, width, height
+                );
+            }
             if action != crate::hp_control::GateAction::None {
                 shared
                     .signal(Signal::Gate(action))

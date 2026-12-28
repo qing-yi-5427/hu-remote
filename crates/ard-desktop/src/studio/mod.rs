@@ -7,6 +7,7 @@ mod layout;
 pub(crate) mod media;
 #[cfg(feature = "qa")]
 mod qa;
+mod selection;
 mod ui;
 
 use crate::{
@@ -45,6 +46,7 @@ struct Studio {
     qa: Option<qa::Probe>,
     config: Config,
     controls: controls::Controls,
+    selection: selection::Selection,
     exchange: Option<exchange::Exchange>,
     hwnd: isize,
     icon: egui::TextureHandle,
@@ -205,6 +207,7 @@ impl Studio {
             qa,
             config,
             controls: controls::Controls::default(),
+            selection: selection::Selection::default(),
             exchange: None,
             hwnd,
             icon: ctx.load_texture(
@@ -263,6 +266,37 @@ impl Studio {
         )
     }
 
+    fn prepare_video(
+        &mut self,
+        req: Option<DisplayRequest>,
+        read_only: bool,
+    ) -> Result<Option<ard_core::VideoOptions>, String> {
+        let video = if self.config.hp() {
+            if self.surface.is_none() {
+                self.surface = Some(VideoSurface::new(self.hwnd)?);
+            }
+            let (pending, video) = media::Pending::prepare(
+                self.config.profile.video_codec,
+                self.hevc,
+                read_only,
+                self.local_cursor,
+                self.muted,
+                self.volume,
+                media::Output {
+                    surface: self.surface.clone().unwrap(),
+                    nvdec: self.config.direct_gpu,
+                    wide: false,
+                    request: req.ok_or(t("虚拟屏幕尺寸无效。"))?,
+                },
+            )?;
+            self.pending = Some(pending);
+            Some(video)
+        } else {
+            None
+        };
+        Ok(video)
+    }
+
     fn start(&mut self, ctx: &egui::Context) -> Result<(), String> {
         self.retry_at = None;
         self.reap();
@@ -284,35 +318,14 @@ impl Studio {
         if self.config.is_virtual() && req.is_none() {
             return Err(t("虚拟屏幕尺寸无效。").into());
         }
-        let video = if self.config.hp() {
-            if self.surface.is_none() {
-                self.surface = Some(VideoSurface::new(self.hwnd)?);
-            }
-            let (pending, video) = media::Pending::prepare(
-                self.config.profile.video_codec,
-                self.hevc,
-                plan.profile.read_only,
-                self.local_cursor,
-                self.muted,
-                self.volume,
-                media::Output {
-                    surface: self.surface.clone().unwrap(),
-                    nvdec: self.config.direct_gpu,
-                    wide: false,
-                    request: req.ok_or(t("虚拟屏幕尺寸无效。"))?,
-                },
-            )?;
-            self.pending = Some(pending);
-            Some(video)
-        } else {
-            None
-        };
+        let video = self.prepare_video(req, plan.profile.read_only)?;
         plan.advanced = Some(AdvancedOptions {
             view_only: plan.profile.read_only,
             resume_as_viewer: self.paused_control,
             prefer_main: false,
             virtual_size: req.map(|r| (r.width, r.height, r.scale)),
             video,
+            choose_display: self.selection.handler(&self.config, ctx),
         });
         self.config.signal("LOGIN");
         self.state = State::Idle;
@@ -335,6 +348,7 @@ impl Studio {
 
     fn detach(&mut self) {
         self.controls = controls::Controls::default();
+        self.selection = selection::Selection::default();
         self.exchange = None;
         self.minimized = false;
         self.awake.take();
@@ -426,6 +440,7 @@ impl Studio {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.reap();
+        self.selection.poll();
         if let Some(probe) = &self.probe {
             match probe.try_recv() {
                 Ok(value) => {

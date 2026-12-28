@@ -18,7 +18,7 @@ use crate::{Authentication, DisplayMode, Error};
 pub(crate) struct Handshake {
     pub(crate) native: bool,
     pub(crate) bitmap: [u8; 16],
-    pub(crate) virtual_granted: bool,
+    question: Option<SessionQuestion>,
     pub(crate) key: Option<Zeroizing<[u8; 16]>>,
     pub(crate) name: String,
     pub(crate) width: u16,
@@ -151,11 +151,69 @@ fn vnc(reader: &mut impl Read, writer: &mut impl Write, password: &str) -> io::R
     writer.write_all(&*challenge)
 }
 
-fn choose_session(
-    reader: &mut impl Read,
-    writer: &mut impl Write,
-    display: DisplayMode,
-) -> Result<(), Error> {
+struct SessionQuestion {
+    allowed: u32,
+    username: Vec<u8>,
+}
+
+impl SessionQuestion {
+    fn command(&self, display: DisplayMode) -> Option<u8> {
+        let cmd = match display {
+            DisplayMode::Virtual => 2,
+            DisplayMode::Shared if self.username.is_empty() && self.allowed & 2 == 0 => 0,
+            DisplayMode::Shared => 1,
+        };
+        (self.allowed & (1 << cmd) != 0).then_some(cmd)
+    }
+}
+
+impl Handshake {
+    pub(crate) fn offer(&self) -> crate::DisplayOffer {
+        let allowed = |mode| {
+            self.question
+                .as_ref()
+                .is_none_or(|q| q.command(mode).is_some())
+        };
+        crate::DisplayOffer {
+            shared: allowed(DisplayMode::Shared),
+            virtual_display: self.question.is_some() && allowed(DisplayMode::Virtual),
+            high_performance: allowed(DisplayMode::Virtual)
+                && crate::hp_control::offers_high_performance(&self.bitmap),
+            console_user: self.question.as_ref().map_or_else(String::new, |q| {
+                String::from_utf8_lossy(&q.username)
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect()
+            }),
+        }
+    }
+
+    /// Return true only for an actual, confirmed virtual login. Advertising
+    /// a media route alone can never authorize a standard RFB fallback.
+    pub(crate) fn select(
+        &self,
+        reader: &mut impl Read,
+        writer: &mut impl Write,
+        display: DisplayMode,
+        media: bool,
+    ) -> Result<bool, Error> {
+        if let Some(question) = &self.question {
+            let cmd = question
+                .command(display)
+                .ok_or(Error::Authentication("Mac 未授权此显示会话。"))?;
+            answer_question(reader, writer, &question.username, cmd)?;
+            return Ok(display == DisplayMode::Virtual);
+        }
+        if display == DisplayMode::Virtual
+            && !(media && crate::hp_control::offers_high_performance(&self.bitmap))
+        {
+            return Err(Error::Protocol("Mac 未提供独立的虚拟显示会话。"));
+        }
+        Ok(false)
+    }
+}
+
+fn read_question(reader: &mut impl Read) -> Result<SessionQuestion, Error> {
     let len = reader.u16()? as usize;
     let info = reader.read_bytes(len, 8192)?;
     let mut header = info.as_slice();
@@ -163,14 +221,18 @@ fn choose_session(
     let allowed = header.u32()?;
     header.skip(4)?;
     let username = header.split(|&byte| byte == 0).next().unwrap_or_default();
-    let command = match display {
-        DisplayMode::Virtual => 2,
-        DisplayMode::Shared if username.is_empty() && allowed & 2 == 0 => 0,
-        DisplayMode::Shared => 1,
-    };
-    if allowed & (1 << command) == 0 {
-        return Err(Error::Authentication("Mac 未授权此显示会话。"));
-    }
+    Ok(SessionQuestion {
+        allowed,
+        username: username[..username.len().min(63)].to_vec(),
+    })
+}
+
+fn answer_question(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    username: &[u8],
+    command: u8,
+) -> Result<(), Error> {
     let mut message = [0; 74];
     message[..4].copy_from_slice(&[0, 72, 0, 1]);
     message[8] = command;
@@ -194,9 +256,7 @@ pub(crate) fn handshake(
     reader: &mut impl Read,
     writer: &mut impl Write,
     auth: &Authentication,
-    display: DisplayMode,
     identity: Option<&crate::identity::HostIdentity>,
-    allow_media_route: bool,
 ) -> Result<Handshake, Error> {
     let banner = reader.array::<12>()?;
     if !banner.starts_with(b"RFB 003.")
@@ -294,32 +354,24 @@ pub(crate) fn handshake(
     let description = reader.text()?;
     let extended = native && description.len() >= 22 && description[0] == 0;
     let mut bitmap = [0u8; 16];
-    let mut virtual_granted = false;
+    let mut question = None;
     let title = if extended {
         bitmap.copy_from_slice(&description[6..22]);
         let flags = u32::from_be_bytes(description[2..6].try_into().unwrap());
         if flags & 4 != 0 {
-            choose_session(reader, writer, display)?;
-            virtual_granted = display == DisplayMode::Virtual;
-        } else if display == DisplayMode::Virtual
-            && !(allow_media_route && crate::hp_control::offers_high_performance(&bitmap))
-        {
-            return Err(Error::Protocol("Mac 未提供独立的虚拟显示会话。"));
+            question = Some(read_question(reader)?);
         }
         description[22..]
             .rsplit(|&byte| byte == 0)
             .next()
             .unwrap_or_default()
     } else {
-        if native && display == DisplayMode::Virtual {
-            return Err(Error::Protocol("Mac 未提供独立的虚拟显示会话。"));
-        }
         description.as_slice()
     };
     Ok(Handshake {
         native,
         bitmap,
-        virtual_granted,
+        question,
         key,
         name: String::from_utf8_lossy(title).into_owned(),
         width,
@@ -341,5 +393,93 @@ mod credential_tests {
         let too_long = "é".repeat(32);
         assert!(credentials(&too_long, "fixture").is_err());
         assert!(credentials("fixture", &too_long).is_err());
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::{DisplayMode::*, *};
+
+    fn peer(allowed: Option<u32>, user: &[u8], hp: bool) -> Handshake {
+        let mut bitmap = [0u8; 16];
+        if hp {
+            bitmap[3] = 0x0c;
+        }
+        let question = allowed.map(|mask| {
+            let mut record = Vec::from((10 + user.len() as u16).to_be_bytes());
+            record.extend([0, 1]);
+            record.extend(mask.to_be_bytes());
+            record.extend([0; 4]);
+            record.extend(user);
+            read_question(&mut record.as_slice()).unwrap()
+        });
+        Handshake {
+            native: true,
+            bitmap,
+            question,
+            key: None,
+            name: String::new(),
+            width: 640,
+            height: 480,
+        }
+    }
+
+    #[test]
+    fn direct_media_offers_do_not_authorize_standard_virtual_fallback() {
+        let init = peer(None, b"", true);
+        let offer = init.offer();
+        assert!(offer.shared && offer.high_performance && !offer.virtual_display);
+        let mut wire = Vec::new();
+        assert!(
+            !init
+                .select(&mut io::empty(), &mut wire, Virtual, true)
+                .unwrap()
+        );
+        assert!(
+            init.select(&mut io::empty(), &mut wire, Virtual, false)
+                .is_err()
+        );
+        assert!(wire.is_empty());
+        let init = peer(Some(2), b"console", true);
+        assert!(!init.offer().high_performance);
+        assert!(
+            init.select(&mut io::empty(), &mut wire, Virtual, true)
+                .is_err()
+        );
+        assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn only_a_confirmed_command_two_grants_a_virtual_session() {
+        for (mask, user, mode, expected) in [
+            (1, "", Shared, 0),
+            (3, "", Shared, 1),
+            (2, "user", Shared, 1),
+            (6, "示例", Virtual, 2),
+        ] {
+            let init = peer(Some(mask), user.as_bytes(), false);
+            let mut wire = Vec::new();
+            let replies: &[u8] = &[0, 6, 0, 1, 0, 0, 0, 2, 0, 6, 0, 1, 0, 0, 0, 4];
+            let result = init.select(&mut &*replies, &mut wire, mode, false).unwrap();
+            assert_eq!(result, expected == 2);
+            assert_eq!(wire.len(), 74);
+            assert_eq!(wire[8], expected);
+            assert_eq!(&wire[10..10 + user.len()], user.as_bytes());
+            let denial: &[u8] = &[0, 6, 0, 1, 0, 0, 0, 1];
+            assert!(
+                init.select(&mut &*denial, &mut Vec::new(), mode, false)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn session_question_only_exposes_bounded_console_text() {
+        let init = peer(Some(5), b"a\nb\0ignored", true);
+        let offer = init.offer();
+        assert_eq!(offer.console_user, "ab");
+        assert!(!offer.shared && offer.virtual_display && offer.high_performance);
+        assert!(read_question(&mut &[0, 2, 0, 0][..]).is_err());
+        assert!(read_question(&mut &[0x20, 1][..]).is_err());
     }
 }

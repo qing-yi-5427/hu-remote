@@ -141,6 +141,7 @@ impl Pending {
             _ => (),
         }));
         let mut video = VideoOptions::new(codec, delivery);
+        video.control_timing = audio.control_timing();
         video.auto_hevc_fallback = preference == Preference::Auto && hevc;
         video.local_cursor = local_cursor && !read_only;
         let input = input

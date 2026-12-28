@@ -26,6 +26,7 @@ pub enum Login {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Session {
+    Ask,
     Share,
     Virtual,
     HighPerformance,
@@ -50,6 +51,14 @@ pub struct Config {
     pub discovery: Option<IpAddr>,
     pub report: bool,
     pub language: Option<String>,
+}
+
+pub(super) fn signal(report: bool, value: &str) {
+    if report {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "HU:{value}");
+        let _ = stdout.flush();
+    }
 }
 
 impl Config {
@@ -86,7 +95,8 @@ impl Config {
         let session = match get("--session") {
             Some("highperf") if !ssh => Session::HighPerformance,
             Some("virtual" | "highperf") => Session::Virtual,
-            _ => Session::Share,
+            Some("share") => Session::Share,
+            _ => Session::Ask,
         };
         let resolution = match get("--density") {
             Some("physical") => VirtualResolution::Physical,
@@ -180,15 +190,12 @@ impl Config {
     }
 
     pub fn signal(&self, value: &str) {
-        if self.report {
-            let mut stdout = std::io::stdout().lock();
-            let _ = writeln!(stdout, "HU:{value}");
-            let _ = stdout.flush();
-        }
+        signal(self.report, value);
     }
 
     pub fn is_virtual(&self) -> bool {
-        self.login == Login::Account && self.session != Session::Share
+        self.login == Login::Account
+            && matches!(self.session, Session::Virtual | Session::HighPerformance)
     }
 
     pub fn hp(&self) -> bool {
@@ -196,6 +203,16 @@ impl Config {
     }
 
     pub fn plan(&mut self) -> Result<Plan, String> {
+        if self.login == Login::Account
+            && self.session == Session::Ask
+            && self.profile.virtual_resolution == VirtualResolution::FixedWindow
+        {
+            self.session = if self.profile.ssh {
+                Session::Virtual
+            } else {
+                Session::HighPerformance
+            };
+        }
         let mut profile = self.profile.clone();
         profile.virtual_display = self.is_virtual();
         profile.screen = if profile.virtual_display {

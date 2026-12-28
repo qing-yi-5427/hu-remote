@@ -7,6 +7,29 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
+/// Display choices the authenticated Mac will accept. A command-2 grant
+/// and an HP-only route are different authorities. The latter must never
+/// unlock an unconfirmed standard framebuffer.
+pub struct DisplayOffer {
+    pub console_user: String,
+    pub shared: bool,
+    pub virtual_display: bool,
+    pub high_performance: bool,
+}
+
+pub enum DisplayChoice {
+    /// Observer callbacks may leave an explicit launcher choice unchanged.
+    Configured,
+    Shared,
+    Virtual {
+        size: crate::hp_control::DisplayRequest,
+        video: Option<crate::VideoOptions>,
+    },
+}
+
+pub type DisplayChooser =
+    std::sync::Arc<dyn Fn(DisplayOffer) -> Result<DisplayChoice, Error> + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct AdvancedOptions {
     /// An initially view-only connection cannot be promoted by remote traffic.
@@ -18,6 +41,8 @@ pub struct AdvancedOptions {
     /// Width and height in Mac points, followed by backing scale (1 or 2).
     pub virtual_size: Option<(u32, u32, u8)>,
     pub video: Option<crate::VideoOptions>,
+    /// Interactive Mac-account selection before the first display request.
+    pub choose_display: Option<DisplayChooser>,
 }
 
 pub enum StudioEvent {

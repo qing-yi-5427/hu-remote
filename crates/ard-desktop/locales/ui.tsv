@@ -483,3 +483,9 @@ Windows 文件	Windows file
 高性能虚拟屏幕与声音	High Performance virtual screen with sound
 上次会话的视频设备仍在关闭，请稍后重试。	The previous video session is still closing. Try again shortly.
 连接进程意外结束。	The connection process ended unexpectedly.
+{} 正在使用这台 Mac 的显示器。	{} is using this Mac's display.
+已登录为 {}	Signed in as {}
+继续	Continue
+自动选择	Automatic
+视频编码	Video codec
+连接时选择	Choose when connecting

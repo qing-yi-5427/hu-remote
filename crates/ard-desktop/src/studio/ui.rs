@@ -31,6 +31,7 @@ fn choices<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choices
 impl Studio {
     fn form(&mut self, ctx: &egui::Context) {
         let mut start = false;
+        let mut answer = false;
         let busy = self.task.is_some() || self.retry_at.is_some() || self.config.autostart;
         egui::CentralPanel::default().show(ctx, |ui| {
             let width = ui.available_width().min(486.);
@@ -53,6 +54,87 @@ impl Studio {
                                     });
                                 });
                                 ui.add_space(16.);
+                                if let Some(question) = &mut self.selection.question {
+                                    let cfg = &mut self.config;
+                                    let profile = &mut cfg.profile;
+                                    theme::hint(
+                                        ui,
+                                        crate::i18n::tf("已登录为 {}", &[&profile.username]),
+                                    );
+                                    if !question.offer.console_user.is_empty() {
+                                        ui.label(crate::i18n::tf(
+                                            "{} 正在使用这台 Mac 的显示器。",
+                                            &[&question.offer.console_user],
+                                        ));
+                                    }
+                                    ui.add_space(10.);
+                                    for (mode, label) in [
+                                        (Session::Share, "共享 Mac 当前屏幕"),
+                                        (Session::Virtual, "专用虚拟屏幕"),
+                                        (Session::HighPerformance, "高性能虚拟屏幕与声音"),
+                                    ] {
+                                        ui.add_enabled_ui(
+                                            question.allows(mode, profile.ssh),
+                                            |ui| {
+                                                ui.radio_value(
+                                                    &mut question.session,
+                                                    mode,
+                                                    t(label),
+                                                );
+                                            },
+                                        );
+                                    }
+                                    if question.session != Session::Share {
+                                        choices(
+                                            ui,
+                                            "虚拟屏尺寸",
+                                            &mut profile.virtual_resolution,
+                                            RESOLUTIONS,
+                                        );
+                                        if profile.virtual_resolution
+                                            == VirtualResolution::FixedWindow
+                                        {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut cfg.fixed)
+                                                    .char_limit(24)
+                                                    .desired_width(f32::INFINITY),
+                                            );
+                                        }
+                                    }
+                                    if question.session == Session::HighPerformance {
+                                        use profiles::VideoCodec::*;
+                                        choices(
+                                            ui,
+                                            "视频编码",
+                                            &mut profile.video_codec,
+                                            &[(Auto, "自动选择"), (H264, "H.264"), (Hevc, "HEVC")],
+                                        );
+                                    }
+                                    ui.add_space(12.);
+                                    let ready = question.session != Session::HighPerformance
+                                        || self.probe.is_none();
+                                    ui.horizontal(|ui| {
+                                        if theme::button(ui, t("取消"), false).clicked() {
+                                            self.detach();
+                                            self.message.clear();
+                                            self.failures = 0;
+                                            self.config.signal("MANUAL");
+                                        } else {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    answer = ui
+                                                        .add_enabled_ui(ready, |ui| {
+                                                            theme::button(ui, t("继续"), true)
+                                                                .clicked()
+                                                        })
+                                                        .inner;
+                                                },
+                                            );
+                                        }
+                                    });
+                                    return;
+                                }
                                 if busy {
                                     ui.horizontal(|ui| {
                                         ui.spinner();
@@ -125,6 +207,7 @@ impl Studio {
                                 }
                                 ui.add_space(6.);
                                 let modes = [
+                                    (Session::Ask, "连接时选择"),
                                     (Session::Share, "共享 Mac 当前屏幕"),
                                     (Session::Virtual, "专用虚拟屏幕"),
                                     (Session::HighPerformance, "高性能虚拟屏幕与声音"),
@@ -134,9 +217,9 @@ impl Studio {
                                         ui,
                                         "会话",
                                         &mut cfg.session,
-                                        &modes[..if cfg.profile.ssh { 2 } else { 3 }],
+                                        &modes[..if cfg.profile.ssh { 3 } else { 4 }],
                                     );
-                                    if cfg.is_virtual() {
+                                    if cfg.session != Session::Share {
                                         ui.add_space(6.);
                                         choices(
                                             ui,
@@ -176,6 +259,9 @@ impl Studio {
                     ui.add_space(16.);
                 });
         });
+        if answer && let Err(error) = self.answer(ctx) {
+            self.end(ctx, error, false, false);
+        }
         if start {
             self.failures = 0;
             if let Err(e) = self.start(ctx) {

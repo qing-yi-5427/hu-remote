@@ -1,6 +1,6 @@
 mod advanced;
 mod auth;
-pub use advanced::{AdvancedOptions, StudioEvent};
+pub use advanced::{AdvancedOptions, DisplayChoice, DisplayChooser, DisplayOffer, StudioEvent};
 mod display;
 mod gestures;
 pub use display::RemoteDisplay;

@@ -829,6 +829,8 @@ impl Shared {
 }
 
 struct ReadDeadline {
+    #[cfg(windows)]
+    control_timing: Option<crate::hp_media::ControlTiming>,
     socket: TcpStream,
     end: Option<Instant>,
     received_bytes: Arc<AtomicU64>,
@@ -842,6 +844,13 @@ impl Read for ReadDeadline {
             }
             match self.socket.read(out) {
                 Ok(count) => {
+                    #[cfg(windows)]
+                    if self.end.is_some()
+                        && count != 0
+                        && let Some(timing) = &self.control_timing
+                    {
+                        timing.observe(&self.socket);
+                    }
                     self.received_bytes
                         .fetch_add(count as u64, Ordering::Relaxed);
                     return Ok(count);
@@ -962,6 +971,11 @@ pub fn connect_advanced(
     advanced: AdvancedOptions,
 ) -> Result<Session, Error> {
     validate(&options, display)?;
+    if advanced.choose_display.is_some()
+        && !matches!(options.auth, Authentication::MacAccount { .. })
+    {
+        return Err(Error::Input("显示选择需要 Mac 账户。"));
+    }
     if advanced.video.is_some() && display != DisplayMode::Virtual {
         return Err(Error::Input("高性能会话需要虚拟屏。"));
     }
@@ -1052,6 +1066,11 @@ fn open_session(
         inner: BufReader::with_capacity(
             64 * 1024,
             ReadDeadline {
+                #[cfg(windows)]
+                control_timing: advanced
+                    .as_ref()
+                    .and_then(|options| options.video.as_ref())
+                    .and_then(|video| video.control_timing.clone()),
                 socket: socket.try_clone()?,
                 end: Some(if consent {
                     Instant::now() + Duration::from_secs(90)
@@ -1071,23 +1090,52 @@ fn open_session(
         &mut reader,
         &mut writer.inner,
         &options.auth,
-        display,
         options.identity.as_ref(),
-        advanced.as_ref().is_some_and(|opts| opts.video.is_some()),
     )?;
     let mut advanced = advanced;
+    let mut display = display;
+    if let Some(options) = &mut advanced
+        && let Some(choose) = options.choose_display.take()
+    {
+        let before = Instant::now();
+        let selected = choose(init.offer())?;
+        cancellation.check()?;
+        // Charge only time waiting for an explicit local answer to the UI
+        // budget. Network reads still have their original, finite timeout.
+        if !matches!(selected, crate::DisplayChoice::Configured) {
+            let delay = before.elapsed();
+            if delay > Duration::from_secs(90) {
+                return Err(Error::Cancelled);
+            }
+            if let Some(end) = &mut reader.inner.get_mut().end {
+                *end += delay;
+            }
+        }
+        match selected {
+            crate::DisplayChoice::Configured => {}
+            crate::DisplayChoice::Shared => {
+                display = DisplayMode::Shared;
+                options.virtual_size = None;
+                options.video = None;
+            }
+            crate::DisplayChoice::Virtual { size, video } => {
+                size.mode()
+                    .map_err(|_| Error::Input("虚拟屏幕尺寸无效。"))?;
+                display = DisplayMode::Virtual;
+                options.virtual_size = Some((size.width, size.height, size.scale));
+                options.video = video;
+            }
+        }
+    }
     let video = advanced.as_mut().and_then(|opts| opts.video.take());
+    let virtual_granted = init.select(&mut reader, &mut writer.inner, display, video.is_some())?;
     let mut ext = AdvancedState::new(advanced, display, init.bitmap, observe);
     if display == DisplayMode::Virtual && ext.enabled {
         let request = ext
             .virtual_size
             .map(|(w, h, s)| crate::hp_control::DisplayRequest::new(w, h, s));
         let video = video.filter(|_| crate::hp_control::offers_high_performance(&init.bitmap));
-        ext.route = Some(crate::video::Route::new(
-            init.virtual_granted,
-            video,
-            request,
-        )?);
+        ext.route = Some(crate::video::Route::new(virtual_granted, video, request)?);
     }
     drop(options);
     let native = init.native;

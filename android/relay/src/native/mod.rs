@@ -224,6 +224,7 @@ impl Route {
                 prefer_main: false,
                 virtual_size: options.virtual_size,
                 video,
+                ..Default::default()
             },
         )?;
         Ok((session, reduced.get()))
