@@ -1,0 +1,93 @@
+package top.qyvega.hu
+
+import android.content.ClipData
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.os.Build
+import android.os.SystemClock
+import android.view.ContentInfo
+import android.view.View
+import android.widget.EditText
+import android.widget.TextView
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Test
+
+/** Run this class alone in a fresh isolated upgrade APK. No clipboard access or connection. */
+class EditorAddressAndroidTest {
+    private fun MainActivity.find(label: String, flags: Int): View {
+        val matches = arrayListOf<View>()
+        root.findViewsWithText(matches, t(label), flags)
+        return matches.first { it.isShown &&
+            (it.contentDescription == t(label) || (it as? TextView)?.text == t(label)) }
+    }
+
+    private fun MainActivity.field(label: String) =
+        find(label, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION) as EditText
+
+    private fun MainActivity.save() = check(find("保存", View.FIND_VIEWS_WITH_TEXT).performClick())
+
+    private fun EditText.paste(value: String) {
+        requestFocus()
+        selectAll()
+        val clip = ClipData.newPlainText("fixture", value)
+        check(performReceiveContent(ContentInfo.Builder(clip, ContentInfo.SOURCE_CLIPBOARD).build()) == null)
+    }
+
+    @Test fun pasteCorrectRotateAndSave() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        check(BuildConfig.DEBUG && context.packageName == "top.qyvega.hu.nativeqa.upgrade.debug")
+        check(Build.VERSION.SDK_INT >= 31 && Build.HARDWARE in listOf("ranchu", "goldfish"))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            var initial = 0
+            scenario.onActivity { a ->
+                check(a.vault.profiles().isEmpty())
+                a.edit()
+                val host = a.field("IP 地址或主机名")
+                val port = a.field("端口")
+                val user = a.field("Mac 用户名")
+                user.setText("fixture")
+                host.requestFocus()
+                host.paste("vnc://other:invalid@mac.local:5922/")
+                a.save()
+                check(a.editor != null && a.vault.profiles().isEmpty() && user.text.toString() == "fixture")
+                check(port.text.toString() == "5900")
+                host.setText("mac.local:")
+                host.append("5")
+                check(host.text.toString() == "mac.local:5" && port.text.toString() == "5900")
+                host.append("921")
+                port.requestFocus()
+                check(host.text.toString() == "mac.local" && port.text.toString() == "5921")
+                host.requestFocus()
+                host.paste("VnC://[2001:db8::2]:０５９２２/")
+                check(host.text.toString() == "2001:db8::2" && port.text.toString() == "5922")
+                port.setText("5923")
+                host.paste("vnc://Mac.local/")
+                check(host.text.toString() == "Mac.local" && port.text.toString() == "5923")
+                initial = a.resources.configuration.orientation
+                a.requestedOrientation = if (initial == Configuration.ORIENTATION_PORTRAIT)
+                    ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
+            val deadline = SystemClock.elapsedRealtime() + 5000
+            var rotated = false
+            while (!rotated && SystemClock.elapsedRealtime() < deadline) {
+                SystemClock.sleep(50)
+                scenario.onActivity { rotated = it.resources.configuration.orientation != initial }
+            }
+            check(rotated)
+            scenario.onActivity { a ->
+                a.save()
+                val saved = a.vault.profiles().single()
+                check(saved.host == "Mac.local" && saved.port == 5923 && saved.user == "fixture")
+                val old = saved.copy(remember = true, fallback = "backup.local", sshHost = "tunnel.local")
+                a.vault.save(old, Login("fixture-only"))
+                a.edit(old)
+                a.field("IP 地址或主机名").paste("Mac.local:5924")
+                check(a.field("端口").text.toString() == "5924")
+                a.save()
+                check(a.session == null && a.editor != null && a.vault.profiles().single() == old)
+                check(a.vault.load(old).password == "fixture-only")
+            }
+        }
+    }
+}

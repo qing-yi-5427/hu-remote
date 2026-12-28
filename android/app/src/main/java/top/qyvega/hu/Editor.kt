@@ -10,6 +10,7 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
@@ -76,8 +77,29 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
                 else a.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(windowToken,0)
                 true
             }
-            setOnFocusChangeListener { _, focused -> if (focused) post { reveal(this) } }
+            setOnFocusChangeListener { _, focused ->
+                if (focused) post { reveal(this) }
+                else if (this === fields["host"]) splitAddress()
+            }
+            // Accept a whole paste immediately. Let typing and composing finish on blur or save.
+            if (key == "host") addTextChangedListener(object : android.text.TextWatcher {
+                private var whole = false
+                override fun beforeTextChanged(s: CharSequence,start:Int,count:Int,after:Int) {
+                    whole = start == 0 && count == s.length && after > 1
+                }
+                override fun onTextChanged(s: CharSequence,start:Int,before:Int,count:Int) = Unit
+                override fun afterTextChanged(s: android.text.Editable) {
+                    if (whole && BaseInputConnection.getComposingSpanStart(s) < 0) splitAddress()
+                }
+            })
         }
+    }
+
+    private fun splitAddress() {
+        val field = fields["host"] ?: return
+        val (host,port) = screenSharingAddress(field.text.toString()) ?: return
+        field.text.replace(0,field.length(),host)
+        if (port != null) fields["port"]?.setText(port.toString())
     }
 
     private fun reveal(field: EditText) {
@@ -305,6 +327,7 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
     }
 
     private fun submit(connect: Boolean) {
+        splitAddress()
         snapshot()
         val p = model
         val bad = when {

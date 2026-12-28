@@ -102,6 +102,24 @@ internal fun hostText(value: String): String {
     return text
 }
 
+// Only the primary editor accepts a Screen Sharing address. A missing port keeps the current field.
+internal fun screenSharingAddress(value: String): Pair<String,Int?>? {
+    val text = addressText(value)
+    val uri = text.startsWith("vnc://",ignoreCase=true)
+    val address = if (uri) text.substring(6).removeSuffix("/") else text
+    // Split after ']' or at the first colon, never at the end of a bare IPv6 literal.
+    val end = if (address.startsWith('[')) address.indexOf(']') + 1
+        else address.indexOf(':').let { if (it < 0) address.length else it }
+    val literal = address.substring(0,end)
+    if (!validHost(literal)) return null
+    if (end == address.length) return if (uri) hostText(literal) to null else null
+    if (address[end] != ':') return null
+    val digits = address.substring(end+1)
+    if (digits.length !in 1..5 || digits.any { it !in '0'..'9' }) return null
+    val port = digits.toInt()
+    return if (port in 1..65535) hostText(literal) to port else null
+}
+
 private fun validIpv4(value: String): Boolean {
     val octets = value.split('.')
     return octets.size == 4 && octets.all {
