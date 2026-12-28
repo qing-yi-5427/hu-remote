@@ -1367,6 +1367,69 @@ mod tests {
     }
 
     #[test]
+    fn virtual_request_is_sent_once_after_tunnel_ack_when_login_was_not_granted() {
+        use crate::hp_control::{DisplayRequest, VideoCodec, virtual_display_message};
+        use crate::video::{Route, VideoOptions};
+        use aes::cipher::{BlockEncrypt, KeyInit};
+        use std::io::Read;
+
+        let size = Some(DisplayRequest::new(1920, 1080, 2));
+        let request = virtual_display_message(size).unwrap();
+        for granted in [false, true] {
+            let mut rfb = MemoryRfb::new();
+            let video = VideoOptions::new(VideoCodec::H264, Arc::new(|_| {}));
+            Arc::get_mut(&mut rfb.shared).unwrap().advanced.route =
+                Some(Route::new(granted, Some(video), size).unwrap());
+            setup(&rfb.shared, &rfb.outbound, 2, 1, FrameQuality::FullColor).unwrap();
+            let setup = std::mem::take(&mut rfb.outbound.lock().unwrap().inner);
+            assert_eq!(&setup[66..70], &[10, 0, 0, u8::from(granted)]);
+            let mut messages = &setup[70..];
+            if granted {
+                messages = messages.strip_prefix(&request[..]).unwrap();
+            }
+            assert!(messages.starts_with(&crate::display::select_message(None)));
+            assert!(!messages.windows(request.len()).any(|w| w == request));
+
+            // A successful 1103 consumes the login material once. The ACK
+            // ends the plaintext stream and the next record is encrypted.
+            let login = [3; 16];
+            let key = [5; 16];
+            let iv = [7; 16];
+            rfb.protocol = Protocol::new(2, 1, Some(login.into())).unwrap();
+            let mut message = vec![0, 0, 0, 1];
+            message.extend_from_slice(&[0; 8]);
+            message.extend_from_slice(&1103i32.to_be_bytes());
+            message.extend_from_slice(&1u32.to_be_bytes());
+            for block in [key, iv] {
+                let mut block = block.into();
+                aes::Aes128::new(&login.into()).encrypt_block(&mut block);
+                message.extend_from_slice(&block);
+            }
+            let mut reader = Inbound {
+                inner: message.as_slice(),
+                tunnel: None,
+            };
+            rfb.protocol
+                .read_message(&mut reader, &rfb.outbound, &rfb.shared)
+                .unwrap();
+            let response = std::mem::take(&mut rfb.outbound.lock().unwrap().inner);
+            assert_eq!(&response[..8], &[18, 0, 0, 2, 0, 1, 0, 0]);
+            let mut encrypted = Inbound {
+                inner: &response[8..],
+                tunnel: Some(Tunnel::new(&key, iv)),
+            };
+            if !granted {
+                let mut actual = vec![0; request.len()];
+                encrypted.read_exact(&mut actual).unwrap();
+                assert_eq!(actual, request);
+            }
+            assert!(encrypted.inner.is_empty());
+            assert!(rfb.receive(&[(1103, [0; 4], &message[16..])]).is_err());
+            assert!(rfb.outbound.lock().unwrap().inner.is_empty());
+        }
+    }
+
+    #[test]
     fn reconnect_as_viewer_never_requests_a_transient_control_grant() {
         for (locked, paused) in [(true, true), (false, true), (true, false), (false, false)] {
             let (rfb, control) = resume_rfb(locked, paused);

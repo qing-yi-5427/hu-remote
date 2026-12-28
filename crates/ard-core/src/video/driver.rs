@@ -63,6 +63,9 @@ impl<'a> Driver<'a> {
             cfg.auto_hevc_fallback = opts.auto_hevc_fallback;
             cfg.allow_stripe_fallback &= opts.allow_stripe_fallback;
             driver.hp = Some(HpSession::new(cfg, route.now()));
+            if route.media_only {
+                driver.feed(Input::InitialDisplayReady(false))?;
+            }
             driver.bind()?;
             opts.wait_for_decoder();
             driver.feed(Input::Encrypted)?;
@@ -185,6 +188,11 @@ impl<'a> Driver<'a> {
     }
 
     fn conditions(&mut self) -> Result<(), Error> {
+        if self.route.media_only && self.hp.as_ref().is_some_and(|s| s.state() == State::Idle) {
+            self.feed(Input::InitialDisplayReady(
+                self.route.reported_virtual() == Some(true),
+            ))?;
+        }
         self.feed(Input::CanWaitForVirtual(self.route.can_wait()))?;
         self.feed(Input::GeometryPending(self.route.geometry_pending()))
     }

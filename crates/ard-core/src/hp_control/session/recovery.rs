@@ -45,6 +45,10 @@ impl HpSession {
             if let Some(at) = self.message_at {
                 if !self.encrypted && self.now - at >= ENCRYPTION_MS {
                     self.fail(Failure::NoEncryption);
+                } else if !self.display_ready
+                    && self.now - at >= super::super::route::ROUTE_TIMEOUT_MS
+                {
+                    self.fail(Failure::NoVirtualDisplay);
                 }
             } else if self.now - self.started >= MESSAGE1_MS {
                 if !self.stats.message1_grace {

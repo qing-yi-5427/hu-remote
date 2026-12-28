@@ -152,6 +152,7 @@ pub(crate) fn setup(
         send(writer, &[0x0a, 0, 0, u8::from(control)])?;
         if let Some(route) = route
             && (hp || route.request.is_some())
+            && !route.media_only
         {
             let message = crate::hp_control::virtual_display_message(route.request)
                 .map_err(|_| invalid("虚拟屏幕尺寸无效。"))?;
@@ -834,6 +835,14 @@ impl Protocol {
             drop(outbound);
             if let Some(route) = &shared.advanced.route {
                 route.encrypted();
+                // A request during setup can cause both virtual reports to
+                // arrive before 1103. An untrusted report cannot authorize
+                // HP. A duplicate 1103 is rejected before reaching this code.
+                if route.media_only {
+                    let message = crate::hp_control::virtual_display_message(route.request)
+                        .map_err(|_| invalid("虚拟屏幕尺寸无效。"))?;
+                    send(writer, &message)?;
+                }
                 #[cfg(feature = "qa")]
                 if std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some() {
                     eprintln!("HU:ROUTE:{} encrypted", route.now());
@@ -902,7 +911,13 @@ impl Protocol {
             if std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some() {
                 eprintln!(
                     "HU:ROUTE:{} display v{} flags={} {}x{} rect={}x{} action={action:?}",
-                    route.now(), info.version, info.flags, info.width, info.height, width, height
+                    route.now(),
+                    info.version,
+                    info.flags,
+                    info.width,
+                    info.height,
+                    width,
+                    height
                 );
             }
             if action != crate::hp_control::GateAction::None {

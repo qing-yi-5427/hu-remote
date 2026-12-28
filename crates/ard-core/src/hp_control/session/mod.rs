@@ -90,6 +90,7 @@ pub enum Failure {
     NoMessage1,
     BadMessage1,
     NoEncryption,
+    NoVirtualDisplay,
     Offer,
     NoAnswer,
     BadAnswer,
@@ -113,6 +114,7 @@ impl Failure {
             Self::NoMessage1 => "no-message1",
             Self::BadMessage1 => "bad-message1",
             Self::NoEncryption => "no-encryption",
+            Self::NoVirtualDisplay => "no-virtual-display",
             Self::Offer => "offer",
             Self::NoAnswer => "no-answer",
             Self::BadAnswer => "bad-answer",
@@ -144,6 +146,9 @@ pub enum Input<'a> {
     Message1(&'a [u8]),
     Answer(&'a [u8]),
     CanWaitForVirtual(bool),
+    /// Without a virtual login, hold the first offer until the encrypted
+    /// display identity is known. Independent of the decoded picture gate.
+    InitialDisplayReady(bool),
     Tick,
     Reoffer,
     Hold,
@@ -253,6 +258,7 @@ pub struct HpSession {
     encrypted: bool,
     message_at: Option<u64>,
     can_wait: bool,
+    display_ready: bool,
     visible: bool,
     held: bool,
     restart_pending: bool,
@@ -292,6 +298,7 @@ impl HpSession {
             encrypted: false,
             message_at: None,
             can_wait: false,
+            display_ready: true,
             visible: true,
             held: false,
             restart_pending: false,
@@ -391,6 +398,10 @@ impl HpSession {
             }
             Input::Answer(payload) => self.answer(payload),
             Input::CanWaitForVirtual(value) => self.can_wait = value,
+            Input::InitialDisplayReady(ready) if self.state == State::Idle => {
+                self.display_ready = ready;
+                self.maybe_offer();
+            }
             Input::Tick => self.tick(),
             Input::Reoffer
                 if self.state == State::Streaming && !self.reoffering() && !self.held =>
@@ -501,6 +512,7 @@ impl HpSession {
 
     fn maybe_offer(&mut self) {
         if self.state == State::Idle
+            && self.display_ready
             && self.media_ready
             && self.encrypted
             && self.message_at.is_some()
@@ -512,6 +524,7 @@ impl HpSession {
 
     fn offer(&mut self) {
         if !self.encrypted
+            || !self.display_ready
             || !self.media_ready
             || self.message_at.is_none()
             || self.pending.is_some()

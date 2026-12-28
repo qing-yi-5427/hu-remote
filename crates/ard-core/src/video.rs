@@ -150,6 +150,9 @@ impl Ownership {
 pub(crate) struct Route {
     pub options: Option<VideoOptions>,
     pub request: Option<DisplayRequest>,
+    /// Without an ARD command 2 grant, the HP request must be sent in
+    /// the tunnel and the first offer must await encrypted DisplayInfo2.
+    pub media_only: bool,
     pub started: Instant,
     pub progress: Arc<Progress>,
     pub quiet: AtomicBool,
@@ -180,6 +183,7 @@ impl Route {
     ) -> Result<Self, Error> {
         let gate = VirtualGate::new(true, granted, options.is_some(), request)?;
         Ok(Self {
+            media_only: !granted && options.is_some(),
             options,
             request,
             started: Instant::now(),

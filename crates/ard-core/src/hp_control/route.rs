@@ -9,7 +9,7 @@ use super::{DisplayMode, DisplayRequest, Video};
 use crate::Error;
 
 type Size = (u16, u16);
-const ROUTE_TIMEOUT_MS: u64 = 7000;
+pub(super) const ROUTE_TIMEOUT_MS: u64 = 7000;
 const SLEEP_DEBOUNCE_MS: u64 = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

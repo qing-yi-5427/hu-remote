@@ -95,6 +95,38 @@ fn startup_deadlines_do_not_release_keys_early() {
 }
 
 #[test]
+fn media_only_route_never_offers_to_the_console_while_waiting_for_a_virtual_display() {
+    for confirmed in [false, true] {
+        let mut s = HpSession::new(Config::default(), 0);
+        s.handle(Input::InitialDisplayReady(false), 0);
+        s.handle(Input::MediaReady, 1);
+        s.handle(Input::Encrypted, 2);
+        s.handle(Input::Message1(&hello()), 3);
+        assert!(s.handle(Input::InitialDisplayReady(false), 250).is_empty());
+        assert!(s.handle(Input::Tick, 7002).is_empty());
+        assert_eq!(s.stats().offers, 0);
+        if confirmed {
+            assert!(matches!(
+                s.handle(Input::InitialDisplayReady(true), 7002).as_slice(),
+                [
+                    Action::State(State::Offering),
+                    Action::Offer { generation: 1, .. }
+                ]
+            ));
+            assert!(s.handle(Input::InitialDisplayReady(true), 7003).is_empty());
+            assert_eq!(s.stats().offers, 1);
+        } else {
+            assert!(matches!(
+                s.handle(Input::Tick, 7003).as_slice(),
+                [Action::State(State::Failed(Failure::NoVirtualDisplay))]
+            ));
+            assert!(s.handle(Input::InitialDisplayReady(true), 7004).is_empty());
+            assert_eq!(s.stats().offers, 0);
+        }
+    }
+}
+
+#[test]
 fn avc_layout_uses_backing_pixels_and_respects_platform() {
     let layout = |w, h, scale, android| {
         Config::for_display(
