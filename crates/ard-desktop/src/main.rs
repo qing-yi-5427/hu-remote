@@ -1409,7 +1409,7 @@ fn main() -> eframe::Result {
     let mut args = std::env::args().skip(1);
     let first = args.next();
     if first.as_deref() == Some("--hu-probe-hevc") {
-        studio::probe_hevc();
+        studio::probe_hevc(args.next().as_deref() == Some("--software"));
     }
     if first.as_deref() == Some("--native-studio") {
         return studio::run(args);

@@ -98,7 +98,7 @@ def inspect_rows(rows, sent, stripes, hz, launch):
 
 
 def native_samples(window, peer, raw):
-    videos = [s["video"] for s in window["samples"] if s.get("video")]
+    videos = [s["video"] for s in window.get("samples", []) if s.get("video")]
     backends = sorted({v.get("backend") or "unknown" for v in videos})
     problems = []
     if (
@@ -106,7 +106,7 @@ def native_samples(window, peer, raw):
         or "unknown" in backends
         or any(
             v["codec"].lower() != raw["mode"]
-            or v["pixels"] != peer["size"]
+            or tuple(v["pixels"]) != tuple(peer["size"])
             or v["stripes"] != peer["stripes"]
             for v in videos
         )
@@ -139,10 +139,12 @@ def report(path, hz=None):
     ):
         errors.append("missing or inconsistent HEVC VUI")
     backends = None
-    if raw["mode"] == "hevc" and raw["build"] == "native":
+    if raw["build"] == "native" and (raw["mode"] == "hevc" or "backends" in raw):
         window = json.loads((path / "window.json").read_text(encoding="utf8"))
         backends, problems = native_samples(window, peer, raw)
-        errors.extend(problems)
+        errors.extend(e for e in problems if e not in errors)
+        if raw.get("backends", backends) != backends:
+            errors.append("backend report mismatch")
     rate = raw.get("qpc_hz") or hz
     if not rate:
         raise ValueError("missing QPC frequency")
@@ -163,6 +165,8 @@ def report(path, hz=None):
         driver_enabled=raw.get("driver_enabled"),
         backends=backends,
         interactive=raw.get("interactive"),
+        initial_codec=raw.get("initial_codec"),
+        requested_codec=raw.get("requested_codec"),
         size=peer["size"],
         stripes=peer["stripes"],
         **value,

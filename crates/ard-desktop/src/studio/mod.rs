@@ -1,6 +1,8 @@
 //! Native implementation of the independent Studio process. The parent keeps
 //! owning saved credentials and cancel/ack handling, exactly as in the launcher.
+mod codec;
 mod config;
+pub use codec::probe_hevc;
 mod controls;
 mod diagnostics;
 mod display;
@@ -31,12 +33,11 @@ use config::{Config, Login};
 use eframe::egui::{self, Vec2, ViewportCommand, vec2};
 use macdesk_studio::{
     keep_awake::{KeepAwake, Status as AwakeStatus},
-    native_video::{self, VideoSurface},
+    native_video::VideoSurface,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     io,
-    process::Command,
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
@@ -87,8 +88,7 @@ struct Studio {
     paused_control: bool,
     licenses: Option<licenses::Page>,
     form: form::Form,
-    probe: Option<Receiver<bool>>,
-    hevc: bool,
+    codecs: codec::Capabilities,
     first_update: bool,
     bar_pinned: bool,
     _appearance: Option<appearance::Watch>,
@@ -130,44 +130,6 @@ pub fn run(args: impl Iterator<Item = String>) -> eframe::Result {
     )
 }
 
-/// The driver can fail inside its own DLL. Isolate capability detection
-/// from both the credentials process and the real decoder.
-fn probe(ctx: &egui::Context) -> Option<Receiver<bool>> {
-    use std::os::windows::process::CommandExt;
-    let exe = std::env::current_exe().ok()?;
-    let (send, receive) = mpsc::channel();
-    let ctx = ctx.clone();
-    std::thread::Builder::new()
-        .name("hu-video-capabilities".into())
-        .spawn(move || {
-            let ready = (|| -> io::Result<bool> {
-                let mut child = Command::new(exe)
-                    .arg("--hu-probe-hevc")
-                    .creation_flags(0x08000000)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .spawn()?;
-                let deadline = Instant::now() + Duration::from_secs(6);
-                loop {
-                    if let Some(status) = child.try_wait()? {
-                        return Ok(status.success());
-                    }
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Ok(false);
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-            })()
-            .unwrap_or(false);
-            let _ = send.send(ready);
-            ctx.request_repaint();
-        })
-        .ok()?;
-    Some(receive)
-}
-
 impl Studio {
     fn new(cc: &eframe::CreationContext<'_>, config: Config, icon: &egui::IconData) -> Self {
         let ctx = &cc.egui_ctx;
@@ -192,14 +154,6 @@ impl Studio {
         window::set_resize_border(hwnd, true);
         let mut placement = window::Placement::default();
         let layout = layout::Layout::enter(&config, &mut placement, hwnd);
-        let probe = if config.direct_gpu
-            && !config.profile.ssh
-            && config.profile.video_codec == profiles::VideoCodec::Auto
-        {
-            probe(ctx)
-        } else {
-            None
-        };
         config.signal(&format!("WINDOW:{hwnd}"));
         #[cfg(feature = "qa")]
         let qa = qa::Probe::new(&config);
@@ -257,8 +211,7 @@ impl Studio {
             paused_control: false,
             licenses: None,
             form: form::Form::default(),
-            probe,
-            hevc: false,
+            codecs: codec::Capabilities::default(),
             first_update: true,
             bar_pinned: false,
             _appearance: appearance,
@@ -275,23 +228,26 @@ impl Studio {
 
     fn prepare_video(
         &mut self,
+        ctx: &egui::Context,
         req: Option<DisplayRequest>,
         read_only: bool,
     ) -> Result<Option<ard_core::VideoOptions>, String> {
         let video = if self.config.hp() {
+            let decision = self.codecs.decision(ctx, &self.config);
+            #[cfg(feature = "qa")]
+            self.config.signal(&format!("DECODER:{decision:?}"));
+            let plan = decision.plan()?;
             if self.surface.is_none() {
                 self.surface = Some(VideoSurface::new(self.hwnd)?);
             }
             let (pending, video) = media::Pending::prepare(
-                self.config.profile.video_codec,
-                self.hevc,
+                plan,
                 read_only,
                 self.local_cursor,
                 self.muted,
                 self.volume,
                 media::Output {
                     surface: self.surface.clone().unwrap(),
-                    nvdec: self.config.direct_gpu,
                     // Follow the window's active display, including SDR
                     // fallback when output capabilities cannot be established.
                     #[cfg(not(feature = "qa"))]
@@ -320,17 +276,19 @@ impl Studio {
             ctx.request_repaint_after(Duration::from_millis(16));
             return Ok(());
         }
-        if self.config.hp() && self.probe.is_some() {
+        self.form.hide(ctx);
+        if self.config.hp() && self.codecs.decision(ctx, &self.config) == codec::Decision::Checking
+        {
             self.config.autostart = true;
+            self.message = codec::Decision::Checking.message().into();
             return Ok(());
         }
-        self.form.hide(ctx);
         let mut plan = self.config.plan()?;
         let req = self.config.request(ctx, self.content(ctx));
         if self.config.is_virtual() && req.is_none() {
             return Err(t("虚拟屏幕尺寸无效。").into());
         }
-        let video = self.prepare_video(req, plan.profile.read_only)?;
+        let video = self.prepare_video(ctx, req, plan.profile.read_only)?;
         plan.advanced = Some(AdvancedOptions {
             view_only: plan.profile.read_only,
             resume_as_viewer: self.paused_control,
@@ -455,19 +413,7 @@ impl Studio {
     fn poll(&mut self, ctx: &egui::Context) {
         self.reap();
         self.selection.poll();
-        if let Some(probe) = &self.probe {
-            match probe.try_recv() {
-                Ok(value) => {
-                    self.hevc = value;
-                    self.probe = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.probe = None,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if self.config.autostart && (!self.config.hp() || self.probe.is_none())
-            || self.retry_at.is_some_and(|at| Instant::now() >= at)
-        {
+        if self.config.autostart || self.retry_at.is_some_and(|at| Instant::now() >= at) {
             self.config.autostart = false;
             if let Err(error) = self.start(ctx) {
                 self.end(ctx, error, false, false);
@@ -719,12 +665,4 @@ impl Drop for Studio {
         self.placement
             .leave_original(self.hwnd, self.mode.mini || self.mode.fullscreen);
     }
-}
-
-pub fn probe_hevc() -> ! {
-    let available =
-        std::thread::spawn(|| native_video::supported(ard_core::hp_control::VideoCodec::Hevc))
-            .join()
-            .unwrap_or(false);
-    std::process::exit(i32::from(!available))
 }

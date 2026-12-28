@@ -105,7 +105,7 @@ impl Studio {
             DisplayChoice::Shared
         } else {
             let size = request.ok_or(t("虚拟屏幕尺寸无效。"))?;
-            let video = self.prepare_video(request, profile.read_only)?;
+            let video = self.prepare_video(ctx, request, profile.read_only)?;
             DisplayChoice::Virtual { size, video }
         };
         self.selection

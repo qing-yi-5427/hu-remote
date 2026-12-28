@@ -14,7 +14,7 @@ pub(super) struct Probe {
     shot: bool,
     account_form: bool,
     form_end: bool,
-    answer: Option<config::Session>,
+    answer: Option<(config::Session, Option<profiles::VideoCodec>)>,
     answered: Vec<&'static str>,
     pub(super) quiet: bool,
     first: Option<Duration>,
@@ -67,9 +67,20 @@ impl Probe {
                 && config.session == config::Session::Ask
             {
                 match std::env::var("HU_QA_DISPLAY_ANSWER").as_deref() {
-                    Ok("share") => Some(config::Session::Share),
-                    Ok("virtual") => Some(config::Session::Virtual),
-                    Ok("h264" | "hevc") => Some(config::Session::HighPerformance),
+                    Ok("share") => Some((config::Session::Share, None)),
+                    Ok("virtual") => Some((config::Session::Virtual, None)),
+                    Ok("h264") => Some((
+                        config::Session::HighPerformance,
+                        Some(profiles::VideoCodec::H264),
+                    )),
+                    Ok("hevc") => Some((
+                        config::Session::HighPerformance,
+                        Some(profiles::VideoCodec::Hevc),
+                    )),
+                    Ok("auto") => Some((
+                        config::Session::HighPerformance,
+                        Some(profiles::VideoCodec::Auto),
+                    )),
                     _ => None,
                 }
             } else {
@@ -127,11 +138,16 @@ impl Probe {
             ctx.request_repaint();
             return;
         }
-        if let Some(session) = self.answer
+        if let Some((session, choice)) = self.answer
             && let Some(q) = &mut app.selection.question
-            && (session != config::Session::HighPerformance || app.probe.is_none())
         {
             q.session = session;
+            if let Some(choice) = choice {
+                app.config.profile.video_codec = choice;
+                if app.codecs.decision(ctx, &app.config) == codec::Decision::Checking {
+                    return;
+                }
+            }
             let result = match app.answer(ctx) {
                 Ok(()) => match session {
                     config::Session::Share => "share",

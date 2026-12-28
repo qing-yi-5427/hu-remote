@@ -23,7 +23,7 @@ from pathlib import Path
 
 from lan import ROOT, resolve, summarize
 from process_tree import run
-from submissions import source_errors
+from submissions import native_samples, source_errors
 
 BASELINE = "afe4b018d4af2e4be7384762237f56ed6b0652a63a936007cc94b94a381aa8d8"
 
@@ -262,6 +262,16 @@ def main():
     ap.add_argument("--media-only-route", action="store_true")
     ap.add_argument("--interactive", action="store_true")
     ap.add_argument(
+        "--auto-codec",
+        action="store_true",
+        help="use Automatic and require the codec named by --mode on the native loopback",
+    )
+    ap.add_argument(
+        "--initial-codec",
+        choices=("auto", "h264", "hevc"),
+        help="start the interactive fixture with this preference before selecting the requested codec",
+    )
+    ap.add_argument(
         "--chrome",
         type=int,
         nargs=2,
@@ -284,6 +294,13 @@ def main():
         ap.error("--chrome requires a native loopback virtual session of at least nine seconds")
     if args.interactive and (args.host or args.build != "native"):
         ap.error("automatic answers are restricted to native loopback")
+    hp = args.mode in ("h264", "hevc")
+    requested_codec = ("auto" if args.auto_codec else args.mode) if hp else None
+    initial_codec = args.initial_codec or requested_codec
+    if (args.auto_codec or args.initial_codec) and (args.host or args.build != "native" or not hp):
+        ap.error("automatic or changed codecs require a native high-performance loopback")
+    if args.initial_codec and not args.interactive:
+        ap.error("--initial-codec requires a post-login choice")
     if args.media_only_route and (args.host or args.build != "native" or args.mode != "h264"):
         ap.error("media-only route checks the encrypted native H.264 loopback")
     if bool(args.account) != bool(args.host):
@@ -311,7 +328,6 @@ def main():
         ap.error("published v0.3.5 hash mismatch")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    hp = args.mode in ("h264", "hevc")
     with tempfile.TemporaryDirectory(prefix="hu-pair-") as temp, peer(args, out, temp) as remote:
         host, port, user, password, state = remote
         if args.theme != "system":
@@ -356,7 +372,7 @@ def main():
                 ]
             )
         if hp:
-            argv.extend(["--codec", args.mode, "--native-gpu", "0" if args.no_nvdec else "1"])
+            argv.extend(["--codec", initial_codec, "--native-gpu", "0" if args.no_nvdec else "1"])
         if args.host:
             try:
                 argv.extend(["--discovery-ip", resolve(host)])
@@ -376,7 +392,7 @@ def main():
             env["HU_QA_CHROME"] = "1"
         env.pop("HU_QA_DISPLAY_ANSWER", None)
         if args.interactive:
-            env["HU_QA_DISPLAY_ANSWER"] = args.mode
+            env["HU_QA_DISPLAY_ANSWER"] = requested_codec or args.mode
         # Limit the browser argument to the reference child on LAN only.
         # Its WebAudio context can still decode, but must not play Mac sounds
         # on the user's speakers. Native QA mutes its own WASAPI frames.
@@ -433,11 +449,20 @@ def main():
                 errors.append("window geometry")
             if min(s["drag"] for s in samples.values()) < 24:
                 errors.append("insufficient caption drag area")
-    if args.interactive:
+    backends = None
+    if args.interactive or (hp and state and args.build == "native"):
         report = out / "window.json"
         ui = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else {}
-        if ui.get("display_answers") != [args.mode] or ui.get("first_ready_ms") is None:
+        if args.interactive and (
+            ui.get("display_answers") != [requested_codec or args.mode]
+            or ui.get("first_ready_ms") is None
+        ):
             errors.append("post-login display selection")
+        if hp:
+            backends, problems = native_samples(
+                ui, state, {"mode": args.mode, "driver_enabled": not args.no_nvdec}
+            )
+            errors.extend(problems)
     if (
         hp
         and args.build != "release"
@@ -454,6 +479,9 @@ def main():
         requested_motion_hz=args.hz if not hp and not args.host else None,
         media_only_route=args.media_only_route,
         interactive=args.interactive,
+        initial_codec=initial_codec,
+        requested_codec=requested_codec,
+        backends=backends,
         chrome=args.chrome,
         language=args.language,
         theme=args.theme,

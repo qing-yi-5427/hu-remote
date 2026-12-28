@@ -144,3 +144,15 @@ python -B tools/package_native.py --verify dist/native/preview-x64
 只需要 AAC 库时省略 `--hevc`。离线构建使用 `--offline --make-package $make --nasm-package $nasm`，两个路径分别为 `make-4.4.1-3-x86_64.pkg.tar.zst` 和 `nasm-3.02-win64.zip`。归档摘要由构建脚本校验。程序采用无默认特性的 release 配置，不启用 QA。脚本只写本地新目录，保留已存在的输出。更新源、安装、签名及发布均不在打包范围。
 
 `Windows-x64` 与 `Hu-Remote-native-Windows-x64.zip` 逐项核对。可替换解码库的完整源代码同包附带，`Hu-Remote-native-source.zip` 包含本次构建源码、所有标有 MPL 的派生文件和用于迁移对照的旧版代码。原生运行目录没有 JS、HTML、WASM 或额外浏览器运行时。源码归档从 Git 跟踪清单读取，解压后从 `native-source-files.txt` 重建，构建过程中源文件有变动即停止出包。另检验 x64 PE 普通导入和延迟导入、解码库导出、依赖图和嵌入标记。这些静态检查与实际进程树检查分开记录。
+
+### 高性能会话的解码器选择
+
+会话设置和登录后选屏使用同一策略。只有当前选择需要 HEVC 时才启动能力检查。硬件和软件分别用无账户参数、无标准输入的子进程检查，每项限时 6 秒。自动模式只有在 HEVC 4:4:4 硬解可用时才优先选择 HEVC，显式 H.264 无需等待任一检查。驱动明确报告不支持 4:4:4 时仍可使用 H.264 硬解。检查进程异常退出时自动模式避免重复进入 CUDA 驱动。
+
+显式 HEVC 优先 NVDEC，必要时另查包含 4:4:4 解码器的可替换动态库。禁用 NVDEC 时只检查软件路径。缺少解码器或检查异常均在客户端说明，支持重新检查和手动改选。自动协商仍然每次只提供一种编码，显式选择不会静默改用另一种编码。关闭原生 GPU 选项只关闭 NVDEC，D3D11 仍用于显示，H.264 也可使用 Media Foundation。
+
+用相同 QA 可执行文件与两套不同动态库运行下列命令。将 `--hardware-hevc` 设为本机实测的 4:4:4 硬解能力。脚本使用私有桌面、本地合成账户和两份不同的解码库，检查直接选择、自动选择、登录后更改，以及仅有 AAC 动态库并关闭硬解时能否在 TCP 连接前终止。保留进程、协议与提交失败，不能用单独的解码器测试替代。
+
+```powershell
+python -B qa/native/codec_matrix.py --aac $qaAacExe --compat $qaHevcExe --hardware-hevc yes --output .work/codec-matrix
+```

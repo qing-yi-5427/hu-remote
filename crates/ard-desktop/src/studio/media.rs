@@ -1,8 +1,8 @@
-use crate::{native_audio::WindowsAudio, profiles::VideoCodec as Preference};
+use crate::native_audio::WindowsAudio;
 use ard_core::{
     SessionControl, VideoOptions,
     hp_control::DisplayRequest,
-    hp_media::{MediaEvent, MediaStats, VideoCodec},
+    hp_media::{MediaEvent, MediaStats},
 };
 use eframe::egui;
 use macdesk_studio::{
@@ -45,7 +45,6 @@ impl Status {
 pub struct Output {
     pub surface: VideoSurface,
     pub wide: bool,
-    pub nvdec: bool,
     pub request: DisplayRequest,
 }
 
@@ -114,20 +113,14 @@ impl Pending {
         Retiring::new(self.input.retire(), &self.audio)
     }
 
-    pub fn prepare(
-        preference: Preference,
-        hevc: bool,
+    pub(super) fn prepare(
+        plan: super::codec::Plan,
         read_only: bool,
         local_cursor: bool,
         muted: bool,
         volume: f32,
         graphics: Output,
     ) -> Result<(Self, VideoOptions), String> {
-        let codec = match preference {
-            Preference::Auto if hevc => VideoCodec::Hevc,
-            Preference::Hevc => VideoCodec::Hevc,
-            _ => VideoCodec::H264,
-        };
         let input = VideoInput::default();
         let status: Arc<Mutex<Status>> = Arc::default();
         let audio = Arc::new(WindowsAudio::new(muted, volume).map_err(|e| e.to_string())?);
@@ -140,15 +133,15 @@ impl Pending {
             MediaEvent::Stats(stats) => events.lock().unwrap().network = Some(stats),
             _ => (),
         }));
-        let mut video = VideoOptions::new(codec, delivery);
+        let mut video = VideoOptions::new(plan.codec, delivery);
         video.control_timing = audio.control_timing();
-        video.auto_hevc_fallback = preference == Preference::Auto && hevc;
+        video.auto_hevc_fallback = plan.auto_fallback;
         video.local_cursor = local_cursor && !read_only;
         let input = input
             .prepare(
                 graphics.surface,
                 graphics.wide,
-                graphics.nvdec,
+                plan.nvdec,
                 Some((&mut video, graphics.request)),
             )
             .map_err(|e| e.to_string())?;

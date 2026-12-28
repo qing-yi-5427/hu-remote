@@ -1,6 +1,11 @@
 //! Native Studio launcher, credential entry and authenticated display choice.
 //! Keep these stages distinct. Explicit autostart still bypasses the form.
-use super::{Config, Login, Studio, config::Session, egui, licenses, profiles, t, theme, vec2};
+use super::{
+    Config, Login, Studio,
+    codec::{Capabilities, Decision},
+    config::Session,
+    egui, licenses, profiles, t, theme, vec2,
+};
 use crate::{home::VIRTUAL_DISPLAY_OPTIONS, i18n::tf, profiles::VirtualResolution, theme::Glyph};
 use egui::{Align, Color32, Context, Key, Layout, Response, Stroke, Ui, Vec2};
 
@@ -262,7 +267,39 @@ fn error(ui: &mut Ui, message: &str) {
     }
 }
 
-fn settings(ui: &mut Ui, cfg: &mut Config, message: &str) -> Action {
+fn video_choice(ui: &mut Ui, cfg: &mut Config, codecs: &mut Capabilities) -> bool {
+    use profiles::VideoCodec::*;
+    ui.add_space(2.);
+    choices(
+        ui,
+        "视频编码",
+        &mut cfg.profile.video_codec,
+        &[(Auto, "自动选择"), (H264, "H.264"), (Hevc, "HEVC")],
+    );
+    let decision = codecs.decision(ui.ctx(), cfg);
+    match decision {
+        Decision::Ready(plan) => {
+            if cfg.profile.video_codec == Hevc && !plan.nvdec {
+                theme::hint(ui, t("将使用 HEVC 4:4:4 软件解码，CPU 占用可能较高。"));
+            }
+            true
+        }
+        Decision::Checking => {
+            theme::hint(ui, decision.message());
+            false
+        }
+        Decision::Unavailable | Decision::Inconclusive => {
+            error(ui, decision.message());
+            if theme::button(ui, t("重新检查"), false).clicked() {
+                *codecs = Capabilities::default();
+                ui.ctx().request_repaint();
+            }
+            false
+        }
+    }
+}
+
+fn settings(ui: &mut Ui, cfg: &mut Config, message: &str, codecs: &mut Capabilities) -> Action {
     choices(
         ui,
         "登录方式",
@@ -296,15 +333,23 @@ fn settings(ui: &mut Ui, cfg: &mut Config, message: &str) -> Action {
     });
     ui.add_space(2.);
     dimensions(ui, cfg, account && cfg.session != Session::Share);
-    error(ui, message);
-    if submit {
+    let ready = !cfg.hp() || video_choice(ui, cfg, codecs);
+    // A failed autostart may have returned to this page. The inline status
+    // follows the current selection, even after switching to another codec.
+    if ![Decision::Unavailable, Decision::Inconclusive]
+        .iter()
+        .any(|d| d.message() == message)
+    {
+        error(ui, message);
+    }
+    if submit && ready {
         return Action::Connect;
     }
     footer(
         ui,
         ("开源许可", Action::Licenses),
         ("连接", Action::Connect),
-        true,
+        ready,
     )
 }
 
@@ -383,16 +428,8 @@ impl Studio {
             ui.add_space(4.);
             dimensions(ui, cfg, true);
         }
-        if question.session == Session::HighPerformance {
-            use profiles::VideoCodec::*;
-            ui.add_space(2.);
-            choices(
-                ui,
-                "视频编码",
-                &mut cfg.profile.video_codec,
-                &[(Auto, "自动选择"), (H264, "H.264"), (Hevc, "HEVC")],
-            );
-        }
+        let supported =
+            question.session != Session::HighPerformance || video_choice(ui, cfg, &mut self.codecs);
         let invalid = question.session != Session::Share
             && cfg.profile.virtual_resolution == VirtualResolution::FixedWindow
             && profiles::FixedWindowSize::parse(&cfg.fixed).is_none();
@@ -402,8 +439,7 @@ impl Studio {
                 t("请输入 640 × 480 至 16384 × 16384 像素的内容区尺寸。"),
             );
         }
-        let ready =
-            !invalid && (question.session != Session::HighPerformance || self.probe.is_none());
+        let ready = !invalid && supported;
         footer(
             ui,
             ("取消", Action::Cancel),
@@ -455,7 +491,7 @@ impl Studio {
         }
         ui.add_space(7.);
         match page {
-            Page::Settings => settings(ui, &mut self.config, &self.message),
+            Page::Settings => settings(ui, &mut self.config, &self.message, &mut self.codecs),
             Page::Account => credentials(ui, &mut self.config, &mut self.form, &self.message),
             Page::Display => self.display_choice(ui),
             Page::Progress => unreachable!(),

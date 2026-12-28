@@ -518,3 +518,8 @@ Windows 文件	Windows file
 输入源	Input source
 迟到	Late
 正在等待确认虚拟屏画面。	Waiting for the virtual display to be confirmed.
+将使用 HEVC 4:4:4 软件解码，CPU 占用可能较高。	HEVC 4:4:4 will use software decoding, which may increase CPU usage.
+无法确认本机的 HEVC 解码能力。请重试或选择 H.264。	Could not verify HEVC decoding support. Try again or select H.264.
+本机没有可用的 HEVC 4:4:4 解码器。请改用“自动选择”或 H.264。	No HEVC 4:4:4 decoder is available on this PC. Select Automatic or H.264.
+正在检查 HEVC 解码支持…	Checking HEVC decoding support…
+重新检查	Check again
