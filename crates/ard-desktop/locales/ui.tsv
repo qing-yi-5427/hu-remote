@@ -494,3 +494,8 @@ Windows 文件	Windows file
 选择会话	Choose a session
 应用	Apply
 预计 Mac 画面	Estimated Mac picture
+未能防止 Mac 休眠。请核实 Mac 的身份，再到高级设置中重置防休眠 SSH 主机密钥。	Could not keep the Mac awake. Verify the Mac’s identity before resetting its keep-awake SSH host key in Advanced settings.
+未能防止 Mac 休眠。请检查 Mac 账户、密码或 SSH 密钥，并确认该账户获准远程登录。	Could not keep the Mac awake. Check the Mac username, password or SSH key and allow Remote Login for that account.
+未能防止 Mac 休眠。请检查 SSH 用户是否可以在 Mac 上运行 caffeinate。	Could not keep the Mac awake. Check that the SSH account can run caffeinate on the Mac.
+未能防止 Mac 休眠。请确认 Mac 已开启“远程登录”，并检查 SSH 地址和网络。	Could not keep the Mac awake. Turn on Remote Login on the Mac and check the SSH address and network.
+虚拟屏已启用防休眠。	Keep awake is active for this virtual display.

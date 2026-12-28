@@ -4,7 +4,39 @@ use super::{
     AwakeStatus, Config, DisplayRequest, Studio, VirtualResolution, egui, form, profiles, t, theme,
 };
 use egui::{Align, Context, Layout, Ui, Vec2};
+use macdesk_studio::keep_awake::Failure;
 use profiles::FixedWindowSize;
+
+fn awake_text(status: AwakeStatus) -> &'static str {
+    t(match status {
+        AwakeStatus::Active => "虚拟屏已启用防休眠。",
+        AwakeStatus::Failed(Failure::Connection) => {
+            "未能防止 Mac 休眠。请确认 Mac 已开启“远程登录”，并检查 SSH 地址和网络。"
+        }
+        AwakeStatus::Failed(Failure::HostKey) => {
+            "未能防止 Mac 休眠。请核实 Mac 的身份，再到高级设置中重置防休眠 SSH 主机密钥。"
+        }
+        AwakeStatus::Failed(Failure::Authentication) => {
+            "未能防止 Mac 休眠。请检查 Mac 账户、密码或 SSH 密钥，并确认该账户获准远程登录。"
+        }
+        AwakeStatus::Failed(Failure::Assertion) => {
+            "未能防止 Mac 休眠。请检查 SSH 用户是否可以在 Mac 上运行 caffeinate。"
+        }
+    })
+}
+
+pub(super) fn report_awake(ctx: &Context, viewer: &mut super::Viewer, status: AwakeStatus) {
+    let millis = if status == AwakeStatus::Active {
+        2500
+    } else {
+        10_000
+    };
+    viewer.notice_for(
+        ctx,
+        awake_text(status),
+        std::time::Duration::from_millis(millis),
+    );
+}
 
 #[derive(Clone)]
 struct Size {
@@ -125,7 +157,7 @@ impl Dialog {
             if self.keep_awake && app.config.profile.keep_awake {
                 match app.keep_status {
                     Some(AwakeStatus::Active) => theme::hint(ui, t("已启用")),
-                    Some(AwakeStatus::Failed(_)) => theme::hint(ui, t("未能保持 Mac 唤醒")),
+                    Some(status @ AwakeStatus::Failed(_)) => theme::hint(ui, awake_text(status)),
                     None => {}
                 }
             }

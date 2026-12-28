@@ -578,10 +578,18 @@ impl Studio {
                 .as_deref()
                 .unwrap_or(&profile.username);
             let password = (username == profile.username).then_some(self.config.password.as_str());
-            match KeepAwake::start(&profile.host, 22, username, password, move |status| {
-                let _ = send.send(status);
-                repaint.request_repaint();
-            }) {
+            // Use the address that just passed desktop authentication. A
+            // second DNS query might pick a different machine on a later
+            // interface or ignore the fallback. SSH still verifies its own
+            // host key under the saved Mac name before any login.
+            let lease = c.peer_addr().and_then(|mut peer| {
+                peer.set_port(22);
+                KeepAwake::start_for_peer(&profile.host, peer, username, password, move |status| {
+                    let _ = send.send(status);
+                    repaint.request_repaint();
+                })
+            });
+            match lease {
                 Ok(lease) => {
                     self.awake = Some(lease);
                     self.awake_status = Some(rx);
@@ -589,7 +597,11 @@ impl Studio {
                 Err(_) => {
                     self.config.profile.keep_awake = false;
                     if let Some(viewer) = &mut self.viewer {
-                        viewer.show_notice(ctx, t("未能保持 Mac 唤醒"));
+                        display::report_awake(
+                            ctx,
+                            viewer,
+                            AwakeStatus::Failed(macdesk_studio::keep_awake::Failure::Connection),
+                        );
                     }
                 }
             }
@@ -598,10 +610,8 @@ impl Studio {
             && let Ok(status) = rx.try_recv()
         {
             self.keep_status = Some(status);
-            if let AwakeStatus::Failed(_) = status
-                && let Some(viewer) = &mut self.viewer
-            {
-                viewer.show_notice(ctx, t("未能保持 Mac 唤醒"));
+            if let Some(viewer) = &mut self.viewer {
+                display::report_awake(ctx, viewer, status);
             }
         }
     }

@@ -175,7 +175,15 @@ impl Viewer {
     }
 
     fn notice(&mut self, ctx: &egui::Context, message: impl Into<String>) {
-        let duration = Duration::from_secs(3);
+        self.notice_for(ctx, message, Duration::from_secs(3));
+    }
+
+    pub(crate) fn notice_for(
+        &mut self,
+        ctx: &egui::Context,
+        message: impl Into<String>,
+        duration: Duration,
+    ) {
         let message = message.into();
         self.notice = Some((t(&message).to_owned(), Instant::now() + duration));
         ctx.request_repaint_after(duration);
@@ -376,7 +384,10 @@ impl Viewer {
                             .corner_radius(8)
                             .inner_margin(10)
                             .show(ui, |ui| {
-                                ui.label(message);
+                                ui.set_max_width(
+                                    (ctx.content_rect().width() - 46.).clamp(110., 500.),
+                                );
+                                ui.add(egui::Label::new(message).wrap());
                             });
                     });
             } else {

@@ -100,3 +100,14 @@ python -X utf8 -B qa/native/lifecycle.py --build native --output .work/lifecycle
 | 约 150 ms 后唤醒 | 1 次 | 1 次 | 原连接保留，继续更新 |
 
 原生结果来自 QA 二进制 `ab08b042c337823d13e4197bf6264f29eb41ca00f2c60a0a0affe69a527813fd`。每次运行的目录包含进程退出、阶段时间、同伴收发计数及终止分类。这里没有模拟网卡切换、路由器丢包及真实 Mac 注销。
+
+### 临时防休眠和备用地址
+
+普通或高性能虚拟屏需要用户开启保活，且已加密、获准并提交过对应画面。SSH 隧道和共享原屏不自动启动额外保活连接。直连时使用当前会话的 TCP 对端并将端口改为 22，保留 IPv6 的 scope。主地址、发现地址和备用地址仍共用用户配置的 Mac 名称下保存的 SSH 主机密钥。主机身份校验在账户认证前完成。没有继续使用原连接时丢弃旧的状态接收端，避免上轮回调覆盖新会话。界面分别提示远程登录不可用、身份改变、认证失败和 macOS 保活命令失败。
+
+```powershell
+uv run --with paramiko python -B qa/keep_awake_ssh_loopback.py
+uv run --with paramiko python -B qa/keep_awake_ssh_loopback.py --peer
+```
+
+第二条命令使用不可解析的 `configured.invalid` 作为保存的名称、一个随机回环端口作为真实对端。测量两次续租、关闭时 EOF、认证拒绝、主机密钥变化前没有提交账户，以及异常断开后约 30 秒重新建立租约。两个入口均检查临时配置内仅存在预期的一个 SSH 身份文件。测试服务只响应续租协议，未执行真实远程命令。LAN 长测另用 `qa/native/studio.py --keep-awake`，从本地配置复制已有的桌面和 SSH 身份到临时目录。

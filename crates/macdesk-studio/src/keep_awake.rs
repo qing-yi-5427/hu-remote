@@ -4,7 +4,7 @@ use ssh2::{
 };
 use std::{
     io::{self, Read, Write},
-    net::{IpAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
@@ -59,6 +59,12 @@ pub struct KeepAwake {
     stop: Sender<()>,
 }
 
+struct Destination {
+    host: String,
+    port: u16,
+    peer: Option<SocketAddr>,
+}
+
 impl KeepAwake {
     pub fn start(
         host: &str,
@@ -67,7 +73,32 @@ impl KeepAwake {
         password: Option<&str>,
         on_status: impl Fn(Status) + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_at(host, port, None, username, password, on_status)
+    }
+
+    /// Dial the authenticated desktop's actual TCP peer. Retain the saved
+    /// SSH identity under the configured Mac name, including on fallback.
+    /// Call only for direct sessions. A tunnel peer is a local forwarder.
+    pub fn start_for_peer(
+        host: &str,
+        peer: SocketAddr,
+        username: &str,
+        password: Option<&str>,
+        on_status: impl Fn(Status) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start_at(host, peer.port(), Some(peer), username, password, on_status)
+    }
+
+    fn start_at(
+        host: &str,
+        port: u16,
+        peer: Option<SocketAddr>,
+        username: &str,
+        password: Option<&str>,
+        on_status: impl Fn(Status) + Send + 'static,
+    ) -> io::Result<Self> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let destination = Destination { host, port, peer };
         let username = username.to_owned();
         let password = password.map(|value| Zeroizing::new(value.to_owned()));
         let (stop, stopped) = mpsc::channel();
@@ -83,8 +114,7 @@ impl KeepAwake {
                 };
                 while active(&stopped) {
                     let result = run(
-                        &host,
-                        port,
+                        &destination,
                         &username,
                         password.as_ref().map(|s| s.as_str()),
                         &stopped,
@@ -119,14 +149,18 @@ fn active(stopped: &Receiver<()>) -> bool {
 }
 
 fn run(
-    host: &str,
-    port: u16,
+    destination: &Destination,
     username: &str,
     password: Option<&str>,
     stopped: &Receiver<()>,
     on_status: &mut impl FnMut(Status),
 ) -> Result<(), Failure> {
-    let stream = connect(host, port, stopped).map_err(|_| Failure::Connection)?;
+    let stream = if let Some(peer) = destination.peer {
+        TcpStream::connect_timeout(&peer, Duration::from_secs(2))
+    } else {
+        connect(&destination.host, destination.port, stopped)
+    }
+    .map_err(|_| Failure::Connection)?;
     let mut session = Session::new().map_err(|_| Failure::Connection)?;
     session.set_tcp_stream(stream);
     session.set_timeout(5_000);
@@ -141,7 +175,7 @@ fn run(
     if !active(stopped) {
         return Ok(());
     }
-    pin_host(&session, host, port).map_err(|_| Failure::HostKey)?;
+    pin_host(&session, &destination.host, destination.port).map_err(|_| Failure::HostKey)?;
     if !active(stopped) {
         return Ok(());
     }
@@ -308,15 +342,28 @@ mod tests {
             _ => Status::Active,
         };
         let (send, receive) = mpsc::channel();
-        let lease = KeepAwake::start(
-            "127.0.0.1",
-            port,
-            "fixture",
-            Some("fixture-password"),
-            move |status| {
-                let _ = send.send(status);
-            },
-        )
+        let report = move |status| {
+            let _ = send.send(status);
+        };
+        let lease = if std::env::var_os("PERCH_AWAKE_TEST_PEER").is_some() {
+            // .invalid cannot resolve. Only the transport peer reaches the
+            // fixture, while the original name must own its SSH pin.
+            KeepAwake::start_for_peer(
+                "configured.invalid",
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                "fixture",
+                Some("fixture-password"),
+                report,
+            )
+        } else {
+            KeepAwake::start(
+                "127.0.0.1",
+                port,
+                "fixture",
+                Some("fixture-password"),
+                report,
+            )
+        }
         .unwrap();
         if case == "recover" {
             assert_eq!(
