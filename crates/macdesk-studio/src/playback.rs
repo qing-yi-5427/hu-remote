@@ -36,6 +36,15 @@ pub struct Presented {
     pub waiting: usize,
 }
 
+// The desktop observer runs synchronously and keeps only the most recent
+// snapshot. The command-line observer can also transfer it by value. Bound
+// it explicitly so additional per-frame counters force another review.
+const _: () = assert!(size_of::<Notice>() <= 256);
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Boxing Presented would allocate for every committed frame"
+)]
 pub enum Notice {
     Waiting(&'static str),
     CursorHidden(bool),
