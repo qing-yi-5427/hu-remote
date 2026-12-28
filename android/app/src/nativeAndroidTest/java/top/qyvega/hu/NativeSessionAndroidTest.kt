@@ -69,8 +69,11 @@ class NativeSessionAndroidTest {
 
     private class Probe : NativeEvents {
         val first = CountDownLatch(1)
+        val phases = CopyOnWriteArrayList<Int>()
         override fun frame() = first.countDown()
-        override fun event(kind: Int, number: Long, text: String?, bytes: ByteArray?) = Unit
+        override fun event(kind: Int, number: Long, text: String?, bytes: ByteArray?) {
+            if (kind == 19 || kind == 1) phases.add(kind)
+        }
         override fun media(generation: Long, kind: Int, first: Int, second: Int, third: Int, words: IntArray?) =
             error("Standard sessions cannot open a media channel")
     }
@@ -85,6 +88,7 @@ class NativeSessionAndroidTest {
         try {
             val worker = pool.submit<Int> { SessionNative.run(id,7,settings,secret,probe) }
             assertTrue(probe.first.await(10,TimeUnit.SECONDS))
+            assertEquals(listOf(19, 1), probe.phases)
             assertTrue(secret.all { it == 0.toByte() })
             assertTrue(SessionNative.isDesktop(id,7))
             assertFalse(SessionNative.isDesktop(id,6))
@@ -111,14 +115,16 @@ class NativeSessionAndroidTest {
             val pool = Executors.newSingleThreadExecutor()
             val route = Relay.start(context,"127.0.0.1",listener.localPort,allowSshFallback = true)
             try {
+                val probe = Probe()
                 val worker = pool.submit<Int> {
-                    SessionNative.run(route.handle,1,settings,"fixture-pass".toByteArray(),Probe())
+                    SessionNative.run(route.handle,1,settings,"fixture-pass".toByteArray(),probe)
                 }
                 listener.accept().use {
                     SystemClock.sleep(100)
                     assertFalse(route.claimSshFallback())
                     route.close()
                     worker.get(3,TimeUnit.SECONDS)
+                    assertTrue(probe.phases.isEmpty())
                     assertFalse(route.claimSshFallback())
                 }
             } finally {

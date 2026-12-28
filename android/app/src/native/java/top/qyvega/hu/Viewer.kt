@@ -176,8 +176,7 @@ internal class Viewer(
         }
         val credentials = s.accountPassword(this)
         val events = Listener(attempt, if (mode == "highperf") HpAttempt(profile.codec == "hevc") else null)
-        if (profile.auth == "account") status("authenticating")
-        else s.event("consent", JSONObject().put("value", "waiting"))
+        if (attempt == 1) state("connecting")
         a.io.execute {
             val result = try {
                 SessionNative.run(handle, attempt, NativeVideo.settings(options), credentials, events)
@@ -279,6 +278,8 @@ internal class Viewer(
             13 -> exchange?.transferError(number)
             14 -> exchange?.reply(null, true)
             17 -> exchange?.ambiguous()
+            19 -> if (profile.auth == "account") status("authenticating")
+                else s.event("consent", JSONObject().put("value", "waiting"))
             16 -> playback?.state(number.toInt())
             15 -> {
                 resizing = number != 0L

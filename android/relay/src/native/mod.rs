@@ -165,6 +165,7 @@ impl Route {
         options: &Options,
         password: String,
         video: Option<ard_core::VideoOptions>,
+        on_login_submitted: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(Session, bool), Error> {
         let auth = match options.auth.as_str() {
             "account" => Authentication::MacAccount {
@@ -228,6 +229,7 @@ impl Route {
                 resume_as_viewer: options.observing,
                 prefer_main: true,
                 virtual_size: options.virtual_size,
+                on_login_submitted,
                 video,
                 ..Default::default()
             },
@@ -341,7 +343,26 @@ fn pump(
     } else {
         None
     };
-    let (session, reduced) = match route.connect(&o, password, video) {
+    // Sign-in starts after writing the response. A silent RFB banner or a
+    // rejected identity must not show a pending Mac consent dialog.
+    let vm = env.get_java_vm().map_err(|_| ())?;
+    let progress = env.new_global_ref(listener).map_err(|_| ())?;
+    let failed = Arc::new(AtomicBool::new(false));
+    let callback_failed = failed.clone();
+    let submitted = Arc::new(move || {
+        let result = vm
+            .get_env()
+            .map_err(|_| ())
+            .and_then(|mut env| notify(&mut env, progress.as_obj(), 19, 0, None, None));
+        if result.is_err() {
+            callback_failed.store(true, Ordering::Release);
+        }
+    });
+    let result = route.connect(&o, password, video, Some(submitted));
+    if failed.load(Ordering::Acquire) {
+        return Err(());
+    }
+    let (session, reduced) = match result {
         Ok(s) => s,
         Err(e) => return Ok(failure(e)),
     };
@@ -618,6 +639,9 @@ mod tests {
                     },
                     "fixture-pass".into(),
                     None,
+                    Some(Arc::new(|| {
+                        panic!("a silent banner never submitted credentials")
+                    })),
                 )
             });
             let _peer = tcp.accept().unwrap();
