@@ -2077,6 +2077,38 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_missing_revoked_reply_cannot_relabel_an_ambiguous_body_as_current() {
+        let (mut rfb, c) = advanced_rfb(false);
+        c.request_image().unwrap();
+        rfb.write_input(rfb.next_transfer());
+        c.set_view_only(true).unwrap();
+        rfb.write_input(rfb.next_transfer());
+        assert!(matches!(
+            rfb.events.try_recv(),
+            Ok(Event::ClipboardUnavailable)
+        ));
+        c.set_view_only(false).unwrap();
+        rfb.write_input(rfb.next_transfer());
+        c.request_clipboard().unwrap();
+        rfb.write_input(rfb.next_transfer());
+        // The image request never replied. On the wire a response to our
+        // new request cannot be distinguished from a late image response.
+        rfb.receive_encrypted(&crate::exchange::text_message(23, "ambiguous").unwrap())
+            .unwrap();
+        assert!(rfb.events.try_recv().is_err());
+        assert_eq!(rfb.shared.clipboard_id.load(Ordering::Acquire), 0);
+        assert_eq!(
+            rfb.shared.advanced.reads.lock().unwrap().front(),
+            (true, Some(false))
+        );
+        // Only a subsequent body can complete the current request.
+        rfb.receive_encrypted(&crate::exchange::text_message(24, "checked").unwrap())
+            .unwrap();
+        assert!(matches!(rfb.events.try_recv(), Ok(Event::Clipboard(t)) if t == "checked"));
+        assert!(rfb.events.try_recv().is_err());
+    }
+
+    #[test]
     fn clipboard_revocation_during_decode_preserves_reply_order_after_resume() {
         let (mut rfb, c) = advanced_rfb(false);
         c.request_image().unwrap();

@@ -1006,6 +1006,20 @@ mod tests {
     }
 
     #[test]
+    fn missing_image_reply_leaves_the_live_request_waiting_for_a_distinct_response() {
+        let mut reads = Reads::default();
+        reads.0.push_back(ReadKind::Image(Instant::now()));
+        assert_eq!(reads.expire(), 1);
+        reads.push(false).unwrap();
+        // The peer skipped the image reply. Reject the ambiguous reply,
+        // preserving the live text slot and its original position.
+        assert_eq!(reads.reply(), None);
+        assert_eq!(reads.front(), (true, Some(false)));
+        assert_eq!(reads.reply(), Some(false));
+        assert_eq!(reads.front(), (false, Some(false)));
+    }
+
+    #[test]
     fn image_priority_validation_and_timeout_preserve_reply_order() {
         let mut data = vec![];
         for line in include_str!("exchange-reference.txt")
