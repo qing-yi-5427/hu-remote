@@ -55,7 +55,7 @@ def source_entries(update_manifest=ROOT / "update.json"):
         for directory in ("relay/src", "viewer", "app/src/main", "app/src/androidTest",
                           "app/src/test", "app/src/debug", "tests"):
             for item in files(base / directory):
-                if (item.suffix not in (".kt", ".xml", ".png", ".js", ".css", ".rs", ".html",
+                if (item.suffix not in (".kt", ".java", ".xml", ".png", ".js", ".css", ".rs", ".html",
                                         ".mjs", ".tsv", ".md", ".py", ".ps1")
                         and item.name != "notices.txt"
                         and item.relative_to(base).as_posix() not in ("tests/hp_link.c", "tests/hp_pacer.c")):
@@ -70,6 +70,7 @@ def source_entries(update_manifest=ROOT / "update.json"):
             yield path, path.relative_to(ROOT)
     for name in ["tools/package.py", "tools/native_build.py", "tools/generate_license_catalog.py",
                  "qa/native_loopback.py", "qa/keep_awake_ssh_loopback.py", "qa/update_loopback.py",
+                 "qa/fullscreen_modes.py", "qa/test_fullscreen_modes.py", "qa/fullscreen_modes.md",
                  "qa/hp_input_breakdown.py", "qa/test_hp_input_breakdown.py", "qa/office-replay.mjs"]:
         yield ROOT / name, name
 

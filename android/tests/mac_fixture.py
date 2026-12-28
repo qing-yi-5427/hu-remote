@@ -33,6 +33,7 @@ COLORS = ((239, 76, 89), (40, 184, 134), (64, 130, 234), (249, 192, 63))
 PIXEL_FORMAT = struct.pack(">BBBB3H3B3x", 32, 24, 0, 1, 255, 255, 255, 0, 8, 16)
 TEXT = "Hu·回环 📋".encode()
 EXPECTED_TEXT = "Hu→Mac".encode()
+COPY_SEED = "Hu·copy-seed".encode()
 FILE = b"Hu Android file round-trip\n"
 SELECTION = b"/Users/fixture/Downloads/hu-loopback.txt"
 MAX_FILE = 16 * 1024 * 1024
@@ -368,14 +369,20 @@ class Session:
         self.stats["keys"] += 1
         self.stats["keyDown" if down else "keyUp"] += 1
         if down:
-            self.held.add(symbol)
             if symbol > 0xffffff:
                 self.stats["unicode"] += 1
             # A small allowlist verifies the intended chords without a keystroke log.
             modifiers = {"cmd": (0xffe7, 0xffe8, 0xffeb, 0xffec),
                          "ctrl": (0xffe3, 0xffe4), "opt": (0xffe9, 0xffea)}
             names = {32: "space", 0xff09: "tab", 97: "a", 99: "c", 118: "v", 122: "z"}
-            if (symbol == 99 and self.held.intersection(modifiers["cmd"]) and
+            if ("copyCommands" in self.stats and symbol == 99 and self.held and
+                    self.held.issubset(modifiers["cmd"])):
+                # Plain Cmd+C down edge only. Deliberately omit state(2) so the
+                # client must pull the new value, even if focus has just moved.
+                self.stats["copyCommands"] += 1
+                self.text = f"Hu·copy-{self.stats['copyCommands']}".encode()
+                self.image = None
+            elif (symbol == 99 and self.held.intersection(modifiers["cmd"]) and
                     self.held.intersection(modifiers["opt"])):
                 # Finder's Copy as Pathname. Never inspect the real clipboard.
                 self.text = SELECTION
@@ -383,6 +390,7 @@ class Session:
                 self.stats["finderCopies"] += 1
                 if self.auto_sync:
                     self.send(state(2))
+            self.held.add(symbol)
             for label, keys in modifiers.items():
                 if symbol in names and self.held.intersection(keys):
                     chord = label + "+" + names[symbol]
@@ -525,6 +533,12 @@ class Session:
                 if value == EXPECTED_TEXT:
                     self.stats["matchingText"] += 1
                     self.text = EXPECTED_TEXT
+                elif value == COPY_SEED:
+                    # Opt in per session. Re-sending the seed must not rewind
+                    # the sequence and let a previous copy pass a later check.
+                    self.stats["copySeeds"] = self.stats.get("copySeeds", 0) + 1
+                    self.stats.setdefault("copyCommands", 0)
+                    self.text = COPY_SEED
             elif uti in (b"public.png", b"public.jpeg"):
                 self.stats["imageToMac"] += 1
                 self.image = (uti, value)

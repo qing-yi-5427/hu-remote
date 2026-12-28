@@ -292,6 +292,110 @@ test('blur or disconnect cancels pending clipboard tasks and stale key-up events
     }
 });
 
+test('blur between native Cmd and C/X batches cannot type a stray letter on the Mac',()=>{
+    for (const key of [99,120]) {
+        const rejected=[];
+        const {input,keys}=fixture({beforeCopy:(rfb,id,matched=true)=>rejected.push([id,matched])});
+        const id=Date.now();
+        input('keys',[CMD]);
+        window.dispatchEvent(new Event('blur'));
+        input('keys',[key,-key],id);
+        assert.deepEqual(rejected,[[id,false]]);
+        assert.deepEqual(keys,[CMD,-CMD]);
+        input('keys',[key,-key]);
+        assert.deepEqual(keys,[CMD,-CMD,key,-key]);
+    }
+});
+
+test('only the matching Cmd+C/X key-down can carry a foreground registration',async()=>{
+    const ids=[], rejected=[];
+    const {input}=fixture({beforeCopy:(rfb,id,matched=true)=>(matched?ids:rejected).push(id),beforePaste:async()=>true});
+    const now=Date.now();
+    input('keys',[99,-99],now);
+    input('keys',[CMD,0xffe1,99,-99,-0xffe1,-CMD],now+1);
+    input('keys',[CMD,99,99,-99,120,-120,-CMD],now+2);
+    input('keys',[CMD]);
+    input('keys',[120],now+3);
+    input('keys',[-120,-CMD]);
+    assert.deepEqual(ids,[now+2,undefined,now+3]);
+    input('keys',[CMD,118,-118,99,-99,-CMD],now+4);
+    input('keys',[CMD,120,-120,-CMD],now+5);
+    await setImmediate();
+    assert.deepEqual(ids.slice(3),[now+4,now+5]);
+    document.hidden=true;
+    input('keys',[CMD,99,-99,-CMD],now+6);
+    assert.deepEqual(rejected,[now,now+1,now+6]);
+});
+
+test('a queued copy keeps its own registration through a paste without lending it to adjacent batches',async()=>{
+    let done;
+    const calls=[];
+    const {input,keys}=fixture({
+        beforePaste:()=>new Promise(resolve=>{done=resolve;}),
+        beforeCopy:(rfb,id,matched=true)=>calls.push([id,matched,keys.length]),
+    });
+    const id=Date.now();
+    input('keys',[CMD,118,-118,-CMD]);
+    input('keys',[99,-99],id); // Cmd was released, so this grant cannot match.
+    input('keys',[CMD,99,-99,-CMD]);
+    input('keys',[CMD,120,-120,-CMD],id+1);
+    await setImmediate();
+    assert.deepEqual(calls,[]);
+    done(true);
+    await setImmediate();
+    assert.deepEqual(calls,[[id,false,4],[undefined,true,5],[id+1,true,9]]);
+    assert.deepEqual(keys,[CMD,118,-118,-CMD,CMD,99,-99,-CMD,CMD,120,-120,-CMD]);
+});
+
+test('two pending pastes preserve copy registration and pointer ordering on success or rejection',async()=>{
+    const replies=[], calls=[];
+    const {input,keys,rfb}=fixture({
+        beforePaste:()=>new Promise(resolve=>replies.push(resolve)),
+        beforeCopy:(rfb,id,matched=true)=>calls.push([id,matched,...keys]),
+    });
+    rfb._handleMouseButton=()=>calls.push(['click',...keys]);
+    const id=Date.now();
+    input('keys',[CMD,118,-118,118,-118,99,-99,-CMD],id);
+    input('button',1);
+    input('button',0);
+    await setImmediate();
+    replies[0](true);
+    await setImmediate();
+    assert.deepEqual(calls,[]);
+    replies[1](false);
+    await setImmediate();
+    input('release'); // Cancel the click's deferred IME check.
+    assert.deepEqual(calls,[
+        [id,true,CMD,118,-118],
+        ['click',CMD,118,-118,99,-99,-CMD],
+        ['click',CMD,118,-118,99,-99,-CMD],
+    ]);
+});
+
+test('queued copy registrations are canceled on release, disconnect, hidden state or input overflow',async()=>{
+    for (const action of ['blur','disconnect','hidden','overflow']) {
+        let done;
+        const calls=[];
+        const {input,keys,rfb}=fixture({
+            beforePaste:()=>new Promise(resolve=>{done=resolve;}),
+            beforeCopy:(rfb,id,matched=true)=>calls.push([id,matched]),
+        });
+        const id=Date.now();
+        input('keys',[CMD,118,-118,99,-99,-CMD],id);
+        input('keys',[CMD,120,-120,-CMD],id+1);
+        await setImmediate();
+        assert.deepEqual(calls,[],action);
+        if (action==='blur') window.dispatchEvent(new Event('blur'));
+        if (action==='disconnect') rfb.dispatchEvent(new Event('disconnect'));
+        if (action==='hidden') document.hidden=true;
+        if (action==='overflow') for (let i=0;i<4;i++) input('keys',Array(1024).fill(97));
+        done(true);
+        await setImmediate();
+        assert.deepEqual(calls,[[id,false],[id+1,false]],action);
+        assert.deepEqual(keys,[CMD,-CMD],action);
+    }
+});
+
 test('copy and cut are observed once per release even with Cmd released first', () => {
     let requests = 0;
     const {input} = fixture({afterCopy:() => { requests++; }});

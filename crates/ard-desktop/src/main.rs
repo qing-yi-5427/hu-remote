@@ -753,10 +753,11 @@ impl App {
         window::set_resize_border(self.hwnd, false);
         self.placement
             .leave_original(self.hwnd, self.mode.mini || self.mode.fullscreen);
-        if self.mode.fullscreen {
+        let leaving_fullscreen = self.mode.fullscreen;
+        if leaving_fullscreen {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         }
-        if self.mode.mini {
+        if self.mini_restore.is_some() {
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(HOME_MIN));
         }
         if self.mode.mini || self.mode.pin {
@@ -767,17 +768,24 @@ impl App {
             ..Mode::default()
         };
         self.mini_restore = None;
-        self.fullscreen_restore = fullscreen.then_some(launcher);
-        self.placement.restore(ctx, self.hwnd, launcher, HOME_MIN);
-        if fullscreen {
-            launcher.enter_fullscreen(ctx);
+        if leaving_fullscreen && !fullscreen {
+            self.fullscreen_restore = None;
+            self.placement
+                .exit_fullscreen(ctx, self.hwnd, launcher, HOME_MIN);
+            return;
         }
+        self.placement.restore(ctx, self.hwnd, &launcher, HOME_MIN);
+        if fullscreen {
+            self.placement.enter_fullscreen(ctx, self.hwnd, &launcher);
+        }
+        self.fullscreen_restore = fullscreen.then_some(launcher);
     }
 
     fn mark_original_window(&mut self, ctx: &egui::Context) {
         let normal = self
             .fullscreen_restore
-            .unwrap_or_else(|| self.placement.snapshot(ctx, self.hwnd));
+            .clone()
+            .unwrap_or_else(|| self.placement.snapshot(ctx, self.hwnd, false));
         self.launcher_restore = Some((normal, self.mode.fullscreen));
         let machine = if self.hwnd == 0 || self.qa_window_override() {
             None
@@ -805,19 +813,27 @@ impl App {
         }
         self.mode.fullscreen = enable;
         if enable {
-            let restore = self
-                .mini_restore
-                .unwrap_or_else(|| self.placement.snapshot(ctx, self.hwnd));
+            // Suspend the mini toolbar, not its normal-window snapshot. F11
+            // must return to the actual mini window on its own monitor.
+            let restore = self.placement.snapshot(ctx, self.hwnd, self.mode.mini);
             if self.mode.mini {
-                self.set_mini(ctx, false);
+                self.mode.mini = false;
+                if !self.mode.pin {
+                    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
+                }
             }
+            self.placement.enter_fullscreen(ctx, self.hwnd, &restore);
             self.fullscreen_restore = Some(restore);
-            restore.enter_fullscreen(ctx);
             self.placement.changed(ctx);
         } else {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            if self.mini_restore.is_some() {
+                self.mode.mini = true;
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+            }
             if let Some(restore) = self.fullscreen_restore.take() {
-                self.placement.restore(ctx, self.hwnd, restore, HOME_MIN);
+                let min = if self.mode.mini { MINI_MIN } else { HOME_MIN };
+                self.placement.exit_fullscreen(ctx, self.hwnd, restore, min);
             }
         }
         if let Some(viewer) = &mut self.viewer {
@@ -830,20 +846,32 @@ impl App {
         if self.mode.mini == enable {
             return;
         }
+        if enable && self.mode.fullscreen && self.mini_restore.is_some() {
+            self.set_fullscreen(ctx, false);
+            return;
+        }
         self.mode.mini = enable;
         if enable {
+            let from_fullscreen = self.mode.fullscreen;
             let restore = self
                 .fullscreen_restore
-                .unwrap_or_else(|| self.placement.snapshot(ctx, self.hwnd));
-            self.set_fullscreen(ctx, false);
-            self.mini_restore = Some(restore);
-            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                .take()
+                .unwrap_or_else(|| self.placement.snapshot(ctx, self.hwnd, false));
+            if from_fullscreen {
+                // Do not move a live borderless HWND. Let winit restore its
+                // entry monitor before the rest of the mini commands run.
+                self.set_fullscreen(ctx, false);
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+            } else {
+                restore.unmaximize(ctx, self.hwnd);
+            }
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MINI_MIN));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(550.0, 367.0)));
+            restore.place_mini(ctx, self.hwnd, vec2(550.0, 367.0), from_fullscreen);
+            self.mini_restore = Some(restore);
         } else {
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(HOME_MIN));
             if let Some(restore) = self.mini_restore.take() {
-                self.placement.restore(ctx, self.hwnd, restore, HOME_MIN);
+                self.placement.restore(ctx, self.hwnd, &restore, HOME_MIN);
             }
         }
         self.placement.changed(ctx);
@@ -1258,8 +1286,12 @@ impl eframe::App for App {
                 self.choose_language(ctx, language);
             }
         }
-        self.placement
-            .observe(ctx, self.hwnd, self.mode.fullscreen || self.mode.mini);
+        self.placement.observe(
+            ctx,
+            self.hwnd,
+            self.mode.fullscreen || self.mode.mini,
+            if self.mode.mini { MINI_MIN } else { HOME_MIN },
+        );
         if ctx.input(|input| input.viewport().close_requested()) {
             self.close_after_save |= self.profile_save.is_some();
             let result = self.flush_preferences();
@@ -2507,6 +2539,58 @@ mod launcher_tests {
                 .iter()
                 .all(|cmd| matches!(cmd, ViewportCommand::Minimized(true)))
         );
+    }
+
+    #[test]
+    fn fullscreen_exit_precedes_all_direct_mini_window_commands() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.set_fullscreen(ctx, true)
+        });
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.set_mini(ctx, true));
+        assert_eq!(
+            output.viewport_output[&egui::ViewportId::ROOT].commands,
+            [
+                ViewportCommand::Fullscreen(false),
+                ViewportCommand::Maximized(false),
+                ViewportCommand::MinInnerSize(super::MINI_MIN),
+                ViewportCommand::InnerSize(vec2(550.0, 367.0)),
+                ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop),
+            ]
+        );
+        assert!(app.mode.mini && !app.mode.fullscreen);
+    }
+
+    #[test]
+    fn fullscreen_from_mini_returns_to_mini_then_restores_the_original_window() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        render_window(&mut app, &ctx, 0.0, false, vec![]);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.set_mini(ctx, true);
+            assert!(app.mode.mini && app.mini_restore.is_some());
+            for use_mini_button in [false, true] {
+                app.set_fullscreen(ctx, true);
+                assert!(app.mode.fullscreen && !app.mode.mini);
+                assert!(app.fullscreen_restore.is_some() && app.mini_restore.is_some());
+                if use_mini_button {
+                    app.set_mini(ctx, true);
+                } else {
+                    app.set_fullscreen(ctx, false);
+                }
+                assert!(app.mode.mini && !app.mode.fullscreen);
+                assert!(app.mini_restore.is_some() && app.fullscreen_restore.is_none());
+            }
+            app.set_mini(ctx, false);
+            assert!(!app.mode.mini && app.mini_restore.is_none());
+            // Entering mini directly from a normal fullscreen must retain
+            // the original window, without a pending fullscreen correction.
+            app.set_fullscreen(ctx, true);
+            app.set_mini(ctx, true);
+            assert!(app.mode.mini && !app.mode.fullscreen);
+            assert!(app.mini_restore.is_some() && app.fullscreen_restore.is_none());
+            app.set_mini(ctx, false);
+            assert!(!app.mode.mini && app.mini_restore.is_none());
+        });
     }
 
     #[test]

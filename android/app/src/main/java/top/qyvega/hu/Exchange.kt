@@ -79,7 +79,17 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     private var stamp = -1L
     private val marker = UUID.randomUUID().toString()
     private val pendingCopy = PendingTextCopy()
-    private val expireCopy = Runnable { pendingCopy.cancel() }
+    private var lastCopyId = 0L
+    private var waitingForViewer = false
+    private var retries = 0
+    private val retryCopy = Runnable {
+        retries++
+        syncLocal(false)
+    }
+    private val expireCopy = Runnable {
+        pendingCopy.cancel()
+        viewerReady()
+    }
     private var clipSequence = 0L
     @Volatile private var active = true
     private val listener = ClipboardManager.OnPrimaryClipChangedListener { syncLocal(false) }
@@ -90,7 +100,10 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     private val dataClass get() = clip.primaryClipDescription
 
     fun start() {
+        waitingForViewer = false
         pendingCopy.cancel()
+        a.main.removeCallbacks(retryCopy)
+        a.main.removeCallbacks(expireCopy)
         clip.removePrimaryClipChangedListener(listener)
         if (trusted() && syncing) {
             stamp = if (focused()) dataClass?.timestamp ?: -1 else Long.MIN_VALUE
@@ -99,7 +112,6 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     }
     fun controlChanged() {
         clipSequence++
-        a.main.removeCallbacks(expireCopy)
         incoming.clear()
         writes.execute { discard() }
         start()
@@ -107,28 +119,90 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     fun onFocus() {
         if (!syncing || !focused()) return
         if (stamp == Long.MIN_VALUE) stamp=dataClass?.timestamp ?: -1
-        else if (!finishCopy()) syncLocal(false)
+        else syncLocal(false)
+    }
+    fun onFocusLost() {
+        a.main.removeCallbacks(retryCopy)
+        pendingCopy.focusLost(a.lockedByDefault)
     }
 
-    private fun finishCopy(): Boolean {
-        // Android only exposes the sequence while we have input focus. A
-        // background write here could silently clobber another app's copy.
-        if (!syncing || !focused()) return false
+    fun viewerReady() {
+        if (!waitingForViewer || !focused() || s.web?.hasFocus() != true ||
+            pendingCopy.awaitingDispatch(SystemClock.elapsedRealtime())) return
+        waitingForViewer = false
+        // Let the renderer finish its own focus change. Recheck the current
+        // clipboard on the activity thread instead of retaining a payload.
+        retries = 0
+        retrySync()
+    }
+
+    fun beginCopy(): Long {
+        if (!syncing || !focused()) return 0L
+        // Sample the sequence before handing the key to WebView. A queued
+        // listener for that same local clip must not undo this newer action.
+        waitingForViewer = false
+        pendingCopy.discard()
+        a.main.removeCallbacks(retryCopy)
+        clipSequence++ // Discard an older image still being written to disk.
+        retries = 0
         val now = SystemClock.elapsedRealtime()
-        val value = pendingCopy.take(dataClass?.timestamp ?: -1, now) ?: return false
-        publish(ClipData.newPlainText(marker,value),false)
-        return true
+        val issued = maxOf(System.currentTimeMillis(), lastCopyId + 1)
+        val baseline = runCatching {
+            dataClass?.timestamp ?: if (clip.hasPrimaryClip()) return 0L else -1L
+        }.getOrElse { return 0L }
+        stamp = baseline
+        lastCopyId = issued
+        pendingCopy.begin(issued, baseline, now)
+        scheduleExpiry()
+        return issued
     }
 
+    private fun scheduleExpiry() {
+        a.main.removeCallbacks(expireCopy)
+        a.main.postDelayed(expireCopy, pendingCopy.remaining(SystemClock.elapsedRealtime()))
+    }
+
+    private fun retrySync() {
+        if (retries < 3 && !a.main.hasCallbacks(retryCopy)) a.main.postDelayed(retryCopy, 80)
+    }
+
+    // The system can skip listeners while a different UID has focus. A retry
+    // that discovers a newer local copy must also send that copy to the Mac.
     fun syncLocal(force: Boolean) {
         if (!focused() || (!force && !syncing)) return
         runCatching {
-            val desc = dataClass ?: return
+            val desc = dataClass
+            if (!force && pendingCopy.awaitingTextWrite) {
+                if (desc == null && clip.hasPrimaryClip()) return retrySync()
+                val value = pendingCopy.take(desc?.timestamp ?: -1L, SystemClock.elapsedRealtime())
+                if (value != null) {
+                    a.main.removeCallbacks(retryCopy)
+                    publish(ClipData.newPlainText(marker,value),false)
+                    return
+                }
+            }
+            if (desc == null) {
+                if (!force && pendingCopy.active(SystemClock.elapsedRealtime())) retrySync()
+                return
+            }
             if (desc.label?.toString()==marker || (!force && desc.timestamp==stamp)) return
-            pendingCopy.cancel()
-            stamp = desc.timestamp
+            pendingCopy.discard()
             clipSequence++
-            val data = clip.primaryClip?.takeIf { it.itemCount>0 } ?: return
+            // Window focus can precede both WebView focus and the original
+            // key batch. If a newer local send overtakes that key, Cmd+C would
+            // replace the user's newer text on the Mac.
+            waitingForViewer = !force && (s.web?.hasFocus() != true ||
+                pendingCopy.awaitingDispatch(SystemClock.elapsedRealtime()))
+            if (waitingForViewer) return
+            val data = clip.primaryClip
+            if (data == null || data.description.timestamp != desc.timestamp) {
+                if (!force) retrySync()
+                return
+            }
+            if (data.itemCount == 0) return
+            a.main.removeCallbacks(retryCopy)
+            retries = 0
+            stamp = desc.timestamp
             val item = data.getItemAt(0)
             val msg = JSONObject().put("manual",force)
             if (desc.hasMimeType("image/*") && item.uri?.scheme=="content") {
@@ -142,7 +216,10 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                 msg.put("text",text)
             }
             s.command("local",msg)
-        }.onFailure { if (force) a.notice(t("剪贴板不可用")) }
+        }.onFailure {
+            if (force) a.notice(t("剪贴板不可用"))
+            else if (pendingCopy.active(SystemClock.elapsedRealtime())) retrySync()
+        }
     }
 
     private fun publish(data: ClipData, explicit: Boolean) {
@@ -351,23 +428,31 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         val id=data.optInt("id")
         when(kind) {
             "copyStarted" -> if (syncing && (!a.lockedByDefault || focused())) {
-                val baseline=if (focused()) dataClass?.timestamp ?: -1 else stamp
-                pendingCopy.begin(data.optLong("id"),baseline,SystemClock.elapsedRealtime())
-                a.main.removeCallbacks(expireCopy)
-                a.main.postDelayed(expireCopy,PendingTextCopy.WINDOW_MS)
+                pendingCopy.confirm(data.optLong("id"), SystemClock.elapsedRealtime())
+                viewerReady()
             }
-            "copyCanceled" -> pendingCopy.cancel(data.optLong("id"))
+            "copyCanceled" -> {
+                pendingCopy.cancel(data.optLong("id"))
+                viewerReady()
+            }
             "clipRead" -> syncLocal(true)
             "clipError" -> a.notice(t("剪贴板不可用"))
             "clipSent" -> a.notice(t("已发送"))
             "text" -> {
                 val txt=data.optString("text")
                 if (data.has("copyId")) {
-                    pendingCopy.reply(data.optLong("copyId"),txt,SystemClock.elapsedRealtime())
-                    finishCopy()
+                    val waitForFocus = !a.lockedByDefault && !focused()
+                    if (pendingCopy.reply(data.optLong("copyId"),txt,SystemClock.elapsedRealtime(),waitForFocus)) {
+                        if (waitForFocus) scheduleExpiry()
+                        syncLocal(false)
+                    }
                 } else if (txt.length<=262144 && '\u0000' !in txt) {
+                    // An earlier automatic reply may already be queued on the
+                    // bridge when the user presses Copy. It cannot supersede it.
+                    val explicit=data.optBoolean("manual")
+                    if (!explicit && pendingCopy.active(SystemClock.elapsedRealtime())) return
                     pendingCopy.cancel()
-                    publish(ClipData.newPlainText(marker,txt),data.optBoolean("manual"))
+                    publish(ClipData.newPlainText(marker,txt),explicit)
                 }
             }
             "file","image" -> {
@@ -438,7 +523,9 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
 
     override fun close() {
         active=false
+        waitingForViewer=false
         pendingCopy.cancel()
+        a.main.removeCallbacks(retryCopy)
         a.main.removeCallbacks(expireCopy)
         clip.removePrimaryClipChangedListener(listener)
         complete(null)

@@ -126,6 +126,8 @@ internal class Viewer(
         web.inputOptions=a.prefs.inputs()
         web.inputForeground=a.foreground
         web.onRemoteMenu={ s.showTools() }
+        web.onCopy=s.exchange::beginCopy
+        web.setOnFocusChangeListener { _, focused -> if (focused) s.exchange.viewerReady() }
         web.setOnDragListener { _,event -> s.exchange.drag(event) }
     }
 

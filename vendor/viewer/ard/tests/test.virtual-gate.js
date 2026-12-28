@@ -18,7 +18,7 @@ const { default: RFB } = await import('../../noVNC/core/rfb.js');
 const { default: Websock } = await import('../../noVNC/core/websock.js');
 await import('../ard-patch.js');
 const { HpSession } = await import('../hp/session.js');
-const { windowModeChanged } = await import('../hp/virtual-display.js');
+const { windowModeChanged, parseDisplayRequest } = await import('../hp/virtual-display.js');
 const { downloadFile, receiveClipboardImage } = await import('../mirra-transfer.js');
 
 function serverInit(flags = 0, hp = false) {
@@ -224,6 +224,36 @@ it('desktop drag coalesces the latest position and preserves button edges ahead 
     rfb._handleMouseButton(6,6,0);
     t.mock.timers.tick(12);
     deepStrictEqual(sent, [[0,1,1,0],[8,3,3,0],[8,4,4,1],[10,6,6,1],[10,6,6,0]]);
+});
+
+it('round-trips a 4K fullscreen virtual mode without confusing Mac points with pixels', t => {
+    const {rfb, original, sent, settle} = resizingClient(t);
+    const modes = () => sent.filter(bytes => bytes[0] === 0x1d);
+    const checkMode = (pixels, points) => {
+        const bytes = modes().at(-1);
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const first = 12 + 156;
+        deepStrictEqual([0, 4, 8, 12].map(n => view.getUint32(first + n)), [...pixels, ...points]);
+        strictEqual(view.getFloat64(first + 16), 60); // ARD request, independent of Windows Hz
+    };
+    for (const dpr of [1, 1.25, 1.5, 2]) {
+        const width = 3840 / dpr, height = 2160 / dpr;
+        const fullscreen = parseDisplayRequest('window@auto', {
+            width, height, dpr, screenWidth:width, screenHeight:height,
+        });
+        const before = modes().length;
+        strictEqual(windowModeChanged(original, fullscreen, 24), true);
+        strictEqual(rfb._ardHpResize(fullscreen), true);
+        checkMode([3840, 2160], dpr === 1 ? [3840, 2160] : [1920, 1080]);
+        rfb._ardHpReveal(3840, 2160);
+        settle(true);
+        strictEqual(rfb._ardHpResize(original), true);
+        checkMode([2560, 1440], [1280, 720]);
+        rfb._ardHpReveal(2560, 1440);
+        settle(true);
+        strictEqual(modes().length, before + 2);
+        strictEqual(rfb._ardHpRequestedDisplay, original);
+    }
 });
 
 it('fixed windows leave their virtual display alone even if a follow request reaches RFB', t => {

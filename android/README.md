@@ -2,9 +2,9 @@
 
 「互」支持外接键盘、鼠标和键盘盖触控板。首次使用建议先做[触控板自测](#键盘触控板和鼠标)，确认 Android 能传给应用的触点数。手机、折叠屏和分屏窗口会按实际可用宽度调整导航、设备列表、表单和会话工具栏。界面支持浅色、深色和跟随系统，提供八种语言。
 
-Android 和 Windows 本次版本均为 v0.3.4。需要 Android 11 或以上和支持受限来源消息的 Android System WebView。[实测表现与已知限制](tests/acceptance.md)
+Android 和 Windows 本次版本均为 v0.3.5。需要 Android 11 或以上和支持受限来源消息的 Android System WebView。[实测表现与已知限制](tests/acceptance.md)
 
-新安装选择 [hu-android-0.3.4.apk](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.4/hu-android-0.3.4.apk)。预览升级包仅供本地测试。已安装预览版的设备可用同一预览签名原位升级，保留已有配置。正式版可以与预览版并存，两者的包名、签名和应用数据独立。首次使用正式版时需要重新配置连接。
+新安装选择 [hu-android-0.3.5.apk](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.5/hu-android-0.3.5.apk)。预览升级包仅供本地测试。已安装预览版的设备可用同一预览签名原位升级，保留已有配置。正式版可以与预览版并存，两者的包名、签名和应用数据独立。首次使用正式版时需要重新配置连接。
 
 ## 第一次连接
 
@@ -72,7 +72,8 @@ Android 和 Windows 本次版本均为 v0.3.4。需要 Android 11 或以上和�
 
 ## 传输、网络和隐私
 
-- 剪贴板可以自动同步或从会话工具手动收发。继承 Windows 0.2.34 的复制修复，并按 Android 的前台焦点处理延迟回包。文字上限为 262,144 个 UTF-16 代码单元，图片上限为 8 MiB。具体格式受远端会话能力限制。
+- 剪贴板可以自动同步，也可从会话工具手动收发。文字上限为 262,144 个 UTF-16 代码单元，图片上限为 8 MiB。具体格式受远端会话能力限制。
+- 在 Mac 复制或剪切文字后，如果立刻切到其他应用，Mac 的回复可能还没到。如果系统会显示复制提示，等提示出现后再切换更稳妥。短时间内切回「互」时，应用会核对本机剪贴板，保留你在别处新复制的内容。也可用会话工具中的「读取 Mac 剪贴板」手动取回。
 - 在「文件传输」里选择文件，也可以从 Android 分屏窗口拖入。可取回 Finder 中选中的文件。每批最多 16 个，单个文件最多 128 MiB。仅观看时禁用输入和写入。
 - 「网络与安全」提供备用地址、IPv6、网络唤醒和 SSH。可以强制 SSH 或优先直连。后者仅在直连 TCP 确认失败时切换一次。身份变化、账号错误和协议错误不会触发切换。首次连接 SSH 请核对指纹。SSH 使用标准显示通道，不传输高性能音视频。未集成 Tailscale。
 - 后台设置包括画中画、后台声音、自动重连和断开超时。启用应用锁后，返回应用需要设备认证，并停用自动画中画。
@@ -107,11 +108,11 @@ cargo install cargo-ndk --locked
 
 | 构建 | 应用 ID | 说明 |
 | --- | --- | --- |
-| 默认 Preview | `top.qyvega.hu.preview` | 不可调试，使用本机调试签名。输出 `android/hu-android-0.3.4-preview.apk` 和 SHA-256 文件。 |
+| 默认 Preview | `top.qyvega.hu.preview` | 不可调试，使用本机调试签名。输出 `android/hu-android-0.3.5-preview.apk` 和 SHA-256 文件。 |
 | `-AndroidVariant Debug -TabletMedia` | `top.qyvega.hu.debug` | 包含离线测试入口和本地生成的媒体样本，同时编译 AndroidTest。 |
-| `-AndroidVariant Release` | `top.qyvega.hu` | 使用独立正式密钥，输出 `android/hu-android-0.3.4.apk` 和 SHA-256 文件。 |
+| `-AndroidVariant Release` | `top.qyvega.hu` | 使用独立正式密钥，输出 `android/hu-android-0.3.5.apk` 和 SHA-256 文件。 |
 
-两端以根目录 `Cargo.toml` 的 `workspace.package.version` 为准。Android 的 `versionCode` 等于主版本号 × 1,000,000 ＋ 次版本号 × 1,000 ＋ 修订号，v0.3.4 对应 3004。次版本和修订号各占三位。应用只接受同一渠道中版本更高、摘要及签名均匹配的更新。
+两端以根目录 `Cargo.toml` 的 `workspace.package.version` 为准。Android 的 `versionCode` 等于主版本号 × 1,000,000 ＋ 次版本号 × 1,000 ＋ 修订号，v0.3.5 对应 3005。次版本和修订号各占三位。应用只接受同一渠道中版本更高、摘要及签名均匹配的更新。
 
 在已配置的 Windows 发布账户上执行 `./build.ps1 Both -Offline -Test -Archives -AndroidVariant Release`。脚本在仓库外读取本地密钥库，用当前 Windows 账户解开口令，并核对签名证书指纹。也可由发布环境提供 `HU_SIGN_FILE`（密钥库绝对路径）、`HU_SIGN_ALIAS`、`HU_SIGN_PASSWORD` 和可选的 `HU_KEY_PASSWORD`。未配置密钥时构建会停止。请勿将签名材料提交到仓库或附在安装包中。
 

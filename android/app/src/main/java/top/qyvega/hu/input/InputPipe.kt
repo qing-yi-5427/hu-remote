@@ -15,6 +15,8 @@ internal class InputPipe(
     private var lastMagnifyMs: Long? = null
     private var generation = 0
     private var pending: Motion? = null
+    var onCopy: () -> Long = { 0L }
+    private val chord = mutableSetOf<Int>()
 
     fun move(x: Float, y: Float, relative: Boolean) =
         motion(x, y, if (relative) Kind.RELATIVE else Kind.ABSOLUTE)
@@ -75,7 +77,26 @@ internal class InputPipe(
 
     fun begin() = edge("'start'")
     fun inset(fraction: Float) = edge("'inset',${fraction.coerceIn(0f, .95f)}")
-    fun keys(keys: List<Int>) = edge("'keys',[${keys.joinToString(",")}]")
+
+    // Physical modifiers may arrive in an earlier batch. Register only a
+    // fresh plain Cmd+C/X edge, while the Android window still owns focus.
+    // The renderer checks the actual shortcut independently before a pull.
+    private fun held(left: Int) = left in chord || left + 1 in chord
+    fun keys(keys: List<Int>) {
+        var issued = 0L
+        for (edge in keys) {
+            val key = kotlin.math.abs(edge)
+            if (key !in MacKeys.SHIFT..(MacKeys.CONTROL + 1) && key !in MacKeys.OPTION..(MacKeys.COMMAND + 1) &&
+                key != 'c'.code && key != 'x'.code) continue
+            if (edge < 0) chord.remove(key)
+            else if (chord.add(key) && issued == 0L && (key == 'c'.code || key == 'x'.code) &&
+                held(MacKeys.COMMAND) && !held(MacKeys.CONTROL) && !held(MacKeys.OPTION) && !held(MacKeys.SHIFT)) {
+                issued = onCopy()
+            }
+        }
+        val grant = if (issued > 0) ",$issued" else ""
+        edge("'keys',[${keys.joinToString(",")}]$grant")
+    }
     fun button(mask: Int) = edge("'button',$mask")
 
     fun magnify(phase: MagnifyPhase, factor: Float) {
@@ -97,6 +118,7 @@ internal class InputPipe(
     }
 
     fun release() {
+        chord.clear()
         pending = null
         generation++
         inFlight = 0

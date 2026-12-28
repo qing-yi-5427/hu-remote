@@ -103,6 +103,15 @@ test('the startup and active pages both wire the caption button to native fullsc
             strictEqual(fullscreen['aria-pressed'], 'false');
             fullscreen.onclick();
             deepStrictEqual(messages, ['window-state', 'fullscreen']);
+            if (page === 'ard.html') {
+                const actions = document.body.children[0].children.at(-2);
+                const mini = actions.children.find(button => button['aria-pressed'] === 'false');
+                mini.getAttribute = name => mini[name];
+                mini.setAttribute('aria-pressed', 'true');
+                window.dispatchEvent = e => messages.push(e.type);
+                mini.onclick();
+                deepStrictEqual(messages.slice(2), ['deskminirestore', 'mini']);
+            }
         } finally {
             delete globalThis.MutationObserver;
             delete globalThis.window;

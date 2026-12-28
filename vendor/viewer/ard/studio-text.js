@@ -35,6 +35,7 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
     let nextId = 0;
     let generation = 0;
     let polling = false;
+    let localSequence;
     let attached = false;
     // Receive-only sessions must not periodically overwrite a newer
     // Windows copy with an unchanged Mac pasteboard.
@@ -79,8 +80,16 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
         const guarded = !force || paste;
         const valid = () => epoch === generation && (!guarded || (sync() && document.hasFocus()));
         if (!valid() || !usable(rfb)) return false;
-        const reply = await readWindows(force, paste ? activeCopy(rfb)?.id : undefined);
+        const copy = paste && activeCopy(rfb);
+        const reply = await readWindows(force, copy?.forwarded ? copy.id : undefined);
         if (!valid() || !usable(rfb) || !reply || requested?.resolve) return false;
+        if (!force && activeCopy(rfb)) return false;
+        // Native reads advance the sequence checked by automatic writes.
+        // An older Mac read must not inherit this newer Windows sequence.
+        if (reply.sequence != null) {
+            if (!reply.remote && reply.sequence !== (localSequence ?? reply.baseline)) discardPolls(rfb);
+            localSequence = reply.sequence;
+        }
         if (paste && reply.remote) return true;
         images.observe(rfb, reply.sequence, toMac ? reply.image : null, reply.baseline);
         if (!toMac) return false;
@@ -90,14 +99,15 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
             if (sent) nextRemoteRead = Math.max(nextRemoteRead, performance.now() + 750);
             return sent;
         }
-        return sendText(reply.text, rfb);
+        return sendText(reply.text, rfb, paste);
     }
 
-    function sendText(text, rfb = current()) {
+    function sendText(text, rfb = current(), paste = false) {
         if (!toMac || !usable(rfb) || typeof text !== 'string' || text.length > maxCharacters ||
             text.includes('\0') || encoded.encode(text).byteLength > maxCharacters) return false;
-        finishCopy();
+        if (!paste || pendingCopy?.forwarded) finishCopy();
         images.textChanged();
+        discardPolls(rfb);
         rfb.forceClipboardPaste(text);
         // The remote clipboard is now expected to contain text, even if its
         // previous value put periodic requests into the image cooldown.
@@ -107,6 +117,21 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
 
     const images = systemImages(rfb => sync() && document.hasFocus() && usable(rfb), notify);
     let requested;
+    const pendingPulls = new WeakMap();
+    function discardPolls(rfb) {
+        for (const pull of pendingPulls.get(rfb) ?? []) {
+            if (pull.id === undefined) pull.discard = true;
+        }
+    }
+    function recordPull(rfb, owner) {
+        const pulls = pendingPulls.get(rfb);
+        if (!pulls) return;
+        // ARD replies are ordered but carry no request ID. Preserve slots for
+        // expired reads so late replies cannot borrow the next request. Bound
+        // the backlog even when the Mac stops answering.
+        if (pulls.length >= 8) pulls.shift();
+        pulls.push({id:owner?.id, until:owner?.deadline ?? performance.now() + (owner ? 2200 : copyWindowMs)});
+    }
     let nextRemoteRead = 0;
     let lastWriteWarning = -Infinity;
 
@@ -129,17 +154,23 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
         }
         return pendingCopy;
     }
-    function beginCopy(rfb) {
-        invalidate();
+    function reserveCopy(rfb) {
+        finishCopy();
         const id = nextId = (nextId + 1) >>> 0;
         const copy = pendingCopy = {rfb, id, deadline:performance.now()+copyWindowMs, attempts:0};
-        // Capture only a Windows sequence number, never read the local text.
+        // Capture the sequence at keydown even if an earlier paste is still
+        // waiting for IPC. Losing focus cancels that paste, not this shortcut.
         window.ipc.postMessage('text-clipboard:' + JSON.stringify({kind:'copy',id}));
         copy.expiry = setTimeout(finishCopy, copyWindowMs);
+        return copy;
+    }
+    function forwardedCopy(copy) {
+        const {rfb} = copy;
+        if (activeCopy(rfb) !== copy || rfb._ardVirtualMediaPending) return;
+        stopLocalTransfers();
+        copy.forwarded = true;
         copy.pull = setTimeout(() => {
-            if (activeCopy(rfb) === copy && !copy.requested && rfb._perchRemoteChanged()) {
-                requestRemote(rfb, false);
-            }
+            if (activeCopy(rfb) === copy && !copy.requested) requestRemote(rfb, false);
         }, copyFallbackMs);
     }
     function writeCopy(copy) {
@@ -183,6 +214,7 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
         if (requested !== token) return;
         requested = null;
         clearTimeout(token.timer);
+        clearTimeout(token.pull);
         token.signal?.removeEventListener('abort', token.abort);
         token.text = undefined;
         if (error) token.reject?.(error);
@@ -198,12 +230,14 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
         if (!toWindows || !usable(rfb) || requested?.resolve) return;
         if (explicit) {
             cancel();
-            const token = requested = { rfb };
+            const id = nextId = (nextId + 1) >>> 0;
+            const token = requested = { rfb, id };
+            recordPull(rfb, token);
             token.timer = setTimeout(() => {
                 complete(token);
                 if (usable(rfb)) notify(t('Mac 未返回剪贴板文本。'));
             }, 2200);
-        }
+        } else if (!rfb._perchRemoteChanged?.()) return;
         rfb.requestRemoteClipboard();
     }
 
@@ -214,6 +248,7 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
             cancel();
             const id = nextId = (nextId + 1) >>> 0;
             const token = requested = { rfb, id, resolve, reject, signal, writeWindows };
+            recordPull(rfb, token);
             token.abort = () => complete(token, undefined, new DOMException('Canceled', 'AbortError'));
             signal?.addEventListener('abort', token.abort, { once: true });
             token.timer = setTimeout(() => complete(token, undefined, new Error(t('Mac 未返回剪贴板文本。'))), 2200);
@@ -223,6 +258,8 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
     }
 
     function invalidate() {
+        discardPolls(current());
+        localSequence = undefined;
         finishCopy();
         stopLocalTransfers();
     }
@@ -253,7 +290,10 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
         requestRemote(rfb, false);
     };
     window.addEventListener('focus', poll);
-    window.addEventListener('blur', stopLocalTransfers);
+    window.addEventListener('blur', () => {
+        discardPolls(current());
+        stopLocalTransfers();
+    });
     const pollHandle = setInterval(poll, 350);
     window.addEventListener('pagehide', () => { clearInterval(pollHandle); invalidate(); cancel(); }, { once: true });
 
@@ -275,20 +315,65 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
         }, { once: true });
         nextRemoteRead = performance.now() + 1500;
         rfb._perchCanSend = () => toMac && sync() && usable(rfb);
+        // ARD echoes a session ID, not a request ID. Match automatic and
+        // manual replies in wire order, storing no clipboard data here.
+        const pulls = [];
+        pendingPulls.set(rfb, pulls);
+        const decode = rfb._ardHandleServerClipboard;
+        if (decode) rfb._ardHandleServerClipboard = function (...args) {
+            // Empty responses have no text/image callback. Account for a
+            // complete packet exactly once, excluding discard continuations.
+            // Rechecks can share the same token in consecutive wire slots.
+            const count = this._ardClipboardSkip ? 0 : pulls.length;
+            const done = decode.apply(this, args);
+            if (done && count && pulls.length === count) pulls.shift();
+            return done;
+        };
         rfb._perchRemoteChanged = () => {
-            if (!toWindows || !sync() || !usable(rfb)) return false;
+            if (!toWindows || !sync() || !usable(rfb) || requested) return false;
             const copy = activeCopy(rfb);
-            if (!copy && !document.hasFocus() && requested?.rfb !== rfb) return false;
+            if (!copy && !document.hasFocus()) return false;
             if (copy) {
+                if (!copy.forwarded || copy.requested) return false;
                 copy.requested = true;
                 clearTimeout(copy.pull);
             }
+            recordPull(rfb, copy);
             awaitRemoteChange = false;
             return true;
         };
-        rfb._perchAcceptImage = () => toWindows && !awaitRemoteChange && sync() && document.hasFocus() && usable(rfb);
+        function acceptReply(copy = activeCopy(rfb)) {
+            const pull = pulls.shift();
+            const owner = requested?.rfb === rfb ? requested : copy;
+            if ((copy && !copy.requested) || owner?.text !== undefined) return false;
+            if (pull && !pull.discard && pull.until > performance.now() && pull.id === owner?.id) {
+                pull.discard = true; // Invalidate all rechecks of this same request.
+                return true;
+            }
+            // An older request may never answer. Recheck the newest live
+            // request only after consuming an ambiguous reply. Each retry
+            // replaces one older slot, so silence alone cannot cause a loop.
+            const target = pulls.at(-1);
+            if (target && !target.retry && !target.discard && target.id === owner?.id) {
+                target.retry = setTimeout(() => {
+                    target.retry = null;
+                    if (pulls.at(-1) !== target || target.discard || target.until <= performance.now() ||
+                        !usable(rfb) || owner?.text !== undefined) return;
+                    if (owner ? owner !== requested && owner !== activeCopy(rfb)
+                              : requested || activeCopy(rfb) || !sync() || !document.hasFocus()) return;
+                    // Keep a slot for the extra wire reply. A late duplicate
+                    // cannot become the result of a subsequent manual read.
+                    pulls.push(target);
+                    rfb.requestRemoteClipboard();
+                }, copyFallbackMs);
+            }
+            return false;
+        }
+        const canAcceptImage = () => toWindows && !awaitRemoteChange && sync() && document.hasFocus() && usable(rfb);
+        rfb._perchAcceptImage = () => (pulls.length || requested || activeCopy(rfb) ? acceptReply() : true) &&
+            !requested?.resolve && canAcceptImage();
         rfb._perchRemoteImage = blob => {
-            if (!rfb._perchAcceptImage()) return;
+            if (!canAcceptImage()) return;
             finishCopy();
             // Back off repeated copies only after storing or recognizing the image.
             void images.receive(rfb, blob).then(handled => {
@@ -297,6 +382,7 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
         };
         rfb._perchClipboardTooLarge = (error, image) => {
             if (!usable(rfb)) return;
+            if (!image && pulls.length && !acceptReply()) return;
             if (!image) finishCopy();
             // Back off polling the same payload. Copy commands and change
             // notifications still request the next clipboard immediately.
@@ -310,15 +396,18 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
         rfb._writeClipboard = text => {
             const token = requested?.rfb === rfb ? requested : null;
             const manual = !!token;
-            if (!toWindows || !usable(rfb) || typeof text !== 'string') return;
-            const copy = activeCopy(rfb);
-            // Ignore old polls until a new notification or our fallback pull.
-            if (copy && (!copy.requested || copy.text !== undefined)) return;
-            if (!manual && !copy && (awaitRemoteChange || !sync() || !document.hasFocus())) return;
+            if (!usable(rfb)) {
+                if (rfb === current()) cancel();
+                return;
+            }
+            if (!toWindows || typeof text !== 'string') return;
             if (text.length > maxCharacters) {
                 rfb._perchClipboardTooLarge(new Error(t('Mac 剪贴板文本超过支持范围。')));
                 return;
             }
+            const copy = activeCopy(rfb);
+            if (!acceptReply(copy)) return;
+            if (!manual && !copy && (awaitRemoteChange || !sync() || !document.hasFocus())) return;
             if (!manual && !copy && images.pending(rfb)) return;
             if (token?.text !== undefined) return;
             if (token?.resolve) {
@@ -339,7 +428,9 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
                 writeCopy(copy);
                 return;
             }
-            window.ipc.postMessage('text-clipboard:' + JSON.stringify({kind:'write', text, force:manual, requestId:token?.id}));
+            window.ipc.postMessage('text-clipboard:' + JSON.stringify({
+                kind:'write', text, force:manual, requestId:token?.resolve ? token.id : undefined,
+            }));
         };
         const original = rfb._keyboard.onkeyevent;
         const held = new Set();
@@ -392,7 +483,8 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
                 mapped.size > 0 && held.size === mapped.size + 1 && [...mapped.values()].every(k => k.command) &&
                 sync() && usable(rfb) && !rfb._ardVirtualMediaPending && document.hasFocus();
             const paste = toMac && clipboardChord && shortcut === 'KeyV';
-            const copy = toWindows && clipboardChord && !alreadyDown && shortcut !== 'KeyV';
+            const copy = toWindows && clipboardChord && !alreadyDown && shortcut !== 'KeyV' &&
+                !requested && reserveCopy(rfb);
             const epoch = generation;
             const forward = () => {
                 if (disconnected) return;
@@ -406,7 +498,7 @@ export function installStudioText({ current, sync, ctrlCommand, modifierLayout, 
                 }
                 if (rfb !== current() || rfb._rfbConnectionState !== 'connected') return;
                 original(keysym, code, down, ...locks);
-                if (copy && epoch === generation && !requested && usable(rfb) && sync()) beginCopy(rfb);
+                if (copy) forwardedCopy(copy);
             };
             if (paste || pendingKeys) {
                 const before = pendingKeys || Promise.resolve();
