@@ -657,3 +657,26 @@ python -B android/tests/audio_summary.py --output android/.qa/audio-windows.csv 
 python -B android/tests/tablet.py --native --disposable-emulator emulator-5588 --report android/.qa/q34-full-suite.json
 python -B android/tests/copy_order.py --disposable-emulator emulator-5588 --late-key --notify --queued-reply --rounds 2 --report android/.qa/q34-copy.json
 ```
+
+### 冷启后的音频起播交替诊断
+
+[16 个输出窗口](../../android/tests/results/avd-audio-q34.csv) 均在同一台 AVD、q34 原生调试包与同一合成发送端运行，使用 1080p 单带 AVC 和静音 AAC-ELD。视频组件在 Android 中被标为硬件，AAC 解码为 MediaCodec 软件组件。每轮两个窗口，下表取第二窗的累计统计，负号表示视频输出早于对应音频。所有 PCM 样本均未被时间戳检查排除。
+
+| 组 / 顺序 | 起播 / 最后目标，ms | PCM 写入至 AudioTimestamp 中位数，ms | PCM 从解码到输出 P50/P95/P99，ms | 音画配对数 | 带符号中位数，ms | 该轮关键检查 |
+| --- | --- | ---: | --- | ---: | ---: | --- |
+| 1 / B1 | 40 / 110 | 157.015 | 163.448 / 191.835 / 195.120 | 232 | -143.643 | 1 次欠载，帧率及宿主 CPU 未达标 |
+| 1 / A1 | 100 / 100 | 154.187 | 154.444 / 183.565 / 187.271 | 203 | -139.887 | 启动裁剪 20 ms |
+| 1 / A2 | 100 / 100 | 169.392 | 197.655 / 213.043 / 216.446 | 235 | -171.757 | 第二窗 54.14 Hz |
+| 1 / B2 | 40 / 130 | 164.448 | 178.622 / 209.619 / 213.561 | 223 | -164.177 | 3 次欠载 |
+| 2 / B1 | 60 / 60 | 132.599 | 132.739 / 144.723 / 147.001 | 232 | -102.109 | 单轮检查通过 |
+| 2 / A1 | 100 / 100 | 148.226 | 148.806 / 175.463 / 179.716 | 209 | -137.300 | 10 次资源采样缺 1 次应用读数 |
+| 2 / A2 | 100 / 100 | 151.997 | 152.531 / 180.026 / 184.346 | 210 | -133.150 | 第一窗 52.81 Hz |
+| 2 / B2 | 60 / 60 | 95.724 | 96.195 / 124.699 / 127.319 | 225 | -82.101 | 单轮检查通过 |
+
+40 ms 的两个样本均出现欠载并提高了缓冲目标。60 ms 的两个样本均通过单轮可测性与连续性检查，配对的 100 ms 控制组分别有资源缺测、系统图层帧率过低问题。没有完整合格的配对。单轮检查不包含音画感知阈值。实际输出偏差仍高，尤其应关注写入完成之后的设备排队和输出报告。只有调试版测试会切换起播档位，常规会话继续采用 100 ms。
+
+```powershell
+python -B android/tests/audio_compare.py --disposable-emulator emulator-5588 --refresh 120 --pairs 2 --windows 2 --start-ms 40 --output android/.qa/cold-40.json
+python -B android/tests/audio_compare.py --disposable-emulator emulator-5588 --refresh 120 --pairs 2 --windows 2 --start-ms 60 --output android/.qa/cold-60.json
+python -B android/tests/audio_summary.py --output android/.qa/cold-audio.csv android/.qa/cold-40.json android/.qa/cold-60.json
+```
