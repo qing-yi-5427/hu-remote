@@ -53,7 +53,31 @@ function feedbackVectors() {
     }
 }
 
+import { buildVirtualDisplayMessage, virtualDisplayFor, DEFAULT_VIRTUAL_DISPLAY, parseDisplayRequest, fixedWindowDisplay, windowModeChanged } from '../../../vendor/viewer/ard/hp/virtual-display.js';
+
+function displayVectors() {
+    row('displayDefault', hex(buildVirtualDisplayMessage()), hex(buildVirtualDisplayMessage([DEFAULT_VIRTUAL_DISPLAY,DEFAULT_VIRTUAL_DISPLAY])));
+    let previous = null;
+    for (const [width,height] of [[1,1],[320,240],[641,479],[1478,480],[1365,767],[1921,1081],[1200,1600],[5120,1080],[7680,4320],[300,5000],[3836,2160],[3837,2160],[3840,2160],[4095,2305],[1920,492],[1303,1735],[99999,1],[1,99999]]) {
+        for (const scale of [1,2]) {
+            const display = virtualDisplayFor({width,height,scale});
+            row('display',width,height,scale,hex(buildVirtualDisplayMessage([display])));
+        }
+        for (const dpr of [1,1.1,1.125,1.25,1.5,1.75,2,3]) {
+            for (const spec of ['window','window@1','WINDOW@2','window@auto','window@logical','fixed','2560X1440@1','1920x1080']) {
+                const viewport = {width:width/dpr,height:height/dpr,dpr,screenWidth:3840/dpr,screenHeight:2160/dpr,physical:true};
+                const request = spec==='fixed' ? fixedWindowDisplay({width,height}, dpr, {width:viewport.screenWidth,height:viewport.screenHeight})
+                    : parseDisplayRequest(spec,viewport);
+                const changed = windowModeChanged(previous,request,24);
+                previous = request;
+                row('size',width,height,dpr,spec,request?.width || 0,request?.height || 0,request?.scale || 0,request?.highDpi ?? '-',!!request?.nativePixels,changed);
+            }
+        }
+    }
+}
+
 feedbackVectors();
+displayVectors();
 
 const temp = mkdtempSync(join(tmpdir(),'hu-control-'));
 try {

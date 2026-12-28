@@ -122,3 +122,10 @@ pub struct StreamConfig {
 
 #[cfg(test)]
 mod differential;
+
+mod display;
+pub use display::{
+    DisplayMode, DisplayRequest, Viewport, VirtualDisplay, fixed_window_display,
+    parse_display_request, virtual_display_message, virtual_displays_message,
+};
+pub use display::{DisplayView, NativeVideoFit};

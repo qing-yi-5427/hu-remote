@@ -34,11 +34,79 @@ fn js_v035() {
     let vectors = std::fs::read_to_string(file).unwrap();
     let mut streams: [_; 4] = std::array::from_fn(|_| Reception::new(24.0));
     let mut rate = VideoRateFeedback::default();
+    let mut previous = None;
     let mut counts = std::collections::BTreeMap::new();
     for line in vectors.lines() {
         let v = line.split('\t').collect::<Vec<_>>();
         *counts.entry(v[0]).or_insert(0usize) += 1;
         match v[0] {
+            "displayDefault" => {
+                let default = virtual_display_message(None).unwrap();
+                assert_eq!(default, bytes(v[1]));
+                let modes = [
+                    (1920, 1080),
+                    (1440, 900),
+                    (1920, 1080),
+                    (1440, 810),
+                    (1312, 848),
+                ]
+                .map(|(width, height)| DisplayMode {
+                    width,
+                    height,
+                    pixel_width: width * 2,
+                    pixel_height: height * 2,
+                });
+                let display = || VirtualDisplay {
+                    name: "Screen Sharing Virtual Display",
+                    largest: (0, 0),
+                    modes: &modes,
+                };
+                let double = virtual_displays_message(&[display(), display()]).unwrap();
+                assert_eq!(double, bytes(v[2]));
+            }
+            "display" => {
+                let request = DisplayRequest::new(parse(v[1]), parse(v[2]), parse(v[3]));
+                assert_eq!(
+                    virtual_display_message(Some(request)).unwrap(),
+                    bytes(v[4]),
+                    "{line}"
+                );
+            }
+            "size" => {
+                let size = (parse::<u32>(v[1]), parse::<u32>(v[2]));
+                let dpr = parse::<f64>(v[3]);
+                let screen = (3840. / dpr, 2160. / dpr);
+                let request = if v[4] == "fixed" {
+                    fixed_window_display(size, dpr, screen)
+                } else {
+                    parse_display_request(
+                        v[4],
+                        Some(Viewport {
+                            width: f64::from(size.0) / dpr,
+                            height: f64::from(size.1) / dpr,
+                            dpr,
+                            screen_width: screen.0,
+                            screen_height: screen.1,
+                            physical: true,
+                        }),
+                    )
+                };
+                let expected = if v[7] == "0" {
+                    None
+                } else {
+                    Some(DisplayRequest {
+                        width: parse(v[5]),
+                        height: parse(v[6]),
+                        scale: parse(v[7]),
+                        high_dpi: if v[8] == "-" { None } else { Some(parse(v[8])) },
+                        native_pixels: parse(v[9]),
+                    })
+                };
+                assert_eq!(request, expected, "{line}");
+                let changed = request.is_some_and(|r| r.changed_from(previous, 24).unwrap());
+                assert_eq!(changed, parse::<bool>(v[10]), "{line}");
+                previous = request;
+            }
             "hp" => assert_eq!(
                 offers_high_performance(&[1, 2, 3, parse(v[1])]),
                 parse::<bool>(v[2]),
