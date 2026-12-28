@@ -311,3 +311,69 @@ fn avc_geometry_uses_active_conformance_crop_for_nv12() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires Node and the v0.3.5 PCM ring"]
+fn legacy_pcm_oracle() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../qa/native/hp_media/pcm.mjs");
+    let node = Command::new("node").arg(path).output().unwrap();
+    assert!(
+        node.status.success(),
+        "{}",
+        String::from_utf8_lossy(&node.stderr)
+    );
+    let mut fifo = super::PcmRing::default();
+    let mut data = node.stdout.as_slice();
+    let mut operations = [0; 4];
+    let mut checked = 0;
+    while !data.is_empty() {
+        let (header, rest) = data.split_at(32);
+        let [
+            op,
+            count,
+            queued,
+            target,
+            written,
+            played,
+            underruns,
+            dropped,
+        ] = std::array::from_fn(|i| u32::from_le_bytes(header[4 * i..][..4].try_into().unwrap()));
+        let count = count as usize;
+        let (payload, tail) = rest.split_at(count * 8);
+        data = tail;
+        let samples = payload.as_chunks::<8>().0.iter().map(|p| {
+            [
+                u32::from_le_bytes(p[..4].try_into().unwrap()),
+                u32::from_le_bytes(p[4..].try_into().unwrap()),
+            ]
+        });
+        match op {
+            0 => fifo.reset(),
+            1 => fifo.write(&samples.map(|p| p.map(f32::from_bits)).collect::<Vec<_>>()),
+            2 | 3 => {
+                let mut output = vec![[f32::NAN; 2]; count];
+                assert_eq!(fifo.read(&mut output), op == 2);
+                for (pair, reference) in output.into_iter().zip(samples) {
+                    assert_eq!(pair.map(f32::to_bits), reference, "stereo pair {checked}");
+                    checked += 1;
+                }
+            }
+            _ => panic!("unknown PCM oracle operation"),
+        }
+        operations[op as usize] += 1;
+        assert_eq!(fifo.queued(), queued as usize);
+        assert_eq!(fifo.target(), target as usize);
+        assert_eq!(
+            fifo.stats,
+            super::PlaybackStats {
+                written: written.into(),
+                played: played.into(),
+                underruns: underruns.into(),
+                dropped: dropped.into(),
+            }
+        );
+    }
+    assert_eq!(operations, [6, 512, 921, 62]);
+    assert_eq!(checked, 343_746);
+}
