@@ -93,6 +93,14 @@ impl Peer {
         );
     }
 
+    fn expect_empty(&self, channel: usize) {
+        let socket = &self.udp[channel];
+        socket.set_nonblocking(true).unwrap();
+        let result = socket.recv_from(&mut [0; 256]);
+        socket.set_nonblocking(false).unwrap();
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
     fn recv(&self, channel: usize) -> Vec<u8> {
         let mut buffer = [0; 256];
         let (n, addr) = self.udp[channel].recv_from(&mut buffer).unwrap();
@@ -190,6 +198,104 @@ fn protected_rtp_before_answer_and_epoch_rollover() {
     peer.send(1, "2-v0");
     assert!(matches!(&pump(&mut session,1)[..],[MediaEvent::Video(p)] if p.don == 65536));
     assert_eq!(peer.recv(1), vector("2-ack0"));
+}
+
+#[test]
+fn unresolved_answers_defer_retries_and_rejection_preserves_old_feedback_order() {
+    let gate = FeedbackGate::default();
+    let (peer, session) = Peer::open();
+    let mut session = session.with_feedback_gate(&gate);
+    session.stage(1, &keys(1)).unwrap();
+    session.commit(config(1)).unwrap();
+    session.stage(2, &keys(2)).unwrap();
+    peer.send(1, "1-v65535");
+    pump(&mut session, 1);
+    // The old stream is live throughout an outstanding offer.
+    assert_eq!(peer.recv(1), vector("1-ack65535"));
+
+    let first = gate.answer();
+    let later = gate.answer();
+    for name in ["1-v0", "1-v1"] {
+        peer.send(1, name);
+        let events = pump(&mut session, 1);
+        assert!(matches!(&events[..], [MediaEvent::Video(p)] if p.generation == 1));
+    }
+    peer.expect_empty(1);
+    session.abort(2);
+    drop(first);
+    session.poll(|_| {}).unwrap();
+    peer.expect_empty(1);
+    assert!(gate.pending());
+    drop(later);
+    session.poll(|_| {}).unwrap();
+    for ack in ["1-ack0", "1-ack1"] {
+        assert_eq!(peer.recv(1), vector(ack));
+    }
+    peer.expect_empty(1);
+}
+
+#[test]
+fn accepted_answer_follows_worker_command_and_discards_only_previous_feedback() {
+    let gate = FeedbackGate::default();
+    let (peer, session) = Peer::open();
+    let (tx, rx) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let worker = MediaWorker::start(
+        session.with_feedback_gate(&gate),
+        Arc::new(move |ev| {
+            if let MediaEvent::Video(p) = ev {
+                tx.send((p.generation, p.don)).unwrap();
+                if p.generation == 1 && p.don == 65536 {
+                    // Hold the worker until commit is queued. No timing sleeps.
+                    wait.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                }
+            }
+        }),
+    )
+    .unwrap();
+    worker.stage(1, &keys(1)).unwrap();
+    worker.commit(config(1)).unwrap();
+    worker.stage(2, &keys(2)).unwrap();
+    peer.send(1, "1-v65535");
+    assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), (1, 65535));
+    assert_eq!(peer.recv(1), vector("1-ack65535"));
+
+    let held = gate.answer();
+    peer.send(1, "2-v65535"); // Early media must survive the handover.
+    peer.send(1, "1-v0");
+    assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), (1, 65536));
+    worker.commit_answer(config(2), Some(held)).unwrap();
+    assert!(gate.pending());
+    peer.expect_empty(1);
+    resume.send(()).unwrap();
+    assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), (2, 65535));
+    assert!(!gate.pending());
+    assert_eq!(peer.recv(1), vector("2-ack65535"));
+    peer.send(1, "2-v0");
+    assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), (2, 65536));
+    assert_eq!(peer.recv(1), vector("2-ack0"));
+}
+
+#[test]
+fn a_dropped_answer_unblocks_just_its_own_session() {
+    let gates = [FeedbackGate::default(), FeedbackGate::default()];
+    let mut sessions = gates.each_ref().map(|gate| {
+        let (peer, session) = Peer::open();
+        let mut session = session.with_feedback_gate(gate);
+        session.stage(1, &keys(1)).unwrap();
+        session.commit(config(1)).unwrap();
+        (peer, session)
+    });
+    let ignored = gates[0].answer();
+    for (_, session) in &mut sessions {
+        session.full_intra(1).unwrap();
+    }
+    assert_eq!(sessions[1].0.recv(1), vector("1-fir"));
+    sessions[0].0.expect_empty(1);
+    drop(ignored);
+    sessions[0].1.poll(|_| {}).unwrap();
+    assert_eq!(sessions[0].0.recv(1), vector("1-fir"));
 }
 
 #[test]

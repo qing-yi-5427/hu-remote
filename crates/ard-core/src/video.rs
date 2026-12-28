@@ -6,7 +6,7 @@ use crate::{
     Error, Event, SessionControl, StudioEvent,
     hp_control::{DisplayRequest, Failure, GateAction, StreamConfig, VideoCodec, VirtualGate},
     hp_cursor::Capture,
-    hp_media::MediaEvent,
+    hp_media::{AnswerPending, FeedbackGate, MediaEvent},
     protocol::Input,
     session::{AccessFlag, Shared},
 };
@@ -172,6 +172,7 @@ pub(crate) struct Route {
     pub media_only: bool,
     pub started: Instant,
     pub progress: Arc<Progress>,
+    feedback: FeedbackGate,
     pub quiet: AtomicBool,
     pub fallback: AtomicBool,
     inner: Mutex<Ownership>,
@@ -185,6 +186,7 @@ pub(crate) enum Signal {
     Negotiation {
         message1: bool,
         bytes: Vec<u8>,
+        pending: Option<AnswerPending>,
         #[cfg(feature = "feedback-clock")]
         read: i64,
     },
@@ -211,6 +213,7 @@ impl Route {
             request,
             started: Instant::now(),
             progress: Arc::default(),
+            feedback: FeedbackGate::default(),
             quiet: AtomicBool::new(false),
             fallback: AtomicBool::new(false),
             pending_cursor: Mutex::new(None),
@@ -360,6 +363,22 @@ impl Route {
         state.capture = Capture::default();
         self.progress.generation.store(0, Ordering::Release);
         self.sync(&state);
+    }
+
+    /// Called by the reader after the complete rectangle, before queueing it.
+    /// An offer alone, 1110 greeting or 1010 port update must not defer ACKs.
+    pub(crate) fn negotiation(&self, message1: bool, bytes: Vec<u8>) -> Signal {
+        #[cfg(feature = "feedback-clock")]
+        let read = crate::hp_media::feedback_clock::ticks();
+        let pending = (!message1 && crate::hp_control::parse_stream_ports(&bytes).is_none())
+            .then(|| self.feedback.answer());
+        Signal::Negotiation {
+            message1,
+            bytes,
+            pending,
+            #[cfg(feature = "feedback-clock")]
+            read,
+        }
     }
 
     pub(crate) fn offered(&self, generation: u64) {
@@ -753,6 +772,24 @@ mod fallback_tests {
         let mut opts = VideoOptions::new(codec, Arc::new(|_| {}));
         opts.auto_hevc_fallback = auto;
         Route::new(granted, Some(opts), None).unwrap()
+    }
+
+    #[test]
+    fn only_answer_candidates_defer_media_feedback() {
+        let r = route(true, H264, false);
+        let mut ports = vec![0; 22];
+        ports[..4].copy_from_slice(&[0, 20, 0, 1]);
+        for signal in [r.negotiation(true, vec![]), r.negotiation(false, ports)] {
+            assert!(matches!(signal, Signal::Negotiation { pending: None, .. }));
+        }
+        // Even malformed answers need a decision on the writer thread.
+        assert!(matches!(
+            r.negotiation(false, vec![0, 0]),
+            Signal::Negotiation {
+                pending: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]

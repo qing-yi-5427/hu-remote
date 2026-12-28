@@ -881,17 +881,12 @@ impl Protocol {
                 }
                 1010 | 1110 if shared.native => {
                     let len = reader.u16()? as usize;
-                    if shared.advanced.route.as_ref().is_some_and(|r| r.hp()) {
+                    if let Some(route) = shared.advanced.route.as_ref().filter(|r| r.hp()) {
                         let mut bytes = vec![0; len + 2];
                         bytes[..2].copy_from_slice(&(len as u16).to_be_bytes());
                         reader.read_exact(&mut bytes[2..])?;
                         shared
-                            .signal(Signal::Negotiation {
-                                message1: encoding == 1110,
-                                #[cfg(feature = "feedback-clock")]
-                                read: crate::hp_media::feedback_clock::ticks(),
-                                bytes,
-                            })
+                            .signal(route.negotiation(encoding == 1110, bytes))
                             .map_err(io::Error::other)?;
                     } else {
                         reader.skip(len)?;

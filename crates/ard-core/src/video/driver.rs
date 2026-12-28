@@ -7,7 +7,7 @@ use crate::{
         Action, Config, Failure, GateAction, HpSession, Input, State, virtual_display_message,
     },
     hp_cursor::{Capture, CursorPolicy},
-    hp_media::MediaWorker,
+    hp_media::{AnswerPending, MediaSession, MediaWorker},
     protocol::{self, PointerState},
     session::Shared,
     wire::Outbound,
@@ -80,9 +80,8 @@ impl<'a> Driver<'a> {
         self.committed = None;
         let opts = self.route.options.as_ref().ok_or(Error::Closed)?;
         let (local, peer) = self.shared.media_addresses()?;
-        self.media = Some(MediaWorker::bind(
-            local,
-            peer,
+        self.media = Some(MediaWorker::start(
+            MediaSession::bind(local, peer)?.with_feedback_gate(&self.route.feedback),
             self.route.progress.callback(opts.deliver.clone()),
         )?);
         self.feed(Input::MediaReady)
@@ -105,6 +104,10 @@ impl<'a> Driver<'a> {
         }
     }
     fn feed(&mut self, input: Input<'_>) -> Result<(), Error> {
+        self.apply(input, None)
+    }
+
+    fn apply(&mut self, input: Input<'_>, mut pending: Option<AnswerPending>) -> Result<(), Error> {
         let Some(hp) = &mut self.hp else {
             return Ok(());
         };
@@ -127,7 +130,7 @@ impl<'a> Driver<'a> {
                 Action::Activate(stream) => {
                     if self.route.activated(stream) {
                         publish_video(self.shared, stream);
-                        self.worker()?.commit(stream)?;
+                        self.worker()?.commit_answer(stream, pending.take())?;
                         self.committed = Some(stream.generation);
                     } else {
                         // The reader saw a contradiction while this answer
@@ -323,6 +326,7 @@ impl<'a> Driver<'a> {
             Signal::Negotiation {
                 message1,
                 bytes,
+                pending,
                 #[cfg(feature = "feedback-clock")]
                 read,
             } => {
@@ -332,11 +336,12 @@ impl<'a> Driver<'a> {
                     return Ok(());
                 }
                 self.conditions()?;
-                self.feed(if message1 {
+                let negotiation = if message1 {
                     Input::Message1(&bytes)
                 } else {
                     Input::Answer(&bytes)
-                })?;
+                };
+                self.apply(negotiation, pending)?;
                 #[cfg(feature = "feedback-clock")]
                 if !message1
                     && before != self.committed

@@ -15,7 +15,7 @@ use std::{
 };
 
 use super::{
-    MediaEvent, MediaSession, StreamConfig,
+    AnswerPending, MediaEvent, MediaSession, StreamConfig,
     srtp::Epoch,
     transport::{invalid, saturated},
 };
@@ -27,7 +27,7 @@ const IDLE_LIMIT: Duration = Duration::from_secs(1);
 enum Command {
     Ports(Ports),
     Stage(Box<Epoch>),
-    Commit(StreamConfig),
+    Commit(StreamConfig, Option<AnswerPending>),
     Abort(u64),
     FullIntra(u64),
     Silence(u64),
@@ -38,7 +38,12 @@ impl Command {
         match self {
             Self::Ports(ports) => session.set_ports(ports)?,
             Self::Stage(keys) => session.stage_epoch(*keys)?,
-            Self::Commit(config) => session.commit(config)?,
+            Self::Commit(config, pending) => {
+                // commit clears the previous generation's outgoing queue.
+                // Keep the reader's guard through that operation.
+                session.commit(config)?;
+                drop(pending);
+            }
             Self::Abort(generation) => session.abort(generation),
             Self::FullIntra(generation) => session.full_intra(generation)?,
             Self::Silence(generation) => session.silence_feedback(generation),
@@ -136,7 +141,7 @@ impl MediaWorker {
         Self::start(MediaSession::bind(local, peer)?, deliver)
     }
 
-    pub(super) fn start(
+    pub(crate) fn start(
         mut session: MediaSession,
         deliver: Arc<dyn Fn(MediaEvent) + Send + Sync>,
     ) -> io::Result<Self> {
@@ -196,7 +201,15 @@ impl MediaWorker {
     }
 
     pub fn commit(&self, config: StreamConfig) -> io::Result<()> {
-        self.command(Command::Commit(config))
+        self.commit_answer(config, None)
+    }
+
+    pub(crate) fn commit_answer(
+        &self,
+        config: StreamConfig,
+        pending: Option<AnswerPending>,
+    ) -> io::Result<()> {
+        self.command(Command::Commit(config, pending))
     }
 
     pub fn abort(&self, generation: u64) -> io::Result<()> {

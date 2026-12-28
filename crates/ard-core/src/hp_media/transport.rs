@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::{
-    MediaEvent, StreamConfig,
+    FeedbackGate, MediaEvent, StreamConfig,
     srtp::{Epoch, FEEDBACK_CAPACITY, MediaReceiver},
     stream::Stream,
 };
@@ -70,6 +70,7 @@ pub(super) struct Transport {
     ports: [u16; 2],
     receiver: MediaReceiver,
     outgoing: VecDeque<Sealed>,
+    feedback_gate: Option<FeedbackGate>,
     #[cfg(feature = "feedback-clock")]
     clock: Option<super::feedback_clock::FeedbackClock>,
     pub sent: u64,
@@ -91,6 +92,16 @@ impl Transport {
     fn send(&mut self, packet: &Sealed) -> io::Result<bool> {
         #[cfg(feature = "feedback-clock")]
         let start = self.clock.as_ref().map(|_| super::feedback_clock::ticks());
+        // One check covers both immediate sends and retries. Keep the
+        // existing bounded FIFO, including its sealed indices, while the
+        // control plane determines whether this stream remains current.
+        if self
+            .feedback_gate
+            .as_ref()
+            .is_some_and(FeedbackGate::pending)
+        {
+            return Ok(false);
+        }
         match self.udp[packet.channel].send_to(&packet.data[..packet.size], packet.addr) {
             Ok(sent) if sent == packet.size => {
                 #[cfg(feature = "feedback-clock")]
@@ -217,6 +228,7 @@ impl MediaSession {
             ports: remote,
             receiver: MediaReceiver::default(),
             outgoing: VecDeque::new(),
+            feedback_gate: None,
             #[cfg(feature = "feedback-clock")]
             clock: super::feedback_clock::FeedbackClock::for_peer(peer),
             sent: 0,
@@ -235,6 +247,11 @@ impl MediaSession {
             channel: 0,
             errors: [0; 2],
         })
+    }
+
+    pub(crate) fn with_feedback_gate(mut self, gate: &FeedbackGate) -> Self {
+        self.transport.feedback_gate = Some(gate.clone());
+        self
     }
 
     pub(super) fn register(&mut self, registry: &Registry) -> io::Result<()> {

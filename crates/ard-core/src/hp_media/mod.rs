@@ -13,6 +13,7 @@ mod differential;
 #[cfg(feature = "feedback-clock")]
 #[doc(hidden)]
 pub mod feedback_clock;
+mod feedback_gate;
 mod nal;
 mod rtp;
 pub mod srtp;
@@ -33,6 +34,7 @@ pub use capture::{Capture, CaptureError, CaptureQueue, CaptureStats};
 pub use color::{AvcColor, AvcGeometry, AvcMetadata, VideoColor};
 #[cfg(windows)]
 pub use control_timing::{ControlTiming, RttSample};
+pub(crate) use feedback_gate::{AnswerPending, FeedbackGate};
 pub use stream::{MediaEvent, MediaStats};
 #[cfg(feature = "qa")]
 pub use stripe_clocks::{EstimateStats, StripeClockStats, StripePair};
