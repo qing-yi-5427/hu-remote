@@ -2,6 +2,7 @@
 //! Both clients use one implementation of the authenticated packet format.
 
 mod audio;
+mod capture;
 #[cfg(test)]
 mod differential;
 mod nal;
@@ -18,10 +19,13 @@ pub use audio::{
     AUDIO_CHANNELS, AUDIO_RATE, AUDIO_SAMPLES, AUDIO_SPECIFIC_CONFIG, AudioFrame, AudioStats,
     MAX_CONCEALED_FRAMES, PcmRing, PlaybackStats,
 };
+pub use capture::{Capture, CaptureError, CaptureQueue, CaptureStats};
 pub use stream::{MediaEvent, MediaStats};
 pub use timing::{AvSync, MediaStamp};
 pub use transport::MediaSession;
 pub use video::{AssemblyGate, AssemblyStats, VideoPicture};
 pub use worker::MediaWorker;
+#[cfg(test)]
+mod capture_tests;
 #[cfg(test)]
 mod transport_tests;

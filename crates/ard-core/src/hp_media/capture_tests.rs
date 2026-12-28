@@ -1,0 +1,263 @@
+use super::*;
+use crate::hp_control::Video;
+use std::time::{Duration, Instant};
+
+struct Fixture {
+    queue: CaptureQueue<u64>,
+    gate: AssemblyGate,
+    config: StreamConfig,
+    zero: Instant,
+    now: Instant,
+    last: [u64; 4],
+}
+
+impl Fixture {
+    fn new(codec: VideoCodec) -> Self {
+        let mut config = StreamConfig {
+            generation: 9,
+            codec,
+            ..Default::default()
+        };
+        config.answer.video = Video {
+            ssrc: 10,
+            width: 3840,
+            height: 2160,
+            stripes: 4,
+        };
+        let now = Instant::now();
+        Self {
+            queue: CaptureQueue::new(config).unwrap(),
+            gate: AssemblyGate::new(now),
+            config,
+            zero: now,
+            now,
+            last: [0; 4],
+        }
+    }
+
+    fn submit(&mut self, don: u64, frame: u16, stripe: u8) {
+        let p = VideoPicture {
+            generation: self.config.generation,
+            don,
+            frame,
+            stripe,
+            key: don == 0,
+            random_access: don == 0,
+            codec: self.config.codec,
+            data: Vec::new(),
+            timestamp: 0,
+            first_at: self.now,
+            stamp: MediaStamp::arrival(self.now),
+            assembly: self.gate.clone(),
+        };
+        self.queue.submit(&p).unwrap();
+    }
+
+    fn decode(&mut self, don: u64) {
+        self.queue.decoded(don, 3840, 544, don, self.now).unwrap();
+    }
+
+    fn drain(&mut self) {
+        while let Some(capture) = self.queue.poll(self.now) {
+            assert_eq!(capture.generation, self.config.generation);
+            assert!(capture.complete);
+            assert_eq!(capture.stripe_height, 544);
+            let mask = capture.stripes.iter().fold(0u64, |m, (s, _)| m | (1 << s));
+            self.last = [
+                self.last[0] + 1,
+                capture.source as u64,
+                mask,
+                (self.now - self.zero).as_millis() as u64,
+            ];
+        }
+    }
+
+    fn full(&mut self, n: u16, don: u64) {
+        for i in 0..4 {
+            self.submit(don + i, n, i as u8);
+            self.decode(don + i);
+            self.drain();
+        }
+        assert_eq!(self.last[2], 15);
+        assert!(self.queue.acknowledge(self.last[1] as i64, self.now));
+    }
+}
+
+#[test]
+fn first_desktop_uses_actual_stride_and_clips_only_tail_padding() {
+    for (width, height, stride) in [(3840, 2160, 544), (3840, 2104, 528), (2542, 1310, 336)] {
+        let mut f = Fixture::new(VideoCodec::Hevc);
+        f.config.answer.video.width = width;
+        f.config.answer.video.height = height;
+        f.queue = CaptureQueue::new(f.config).unwrap();
+        for i in 0..4 {
+            f.submit(i, 1, i as u8);
+        }
+        let tail = u32::from(height) - 3 * stride;
+        for i in [3, 2, 1, 0] {
+            f.queue
+                .decoded(
+                    i,
+                    u32::from(width),
+                    if i == 3 { tail } else { stride },
+                    i,
+                    f.now,
+                )
+                .unwrap();
+            if i != 0 {
+                assert!(f.queue.poll(f.now + Duration::from_secs(1)).is_none());
+            }
+        }
+        let c = f.queue.poll(f.now).unwrap();
+        assert_eq!(c.stripe_height, stride);
+        assert_eq!(c.stripes, [(0, 0), (1, 1), (2, 2), (3, 3)]);
+        assert_eq!(c.stripe_height * 3 + tail, u32::from(height));
+    }
+    let mut f = Fixture::new(VideoCodec::H264);
+    f.submit(0, 1, 0);
+    f.decode(0);
+    f.submit(1, 1, 1);
+    assert_eq!(
+        f.queue.decoded(1, 3840, 543, 1, f.now),
+        Err(CaptureError::Geometry)
+    );
+    assert!(f.queue.holding());
+}
+
+#[test]
+fn superseded_callback_and_capture_wrap_cannot_repaint_older_rows() {
+    let mut f = Fixture::new(VideoCodec::Hevc);
+    f.submit(1, 65535, 0);
+    f.full(0, 2);
+    assert_eq!(f.last[1], 65536);
+    f.decode(1);
+    f.drain();
+    assert_eq!(f.queue.stats.late, 1);
+    f.submit(6, 1, 0);
+    f.submit(7, 1, 0);
+    f.decode(7);
+    f.decode(6);
+    f.now += Duration::from_millis(121);
+    assert_eq!(f.queue.poll(f.now).unwrap().stripes, [(0, 7)]);
+}
+
+#[test]
+fn catch_up_uses_only_a_complete_newer_desktop() {
+    let mut f = Fixture::new(VideoCodec::Hevc);
+    f.full(0, 0);
+    for don in 4..29 {
+        f.submit(don, (don / 4) as u16, (don % 4) as u8);
+    }
+    let later = f.now + Duration::from_millis(120);
+    assert!(f.queue.reference_only(later, false).is_empty());
+    for don in 29..32 {
+        f.submit(don, 7, (don % 4) as u8);
+    }
+    assert!(f.queue.reference_only(f.now, false).is_empty());
+    assert_eq!(
+        f.queue.reference_only(later, false),
+        (4..28).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        f.queue.reference_only(later, true),
+        (4..8).collect::<Vec<_>>()
+    );
+    f.queue.hold();
+    assert_eq!(f.queue.backlog(), 0);
+    assert!(f.queue.deadline(later).is_none());
+}
+
+#[test]
+fn deadline_is_anchored_to_first_stripe_and_timer_never_crosses_generations() {
+    for codec in [VideoCodec::Hevc, VideoCodec::H264] {
+        for boundary in [119, 120, 121] {
+            let mut f = Fixture::new(codec);
+            for source in 0..=6 {
+                f.full(source, 4 * u64::from(source));
+                f.now += Duration::from_millis(16);
+            }
+            for i in 0..3 {
+                f.submit(28 + i, 7, i as u8);
+                f.decode(28 + i);
+            }
+            assert_eq!(
+                f.queue.deadline(f.now),
+                Some(
+                    f.now + Duration::from_millis(if codec == VideoCodec::H264 { 36 } else { 16 })
+                )
+            );
+            let at = f.now + Duration::from_millis(boundary);
+            let shown = f.queue.poll(at);
+            assert_eq!(shown.is_some(), boundary >= 120);
+            if shown.is_none() {
+                assert_eq!(
+                    f.queue.deadline(at),
+                    Some(f.now + Duration::from_millis(120))
+                );
+                f.now = at;
+                f.submit(31, 7, 3);
+                f.decode(31);
+                assert_eq!(f.queue.poll(at).unwrap().stripes.len(), 4);
+            }
+            f.queue.hold();
+            assert!(f.queue.deadline(at).is_none());
+            assert!(f.queue.poll(at).is_none());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Node and vendor/viewer test sources"]
+fn legacy_capture_oracle() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../qa/native/hp_media/sparse.mjs");
+    let trace = tempfile::NamedTempFile::new().unwrap();
+    let node = std::process::Command::new("node")
+        .arg(path)
+        .arg(trace.path())
+        .output()
+        .unwrap();
+    assert!(
+        node.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&node.stdout),
+        String::from_utf8_lossy(&node.stderr)
+    );
+    let text = std::fs::read_to_string(trace.path()).unwrap();
+    let mut f = Fixture::new(VideoCodec::Hevc);
+    let mut case = "";
+    let (mut scenarios, mut operations) = (0, 0);
+    for (i, line) in text.lines().enumerate() {
+        let v: Vec<_> = line.split_whitespace().collect();
+        let num = |n: usize| v[n].parse::<u64>().unwrap();
+        match v[0] {
+            "run" => {
+                scenarios += 1;
+                case = v[2];
+                f = Fixture::new(if v[1] == "avc" {
+                    VideoCodec::H264
+                } else {
+                    VideoCodec::Hevc
+                });
+                f.full(0, 0);
+                continue;
+            }
+            "submit" => f.submit(num(1), num(2) as u16, num(3) as u8),
+            "decoded" => f.decode(num(1)),
+            "wait" => f.now += Duration::from_millis(num(1)),
+            "input" => f.queue.note_input(f.now),
+            "ack" => assert!(f.queue.acknowledge(num(1) as i64, f.now)),
+            _ => unreachable!(),
+        }
+        f.drain();
+        let n = v.len() - 4;
+        assert_eq!(
+            f.last,
+            [num(n), num(n + 1), num(n + 2), num(n + 3)],
+            "line {i} {case} {line}"
+        );
+        operations += 1;
+    }
+    assert!(scenarios >= 34 && operations >= 2000);
+    println!("{scenarios} scheduler runs, {operations} ordered virtual-clock checks");
+}
