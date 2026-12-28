@@ -97,3 +97,13 @@ cargo test --locked --offline -p ard-core --lib hp_media::differential::legacy_p
 - `MediaStats.sender_reports`、`media_units`、`correlated_units` 为五个来源各自的累计数。第 0 项是音频，第 1 至 4 项是视频，从上到下。分别表示可建立映射的发送报告数、送往平台的完整单元数、其中具有真实映射的单元数。分片、门控后的设备消费量及视频提交次数不属于此口径。
 - `CaptureStats.correlated_commits` 为携带映射的实际确认次数。`first_correlated_commits` 同时模拟原来按最初解码输出选择的方法，两者均以 `commits` 为分母。更新前的旧日志没有这两项，不能追补估算。关联覆盖率与音画时差分别报告。
 - 单元测试覆盖多条带乱序回调，最新 DON 替换已有图层，当前条带无 SR 且屏幕仍显示其他条带，以及 SR 的 SSRC 回绕、断点和通道不匹配。测试不涉及真实声卡或屏幕。
+
+### 同一采集帧的条带时钟
+
+只在 QA 构建设置 `HU_QA_STRIPE_CLOCKS=1` 后采集。Mac 可能只为部分视频 SSRC 提供 SR。每个会话代使用独立的 64 槽环，先按 16 位采集号展开，按同一采集内第一个完整的条带单元对比，和解码顺序号及提交顺序分离。只保留六组配对的累计计数。不会把重复条带、迟到超过窗口的条带或不同代的同号帧配对。不会移动解码、呈现或音频播放时钟。
+
+- `unique`、`repeats`、`changed_repeats`、`too_old` 分别记录各条带首次完整单元数、重复总数、重复中 RTP 时间戳不同的次数和超出 64 个采集号窗口的次数。前两类与超窗数之和等于全部送出的完整视频单元数。
+- `overlap` 和 `equal_rtp` 统计同一采集内两个条带同时出现的次数及其中 RTP 时间戳一致的次数。横向比较的基准为每对首次相遇时的相对偏移，按 32 位回绕计算。`different_offset` 是偏离该基准的次数，`largest_shift_ticks` 是相对偏移变化的最大绝对值。仅报告变化，不记录 SSRC 或绝对时间。
+- `one_mapped` 和 `both_mapped` 按已收到真实 SR 的来源区分。同帧时间戳一致只能说明这些配对样本的相对偏移为零。没有 SR 的条带仍然不能计入直接关联的声画同步覆盖率。
+
+运行 `python -B qa/native/soak.py .work/session --output .work/session-report.json` 校验每代样本单调性、完整单元收支和六对计数。开关已请求但没有数据时报告失败。单测 `hp_media::stripe_clocks` 覆盖乱序、重复、RTP 及采集号回绕、旧帧和代际隔离。

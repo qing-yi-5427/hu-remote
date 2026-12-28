@@ -54,6 +54,8 @@ pub struct MediaStats {
     pub media_units: [u64; 5],
     /// Subset mapped using a sender report from that very source.
     pub correlated_units: [u64; 5],
+    #[cfg(feature = "qa")]
+    pub stripe_clocks: Option<super::StripeClockStats>,
     pub assembly: AssemblyStats,
     pub audio: AudioStats,
     pub audio_network: Option<NetworkStats>,
@@ -78,6 +80,8 @@ pub(super) struct Stream {
     video_seq: [Reception; 4],
     rate: VideoRateFeedback,
     timeline: Timeline,
+    #[cfg(feature = "qa")]
+    stripe_clocks: Option<Box<super::stripe_clocks::StripeClocks>>,
     origin: Instant,
     next_rate: Instant,
     next_report: Instant,
@@ -97,6 +101,9 @@ impl Stream {
             video_seq: std::array::from_fn(|_| Reception::new(24.0)),
             rate: VideoRateFeedback::default(),
             timeline: Timeline::default(),
+            #[cfg(feature = "qa")]
+            stripe_clocks: (std::env::var("HU_QA_STRIPE_CLOCKS").as_deref() == Ok("1"))
+                .then(|| Box::new(super::stripe_clocks::StripeClocks::new())),
             origin: now,
             next_rate: now + RATE_INTERVAL,
             next_report: now + REPORT_INTERVAL,
@@ -234,6 +241,15 @@ impl Stream {
             let source = usize::from(picture.stripe) + 1;
             self.stats.media_units[source] += 1;
             self.stats.correlated_units[source] += u64::from(picture.stamp.sender_ntp.is_some());
+            #[cfg(feature = "qa")]
+            if let Some(clocks) = &mut self.stripe_clocks {
+                clocks.record(
+                    picture.frame,
+                    picture.stripe,
+                    picture.timestamp,
+                    picture.stamp.sender_ntp.is_some(),
+                );
+            }
             deliver(MediaEvent::Video(picture));
         }
         if let Some(stall) = self.video.stall.take() {
@@ -281,6 +297,10 @@ impl Stream {
             self.stats.rejected_port = tr.rejected_port;
             self.stats.foreign_peer = tr.foreign;
             self.stats.retries = tr.retries;
+            #[cfg(feature = "qa")]
+            if let Some(clocks) = &self.stripe_clocks {
+                self.stats.stripe_clocks = Some(clocks.stats);
+            }
             deliver(MediaEvent::Stats(Box::new(self.stats)));
         }
         Ok(())

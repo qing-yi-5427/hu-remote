@@ -194,6 +194,63 @@ def arrival_analysis(frames):
     return list(totals.values()), issues
 
 
+def stripe_clock_analysis(frames, *, expected=False):
+    """Validate per-generation QA counters. Equal RTP offsets never grant an SR."""
+    latest = {}
+    prior = {}
+    issues = set()
+    combinations = list(itertools.combinations(range(4), 2))
+    for frame in frames:
+        network = frame.get("network") or {}
+        data = network.get("stripe_clocks")
+        if data is None:
+            if expected and network:
+                issues.add("missing stripe clock sample")
+            continue
+        try:
+            gen = data["generation"]
+            unique, units = data["unique"], network["media_units"][1:]
+            repeats, changed, late = data["repeats"], data["changed_repeats"], data["too_old"]
+            pairs = data["pairs"]
+            counters = [*units, *unique, repeats, changed, late]
+            if (
+                type(gen) is not int
+                or len(unique) != 4
+                or len(units) != 4
+                or any(n > total for n, total in zip(unique, units))
+                or sum(unique) + repeats + late != sum(units)
+                or changed > repeats
+                or [tuple(p["stripes"]) for p in pairs] != combinations
+            ):
+                raise ValueError
+            for (a, b), p in zip(combinations, pairs):
+                count, equal = p["overlap"], p["equal_rtp"]
+                variation, peak = p["different_offset"], p["largest_shift_ticks"]
+                one, both = p["one_mapped"], p["both_mapped"]
+                counters.extend((count, equal, variation, peak, one, both))
+                if (
+                    count > min(unique[a], unique[b])
+                    or equal > count
+                    or variation > max(0, count - 1)
+                    or (variation != 0) != (peak != 0)
+                    or peak > 2**31
+                    or one + both > count
+                    or (equal == count and variation)
+                ):
+                    raise ValueError
+            if any(type(x) is not int or x < 0 for x in counters) or any(
+                old > new for old, new in zip(prior.get(gen, ()), counters)
+            ):
+                raise ValueError
+            prior[gen] = counters
+            latest[gen] = data
+        except (TypeError, KeyError, ValueError):
+            issues.add("inconsistent stripe clock counters")
+    if expected and not latest:
+        issues.add("no stripe clock samples")
+    return list(latest.values()), sorted(issues)
+
+
 def summarize(path):
     data, window, samples = (
         json.loads((path / name).read_bytes())
@@ -236,7 +293,11 @@ def summarize(path):
     ]
     arrivals, problems = arrival_analysis(frames)
     errors.extend(problems)
+    qa = (data.get("probe") or {}).get("qa_environment", {})
+    pairs, problems = stripe_clock_analysis(frames, expected=qa.get("STRIPE_CLOCKS") == "1")
+    errors.extend(problems)
     return {
+        **({"stripe_clock_analysis": pairs} if pairs else {}),
         **({"arrival_analysis": arrivals} if arrivals else {}),
         **({"probe": data["probe"]} if "probe" in data else {}),
         "sha256": data["sha256"],

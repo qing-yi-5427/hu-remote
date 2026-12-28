@@ -1,6 +1,6 @@
 import unittest
 
-from soak import arrival_analysis, audio_windows, changes, windows
+from soak import arrival_analysis, audio_windows, changes, stripe_clock_analysis, windows
 
 
 class Soak(unittest.TestCase):
@@ -21,6 +21,62 @@ class Soak(unittest.TestCase):
         self.assertEqual(summary["change_start_s"], [60, 120])
         self.assertEqual(summary["change_full_minutes"], {"private_mib": 1})
         self.assertEqual(summary["minutes"][-1]["span_s"], 14.0)
+
+    def test_pair_diagnostics_count_only_same_capture_data_within_a_generation(self):
+        from itertools import combinations
+
+        def frame(n, gen=1):
+            pairs = [
+                {
+                    "stripes": [a, b],
+                    "overlap": n,
+                    "equal_rtp": n,
+                    "one_mapped": n if a == 0 else 0,
+                    "both_mapped": 0,
+                    "different_offset": 0,
+                    "largest_shift_ticks": 0,
+                }
+                for a, b in combinations(range(4), 2)
+            ]
+            return {
+                "network": {
+                    "media_units": [n + 3, n + 1, n, n, n],
+                    "stripe_clocks": {
+                        "generation": gen,
+                        "unique": [n] * 4,
+                        "pairs": pairs,
+                        "repeats": 1,
+                        "changed_repeats": 0,
+                        "too_old": 0,
+                    },
+                }
+            }
+
+        check = stripe_clock_analysis
+        data, problems = check([{}, frame(3), frame(7), frame(2, gen=2)], expected=True)
+        self.assertFalse(problems)
+        self.assertEqual([s["unique"][0] for s in data], [7, 2])
+        self.assertFalse(check([{}])[1])
+        self.assertTrue(check([{}], expected=True)[1])
+        self.assertTrue(check([frame(2), frame(1)])[1])
+        missing = {"network": {"media_units": [0] * 5}}
+        self.assertTrue(check([frame(2), missing], expected=True)[1])
+        for key, bad in (
+            ("overlap", 10),
+            ("equal_rtp", 4),
+            ("stripes", [0, 2]),
+            ("one_mapped", -1),
+            ("both_mapped", 3),
+            ("different_offset", 1),
+            ("largest_shift_ticks", 5),
+        ):
+            with self.subTest(key=key):
+                invalid = frame(3)
+                invalid["network"]["stripe_clocks"]["pairs"][0][key] = bad
+                self.assertTrue(check([invalid])[1])
+        invalid = frame(1)
+        invalid["network"]["media_units"][2] += 1
+        self.assertTrue(check([invalid])[1])
 
     def test_underflows_then_counter_reset_are_both_reported(self):
         data = [{"t": i, "audio": {"underflows": n}} for i, n in enumerate([0, 0, 2, 2, 0])]

@@ -14,6 +14,8 @@ mod nal;
 mod rtp;
 pub mod srtp;
 mod stream;
+#[cfg(any(test, feature = "qa"))]
+mod stripe_clocks;
 mod timing;
 mod transport;
 mod video;
@@ -29,6 +31,8 @@ pub use color::{AvcColor, AvcGeometry, AvcMetadata, VideoColor};
 #[cfg(windows)]
 pub use control_timing::{ControlTiming, RttSample};
 pub use stream::{MediaEvent, MediaStats};
+#[cfg(feature = "qa")]
+pub use stripe_clocks::{StripeClockStats, StripePair};
 pub use timing::{AvSync, MediaStamp};
 pub use transport::MediaSession;
 pub use video::{AssemblyGate, AssemblyStats, VideoPicture};

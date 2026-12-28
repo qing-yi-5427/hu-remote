@@ -250,6 +250,19 @@ impl Probe {
                             "retries":n.retries,"feedback":n.feedback_sent,
                             "sender_reports":n.sender_reports,"media_units":n.media_units,
                             "correlated_units":n.correlated_units});
+                        if let Some(clocks) = &n.stripe_clocks {
+                            let pairs = clocks.by_source().map(|(stripes, p)| json!({
+                                "stripes":stripes, "overlap":p.overlap, "equal_rtp":p.equal_rtp,
+                                "different_offset":p.different_offset,
+                                "largest_shift_ticks":p.largest_shift_ticks,
+                                "one_mapped":p.one_mapped, "both_mapped":p.both_mapped
+                            })).collect::<Vec<_>>();
+                            sample["network"]["stripe_clocks"] = json!({
+                                "generation":n.generation, "unique":clocks.unique,
+                                "repeats":clocks.repeats,"changed_repeats":clocks.changed_repeats,
+                                "too_old":clocks.too_old, "pairs":pairs
+                            });
+                        }
                     }
                     if let Some(last) = s.last {
                         let video = last.stream.answer.video;
