@@ -134,7 +134,7 @@ struct Wait {
 
 fn is_prefix(mask: u8, expected: u8) -> bool {
     let differing = mask ^ expected;
-    differing & differing.wrapping_neg() > mask
+    differing.isolate_lowest_one() > mask
 }
 
 struct Timing {

@@ -2,6 +2,8 @@
 //! Both clients use one implementation of the authenticated packet format.
 
 mod audio;
+#[cfg(test)]
+mod benchmark;
 mod capture;
 #[cfg(test)]
 mod differential;

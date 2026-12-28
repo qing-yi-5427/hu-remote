@@ -1,0 +1,73 @@
+# HP 媒体数据面
+
+范围为 `crates/ard-core/src/hp_media`。基线是 v0.3.5，控制协商和反馈报文构造见 [hp-control.md](hp-control.md)。此处的回放、回环和微基准不能替代 Mac 实机验收。
+
+## 数据流和回滚
+
+- Windows 原有 SRTP 代码移到共享 `srtp.rs`，旧入口保留转发。新旧路径使用相同的报文校验、重放窗口和密钥代次约束，反馈密文按通道维护索引。旧版 JS 的组帧和调度仍保留在 `vendor/viewer/ard/hp`，Node 仅参与测试。
+- `MediaWorker` 由会话的实际 TCP 本地和对端地址绑定 UDP 5900、5901，支持 IPv4 和 IPv6。两个 socket 和 SRTP 状态由同一线程持有。mio 唤醒处理命令、定时器和收包，每轮最多 64 个报文，控制队列 32 项。退出时取消后续回调，回调内部销毁不会 join 自身。其他线程销毁最多等待 100 ms，回调仍应尽快返回。
+- 按协商顺序执行 `set_ports`、`stage`、发送 Offer、`commit`。预备密钥只处理对应代次，在 Answer 前缓存已认证数据，上限 8 MiB 或 16,384 包。失败回退用 `abort`，重协商时旧会话可以单独暂停反馈。反馈包括逐图 ACK、50 ms 速率反馈、每秒 RR 和按控制器要求发送的 FIR。
+- 单解码器接收同一代的有序 Annex B 码流。解码顺序号 DON、各 SSRC 的 RTP 序号、Mac 采集帧号各自展开。AVC 支持带私有封装的 avcC、STAP 和 FU，HEVC 支持带 DON 的单 NAL、聚合和分片。保留 H.264 参数集、真正的帧内切片和 HEVC 随机访问判断。每个图像最多 8,192 个分片，组帧缓存限制 512 张图像和 64 MiB。损坏或超时会报告恢复事件，不能把任意后续 P 帧当关键帧。
+- `CaptureQueue<T>` 将解码器返回的资源按采集帧号和条带行号合并。首张桌面建立全部行，后续可更新脏行。显示高度按真实非尾行高度确定，最后一行裁去底边填充。使用已呈现帧的回执和在途条带情况决定等待时间。旧资源、迟到帧、已替换行和取消时的清理由 `T::drop` 负责。
+- 音频为 48 kHz 双声道 AAC-ELD，每帧 480 对样本。4 包乱序窗口，连续丢包最多插入 500 ms 静音。共享 PCM 环按 60 ms 起播，欠载后每次加 20 ms，最多 100 ms，超过 250 ms 回到目标储备。
+- `Timeline` 按各 SSRC 的 SR 与 RTP 建立单调时钟映射。缺 SR、时钟跃变及切代时以到达时间为准。只有两路都收到 SR 才能用 `AvSync` 比较相应输出时间。正数表示视频晚于音频。收到时间包括传输和排队，不能直接换算成端到端延迟。
+
+## 平台接线
+
+`crates/ard-core/src/video/driver.rs` 中已有控制器接线。以下展示回调交接，省略平台持有、错误上报和锁。
+
+```rust
+let worker = MediaWorker::bind(tcp.local_addr()?, tcp.peer_addr()?, deliver)?;
+worker.set_ports(ports)?;
+worker.stage(generation, &keys)?;
+// 由控制层发送 Offer 并校验 Answer
+worker.commit(config)?;
+let mut queue = CaptureQueue::<TextureHandle>::new(config)?;
+
+// MediaEvent::Video(picture)
+queue.submit(&picture)?;
+decoder.submit(picture.don, picture.data)?;
+
+// 解码输出回调必须先校验 generation
+queue.decoded(don, width, height, texture, Instant::now())?;
+while let Some(capture) = queue.poll(Instant::now()) {
+    let source = capture.source;
+    presenter.present(capture)?;
+    queue.acknowledge(source, Instant::now());
+}
+timer.set(queue.deadline(Instant::now()));
+```
+
+计时器到点后再次 poll。异步呈现应在真正成功显示时按 FIFO 调用 acknowledge，失败时进入恢复流程。reference_only 只给出可跳过输出的 DON，仍须将压缩帧送解码器。确认不再回调的 DON 要 retire。切代时 hold 并替换队列，同时清理旧解码器和音频缓存。容量、几何、代次和解码错误均应向控制器报告，不能静默丢弃。
+
+## 复测
+
+安装 Node、Python 3 和支持 libx264/libx265 的 FFmpeg CLI。以下 PowerShell 命令在仓库根目录执行。普通 Rust 测试不依赖这些外部工具。完整回放可显式指定 PYTHON 以兼容 Windows PATH 中带引号的目录。
+
+```powershell
+$env:PYTHON = (Get-Command python).Source
+node qa/native/hp_media/vectors.mjs
+cargo test --release --locked -p ard-core hp_media -- --include-ignored --test-threads=1 --nocapture
+cargo test --locked -p macdesk-studio --lib -- --test-threads=1
+```
+
+- `oracle.mjs` 拦截 v0.3.5 的测试调用，原样记录输入、输出、丢包、阻塞和时序。74 个视频实例和 19 个音频实例，141,352 次喂包，逐字节匹配 140,109 张编码图像和 72 帧 AAC，另有 10 次停滞和 8 次稀疏阻塞查询。排除 6 个只能出现在 JS 对象中的字段错误，例如 undefined 和超出 u16 的序号。Rust 另测线格式边界。
+- `sparse.mjs` 在受控时钟下重放原生 VideoSink 的分区调度。34 组场景，共 2,386 次有序检查，覆盖 119、120、121 ms 尾行边界。独立 Rust 测试还覆盖回绕、回调迟到、切代和底边裁剪。
+- `vectors.mjs` 用固定测试材料通过旧版 WebCrypto 生成比对向量。5 项本机 UDP 测试覆盖预接收、换代、重定向、反馈顺序、空闲唤醒和回调内销毁。客户端及旧入口共用的库测试另行验证。测试不记录真实密钥或桌面内容。
+
+## 同输入组帧微基准
+
+2026-12-28，Windows x64，rustc 1.99.0 release，Node 24.14.0。FFmpeg testsrc2 生成 3840×544 的 240 张编码条带，按每次 4 行条带组成 60 次采集，桌面可见区 3840×2160。AVC 为 4:2:0，HEVC 为 4:4:4。每种编码各生成一次输入，Node 和 Rust 预载相同的已解析包。每端预热 4 轮，采样 24 轮，每种编码共 1,440 次。计时包含组帧和交付，SHA-256 一致性检查在计时外。
+
+| 编码 | 输入包数 | 路径 | P50 μs | P95 μs | P99 μs |
+| --- | ---: | --- | ---: | ---: | ---: |
+| AVC | 10,120 | Node 基线 | 86.80 | 165.60 | 509.00 |
+| AVC | 10,120 | Rust | 13.90 | 16.70 | 94.50 |
+| HEVC | 4,383 | Node 基线 | 35.70 | 79.60 | 292.70 |
+| HEVC | 4,383 | Rust | 6.10 | 7.60 | 57.60 |
+
+表中为第一轮数据。第二轮完整 24 项测试均通过，AVC 两端 P50/P95/P99 为 62.00/96.60/406.50 和 9.50/14.00/61.00 μs，HEVC 为 27.00/52.40/247.50 和 4.20/6.30/35.60 μs。两轮同一编码的各路径输出 SHA-256 相同。负载和编码器版本可改变包数及耗时。独立 SRTP 测试在 32,000 个合成包上两次分别约为 108 万和 99 万包/秒，未包含 socket 开销。以上结果不覆盖真实网络、桌面变化、CPU/GPU 占用、显存、解码、视频呈现、音画同步、重连或长时间运行。相关实机验收以 [performance.md](performance.md) 和 [coverage.md](coverage.md) 为准。
+
+## 来源和许可
+
+源自 v0.3.5 参考实现的文件保留 MPL-2.0 标识。AVC 包格式同时保留 Mirra 0.21 的授权来源，见 `nal.rs` 和 [vendor/viewer/LICENSE](../../vendor/viewer/LICENSE)。发行时应提供对应 MPL 文件源码及修改，保留原始通知。共享代码不需要载入旧 JS 或 WebAssembly。
