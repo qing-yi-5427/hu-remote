@@ -613,3 +613,27 @@ python -B android/tests/native_input.py --disposable-emulator emulator-5588 --pa
 | B2 | 1.464 / 4.661 / 6.529 | 3.052 / 4.717 / 5.595 | 73.437 / 108.948 / 110.409 | 3.8% / 81.0% | 55042 / 54995.5 |
 
 所有 688 组按键均成对送达，结束时没有按键滞留，144 个动态序号均成功匹配，含预热。两组 B 的动态窗口耗时均下降，静态 B2 的 P95、P99 均高于 A2。宿主 CPU 峰值 39.089%–49.170%，其中 7 轮超过 40%。CPU 以单核 100% 计，旧端的 WebView 独立进程未汇入主进程。回读含测试线程、ADB、Android 合成与截图成本。物理键盘、真机屏幕扫描输出、真实 Mac 处理延迟及静态长尾仍需独立验证。
+
+### 4K 突发与音频门限回环，q33
+
+在同一台专用模拟器和两套固定测试包上先完成按键试验，随后测试 4K 的默认时序、8 ms 分组时序和 1080p 的音频起播门限。三组都用 BAAB 顺序。**没有通过全部门槛的配对**。继续沿用 v0.3.5 的回环输入与 100 ms 起播默认值，保留源码对照、失败窗口和未收到的窗口位置。
+
+[4K 逐窗口数据](../../android/tests/results/avd-hp-q33.csv) 中 A 是冻结版，B 是 q33。两组均为客户端请求 1920×1080、合成对端实际返回 3840×2160 的单带 H.264。模拟器标称刷新率 120 Hz，目标视频 60 Hz。每种时序的四轮结果依次如下。
+
+| 合成发送端 | 可观测窗口数 | 客端 UDP 接收缓冲区溢出增量 | 首次请求后追加的 offer 数量 | 源端最大帧发送间隔，ms |
+| --- | --- | --- | --- | --- |
+| 默认 | 2 / 1 / 2 / 2 | 28 / 599 / 868 / 185 | 2 / 3 / 1 / 3 | 17.990 / 20.192 / 18.619 / 18.190 |
+| 8 ms 分组 | 1 / 1 / 0 / 1 | 82 / 9018 / 7921 / 991 | 2 / 2 / 3 / 1 | 52.808 / 54.436 / 67.355 / 313.489 |
+
+默认组七个已采样窗口的 SurfaceFlinger 帧率按时间顺序为 56.27、54.55、42.48、39.32、27.08、53.98 和 55.33 Hz。分组发送的四轮全部触发发送抖动检查，不能用于预测真实 Mac 分包的表现。宿主 CPU 峰值在 42.925% 至 53.019% 之间，全数超过 40%。UDP 计数来自整个模拟器。未调整系统缓冲区或调度选项。
+
+[音频起播试验](../../android/tests/results/avd-audio-q33.csv) 的 A、B 都是同一个原生调试包，A 使用 100 ms，B 使用 40 ms。四轮首窗均确认了请求的 AudioTrack 启播帧数 1920、4800、4800、1920。运行中目标都扩至 130 ms。四轮均发生 PCM 队列丢弃和音轨欠载，视频第一个窗口仅有 4.4–5.5 次提交每秒，未获取第二个窗口。两个窗口缺少可靠的系统图层读数，余下两个只有 3.60 与 3.63 Hz。前两轮客端 UDP 缓冲区有溢出，后两轮没有溢出也仍然失败。该批次无法判断两个起播档位的优劣。
+
+```powershell
+python -B android/tests/hp_compare.py --disposable-emulator emulator-5588 --refresh 120 --pairs 2 --windows 2 --size 3840x2160 --output android/.qa/hp-stock.json
+python -B android/tests/hp_compare.py --disposable-emulator emulator-5588 --refresh 120 --pairs 2 --windows 2 --size 3840x2160 --video-burst-us 8000 --output android/.qa/hp-grouped.json
+python -B android/tests/hp_summary.py --output android/.qa/hp-windows.csv android/.qa/hp-stock.json android/.qa/hp-grouped.json
+python -B android/tests/audio_summary.py --output android/.qa/audio-windows.csv android/.qa/audio-40.json
+```
+
+音频导出脚本对照原始记录复核顺序、档位、每窗的时钟与性能判定、配对判定及输入摘要格式。有符号音画偏差保留负值。缺测窗口不补零，旧端和试验指标不混合。附加三项导出测试后，Python 274 项通过。
