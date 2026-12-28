@@ -200,8 +200,6 @@ def exercise(exe, build, case, out):
             or [end for _, end in window.get("endings", [])] != expected
         ):
             errors.append("unexpected native route, retry or termination")
-    if build == "package":
-        errors.extend(preview.observations(rows, out)[1])
     result = {
         "case": case,
         "phase": stats.get("phase"),
@@ -216,6 +214,9 @@ def exercise(exe, build, case, out):
         "approval_label": window.get("approval_label") if build == "native" else None,
         "errors": errors,
     }
+    if build == "package":
+        result["runtime"], issues = preview.observations(rows, out)
+        errors.extend(issues)
     write(out / "detail.json", dict(result, process=proc))
     return result
 

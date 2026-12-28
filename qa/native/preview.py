@@ -28,6 +28,7 @@ def probe(exe, env):
         "AUDIO_MMCSS",
         "AUDIO_DEFER",
         "VIDEO_CATCH_UP",
+        "STRIPE_CLOCKS",
         "FORCE_SDR",
     ):
         value = env.get("HU_QA_" + name)
@@ -71,7 +72,9 @@ def observations(rows, directory, *, hp=False, no_nvdec=False):
         "complete": sum(
             row.get("processes", 0) > 0
             and row.get("module_pids") == row["processes"]
-            and "web_runtime" in row
+            and row.get("web_runtime") in (0, 1)
+            and row.get("nvdec") in (0, 1)
+            and row.get("native_aac") in (0, 1)
             for row in rows
         ),
         **{k: sum(bool(r.get(k)) for r in rows) for k in ("web_runtime", "native_aac", "nvdec")},
@@ -85,6 +88,6 @@ def observations(rows, directory, *, hp=False, no_nvdec=False):
         errors.append("packaged audio module not observed")
     if no_nvdec and summary["nvdec"]:
         errors.append("NVDEC module loaded with driver disabled")
-    if any((directory / p).exists() for p in ["present.bin", "window.json"]):
+    if any((directory / p).exists() for p in ["present.bin", "window.json", "gpu.jsonl"]):
         errors.append("unexpected QA output from preview")
     return summary, errors

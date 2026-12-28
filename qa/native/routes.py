@@ -201,9 +201,7 @@ class EndpointPeer(Peer):
             report = json.loads(window.read_bytes()) if window.is_file() else {}
             errors.extend(native_window(self.case, report))
             first_ms = report.get("first_ready_ms")
-        if build == "package":
-            errors.extend(preview.observations(rows, output)[1])
-        return {
+        result = {
             "case": self.case,
             "phase": self.phase,
             "sessions": len(self.sessions),
@@ -214,6 +212,10 @@ class EndpointPeer(Peer):
             "first_ready_ms": first_ms,
             "errors": errors,
         }
+        if build == "package":
+            result["runtime"], issues = preview.observations(rows, output)
+            errors.extend(issues)
+        return result
 
 
 def exercise(exe, build, case, out):

@@ -55,6 +55,7 @@ class PreviewTest(unittest.TestCase):
             self.exe,
             {
                 "HU_QA_AUDIO_WATER": "1",
+                "HU_QA_STRIPE_CLOCKS": "1",
                 "HU_QA_VIDEO_CATCH_UP": "0",
                 "HU_QA_FORCE_SDR": "unexpected value",
                 "HU_QA_NATIVE_OUTPUT": "private",
@@ -64,7 +65,7 @@ class PreviewTest(unittest.TestCase):
         )
         self.assertEqual(
             opts["qa_environment"],
-            {"AUDIO_WATER": "1", "VIDEO_CATCH_UP": "0", "FORCE_SDR": "other"},
+            {"AUDIO_WATER": "1", "STRIPE_CLOCKS": "1", "VIDEO_CATCH_UP": "0", "FORCE_SDR": "other"},
         )
         self.assertEqual(opts["adjacent_decoder_sha256"], self.meta["files"][preview.DLL]["sha256"])
         self.assertTrue(opts["disable_nvdec_set"])
@@ -75,7 +76,14 @@ class PreviewTest(unittest.TestCase):
         summary, errors = preview.observations([{}, self.row, self.row], self.root, hp=True)
         self.assertFalse(errors)
         self.assertEqual((summary["samples"], summary["complete"]), (3, 2))
-        for rows in ([], [{}], [self.row], [dict(self.row, module_pids=1)] * 2):
+        for rows in (
+            [],
+            [{}],
+            [self.row],
+            [dict(self.row, module_pids=1)] * 2,
+            [dict(self.row, nvdec=None)] * 2,
+            [dict(self.row, native_aac=None)] * 2,
+        ):
             self.assertTrue(preview.observations(rows, self.root)[1])
 
     def test_modules_policy_and_accidental_qa_telemetry(self):
@@ -84,7 +92,7 @@ class PreviewTest(unittest.TestCase):
             rows = [dict(self.row, **{key: value})] * 2
             self.assertTrue(preview.observations(rows, self.root, hp=True)[1])
         self.assertFalse(preview.observations([dict(self.row, native_aac=0)] * 2, self.root)[1])
-        for name in ("window.json", "present.bin"):
+        for name in ("window.json", "present.bin", "gpu.jsonl"):
             path = self.root / name
             path.touch()
             self.assertTrue(preview.observations([self.row] * 2, self.root)[1])
