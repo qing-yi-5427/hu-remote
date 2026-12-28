@@ -91,17 +91,21 @@ class Forward:
             if self.hp:
                 self.bridge = self.stack.enter_context(listen())
                 self.reverses[15927] = self.bridge.getsockname()[1]
-                # Choose the same outgoing IP as the future TCP connection.
-                # UDP connect does not send or probe network traffic.
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
-                    route.connect(self.peer)
-                    local = route.getsockname()[0]
+                local = LOCAL
+                if self.fixture is None:
+                    # Choose the same outgoing IP as the future TCP connection.
+                    # UDP connect does not send or probe network traffic.
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+                        route.connect(self.peer)
+                        local = route.getsockname()[0]
                 for port in (5900, 5901):
                     s = self.stack.enter_context(
                         exclusive(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
                     )
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
-                    s.bind((local, port))
+                    # The in-process fixture knows our assigned ports. Keep
+                    # the fixed ARD host ports free for unrelated sessions.
+                    s.bind((local, 0 if self.fixture is not None else port))
                     self.udp.append(s)
                 self.start(self.datagrams)
             self.start(self.session)
@@ -138,7 +142,8 @@ class Forward:
         with self.accept(self.tcp) as client:
             self.counters["tcpAccepted"] += 1
             if self.fixture is not None:
-                self.fixture(client, self.fixture_stats)
+                destinations = tuple(s.getsockname()[1] for s in self.udp)
+                self.fixture(client, self.fixture_stats, destinations)
                 return
             with socket.create_connection(self.peer, timeout=8) as mac:
                 mac.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)

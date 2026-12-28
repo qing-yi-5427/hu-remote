@@ -107,11 +107,15 @@ class LanObserve : Instrumentation() {
                 }
                 if (profile.shown.get()) {
                     stage = "sample"
-                    if (began == 0L) began = now
+                    if (began == 0L) {
+                        began = now
+                        result.put("sampleStartNs", System.nanoTime())
+                    }
                     if (now - began >= seconds * 1000L) break
                 } else check(now - start <= 30_000L)
                 SystemClock.sleep(100)
             }
+            result.put("sampleEndNs", System.nanoTime())
             result.put("sampleMs", SystemClock.elapsedRealtime()-began)
             stage = "verify"
             check(profile.connected.get() && !profile.failed.get() && profile.ended.get() < 0)
@@ -220,6 +224,9 @@ class LanObserve : Instrumentation() {
             runOnMainSync { playback?.stats()?.let { data = it } }
             result.put("authMs",authMs).put("firstMs",firstMs).put("displays",displays.get())
                 .put("width",w).put("height",h).put("renders",renders.get())
+            if (hp && data.optBoolean("rendererConfirmed") && data.has("renderer")) {
+                result.put("directLayer", data.getString("renderer") == "SurfaceView")
+            }
             when (data.optString("codec")) {
                 "h264" -> result.put("payloadType",123)
                 "hevc" -> result.put("payloadType",100)
@@ -246,6 +253,8 @@ class LanObserve : Instrumentation() {
         private val SUMMARY = """streaming sampleVisible nativeSrtp encrypted width height stripes hardware lowLatency planarHevc decoderFailure
             commits submitted decoded updates videoChanges audioFrames audioConcealed audioErrors decoderErrors
             referenceOnly catchUps peakPending assemblyStalls rejected beforeKey keyPictures assemblySkipped
+            lost drops assemblyMalformed assemblyP95Ms receiveRetries videoRejected audioRejected
+            processingQueueSize pendingCommits backlog audioQueueDrops relayErrors audioRestarts
             packetToCommitP50Ms packetToCommitP95Ms packetToCommitP99Ms decoderP95Ms surfaceP95Ms""".trimIndent()
             .split(Regex("\\s+"))
     }

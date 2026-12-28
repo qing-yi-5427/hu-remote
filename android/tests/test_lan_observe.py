@@ -1,4 +1,4 @@
-"""Simulated packets and metadata only. No ADB, network, account or host-key access."""
+"""Local fixture sockets and simulated packets. No ADB, LAN or account access."""
 
 import json
 from unittest import TestCase
@@ -48,6 +48,14 @@ class LanSafety(TestCase):
             with self.assertRaises(probe.ProbeError):
                 lan_observe.private_v4(denied)
 
+    def test_fixture_keeps_host_media_ports_free(self):
+        with lan_forward.Forward(("127.0.0.1", 5900), True, Mock()) as bridge:
+            self.assertEqual(len(bridge.udp), 2)
+            for sock in bridge.udp:
+                address, port = sock.getsockname()
+                self.assertEqual(address, "127.0.0.1")
+                self.assertNotIn(port, (0, 5900, 5901))
+
     def test_media_ingress_cannot_change_feedback_target(self):
         peer = "192.168.10.8"
         bridge = lan_forward.Forward((peer, 5900), True)
@@ -65,6 +73,28 @@ class LanSafety(TestCase):
         self.assertIsNone(bridge.packet(1, data, (peer, 5931)))
         bridge.feedback(1, b"demo")
         bridge.udp[1].sendto.assert_called_once_with(b"demo", (peer, 5901))
+
+    def test_surface_measurements_only_use_the_observer_and_selected_layer(self):
+        sampler = lan_observe.ObserverSurface(None)
+        component = lan_observe.TARGET + "/top.qyvega.hu.input.InputTestActivity"
+        main = component + "#167"
+        direct = "SurfaceView[" + component + "](BLAST)#32"
+        other = main.replace("input.InputTestActivity", "MainActivity")
+        self.assertEqual(sampler._layers("\n".join((other, main, direct))), [main, direct])
+        start = 7_000_000_000
+        end = start + 15_000_000_000
+        for name, step in ((main, 20_000_000), (direct, 10_000_000)):
+            slots = "\n".join(f"0 {t} 0" for t in range(start, end + 1, step))
+            sampler.observe(name, f"{step}\n" + slots)
+        sample = dict(sampleMs=15000, passed=True, sampleVisible=True, directLayer=True)
+        self.assertEqual(sampler.summarize(sample, start, end)["fps"], 100)
+        sample["directLayer"] = False
+        self.assertEqual(sampler.summarize(sample, start, end)["fps"], 50)
+        for field in ("directLayer", "sampleVisible", "sampleMs", "passed"):
+            invalid = dict(sample)
+            del invalid[field]
+            self.assertFalse(sampler.summarize(invalid, start, end)["valid"])
+        self.assertFalse(sampler.summarize(sample, start + 500_000_000, end)["valid"])
 
     def test_report_has_no_untrusted_fields(self):
         def show(row, code=-1):

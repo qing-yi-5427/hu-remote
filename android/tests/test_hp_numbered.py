@@ -130,3 +130,15 @@ class NumberedMediaTest(unittest.TestCase):
         calls = video.packet.call_args_list
         self.assertEqual([call.args[3][-1] for call in calls], list(range(128)) + [0, 1])
         self.assertEqual([call.args[1] for call in calls], [i * 1500 for i in range(130)])
+
+    def test_hevc_maintains_headers_and_wraps_every_fragment_don(self):
+        sps = b"\x42\x01\x80"
+        large = b"\x26\x01" + b"\x80" * 2500
+        first, start, middle, end = hp.hevc_payloads([sps, large], 65536 + 17)
+        self.assertEqual(first, b"\x42\x01\0\x11\x80")
+        self.assertEqual(start[:5], b"\x62\x01\x93\0\x11")
+        self.assertEqual(middle[:5], b"\x62\x01\x13\0\x11")
+        self.assertEqual(end[:5], b"\x62\x01\x53\0\x11")
+        self.assertEqual(start[5:] + middle[5:] + end[5:], large[2:])
+        with self.assertRaisesRegex(hp.ProtocolError, "hevc-four-stripes"):
+            hp.stream_units((1920, 1080), 1, hevc=True)

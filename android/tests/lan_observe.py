@@ -17,14 +17,16 @@ import shlex
 import socket
 import subprocess
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 if __package__:
-    from . import lan_forward, probe
+    from . import hp_surface, lan_forward, probe, process_metrics
 else:
+    import hp_surface
     import lan_forward
     import probe
+    import process_metrics
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / "android/app/build"
@@ -57,6 +59,7 @@ BOOLEANS = {
     "hardware",
     "lowLatency",
     "planarHevc",
+    "directLayer",
     "passed",
 }
 NUMBERS = {
@@ -93,6 +96,19 @@ NUMBERS = {
     "decoderP95Ms",
     "surfaceP95Ms",
     "sessionCode",
+    "lost",
+    "drops",
+    "assemblyMalformed",
+    "assemblyP95Ms",
+    "receiveRetries",
+    "videoRejected",
+    "audioRejected",
+    "processingQueueSize",
+    "pendingCommits",
+    "backlog",
+    "audioQueueDrops",
+    "relayErrors",
+    "audioRestarts",
 }
 FIXTURE = {
     "encrypted",
@@ -113,6 +129,31 @@ FIXTURE = {
 check = probe.check
 
 
+class ObserverSurface(hp_surface.SurfaceSampler):
+    """The dedicated instrument uses its own secure activity for up to 45 s."""
+
+    max_seconds = 46
+    activity = hp_surface.layer_pattern(TARGET + "/top.qyvega.hu.input.InputTestActivity")
+
+    def _layers(self, output):
+        return self.activity.findall(output)
+
+    def summarize(self, row, start, end):
+        if type(row.get("directLayer")) is not bool:
+            return hp_surface.invalid("unknown-renderer")
+        return self.result(
+            {
+                "sampleValid": row.get("passed"),
+                "sampleVisible": row.get("sampleVisible"),
+                "rendererConfirmed": True,
+                "renderer": "SurfaceView" if row["directLayer"] else "TextureView",
+                "sampleStartNs": start,
+                "sampleEndNs": end,
+                "sampleMs": row.get("sampleMs"),
+            }
+        )
+
+
 def observation(raw):
     data = re.findall(rb"(?m)^INSTRUMENTATION_RESULT: huLan=(\{[^\r\n]+\})", raw)
     codes = re.findall(rb"(?m)^INSTRUMENTATION_CODE: (-?\d+)\s*$", raw)
@@ -127,7 +168,10 @@ def observation(raw):
             or key in BOOLEANS
             and type(value) is bool
             or key in NUMBERS
-            and (probe.number(value) or value == -1),
+            and (probe.number(value) or value == -1)
+            or key in {"sampleStartNs", "sampleEndNs"}
+            and type(value) is int
+            and 0 < value < 2**63 - 1,
             "unexpected instrument metric",
         )
     check(
@@ -200,20 +244,24 @@ def prepare_fixture(args):
     )
     pin = bytes(32) if args.mismatch_pin else hashlib.sha256(pub).digest()
 
-    def serve(client, stats):
+    def serve(client, stats, destinations):
         link = None
-        if args.mode in ("h264", "auto"):
+        if args.mode in ("h264", "auto", "hevc"):
             size = tuple(map(int, args.size.split("x")))
-            link = hp_fixture.Link(None)
+            hevc = args.mode == "hevc"
+            stripes = 4 if hevc else 1
+            stream = hp_fixture.stream_units(size, stripes, hevc=hevc)
+            link = hp_fixture.Link(None, destinations=destinations)
             server = hp_fixture.HighPerformance(
                 client,
                 key,
                 lambda: None,
                 link,
                 size,
-                {1: hp_fixture.stream_units(size, 1)},
+                {stripes: stream},
                 args.seconds + 35,
-                1,
+                stripes,
+                hevc=hevc,
             )
         else:
             server = mac_fixture.Session(client, key, lambda: None)
@@ -306,7 +354,11 @@ class Emulator(probe.Device):
             if test == "fifo":
                 # Test the opened descriptor as well as the path. No payload
                 # can be written to a replacement regular file. Disable a PTY.
-                shell = f"test -p {path} && exec 3<>{path} && test -p /proc/self/fd/3 && cat >&3"
+                # Open only the write end. RDWR could let the writer send
+                # and close between mkfifo() and the reader's open(), in
+                # which case the kernel discards the unread data. Append
+                # avoids truncating a replaced non-FIFO before fstat.
+                shell = f"test -p {path} && exec 3>>{path} && test -p /proc/self/fd/3 && cat >&3"
                 writer = subprocess.run(
                     [
                         "adb",
@@ -449,7 +501,23 @@ def execute(args, report):
             for port, local in forward.reverses.items():
                 cleanup.enter_context(device.mapping(port, local))
             before = int(time.monotonic() * 1000)
-            device.observe(args, payload, report)
+            surface = ObserverSurface(device.shell) if args.measure_surface else nullcontext()
+            process = (
+                process_metrics.ProcessSampler(device.serial, TARGET)
+                if args.measure_process else nullcontext()
+            )
+            try:
+                with surface, process:
+                    device.observe(args, payload, report)
+            finally:
+                # Never persist raw timestamps, layer names or process identities.
+                row = report.get("android", {})
+                start = row.pop("sampleStartNs", None)
+                end = row.pop("sampleEndNs", None)
+                if args.measure_process:
+                    report["resources"] = process.report()
+                if args.measure_surface:
+                    report["surface"] = surface.summarize(row, start, end)
             report["elapsedMs"] = int(time.monotonic() * 1000) - before
     finally:
         payload[:] = bytes(len(payload))
@@ -469,6 +537,16 @@ def main():
     parser.add_argument("--port", type=int, default=5900)
     parser.add_argument("--mismatch-pin", action="store_true")
     parser.add_argument(
+        "--measure-surface",
+        action="store_true",
+        help="collect HP SurfaceFlinger frame intervals without capturing pixels",
+    )
+    parser.add_argument(
+        "--measure-process",
+        action="store_true",
+        help="sample main-process CPU, PSS and whole-host counters during instrumentation",
+    )
+    parser.add_argument(
         "--mode", required=True, choices=("original", "standard", "h264", "hevc", "auto")
     )
     parser.add_argument(
@@ -482,13 +560,15 @@ def main():
     if (
         not 1 <= args.port <= 65535
         or bool(args.account) == args.fixture
+        or args.measure_surface
+        and args.mode not in ("h264", "auto", "hevc")
         or args.mismatch_pin
         and not args.fixture
         or args.fixture
-        and args.mode not in ("original", "h264", "auto")
+        and args.mode not in ("original", "h264", "hevc", "auto")
     ):
         parser.error(
-            "use either an original/H.264/auto fixture or one pinned Mac and its account file"
+            "use either an original/H.264/HEVC/auto fixture or one pinned Mac and its account file"
         )
     report = {
         "utc": int(time.time()),

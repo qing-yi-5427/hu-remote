@@ -41,17 +41,22 @@ MEDIA = Path(__file__).resolve().parents[1] / "app/build/generated/mediaFixtures
 BLOB = "avcMediaStreamNegotiatorMediaBlob"
 
 
-def stream_units(size, stripes, numbered=False):
+def stream_units(size, stripes, numbered=False, *, hevc=False):
     suffix = "" if size == (1920, 1080) else f"-{size[0]}x{size[1]}"
     kind = "full" if stripes == 1 else "stripes"
     if numbered:
         check(not suffix and stripes == 1, "numbered-requires-1080p-single-stream")
         kind = "numbered"
     path = MEDIA / f"media-{kind}{suffix}.bin"
+    if hevc:
+        check(not numbered and stripes == 4, "hevc-four-stripes")
+        path = MEDIA / f"media-hevc444-{size[0]}x{size[1]}.bin"
     if not path.is_file():
         mode = " --numbered" if numbered else ""
         if suffix:
             mode = " --uhd" if size == (3840, 2160) else " --tablet"
+        if hevc:
+            mode = " --hevc"
         raise SystemExit(f"Generate the synthetic media with android/tests/media-fixtures.py{mode} first.")
     data = path.read_bytes()
     frames, offset = [], 0
@@ -59,7 +64,11 @@ def stream_units(size, stripes, numbered=False):
         length = number(data[offset:offset+4])
         offset += 4
         check(0 < length <= len(data)-offset, "test-access-unit")
-        units = [p for p in PREFIX.split(data[offset:offset+length]) if p and p[0] & 31 in (1, 5, 7, 8)]
+        nals = PREFIX.split(data[offset:offset+length])
+        if hevc:
+            units = [p for p in nals if len(p) >= 2 and (p[0] >> 1) & 63 <= 34]
+        else:
+            units = [p for p in nals if p and p[0] & 31 in (1, 5, 7, 8)]
         check(units, "empty-access-unit")
         frames.append(units)
         offset += length
@@ -110,7 +119,7 @@ def fields(data):
     return result
 
 
-def offer(message):
+def offer(message, payload_type=123):
     check(len(message) >= 220 and number(message[4:6]) == 3, "media-version")
     n, m = struct.unpack_from(">HH", message, 10)
     check(len(message) == 220 + n + m, "media-key-blocks")
@@ -123,7 +132,7 @@ def offer(message):
         check(video["avcMediaStreamNegotiatorMode"] == 7, "video-mode")
         info = fields(zlib.decompressobj().decompress(video[BLOB], 65536))
         params = fields(info[5][0])
-        check(any(fields(payload)[1] == [123] for payload in params[3]), "requires-h264")
+        check(any(fields(payload)[1] == [payload_type] for payload in params[3]), "requires-selected-codec")
         stripes = params[6][0]
         check(stripes in (1, 4), "stripe-count")
     except (ValueError, IndexError, TypeError, KeyError, plistlib.InvalidFileException) as exc:
@@ -201,6 +210,21 @@ def payloads(nals, don):
                 yield struct.pack(">BBH", (nal[0] & 0xe0) | 29, kind, don) + nal[offset:offset+1200]
 
 
+def hevc_payloads(nals, don):
+    """Synthetic HEVC packets with ARD's per-fragment decode order number."""
+    for nal in nals:
+        check(len(nal) >= 2, "missing-hevc-header")
+        if len(nal) <= 1200:
+            yield nal[:2] + struct.pack(">H", don & 65535) + nal[2:]
+            continue
+        for offset in range(2, len(nal), 1200):
+            kind = ((nal[0] >> 1) & 63) | (0x80 if offset == 2 else 0)
+            if offset + 1200 >= len(nal):
+                kind |= 0x40
+            header = struct.pack(">BBBH", (nal[0] & 0x81) | (49 << 1), nal[1], kind, don & 65535)
+            yield header + nal[offset:offset+1200]
+
+
 def read_exact(stream, n):
     data = bytearray()
     while len(data) < n:
@@ -214,7 +238,9 @@ def read_exact(stream, n):
 class Link:
     """Direct UDP or a bounded test tunnel over adb reverse, never both."""
 
-    def __init__(self, bridge):
+    def __init__(self, bridge, *, destinations=(5900, 5901)):
+        check(len(destinations) == 2 and all(1024 <= n <= 65535 for n in destinations), "invalid-local-ports")
+        self.destinations = destinations
         self.bridge = bridge
         self.udp = []
         self.pending = bytearray()
@@ -237,7 +263,7 @@ class Link:
             self.bridge.sendall(b"".join(struct.pack(">BH", channel, len(p)) + p for p in packets))
         else:
             for packet in packets:
-                self.udp[channel].sendto(packet, (LOCAL, 5900 + channel))
+                self.udp[channel].sendto(packet, (LOCAL, self.destinations[channel]))
 
     def feedback(self):
         sockets = [self.bridge] if self.bridge else self.udp
@@ -272,11 +298,16 @@ class Link:
 
 class HighPerformance(Session):
     high_performance = True
+    payload_type = 123
+    pack = staticmethod(payloads)
 
-    def __init__(self, client, key, report, link, size, streams, seconds, stripes, pause_ms=0):
+    def __init__(self, client, key, report, link, size, streams, seconds, stripes, pause_ms=0, *, hevc=False):
         super().__init__(client, key, report)
         self.size, self.streams, self.link, self.seconds = size, streams, link, seconds
         self.stripes = stripes
+        if hevc:
+            self.payload_type = 100
+            self.pack = hevc_payloads
         self.started = False
         self.stop = threading.Event()
         self.worker = None
@@ -336,7 +367,7 @@ class HighPerformance(Session):
         arrived = self.elapsed_ms()
         if not self.stop_worker():
             raise ProtocolError("media-worker-timeout")
-        audio, video, requested = offer(message)
+        audio, video, requested = offer(message, self.payload_type)
         base = self.stats["offers"] * 16
         self.stats["offers"] += 1
         self.stats["requestedStripes"].append(requested)
@@ -396,10 +427,10 @@ class HighPerformance(Session):
                 if elapsed >= v / 60:
                     for stripe in range(stripes):
                         don = v * stripes + stripe
-                        parts = list(payloads(stream[don % len(stream)], don))
-                        ext = struct.pack(">HHHH", 0x9311, 1, len(parts), v)
+                        parts = list(self.pack(stream[don % len(stream)], don & 65535))
+                        ext = struct.pack(">HHHH", 0x9311, 1, len(parts), v & 65535)
                         packets = [channels[1].packet(VIDEO+base+stripe, v*1500,
-                                                       123 | (128 if i == len(parts)-1 else 0), part, ext)
+                                                       self.payload_type | (128 if i == len(parts)-1 else 0), part, ext)
                                    for i, part in enumerate(parts)]
                         self.link.send(1, packets)
                         if stripe + 1 == stripes:
