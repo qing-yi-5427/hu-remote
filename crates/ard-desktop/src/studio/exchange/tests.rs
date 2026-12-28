@@ -262,6 +262,7 @@ fn encrypted_loopback() {
                 | StudioEvent::TransferProgress { .. }
                 | StudioEvent::Uploaded(_)
                 | StudioEvent::Downloaded { .. }
+                | StudioEvent::DownloadReady { .. }
                 | StudioEvent::TransferError(_),
             )
             | Event::Clipboard(_)
@@ -304,7 +305,7 @@ fn encrypted_loopback() {
     exchange.writable = true;
     exchange.open(Page::Download, &profile);
     exchange.path = names[0].clone();
-    exchange.download(c);
+    exchange.download(&ctx, c);
     let pump = |x: &mut Exchange| {
         loop {
             assert!(
@@ -330,15 +331,26 @@ fn encrypted_loopback() {
         }
     };
     pump(&mut exchange);
+    let first = exchange.receipt.as_ref().unwrap();
+    assert!(matches!(first.bytes, files::Content::Staged(..)));
+    let saved = tmp.path().join("first.txt");
+    files::Destination::selected(saved.clone())
+        .unwrap()
+        .save_content(&first.bytes, || true)
+        .unwrap();
     assert_eq!(
-        exchange.receipt.as_ref().unwrap().bytes.as_slice(),
+        std::fs::read(saved).unwrap(),
         b"Hu Android file round-trip\n"
     );
     exchange.close(c);
 
     exchange.open(Page::Download, &profile);
     exchange.path = "/Users/fixture/cancel.bin".to_owned();
-    exchange.download(c);
+    exchange.begin_download(
+        c,
+        exchange.path.clone(),
+        Some(files::Stage::create().unwrap()),
+    );
     // Wait for the peer to process the start, then cancel. A clipboard
     // request acts as a round-trip barrier on the same encrypted stream.
     c.request_clipboard().unwrap();
@@ -368,12 +380,12 @@ fn encrypted_loopback() {
     exchange.close(c);
     exchange.open(Page::Download, &profile);
     exchange.path = format!("/Users/fixture/Downloads/{final_name}");
-    exchange.download(c);
+    exchange.download(&ctx, c);
     pump(&mut exchange);
     let r = exchange.receipt.as_ref().expect("downloaded file");
     assert_eq!(r.name, final_name);
     assert_eq!(r.bytes.len(), bytes.len());
-    assert!(r.bytes.as_slice() == bytes);
+    assert!(matches!(r.bytes, files::Content::Staged(..)));
     let saved = tmp.path().join("saved.dat");
     exchange.start_work(
         &ctx,

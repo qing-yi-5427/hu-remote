@@ -13,6 +13,7 @@ export async function run(rfb,{kind,jobs}) {
     const root=dirname(process.env.HU_INPUT_TRACE);
     assert(basename(root).startsWith('hu-files-'));
     const started=process.hrtime.bigint();
+    let saving=0n;
     for (const [index,job] of jobs.entries()) {
         const {name,size,result}=job;
         assert(name === basename(name) && !name.includes(':'));
@@ -49,7 +50,9 @@ export async function run(rfb,{kind,jobs}) {
                 assert.equal(received.name,result);
                 assert.equal(received.blob.size,size);
                 // No browser save dialog. Save only this private output.
+                const savingAt=process.hrtime.bigint();
                 await pipeline(received.blob.stream(),createWriteStream(join(root,'js-'+index+'.bin'),{flags:'wx'}));
+                saving+=process.hrtime.bigint()-savingAt;
             }
         }
         if (cancel) assert(controller.signal.aborted && last>0);
@@ -58,5 +61,6 @@ export async function run(rfb,{kind,jobs}) {
     rfb.viewOnly = true;
     await assert.rejects(uploadFile(rfb,new File([],'blocked.bin'),folder));
     rfb.viewOnly = false;
+    console.log('SAVE_NS='+String(saving));
     console.log('FILE_NS='+String(end-started));
 }

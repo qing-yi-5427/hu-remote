@@ -41,8 +41,9 @@ pub(super) fn should_write(
 
 pub(super) enum Op {
     Load(PathBuf),
+    Prepare(String),
     ImagePath(PathBuf),
-    Save(Destination, Arc<Vec<u8>>),
+    Save(Destination, files::Content),
     LocalImage(u32),
     Publish {
         seq: u32,
@@ -55,6 +56,7 @@ pub(super) enum Op {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Kind {
     Load,
+    Prepare,
     ImagePath,
     Save,
     LocalImage(u32),
@@ -63,6 +65,7 @@ pub(super) enum Kind {
 
 pub(super) enum Done {
     Loaded(Source),
+    Stage(String, Option<files::Stage>),
     Saved,
     Prepared(PreparedClipboardImage, [u8; 32]),
     Published(u32, [u8; 32]),
@@ -135,6 +138,7 @@ impl Worker {
     ) -> Result<Self> {
         let kind = match &op {
             Op::Load(_) => Kind::Load,
+            Op::Prepare(_) => Kind::Prepare,
             Op::Save(..) => Kind::Save,
             Op::ImagePath(_) => Kind::ImagePath,
             Op::LocalImage(s) => Kind::LocalImage(*s),
@@ -162,11 +166,17 @@ impl Worker {
                 let perform = || -> Result<Done> {
                     match op {
                         Op::Save(dest, data) => {
-                            dest.save(&data, || {
+                            dest.save_content(&data, || {
                                 gate.live.load(Ordering::Acquire) && control.accepts_input()
                             })
                             .map_err(|_| Failure::Invalid("保存失败，请重新选择位置。"))?;
                             Ok(Done::Saved)
+                        }
+                        Op::Prepare(path) => {
+                            if !gate.live.load(Ordering::Acquire) || !control.accepts_input() {
+                                return Err(Failure::Cancelled);
+                            }
+                            Ok(Done::Stage(path, files::Stage::create().ok()))
                         }
                         Op::Load(path) => files::open(&path, files::FILE_LIMIT)
                             .map(Done::Loaded)

@@ -178,7 +178,7 @@ impl Exchange {
                     .desired_width(f32::INFINITY),
             );
             if ui.button(t("接收")).clicked() {
-                self.download(c);
+                self.download(ui.ctx(), c);
             }
         });
     }
@@ -281,7 +281,8 @@ impl Exchange {
         ui.separator();
         ui.strong(format!("{} · {} KiB", r.name, r.bytes.len().div_ceil(1024)));
         if r.kind == Type::Text
-            && let Ok(mut text) = std::str::from_utf8(&r.bytes)
+            && let files::Content::Memory(bytes) = &r.bytes
+            && let Ok(mut text) = std::str::from_utf8(bytes)
         {
             egui::ScrollArea::vertical()
                 .id_salt("text")
@@ -331,9 +332,9 @@ impl Exchange {
             } else {
                 self.status("已取消保存，仍可重新选择位置。");
             }
-        } else if copy {
+        } else if copy && let files::Content::Memory(image) = &r.bytes {
             if let Some(seq) = raw::seq_num() {
-                let bytes = r.bytes.clone();
+                let bytes = image.clone();
                 self.start_work(
                     ui.ctx(),
                     c,

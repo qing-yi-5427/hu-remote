@@ -368,6 +368,7 @@ def run(client, binary, key, trace, mode, jobs, values):
             HU_INPUT_PEER=port,
             HU_EXCHANGE_PEER_PORT=port,
             HU_INPUT_TRACE=str(trace),
+            HU_TEST_BUFFERED="1" if client == "buffered" else "0",
         )
         args = (
             ["node", str(INPUT / "baseline.mjs")]
@@ -405,10 +406,14 @@ def run(client, binary, key, trace, mode, jobs, values):
     (ns,) = [
         int(line[8:]) for line in output.splitlines() if line.startswith(b"FILE_NS=")
     ]
+    (saving,) = [
+        int(line[8:]) for line in output.splitlines() if line.startswith(b"SAVE_NS=")
+    ]
     before, peak = peaks
-    assert ns > 0 and min(peak) > 0
+    assert ns > saving >= 0 and min(peak) > 0
     for i, j in enumerate(jobs):
-        path = trace.parent / f"{client}-{i}.bin"
+        prefix = "js" if client == "js" else "rust"
+        path = trace.parent / f"{prefix}-{i}.bin"
         if mode in ("upload", "multi", "cancel-up", "short-up") or j["result"] in (
             "error",
             "cancel",
@@ -422,6 +427,8 @@ def run(client, binary, key, trace, mode, jobs, values):
     assert all(digest(path) == expected for path, expected in values), "source changed"
     return peer.signatures, {
         "ms": round(ns / 1000000, 2),
+        "transferMs": round((ns - saving) / 1000000, 2),
+        "saveMs": round(saving / 1000000, 2),
         "peakWorkingSetMiB": round(peak[0] / MIB, 2),
         "workingSetHighWaterDeltaMiB": round((peak[0] - before[0]) / MIB, 2),
         "peakCommitMiB": round(peak[1] / MIB, 2),
@@ -453,7 +460,15 @@ def compare(mode, binary, args):
         for n in range(args.rounds):
             results = {}
             signatures = None
-            for client in ("js", "rust") if n % 2 == 0 else ("rust", "js"):
+            clients = ["js", "rust"]
+            if args.compare_buffered and mode not in (
+                "multi",
+                "upload",
+                "cancel-up",
+                "short-up",
+            ):
+                clients.insert(1, "buffered")
+            for client in clients if n % 2 == 0 else reversed(clients):
                 current, results[client] = run(
                     client, binary, key, trace, mode, jobs, values
                 )
@@ -486,6 +501,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("modes", nargs="*", metavar="MODE", help=", ".join(KINDS))
     parser.add_argument("--release", action="store_true")
+    parser.add_argument(
+        "--compare-buffered",
+        action="store_true",
+        help="also measure the original Rust in-memory download API",
+    )
     parser.add_argument("--rounds", type=int, default=1)
     args = parser.parse_args()
     if not 1 <= args.rounds <= 20 or any(mode not in KINDS for mode in args.modes):

@@ -114,10 +114,12 @@ fn measured() {
         username: "fixture".to_owned(),
         ..Profile::default()
     };
+    let buffered = std::env::var_os("HU_TEST_BUFFERED").is_some_and(|v| v == "1");
     let mut exchange = Exchange::new(0);
     exchange.writable = true;
     barrier(&session);
     let started = Instant::now();
+    let mut saving = Duration::ZERO;
     if work.kind == "short-up" {
         c.upload_reader(
             "short.bin".into(),
@@ -165,7 +167,11 @@ fn measured() {
                 .remote
                 .clone()
                 .unwrap_or_else(|| format!("/Users/fixture/Downloads/{}", job.name));
-            exchange.download(c);
+            if buffered {
+                exchange.begin_download(c, exchange.path.clone(), None);
+            } else {
+                exchange.download(&ctx, c);
+            }
             let cancel = job.result == "cancel";
             assert_eq!(pump(&session, &ctx, &mut exchange, cancel), cancel);
             if matches!(job.result.as_str(), "error" | "cancel") {
@@ -177,11 +183,14 @@ fn measured() {
                     .unwrap_or_else(|| panic!("missing receipt: {}", exchange.message));
                 assert_eq!(x.name, job.result);
                 assert_eq!(x.bytes.len(), job.size);
+                assert_eq!(matches!(x.bytes, files::Content::Memory(_)), buffered);
+                let saving_at = Instant::now();
                 let dest =
                     files::Destination::selected(root.join(format!("rust-{index}.bin"))).unwrap();
                 exchange.start_work(&ctx, c, Op::Save(dest, x.bytes.clone()));
                 pump(&session, &ctx, &mut exchange, false);
                 assert!(exchange.receipt.is_none(), "{}", exchange.message);
+                saving += saving_at.elapsed();
             }
             exchange.close(c);
         }
@@ -199,5 +208,6 @@ fn measured() {
     c.set_view_only(false).unwrap();
     barrier(&session);
     c.disconnect();
+    println!("SAVE_NS={}", saving.as_nanos());
     println!("FILE_NS={}", elapsed.as_nanos());
 }

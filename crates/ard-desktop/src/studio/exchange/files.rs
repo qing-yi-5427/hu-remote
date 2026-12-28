@@ -15,10 +15,11 @@ use std::{
     io::{self, Read, Write},
     num::NonZeroIsize,
     os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::{FileExt, MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -214,6 +215,62 @@ pub(super) fn open(path: &Path, limit: usize) -> Result<Source, &'static str> {
     })
 }
 
+/// On Windows tempfile::tempfile opens a new exclusive object with
+/// FILE_FLAG_DELETE_ON_CLOSE. Its name never comes from the Mac, and no
+/// code here ever reopens it. Unsupported temp storage can use the original
+/// bounded in-memory download API before any network request is sent.
+pub(super) struct Stage {
+    file: fs::File,
+    written: u64,
+}
+
+impl Stage {
+    pub fn create() -> io::Result<Self> {
+        Ok(Self {
+            file: tempfile::tempfile()?,
+            written: 0,
+        })
+    }
+
+    pub fn complete(self, size: u64) -> Option<Content> {
+        (size == self.written && size <= FILE_LIMIT as u64)
+            .then(|| Content::Staged(Arc::new(self.file), size as usize))
+    }
+}
+
+impl Write for Stage {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > FILE_LIMIT - self.written as usize {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let n = self.file.write(bytes)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()?;
+        if self.file.metadata()?.len() != self.written {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum Content {
+    Memory(Arc<Vec<u8>>),
+    Staged(Arc<fs::File>, usize),
+}
+
+impl Content {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Memory(bytes) => bytes.len(),
+            Self::Staged(_, len) => *len,
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, Debug)]
 struct Stamp {
     volume: u32,
@@ -266,7 +323,12 @@ impl Destination {
             .file_name()
             .and_then(OsStr::to_str)
             .ok_or(io::ErrorKind::InvalidInput)?;
-        if !safe_name(name) {
+        if !safe_name(name)
+            || !path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(Self {
@@ -274,15 +336,53 @@ impl Destination {
             path,
         })
     }
-    pub fn save(self, data: &[u8], active: impl Fn() -> bool) -> io::Result<()> {
+    pub fn save_content(self, data: &Content, active: impl Fn() -> bool) -> io::Result<()> {
+        let (file, len) = match data {
+            Content::Memory(bytes) => return self.save(bytes, active),
+            Content::Staged(file, len) => (file, len),
+        };
+        self.commit(active, |out, active| {
+            if file.metadata()?.len() != *len as u64 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            // Always start at offset zero. A failed save or a different
+            // destination volume cannot consume the retained receipt.
+            let mut buffer = vec![0; (*len).min(1 << 20)];
+            let mut pos = 0;
+            while pos < *len {
+                if !active() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let want = buffer.len().min(*len - pos);
+                let n = file.seek_read(&mut buffer[..want], pos as u64)?;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                out.write_all(&buffer[..n])?;
+                pos += n;
+            }
+            Ok(())
+        })
+    }
+    fn save(self, data: &[u8], active: impl Fn() -> bool) -> io::Result<()> {
+        self.commit(active, |out, active| {
+            for chunk in data.chunks(1 << 20) {
+                if !active() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                out.write_all(chunk)?;
+            }
+            Ok(())
+        })
+    }
+    fn commit(
+        self,
+        active: impl Fn() -> bool,
+        copy: impl FnOnce(&mut fs::File, &dyn Fn() -> bool) -> io::Result<()>,
+    ) -> io::Result<()> {
         let dir = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let mut stage = tempfile::NamedTempFile::new_in(dir)?;
-        for chunk in data.chunks(1 << 20) {
-            if !active() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            stage.write_all(chunk)?;
-        }
+        copy(stage.as_file_mut(), &active)?;
         stage.as_file().sync_all()?;
         if !active() || stamp(&self.path)? != self.confirmed {
             return Err(io::ErrorKind::Interrupted.into());
@@ -415,6 +515,121 @@ mod tests {
         assert!(dest.save(b"replace", || true).is_err());
         assert_eq!(fs::read(&old).unwrap(), b"keep me");
         assert_eq!(fs::read(&target).unwrap(), b"new one");
+    }
+
+    #[test]
+    fn a_staged_file_stays_exclusive_and_can_be_retried_after_cancel_or_replacement() {
+        use std::cell::Cell;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut stage = Stage {
+            file: tempfile::tempfile_in(tmp.path()).unwrap(),
+            written: 0,
+        };
+        let bytes = (0..(2 << 20) + 51)
+            .map(|i| (i * 47) as u8)
+            .collect::<Vec<_>>();
+        for chunk in bytes.chunks(8191) {
+            stage.write_all(chunk).unwrap();
+        }
+        stage.flush().unwrap();
+        let name = fs::read_dir(tmp.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(fs::File::open(&name).is_err());
+        let payload = stage.complete(bytes.len() as u64).unwrap();
+        assert!(fs::File::open(&name).is_err());
+        let path = dir.path().join("copy.bin");
+        fs::write(&path, b"keep").unwrap();
+        let target = Destination::selected(path.clone()).unwrap();
+        let n = Cell::new(0);
+        assert_eq!(
+            target
+                .save_content(&payload, || {
+                    n.set(n.get() + 1);
+                    n.get() < 3
+                })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let target = Destination::selected(path.clone()).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        assert!(target.save_content(&payload, || true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        let target = Destination::selected(path.clone()).unwrap();
+        target.save_content(&payload, || true).unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        drop(payload);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires system temp and the checkout target directory on different volumes"]
+    fn staging_across_two_windows_volumes() {
+        let target_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let source = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir_in(target_root.canonicalize().unwrap()).unwrap();
+        let probe = source.path().join("volume-check");
+        let path = dest.path().join("copy.bin");
+        fs::write(&probe, b"source").unwrap();
+        fs::write(&path, b"previous").unwrap();
+        assert_ne!(
+            stamp(&probe).unwrap().unwrap().volume,
+            stamp(&path).unwrap().unwrap().volume
+        );
+        let mut stage = Stage {
+            file: tempfile::tempfile_in(source.path()).unwrap(),
+            written: 0,
+        };
+        let bytes = (0..(4 << 20) + 1)
+            .map(|i| (i * 19) as u8)
+            .collect::<Vec<_>>();
+        stage.write_all(&bytes).unwrap();
+        stage.flush().unwrap();
+        let content = stage.complete(bytes.len() as u64).unwrap();
+        let target = Destination::selected(path.clone()).unwrap();
+        assert!(target.save_content(&content, || false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        Destination::selected(path.clone())
+            .unwrap()
+            .save_content(&content, || true)
+            .unwrap();
+        drop(content);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(source.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn invalid_paths_lengths_and_unfinished_stages_do_not_escape() {
+        assert!(Destination::selected(PathBuf::from("relative.txt")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Destination::selected(dir.path().join("../outside")).is_err());
+        let mut stage = Stage {
+            file: tempfile::tempfile_in(dir.path()).unwrap(),
+            written: 0,
+        };
+        stage.write_all(b"partial").unwrap();
+        assert!(stage.complete(8).is_none());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let mut stage = Stage::create().unwrap();
+        stage.write_all(b"cut").unwrap();
+        stage.file.set_len(0).unwrap();
+        assert!(stage.flush().is_err());
+        let path = dir.path().join("zero.txt");
+        let zero = Stage::create().unwrap().complete(0).unwrap();
+        Destination::selected(path.clone())
+            .unwrap()
+            .save_content(&zero, || true)
+            .unwrap();
+        assert_eq!(fs::metadata(path).unwrap().len(), 0);
     }
 
     #[test]

@@ -42,7 +42,7 @@ enum Type {
 }
 struct Receipt {
     name: String,
-    bytes: Arc<Vec<u8>>,
+    bytes: files::Content,
     kind: Type,
 }
 struct Progress {
@@ -70,6 +70,7 @@ pub(crate) struct Exchange {
     page: Option<Page>,
     worker: Option<Worker>,
     progress: Option<Progress>,
+    staging: Option<ard_core::DownloadReceipt<files::Stage>>,
     cancelling: bool,
     to_mac: bool,
     to_windows: bool,
@@ -97,6 +98,7 @@ impl Exchange {
             page: None,
             worker: None,
             progress: None,
+            staging: None,
             cancelling: false,
             to_mac: false,
             to_windows: false,
@@ -160,6 +162,7 @@ impl Exchange {
             self.cancelling = true;
         }
         self.progress = None;
+        self.staging = None;
         self.worker = None;
         self.images.0.borrow_mut().applying = false;
         self.page = None;
@@ -180,6 +183,7 @@ impl Exchange {
             event,
             StudioEvent::Uploaded(_)
                 | StudioEvent::Downloaded { .. }
+                | StudioEvent::DownloadReady { .. }
                 | StudioEvent::TransferError(_)
         );
         if self.cancelling && ended {
@@ -207,22 +211,26 @@ impl Exchange {
                 }
             }
             StudioEvent::Downloaded { name, data }
-                if self.progress.as_ref().is_some_and(|p| !p.upload) =>
+                if self.staging.is_none() && self.progress.as_ref().is_some_and(|p| !p.upload) =>
             {
-                self.progress = None;
-                if !files::safe_name(&name) || data.len() > files::FILE_LIMIT {
-                    self.status("Mac 文件传输消息格式无效。");
-                    return;
-                }
-                self.receipt = Some(Receipt {
-                    name,
-                    bytes: Arc::new(data),
-                    kind: Type::File,
-                });
-                self.finder.clear();
-                self.status("已接收。请选择保存位置。");
+                self.downloaded(name, Some(files::Content::Memory(Arc::new(data))));
+            }
+            StudioEvent::DownloadReady { name, token, size }
+                if self
+                    .staging
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.token() == token)
+                    && self.progress.as_ref().is_some_and(|p| !p.upload) =>
+            {
+                let content = self
+                    .staging
+                    .take()
+                    .and_then(|receipt| receipt.take(token))
+                    .and_then(|stage| stage.complete(size));
+                self.downloaded(name, content);
             }
             StudioEvent::TransferError(reason) if self.progress.take().is_some() => {
+                self.staging = None;
                 self.transfer_error(&reason);
             }
             _ => {}
@@ -394,15 +402,45 @@ impl Exchange {
         sent
     }
 
-    fn download(&mut self, c: &SessionControl) {
-        let path = self.path.trim();
-        match c.download_file(path.to_owned()) {
-            Ok(()) => {
-                self.progress = Some(Progress::new(
-                    false,
-                    path.rsplit('/').next().unwrap_or_default().to_owned(),
-                    0,
-                ))
+    fn downloaded(&mut self, name: String, content: Option<files::Content>) {
+        self.progress = None;
+        let Some(bytes) =
+            content.filter(|data| files::safe_name(&name) && data.len() <= files::FILE_LIMIT)
+        else {
+            self.status("Mac 文件传输消息格式无效。");
+            return;
+        };
+        self.receipt = Some(Receipt {
+            name,
+            bytes,
+            kind: Type::File,
+        });
+        self.finder.clear();
+        self.status("已接收。请选择保存位置。");
+    }
+
+    fn download(&mut self, ctx: &egui::Context, c: &SessionControl) {
+        self.start_work(ctx, c, Op::Prepare(self.path.trim().to_owned()));
+    }
+
+    fn begin_download(&mut self, c: &SessionControl, path: String, stage: Option<files::Stage>) {
+        if self.progress.is_some()
+            || self.cancelling
+            || self.staging.is_some()
+            || self.receipt.is_some()
+        {
+            return;
+        }
+        let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+        let result = if let Some(file) = stage {
+            c.download_writer(path, file).map(Some)
+        } else {
+            c.download_file(path).map(|()| None)
+        };
+        match result {
+            Ok(receipt) => {
+                self.staging = receipt;
+                self.progress = Some(Progress::new(false, name, 0));
             }
             Err(e) => self.status(&e.to_string()),
         }
@@ -422,6 +460,9 @@ impl Exchange {
 
     fn finish_work(&mut self, c: &SessionControl, kind: Kind, result: Result<Done, Failure>) {
         match result {
+            Ok(Done::Stage(path, stage)) if self.page == Some(Page::Download) && self.writable => {
+                self.begin_download(c, path, stage);
+            }
             Ok(Done::Loaded(file)) if self.page == Some(Page::Upload) && self.writable => {
                 let progress = Progress::new(true, file.name.clone(), file.size);
                 match c.upload_reader(
@@ -626,7 +667,7 @@ impl Exchange {
                 self.receipt = Some(Receipt {
                     kind: Type::Image,
                     name: format!("Mac-Clipboard.{ext}"),
-                    bytes,
+                    bytes: files::Content::Memory(bytes),
                 });
                 self.status("已接收图片。");
             }
@@ -651,7 +692,7 @@ impl Exchange {
                 self.receipt = Some(Receipt {
                     kind: Type::Text,
                     name: "Mac-Clipboard.txt".to_owned(),
-                    bytes: Arc::new(text.as_bytes().to_vec()),
+                    bytes: files::Content::Memory(Arc::new(text.as_bytes().to_vec())),
                 });
             }
             Reply::TooLarge => self.status("Mac 剪贴板内容过大，已跳过本次同步。"),

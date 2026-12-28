@@ -11,13 +11,13 @@ try {
     }
     Invoke-HuExchangeCheck node @('--test','vendor/viewer/ard/tests/test.mirra-transfer.js','vendor/viewer/ard/tests/test.studio-images.js','vendor/viewer/ard/tests/test.studio-text.js','vendor/viewer/ard/tests/test.windows-save.js')
     Invoke-HuExchangeCheck node @('qa/native/exchange-reference.mjs')
-    Invoke-HuExchangeCheck cargo @('test','--locked','-p','ard-core','--','exchange::','session::tests::image_preparation','session::tests::upload_')
+    Invoke-HuExchangeCheck cargo @('test','--locked','-p','ard-core','--','exchange::','session::tests::image_preparation','session::tests::upload_','session::tests::download_','session::tests::cancelled_staging')
     Invoke-HuExchangeCheck cargo @('test','--locked','-p','macdesk-studio','--no-default-features','image_clipboard::')
     Invoke-HuExchangeCheck cargo @('test','--locked','-p','ard-desktop','--no-default-features','--','input::','clipboard::','studio::exchange::')
     Invoke-HuExchangeCheck node @('qa/native/input/compare.mjs')
     Invoke-HuExchangeCheck node @('qa/native/exchange_windows/compare.mjs')
     Invoke-HuExchangeCheck python @('-B','qa/native/exchange_windows/loopback.py')
-    Invoke-HuExchangeCheck python @('-B','qa/native/exchange_windows/limits.py','paths','short-up','multi','reject')
+    Invoke-HuExchangeCheck python @('-B','qa/native/exchange_windows/limits.py','--compare-buffered','paths','short-up','multi','reject')
     # A small correctness-only run. See docs/native/input.md for measurements.
     Invoke-HuExchangeCheck python @('-B','qa/native/input/echo.py','--check-markers','--rounds','1','--events','8','--clipboard','2','key','click','phase60','phase120','text4k','png128')
     if ($IsolatedWin32) {
