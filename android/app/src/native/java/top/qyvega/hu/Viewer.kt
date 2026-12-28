@@ -55,7 +55,7 @@ internal class Viewer(
     private var reduced = false
     private var readyAt = 0L
     private val reconnect = ReconnectPolicy(profile.session != "share")
-    private var hpStartupTimeout = false
+    private var nextMode = profile.session
     private var lastUpdates = 0L
     private var sampled = 0L
     private var desktopWidth = 0
@@ -139,10 +139,10 @@ internal class Viewer(
             return
         }
         val attempt = ++epoch
-        hpStartupTimeout = false
+        val mode = nextMode
         adaptiveLevel = 0
         val options = JSONObject().put("user", profile.user).put("auth", profile.auth)
-            .put("mode", profile.session).put("codec", profile.codec).put("reduced", profile.reduced || profile.ssh)
+            .put("mode", mode).put("codec", profile.codec).put("reduced", profile.reduced || profile.ssh)
             .put("readOnly", profile.observe).put("observing", s.observing)
         if (profile.session != "share") {
             val size = displaySize()
@@ -151,7 +151,7 @@ internal class Viewer(
             options.put("virtualSize", JSONArray().put((size ushr 24).toInt())
                 .put((size ushr 8).toInt() and 65535).put(size.toInt() and 255))
         }
-        if (profile.session == "highperf") {
+        if (mode == "highperf") {
             videoHidden = true
             playback = NativePlayback(a, display, handle, attempt, ::adapt, { w, h, local ->
                 if (current && attempt == epoch) {
@@ -169,7 +169,7 @@ internal class Viewer(
             }, { if (current && attempt == epoch) s.audioInterrupted(this) })
         }
         val credentials = s.accountPassword(this)
-        val events = Listener(attempt)
+        val events = Listener(attempt, if (mode == "highperf") HpAttempt(profile.codec == "hevc") else null)
         if (profile.auth == "account") status("authenticating")
         else s.event("consent", JSONObject().put("value", "waiting"))
         a.io.execute {
@@ -180,11 +180,11 @@ internal class Viewer(
             } finally {
                 credentials.fill(0)
             }
-            ui.post { if (current && epoch == attempt) stopped(result) }
+            ui.post { if (current && epoch == attempt) stopped(result, events.hp?.end) }
         }
     }
 
-    private inner class Listener(private val generation: Int) : NativeEvents {
+    private inner class Listener(private val generation: Int, val hp: HpAttempt?) : NativeEvents {
         // Keep clipboard/cursor callbacks bounded even if Android stops drawing.
         private val capacity = Semaphore(24)
         override fun media(generation: Long, kind: Int, first: Int, second: Int, third: Int, words: IntArray?) {
@@ -200,6 +200,7 @@ internal class Viewer(
                         // A stale mailbox notification must never authorize an
                         // HP-to-RFB switch after the UI queue was suspended.
                         if (!SessionNative.isDesktop(handle, generation)) return@post
+                        if (playback != null) useStandard()
                         playback?.close()
                         playback = null
                         videoHidden = false
@@ -212,6 +213,11 @@ internal class Viewer(
         }
         override fun event(kind: Int, number: Long, text: String?, bytes: ByteArray?) {
             if (closed || generation != epoch) return
+            if (kind == 16 && number == 3L) hp?.streaming(SystemClock.elapsedRealtime())
+            if (kind == 18) {
+                hp?.disconnected(number, SystemClock.elapsedRealtime())
+                return
+            }
             capacity.acquire()
             if (!ui.post {
                 try {
@@ -267,10 +273,7 @@ internal class Viewer(
             13 -> exchange?.transferError(number)
             14 -> exchange?.reply(null, true)
             17 -> exchange?.ambiguous()
-            16 -> {
-                hpStartupTimeout = number == 6L
-                playback?.state(number.toInt())
-            }
+            16 -> playback?.state(number.toInt())
             15 -> {
                 resizing = number != 0L
                 updateInput()
@@ -326,24 +329,37 @@ internal class Viewer(
         readyAt = 0
     }
 
-    private fun stopped(result: Int) {
+    private fun useStandard() {
+        if (nextMode != "highperf") return
+        nextMode = "virtual"
+        a.notice(a.t("高性能连接已中断。已切换到标准模式。"))
+    }
+
+    private fun stopped(result: Int, hp: HpAttempt.End?) {
         val since = readyAt
-        val unsupported = result == 7 || (since == 0L && result == 6 &&
-            playback?.stats()?.optInt("decoderErrors", 0)?.let { it > 0 } == true)
+        val end = hp.takeIf { result == 6 }
+        val decoderError = since == 0L && result == 6 &&
+            playback?.stats()?.optInt("decoderErrors", 0)?.let { it > 0 } == true
         detach()
-        if (unsupported) return s.fail(a.t("本机无法解码此视频格式"))
         if (result == 4) return s.end()
+        if (result == 7 || end == HpAttempt.End.DECODER) return s.fail(a.t("本机无法解码此视频格式"))
+        if (end == HpAttempt.End.REJECTED) return s.fail(a.t("Mac 未提供可用的虚拟屏幕。请点“连接”重试。"))
+        if (end == HpAttempt.End.HEVC) return s.fail(a.t("HEVC 4:4:4 连接失败。请点“连接”重试。"))
         if (result == 2) s.event("authError", JSONObject())
         if (result == 3) s.event("hostError", JSONObject())
         if ((result == 1 || result == 6) && profile.auth == "account" && a.prefs.flag("reconnect", true)) {
             val delay = reconnect.next(SystemClock.elapsedRealtime(), since,
-                dialFailed = result == 1, startupTimeout = hpStartupTimeout && since == 0L)
+                dialFailed = result == 1, startupTimeout = end == HpAttempt.End.STARTUP,
+                hpConnected = end == HpAttempt.End.RETRY_STANDARD || end == HpAttempt.End.STANDARD_ACTIVE)
             if (delay != null) {
+                if (end == HpAttempt.End.RETRY_STANDARD || end == HpAttempt.End.STANDARD_ACTIVE) useStandard()
                 state("reconnecting")
                 ui.postDelayed({ begin() },delay)
                 return
             }
         }
+        if (end == HpAttempt.End.STARTUP) return s.fail(a.t("等待 Mac 启动高性能会话超时。请点“连接”重试。"))
+        if (decoderError) return s.fail(a.t("本机无法解码此视频格式"))
         state("disconnected")
     }
 

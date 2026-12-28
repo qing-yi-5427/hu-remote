@@ -17,7 +17,8 @@ use crate::{
 };
 use ard_core::{
     AdvancedOptions, Authentication, ConnectCancellation, ConnectionOptions, DisplayMode, Error,
-    Event, FrameQuality, Session, SessionControl, StudioEvent, identity,
+    Event, FrameQuality, Session, SessionControl, StudioEvent, VideoOutcome, hp_control::Failure,
+    identity,
 };
 use jni::{
     JNIEnv,
@@ -258,6 +259,21 @@ fn failure(error: Error) -> jint {
     }
 }
 
+// Event 18 is advisory history, never a live permission. Match HpAttempt.kt.
+// A granted login and an HP picture confirmed on a shared login have distinct
+// implications for the next dial. Preserve the transport result independently.
+fn hp_end(outcome: Option<VideoOutcome>, granted: bool, confirmed: bool) -> i64 {
+    let reason = match outcome {
+        None => 0,
+        Some(VideoOutcome::StartupTimeout) => 1,
+        Some(VideoOutcome::Standard) => 2,
+        Some(VideoOutcome::Failed(Failure::NoVirtualDisplay)) => 4,
+        Some(VideoOutcome::Failed(Failure::Decoder | Failure::UnsupportedVideo)) => 5,
+        Some(VideoOutcome::Failed(_)) => 3,
+    };
+    reason | (i64::from(granted) << 3) | (i64::from(confirmed) << 4)
+}
+
 // Match NativeEvents in SessionNative.kt. Only low-rate control and clipboard
 // events use Java strings. Frame-ready callbacks never own the framebuffer.
 fn notify(
@@ -350,9 +366,21 @@ fn pump(
     if let Some(setup) = playback {
         setup.start(conn.control.clone())?;
     }
+    let disconnected = |env: &mut JNIEnv<'_>| {
+        if conn.media.is_some() {
+            let control = &conn.control;
+            let flags = hp_end(
+                control.video_outcome(),
+                control.virtual_login_granted(),
+                control.had_virtual_display(),
+            );
+            notify(env, listener, 18, flags, None, None)?;
+        }
+        Ok(LOST)
+    };
     while !route.cancel.is_cancelled() {
         let Ok(event) = session.events.recv() else {
-            return Ok(LOST);
+            return disconnected(env);
         };
         match event {
             Event::Studio(StudioEvent::Displays { displays, selected }) => {
@@ -425,7 +453,11 @@ fn pump(
                     State::Offering => 1,
                     State::Waiting => 2,
                     State::Streaming => 3,
-                    State::Failed(ard_core::hp_control::Failure::NoMessage1) => 6,
+                    State::Failed(Failure::NoMessage1)
+                        if conn.control.video_outcome() == Some(VideoOutcome::StartupTimeout) =>
+                    {
+                        6
+                    }
                     State::Failed(_) => 4,
                     State::Closed => 5,
                 };
@@ -461,7 +493,7 @@ fn pump(
             Event::SystemCursor(id) => notify(env, listener, 6, i64::from(id), None, None)?,
             Event::Bell => notify(env, listener, 7, 0, None, None)?,
             Event::RemoteEnded => return Ok(ENDED),
-            Event::Disconnected(_) => return Ok(LOST),
+            Event::Disconnected(_) => return disconnected(env),
         }
     }
     Ok(CLOSED)
@@ -520,6 +552,26 @@ mod tests {
         }
         assert_eq!(failure(Error::Io(std::io::Error::other("other"))), REFUSED);
         assert_eq!(failure(Error::Authentication("account")), AUTH);
+    }
+
+    #[test]
+    fn hp_termination_keeps_grant_picture_and_startup_decision_distinct() {
+        use VideoOutcome::*;
+        assert_eq!(hp_end(None, false, false), 0);
+        assert_eq!(hp_end(None, false, true), 16);
+        assert_eq!(hp_end(None, true, true), 24);
+        assert_eq!(hp_end(Some(StartupTimeout), false, false), 1);
+        assert_eq!(hp_end(Some(StartupTimeout), true, true), 25);
+        assert_eq!(hp_end(Some(Standard), true, true), 26);
+        assert_eq!(hp_end(Some(Failed(Failure::NoMessage1)), false, false), 3);
+        assert_eq!(
+            hp_end(Some(Failed(Failure::NoVirtualDisplay)), true, true),
+            28
+        );
+        assert_eq!(
+            hp_end(Some(Failed(Failure::UnsupportedVideo)), false, true),
+            21
+        );
     }
 
     #[test]
