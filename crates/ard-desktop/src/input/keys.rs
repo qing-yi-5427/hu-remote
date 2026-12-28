@@ -310,6 +310,9 @@ struct Pending {
     frame: Frame,
     current: Side,
     ctrl_since: Option<u32>,
+    // The IME may consume the paste down without producing an egui
+    // event, then report an ordinary V release after composition.
+    ime_paste: bool,
     layout_keys: language::LayoutKeys,
     // A WM_(SYS)KEYDOWN and the corresponding WM_(SYS)DEADCHAR can
     // straddle a repaint. Keep no identity or text across that boundary.
@@ -340,6 +343,7 @@ impl Pending {
                 ..Default::default()
             };
             self.ctrl_since = None;
+            self.ime_paste = false;
             self.awaiting_translation = false;
             self.layout_keys = Default::default();
             self.current = Side::default();
@@ -450,6 +454,12 @@ impl Pending {
         }
         let symbol = match vk {
             VK_PROCESSKEY => {
+                // egui-winit falls back to physical V (scan 0x2f). In
+                // combination with Ctrl it requests a local paste. Keep
+                // only whether the IME handled that action.
+                if !extended && flags >> 16 & 0xff == 0x2f {
+                    self.ime_paste = down && self.current.local().ctrl;
+                }
                 if process_fallback(flags) {
                     self.push(Change::Boundary {
                         down,
@@ -488,7 +498,9 @@ impl Pending {
             VK_MEDIA_NEXT_TRACK => 0x1008ff17,
             VK_MEDIA_STOP => 0x1008ff15,
             _ => {
-                let location = if keypad_location(vk, flags) {
+                let location = if vk == VK_V && std::mem::take(&mut self.ime_paste) && !down {
+                    Location::ProcessEcho
+                } else if keypad_location(vk, flags) {
                     Location::Keypad
                 } else {
                     Location::Main

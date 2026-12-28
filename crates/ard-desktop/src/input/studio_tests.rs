@@ -1014,6 +1014,7 @@ fn js_v035() {
             ),
             "deadKey" => assert_eq!(layout_tests::dead(&r), r[5], "{line}"),
             "imeProcess" => assert_eq!(layout_tests::process(&r), r[5], "{line}"),
+            "imeNoPaste" => assert_eq!(layout_tests::hidden_ime_paste(&r), r[4], "{line}"),
             "conversion" => assert_eq!(layout_tests::conversion(&r), r[6], "{line}"),
             "doubleShift" => assert_eq!(layout_tests::double_shift(&r), r[6], "{line}"),
             "hiddenPaste" | "foldedShortcut" | "clipChord" => {
@@ -1176,6 +1177,7 @@ fn js_v035() {
     assert_eq!(counts["hiddenPaste"], 48);
     assert_eq!(counts["deadKey"], 36);
     assert_eq!(counts["imeProcess"], 16);
+    assert_eq!(counts["imeNoPaste"], 12);
     assert_eq!(counts["conversion"], 64);
     assert_eq!(counts["doubleShift"], 32);
     assert_eq!(counts["foldedShortcut"], 144);

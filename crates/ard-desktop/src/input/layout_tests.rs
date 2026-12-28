@@ -443,3 +443,108 @@ fn language_key_releases_on_blur_and_does_not_cancel_an_ime_commit() {
     assert_eq!(committed, ["한글"]);
     assert!(h.state().keys.is_empty());
 }
+
+pub(super) fn hidden_ime_paste(r: &Value) -> Value {
+    let mut h = Harness::default();
+    // No modifier remap on either side of this Keyboard -> RFB vector.
+    h.options.layout = ModifierLayout::from_code("cmo").unwrap();
+    let right = r[1].as_u64().unwrap() == 2;
+    let release = if r[2].as_bool().unwrap() {
+        VK_V
+    } else {
+        VK_PROCESSKEY
+    };
+    let split = r[3].as_u64().unwrap();
+    let mut output = vec![];
+    let ctrl = h
+        .state()
+        .keys
+        .capture
+        .simulate(VK_CONTROL, true, right, false, 0);
+    if split == 1 {
+        output.extend(h.frame_with_modifiers(0., &[], ctrl));
+    }
+    h.state()
+        .keys
+        .capture
+        .simulate_flags(VK_PROCESSKEY, true, 0x2f << 16, 1);
+    if split == 2 {
+        output.extend(h.frame_with_modifiers(0.01, &[], ctrl));
+    }
+    h.state()
+        .keys
+        .capture
+        .simulate_flags(release, false, 0x2f << 16, 2);
+    h.state()
+        .keys
+        .capture
+        .simulate(VK_CONTROL, false, right, false, 3);
+    let mut up = key(Key::V, false);
+    if let Event::Key { modifiers, .. } = &mut up {
+        *modifiers = ctrl;
+    }
+    output.extend(h.frame(0.02, &[up]));
+    assert!(!h.input.paste_pending_release && h.input.pressed.is_empty());
+    wire(output)
+}
+
+#[test]
+fn hidden_ime_paste_does_not_paste_remote_content_or_cancel_the_next_real_chord() {
+    let mut h = Harness::default();
+    h.options.sync_clipboard = true;
+    let ctrl = h
+        .state()
+        .keys
+        .capture
+        .simulate(VK_CONTROL, true, false, false, 0);
+    h.state()
+        .keys
+        .capture
+        .simulate_flags(VK_PROCESSKEY, true, 0x2f << 16, 1);
+    assert_eq!(
+        h.frame_with_modifiers(0., &[], ctrl),
+        [Output::Key(COMMAND, true)]
+    );
+    assert_eq!(
+        h.frame_with_modifiers(0.01, &[Event::Ime(egui::ImeEvent::Enabled)], ctrl),
+        [Output::Key(COMMAND, false)]
+    );
+    assert_eq!(
+        h.frame_with_modifiers(0.02, &[Event::Ime(egui::ImeEvent::Disabled)], ctrl),
+        [Output::Key(COMMAND, true)]
+    );
+
+    let v = |pressed| Event::Key {
+        key: Key::V,
+        physical_key: Some(Key::V),
+        pressed,
+        repeat: false,
+        modifiers: ctrl,
+    };
+    h.state()
+        .keys
+        .capture
+        .simulate_flags(VK_V, false, 0x2f << 16, 2);
+    assert!(h.frame_with_modifiers(0.03, &[v(false)], ctrl).is_empty());
+    assert!(!h.input.paste_pending_release);
+
+    // Make the next deliberate chord use the remote pasteboard only.
+    h.options.sync_clipboard = false;
+    h.state()
+        .keys
+        .capture
+        .simulate_flags(VK_V, true, 0x2f << 16, 3);
+    h.state()
+        .keys
+        .capture
+        .simulate_flags(VK_V, false, 0x2f << 16, 4);
+    assert_eq!(
+        h.frame_with_modifiers(0.04, &[v(true), v(false)], ctrl),
+        [Output::Key(118, true), Output::Key(118, false)]
+    );
+    h.state()
+        .keys
+        .capture
+        .simulate(VK_CONTROL, false, false, false, 5);
+    assert_eq!(h.frame(0.05, &[]), [Output::Key(COMMAND, false)]);
+}

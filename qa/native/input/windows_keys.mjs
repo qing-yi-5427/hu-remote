@@ -106,4 +106,16 @@ function vectors(emit) {
         strokes.push([code, changed ? 'Unidentified' : key, false]);
         emit(['conversion', vk, layout, changed ? other : layout, repeat, split, trace(strokes)]);
     }
+
+    // With no local text egui may emit neither Paste nor a keydown.
+    // A Process-down still owns its matching up on the original keyboard.
+    for (const side of [1, 2]) for (const ordinaryUp of [false, true])
+    for (const split of [0, 1, 2]) {
+        const ctrl = side === 1 ? 'ControlLeft' : 'ControlRight';
+        const strokes = [
+            [ctrl, 'Control', true, side], ['KeyV', 'Process', true],
+            ['KeyV', ordinaryUp ? 'v' : 'Process', false], [ctrl, 'Control', false, side],
+        ];
+        emit(['imeNoPaste', side, ordinaryUp, split, trace(strokes)]);
+    }
 }
