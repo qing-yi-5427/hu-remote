@@ -287,6 +287,13 @@ impl GpuDecoder {
 }
 
 #[cfg(test)]
+impl GpuDecoder {
+    pub(crate) fn staged_pixels(&self, token: i64) -> Vec<u8> {
+        self.decoder.flow.gpu.as_ref().unwrap().staged_pixels(token)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

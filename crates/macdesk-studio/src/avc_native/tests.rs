@@ -147,7 +147,7 @@ fn verify_pixels(actual: &[u8], expected: &[u8]) {
         .map(|(a, b)| a.abs_diff(*b))
         .max()
         .unwrap();
-    assert_eq!(mismatch, 0, "decoded NV12 mismatch, worst={worst}");
+    assert_eq!(mismatch, 0, "decoded YUV mismatch, worst={worst}");
 }
 
 fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
@@ -155,10 +155,17 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
     let word = |i| u16::from_be_bytes([file[i], file[i + 1]]);
     let (width, rows, stripes, height, frames) =
         (word(0), word(2), word(4) as u8, word(6), word(8));
-    let (expected, mut data) = file[10..].split_at(usize::from(width) * usize::from(rows) * 3 / 2);
+    let hevc = env::var("HU_QA_AVC_HEVC").as_deref() == Ok("1");
+    let codec = if hevc {
+        VideoCodec::Hevc
+    } else {
+        VideoCodec::H264
+    };
+    let size = usize::from(width) * usize::from(rows) * 3;
+    let (expected, mut data) = file[10..].split_at(if hevc { size } else { size / 2 });
     let apple = env::var("HU_QA_AVC_APPLE").as_deref() == Ok("1");
     let ordered = env::var("HU_QA_AVC_ORDERED").as_deref() == Ok("1");
-    let pixels_path = path.with_extension("nv12");
+    let pixels_path = path.with_extension("yuv");
     let mut oracle = pixels_path
         .exists()
         .then(|| fs::File::open(pixels_path).unwrap());
@@ -168,7 +175,7 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
     let mut max_pending = 0;
     let mut stream = StreamConfig {
         generation: 42,
-        codec: VideoCodec::H264,
+        codec,
         initial: true,
         ..Default::default()
     };
@@ -203,7 +210,7 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
             let first = Instant::now();
             let picture = VideoPicture {
                 generation: 42,
-                codec: VideoCodec::H264,
+                codec,
                 don: count,
                 frame,
                 stripe,
@@ -261,20 +268,25 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
                 "synthetic input has monotonic POC and no B frames"
             );
             total_outputs += 1;
-            if let TestDecoder::Direct(decoder) = &d {
+            if oracle.is_some() || don == 0 {
+                let pixels = match &d {
+                    TestDecoder::Direct(decoder) => decoder.flow.target.staged_pixels(layer.token),
+                    TestDecoder::Nvidia(decoder) => decoder.staged_pixels(layer.token),
+                };
                 if let Some(oracle) = &mut oracle {
                     let mut packed = vec![0u8; expected.len()];
                     oracle
                         .seek(SeekFrom::Start(don * expected.len() as u64))
                         .unwrap();
                     oracle.read_exact(&mut packed).unwrap();
-                    verify_pixels(&decoder.flow.target.staged_pixels(layer.token), &packed);
-                    verified += 1;
-                } else if don == 0 {
-                    verify_pixels(&decoder.flow.target.staged_pixels(layer.token), expected);
-                    verified += 1;
+                    verify_pixels(&pixels, &packed);
+                } else {
+                    verify_pixels(&pixels, expected);
                 }
-                if don == 0 {
+                verified += 1;
+                if don == 0
+                    && let TestDecoder::Direct(decoder) = &d
+                {
                     decoder
                         .flow
                         .target
@@ -323,7 +335,7 @@ fn run_fixture(path: &Path, mode: &str, adapter: Option<&IDXGIAdapter>) {
     durations.sort_unstable();
     let p = |n: usize| durations[(durations.len() * n).div_ceil(100) - 1].as_secs_f64() * 1000.0;
     eprintln!(
-        "{} {width}x{height} stripes={stripes} presented={presented}/{frames} p50={:.3} p95={:.3} p99={:.3} ms",
+        "{} {codec:?} {width}x{height} stripes={stripes} presented={presented}/{frames} p50={:.3} p95={:.3} p99={:.3} ms",
         d.name(),
         p(50),
         p(95),

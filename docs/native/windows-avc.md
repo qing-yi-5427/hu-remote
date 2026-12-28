@@ -13,12 +13,14 @@
 
 ## 重复测试
 
-需要 Windows 10/11、pywin32、带 libx264 的 FFmpeg、Rust 和已缓存的锁定依赖。测试程序只在单独新建且不切换到前台的 Windows 桌面创建窗口。素材由 FFmpeg testsrc2 生成。默认只检查首个图层的所有字节，另核对提交、每个 DON 及 64×64 光标区域。若本机没有对应设备，请将该行标为未验证。
+需要 Windows 10/11、pywin32、带 libx264 的 FFmpeg、Rust 和已缓存的锁定依赖。HEVC 用例还需 libx265。测试程序只在单独新建且不切换到前台的 Windows 桌面创建窗口。素材由 FFmpeg testsrc2 生成。默认只检查首个图层的所有字节，另核对提交、每个 DON 及 64×64 光标区域。若本机没有对应设备，请将该行标为未验证。
 
 ```powershell
 python -B qa/native/avc/run.py --release --mode hardware --adapter NVIDIA --frames 120
 python -B qa/native/avc/run.py --release --mode hardware --adapter AMD --frames 120
 python -B qa/native/avc/run.py --release --mode nvdec --frames 120
+python -B qa/native/avc/run.py --release --mode nvdec --frames 8 --all-pixels
+python -B qa/native/avc/run.py --release --mode nvdec --hevc --frames 8 --all-pixels
 python -B qa/native/avc/run.py --release --mode software --adapter NVIDIA --frames 120
 python -B qa/native/avc/run.py --release --mode software --adapter AMD --frames 120
 python -B qa/native/avc/run.py --release --mode warp --frames 8
@@ -26,6 +28,8 @@ python -B qa/native/avc/run.py --release --mode hardware --adapter NVIDIA --appl
 python -B qa/native/avc/run.py --release --mode hardware --adapter NVIDIA --apple --ordered --all-pixels
 python -B qa/native/avc/run.py --release --mode software --adapter NVIDIA --apple --all-pixels
 ```
+
+2026-12-28 再次验证 8 个合成采集周期。AMD Radeon Graphics 与 NVIDIA RTX 5090 D 的 Media Foundation 路径均通过 1366×768、1920×1080 单流及 3840×2160 四条带，分别 48/48 单元全部匹配。RTX 5090 D 的 NVDEC 经 CUDA 与 D3D11 互操作后，4K 四条带 H.264 4:2:0 与 HEVC 4:4:4 各有 32/32 单元匹配。比对的是硬件解码后、显示转换前图层上的完整 YUV 字节。硬件回读仅编入单元测试，不据此推断正常播放帧耗时、物理色准或屏幕显示延时。裸流的参考解码使用固定顺序并禁用重采样帧率，避免 FFmpeg 对较短的 240 Hz 条带序列误判为 25 Hz 后丢弃参考帧。
 
 `--apple` 生成 High 5.2、16 参考图面、12 位 frame_num、13 位 POC LSB 的 3840×544 条带，首个 IDR 后跟三个非 IDR 的 I 条带。此合成流与实机的参考帧标记行为仍有差异。`--ordered` 仅对这个已知无重排的合成序列明确声明零重排序，保留全部参考图面。测试先用 FFmpeg 验证修改排序头部前后的全部解码样本散列相同，再逐个读取 GPU 图层与全部 NV12 字节比较。24 个采集周期、96 个条带时，AMD 和 NVIDIA 两种 MF 模式及 NVIDIA 上的软件回退均 96/96 一致。未声明零重排时 MF 在合成片段末尾仍有 16 个待输出条带，软件回退有 1 个。测试仅到达已知结束点后执行 [MFT 排空](https://learn.microsoft.com/en-us/windows/win32/medfound/mft-message-command-drain)。声明零重排后两种 MF 均为 0 个待输出。没有把排空后提交成功计作静止画面即时更新。
 

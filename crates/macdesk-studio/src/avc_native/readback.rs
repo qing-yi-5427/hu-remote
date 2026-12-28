@@ -2,14 +2,14 @@
 
 use super::*;
 
-impl NativePresenter {
+impl Presenter {
     /// Explicit QA readback of one staged layer. Production presentation
     /// keeps the complete frame on the GPU, reading only optional cursor luma.
     pub(crate) fn staged_pixels(&self, token: i64) -> Vec<u8> {
-        let t = &self.target;
+        let t = self;
         let image = t.staged[&token];
         let width = usize::from(t.width).next_multiple_of(2);
-        let rows = image.rows * 3 / 2;
+        let rows = plane_rows(t.kind, image.rows);
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width as u32,
             Height: rows as u32,
@@ -65,19 +65,28 @@ impl NativePresenter {
                 ));
             }
             t.context.Unmap(&staging, 0);
-            if self.planar {
-                // QA exposes canonical NV12 so both decoder paths use the
-                // same byte-for-byte reference. Production never interleaves.
-                let mut row = vec![0u8; width];
-                for data in out[image.rows * width..].chunks_exact_mut(width) {
-                    row.copy_from_slice(data);
-                    for (i, pair) in data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                        *pair = [row[i], row[width / 2 + i]];
-                    }
-                }
-            }
             out
         }
+    }
+}
+
+impl NativePresenter {
+    pub(crate) fn staged_pixels(&self, token: i64) -> Vec<u8> {
+        let mut out = self.target.staged_pixels(token);
+        let width = usize::from(self.target.width).next_multiple_of(2);
+        let image = self.target.staged[&token];
+        if self.planar {
+            // QA exposes canonical NV12 so both decoder paths use the
+            // same byte-for-byte reference. Production never interleaves.
+            let mut row = vec![0u8; width];
+            for data in out[image.rows * width..].chunks_exact_mut(width) {
+                row.copy_from_slice(data);
+                for (i, pair) in data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    *pair = [row[i], row[width / 2 + i]];
+                }
+            }
+        }
+        out
     }
 
     /// Render the uploaded OpenH264 planes, then temporarily upload the
