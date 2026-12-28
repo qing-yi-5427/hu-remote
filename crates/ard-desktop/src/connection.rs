@@ -89,9 +89,8 @@ pub fn discovery_hint(known: &[Discovered], endpoint: &Endpoint) -> Option<IpAdd
         .find_map(|device| device.host.parse().ok())
 }
 
-fn parse_fallback(address: &str, default_port: u16) -> Result<Endpoint, String> {
-    let address = address.trim();
-    let with_port = if address.starts_with('[') {
+fn with_port(address: &str) -> Option<(&str, &str)> {
+    if address.starts_with('[') {
         address
             .split_once("]:")
             .map(|(host, port)| (&host[1..], port))
@@ -99,8 +98,66 @@ fn parse_fallback(address: &str, default_port: u16) -> Result<Endpoint, String> 
         address.split_once(':')
     } else {
         None
+    }
+}
+
+/// Import only a complete screen-sharing address from the editor. A bare
+/// IPv6 address is never split, even if its final segment looks like a port.
+/// A link without an explicit port preserves the editor's current setting.
+pub(crate) fn entered_address(value: &str) -> Option<(String, Option<u16>)> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
+    let value = value.trim();
+    let link = value
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("vnc://"));
+    let address = if link {
+        let rest = &value[6..];
+        rest.strip_suffix('/').unwrap_or(rest)
+    } else {
+        value
     };
-    match with_port {
+    if address.contains(char::is_whitespace) || address.contains(['@', '/', '\\', '?', '#']) {
+        return None;
+    }
+    let (name, number) = match with_port(address) {
+        Some((name, digits))
+            if (1..=5).contains(&digits.len()) && digits.bytes().all(|d| d.is_ascii_digit()) =>
+        {
+            (name, Some(port(digits).ok()?))
+        }
+        None if link => (address, None),
+        _ => return None,
+    };
+    let name = host(name).ok()?;
+    if address.starts_with('[') {
+        if !valid_ipv6(&name) {
+            return None;
+        }
+    } else if name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        name.parse::<std::net::Ipv4Addr>().ok()?;
+    } else if !name
+        .strip_suffix('.')
+        .unwrap_or(&name)
+        .split('.')
+        .all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        })
+    {
+        return None;
+    }
+    Some((name, number))
+}
+
+fn parse_fallback(address: &str, default_port: u16) -> Result<Endpoint, String> {
+    let address = address.trim();
+    match with_port(address) {
         Some((address, number)) => Ok(Endpoint {
             host: host(address)?,
             port: port(number)?,
@@ -562,6 +619,37 @@ fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_screen_sharing_links_without_guessing_an_address_or_extracting_an_account() {
+        for (input, name, port) in [
+            ("VNC://Mini.local/", "Mini.local", None),
+            ("vnc://192.0.2.6:05901", "192.0.2.6", Some(5901)),
+            ("vnc://[2001:db8::1]", "2001:db8::1", None),
+            ("[fe80::1%3]:5900", "fe80::1%3", Some(5900)),
+            ("mini.local:65535", "mini.local", Some(65535)),
+        ] {
+            assert_eq!(entered_address(input), Some((name.into(), port)));
+        }
+        for input in [
+            "2001:db8::1:5900",
+            "vnc://::1",
+            "vnc://127.1",
+            "vnc://[mini]",
+            "https://mini",
+            "vnc://account@mini",
+            "mini:0",
+            "mini:65536",
+            "mini:+5",
+            "vnc://mini/path",
+            "vnc://mini?x",
+            "vnc://mini#x",
+            "vnc://mini\n",
+            "vnc://mini:",
+        ] {
+            assert_eq!(entered_address(input), None, "{input}");
+        }
+    }
 
     #[test]
     fn guest_label_checks_the_original_input_before_trimming() {

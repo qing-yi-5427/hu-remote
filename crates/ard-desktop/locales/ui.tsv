@@ -583,3 +583,13 @@ JSON 预览	JSON preview
 控制权限已改变，请重新确认。	Control permissions changed. Confirm again to continue.
 控制权限已改变，请重新发起传输。	Control permissions changed. Start the transfer again.
 传输已取消。	Transfer cancelled.
+连接指南	Connection guide
+在 Mac 上开启屏幕共享	Turn on Screen Sharing on your Mac
+在“系统设置 → 通用 → 共享”里打开“屏幕共享”。点旁边的信息按钮，允许你的 Mac 账户访问。	Go to System Settings → General → Sharing. Turn on Screen Sharing, then click the info button to allow access for your Mac account.
+找到这台 Mac	Find your Mac
+在同一局域网内点“查找设备”，或输入 IP 地址、Mac 的本地主机名。也可以粘贴 vnc:// 地址。	On the same network, choose Find devices. You can also enter the local hostname shown in Sharing, use an IP address, or paste a vnc:// link.
+选择显示方式	Choose a display mode
+查看 Mac 当前桌面时，选“使用 Mac 原屏”。虚拟屏可随窗口调整，使用同一账户时 Mac 本机可能熄屏。	Choose Use the Mac display to see its current desktop. A virtual display can resize with this window. The Mac screen may go dark if you use the same account.
+手动输入	Enter manually
+IP、主机名或 vnc:// 地址	IP address, hostname, or vnc:// address
+请只输入主机和端口，例如 vnc://Mac.local 或 Mac.local:5900	Enter only the host and optional port, such as vnc://Mac.local or Mac.local:5900

@@ -6,6 +6,8 @@ use crate::profiles::{Auth, ModifierLayout, Profile, ScreenMode, VideoCodec, Vir
 use crate::theme::{self, Glyph, palette};
 use crate::{App, Notice, Verification};
 
+mod guide;
+
 #[derive(Default)]
 enum FormAction {
     #[default]
@@ -157,7 +159,8 @@ fn display_mode_heading(ui: &mut Ui, screen: ScreenMode, selected: &mut VirtualR
 impl App {
     pub fn home(&mut self, ctx: &egui::Context) {
         let connecting = self.task.is_some() || self.retry_at.is_some();
-        let busy = self.delete_confirmation
+        let busy = self.connection_guide
+            || self.delete_confirmation
             || self.confirm_rebind
             || connecting
             || self.verify.is_some()
@@ -172,6 +175,9 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(23, 10)),
             )
             .show(ctx, |ui| self.connection_form(ui, ctx, busy, connecting));
+        if self.connection_guide {
+            self.show_connection_guide(ctx);
+        }
         if self.confirm_rebind {
             let result = egui::Modal::new(egui::Id::new("confirm-rebind")).show(ctx, |ui| {
                 ui.set_width(360.);
@@ -541,16 +547,27 @@ impl App {
             self.profile.title()
         };
         ui.horizontal(|ui| {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(heading)
-                        .size(25.)
-                        .strong()
-                        .color(palette(ui).text),
-                )
-                .truncate(),
-            )
-            .on_hover_text(heading);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled_ui(!busy, |ui| theme::command(ui, Glyph::Info, t("连接指南")))
+                    .inner
+                    .clicked()
+                {
+                    self.connection_guide = true;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(heading)
+                                .size(25.)
+                                .strong()
+                                .color(palette(ui).text),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(heading);
+                });
+            });
         });
         ui.add_space(3.);
         let mut action = FormAction::None;
@@ -581,26 +598,7 @@ impl App {
                 ui.add_enabled_ui(!busy, |ui| {
                     self.mode_picker(ui);
                     ui.add_space(8.0);
-                    let label = ui.label(egui::RichText::new(t("Mac 地址")).size(13.).strong());
-                    let host = ui
-                        .add_sized(
-                            [ui.available_width(), 34.],
-                            egui::TextEdit::singleline(&mut self.profile.host)
-                                .id_salt("host")
-                                .char_limit(255)
-                                .hint_text(t("IP 地址或主机名"))
-                                .margin(egui::Margin::symmetric(10, 6)),
-                        )
-                        .labelled_by(label.id);
-                    underline(ui, &host);
-                    if std::mem::take(&mut self.focus_address) {
-                        host.request_focus();
-                        host.scroll_to_me(Some(Align::Center));
-                    }
-                    address_focus = host.has_focus() || host.lost_focus();
-                    if self.profile.host.trim().is_empty() && host.has_focus() {
-                        theme::hint(ui, t("可在左上角查找设备，或输入 Mac 的地址。"));
-                    }
+                    address_focus = guide::address(ui, &mut self.profile, &mut self.focus_address);
                     ui.add_space(5.0);
                     if self.profile.screen == ScreenMode::Original {
                         ui.horizontal(|ui| {
@@ -965,18 +963,8 @@ impl App {
 
     fn advanced_fields(&mut self, ui: &mut Ui, action: &mut FormAction) {
         ui.add_space(5.0);
-        row(
-            ui,
-            t("连接名称"),
-            t("端口"),
-            100.0,
-            |ui, label| {
-                field(ui, label, &mut self.profile.name, t("可选"), 80);
-            },
-            |ui, label| {
-                field(ui, label, &mut self.profile.port, "5900", 5);
-            },
-        );
+        let name = field_label(ui, t("连接名称"));
+        field(ui, name, &mut self.profile.name, t("可选"), 80);
         theme::hint(ui, t("高级选项自动保存。更改已记密设备的连接路径需确认。"));
         egui::CollapsingHeader::new(t("显示与性能")).default_open(true).show(ui,|ui|{
         if self.profile.screen == ScreenMode::Dynamic && !self.profile.ssh {

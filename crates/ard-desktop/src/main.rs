@@ -115,6 +115,7 @@ struct App {
     filter: String,
     preference_error: Option<String>,
     confirm_rebind: bool,
+    connection_guide: bool,
     focus_address: bool,
     stable_since: Option<Instant>,
     studio_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -219,6 +220,7 @@ impl App {
             filter: String::new(),
             preference_error: None,
             confirm_rebind: false,
+            connection_guide: false,
             focus_address: false,
             stable_since: None,
             studio_cancel: None,
@@ -1538,6 +1540,56 @@ mod launcher_tests {
         let mut args = launch.command.get_args();
         args.find(|arg| *arg == setting)?;
         args.next().map(|arg| arg.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn address_edits_keep_the_port_visible_and_clear_a_previous_login() {
+        fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, super::HOME_MIN)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.home(ctx),
+            );
+        }
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        app.focus_address = true;
+        app.profile.port = "5902".into();
+        frame(&mut app, &ctx, vec![]);
+        let link = "vnc://Mini.local:5905/";
+        frame(&mut app, &ctx, vec![egui::Event::Paste(link.into())]);
+        assert_eq!(
+            (&*app.profile.host, &*app.profile.port),
+            ("Mini.local", "5905")
+        );
+        assert!(app.task.is_none() && app.studio.is_none());
+        app.password.push_str("synthetic");
+        app.credential_source = Some(app.profile.clone());
+        frame(&mut app, &ctx, vec![egui::Event::Text(":5".into())]);
+        assert_eq!(
+            (&*app.profile.host, &*app.profile.port),
+            ("Mini.local:5", "5905")
+        );
+        assert!(app.password.is_empty() && app.credential_source.is_none());
+        frame(&mut app, &ctx, vec![egui::Event::Text("909".into())]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            (&*app.profile.host, &*app.profile.port),
+            ("Mini.local", "5909")
+        );
     }
 
     #[test]
