@@ -1,0 +1,3522 @@
+[
+  {
+    "build": "reference",
+    "mode": "h264",
+    "sha256": "75430c2ea84fdf522255579f8b683d151e12be13e9c4361dcb805afed59db854",
+    "errors": [],
+    "media_sha256": "296f9b1389a8adfc014e16b90b0712c728be269b190885ae800c995a48f7cffc",
+    "size": [
+      3840,
+      2160
+    ],
+    "stripes": 4,
+    "sent": 3600,
+    "unique": 3600,
+    "repeated": 1,
+    "invalid": 0,
+    "reversed": 0,
+    "missing": 0,
+    "missing_pct": 0.0,
+    "launch_to_submit_ms": 1279.1939,
+    "send_interval_ms": {
+      "n": 3599,
+      "min": 1.1715,
+      "max": 39.3028,
+      "p50": 16.6642,
+      "p95": 17.4392,
+      "p99": 28.986
+    },
+    "all": {
+      "interval_ms": {
+        "n": 3599,
+        "min": 0.1106,
+        "max": 42.4536,
+        "p50": 16.6692,
+        "p95": 17.6162,
+        "p99": 29.0167
+      },
+      "sent_to_submit_ms": {
+        "n": 3600,
+        "min": -3.7833,
+        "max": 24.0324,
+        "p50": 2.0933,
+        "p95": 2.468,
+        "p99": 3.7681
+      }
+    },
+    "after_first_second": {
+      "interval_ms": {
+        "n": 3539,
+        "min": 0.1106,
+        "max": 42.4536,
+        "p50": 16.669,
+        "p95": 17.6162,
+        "p99": 29.0167
+      },
+      "sent_to_submit_ms": {
+        "n": 3540,
+        "min": -3.7833,
+        "max": 11.4712,
+        "p50": 2.0938,
+        "p95": 2.4742,
+        "p99": 3.7553
+      }
+    },
+    "resources": {
+      "background_gpu_3D_pct": {
+        "n": 116,
+        "mean": 7.6191,
+        "p50": 8.0364,
+        "p95": 10.9019,
+        "p99": 12.0518
+      },
+      "background_gpu_Compute 0_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Compute 1_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Copy_pct": {
+        "n": 116,
+        "mean": 1.0926,
+        "p50": 0.3825,
+        "p95": 5.0425,
+        "p99": 11.3845
+      },
+      "background_gpu_High Priority 3D_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_High Priority Compute_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_JPEG_Decode_3_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_OFA_0_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security 1_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_1_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Timer 0_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VR_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Codec 0_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Decode 1_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video JPEG 0_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoDecode_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoEncode_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "cpu_cores": {
+        "n": 116,
+        "mean": 0.4746,
+        "p50": 0.414,
+        "p95": 0.7409,
+        "p99": 1.5379
+      },
+      "gpu_3D_pct": {
+        "n": 116,
+        "mean": 3.0334,
+        "p50": 3.067,
+        "p95": 3.2107,
+        "p99": 4.1225
+      },
+      "gpu_Copy_pct": {
+        "n": 116,
+        "mean": 0.0126,
+        "p50": 0.0111,
+        "p95": 0.0171,
+        "p99": 0.0525
+      },
+      "gpu_JPEG_Decode_3_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_OFA_0_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_1_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VR_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VideoDecode_pct": {
+        "n": 116,
+        "mean": 6.085,
+        "p50": 6.2321,
+        "p95": 7.083,
+        "p99": 7.5005
+      },
+      "gpu_VideoEncode_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_cpu_pct": {
+        "n": 116,
+        "mean": 27.774,
+        "p50": 26.6938,
+        "p95": 50.8031,
+        "p99": 57.5498
+      },
+      "host_gpu_3D_pct": {
+        "n": 116,
+        "mean": 10.6525,
+        "p50": 11.1675,
+        "p95": 14.0036,
+        "p99": 15.1819
+      },
+      "host_gpu_Compute 0_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Compute 1_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Copy_pct": {
+        "n": 116,
+        "mean": 1.0947,
+        "p50": 0.3825,
+        "p95": 5.0425,
+        "p99": 11.3845
+      },
+      "host_gpu_High Priority 3D_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_High Priority Compute_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_JPEG_Decode_3_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_OFA_0_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security 1_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_1_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Timer 0_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VR_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Codec 0_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Decode 1_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video JPEG 0_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VideoDecode_pct": {
+        "n": 116,
+        "mean": 6.085,
+        "p50": 6.2321,
+        "p95": 7.083,
+        "p99": 7.5005
+      },
+      "host_gpu_VideoEncode_pct": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_vram_mib": {
+        "n": 116,
+        "mean": 4173.8362,
+        "p50": 4173.4531,
+        "p95": 4381.2812,
+        "p99": 4389.1797
+      },
+      "memory_pids": {
+        "n": 116,
+        "mean": 8.0086,
+        "p50": 8,
+        "p95": 8,
+        "p99": 8
+      },
+      "module_pids": {
+        "n": 116,
+        "mean": 8.0086,
+        "p50": 8,
+        "p95": 8,
+        "p99": 8
+      },
+      "native_aac": {
+        "n": 116,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "nvdec": {
+        "n": 116,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "private_mib": {
+        "n": 116,
+        "mean": 1192.6363,
+        "p50": 1197.3477,
+        "p95": 1237.8828,
+        "p99": 1250.7461
+      },
+      "processes": {
+        "n": 116,
+        "mean": 8.0086,
+        "p50": 8,
+        "p95": 8,
+        "p99": 8
+      },
+      "shared_mib": {
+        "n": 116,
+        "mean": 92.1846,
+        "p50": 92.5078,
+        "p95": 92.7695,
+        "p99": 92.7695
+      },
+      "vram_mib": {
+        "n": 116,
+        "mean": 831.1397,
+        "p50": 817.2734,
+        "p95": 859.7227,
+        "p99": 859.7227
+      },
+      "web_runtime": {
+        "n": 116,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "working_set_mib": {
+        "n": 116,
+        "mean": 767.844,
+        "p50": 770.8125,
+        "p95": 797.7969,
+        "p99": 804.0938
+      }
+    },
+    "steady_resources": {
+      "background_gpu_3D_pct": {
+        "n": 111,
+        "mean": 7.6362,
+        "p50": 8.1113,
+        "p95": 10.9019,
+        "p99": 12.0518
+      },
+      "background_gpu_Compute 0_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Compute 1_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Copy_pct": {
+        "n": 111,
+        "mean": 0.9591,
+        "p50": 0.3825,
+        "p95": 3.7926,
+        "p99": 7.9789
+      },
+      "background_gpu_High Priority 3D_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_High Priority Compute_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_JPEG_Decode_3_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_OFA_0_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security 1_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_1_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Timer 0_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VR_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Codec 0_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Decode 1_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video JPEG 0_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoDecode_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoEncode_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "cpu_cores": {
+        "n": 111,
+        "mean": 0.446,
+        "p50": 0.4141,
+        "p95": 0.7083,
+        "p99": 0.8787
+      },
+      "gpu_3D_pct": {
+        "n": 111,
+        "mean": 3.055,
+        "p50": 3.067,
+        "p95": 3.1815,
+        "p99": 3.3218
+      },
+      "gpu_Copy_pct": {
+        "n": 111,
+        "mean": 0.0118,
+        "p50": 0.0111,
+        "p95": 0.016,
+        "p99": 0.0185
+      },
+      "gpu_JPEG_Decode_3_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_OFA_0_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_1_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VR_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VideoDecode_pct": {
+        "n": 111,
+        "mean": 6.2324,
+        "p50": 6.2778,
+        "p95": 7.083,
+        "p99": 7.5005
+      },
+      "gpu_VideoEncode_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_cpu_pct": {
+        "n": 111,
+        "mean": 27.3847,
+        "p50": 26.5572,
+        "p95": 50.0757,
+        "p99": 53.7689
+      },
+      "host_gpu_3D_pct": {
+        "n": 111,
+        "mean": 10.6913,
+        "p50": 11.1941,
+        "p95": 14.0036,
+        "p99": 15.1819
+      },
+      "host_gpu_Compute 0_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Compute 1_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Copy_pct": {
+        "n": 111,
+        "mean": 0.9613,
+        "p50": 0.3825,
+        "p95": 3.7926,
+        "p99": 7.9789
+      },
+      "host_gpu_High Priority 3D_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_High Priority Compute_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_JPEG_Decode_3_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_OFA_0_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security 1_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_1_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Timer 0_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VR_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Codec 0_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Decode 1_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video JPEG 0_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VideoDecode_pct": {
+        "n": 111,
+        "mean": 6.2324,
+        "p50": 6.2778,
+        "p95": 7.083,
+        "p99": 7.5005
+      },
+      "host_gpu_VideoEncode_pct": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_vram_mib": {
+        "n": 111,
+        "mean": 4182.1403,
+        "p50": 4174.6875,
+        "p95": 4381.2812,
+        "p99": 4389.1797
+      },
+      "memory_pids": {
+        "n": 111,
+        "mean": 8,
+        "p50": 8,
+        "p95": 8,
+        "p99": 8
+      },
+      "module_pids": {
+        "n": 111,
+        "mean": 8,
+        "p50": 8,
+        "p95": 8,
+        "p99": 8
+      },
+      "native_aac": {
+        "n": 111,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "nvdec": {
+        "n": 111,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "private_mib": {
+        "n": 111,
+        "mean": 1198.3097,
+        "p50": 1197.3477,
+        "p95": 1237.8828,
+        "p99": 1250.7461
+      },
+      "processes": {
+        "n": 111,
+        "mean": 8,
+        "p50": 8,
+        "p95": 8,
+        "p99": 8
+      },
+      "shared_mib": {
+        "n": 111,
+        "mean": 92.5952,
+        "p50": 92.5078,
+        "p95": 92.6797,
+        "p99": 92.7695
+      },
+      "vram_mib": {
+        "n": 111,
+        "mean": 836.4672,
+        "p50": 817.2734,
+        "p95": 855.7188,
+        "p99": 859.7227
+      },
+      "web_runtime": {
+        "n": 111,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "working_set_mib": {
+        "n": 111,
+        "mean": 770.8717,
+        "p50": 771.9805,
+        "p95": 797.7969,
+        "p99": 804.0938
+      }
+    }
+  },
+  {
+    "build": "native",
+    "mode": "h264",
+    "sha256": "82b676a9677395dc7111cc84e362d6cb21f5a3fabaa8a3f8702bfca2308c94d3",
+    "errors": [],
+    "media_sha256": "296f9b1389a8adfc014e16b90b0712c728be269b190885ae800c995a48f7cffc",
+    "size": [
+      3840,
+      2160
+    ],
+    "stripes": 4,
+    "sent": 3600,
+    "unique": 3600,
+    "repeated": 1,
+    "invalid": 0,
+    "reversed": 0,
+    "missing": 0,
+    "missing_pct": 0.0,
+    "launch_to_submit_ms": 536.9,
+    "send_interval_ms": {
+      "n": 3599,
+      "min": 8.013,
+      "max": 24.3112,
+      "p50": 16.6586,
+      "p95": 17.2811,
+      "p99": 19.2633
+    },
+    "all": {
+      "interval_ms": {
+        "n": 3599,
+        "min": 4.8365,
+        "max": 23.8211,
+        "p50": 16.6612,
+        "p95": 17.3865,
+        "p99": 19.2251
+      },
+      "sent_to_submit_ms": {
+        "n": 3600,
+        "min": 0.7632,
+        "max": 15.6999,
+        "p50": 1.8194,
+        "p95": 2.1847,
+        "p99": 2.4276
+      }
+    },
+    "after_first_second": {
+      "interval_ms": {
+        "n": 3539,
+        "min": 9.1431,
+        "max": 23.8211,
+        "p50": 16.6614,
+        "p95": 17.3872,
+        "p99": 19.2251
+      },
+      "sent_to_submit_ms": {
+        "n": 3540,
+        "min": 0.7632,
+        "max": 2.9418,
+        "p50": 1.8224,
+        "p95": 2.1859,
+        "p99": 2.4236
+      }
+    },
+    "resources": {
+      "background_gpu_3D_pct": {
+        "n": 118,
+        "mean": 7.342,
+        "p50": 7.9133,
+        "p95": 9.6439,
+        "p99": 11.0656
+      },
+      "background_gpu_Compute 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Compute 1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Copy_pct": {
+        "n": 118,
+        "mean": 0.5218,
+        "p50": 0.1487,
+        "p95": 2.5602,
+        "p99": 4.3035
+      },
+      "background_gpu_High Priority 3D_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_High Priority Compute_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_JPEG_Decode_3_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_OFA_0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security 1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Timer 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VR_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Codec 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Decode 1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video JPEG 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoDecode_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoEncode_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "cpu_cores": {
+        "n": 118,
+        "mean": 0.1326,
+        "p50": 0.1219,
+        "p95": 0.2139,
+        "p99": 0.2435
+      },
+      "gpu_3D_pct": {
+        "n": 118,
+        "mean": 3.3881,
+        "p50": 3.4142,
+        "p95": 3.623,
+        "p99": 3.6854
+      },
+      "gpu_Copy_pct": {
+        "n": 118,
+        "mean": 0.0136,
+        "p50": 0.0122,
+        "p95": 0.0193,
+        "p99": 0.0256
+      },
+      "gpu_JPEG_Decode_3_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_OFA_0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VR_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VideoDecode_pct": {
+        "n": 118,
+        "mean": 6.3629,
+        "p50": 6.5403,
+        "p95": 7.1535,
+        "p99": 7.4245
+      },
+      "gpu_VideoEncode_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_cpu_pct": {
+        "n": 118,
+        "mean": 22.4071,
+        "p50": 19.6089,
+        "p95": 39.8124,
+        "p99": 58.7697
+      },
+      "host_gpu_3D_pct": {
+        "n": 118,
+        "mean": 10.7301,
+        "p50": 11.3663,
+        "p95": 13.0216,
+        "p99": 14.7549
+      },
+      "host_gpu_Compute 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Compute 1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Copy_pct": {
+        "n": 118,
+        "mean": 0.5256,
+        "p50": 0.1487,
+        "p95": 2.5602,
+        "p99": 4.3035
+      },
+      "host_gpu_High Priority 3D_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_High Priority Compute_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_JPEG_Decode_3_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_OFA_0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security 1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Timer 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VR_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Codec 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Decode 1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video JPEG 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VideoDecode_pct": {
+        "n": 118,
+        "mean": 6.3629,
+        "p50": 6.5403,
+        "p95": 7.1535,
+        "p99": 7.4245
+      },
+      "host_gpu_VideoEncode_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_vram_mib": {
+        "n": 118,
+        "mean": 3924.5789,
+        "p50": 3911.8203,
+        "p95": 4058.5234,
+        "p99": 4063.4102
+      },
+      "memory_pids": {
+        "n": 118,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "module_pids": {
+        "n": 118,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "native_aac": {
+        "n": 118,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "nvdec": {
+        "n": 118,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "private_mib": {
+        "n": 118,
+        "mean": 860.2833,
+        "p50": 860.5,
+        "p95": 865.1406,
+        "p99": 865.1641
+      },
+      "processes": {
+        "n": 118,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "shared_mib": {
+        "n": 118,
+        "mean": 101.5073,
+        "p50": 101.3516,
+        "p95": 105.3516,
+        "p99": 105.3516
+      },
+      "vram_mib": {
+        "n": 118,
+        "mean": 686.593,
+        "p50": 686.5938,
+        "p95": 686.6016,
+        "p99": 686.6016
+      },
+      "web_runtime": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "working_set_mib": {
+        "n": 118,
+        "mean": 339.831,
+        "p50": 339.9453,
+        "p95": 344.7695,
+        "p99": 344.8164
+      }
+    },
+    "steady_resources": {
+      "background_gpu_3D_pct": {
+        "n": 114,
+        "mean": 7.4213,
+        "p50": 7.9862,
+        "p95": 9.6439,
+        "p99": 11.0656
+      },
+      "background_gpu_Compute 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Compute 1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Copy_pct": {
+        "n": 114,
+        "mean": 0.5136,
+        "p50": 0.1694,
+        "p95": 2.3087,
+        "p99": 4.3035
+      },
+      "background_gpu_High Priority 3D_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_High Priority Compute_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_JPEG_Decode_3_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_OFA_0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security 1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Timer 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VR_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Codec 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Decode 1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video JPEG 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoDecode_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoEncode_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "cpu_cores": {
+        "n": 114,
+        "mean": 0.1268,
+        "p50": 0.122,
+        "p95": 0.2134,
+        "p99": 0.2427
+      },
+      "gpu_3D_pct": {
+        "n": 114,
+        "mean": 3.4148,
+        "p50": 3.4201,
+        "p95": 3.623,
+        "p99": 3.6854
+      },
+      "gpu_Copy_pct": {
+        "n": 114,
+        "mean": 0.0128,
+        "p50": 0.0122,
+        "p95": 0.0193,
+        "p99": 0.0246
+      },
+      "gpu_JPEG_Decode_3_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_OFA_0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VR_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VideoDecode_pct": {
+        "n": 114,
+        "mean": 6.4498,
+        "p50": 6.5549,
+        "p95": 7.1535,
+        "p99": 7.4245
+      },
+      "gpu_VideoEncode_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_cpu_pct": {
+        "n": 114,
+        "mean": 22.2604,
+        "p50": 19.3797,
+        "p95": 39.8124,
+        "p99": 58.7697
+      },
+      "host_gpu_3D_pct": {
+        "n": 114,
+        "mean": 10.8362,
+        "p50": 11.4119,
+        "p95": 13.0216,
+        "p99": 14.7549
+      },
+      "host_gpu_Compute 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Compute 1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Copy_pct": {
+        "n": 114,
+        "mean": 0.5174,
+        "p50": 0.1694,
+        "p95": 2.3087,
+        "p99": 4.3035
+      },
+      "host_gpu_High Priority 3D_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_High Priority Compute_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_JPEG_Decode_3_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_OFA_0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security 1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Timer 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VR_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Codec 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Decode 1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video JPEG 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VideoDecode_pct": {
+        "n": 114,
+        "mean": 6.4498,
+        "p50": 6.5549,
+        "p95": 7.1535,
+        "p99": 7.4245
+      },
+      "host_gpu_VideoEncode_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_vram_mib": {
+        "n": 114,
+        "mean": 3926.9526,
+        "p50": 3912.8555,
+        "p95": 4058.5234,
+        "p99": 4063.4102
+      },
+      "memory_pids": {
+        "n": 114,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "module_pids": {
+        "n": 114,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "native_aac": {
+        "n": 114,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "nvdec": {
+        "n": 114,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "private_mib": {
+        "n": 114,
+        "mean": 860.3584,
+        "p50": 860.5078,
+        "p95": 865.1406,
+        "p99": 865.1641
+      },
+      "processes": {
+        "n": 114,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "shared_mib": {
+        "n": 114,
+        "mean": 101.5167,
+        "p50": 101.3516,
+        "p95": 105.3516,
+        "p99": 105.3516
+      },
+      "vram_mib": {
+        "n": 114,
+        "mean": 686.5931,
+        "p50": 686.5938,
+        "p95": 686.6016,
+        "p99": 686.6016
+      },
+      "web_runtime": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "working_set_mib": {
+        "n": 114,
+        "mean": 339.8896,
+        "p50": 339.9531,
+        "p95": 344.7695,
+        "p99": 344.8164
+      }
+    }
+  },
+  {
+    "build": "native",
+    "mode": "h264",
+    "sha256": "82b676a9677395dc7111cc84e362d6cb21f5a3fabaa8a3f8702bfca2308c94d3",
+    "errors": [],
+    "media_sha256": "296f9b1389a8adfc014e16b90b0712c728be269b190885ae800c995a48f7cffc",
+    "size": [
+      3840,
+      2160
+    ],
+    "stripes": 4,
+    "sent": 3600,
+    "unique": 3600,
+    "repeated": 1,
+    "invalid": 0,
+    "reversed": 0,
+    "missing": 0,
+    "missing_pct": 0.0,
+    "launch_to_submit_ms": 575.884,
+    "send_interval_ms": {
+      "n": 3599,
+      "min": 4.4835,
+      "max": 28.9857,
+      "p50": 16.6575,
+      "p95": 17.3924,
+      "p99": 19.3066
+    },
+    "all": {
+      "interval_ms": {
+        "n": 3599,
+        "min": 1.5741,
+        "max": 33.4977,
+        "p50": 16.6664,
+        "p95": 17.3933,
+        "p99": 19.4779
+      },
+      "sent_to_submit_ms": {
+        "n": 3600,
+        "min": 0.771,
+        "max": 18.6667,
+        "p50": 1.7798,
+        "p95": 2.1975,
+        "p99": 2.4507
+      }
+    },
+    "after_first_second": {
+      "interval_ms": {
+        "n": 3539,
+        "min": 1.5741,
+        "max": 33.4977,
+        "p50": 16.667,
+        "p95": 17.3884,
+        "p99": 19.4688
+      },
+      "sent_to_submit_ms": {
+        "n": 3540,
+        "min": 0.771,
+        "max": 18.6667,
+        "p50": 1.7815,
+        "p95": 2.1985,
+        "p99": 2.4495
+      }
+    },
+    "resources": {
+      "background_gpu_3D_pct": {
+        "n": 118,
+        "mean": 15.0327,
+        "p50": 16.0376,
+        "p95": 21.6226,
+        "p99": 22.8477
+      },
+      "background_gpu_Compute 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Compute 1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Copy_pct": {
+        "n": 118,
+        "mean": 1.1782,
+        "p50": 0.0693,
+        "p95": 12.1299,
+        "p99": 15.7285
+      },
+      "background_gpu_High Priority 3D_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_High Priority Compute_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_JPEG_Decode_3_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_OFA_0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security 1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Timer 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VR_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Codec 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Decode 1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video JPEG 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoDecode_pct": {
+        "n": 118,
+        "mean": 0.0001,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoEncode_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "cpu_cores": {
+        "n": 118,
+        "mean": 0.1133,
+        "p50": 0.0914,
+        "p95": 0.1835,
+        "p99": 0.2135
+      },
+      "gpu_3D_pct": {
+        "n": 118,
+        "mean": 3.3404,
+        "p50": 3.3981,
+        "p95": 3.8307,
+        "p99": 3.9061
+      },
+      "gpu_Copy_pct": {
+        "n": 118,
+        "mean": 0.0128,
+        "p50": 0.0117,
+        "p95": 0.0195,
+        "p99": 0.0293
+      },
+      "gpu_JPEG_Decode_3_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_OFA_0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VR_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VideoDecode_pct": {
+        "n": 118,
+        "mean": 5.8744,
+        "p50": 5.9324,
+        "p95": 7.2155,
+        "p99": 7.5338
+      },
+      "gpu_VideoEncode_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_cpu_pct": {
+        "n": 118,
+        "mean": 25.0079,
+        "p50": 21.2272,
+        "p95": 51.2297,
+        "p99": 71.8703
+      },
+      "host_gpu_3D_pct": {
+        "n": 118,
+        "mean": 18.3731,
+        "p50": 19.333,
+        "p95": 25.26,
+        "p99": 26.209
+      },
+      "host_gpu_Compute 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Compute 1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Copy_pct": {
+        "n": 118,
+        "mean": 1.1859,
+        "p50": 0.0808,
+        "p95": 12.1299,
+        "p99": 15.7285
+      },
+      "host_gpu_High Priority 3D_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_High Priority Compute_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_JPEG_Decode_3_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_OFA_0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security 1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Timer 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VR_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Codec 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Decode 1_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video JPEG 0_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VideoDecode_pct": {
+        "n": 118,
+        "mean": 5.8746,
+        "p50": 5.9324,
+        "p95": 7.2155,
+        "p99": 7.5338
+      },
+      "host_gpu_VideoEncode_pct": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_vram_mib": {
+        "n": 118,
+        "mean": 5559.7201,
+        "p50": 5719.1602,
+        "p95": 5733.2109,
+        "p99": 5740.918
+      },
+      "memory_pids": {
+        "n": 118,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "module_pids": {
+        "n": 118,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "native_aac": {
+        "n": 118,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "nvdec": {
+        "n": 118,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "private_mib": {
+        "n": 118,
+        "mean": 863.3609,
+        "p50": 863.5391,
+        "p95": 868.1445,
+        "p99": 868.1445
+      },
+      "processes": {
+        "n": 118,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "shared_mib": {
+        "n": 118,
+        "mean": 101.5452,
+        "p50": 101.3516,
+        "p95": 105.3516,
+        "p99": 105.3516
+      },
+      "vram_mib": {
+        "n": 118,
+        "mean": 686.5932,
+        "p50": 686.5938,
+        "p95": 686.6016,
+        "p99": 686.6016
+      },
+      "web_runtime": {
+        "n": 118,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "working_set_mib": {
+        "n": 118,
+        "mean": 339.4774,
+        "p50": 339.5156,
+        "p95": 344.3164,
+        "p99": 344.3242
+      }
+    },
+    "steady_resources": {
+      "background_gpu_3D_pct": {
+        "n": 114,
+        "mean": 15.3228,
+        "p50": 16.038,
+        "p95": 21.6226,
+        "p99": 22.8477
+      },
+      "background_gpu_Compute 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Compute 1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Copy_pct": {
+        "n": 114,
+        "mean": 1.114,
+        "p50": 0.069,
+        "p95": 12.1299,
+        "p99": 15.7285
+      },
+      "background_gpu_High Priority 3D_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_High Priority Compute_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_JPEG_Decode_3_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_OFA_0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security 1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Timer 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VR_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Codec 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Decode 1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video JPEG 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoDecode_pct": {
+        "n": 114,
+        "mean": 0.0002,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoEncode_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "cpu_cores": {
+        "n": 114,
+        "mean": 0.1076,
+        "p50": 0.0914,
+        "p95": 0.1832,
+        "p99": 0.2128
+      },
+      "gpu_3D_pct": {
+        "n": 114,
+        "mean": 3.3819,
+        "p50": 3.4152,
+        "p95": 3.8307,
+        "p99": 3.9061
+      },
+      "gpu_Copy_pct": {
+        "n": 114,
+        "mean": 0.0124,
+        "p50": 0.0117,
+        "p95": 0.0192,
+        "p99": 0.0224
+      },
+      "gpu_JPEG_Decode_3_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_OFA_0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VR_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VideoDecode_pct": {
+        "n": 114,
+        "mean": 5.9614,
+        "p50": 5.953,
+        "p95": 7.2155,
+        "p99": 7.5338
+      },
+      "gpu_VideoEncode_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_cpu_pct": {
+        "n": 114,
+        "mean": 24.5846,
+        "p50": 21.1982,
+        "p95": 49.1013,
+        "p99": 71.8703
+      },
+      "host_gpu_3D_pct": {
+        "n": 114,
+        "mean": 18.7047,
+        "p50": 19.3764,
+        "p95": 25.26,
+        "p99": 26.209
+      },
+      "host_gpu_Compute 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Compute 1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Copy_pct": {
+        "n": 114,
+        "mean": 1.1219,
+        "p50": 0.0799,
+        "p95": 12.1299,
+        "p99": 15.7285
+      },
+      "host_gpu_High Priority 3D_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_High Priority Compute_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_JPEG_Decode_3_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_OFA_0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security 1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Timer 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VR_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Codec 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Decode 1_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video JPEG 0_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VideoDecode_pct": {
+        "n": 114,
+        "mean": 5.9615,
+        "p50": 5.953,
+        "p95": 7.2155,
+        "p99": 7.5338
+      },
+      "host_gpu_VideoEncode_pct": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_vram_mib": {
+        "n": 114,
+        "mean": 5599.8557,
+        "p50": 5719.1602,
+        "p95": 5732.9922,
+        "p99": 5740.918
+      },
+      "memory_pids": {
+        "n": 114,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "module_pids": {
+        "n": 114,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "native_aac": {
+        "n": 114,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "nvdec": {
+        "n": 114,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "private_mib": {
+        "n": 114,
+        "mean": 863.4386,
+        "p50": 863.5391,
+        "p95": 868.1445,
+        "p99": 868.1445
+      },
+      "processes": {
+        "n": 114,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "shared_mib": {
+        "n": 114,
+        "mean": 101.5559,
+        "p50": 101.3516,
+        "p95": 105.3516,
+        "p99": 105.3516
+      },
+      "vram_mib": {
+        "n": 114,
+        "mean": 686.5933,
+        "p50": 686.5938,
+        "p95": 686.6016,
+        "p99": 686.6016
+      },
+      "web_runtime": {
+        "n": 114,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "working_set_mib": {
+        "n": 114,
+        "mean": 339.5391,
+        "p50": 339.5586,
+        "p95": 344.3164,
+        "p99": 344.3242
+      }
+    }
+  },
+  {
+    "build": "reference",
+    "mode": "h264",
+    "sha256": "75430c2ea84fdf522255579f8b683d151e12be13e9c4361dcb805afed59db854",
+    "errors": [],
+    "media_sha256": "296f9b1389a8adfc014e16b90b0712c728be269b190885ae800c995a48f7cffc",
+    "size": [
+      3840,
+      2160
+    ],
+    "stripes": 4,
+    "sent": 3600,
+    "unique": 3600,
+    "repeated": 1,
+    "invalid": 0,
+    "reversed": 0,
+    "missing": 0,
+    "missing_pct": 0.0,
+    "launch_to_submit_ms": 1357.5062,
+    "send_interval_ms": {
+      "n": 3599,
+      "min": 1.1367,
+      "max": 37.2715,
+      "p50": 16.6668,
+      "p95": 17.4788,
+      "p99": 30.1508
+    },
+    "all": {
+      "interval_ms": {
+        "n": 3599,
+        "min": 0.1375,
+        "max": 38.8047,
+        "p50": 16.662,
+        "p95": 17.7208,
+        "p99": 29.8573
+      },
+      "sent_to_submit_ms": {
+        "n": 3600,
+        "min": -3.3759,
+        "max": 26.2992,
+        "p50": 2.1521,
+        "p95": 2.666,
+        "p99": 3.6965
+      }
+    },
+    "after_first_second": {
+      "interval_ms": {
+        "n": 3539,
+        "min": 0.1375,
+        "max": 38.8047,
+        "p50": 16.6612,
+        "p95": 17.7208,
+        "p99": 29.8573
+      },
+      "sent_to_submit_ms": {
+        "n": 3540,
+        "min": -3.3759,
+        "max": 11.3636,
+        "p50": 2.1515,
+        "p95": 2.666,
+        "p99": 3.6936
+      }
+    },
+    "resources": {
+      "background_gpu_3D_pct": {
+        "n": 115,
+        "mean": 16.861,
+        "p50": 16.3842,
+        "p95": 21.7862,
+        "p99": 26.9737
+      },
+      "background_gpu_Compute 0_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Compute 1_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Copy_pct": {
+        "n": 115,
+        "mean": 0.2711,
+        "p50": 0.0533,
+        "p95": 0.4712,
+        "p99": 8.177
+      },
+      "background_gpu_High Priority 3D_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_High Priority Compute_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_JPEG_Decode_3_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_OFA_0_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security 1_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_1_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Timer 0_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VR_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Codec 0_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Decode 1_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video JPEG 0_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoDecode_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoEncode_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "cpu_cores": {
+        "n": 115,
+        "mean": 0.4969,
+        "p50": 0.4426,
+        "p95": 0.789,
+        "p99": 1.5914
+      },
+      "gpu_3D_pct": {
+        "n": 115,
+        "mean": 3.202,
+        "p50": 3.1913,
+        "p95": 3.6567,
+        "p99": 4.327
+      },
+      "gpu_Copy_pct": {
+        "n": 115,
+        "mean": 0.0163,
+        "p50": 0.012,
+        "p95": 0.0188,
+        "p99": 0.0502
+      },
+      "gpu_JPEG_Decode_3_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_OFA_0_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_1_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VR_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VideoDecode_pct": {
+        "n": 115,
+        "mean": 5.8683,
+        "p50": 5.8554,
+        "p95": 7.0292,
+        "p99": 7.4172
+      },
+      "gpu_VideoEncode_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_cpu_pct": {
+        "n": 115,
+        "mean": 31.4438,
+        "p50": 29.8998,
+        "p95": 48.2314,
+        "p99": 60.6745
+      },
+      "host_gpu_3D_pct": {
+        "n": 115,
+        "mean": 20.063,
+        "p50": 19.6756,
+        "p95": 25.2986,
+        "p99": 31.3006
+      },
+      "host_gpu_Compute 0_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Compute 1_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Copy_pct": {
+        "n": 115,
+        "mean": 0.2817,
+        "p50": 0.0667,
+        "p95": 0.4712,
+        "p99": 8.177
+      },
+      "host_gpu_High Priority 3D_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_High Priority Compute_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_JPEG_Decode_3_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_OFA_0_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security 1_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_1_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Timer 0_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VR_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Codec 0_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Decode 1_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video JPEG 0_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VideoDecode_pct": {
+        "n": 115,
+        "mean": 5.8683,
+        "p50": 5.8554,
+        "p95": 7.0292,
+        "p99": 7.4172
+      },
+      "host_gpu_VideoEncode_pct": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_vram_mib": {
+        "n": 115,
+        "mean": 5846.0138,
+        "p50": 5844.7852,
+        "p95": 5886.7422,
+        "p99": 5886.7422
+      },
+      "memory_pids": {
+        "n": 115,
+        "mean": 8.0087,
+        "p50": 8,
+        "p95": 8,
+        "p99": 8
+      },
+      "module_pids": {
+        "n": 115,
+        "mean": 8.0087,
+        "p50": 8,
+        "p95": 8,
+        "p99": 8
+      },
+      "native_aac": {
+        "n": 115,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "nvdec": {
+        "n": 115,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "private_mib": {
+        "n": 115,
+        "mean": 1220.6992,
+        "p50": 1225.9219,
+        "p95": 1260.6836,
+        "p99": 1275.1875
+      },
+      "processes": {
+        "n": 115,
+        "mean": 8.0087,
+        "p50": 8,
+        "p95": 8,
+        "p99": 8
+      },
+      "shared_mib": {
+        "n": 115,
+        "mean": 91.6939,
+        "p50": 92.5156,
+        "p95": 92.8789,
+        "p99": 92.8789
+      },
+      "vram_mib": {
+        "n": 115,
+        "mean": 842.6867,
+        "p50": 838.2812,
+        "p95": 861.3555,
+        "p99": 861.3555
+      },
+      "web_runtime": {
+        "n": 115,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "working_set_mib": {
+        "n": 115,
+        "mean": 770.8547,
+        "p50": 776.1602,
+        "p95": 802.3555,
+        "p99": 807.4258
+      }
+    },
+    "steady_resources": {
+      "background_gpu_3D_pct": {
+        "n": 110,
+        "mean": 16.588,
+        "p50": 16.3616,
+        "p95": 20.1549,
+        "p99": 22.3225
+      },
+      "background_gpu_Compute 0_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Compute 1_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Copy_pct": {
+        "n": 110,
+        "mean": 0.0849,
+        "p50": 0.0531,
+        "p95": 0.2914,
+        "p99": 0.7359
+      },
+      "background_gpu_High Priority 3D_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_High Priority Compute_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_JPEG_Decode_3_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_OFA_0_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security 1_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_1_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Security_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Timer 0_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VR_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Codec 0_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video Decode 1_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_Video JPEG 0_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoDecode_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "background_gpu_VideoEncode_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "cpu_cores": {
+        "n": 110,
+        "mean": 0.4612,
+        "p50": 0.4426,
+        "p95": 0.7381,
+        "p99": 0.8014
+      },
+      "gpu_3D_pct": {
+        "n": 110,
+        "mean": 3.2098,
+        "p50": 3.1859,
+        "p95": 3.528,
+        "p99": 3.6589
+      },
+      "gpu_Copy_pct": {
+        "n": 110,
+        "mean": 0.013,
+        "p50": 0.012,
+        "p95": 0.0178,
+        "p99": 0.0196
+      },
+      "gpu_JPEG_Decode_3_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_OFA_0_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_1_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_Security_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VR_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "gpu_VideoDecode_pct": {
+        "n": 110,
+        "mean": 5.9937,
+        "p50": 5.9162,
+        "p95": 7.0292,
+        "p99": 7.4172
+      },
+      "gpu_VideoEncode_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_cpu_pct": {
+        "n": 110,
+        "mean": 30.7154,
+        "p50": 29.5679,
+        "p95": 47.0887,
+        "p99": 56.7025
+      },
+      "host_gpu_3D_pct": {
+        "n": 110,
+        "mean": 19.7978,
+        "p50": 19.6373,
+        "p95": 23.4883,
+        "p99": 25.6688
+      },
+      "host_gpu_Compute 0_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Compute 1_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Copy_pct": {
+        "n": 110,
+        "mean": 0.0956,
+        "p50": 0.0662,
+        "p95": 0.2914,
+        "p99": 0.7359
+      },
+      "host_gpu_High Priority 3D_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_High Priority Compute_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_JPEG_Decode_3_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_OFA_0_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security 1_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_1_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Security_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Timer 0_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VR_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Codec 0_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video Decode 1_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_Video JPEG 0_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_gpu_VideoDecode_pct": {
+        "n": 110,
+        "mean": 5.9937,
+        "p50": 5.9162,
+        "p95": 7.0292,
+        "p99": 7.4172
+      },
+      "host_gpu_VideoEncode_pct": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "host_vram_mib": {
+        "n": 110,
+        "mean": 5852.1171,
+        "p50": 5844.7852,
+        "p95": 5886.7422,
+        "p99": 5886.7422
+      },
+      "memory_pids": {
+        "n": 110,
+        "mean": 8,
+        "p50": 8,
+        "p95": 8,
+        "p99": 8
+      },
+      "module_pids": {
+        "n": 110,
+        "mean": 8,
+        "p50": 8,
+        "p95": 8,
+        "p99": 8
+      },
+      "native_aac": {
+        "n": 110,
+        "mean": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "nvdec": {
+        "n": 110,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "private_mib": {
+        "n": 110,
+        "mean": 1228.3172,
+        "p50": 1225.9219,
+        "p95": 1260.6836,
+        "p99": 1275.1875
+      },
+      "processes": {
+        "n": 110,
+        "mean": 8,
+        "p50": 8,
+        "p95": 8,
+        "p99": 8
+      },
+      "shared_mib": {
+        "n": 110,
+        "mean": 92.6082,
+        "p50": 92.5156,
+        "p95": 92.6875,
+        "p99": 92.8789
+      },
+      "vram_mib": {
+        "n": 110,
+        "mean": 849.8165,
+        "p50": 838.2812,
+        "p95": 861.3516,
+        "p99": 861.3555
+      },
+      "web_runtime": {
+        "n": 110,
+        "mean": 1,
+        "p50": 1,
+        "p95": 1,
+        "p99": 1
+      },
+      "working_set_mib": {
+        "n": 110,
+        "mean": 774.8776,
+        "p50": 776.4336,
+        "p95": 802.3555,
+        "p99": 807.4258
+      }
+    }
+  }
+]

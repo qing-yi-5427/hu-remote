@@ -51,3 +51,16 @@ python -X utf8 -B qa/native/test_submissions.py
 `d3ea8af` 使登录取消、正常关闭、重连复用同一套释放流程。先撤去显示资格，用户输入释放后断开连接。音频设备显式停止，视频退出时保留线程所有权，窗口继续处理消息，等待上一代退出后才允许新连接。故障驱动超时或线程异常发出的 `HU:WORKER_FAILED` 会让两种自动化都失败。
 
 实际 LAN 会话用 `python -X utf8 -B qa/native/lan_present.py .work/session --output .work/session-summary.json` 查看 DXGI 时间。每次成功提交均计入，另列条带编号相对前次有变化的提交。稀疏场景无需重新发送所有条带，缺少源帧编号时不推算丢帧率。为对照版设置的浏览器静音参数只传给 LAN 测试子进程。它不能充分说明设备实际发声或两端音频开销一致。
+
+### 登录后选择会话及受控显示
+
+`142638c` 将无命令 2 授权的 HP 路径与已获授权的登录分开。先以只读模式建立隧道，在 1103 ACK 后仅请求一次虚拟屏。首次媒体请求同时要求有效 Message 1 和加密 DisplayInfo2 的虚拟标志。旧版本的同尺寸实体屏标志和隧道前的元数据均不足以放行。首次展示后才按用户许可开启输入、交换和音频。若 Mac 一直没有确认版本 5 虚拟显示，等待超时，拒绝自动改为共享实体屏。
+
+`d1d9f76` 的 QA 应答仅用于只读、本地直连的 fixture 合成用户。它通过与 UI 按钮相同的应答路径提交，记录回答次数与首帧，不产生桌面鼠标键盘注入。四次均在独立桌面完成一次应答和登录。共享与标准虚拟各发送 481 次 120 Hz 局部更新，两条 HP 路径各发送 300 帧、1200 个条带确认。最后一个用例先发同尺寸实体屏、端口和 Message 1，等待 450 ms 断言没有提前的控制或媒体请求，再确认虚拟屏。四次首次可见标志分别为 154、161、377、653 ms，相对窗口启动。尚未测量用户实际点击时间。
+
+```powershell
+python -X utf8 -B qa/native/windows_ab.py --build native --interactive --mode share --hz 120 --seconds 4 --output .work/choose-share
+python -X utf8 -B qa/native/windows_ab.py --build native --interactive --mode virtual --hz 120 --seconds 4 --output .work/choose-virtual
+python -X utf8 -B qa/native/windows_ab.py --build native --interactive --seconds 5 --output .work/choose-hp
+python -X utf8 -B qa/native/windows_ab.py --build native --interactive --media-only-route --seconds 5 --output .work/choose-deferred
+```
