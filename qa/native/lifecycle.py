@@ -4,8 +4,6 @@ The peer records only handshake stage, timing, synthetic update counters and
 policy violations. The application uses an isolated profile and desktop.
 """
 
-import argparse
-import hashlib
 import json
 import os
 import select
@@ -14,12 +12,13 @@ import sys
 import tempfile
 import threading
 import time
-from pathlib import Path
 
+import preview
 from cryptography.hazmat.primitives.asymmetric import rsa
 from lan import ROOT
 from process_tree import run
-from windows_ab import BASELINE, write
+from scenarios import scenarios
+from windows_ab import write
 
 sys.path.insert(0, str(ROOT / "android/tests"))
 from mac_fixture import ProtocolError, Session, client_message, numbered_motion, state
@@ -255,8 +254,11 @@ def exercise(exe, build, case, out):
         if server.is_alive():
             peer.errors.append("server failed to exit")
     result = peer.report(proc, rows)
-    if any(r.get("web_runtime") for r in rows) != (build != "native"):
+    if any(r.get("web_runtime") for r in rows) != (build == "release"):
         result["errors"].append("unexpected runtime")
+    if build == "package":
+        result["runtime"], errors = preview.observations(rows, out)
+        result["errors"].extend(errors)
     ui = out / "window.json"
     if build == "native":
         telemetry = json.loads(ui.read_bytes()) if ui.is_file() else {}
@@ -284,30 +286,5 @@ def exercise(exe, build, case, out):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", choices=["release", "native"], required=True)
-    parser.add_argument("--exe", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--case", action="append", choices=CASES)
-    args = parser.parse_args()
-    exe = args.exe or ROOT / (
-        ".work/stable/hu-remote.exe" if args.build == "release" else "target/release/hu-remote.exe"
-    )
-    exe = exe.resolve(strict=True)
-    sha = hashlib.sha256(exe.read_bytes()).hexdigest()
-    if args.build == "release" and sha != BASELINE:
-        parser.error("published v0.3.5 hash mismatch")
-    out = args.output.resolve()
-    out.mkdir(parents=True, exist_ok=False)
-    data = {"build": args.build, "sha256": sha, "cases": []}
-    for case in args.case or CASES:
-        result = exercise(exe, args.build, case, out / case)
-        print(json.dumps(result), flush=True)
-        data["cases"].append(result)
-        write(out / "report.json", data)
-    return int(any(case["errors"] for case in data["cases"]))
-
-
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(scenarios(__doc__, CASES, exercise))

@@ -5,8 +5,6 @@ worker retirement. Other binaries are checked on the wire and by process tree.
 No user accounts, real Mac, clipboard, desktop switching, or media listeners.
 """
 
-import argparse
-import hashlib
 import json
 import os
 import socket
@@ -15,13 +13,13 @@ import tempfile
 import threading
 import time
 from contextlib import suppress
-from pathlib import Path
 
 import preview
 from lan import ROOT
 from lifecycle import Peer
 from process_tree import run
-from windows_ab import BASELINE, write
+from scenarios import scenarios
+from windows_ab import write
 
 sys.path.insert(0, str(ROOT / "android/tests"))
 import mac_fixture as mac
@@ -273,34 +271,5 @@ def exercise(exe, build, case, out):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", choices=["release", "native", "package"], required=True)
-    parser.add_argument("--exe", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--case", action="append", choices=startup.CASES.values())
-    args = parser.parse_args()
-    if args.build == "package" and not args.exe:
-        parser.error("package checks require --exe")
-    exe = args.exe or ROOT / (
-        ".work/stable/hu-remote.exe" if args.build == "release" else "target/release/hu-remote.exe"
-    )
-    exe = exe.resolve(strict=True)
-    sha = hashlib.sha256(exe.read_bytes()).hexdigest()
-    if args.build == "release" and sha != BASELINE:
-        parser.error("published v0.3.5 hash mismatch")
-    out = args.output.resolve()
-    out.mkdir(parents=True, exist_ok=False)
-    data = {"build": args.build, "sha256": sha, "cases": []}
-    if args.build == "package":
-        data["package"] = preview.identity(exe)
-    for case in args.case or startup.CASES.values():
-        result = exercise(exe, args.build, case, out / case)
-        print(json.dumps(result), flush=True)
-        data["cases"].append(result)
-        write(out / "report.json", data)
-    return int(any(case["errors"] for case in data["cases"]))
-
-
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(scenarios(__doc__, tuple(startup.CASES.values()), exercise))
