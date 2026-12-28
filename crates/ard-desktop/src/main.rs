@@ -852,14 +852,21 @@ impl App {
         }
         self.mode.mini = enable;
         if enable {
+            let from_fullscreen = self.mode.fullscreen;
             let restore = self
                 .fullscreen_restore
                 .take()
                 .unwrap_or_else(|| self.placement.snapshot(ctx, self.hwnd, false));
-            self.set_fullscreen(ctx, false);
-            restore.unmaximize(ctx, self.hwnd);
+            if from_fullscreen {
+                // Do not move a live borderless HWND. Let winit restore its
+                // entry monitor before the rest of the mini commands run.
+                self.set_fullscreen(ctx, false);
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+            } else {
+                restore.unmaximize(ctx, self.hwnd);
+            }
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MINI_MIN));
-            restore.place_mini(ctx, self.hwnd, vec2(550.0, 367.0));
+            restore.place_mini(ctx, self.hwnd, vec2(550.0, 367.0), from_fullscreen);
             self.mini_restore = Some(restore);
         } else {
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(HOME_MIN));
@@ -2532,6 +2539,26 @@ mod launcher_tests {
                 .iter()
                 .all(|cmd| matches!(cmd, ViewportCommand::Minimized(true)))
         );
+    }
+
+    #[test]
+    fn fullscreen_exit_precedes_all_direct_mini_window_commands() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.set_fullscreen(ctx, true)
+        });
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.set_mini(ctx, true));
+        assert_eq!(
+            output.viewport_output[&egui::ViewportId::ROOT].commands,
+            [
+                ViewportCommand::Fullscreen(false),
+                ViewportCommand::Maximized(false),
+                ViewportCommand::MinInnerSize(super::MINI_MIN),
+                ViewportCommand::InnerSize(vec2(550.0, 367.0)),
+                ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop),
+            ]
+        );
+        assert!(app.mode.mini && !app.mode.fullscreen);
     }
 
     #[test]

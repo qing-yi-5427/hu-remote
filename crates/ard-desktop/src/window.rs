@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use ard_links::window_size::{
-    Geometry, MachineKey, Placement as SavedPlacement, WindowMemory, WindowSize,
+    Display, Geometry, MachineKey, Placement as SavedPlacement, WindowMemory, WindowSize,
 };
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand, pos2, vec2};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -149,18 +149,14 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn place_mini(&self, ctx: &egui::Context, hwnd: isize, size: Vec2) {
-        let pixels = ctx.pixels_per_point();
-        let client = [size.x, size.y].map(|n| (n * pixels).round() as u32);
-        if let Some(saved) = &self.saved
-            && let Some([x, y]) = saved.mini_position(hwnd, client)
-        {
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(
-                x as f32 / pixels,
-                y as f32 / pixels,
-            )));
-        }
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+    pub fn place_mini(&self, ctx: &egui::Context, hwnd: isize, size: Vec2, from_fullscreen: bool) {
+        // Fullscreen(false) restores the entry monitor before egui-winit
+        // converts OuterPosition. The fullscreen monitor may have another DPI.
+        let restored_scale = (from_fullscreen && self.saved.is_some())
+            .then(|| Display::target(self.saved.as_ref(), hwnd).scale() as f32);
+        queue_mini(ctx, size, restored_scale, |client| {
+            self.saved.as_ref()?.mini_position(hwnd, client)
+        });
     }
 
     pub fn unmaximize(&self, ctx: &egui::Context, hwnd: isize) {
@@ -177,6 +173,24 @@ impl Snapshot {
         }
         ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
     }
+}
+
+fn queue_mini(
+    ctx: &egui::Context,
+    size: Vec2,
+    restored_scale: Option<f32>,
+    position: impl FnOnce([u32; 2]) -> Option<[i32; 2]>,
+) {
+    let pixels =
+        restored_scale.map_or_else(|| ctx.pixels_per_point(), |dpi| dpi * ctx.zoom_factor());
+    let client = [size.x, size.y].map(|n| (n * pixels).round() as u32);
+    if let Some([x, y]) = position(client) {
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(
+            x as f32 / pixels,
+            y as f32 / pixels,
+        )));
+    }
+    ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
 }
 
 // SetWindowPos can succeed even when a size constraint or a DPI transition
@@ -733,6 +747,42 @@ mod tests {
             placement.skip_maximize_animation(ctx, 0);
             assert!(placement.transition_frame.is_none(), "no HWND to update");
         });
+    }
+
+    #[test]
+    fn mini_coordinates_use_the_monitor_restored_by_the_preceding_command() {
+        let size = vec2(550., 367.);
+        // Scaling the first origin by the old fullscreen DPI would land the
+        // title at (3900, 1950), below the portrait screen and right of 4K.
+        for (current, restored, zoom, expected, origin) in [
+            (1.0, Some(1.5), 1.0, [825, 551], [2600, 1300]),
+            (1.5, Some(1.0), 1.0, [550, 367], [4000, -550]),
+            (1.0, Some(1.5), 1.25, [1031, 688], [-2100, -400]),
+            (1.25, None, 1.0, [688, 459], [4170, -350]),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_zoom_factor(zoom);
+            let mut input = egui::RawInput::default();
+            let view = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            view.native_pixels_per_point = Some(current);
+            let output = ctx.run(input, |ctx| {
+                queue_mini(ctx, size, restored, |client| {
+                    assert_eq!(client, expected);
+                    Some(origin)
+                });
+            });
+            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            let [
+                ViewportCommand::OuterPosition(pos),
+                ViewportCommand::InnerSize(inner),
+            ] = commands.as_slice()
+            else {
+                panic!("unexpected mini commands: {commands:?}");
+            };
+            let pixels = restored.unwrap_or(current) * zoom;
+            assert_eq!([pos.x, pos.y].map(|n| (n * pixels).round() as i32), origin);
+            assert_eq!(*inner, size);
+        }
     }
 
     #[test]
