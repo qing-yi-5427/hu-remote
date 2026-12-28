@@ -27,6 +27,44 @@ class ApplicationSampler(TestCase):
             self.sampler.points.append(row)
             return current
 
+    def test_optional_video_engine_sample_distinguishes_missing_from_zero(self):
+        self.assertEqual(metrics.gpu_metrics("2, 3345, 0\n", decoder=True),
+                         {"hostGpuPct": 2, "hostUsedVRAMMiB": 3345, "hostDecoderPct": 0})
+        self.assertEqual(metrics.gpu_metrics("2, 3345, 14", decoder=True)["hostDecoderPct"], 14)
+        for invalid in ("2, 3345", "2, 3345, N/A", "2, 3345, 101", "2, 3345, 1\n2, 3345, 1"):
+            self.assertEqual(metrics.gpu_metrics(invalid, decoder=True), {})
+        self.assertNotIn("hostDecoderRequested", self.sampler.report())
+
+    def test_optional_guest_clock_exports_bounds_without_absolute_times(self):
+        self.assertNotIn("guestClock", self.sampler.report())
+        self.sampler.clocks = [(100, 100.02, 714.25), (110, 110.02, 724.25)]
+        interval = self.sampler.report()["guestClock"]
+        self.assertEqual(interval["reads"], 2)
+        self.assertEqual(interval["guestMs"], 10000)
+        self.assertEqual((interval["hostMinMs"], interval["hostMaxMs"]), (9980, 10020))
+        self.assertLess(interval["ratioMin"], 1)
+        self.assertGreater(interval["ratioMax"], 1)
+        self.assertNotIn("714.25", json.dumps(interval))
+        self.assertEqual(metrics.guest_interval([]), {"reads": 0})
+        self.assertEqual(metrics.guest_interval([(1, 2, 3), (1.5, 2.5, 4)]), {"reads": 2})
+
+    def test_optional_guest_clock_rejects_bad_output_and_time_reversal(self):
+        clocks = []
+        raw = "93284 (app) " + " ".join(["0"] * 20)
+        self.shell.return_value = raw
+        self.assertIsNotNone(metrics.task_time(self.sampler.dev, self.sampler.package, "93284"))
+        self.assertNotIn("/proc/uptime", self.shell.call_args.args)
+        self.shell.return_value = "714.25 600.00"
+        self.assertTrue(metrics.sample_guest_clock(self.sampler.dev, clocks))
+        self.assertIn("/proc/uptime", self.shell.call_args.args)
+        for invalid in ("714.24 600.00", "714.25", "missing", "N/A", "inf 60.00"):
+            self.shell.return_value = invalid
+            self.assertFalse(metrics.sample_guest_clock(self.sampler.dev, clocks))
+        self.shell.side_effect = subprocess.CalledProcessError(1, "private-command")
+        self.assertFalse(metrics.sample_guest_clock(self.sampler.dev, clocks))
+        self.assertEqual(len(clocks), 1)
+        self.assertEqual(clocks[0][2], 714.25)
+
     def test_clean_cpu_sample_uses_ticks_across_one_process_only(self):
         old = self.read()
         self.read(old, stat=(34, 10, 1400))

@@ -621,6 +621,8 @@ class Tablet:
     native = False
     software_audio = False
     observe_process = False
+    observe_host_decoder = False
+    observe_guest_clock = False
     udp_readback = False
 
     def __init__(self, serial, native=False):
@@ -769,7 +771,8 @@ class Tablet:
                 from .process_metrics import ProcessSampler
             else:
                 from process_metrics import ProcessSampler
-            resources = ProcessSampler(self.adb[-1], self.package, udp_readback=self.udp_readback)
+            resources = ProcessSampler(self.adb[-1], self.package, udp_readback=self.udp_readback,
+                                       host_decoder=self.observe_host_decoder, guest_clock=self.observe_guest_clock)
         monitor = nullcontext()
         if measure_surface:
             if __package__:
@@ -838,6 +841,10 @@ def main(argv=None, *, native_reports=None):
                         help="Media-only. Sample the matching debug SurfaceFlinger layer for each stable window")
     parser.add_argument("--measure-process", action="store_true",
                         help="Also collect main-process CPU/PSS and optional host-wide CPU/GPU counters")
+    parser.add_argument("--measure-host-decoder", action="store_true",
+                        help="Include host NVIDIA video decode utilization in the existing GPU sample")
+    parser.add_argument("--measure-guest-clock", action="store_true",
+                        help="Read the emulator clock alongside each process CPU sample, recording relative intervals only")
     parser.add_argument("--sender-reports", action="store_true",
                         help="Native media-only. Require accepted audio and video sender clocks")
     parser.add_argument("--require-output-timestamps", action="store_true",
@@ -875,6 +882,10 @@ def main(argv=None, *, native_reports=None):
         parser.error("--media-cycles needs --media-only or --repeat-media")
     if (args.media_windows or args.fresh_process) and not args.media_only:
         parser.error("--media-windows and --fresh-process need --media-only")
+    if args.measure_guest_clock and not args.measure_process:
+        parser.error("--measure-guest-clock requires --measure-process")
+    if args.measure_host_decoder and not args.measure_process:
+        parser.error("--measure-host-decoder requires --measure-process")
     if args.measure_process and not args.media_only:
         parser.error("--measure-process requires --media-only")
     if (args.measure_surface or args.measure_udp) and not args.media_only:
@@ -909,6 +920,8 @@ def main(argv=None, *, native_reports=None):
     tablet = Tablet(args.disposable_emulator, args.native)
     tablet.software_audio = args.force_software_audio
     tablet.observe_process = args.measure_process
+    tablet.observe_host_decoder = args.measure_host_decoder
+    tablet.observe_guest_clock = args.measure_guest_clock
     with ExitStack() as stack:
         services = [("hp", 15910)]
         if not args.media_only:
