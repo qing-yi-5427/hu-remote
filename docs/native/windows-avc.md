@@ -1,4 +1,4 @@
-# Windows 原生 H.264 视频
+# Windows 原生 H.264 与 HEVC 视频
 
 ## 解码与呈现
 
@@ -82,6 +82,103 @@ python -B qa/native/avc/simd.py --adapter NVIDIA --apple --split --frames 120 --
 
 前期整机负载变化时另有 3 轮，同一指标 P95 分别跨 16.093–40.137 和 13.645–47.544 ms。去掉 `--split` 的相邻条带相似序列另测 3 轮，P50 分别为 14.856–15.236 和 15.007–15.500 ms。尚未看到稳定的收益，暂不改变生产构建策略。以上验证的是构建产物中有对应汇编实现，不能据此确定每个输入调用了哪些 CPU 指令，也不能代表真实桌面的软件回退已经达标。
 
+## 原生显示器切换
+
+旧版 `video-sink.js` 监听 `(color-gamut: p3)`，没有单独的用户色域开关。Windows 原生窗口默认跟随当前显示器。QA 子进程可以用 `HU_QA_FORCE_SDR=1` 固定为 SDR。旧版桥接保留调用方要求的固定 SDR 或 scRGB 协议。原生路径读取窗口所在的活动显示路径，优先查询 Advanced Color v2，旧系统可以回退到 v1。广色域 SDR 的线性白值为 1，HDR 采用目标 [SDR 白电平](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level) 的千分比。未开启、查询失败或复制模式下多个输出冲突时按 SDR 呈现。
+
+显示状态正常时至多每秒检查一次。窗口静止且显示模式不变时不增加整帧提交。发生模式切换时按 [DXGI ResizeBuffers](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-resizebuffers) 要求释放后缓冲引用，在同一条 DirectComposition 交换链上切换格式，保留原图层和解码上下文。可见且没有新图像覆盖时重绘当前画面。诊断单独记录 `colorReplays` 和最多 64 项 `displayModes`。当前测量的是 [Advanced Color](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range) 桌面上呈现的 SDR 和 Display P3 画面，未验证 PQ 或 HLG 视频源。
+
+## 可选 HEVC 4:4:4 解码器
+
+本机 AMD Radeon Graphics 查询到 H.264 和 HEVC Main 的配置分别为 11、5 个，没有 HEVC 4:4:4 配置。RTX 5090 D 分别有 3、2 个，HEVC 4:4:4 的 8、10、12 位档各有 2 个配置。此处验证的是 D3D11 配置枚举。两次查询 Microsoft HEVC MFT 均返回 0x80040154。没有安装扩展。微软的 [HEVC MFT](https://learn.microsoft.com/en-gb/windows/win32/medfound/h-265---hevc-video-decoder) 列出 NV12 和 P010 输出，均为 4:2:0，无法用于本项目的全色度保真后备。
+
+Auto 仍以 NVDEC 探测结果判断硬件能力。单独的 `avc_native::hevc_software_supported()` 检查可选解码器和 D3D11 设备可用性。仅当已协商 HEVC 且 NVDEC 被禁用或初始化失败时，尝试打开 exe 同目录的 `hu-avcodec-aac.dll` 中额外的 3 个 HEVC 接口。普通 AAC 库没有这些接口。打开失败时保留原始错误。已开始解码的流出现错误仍交给会话恢复。没有在后台修改协商的编码、尺寸或条带个数。
+
+可选库通过 `tools/build_native_audio.py --hevc` 构建，FFmpeg 与 AAC 在同一个可替换 DLL 内。C 适配器源自 `android/tools/hevc.c`。Windows 播放线程有独立的解码上下文，接受受限尺寸的 8 位 4 条带图像。解码输出在 AVFrame 复用前按原行跨度上传 3 个完整 R8 平面，使用相同的 YUV 图层池、着色器和 D3D11 呈现。两种 4:4:4 解码器使用相同的 CICP 验证和按流一致性检查。
+
+## 2026-12-29 私有桌面验证
+
+以下命令使用独立输出目录，可保留原始 AAC 库。除非已按 [音频构建说明](windows-audio.md) 缓存构建工具，首次运行会获取已锁定的构建依赖。
+
+```powershell
+python -B tools/build_native_audio.py --output target/aac-test
+python -B tools/build_native_audio.py --hevc --output target/hevc-test
+python -B qa/native/avc/hevc_route.py --release --aac target/aac-test/hu-avcodec-aac.dll --both target/hevc-test/hu-avcodec-aac.dll
+foreach ($gpu in "AMD","NVIDIA") {
+    python -B qa/native/avc/run.py --release --mode hardware --adapter $gpu --profiles
+    python -B qa/native/avc/run.py --release --mode hardware --adapter $gpu --all-pixels --frames 6 --recover 3 --display-switch
+    python -B qa/native/avc/run.py --release --mode hardware --adapter $gpu --apple --all-pixels --frames 8 --mf-fallback
+}
+python -B qa/native/avc/run.py --release --mode software --adapter NVIDIA --all-pixels --frames 6 --recover 3 --display-switch
+python -B qa/native/avc/run.py --release --mode nvdec --all-pixels --frames 6 --recover 3 --display-switch
+python -B qa/native/avc/run.py --release --mode nvdec --hevc --all-pixels --frames 6 --recover 3 --display-switch
+python -B qa/native/avc/run.py --release --mode hevc-cpu --adapter AMD --hevc --dll target/hevc-test/hu-avcodec-aac.dll --all-pixels --frames 6 --recover 3 --display-switch
+```
+
+路由测试用新进程分别检查无库、AAC 库和双解码库。允许 NVDEC 时三者均选择 NVDEC。禁用后，前两者按预期报告不支持，只有双解码库选择 `ffmpeg-hevc444-d3d11`。两种 DLL 分别通过同一组 19 个音频测试和当前目录 DLL 搜索隔离检查。
+
+`--all-pixels` 逐单元比较 FFmpeg 参考与 GPU 图层中的全部 YUV 字节。`--recover 3` 每次断开前保留一个未提交图层。重建后拒绝旧代输入和已失效的同号图层，跳过中间一次采集，从下一个随机访问点恢复。每轮检查两次画面，退出时验证合成树已解绑和图层所有权已释放。在每种路径上分别验证 6 次采集，以及每个尺寸 3 次重建。
+
+| 路径 | 画面尺寸 | 常规比对通过 | 恢复比对通过 | 最慢销毁 ms |
+| --- | --- | ---: | ---: | ---: |
+| AMD MF + H.264 | 1366×768、1920×1080、3840×2160 | 36/36 | 36/36 | 46.099 |
+| NVIDIA MF + H.264 | 同上 | 36/36 | 36/36 | 28.721 |
+| NVIDIA OpenH264 | 同上 | 36/36 | 36/36 | 22.916 |
+| NVDEC H.264 | 3840×2160 | 24/24 | 24/24 | 36.543 |
+| NVDEC HEVC | 3840×2160 | 24/24 | 24/24 | 47.428 |
+| AMD 软件 HEVC + D3D11 | 3840×2160 | 24/24 | 24/24 | 40.030 |
+| NVIDIA 软件 HEVC + D3D11 | 3840×2160 | 24/24 | 24/24 | 14.601 |
+
+`--mf-fallback` 在接纳 4 个 High 5.2 条带后故意使第 5 个硬件输入失败。AMD 与 NVIDIA 各完成 8/8 次采集，32/32 个软件解码单元的全部 YUV 一致。两组在有限输入结束时都仍有 1 个待排空单元。没有据此认定真实静止画面时效达标。未覆盖实际拔卡、系统休眠或驱动重置。
+
+`--display-switch` 在真实交换链上注入 SDR、WCG、HDR、WCG、SDR 模式变化。本机起始白值为 3.25。所有路径在切换后均保留交换链、纹理、条带 token 和有效行，重复应用相同模式不会多提交一次。对每行的 64 列进行取样，SDR、WCG 返回时逐字节一致，HDR 的 FP16 RGB 按 3.25 倍缩放，两次舍入误差上限为 `abs(expected) × 0.00098 + 1.3e-7`，alpha 恒为 1。额外通过 P3 越界色的 FP16 校验与跨条带光标亮度校验。没有更改主机显示设置、实际移动窗口到另一块屏幕或测量物理面板色准。
+
+## HEVC 合成开销
+
+单独运行 `--frames 60 --hevc`，保留相同的编码、适配器和库参数，去掉恢复、切换和全图回读开关。每路共 240 个解码输出，提交 60/60 次，结尾无待排空单元。时间从提交压缩批次到调用 Present 返回，首个带图层回读的画面不计时。
+
+| 路径 | P50 ms | P95 ms | P99 ms |
+| --- | ---: | ---: | ---: |
+| AMD 软件 HEVC + D3D11 | 14.317 | 16.268 | 16.677 |
+| NVIDIA 软件 HEVC + D3D11 | 5.148 | 5.705 | 7.079 |
+| NVDEC HEVC | 3.403 | 3.547 | 3.564 |
+
+独立的 CPU 计时使用 Android 合成输入。每组 240 个单元，3840×544，每次采集四条带，SHA-256 为 `4e43eab48245228e43e951e80cf7147deebe296b0f5bd7d348ca93d39cacd243`，CICP 为 `2,2,1,0`。该项只调用可选 DLL 的解码 API，不经过 GPU 显示检查。
+
+```powershell
+python -B qa/native/avc/hevc_cpu.py --fixture android/app/build/generated/mediaFixtures/media-hevc444-3840x2160.bin --dll target/hevc-test/hu-avcodec-aac.dll --rounds 4
+```
+
+使用 4 个切片线程，4 轮解码分别相当于 147.25–149.31 次完整采集/秒，每轮总耗时 401.85–407.48 ms，进程 CPU 时间 1218.75–1359.38 ms。各轮每次采集耗时 P50 为 6.627–6.714 ms，P95 为 7.024–7.436 ms，P99 为 11.631–12.220 ms。该素材与上表采用的合成序列不同。所有测试均在本地合成素材上完成，不计入真实 LAN、物理显示器扫描、Mac 高刷或 Android 真机验收。
+
+## 旧版 I444 未指定色彩标签
+
+2026-12-29 香港时间，原始合成码流的 CICP 为 `2,2,1,0`，表示未指定原色和传递特性、BT.709 矩阵、有限范围。最初加密回环时 GPU 已交付第一张图面，却在 `reserve_layer` 处因标签不受支持而中止。v0.3.5 的 `video-sink.js` 在 D3D11 展示失败后通过共享平面重试。它的 `hevc-planar.js` 只接受显式的 Apple Display P3 组合，其他 I444 输入通过 `native-hevc.js` 生成 VideoFrame，再由 Canvas 2D 绘制。
+
+[WebCodecs 的色彩空间选择规则](https://www.w3.org/TR/webcodecs/#pick-color-space) 对完全省略色彩空间和传入部分字段的情形有不同处理。旧版将 CICP 中的 2 转成未指定的字段，仍传入颜色对象。[Chromium VideoFrame 构造](https://raw.githubusercontent.com/chromium/chromium/main/third_party/blink/renderer/modules/webcodecs/video_frame.cc#L999)和[媒体帧的兼容 RGB 颜色选择](https://raw.githubusercontent.com/chromium/chromium/main/media/base/video_frame.cc#L1255)可帮助区分这两种行为。最终以本机旧版实际回读作为对照。
+
+```powershell
+# 依赖已安装的 WebView2 Runtime 和离线 WebView2 .NET SDK，仅用于旧版比对
+python -B qa/native/avc/legacy_i444.py
+# 可通过 --sdk 指定带有 lib/net462 和 build/native/x64 的本地 SDK 目录
+# 生成 Android 共用的原始 4:4:4 合成码流
+python -B android/tests/media-fixtures.py --hevc
+$sample = "android/app/build/generated/mediaFixtures/media-hevc444-3840x2160.bin"
+python -B qa/native/avc/hevc_color.py --release --fixture $sample
+foreach ($gpu in "AMD","NVIDIA") {
+    python -B qa/native/avc/hevc_color.py --release --fixture $sample --adapter $gpu --dll target/hevc-test/hu-avcodec-aac.dll
+}
+```
+
+旧版脚本从 `v0.3.5` 标签读取未修改的 `native-hevc.js`，在私有桌面的临时 WebView2 配置目录建立本地测试页面。测试只调用该模块的原始 `colorSpace(view)`，然后按原分支从合成条带建立 I444 帧并绘制。没有注入用户会话，也不采集桌面像素。测试用 C#、JS、SDK 和运行时均不进入原生包。
+
+- WebView2 159.0.4402.78，256×16 与 3840×544 条带，sRGB 与 Display P3 两种 Canvas，24 组标签，每个组合读取 7×256 个 RGBA 像素。两轮 JSON 的 SHA-256 都是 `e8ba16a0137f0a4f534a8e496d9afdc91858ce0d99598fef1d02664c3459fef9`。
+- 旧版 `2,2,1,R` 与 `1,13,1,R`、`1,1,1,R` 在相同范围 R 下读回完全相同。中性灰 Y=128 在有限范围下变为 130，全范围下仍为 128。Windows 的着色器对显式传递值 1 使用标准逆 BT.709，若对未指定传递也使用该公式，灰阶会变亮。因此原生 4:4:4 仅对未指定的原色和传递字段分别使用 1 和 13，所有显式参数保持不变。
+- 旧版矩阵未指定时，读回像素与 `1,13,6,0` 相同，连同显式的全范围或 P3 标签也会丢失。Windows 仅补上矩阵 6，保留显式范围、原色和传递字段，避免重现这个丢失行为。Android 独立比较其旧版 MediaCodec 所在设备的表现。此差异仅涉及未指定矩阵的输入。
+- 原始标签继续用于同一流内的一致性检查，补齐后相同也不能混用不同描述的条带。未改变 H.264 和旧版桥接的接受范围。单测遍历原生 HEVC 各字段 256 种取值及允许字段的全部组合，拒绝非法标签。没有把其他不支持的显式编码转换成默认色彩。
+- 重放上节原始 Android 合成序列的前 24 个条带。对照输入仅在第一单元的 HEVC SPS 中补入原色 1 与传递 13。NVDEC、AMD 和 NVIDIA 上的 FFmpeg 兼容路径各完成两次 6/6 采集。每次 24/24 全图 YUV 与参考一致，且在 64×2160 取样区域内，两组标签的 SDR、WCG、HDR 散列分别一致，跨三条呈现路径也一致。随后六组原有解码路径的逐字节验证、三次恢复和显示模式切换全部通过。
+- 上述比较分别验证浏览器中的缺省行为和 Windows 原生标签映射。没有比较浏览器与原生渲染器每个输出像素的绝对误差，不能据此认定两者在所有亮度、屏幕或显示模式下物理外观完全等同。
+
 ## 许可证
 
-现有 `tools/generate_license_catalog.py` 纳入 openh264-sys2 随附的上游 LICENSE。按 [OpenH264 源码许可](https://github.com/cisco/openh264/blob/master/LICENSE) 保留 BSD 两条款及通知。当前回退从源码构建，请在任何分发前另核实适用的专利许可。不能据此声称适用 [Cisco 官方二进制的许可费安排](https://www.openh264.org/faq.html)。FFmpeg、libx264、libx265 在以上测试中只用于离线生成和核对样本。
+现有 `tools/generate_license_catalog.py` 纳入 openh264-sys2 随附的上游 LICENSE。按 [OpenH264 源码许可](https://github.com/cisco/openh264/blob/master/LICENSE) 保留 BSD 两条款及通知。当前回退从源码构建，请在任何分发前另核实适用的专利许可。不能据此声称适用 [Cisco 官方二进制的许可费安排](https://www.openh264.org/faq.html)。离线参考数据使用 FFmpeg 命令行、libx264 和 libx265，这些工具不进入应用。运行时可选 `--hevc` 构建及普通 AAC 构建均以独立的 LGPL 2.1 或更高版本 DLL 提供。双解码版本在不同路径的两次构建中得到相同的 2,260,480 字节 PE，SHA-256 为 `6022a365bd65b7dbe7ad2f35e289a855a893c8295deffdd121019f4148327d79`。构建时校验视频汇编符号，并保留 AAC 使用的浮点 C 路径，详见[非静音差分](windows-audio.md)。`hu-avcodec-aac-source` 随附 FFmpeg 9.0 源归档、完整变更补丁、两个构建脚本、两个 C 适配器、两份通知及许可证。保持同目录替换 DLL 的能力，实际分发前仍需审核适用的编码专利与许可。
