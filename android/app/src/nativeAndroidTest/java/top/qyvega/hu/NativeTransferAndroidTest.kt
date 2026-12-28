@@ -35,10 +35,12 @@ class NativeTransferAndroidTest {
     private class Events : NativeEvents {
         val ready = CountDownLatch(1)
         val transfers = LinkedBlockingQueue<Pair<Int,Long>>()
+        @Volatile var progressTicket = 0L
         override fun frame() = ready.countDown()
         override fun media(generation: Long, kind: Int, first: Int, second: Int, third: Int, words: IntArray?) =
             error("unexpected media")
         override fun event(kind: Int, number: Long, text: String?, bytes: ByteArray?) {
+            if (kind == 10) progressTicket = if (bytes?.size == 8) java.nio.ByteBuffer.wrap(bytes).long else -1L
             if (kind in 11..13) transfers.add(kind to number)
         }
 
@@ -162,9 +164,20 @@ class NativeTransferAndroidTest {
             }
             assertTrue(opened.await(3,TimeUnit.SECONDS))
             SessionNative.invalidate(id,1,false)
+            // Admit another upload while the cancelled provider is still
+            // blocked. Its untagged terminal must not close this new batch.
+            val replacement = SessionNative.invalidate(id,1,false)
+            val fresh = ByteArray(257) { (it xor 0x33).toByte() }
+            ByteArrayInputStream(fresh).use {
+                assertTrue(SessionNative.source(id,1,false,replacement,"native.dat",
+                    "/Users/fixture/Downloads",fresh.size.toLong(),it,null))
+            }
             assertFalse(pending.get(2,TimeUnit.SECONDS))
+            assertEquals(replacement,events.take(11,3))
+            assertEquals(replacement,events.progressTicket)
             gate.countDown()
-            assertFalse(events.transfers.any { it.first == 11 })
+            receive(fresh)
+            assertTrue(events.transfers.isEmpty())
             route.close()
             worker.get(5,TimeUnit.SECONDS)
         } finally {
