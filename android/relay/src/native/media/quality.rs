@@ -275,7 +275,7 @@ mod tests {
                 decoded: i * 60,
                 ..Default::default()
             };
-            let pressure = i < 5 || i >= 35;
+            let pressure = !(5..35).contains(&i);
             auto.record(&network, counts, if pressure { 5 } else { 0 }, 1, now);
             let current = if auto.level == 0 {
                 (2880, 1800)
