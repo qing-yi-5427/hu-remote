@@ -19,7 +19,8 @@ use super::{AUDIO_SAMPLES, device::Wake};
 
 const PERIOD: u32 = AUDIO_SAMPLES as u32;
 const MIN_SPARE: u32 = 48;
-const MAX_WAIT: Duration = Duration::from_micros(16_500);
+const DEFAULT_WAIT: Duration = Duration::from_micros(16_500);
+const STABLE_WAIT: Duration = Duration::from_micros(17_500);
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WaitStats {
@@ -78,7 +79,9 @@ impl Deferral {
     }
 
     pub fn timer(&self) -> Option<HANDLE> {
-        self.state.began.map(|_| HANDLE(self.timer.as_raw_handle()))
+        self.state
+            .pending
+            .map(|_| HANDLE(self.timer.as_raw_handle()))
     }
 
     pub fn hold(&mut self, read: Read, stats: &mut WaitStats) -> bool {
@@ -96,15 +99,15 @@ impl Deferral {
 #[derive(Default)]
 struct State {
     events: [Option<Instant>; 5],
-    began: Option<Instant>,
+    pending: Option<(Instant, Duration)>,
 }
 
 impl State {
     /// Project four observed mixer pulls onto the latest event. Use the
     /// earliest phase, never reset the timer when a late callback catches up.
     /// Five events must fit within a two-millisecond window in total.
-    fn phase(&mut self, now: Instant, available: u32) -> Option<Instant> {
-        if available != PERIOD && !(self.began.is_some() && available == PERIOD * 2) {
+    fn phase(&mut self, now: Instant, available: u32) -> Option<(Instant, Duration)> {
+        if available != PERIOD && !(self.pending.is_some() && available == PERIOD * 2) {
             self.events = [None; 5];
             return None;
         }
@@ -117,7 +120,8 @@ impl State {
             earliest = earliest.min(projected);
             latest = latest.max(projected);
         }
-        (latest - earliest <= Duration::from_millis(2)).then_some(earliest)
+        let spread = latest - earliest;
+        (spread <= Duration::from_millis(2)).then_some((earliest, spread))
     }
 
     fn hold(
@@ -135,19 +139,19 @@ impl State {
         } = read;
         let event = matches!(wake, Wake::Render);
         let phase = event.then(|| self.phase(now, available)).flatten();
-        if let Some(start) = self.began {
+        if let Some((start, budget)) = self.pending {
             let waited = now.saturating_duration_since(start);
             // The first skipped write leaves at least one full mixer pull.
             // For the second event require the exact expected pull, fresh
             // timing and positive padding. Never skip a third event.
             if short
                 && padding >= MIN_SPARE
-                && waited < MAX_WAIT
+                && waited < budget
                 && (matches!(wake, Wake::Control) || (phase.is_some() && available == PERIOD * 2))
             {
                 return true;
             }
-            self.began = None;
+            self.pending = None;
             stats.max_wait_us = stats.max_wait_us.max(waited.as_micros() as u64);
             stats.empty += u64::from(padding == 0);
             stats.over_budget += u64::from(waited >= Duration::from_millis(19));
@@ -160,10 +164,24 @@ impl State {
         }
         if short
             && padding >= PERIOD + MIN_SPARE
-            && let Some(origin) = phase
-            && arm(origin + MAX_WAIT)
+            && let Some((origin, spread)) = phase
         {
-            self.began = Some(origin);
+            // Use one more millisecond only on a steady endpoint with
+            // two ms of padding beyond a full pull. Keep 2.5 ms before
+            // the third event and never renew the deadline on a wake.
+            let budget = if spread <= Duration::from_micros(500)
+                && padding >= PERIOD + 2 * MIN_SPARE
+                && stats.empty == 0
+                && stats.over_budget == 0
+            {
+                STABLE_WAIT
+            } else {
+                DEFAULT_WAIT
+            };
+            if !arm(origin + budget) {
+                return false;
+            }
+            self.pending = Some((origin, budget));
             stats.attempts += 1;
             return true;
         }
@@ -178,7 +196,7 @@ mod tests {
     fn regular_state(now: Instant) -> State {
         State {
             events: std::array::from_fn(|i| Some(now - Duration::from_millis((i + 1) as u64 * 10))),
-            began: None,
+            pending: None,
         }
     }
 
@@ -200,13 +218,13 @@ mod tests {
         let mut stats = WaitStats::default();
         assert!(
             state.hold(read(t, 1, Wake::Render), &mut stats, |limit| limit
-                == t + MAX_WAIT)
+                == t + DEFAULT_WAIT)
         );
         let mut state = regular_state(t);
         assert!(state.hold(
             read(t + Duration::from_micros(1_387), 1, Wake::Render),
             &mut stats,
-            |limit| limit == t + MAX_WAIT
+            |limit| limit == t + DEFAULT_WAIT
         ));
         let mut state = regular_state(t);
         assert!(!state.hold(
@@ -223,7 +241,7 @@ mod tests {
         let mut stats = WaitStats::default();
         assert!(
             state.hold(read(t, 1, Wake::Render), &mut stats, |limit| limit
-                == t + MAX_WAIT)
+                == t + STABLE_WAIT)
         );
         let tick = t + Duration::from_millis(10);
         assert!(state.hold(read(tick, 2, Wake::Render), &mut stats, |_| panic!()));
@@ -232,7 +250,30 @@ mod tests {
         assert!(!state.hold(arrived, &mut stats, |_| panic!()));
         assert_eq!((stats.attempts, stats.rescued, stats.expired), (1, 1, 0));
         assert_eq!(stats.max_wait_us, 14_000);
-        assert!(state.began.is_none());
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn tight_cadence_can_cover_a_late_burst_without_renewing_the_timer() {
+        let t = Instant::now();
+        let mut stats = WaitStats::default();
+        let mut state = regular_state(t);
+        assert!(state.hold(read(t, 1, Wake::Render), &mut stats, |_| true));
+        let late = read(t + Duration::from_millis(17), 2, Wake::Control);
+        assert!(state.hold(late, &mut stats, |_| panic!()));
+        let mut burst = read(t + Duration::from_micros(17_100), 2, Wake::Control);
+        burst.short = false;
+        assert!(!state.hold(burst, &mut stats, |_| panic!()));
+        assert_eq!((stats.rescued, stats.expired), (1, 0));
+
+        let mut small = read(t, 1, Wake::Render);
+        small.padding = PERIOD + MIN_SPARE;
+        assert!(regular_state(t).hold(small, &mut stats, |end| end == t + DEFAULT_WAIT));
+        stats.over_budget = 1;
+        assert!(
+            regular_state(t).hold(read(t, 1, Wake::Render), &mut stats, |end| end
+                == t + DEFAULT_WAIT)
+        );
     }
 
     #[test]
@@ -244,14 +285,14 @@ mod tests {
         let mut state = regular_state(t);
         assert!(state.hold(read(t, 1, Wake::Render), &mut stats, |_| true));
         assert!(!state.hold(
-            read(t + MAX_WAIT, 2, Wake::Deadline),
+            read(t + STABLE_WAIT, 2, Wake::Deadline),
             &mut stats,
             |_| panic!()
         ));
         assert_eq!((stats.attempts, stats.rescued, stats.expired), (1, 0, 1));
         let mut state = regular_state(t);
         assert!(!state.hold(
-            read(t + MAX_WAIT, 1, Wake::Render),
+            read(t + STABLE_WAIT, 1, Wake::Render),
             &mut stats,
             |_| panic!()
         ));

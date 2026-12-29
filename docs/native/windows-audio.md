@@ -59,7 +59,7 @@ python -B -m unittest discover -s qa/native/audio -v
 
 当前原生开发版在满足条件的 Windows 端点上默认使用持续播放时的有界补写和 MMCSS Audio。QA 构建可分别用 `HU_QA_AUDIO_DEFER=0`、`HU_QA_AUDIO_MMCSS=0` 回到立即填满和普通线程类别，设为 `1` 则运行相应实测。正常构建忽略这些环境变量。预准备只在 QA 显式开启。
 
-- `HU_QA_AUDIO_DEFER` 只在 [设备周期](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getdeviceperiod) 为 10 ms、余量超过一个完整周期且实际多次观察到相同周期时生效。若正在播放的 PCM 暂时不够填满空闲区域，则等数据到达时立即补写，或由本地高精度定时器在最早观测相位后的 16.5 ms 唤醒。下一次混音已取走一周期时仍须有正余量。超时、余量异常、计时器不可用或节奏不稳定时走原有读取与欠载处理。记录实际等待上界、超时、余量见底和距预期第二次混音不足 1 ms 的事件。定时目标不保证等同操作系统实际唤醒时间。
+- `HU_QA_AUDIO_DEFER` 只在 [设备周期](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getdeviceperiod) 为 10 ms、余量超过一个完整周期且实际多次观察到相同周期时生效。若正在播放的 PCM 暂时不够填满空闲区域，则等数据到达时立即补写，或由本地高精度定时器在最早观测相位后的 16.5 ms 唤醒。如果最近五次取样相位跨度不超过 0.5 ms，设备还有至少 12 ms 余量且本次未出现空队列或等待达到 19 ms，截止时间为 17.5 ms。后续唤醒不能续期。下一次混音已取走一周期时仍须有正余量。超时、余量异常、计时器不可用或节奏不稳定时走原有读取与欠载处理。记录实际等待上界、超时、余量见底和距预期第二次混音不足 1 ms 的事件。定时目标不保证等同操作系统实际唤醒时间。
 - `HU_QA_AUDIO_MMCSS` 只在活跃音频工作线程使用 Windows [Audio 调度类别](https://learn.microsoft.com/en-us/windows/win32/api/avrt/nf-avrt-avsetmmthreadcharacteristicsw)，停用端点后由[同一线程注销](https://learn.microsoft.com/en-us/windows/win32/api/avrt/nf-avrt-avrevertmmthreadcharacteristics)。注册失败保持原调度。
 - `HU_QA_AUDIO_PREPARE` 在连接准备时保留本地 DLL 和未初始化的 COM 对象。未取得授权前不构造解码器、不初始化或启动音频流。第一次获准输入仍按当时的默认设备重新选择。记录准备、解码器初始化、设备激活、共享流初始化及启动各阶段耗时。
 
@@ -386,6 +386,10 @@ python -B qa/native/audio/continuity.py "$newDir/continuity-0.json" --terminal
 ### 第 84 轮原速播放
 
 [45 分钟自然缺失](hp-media.md#局域网自然缺失)的 269,701 包全部解码，另有 1 包丢失并填补。约 10.4 秒两次到达相隔 82.83 ms，补写超时 353 µs 后才收到下一批。14 次等待救回 13 次，欠载 1 次，起播后无 PCM 的提交共 1,920 对。另一次音频缺包在约 2,039 秒。141,936 / 141,997 个视频观测具备直接时钟映射，绝对偏差 P50/P95/P99 为 118.0/151.0/157.1 ms。未开启调速，未通过连续性验收。
+
+#### 接近补写期限的实测
+
+第 80 和 84 轮同一代中的两个失败窗口，下一批输入到达音频线程时距最早相位分别为 16.880 和 16.964 ms。用本机 10 ms WASAPI 共享端点验证。临时夹具在连续 14 包静音 AAC-ELD 耗尽并观测到首次等待后，按目标时刻补 8 包。原逻辑和候选各一次 15 ms、两次 16.88、16.96、17 ms、一次 21 ms。两边在 15 ms 都救回，21 ms 都欠载。中间六次原逻辑救回 1 次，候选救回 6 次，候选最长实际等待 17.609 ms。两组均未耗尽端点余量或触及 19 ms。另用下方静音测试覆盖缺失、重置与释放。没有提高常态起播缓冲，不能推断跨代停顿已解决。
 
 ## 非静音离线差分
 
