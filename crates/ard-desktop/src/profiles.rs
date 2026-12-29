@@ -159,6 +159,7 @@ pub struct Profile {
     #[serde(skip_serializing_if = "FixedWindowSize::is_default")]
     pub fixed_window: FixedWindowSize,
     pub video_codec: VideoCodec,
+    pub allow_standard_fallback: bool,
     pub keep_awake: bool,
     pub remember: bool,
     pub credential_revision: u64,
@@ -204,6 +205,7 @@ impl Default for Profile {
             virtual_resolution: VirtualResolution::Auto,
             fixed_window: FixedWindowSize::default(),
             video_codec: VideoCodec::Auto,
+            allow_standard_fallback: true,
             keep_awake: false,
             remember: false,
             credential_revision: 0,
@@ -289,6 +291,7 @@ launcher_preferences!(
     virtual_resolution,
     fixed_window,
     video_codec,
+    allow_standard_fallback,
     keep_awake,
     clipboard,
     clipboard_to_mac,
@@ -782,18 +785,17 @@ mod resolution_tests {
     fn video_codec_round_trips_and_old_profiles_keep_auto() {
         let old: Profile = serde_json::from_str("{}").unwrap();
         assert_eq!(old.video_codec, VideoCodec::Auto);
+        assert!(old.allow_standard_fallback);
         for codec in [VideoCodec::Auto, VideoCodec::H264, VideoCodec::Hevc] {
             let profile = Profile {
                 video_codec: codec,
+                allow_standard_fallback: false,
                 ..Default::default()
             };
             let stored = serde_json::to_string(&profile).unwrap();
-            assert_eq!(
-                serde_json::from_str::<Profile>(&stored)
-                    .unwrap()
-                    .video_codec,
-                codec
-            );
+            let loaded = serde_json::from_str::<Profile>(&stored).unwrap();
+            assert_eq!(loaded.video_codec, codec);
+            assert!(!loaded.allow_standard_fallback);
         }
     }
 }

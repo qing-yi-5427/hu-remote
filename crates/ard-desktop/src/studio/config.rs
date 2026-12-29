@@ -128,6 +128,7 @@ impl Config {
             clipboard_to_mac: get("--clipboard-to-mac") != Some("0"),
             clipboard_to_windows: get("--clipboard-to-windows") != Some("0"),
             reconnect: get("--reconnect") != Some("0"),
+            allow_standard_fallback: get("--standard-fallback") != Some("0"),
             reverse_scroll: on("--reverse-scroll"),
             read_only: on("--view-only"),
             reduced_color: on("--reduced-color"),

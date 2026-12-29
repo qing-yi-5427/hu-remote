@@ -393,7 +393,10 @@ impl Panel {
             v.diagnostics(ui);
         }
         if app.standard_retry {
-            theme::hint(ui, t("高性能连接已中断。已切换到标准虚拟屏幕。"));
+            theme::hint(
+                ui,
+                t("高性能模式不可用。标准虚拟屏没有远程声音。下次手动连接会重试高性能模式。"),
+            );
         }
         let keep_awake = match app.keep_status {
             Some(super::AwakeStatus::Active) => "防休眠已启用",

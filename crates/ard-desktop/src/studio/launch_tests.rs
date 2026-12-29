@@ -46,6 +46,7 @@ fn direct_profiles_cross_both_sides_of_the_launch_contract() {
         keep_awake: true,
         reverse_scroll: true,
         reconnect: false,
+        allow_standard_fallback: false,
         reduced_color: true,
         ..Profile::default()
     };
@@ -77,6 +78,7 @@ fn direct_profiles_cross_both_sides_of_the_launch_contract() {
                     assert_eq!(actual.fixed_window, dimensions);
                 }
                 assert_eq!(actual.video_codec, codec);
+                assert_eq!(actual.allow_standard_fallback, cfg!(feature = "legacy"));
                 assert_eq!(actual.key_layout, layout);
                 assert_eq!(actual.read_only, app.profile.read_only);
                 assert_eq!(actual.clipboard, !actual.read_only);
@@ -110,6 +112,7 @@ fn old_saved_profile_shared_and_tunneled_choices_do_not_cross_over() {
     app.password.push_str(SECRET);
     let direct = open(&app, true);
     assert!(direct.hp() && !direct.direct_gpu);
+    assert!(direct.profile.allow_standard_fallback);
     assert_eq!(direct.profile.video_codec, VideoCodec::Hevc);
     assert_eq!(
         direct.profile.virtual_resolution,

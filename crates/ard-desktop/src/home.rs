@@ -1008,6 +1008,9 @@ impl App {
                         ui.selectable_value(&mut self.profile.video_codec, codec, label(codec));
                     }
                 });
+            if !cfg!(feature = "legacy") {
+                standard_fallback(ui, &mut self.profile);
+            }
             ui.checkbox(&mut self.profile.keep_awake, t("会话期间保持 Mac 唤醒"))
                 .on_hover_text(t("需要在 Mac 上启用远程登录（SSH），并允许此 Mac 账户登录。会话期间防止 Mac 因空闲熄屏或休眠，实体显示器也可能保持亮起。"));
         }
@@ -1309,6 +1312,25 @@ fn mode_tile(
     painter.galley(origin, title, colors.text);
     painter.galley(origin + vec2(0.0, body_offset), body, colors.muted);
     response
+}
+
+pub(crate) fn standard_fallback(ui: &mut Ui, profile: &mut Profile) {
+    if profile.video_codec == VideoCodec::Hevc {
+        theme::hint(ui, t("已指定 HEVC 4:4:4，不会自动改用其他格式或标准模式。"));
+        return;
+    }
+    ui.checkbox(
+        &mut profile.allow_standard_fallback,
+        t("高性能模式不可用时允许切换到标准虚拟屏"),
+    );
+    theme::hint(
+        ui,
+        t(if profile.allow_standard_fallback {
+            "标准模式没有远程声音。下次手动连接会重新尝试高性能模式。"
+        } else {
+            "高性能模式不可用时会提示原因。网络中断仍按自动重连设置处理。"
+        }),
+    );
 }
 
 fn device_row(

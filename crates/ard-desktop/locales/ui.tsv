@@ -535,7 +535,7 @@ Mac 未批准这次屏幕共享请求。	The Mac did not approve the screen shar
 HEVC 4:4:4 连接失败（{}）。	HEVC 4:4:4 connection failed ({}).
 Mac 停止发送画面	the Mac stopped sending video
 Mac 发送了不受支持的视频格式	the Mac sent an unsupported video format
-Mac 未启动高性能模式。已切换到标准虚拟屏幕。	The Mac did not start High Performance. Switched to a standard virtual screen.
+已切换到标准虚拟屏幕。该模式没有远程声音。	Switched to a standard virtual screen. Remote audio is unavailable in this mode.
 Mac 未提供可用的虚拟屏幕	the Mac did not provide a usable virtual screen
 Mac 未提供可用的虚拟屏幕。请点“连接”重试。	The Mac did not provide a usable virtual screen. Select Connect to try again.
 Mac 未提供高性能模式	the Mac did not offer High Performance
@@ -550,8 +550,8 @@ Mac 没有响应高性能请求	the Mac did not respond to the High Performance 
 视频无法解码	the video could not be decoded
 高性能连接失败（{}）。	High Performance connection failed ({}).
 高性能连接已中断	the High Performance connection was lost
-高性能连接已中断。将重新申请标准虚拟屏幕。	High Performance was interrupted. Reconnecting to request a standard virtual screen.
-高性能连接已中断。已切换到标准虚拟屏幕。	High Performance was interrupted. Switched to a standard virtual screen.
+高性能连接失败（{}）。将申请标准虚拟屏幕。	High Performance failed ({}). Requesting a standard virtual screen.
+高性能模式不可用。标准虚拟屏没有远程声音。下次手动连接会重试高性能模式。	High Performance is unavailable. Standard virtual screens have no remote audio. Reconnect manually to try High Performance again.
 未能恢复与 Mac 的连接。请点“连接”重试。	Could not reconnect to the Mac. Select Connect to try again.
 导出会话诊断	Export session diagnostics
 导出 JSON	Export JSON
@@ -613,3 +613,10 @@ IP、主机名或 vnc:// 地址	IP address, hostname, or vnc:// address
 查找局域网中的 Mac	Find a Mac on this network
 选择连接配置	Choose a connection
 这台 Mac 有多个已保存的连接。{}	Multiple connections saved for this Mac · {}
+高性能连接失败（{}）。已按设置停用标准模式切换。	High performance failed ({}). Automatic switching to standard mode is off.
+已指定 HEVC 4:4:4，不会自动改用其他格式或标准模式。	HEVC 4:4:4 is required. This connection won’t switch formats or use standard mode.
+高性能模式不可用时允许切换到标准虚拟屏	Allow a standard virtual display if high performance is unavailable
+标准模式没有远程声音。下次手动连接会重新尝试高性能模式。	Standard mode has no remote audio. The next manual connection will try high performance again.
+高性能模式不可用时会提示原因。网络中断仍按自动重连设置处理。	You’ll see why high performance failed. Your reconnect setting still applies to network interruptions.
+本机支持 HEVC 4:4:4 硬件解码，将优先尝试 HEVC。	HEVC 4:4:4 hardware decoding is available. HEVC will be tried first.
+未确认本机支持 HEVC 4:4:4 硬件解码，将使用 H.264。	HEVC 4:4:4 hardware decoding could not be confirmed. This connection will use H.264.

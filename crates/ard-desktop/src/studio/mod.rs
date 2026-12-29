@@ -244,7 +244,7 @@ impl Studio {
             if self.surface.is_none() {
                 self.surface = Some(VideoSurface::new(self.hwnd)?);
             }
-            let (pending, video) = media::Pending::prepare(
+            let (pending, mut video) = media::Pending::prepare(
                 plan,
                 read_only,
                 self.local_cursor,
@@ -261,6 +261,7 @@ impl Studio {
                     request: req.ok_or(t("虚拟屏幕尺寸无效。"))?,
                 },
             )?;
+            video.allow_standard_fallback = self.config.profile.allow_standard_fallback;
             self.pending = Some(pending);
             Some(video)
         } else {
@@ -490,7 +491,7 @@ impl Studio {
                     if self.standard_retry {
                         viewer.notice_for(
                             ctx,
-                            t("高性能连接已中断。已切换到标准虚拟屏幕。"),
+                            t("已切换到标准虚拟屏幕。该模式没有远程声音。"),
                             Duration::from_secs(8),
                         );
                     }

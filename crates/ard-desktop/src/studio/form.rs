@@ -276,8 +276,19 @@ fn video_choice(ui: &mut Ui, cfg: &mut Config, codecs: &mut Capabilities) -> boo
         &[(Auto, "自动选择"), (H264, "H.264"), (Hevc, "HEVC")],
     );
     let decision = codecs.decision(ui.ctx(), cfg);
+    crate::home::standard_fallback(ui, &mut cfg.profile);
     match decision {
         Decision::Ready(plan) => {
+            if cfg.profile.video_codec == Auto {
+                theme::hint(
+                    ui,
+                    t(if plan.auto_fallback {
+                        "本机支持 HEVC 4:4:4 硬件解码，将优先尝试 HEVC。"
+                    } else {
+                        "未确认本机支持 HEVC 4:4:4 硬件解码，将使用 H.264。"
+                    }),
+                );
+            }
             if cfg.profile.video_codec == Hevc && !plan.nvdec {
                 theme::hint(ui, t("将使用 HEVC 4:4:4 软件解码，CPU 占用可能较高。"));
             }

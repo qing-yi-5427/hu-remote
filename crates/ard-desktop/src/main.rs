@@ -585,6 +585,13 @@ impl App {
         {
             command.arg("--codec").arg(codec);
         }
+        if !cfg!(feature = "legacy")
+            && high_performance
+            && direct
+            && !self.profile.allow_standard_fallback
+        {
+            command.args(["--standard-fallback", "0"]);
+        }
         if high_performance && direct && self.profile.keep_awake {
             let username = self.profile.username.trim();
             if username.is_empty() {

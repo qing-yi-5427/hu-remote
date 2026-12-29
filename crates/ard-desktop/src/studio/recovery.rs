@@ -16,11 +16,13 @@ enum Next {
     Standard,
     TimedOut,
     RequireHevc,
+    RequireHp,
     Unconfirmed,
 }
 
 struct Lost {
     codec: VideoCodec,
+    allow_standard_fallback: bool,
     outcome: Option<VideoOutcome>,
     login_granted: bool,
     presented: bool,
@@ -38,7 +40,13 @@ impl Lost {
             };
         }
         if self.codec == VideoCodec::Hevc {
-            return Next::RequireHevc;
+            // A transport interruption after confirmed playback says nothing
+            // about HEVC support. Redial only with the same explicit codec.
+            return if self.presented && self.streaming.is_some() && self.outcome.is_none() {
+                Next::Same
+            } else {
+                Next::RequireHevc
+            };
         }
         if self.outcome == Some(VideoOutcome::Failed(Failure::NoVirtualDisplay)) {
             return Next::Unconfirmed;
@@ -50,6 +58,13 @@ impl Lost {
                 Next::Same
             } else {
                 Next::Unconfirmed
+            };
+        }
+        if !self.allow_standard_fallback {
+            return if self.outcome.is_none() {
+                Next::Same
+            } else {
+                Next::RequireHp
             };
         }
         if self.outcome.is_some() || self.streaming.is_none_or(|age| age < STABLE) {
@@ -92,6 +107,7 @@ impl Studio {
         };
         let loss = Lost {
             codec: self.config.profile.video_codec,
+            allow_standard_fallback: self.config.profile.allow_standard_fallback,
             outcome: v.control.video_outcome(),
             login_granted: v.control.virtual_login_granted(),
             presented: v.control.had_virtual_display(),
@@ -105,6 +121,10 @@ impl Studio {
         let timeout = loss.outcome == Some(VideoOutcome::StartupTimeout);
         let message = match action {
             Next::RequireHevc => tf("HEVC 4:4:4 连接失败（{}）。", &[&explanation(loss.outcome)]),
+            Next::RequireHp => tf(
+                "高性能连接失败（{}）。已按设置停用标准模式切换。",
+                &[&explanation(loss.outcome)],
+            ),
             Next::Unconfirmed => t("Mac 未提供可用的虚拟屏幕。请点“连接”重试。").into(),
             Next::TimedOut | Next::Same if timeout => {
                 t("等待 Mac 启动高性能会话超时。请点“连接”重试。").into()
@@ -125,7 +145,10 @@ impl Studio {
                 // Scope the change to this reconnect chain only. The user's
                 // next manual login still uses the originally chosen codec.
                 self.standard_retry = true;
-                self.message = t("高性能连接已中断。将重新申请标准虚拟屏幕。").into();
+                self.message = tf(
+                    "高性能连接失败（{}）。将申请标准虚拟屏幕。",
+                    &[&explanation(loss.outcome)],
+                );
             } else if timeout {
                 self.message = t("等待高性能会话超时。将按原设置重试一次。").into();
             }
@@ -156,7 +179,7 @@ impl Studio {
         self.config.signal("HP_STANDARD");
         viewer.notice_for(
             ctx,
-            t("Mac 未启动高性能模式。已切换到标准虚拟屏幕。"),
+            t("已切换到标准虚拟屏幕。该模式没有远程声音。"),
             Duration::from_secs(8),
         );
         ctx.request_repaint_after(Duration::from_millis(16));
@@ -170,6 +193,7 @@ mod tests {
     fn granted(codec: VideoCodec) -> Lost {
         Lost {
             codec,
+            allow_standard_fallback: true,
             outcome: None,
             login_granted: true,
             presented: true,
@@ -221,8 +245,31 @@ mod tests {
             loss.outcome = outcome;
             for age in [None, Some(Duration::ZERO), Some(STABLE)] {
                 loss.streaming = age;
+                let expected = if outcome.is_none() && age.is_some() {
+                    Next::Same
+                } else {
+                    Next::RequireHevc
+                };
+                assert_eq!(loss.next(), expected);
+                loss.presented = false;
                 assert_eq!(loss.next(), Next::RequireHevc);
+                loss.presented = true;
             }
+        }
+    }
+
+    #[test]
+    fn high_performance_only_redials_transport_but_stops_on_media_failure() {
+        for codec in [VideoCodec::Auto, VideoCodec::H264] {
+            let mut loss = granted(codec);
+            loss.allow_standard_fallback = false;
+            assert_eq!(loss.next(), Next::Same);
+            loss.outcome = Some(VideoOutcome::Failed(Failure::Decoder));
+            assert_eq!(loss.next(), Next::RequireHp);
+            loss.outcome = Some(VideoOutcome::StartupTimeout);
+            assert_eq!(loss.next(), Next::Same);
+            loss.retries = 1;
+            assert_eq!(loss.next(), Next::TimedOut);
         }
     }
 
