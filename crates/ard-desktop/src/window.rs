@@ -40,7 +40,9 @@ fn fullscreen_style(old: u32, new: u32) -> u32 {
 pub fn guard_fullscreen(hwnd: isize) {
     if hwnd != 0 {
         // SAFETY: installed from the root HWND's UI thread, with no borrowed data.
-        unsafe { SetWindowSubclass(hwnd as HWND, Some(fullscreen_proc), 2, 0) };
+        if unsafe { SetWindowSubclass(hwnd as HWND, Some(fullscreen_proc), 2, 0) } == 0 {
+            eprintln!("Could not install the native fullscreen guard");
+        }
     }
 }
 
@@ -642,6 +644,11 @@ impl Placement {
             let geometry = saved
                 .restore_exact(hwnd)
                 .unwrap_or_else(|| saved.restore(hwnd, minimum));
+            if snapshot.maximized {
+                // A stale restore monitor requires a windowed move and
+                // re-maximize on this later frame. Hide the intermediate step.
+                self.skip_maximize_animation(ctx, hwnd);
+            }
             self.apply_geometry(ctx, hwnd, geometry, min);
             return;
         }
@@ -743,6 +750,109 @@ pub fn fullscreen_pressed(ctx: &egui::Context) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_preserves_only_the_root_border_bit() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
+        };
+        let bare = WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+        let ordinary = bare | WS_OVERLAPPEDWINDOW;
+        let full = bare | WS_BORDER;
+        assert_eq!(fullscreen_style(ordinary, bare), full);
+        assert_eq!(fullscreen_style(full, bare), full);
+        assert_eq!(
+            fullscreen_style(full, bare | WS_MINIMIZE),
+            full | WS_MINIMIZE
+        );
+        assert_eq!(fullscreen_style(full, ordinary), ordinary);
+        assert_eq!(fullscreen_style(bare, bare), bare);
+        for flag in [WS_CHILD, WS_POPUP, WS_OVERLAPPEDWINDOW] {
+            assert_eq!(fullscreen_style(ordinary, bare | flag), bare | flag);
+        }
+    }
+
+    #[test]
+    fn fullscreen_subclass_handles_real_style_messages_and_only_the_exact_os_border() {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GWL_EXSTYLE, SendMessageW, SetWindowLongW,
+            WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW,
+        };
+
+        // A hidden, thread-owned HWND exercises comctl32 subclass dispatch.
+        // It has no presentation surface and is never shown.
+        struct Hidden(HWND);
+        impl Drop for Hidden {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        unsafe {
+            let window = Hidden(CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                null_mut(),
+                WS_OVERLAPPEDWINDOW,
+                40,
+                40,
+                250,
+                160,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            ));
+            let h = window.0;
+            assert!(!h.is_null());
+            guard_fullscreen(h as isize);
+            let old = GetWindowLongW(h, GWL_STYLE);
+            let bare = WS_CLIPSIBLINGS;
+            SetWindowLongW(h, GWL_STYLE, bare as i32);
+            assert_eq!(GetWindowLongW(h, GWL_STYLE) as u32, bare | WS_BORDER);
+            SetWindowLongW(h, GWL_EXSTYLE, WS_EX_TOOLWINDOW as i32);
+            assert_eq!(GetWindowLongW(h, GWL_EXSTYLE) as u32, WS_EX_TOOLWINDOW);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
+            assert_ne!(GetMonitorInfoW(monitor, &mut info), 0);
+            let mut frame = info.rcMonitor;
+            assert_ne!(
+                AdjustWindowRectExForDpi(&mut frame, WS_BORDER, 0, 0, GetDpiForWindow(h)),
+                0
+            );
+            let [x, y, cx, cy] = rect_xywh(frame);
+            let requested = WINDOWPOS {
+                hwnd: h,
+                x,
+                y,
+                cx,
+                cy,
+                ..Default::default()
+            };
+            let apply = |mut pos: WINDOWPOS| {
+                SendMessageW(h, WM_WINDOWPOSCHANGING, 0, (&raw mut pos) as LPARAM);
+                [pos.x, pos.y, pos.cx, pos.cy]
+            };
+            assert_ne!(rect_xywh(frame), rect_xywh(info.rcMonitor));
+            assert_eq!(apply(requested), rect_xywh(info.rcMonitor));
+            for flags in [SWP_NOSIZE, SWP_NOMOVE] {
+                assert_eq!(apply(WINDOWPOS { flags, ..requested }), rect_xywh(frame));
+            }
+            assert_eq!(
+                apply(WINDOWPOS {
+                    x: x + 1,
+                    ..requested
+                }),
+                [x + 1, y, cx, cy]
+            );
+            SetWindowLongW(h, GWL_STYLE, old);
+            assert_eq!(GetWindowLongW(h, GWL_STYLE), old);
+            assert_eq!(apply(requested), rect_xywh(frame));
+        }
+    }
 
     #[test]
     fn window_position_requires_a_matching_read_after_the_last_attempt() {

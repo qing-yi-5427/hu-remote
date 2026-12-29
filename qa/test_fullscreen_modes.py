@@ -1,11 +1,13 @@
 import copy
 import ctypes as c
 import inspect
+import io
 import json
 import unittest
 from unittest.mock import mock_open, patch
 
 from fullscreen_modes import _mode_index, capture, display_verdict, mac_reader, main, verdict
+from fullscreen_report import record
 
 
 def trace(dpi=144, primary=False, maximized=False):
@@ -50,6 +52,49 @@ def secondary_trace():
 
 
 class FullscreenModes(unittest.TestCase):
+    def test_native_guard_uses_each_fullscreen_run_without_reclassifying_old_logs(self):
+        rows = secondary_trace()
+        self.assertFalse(verdict(rows, cycles=2))
+        self.assertTrue(verdict(rows, cycles=2, native_border=True))
+        for i in (1, 4):
+            rows[i].update(windowStyle=0x16800000, clientOrigin=[-1920, 0])
+        self.assertFalse(verdict(rows, cycles=2, native_border=True))
+        for wrong in (0x16000000, 0x16cf0000, 0x96800000, None):
+            rows[4]["windowStyle"] = wrong
+            self.assertTrue(verdict(rows, cycles=2, native_border=True))
+        rows[4].update(windowStyle=0x16800000, clientOrigin=[-1919, 0])
+        self.assertTrue(verdict(rows, cycles=2, native_border=True))
+
+    def test_compact_report_includes_transient_modes_and_never_reports_a_window(self):
+        rows = secondary_trace()
+        primary = rows[3]["displays"]["4K"]
+        primary["pixels"] = [1920, 1080]
+        primary["signals"][0]["sourcePixels"] = [1920, 1080]
+        primary["signals"][0]["hz"] = [99900, 1000]
+        rows[0]["window"]["private"] = "do not write this"
+        file = io.StringIO()
+        changes = record(file, iter(rows))
+        self.assertTrue(changes)
+        result = file.getvalue()
+        self.assertEqual(result.count("次采样  +"), 3)  # baseline, change, recovery
+        self.assertIn("主屏 4K  桌面 1920×1080", result)
+        self.assertIn("活动信号 3840×2160 99.900 Hz", result)
+        self.assertIn("CCD source pixels", result)
+        self.assertNotIn("do not write this", result)
+
+    def test_compact_report_explains_unavailable_and_failed_read(self):
+        rows = secondary_trace()
+        rows[1]["displays"]["4K"]["signals"][0]["available"] = False
+        rows[2] = {"elapsedMs": 20, "readMs": 1, "error": "private exception"}
+        output = io.StringIO()
+        self.assertTrue(record(output, rows))
+        self.assertIn("暂时不可用", output.getvalue())
+        self.assertIn("读取显示状态失败", output.getvalue())
+        self.assertNotIn("private exception", output.getvalue())
+        stable = io.StringIO()
+        self.assertFalse(record(stable, secondary_trace()))
+        self.assertIn("未检测到显示模式变化", stable.getvalue())
+
     def test_mixed_displays(self):
         for dpi in (96, 120, 144, 192):
             for primary in (False, True):
