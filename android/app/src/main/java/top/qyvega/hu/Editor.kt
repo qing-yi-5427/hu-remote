@@ -31,13 +31,13 @@ private val addressFilter = InputFilter { source, start, end, _, _, _ ->
     }
 }
 
-internal class Editor(a: MainActivity, private val original: Profile) : Design(a) {
+internal class Editor(a: MainActivity, private val original: Profile, initial: Login) : Design(a) {
     val existing = a.vault.contains(original.id)
-    private val cached = runCatching { a.vault.load(original) }.getOrElse { Login() }
-    private var privateKey = cached.privateKey
+    private val hadPassword = initial.password.isNotEmpty()
+    private var privateKey = initial.privateKey
     private var model = original
-    private var password = cached.password
-    private var passphrase = cached.passphrase
+    private var password = initial.password
+    private var passphrase = initial.passphrase
     private var expanded = original.usesSsh || original.wake.isNotEmpty() || original.fallback.isNotEmpty()
     private val resolution = ResolutionDraft(original.resolution)
     private var fields = mutableMapOf<String,EditText>()
@@ -214,6 +214,9 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
                 override fun beforeTextChanged(s: CharSequence?,start:Int,count:Int,after:Int) = Unit
                 override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int) = Unit
             })
+            if (original.remember && !hadPassword && !passwordChanged) {
+                first.add(hint(t("无法读取已保存的登录信息，请重新输入。")),gap=9)
+            }
             first.add(pass,gap=9)
             first.add(switch("记住密码和密钥",model.remember) { model=model.copy(remember=it) },gap=4)
             first.add(switch("仅观看",model.readOnly) { model=model.copy(readOnly=it) })
@@ -421,7 +424,7 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
             p.wake.isNotEmpty() && runCatching { wakePacket(p.wake) }.isFailure -> "请检查网卡 MAC 地址"
             !validAccountField(p.user) || p.user.any { it.isISOControl() } -> "请输入名字，最多 63 个字节"
             p.auth=="account" && (connect || p.remember) && !validAccountField(password) -> "请输入密码，最多 63 个字节"
-            original.binding()!=p.binding() && cached.password.isNotEmpty() && !passwordChanged && (connect || p.remember) -> "连接目标已更改，请重新输入密码"
+            original.binding()!=p.binding() && hadPassword && !passwordChanged && (connect || p.remember) -> "连接目标已更改，请重新输入密码"
             original.binding()!=p.binding() && p.usesSsh && privateKey!=null && !keyChanged -> "连接目标已更改，请重新导入私钥"
             else -> null
         }
@@ -474,7 +477,6 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
     fun dispose() {
         if (fields.values.any { it.hasFocus() }) a.getSystemService(InputMethodManager::class.java)
             .hideSoftInputFromWindow(a.root.windowToken,0)
-        cached.erase()
         privateKey?.fill(0)
         fields.clear()
         password = ""

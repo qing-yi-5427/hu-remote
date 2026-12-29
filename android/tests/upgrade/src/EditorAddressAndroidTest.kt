@@ -34,43 +34,57 @@ class EditorAddressAndroidTest {
         check(performReceiveContent(ContentInfo.Builder(clip, ContentInfo.SOURCE_CLIPBOARD).build()) == null)
     }
 
+    private fun ActivityScenario<MainActivity>.editSaved(profile: Profile) {
+        var previous: Editor? = null
+        onActivity { previous = it.editor; it.edit(profile) }
+        val limit = SystemClock.elapsedRealtime() + 5000
+        do {
+            var shown = false
+            onActivity { shown = it.editor != null && it.editor !== previous }
+            if (shown) return
+            SystemClock.sleep(25)
+        } while (SystemClock.elapsedRealtime() < limit)
+        error("Saved editor did not open")
+    }
+
+    private fun MainActivity.fallbackToggle(): View? {
+        val matches = arrayListOf<View>()
+        root.findViewsWithText(matches, t("高性能不可用时允许使用标准虚拟屏"), View.FIND_VIEWS_WITH_TEXT)
+        return matches.firstOrNull { it.isShown }?.parent as? View
+    }
+
     @Test fun oldDeviceCanDisableStandardFallbackWithoutReenteringItsLogin() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         check(BuildConfig.DEBUG && context.packageName == "top.qyvega.hu.nativeqa.upgrade.debug")
         check(Build.HARDWARE in listOf("ranchu", "goldfish"))
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            scenario.onActivity { a ->
-                val label = a.t("高性能不可用时允许使用标准虚拟屏")
-                fun toggle(): View? {
-                    val matches = arrayListOf<View>()
-                    a.root.findViewsWithText(matches, label, View.FIND_VIEWS_WITH_TEXT)
-                    return matches.firstOrNull { it.isShown }?.parent as? View
-                }
-                val json = Profile(host = "fixture.invalid", user = "fixture", remember = true).toJson()
-                json.remove("allowStandardFallback")
-                val old = Profile.fromJson(json)
-                a.vault.save(old, Login("fixture-only"))
-                try {
-                    a.edit(old)
-                    check(toggle()?.stateDescription == a.t("开"))
-                    check(checkNotNull(toggle()).performClick())
+            val json = Profile(host = "fixture.invalid", user = "fixture", remember = true).toJson()
+            json.remove("allowStandardFallback")
+            val old = Profile.fromJson(json)
+            val vault = Vault(context)
+            vault.save(old, Login("fixture-only"))
+            try {
+                scenario.editSaved(old)
+                scenario.onActivity { a ->
+                    check(a.fallbackToggle()?.stateDescription == a.t("开"))
+                    check(checkNotNull(a.fallbackToggle()).performClick())
                     check(a.find("HEVC", View.FIND_VIEWS_WITH_TEXT).performClick())
-                    check(toggle() == null)
+                    check(a.fallbackToggle() == null)
                     check(a.find("自动", View.FIND_VIEWS_WITH_TEXT).performClick())
-                    check(toggle()?.stateDescription == a.t("关"))
+                    check(a.fallbackToggle()?.stateDescription == a.t("关"))
                     a.save()
-                    val saved = a.vault.profiles().first { it.id == old.id }
-                    check(!saved.toJson().getBoolean("allowStandardFallback") && saved.mode == "highperf")
-                    check(a.vault.load(saved).password == "fixture-only")
-                    a.edit(saved)
-                    check(toggle()?.stateDescription == a.t("关"))
-                    for (other in listOf(saved.copy(mode = "share"), saved.copy(mode = "virtual"),
-                        saved.copy(ssh = true), saved.copy(auth = "observe"))) {
-                        a.edit(other)
-                        check(toggle() == null)
-                    }
-                } finally { a.vault.delete(old.id) }
-            }
+                }
+                val saved = vault.profiles().first { it.id == old.id }
+                check(!saved.toJson().getBoolean("allowStandardFallback") && saved.mode == "highperf")
+                check(vault.load(saved).password == "fixture-only")
+                scenario.editSaved(saved)
+                scenario.onActivity { a -> check(a.fallbackToggle()?.stateDescription == a.t("关")) }
+                for (other in listOf(saved.copy(mode = "share"), saved.copy(mode = "virtual"),
+                    saved.copy(ssh = true), saved.copy(auth = "observe"))) {
+                    scenario.editSaved(other)
+                    scenario.onActivity { a -> check(a.fallbackToggle() == null) }
+                }
+            } finally { vault.delete(old.id) }
         }
     }
 
@@ -115,13 +129,16 @@ class EditorAddressAndroidTest {
                 scenario.onActivity { rotated = it.resources.configuration.orientation != initial }
             }
             check(rotated)
+            lateinit var old: Profile
             scenario.onActivity { a ->
                 a.save()
                 val saved = a.vault.profiles().single()
                 check(saved.host == "Mac.local" && saved.port == 5923 && saved.user == "fixture")
-                val old = saved.copy(remember = true, fallback = "backup.local", sshHost = "tunnel.local")
+                old = saved.copy(remember = true, fallback = "backup.local", sshHost = "tunnel.local")
                 a.vault.save(old, Login("fixture-only"))
-                a.edit(old)
+            }
+            scenario.editSaved(old)
+            scenario.onActivity { a ->
                 a.field("IP 地址或主机名").paste("Mac.local:5924")
                 check(a.field("端口").text.toString() == "5924")
                 a.save()

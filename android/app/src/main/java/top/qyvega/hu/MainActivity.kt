@@ -82,6 +82,7 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        cancelRead()
         if (session == null) launchId = intent.getStringExtra("profile")
         if (foreground && !locked) launchShortcut()
     }
@@ -133,6 +134,7 @@ class MainActivity : Activity() {
 
     internal fun home(target: String = page) {
         if (locked || session != null || isDestroyed) return
+        if (target != page) cancelRead()
         page = target
         applyWindow(false)
         root.glass(dark,0,desktop=true)
@@ -141,9 +143,50 @@ class MainActivity : Activity() {
         updateDiscovery()
     }
 
-    internal fun edit(p: Profile = Profile()) {
+    private var pendingRead: Runnable? = null
+    private var waitingForLogin: Dialog? = null
+
+    private fun cancelRead() {
+        pendingRead?.let { main.removeCallbacks(it) }
+        pendingRead = null
+        waitingForLogin?.dismiss()
+        waitingForLogin = null
+    }
+
+    // AndroidKeyStore calls may wait on a system service. A result belongs to
+    // the initiating tap only, even when the same Mac is selected again.
+    private fun readLogin(p: Profile, use: (Login) -> Unit) {
+        cancelRead()
+        if (!canInteract || session != null) return
+        if (!p.remember || p.auth != "account") return use(Login())
+        val request = Runnable {
+            if (canInteract && dialogs.none { it.isShowing }) {
+                val ui = Design(this)
+                waitingForLogin = ui.panel(t("正在读取登录信息")) {
+                    body.add(ui.text(p.title))
+                    done(t("取消")) { cancelRead() }
+                }.dialog
+            }
+        }
+        pendingRead = request
+        main.postDelayed(request, 300)
+        io.execute {
+            val login = runCatching { vault.load(p) }.getOrElse { Login() }
+            main.post {
+                if (pendingRead !== request) return@post login.erase()
+                val current = canInteract && session == null && waitingForLogin?.isShowing != false &&
+                    dialogs.none { it.isShowing && it !== waitingForLogin }
+                cancelRead()
+                if (current) use(login) else login.erase()
+            }
+        }
+    }
+
+    internal fun edit(p: Profile = Profile()) = readLogin(p) { showEditor(p,it) }
+
+    private fun showEditor(p: Profile, login: Login) {
         editor?.dispose()
-        editor = Editor(this,p)
+        editor = Editor(this,p,login)
         home("edit")
     }
 
@@ -153,16 +196,14 @@ class MainActivity : Activity() {
         home("home")
     }
 
-    internal fun select(p: Profile, retry: RetryChoices? = null) {
-        val login = runCatching { vault.load(p) }.getOrNull()
-        if (p.auth == "account" && (login == null || login.password.isEmpty())) {
-            login?.erase()
-            edit(p)
-        } else open(p,login ?: Login(), fromSaved = true, retry = retry)
+    internal fun select(p: Profile, retry: RetryChoices? = null) = readLogin(p) { login ->
+        if (p.auth == "account" && login.password.isEmpty()) showEditor(p,login)
+        else open(p,login,fromSaved = true,retry = retry)
     }
 
     internal fun open(p: Profile, login: Login, testPage: String? = null,
                       fromSaved: Boolean = false, retry: RetryChoices? = null) {
+        cancelRead()
         if (locked || session != null || !foreground) { login.erase(); return }
         dialogs.toList().forEach { it.dismiss() }
         discovery?.close()
@@ -251,6 +292,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         foreground = false
+        cancelRead()
         session?.pause()
         updateDiscovery()
         super.onPause()
@@ -288,6 +330,7 @@ class MainActivity : Activity() {
         val modal = dialogs.lastOrNull { it.isShowing }
         when {
             locked -> finish()
+            pendingRead != null -> cancelRead()
             session != null && modal != null -> modal.onBackPressed()
             session != null -> session?.back()
             page == "edit" -> exitEditor()
@@ -373,6 +416,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        cancelRead()
         unlockSignal?.cancel()
         unlockSignal = null
         discovery?.close()
