@@ -523,17 +523,9 @@ impl VideoAssembler {
             self.refresh_at = None;
         }
         self.next = Some(don);
-        // Only a complete later unit proves there is a hole. Keep the first
-        // such unit's deadline even when many more pictures arrive. If the
-        // gap closes, any next gap has to stand on its own evidence.
-        let stripes = self.config.answer.video.stripes;
-        if self.refresh_at.is_none()
-            && !self.pictures.is_empty()
-            && matches!(stripes, 1 | 4)
-            && self.config.feedback.full_intra
-            && self.stats.pictures >= u64::from(stripes)
-            && self.repair_don != Some(don)
-        {
+        // Keep the first complete later unit's deadline even when many
+        // more pictures arrive. A new gap needs its own evidence.
+        if self.refresh_at.is_none() && self.can_refresh(don) {
             self.refresh_at = self
                 .pictures
                 .range((don + 1)..)
@@ -541,6 +533,15 @@ impl VideoAssembler {
                 .min()
                 .map(|at| at + 2 * REORDER);
         }
+    }
+
+    fn can_refresh(&self, don: i64) -> bool {
+        let stripes = self.config.answer.video.stripes;
+        !self.pictures.is_empty()
+            && matches!(stripes, 1 | 4)
+            && self.config.feedback.full_intra
+            && self.stats.pictures >= u64::from(stripes)
+            && self.repair_don != Some(don)
     }
 
     fn stop(&mut self, buffered: usize) {
@@ -557,13 +558,27 @@ impl VideoAssembler {
         self.gate.0.pending.store(UNKNOWN, Ordering::Release);
     }
 
-    /// Do not wait for the next rate report or renew the assembly timeout.
+    /// Ask once without discarding late packets or renewing the assembly timeout.
     pub fn request_refresh(&mut self, now: Instant) -> bool {
-        if self.refresh_at.is_none_or(|at| at > now) {
+        let Some(next) = self.next else { return false };
+        // A static desktop can end on an incomplete update. With no complete
+        // unit behind it, wait a full stall interval since the last progress.
+        // The regular stream poll also runs when no new packets arrive.
+        let due = self.refresh_at.map_or_else(
+            || {
+                self.can_refresh(next)
+                    && self.pictures.values().all(|p| {
+                        p.built.is_none()
+                            && p.fragments.ordered.len() < p.count
+                            && now.saturating_duration_since(p.updated) >= self.stall_after
+                    })
+            },
+            |at| now >= at,
+        );
+        if !due {
             return false;
         }
         self.refresh_at = None;
-        let Some(next) = self.next else { return false };
         self.repair_don = Some(next);
         self.replacement(next).is_none()
     }
@@ -714,6 +729,46 @@ mod tests {
             (a.stats.skipped, a.stats.buffered_bytes, a.stall),
             (1, 0, None)
         );
+    }
+
+    #[test]
+    fn incomplete_final_update_requests_once_after_progress_stops() {
+        let now = Instant::now();
+        let part = |a: &mut VideoAssembler, seq, at| {
+            a.push(
+                &Rtp {
+                    ssrc: a.config.answer.video.ssrc,
+                    seq,
+                    timestamp: 0,
+                    payload_type: VideoCodec::Hevc.payload_type(),
+                    extension: &[0, 0, 0, 0, 0, 3, 0, 0],
+                    payload: &[2, 1, 255, 254, 0x80],
+                },
+                at,
+                MediaStamp::arrival(at),
+            );
+        };
+        let mut a = running(now);
+        part(&mut a, 0, now);
+        part(&mut a, 2, now + REORDER);
+        assert!(!a.request_refresh(now + a.stall_after));
+        let due = now + REORDER + a.stall_after;
+        assert!(a.request_refresh(due));
+        assert!(!a.request_refresh(due + REORDER));
+        // A reordered tail still decodes normally after requesting a refresh.
+        part(&mut a, 1, due + REORDER);
+        assert_eq!(a.ready.pop_front().unwrap().don, 65534);
+        assert_eq!((a.stats.skipped, a.gate.repair_floor()), (0, 0));
+        assert!(!a.request_refresh(due + IDLE));
+
+        for enabled in [false, true] {
+            let mut a = running(now);
+            a.config.feedback.full_intra = enabled;
+            part(&mut a, 0, now);
+            assert_eq!(a.request_refresh(due), enabled);
+            a.tick(now + IDLE + Duration::from_millis(1));
+            assert_eq!(a.stall.unwrap().expected_don, Some(65534));
+        }
     }
 
     #[test]
