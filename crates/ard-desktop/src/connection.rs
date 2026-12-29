@@ -306,6 +306,7 @@ impl Plan {
 pub enum End {
     BeforeLogin { retryable: bool },
     Interrupted,
+    FirstPictureTimeout,
     RemoteEnded,
     VirtualEnded,
 }
@@ -315,7 +316,10 @@ impl End {
         !matches!(self, Self::BeforeLogin { .. })
     }
 
-    pub fn retryable(self) -> bool {
+    pub fn retryable(self, attempts: usize) -> bool {
+        if self == Self::FirstPictureTimeout {
+            return attempts == 0;
+        }
         matches!(
             self,
             Self::Interrupted | Self::BeforeLogin { retryable: true }
@@ -335,7 +339,20 @@ pub const UPDATE_CAPACITY: usize = 16;
 
 pub struct Task {
     cancel: ConnectCancellation,
-    pub updates: Receiver<Update>,
+    updates: Receiver<Update>,
+}
+
+impl Task {
+    pub fn next_update(&self) -> Option<Update> {
+        match self.updates.try_recv() {
+            Ok(update) => Some(update),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Update::Ended {
+                reason: t("连接进程意外结束。").into(),
+                end: End::BeforeLogin { retryable: false },
+            }),
+        }
+    }
 }
 
 impl Drop for Task {
@@ -471,6 +488,14 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
     }
     loop {
         match session.recv_event(Duration::from_millis(250)) {
+            Ok(Event::FirstPictureTimeout) => {
+                publish(Update::Ended {
+                    reason: t("已连接到 Mac，但没收到完整画面。请检查网络和屏幕共享设置后重试。")
+                        .into(),
+                    end: End::FirstPictureTimeout,
+                });
+                return;
+            }
             Ok(Event::RemoteEnded) => {
                 publish(Update::Ended {
                     reason: ard_core::Error::RemoteEnded.to_string(),

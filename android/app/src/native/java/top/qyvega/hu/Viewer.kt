@@ -404,9 +404,10 @@ internal class Viewer(
         if (end == HpAttempt.End.HEVC) return s.fail(a.t("HEVC 4:4:4 连接失败。请点“连接”重试。"))
         if (result == 2) s.event("authError", JSONObject())
         if (result == 3) s.event("hostError", JSONObject())
-        if ((result == 1 || result == 6) && profile.auth == "account" && a.prefs.flag("reconnect", true)) {
+        val missingPicture = result == 8
+        if ((result == 1 || result == 6 || missingPicture) && profile.auth == "account" && a.prefs.flag("reconnect", true)) {
             val delay = reconnect.next(SystemClock.elapsedRealtime(), since,
-                dialFailed = result == 1, startupTimeout = end == HpAttempt.End.STARTUP,
+                dialFailed = result == 1, startupTimeout = missingPicture || end == HpAttempt.End.STARTUP,
                 hpConnected = end?.hpConnected == true)
             if (delay != null) {
                 if (end?.standard == true && !useStandard()) return
@@ -415,6 +416,7 @@ internal class Viewer(
                 return
             }
         }
+        if (missingPicture) return s.fail(a.t("已连接到 Mac，但没收到完整画面。请检查网络和屏幕共享设置后重试。"))
         if (end == HpAttempt.End.STARTUP) return s.fail(a.t("等待 Mac 启动高性能会话超时。请点“连接”重试。"))
         if (decoderError) return decoderFailed()
         state("disconnected")

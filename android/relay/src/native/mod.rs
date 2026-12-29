@@ -278,6 +278,7 @@ const ENDED: jint = 4;
 const REFUSED: jint = 5;
 const LOST: jint = 6;
 const UNSUPPORTED_VIDEO: jint = 7;
+const NO_PICTURE: jint = 8;
 
 fn failure(error: Error) -> jint {
     match error {
@@ -569,6 +570,7 @@ fn pump(
             }
             Event::SystemCursor(id) => notify(env, listener, 6, i64::from(id), None, None)?,
             Event::Bell => notify(env, listener, 7, 0, None, None)?,
+            Event::FirstPictureTimeout => return Ok(NO_PICTURE),
             Event::RemoteEnded => return Ok(ENDED),
             Event::Disconnected(_) => return disconnected(env),
         }

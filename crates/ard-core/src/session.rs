@@ -1,4 +1,5 @@
 mod access;
+mod first_picture;
 pub(crate) use access::{AccessFlag, TypingGrant, WriteGrant};
 pub use access::{ExchangePermit, TypingPermit};
 use socket2::{SockRef, TcpKeepalive};
@@ -535,6 +536,7 @@ struct PendingInputs {
     queue: VecDeque<QueuedInput>,
     last_pointer: Option<(Option<u32>, u8)>,
     video_tick: Option<Instant>,
+    first_picture: Option<first_picture::FirstPicture>,
 }
 
 struct QueuedInput {
@@ -1023,6 +1025,28 @@ impl Shared {
                 }
                 wait = pending.video_tick.map(|t| t.saturating_duration_since(now));
             }
+            if self.decoded_updates.load(Ordering::Acquire) == 0 {
+                if self.advanced.rfb_allowed() {
+                    use first_picture::{FirstPicture, Step};
+                    let bytes = self.received_bytes.load(Ordering::Relaxed);
+                    let picture = pending
+                        .first_picture
+                        .get_or_insert_with(|| FirstPicture::new(now, bytes));
+                    match picture.poll(now, bytes) {
+                        Step::Wait(delay) => wait = Some(wait.map_or(delay, |w| w.min(delay))),
+                        Step::Refresh => return Some(Input::Refresh),
+                        Step::Timeout => {
+                            drop(pending);
+                            self.close(Event::FirstPictureTimeout);
+                            return None;
+                        }
+                    }
+                } else {
+                    // HP, privacy holds and pending virtual grants have
+                    // their own deadlines. Begin afresh on an RFB handoff.
+                    pending.first_picture = None;
+                }
+            }
             if let Some(input) = pending.queue.pop_front() {
                 return Some(input.input);
             }
@@ -1063,6 +1087,13 @@ impl Shared {
     }
 
     fn stop(&self, reason: Option<Error>) {
+        self.close(match reason {
+            Some(Error::RemoteEnded) => Event::RemoteEnded,
+            other => Event::Disconnected(other.unwrap_or(Error::Closed).to_string()),
+        });
+    }
+
+    fn close(&self, terminal: Event) {
         let discarded = {
             let mut pending = self.pending.lock().unwrap();
             if self.closed.swap(true, Ordering::AcqRel) {
@@ -1078,10 +1109,7 @@ impl Shared {
         // Drop the receiver even while SessionControl handles are alive.
         // A producer blocked on back pressure must not outlive disconnect.
         drop(self.advanced.transfer.lock().unwrap().take());
-        self.events.close(match reason {
-            Some(Error::RemoteEnded) => Event::RemoteEnded,
-            other => Event::Disconnected(other.unwrap_or(Error::Closed).to_string()),
-        });
+        self.events.close(terminal);
         drop(discarded);
     }
 }

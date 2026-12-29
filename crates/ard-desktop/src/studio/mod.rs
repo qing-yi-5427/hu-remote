@@ -461,14 +461,8 @@ impl Studio {
             }
         }
         for count in 1..=connection::UPDATE_CAPACITY {
-            let Some(task) = &self.task else { break };
-            let update = match task.updates.try_recv() {
-                Ok(update) => update,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.end(ctx, t("连接进程意外结束。").into(), false, false);
-                    return;
-                }
+            let Some(update) = self.task.as_ref().and_then(connection::Task::next_update) else {
+                break;
             };
             if count == connection::UPDATE_CAPACITY {
                 ctx.request_repaint();
@@ -485,9 +479,8 @@ impl Studio {
                         // Guest approval says nothing about account credentials.
                         self.config.signal("APPROVED");
                     }
-                    // HP can be authenticated for several seconds before the
-                    // first picture. Its retry budget starts at Streaming.
-                    self.ready_since = self.pending.is_none().then(Instant::now);
+                    // Authentication alone is not a usable desktop.
+                    self.ready_since = None;
                     self.message.clear();
                     let mut viewer = Viewer::new(
                         info,
@@ -549,7 +542,7 @@ impl Studio {
                     if end == connection::End::Interrupted {
                         self.interrupted(ctx, reason);
                     } else {
-                        self.end(ctx, reason, end.established(), end.retryable());
+                        self.end(ctx, reason, end.established(), end.retryable(self.failures));
                     }
                     return;
                 }
@@ -561,6 +554,9 @@ impl Studio {
 
     fn maintain(&mut self, ctx: &egui::Context) {
         let Some(viewer) = &self.viewer else { return };
+        if self.ready_since.is_none() && viewer.player.is_none() && viewer.has_frame() {
+            self.ready_since = Some(Instant::now());
+        }
         let c = &viewer.control;
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if self.controls.expired(ctx, minimized, viewer) {

@@ -3,7 +3,7 @@
 
 //! Studio HP recovery decisions. Normal RFB, pre-login errors, session end,
 //! guest mode and the global retry budget are handled by the window owner.
-use super::{Duration, Instant, State, Studio, egui, profiles::VideoCodec, t};
+use super::{Duration, State, Studio, egui, profiles::VideoCodec, t};
 use crate::i18n::tf;
 use ard_core::{VideoOutcome, hp_control::Failure};
 
@@ -173,7 +173,7 @@ impl Studio {
         }
         self.retiring = viewer.player.take().map(|player| player.retire());
         self.standard_retry = true;
-        self.ready_since = Some(Instant::now());
+        self.ready_since = None;
         self.state = State::Idle;
         #[cfg(feature = "qa")]
         self.config.signal("HP_STANDARD");

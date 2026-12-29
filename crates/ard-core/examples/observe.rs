@@ -149,7 +149,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 config.answer.video.height,
                 config.answer.video.stripes
             ),
-            Ok(Event::Disconnected(_) | Event::RemoteEnded) | Err(ard_core::RecvError::Closed) => {
+            Ok(Event::Disconnected(_) | Event::RemoteEnded | Event::FirstPictureTimeout)
+            | Err(ard_core::RecvError::Closed) => {
                 return Err("unexpected disconnect".into());
             }
             _ => (),

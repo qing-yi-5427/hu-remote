@@ -751,8 +751,12 @@ impl App {
             .plan
             .as_ref()
             .is_some_and(|plan| plan.profile.reconnect);
-        if let Some(wait) = retry_delay(reconnect, end.retryable(), end.established(), self.retries)
-        {
+        if let Some(wait) = retry_delay(
+            reconnect,
+            end.retryable(self.retries.into()),
+            end.established(),
+            self.retries,
+        ) {
             self.retries += 1;
             self.retry_at = Some(Instant::now() + wait);
             self.inform(tf(
@@ -1138,11 +1142,7 @@ impl App {
             }
         }
         for handled in 1..=connection::UPDATE_CAPACITY {
-            let Some(update) = self
-                .task
-                .as_ref()
-                .and_then(|task| task.updates.try_recv().ok())
-            else {
+            let Some(update) = self.task.as_ref().and_then(connection::Task::next_update) else {
                 break;
             };
             if handled == connection::UPDATE_CAPACITY {

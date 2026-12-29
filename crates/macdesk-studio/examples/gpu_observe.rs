@@ -235,7 +235,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 player.refresh()
             }
             Ok(Event::Studio(StudioEvent::VideoState(state))) => println!("state={state:?}"),
-            Ok(Event::Disconnected(_) | Event::RemoteEnded) | Err(ard_core::RecvError::Closed) => {
+            Ok(Event::Disconnected(_) | Event::RemoteEnded | Event::FirstPictureTimeout)
+            | Err(ard_core::RecvError::Closed) => {
                 failed = true;
                 break;
             }

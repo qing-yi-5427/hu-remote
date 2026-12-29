@@ -108,6 +108,7 @@ impl Probe {
             End::BeforeLogin { retryable: true } => "dial-failed",
             End::BeforeLogin { retryable: false } => "rejected",
             End::Interrupted => "interrupted",
+            End::FirstPictureTimeout => "first-picture-timeout",
             End::RemoteEnded => "remote-end",
             End::VirtualEnded => "virtual-end",
         };

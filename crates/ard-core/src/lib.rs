@@ -138,6 +138,8 @@ pub enum Event {
     Cursor(Cursor),
     SystemCursor(u8),
     Bell,
+    /// Authenticated, but no complete standard framebuffer after a refresh.
+    FirstPictureTimeout,
     RemoteEnded,
     Disconnected(String),
 }
