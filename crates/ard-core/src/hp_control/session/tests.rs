@@ -490,6 +490,44 @@ fn restart_consumes_the_old_answer_without_activating_its_media() {
 }
 
 #[test]
+fn manual_refresh_is_scoped_to_the_visible_stream_and_never_arms_startup_retry() {
+    for config in [Config::default(), auto()] {
+        let mut s = streaming(config);
+        assert!(s.handle(Input::Refresh(99), 2).is_empty());
+        assert!(matches!(
+            s.handle(Input::Refresh(1), 3).as_slice(),
+            [Action::RequestIntra { generation: 1 }]
+        ));
+        assert!(s.handle(Input::Refresh(1), 4).is_empty());
+        assert!(s.handle(Input::Tick, 310).is_empty());
+        assert!(!s.stats().avc_refresh && !s.reoffering());
+        s.handle(Input::Picture(1), 320);
+        assert!(matches!(
+            s.handle(Input::Refresh(1), 330).as_slice(),
+            [Action::RequestIntra { generation: 1 }]
+        ));
+        s.handle(Input::Media(1), 2900);
+        assert!(s.handle(Input::Tick, 3000).is_empty());
+        s.handle(Input::Tick, 3321);
+        assert!(s.reoffering());
+    }
+
+    for input in [
+        Input::Hold,
+        Input::Visible(false),
+        Input::Reoffer,
+        Input::GeometryPending(true),
+    ] {
+        let mut s = streaming(auto());
+        s.handle(input, 2);
+        assert!(s.handle(Input::Refresh(1), 3).is_empty());
+    }
+    let mut config = auto();
+    config.feedback.full_intra = false;
+    assert!(streaming(config).handle(Input::Refresh(1), 2).is_empty());
+}
+
+#[test]
 fn a_live_link_can_refresh_a_still_desktop_without_extending_the_watchdog() {
     let mut s = streaming(auto());
     s.handle(Input::Media(1), 1920);

@@ -124,21 +124,30 @@ impl HpSession {
         } else if self.now - self.last_picture > STALL_MS {
             self.fault(Failure::Stalled);
         } else if self.now - self.last_picture >= REFRESH_AFTER_MS
-            && !self.refresh_requested
-            && self.config.feedback.full_intra
             && self.output.is_none()
             && self.overload_at.is_none()
-            && !self.geometry_pending
             // A once-per-second packet sample can trail the last picture.
             && self.last_media.saturating_sub(self.last_picture) > 1000
             && let Some(stream) = self.active
         {
-            // Ask once on the current stream, without resetting either
-            // deadline, changing codecs or interrupting audio.
+            self.refresh(stream.generation);
+        }
+    }
+
+    pub(super) fn refresh(&mut self, generation: u64) {
+        // A click and the idle watchdog can coincide. Ask once until a
+        // picture arrives, without moving deadlines or arming AVC startup.
+        if self.state == State::Streaming
+            && self.visible
+            && self.media_ready
+            && !self.held
+            && !self.reoffering()
+            && !self.geometry_pending
+            && !self.refresh_requested
+            && self.config.feedback.full_intra
+        {
             self.refresh_requested = true;
-            self.actions.push(Action::RequestIntra {
-                generation: stream.generation,
-            });
+            self.actions.push(Action::RequestIntra { generation });
         }
     }
 

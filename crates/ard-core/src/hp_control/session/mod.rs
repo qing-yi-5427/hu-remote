@@ -194,7 +194,10 @@ pub enum Input<'a> {
     /// Mark a submitted four-stripe decoder group, to distinguish a primed
     /// decoder rejecting its first picture from a missing reference chain.
     Primed(u64),
+    /// Ask for an initial AVC key frame after a virtual-display reveal.
     RequestIntra(u64),
+    /// Refresh an already displayed desktop without invoking the startup watchdog.
+    Refresh(u64),
     IdrReady(u64),
     GeometryPending(bool),
     Cursor {
@@ -486,6 +489,7 @@ impl HpSession {
             }
             Input::Primed(generation) if self.current(generation) => self.primed = true,
             Input::RequestIntra(generation) if self.current(generation) => self.intra(generation),
+            Input::Refresh(generation) if self.current(generation) => self.refresh(generation),
             Input::IdrReady(generation) if self.current(generation) => self.idr_at = None,
             Input::GeometryPending(pending) => self.geometry_pending = pending,
             Input::Cursor {

@@ -208,7 +208,7 @@ pub(crate) enum Signal {
     Resize(DisplayRequest),
     Visible(bool),
     LocalCursor(bool),
-    NeedKey,
+    NeedKey(u64),
     VideoFault(u64, Failure),
     Tick,
 }
@@ -689,7 +689,10 @@ impl SessionControl {
         self.shared.signal(Signal::Visible(visible))
     }
     pub fn request_intra(&self) -> Result<(), Error> {
-        self.shared.signal(Signal::NeedKey)
+        if let Some(stream) = self.video_config() {
+            self.shared.signal(Signal::NeedKey(stream.generation))?;
+        }
+        Ok(())
     }
     pub fn set_local_cursor(&self, enabled: bool) -> Result<(), Error> {
         self.shared.signal(Signal::LocalCursor(enabled))

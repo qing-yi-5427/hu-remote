@@ -395,11 +395,7 @@ impl<'a> Driver<'a> {
                 self.cursor.set_local(enabled);
                 self.configure_cursor()?;
             }
-            Signal::NeedKey => {
-                if let Some(config) = self.route.active() {
-                    self.feed(Input::RequestIntra(config.generation))?;
-                }
-            }
+            Signal::NeedKey(generation) => self.feed(Input::Refresh(generation))?,
             Signal::VideoFault(generation, reason) => {
                 self.feed(Input::Fault { generation, reason })?
             }
