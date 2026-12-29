@@ -48,6 +48,17 @@ impl Status {
         }
     }
 
+    fn failure(&mut self, generation: u64, detail: &'static str, retaining_picture: bool) {
+        self.cursor_hidden = false;
+        self.failed = Some(detail);
+        // A failed replacement can leave an older acknowledged root
+        // visible. Queue pressure can also preserve the current one.
+        if !retaining_picture && (self.visible == Some(generation) || !self.has_frame()) {
+            self.last = None;
+            self.visible = None;
+        }
+    }
+
     #[cfg(feature = "qa")]
     pub fn quantiles(&self) -> Option<[f64; 3]> {
         sampling::quantiles(self.times.iter().copied())
@@ -214,20 +225,19 @@ impl Pending {
                         return;
                     }
                 }
-                Notice::Failed { generation, detail } => {
+                Notice::Failed {
+                    generation,
+                    detail,
+                    retaining_picture,
+                } => {
                     // Only a predefined &'static str. Failures may close the
                     // stream before the next one-second sample is taken.
                     #[cfg(feature = "qa")]
                     eprintln!("HU:VIDEO_FAILURE:{detail}");
-                    output.reset();
-                    state.cursor_hidden = false;
-                    state.failed = Some(detail);
-                    // A failed replacement can leave an older acknowledged
-                    // root on screen during bounded recovery.
-                    if state.visible == Some(generation) || !state.has_frame() {
-                        state.last = None;
-                        state.visible = None;
+                    if !retaining_picture {
+                        output.reset();
                     }
+                    state.failure(generation, detail, retaining_picture);
                 }
             }
             drop(state);
@@ -348,7 +358,12 @@ fn hidden_surfaces_disallow_input_until_an_acknowledged_picture_is_visible() {
     state.surface(Some(2));
     assert!(!state.has_frame());
     state.last = Some(capture(2));
+    state.failure(2, "input queue", true);
     assert!(state.has_frame());
+    state.failure(3, "replacement", false);
+    assert!(state.has_frame());
+    state.failure(2, "decoder", false);
+    assert!(!state.has_frame());
     state.surface(None);
     assert!(!state.has_frame());
 }

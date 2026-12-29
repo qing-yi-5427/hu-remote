@@ -207,7 +207,7 @@ pub(crate) enum Signal {
     Visible(bool),
     LocalCursor(bool),
     NeedKey,
-    DecoderError(u64),
+    VideoFault(u64, Failure),
     Tick,
 }
 
@@ -683,7 +683,16 @@ impl SessionControl {
         self.shared.signal(Signal::LocalCursor(enabled))
     }
     pub fn decoder_failed(&self, generation: u64) -> Result<(), Error> {
-        self.shared.signal(Signal::DecoderError(generation))
+        self.shared
+            .signal(Signal::VideoFault(generation, Failure::Decoder))
+    }
+
+    /// A bounded input queue overflowed after the decoder proved it could
+    /// present this generation. Restart the prediction chain without treating
+    /// a burst of input as evidence that the codec is unsupported.
+    pub fn video_queue_overflow(&self, generation: u64) -> Result<(), Error> {
+        self.shared
+            .signal(Signal::VideoFault(generation, Failure::GpuPressure))
     }
     pub fn media_backlog(&self, generation: u64, pictures: usize, packets: usize) {
         if let Some(route) = &self.shared.advanced.route

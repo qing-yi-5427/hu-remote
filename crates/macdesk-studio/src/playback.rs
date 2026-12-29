@@ -84,6 +84,7 @@ pub enum Notice {
     Failed {
         generation: u64,
         detail: &'static str,
+        retaining_picture: bool,
     },
 }
 
@@ -700,7 +701,29 @@ fn run(
         batch.retain(|p| p.generation == generation);
         let result = (|| {
             if overflow == Some(generation) {
-                return Err("GPU input queue overflow");
+                const OVERFLOW: &str = "GPU input queue overflow";
+                let Some(active) = stream.as_mut() else {
+                    return Err(OVERFLOW);
+                };
+                if !active.queue.holding() {
+                    if active.visible().is_none() || active.prepared.is_some() {
+                        return Err(OVERFLOW);
+                    }
+                    // The compressed chain is broken but the attached image
+                    // and audio still belong to the authorized stream. Retire
+                    // the old decoder at the usual generation handoff.
+                    active.queue.hold();
+                    active.cursor.reset();
+                    active.gpu.pointer(None)?;
+                    control
+                        .video_queue_overflow(generation)
+                        .map_err(|_| OVERFLOW)?;
+                    observe(Notice::Failed {
+                        generation,
+                        detail: OVERFLOW,
+                        retaining_picture: true,
+                    });
+                }
             }
             if stream.is_none() {
                 stream = Some(Stream::open(
@@ -712,6 +735,11 @@ fn run(
                 )?);
             }
             let active = stream.as_mut().unwrap();
+            if active.queue.holding() {
+                // Still honor clipping, window withdrawal and virtual-display
+                // revocation. Do not submit another access unit or frame.
+                return active.publish(&control, position.as_ref(), dirty, &observe);
+            }
             if let Some(input) = input {
                 active.queue.note_input(input);
             }
@@ -745,7 +773,11 @@ fn run(
         if let Err(detail) = result {
             stream = None;
             failed = Some(generation);
-            observe(Notice::Failed { generation, detail });
+            observe(Notice::Failed {
+                generation,
+                detail,
+                retaining_picture: false,
+            });
             let _ = control.decoder_failed(generation);
         }
         coverage.update(

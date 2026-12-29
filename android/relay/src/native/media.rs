@@ -163,7 +163,11 @@ impl Sink {
         let (generation, bytes) = match &event {
             MediaEvent::Video(v) => (v.generation, v.data.len()),
             MediaEvent::Audio(a) => (a.generation, a.data.len()),
-            MediaEvent::Stats(s) => (s.generation, 0),
+            MediaEvent::Stats(_) => {
+                // Losing an optional report cannot break a reference chain.
+                let _ = self.send.try_send(Work::Event(event, 0));
+                return;
+            }
             MediaEvent::Stalled { .. } => {
                 self.stalls.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -1034,7 +1038,11 @@ impl Presenter<'_, '_> {
                 s.queue.hold();
                 *self.sink.packets.lock().unwrap() = Packets::default();
                 let _ = self.output.call(generation, 10, [0; 3], &[]);
-                let _ = self.control.decoder_failed(generation);
+                if result.is_ok() && s.visible {
+                    let _ = self.control.video_queue_overflow(generation);
+                } else {
+                    let _ = self.control.decoder_failed(generation);
+                }
             } else {
                 self.control.disconnect();
                 break;

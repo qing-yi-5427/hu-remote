@@ -400,10 +400,9 @@ impl<'a> Driver<'a> {
                     self.feed(Input::RequestIntra(config.generation))?;
                 }
             }
-            Signal::DecoderError(generation) => self.feed(Input::Fault {
-                generation,
-                reason: Failure::Decoder,
-            })?,
+            Signal::VideoFault(generation, reason) => {
+                self.feed(Input::Fault { generation, reason })?
+            }
         }
         self.sync_cursor_offer()
     }

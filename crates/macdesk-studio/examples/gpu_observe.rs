@@ -187,7 +187,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match event {
                 Notice::CursorHidden(_) | Notice::Surface(_) => (),
                 Notice::Waiting(reason) => println!("waiting={reason}"),
-                Notice::Failed { generation, detail } => {
+                Notice::Failed {
+                    generation, detail, ..
+                } => {
                     eprintln!("decoder_failure={detail} generation={generation}");
                     failed = true;
                 }
