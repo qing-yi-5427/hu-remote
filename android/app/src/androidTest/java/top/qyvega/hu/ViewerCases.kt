@@ -155,7 +155,13 @@ abstract class ViewerCases {
             }
             await { it.session?.ready==true && it.hasWindowFocus() && it.session!!.web!!.inputForeground }
             lateinit var session:RemoteSession
-            scenario.onActivity { session=it.session!! }
+            scenario.onActivity {
+                session=it.session!!
+                // A PiP request can be abandoned without a matching mode callback.
+                session.mini(true)
+                assertFalse(it.canInteract)
+                assertFalse(session.web!!.inputForeground)
+            }
             scenario.moveToState(Lifecycle.State.CREATED)
             scenario.onActivity { assertFalse(session.outputVisible) }
             scenario.moveToState(Lifecycle.State.STARTED)
@@ -166,8 +172,18 @@ abstract class ViewerCases {
             }
             scenario.moveToState(Lifecycle.State.RESUMED)
             await { it.hasWindowFocus() && session.web!!.inputForeground }
-            scenario.onActivity { session.pip() }
-            await { it.isInPictureInPictureMode && !session.web!!.inputForeground }
+            scenario.onActivity {
+                assertTrue(it.canInteract && !session.miniRequested)
+                session.pip()
+            }
+            // The mode flag can precede the actual resize. Verify a real small
+            // window before timing the dwell and asking Android to expand it.
+            await {
+                val window=it.windowManager.currentWindowMetrics.bounds
+                val display=it.windowManager.maximumWindowMetrics.bounds
+                it.isInPictureInPictureMode && !session.web!!.inputForeground &&
+                    window.width()<display.width() && window.height()<display.height()
+            }
             SystemClock.sleep(900)
             scenario.onActivity {
                 assertTrue(session.ready && session.outputVisible)

@@ -98,7 +98,7 @@ internal class Viewer(
         web.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         web.isSaveEnabled = false
         web.inputOptions = a.prefs.inputs()
-        web.inputForeground = a.foreground
+        web.inputForeground = a.canInteract
         web.onRemoteMenu = { s.showTools() }
         web.onCopy = s.exchange::beginNativeCopy
         web.setOnFocusChangeListener { _, focused -> if (focused) s.exchange.viewerReady() }

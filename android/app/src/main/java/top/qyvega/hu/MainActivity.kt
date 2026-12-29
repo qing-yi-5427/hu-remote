@@ -36,7 +36,8 @@ class MainActivity : Activity() {
         private set
     private var unlockSignal: CancellationSignal? = null
     private var locked = false
-    internal val canInteract get() = foreground && !locked && !isInPictureInPictureMode && !isFinishing && !isDestroyed
+    internal val canInteract get() = foreground && !locked && session?.miniRequested != true &&
+        !isInPictureInPictureMode && !isFinishing && !isDestroyed
     private var launchId: String? = null
     private var pendingNotice: SessionNotice? = null
     private var picker: ((List<Uri>) -> Unit)? = null

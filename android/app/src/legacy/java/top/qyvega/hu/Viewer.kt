@@ -140,7 +140,7 @@ internal class Viewer(
             }
         }
         web.inputOptions=a.prefs.inputs()
-        web.inputForeground=a.foreground
+        web.inputForeground=a.canInteract
         web.onRemoteMenu={ s.showTools() }
         web.onCopy=s.exchange::beginCopy
         web.setOnFocusChangeListener { _, focused -> if (focused) s.exchange.viewerReady() }

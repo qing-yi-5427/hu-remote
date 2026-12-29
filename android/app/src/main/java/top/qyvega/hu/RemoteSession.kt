@@ -76,7 +76,8 @@ internal class RemoteSession(
     private val frame=FrameLayout(a).apply { setBackgroundColor(Color.BLACK) }
     private val screen=FrameLayout(a)
     private val wifi=if (a.prefs.lowLatencyWifi) SessionWifi.forContext(a) else null
-    private var miniRequested=false
+    internal var miniRequested=false
+        private set
     private fun syncWifi() = wifi?.sync(
         connected=ready && !ended && a.session===this,
         interactive=!miniRequested && a.canInteract && screen.hasWindowFocus(),
@@ -382,6 +383,7 @@ internal class RemoteSession(
         handler.removeCallbacks(timeout)
         ready=true
         updatePip()
+        if (miniRequested) command("mini",JSONObject().put("active",true))
         loading.show(false)
         web?.inputForeground=a.canInteract
         viewer?.updateInput()
@@ -685,7 +687,7 @@ internal class RemoteSession(
             runCatching { a.setPictureInPictureParams(pipParams()) }
     }
     fun pip() {
-        if (!ready || a.isInPictureInPictureMode) return
+        if (!ready || miniRequested || a.isInPictureInPictureMode) return
         if (!a.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
             a.notice(t("系统不支持此操作"))
             return
@@ -726,6 +728,9 @@ internal class RemoteSession(
     fun resume() {
         showOutput() // Also handles a successful unlock after onStart.
         if (ended) return
+        // Android can abort entry after accepting the PiP request. A resumed
+        // full-size activity must release the miniature layout/input hold.
+        if (miniRequested != a.isInPictureInPictureMode) mini(a.isInPictureInPictureMode)
         syncWifi()
         web?.inputForeground=a.canInteract
         if (ready) {
