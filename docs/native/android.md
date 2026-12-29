@@ -1123,3 +1123,13 @@ python -B android/tests/clock_compare.py --output android/.qa/clock-delta.json a
 从 `22f7da4` 隔离构建至 `dist/native/android-q37`，包含连接指引、标准模式回退开关、显示器选择恢复和输入修复。[交付清单](../../android/tests/results/avd-delivery-q37.json)的校验摘要为 `f0e455e711d3f55e8998e9fc6316a8a08b55719667afb76493340d3d8fd615a5`。按[预览说明](android-preview.md)复核 SDK 签名、非调试标志、入口、三 ABI、许可及解码器源码。专用 AVD 从 q36 [升级、回退、再升级](../../android/tests/results/avd-preview-q37.json)的冷启动分别为 573、457、471 ms，首页控件及保留状态通过。该时间仅到本地首页。已还原 AVD 原始 q36 状态，回退材料保留。
 
 [本轮验收失败](../../android/tests/results/avd-failed-q37.json)。API 35 x86_64 模拟器应用测试 46/46，外层重配在新应答至第一帧前拒收了一条旧视频反馈，另有三条在应答前已排队。启动和访客检查未完成。该次 1080p 单带采样 5.299 秒，60 次提交/秒，收包至提交 P50/P95/P99 为 31.868/48.311/50.008 ms，音频队列未丢弃或欠载。仅为短窗合成数据，未验证真机能耗、实际显示延迟及温机稳定性。Kotlin 283、Rust 37、Python 353 项通过，主机及 Android 目标 Clippy 通过。
+
+## 阶段二十四，0.3.6 版本码与候选 q38
+
+`8127f5d` 的 [q38 交付清单](../../android/tests/results/avd-delivery-q38.json)对应 `dist/native/android-q38`，`SHA256SUMS` 摘要 `600abcb7dec6ae3976d30a2a72ceb70ce9d85a24fa47dd8539e036368f0652b7`。说明采用 `b90371b`。按[预览说明](android-preview.md)确认 SDK 签名、独立包名、非调试标志、入口、三 ABI、16 KiB 对齐、许可与解码器源码。版本码从 3005 提至 3006，旧 q37 无法直接覆盖回退。为测试升级，以 q37 的已核对 JNI 和原有源文件仅对齐版本元数据，所得前置包摘要前八位为 `540b2c7a`。该包在重配时拒绝了一条旧反馈，未作为已通过的回退包。[保留数据升级到 q38](../../android/tests/results/avd-upgrade-q38.json)冷启动到首页 459 ms，检测到 11 个控件。
+
+[专用 HuNativeQA](../../android/tests/results/avd-validation-q38.json)冷启，API 35 x86_64、2160×1440、6 核、3584 MiB、120 Hz，断开外网。Kotlin 292 项、应用 49 项通过。含 7 种访客结果、6 种启动流程、32 个文件顺序上传及重配。重配时应答前已排队 5 条有效旧反馈，应答后拒收 0 条。1080p 单带 5.309 秒窗口提交 59.8 Hz，收包到提交 P50/P95/P99 为 33.802/54.577/56.881 ms，音频无队列丢弃和欠载。验收入口仍为 `native_validate.py`，没有修改反馈和音画标准。
+
+实际操作复核包括读凭据时可退出编辑，失败面板重试保留临时选项，同尺寸重连恢复局部 3 倍放大。断开时旧画面不可操作，旧输入法失效，恢复后仍需手动接管系统快捷键。可见分屏与画中画保留画面，失焦不发送按键。组合键按一次排队，在加密连接中整组发送。仍需实体平板、实体键鼠和显示器切换验证。
+
+**温机未通过。** 随后同一台 AVD 上，单带 1080p60、两窗 `tablet.py --native --media-only --media-cycles 1 --media-windows 2 --measure-udp` 的第二窗仅提交 10.8 Hz，音频累计丢弃 218 个压缩包、欠载 200 次。强制兼容音频的独立进程第二窗为 14.8 Hz、队列丢弃 0、欠载 3 次。冷启动通过不能说明长时间使用已稳定。模拟器媒体经测试专用转发，不能据此推断 ARM 设备的持续性能、温升或续航。
