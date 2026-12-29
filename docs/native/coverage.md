@@ -26,11 +26,11 @@
 
 - 首次使用与维护。Windows 和 Android 支持粘贴屏幕共享地址，设备改变时清除旧登录信息。Windows 版本栏标明原生预览，切换正式版前确认。Android 新旧配置升级、回退验证范围见各构建记录。
 - 日常操作。Windows 未保存的下载允许放弃前返回，保留其余 Finder 候选。Android 修复拖选过程中自动键盘改变布局和后台重连意外出声。分别通过隔离回环和模拟器检查，平板、真实键鼠、实机分屏和显示器热插拔仍待验证。
-- 下阶段优先检查断线到恢复操作的时间、会话偏好及临时模式保留、自动选择的理由和关闭入口。长时音画偏差、重配反馈、Android 持续帧率与真机温升耗电仍是日用门槛。未授权的会话和当前用户桌面不用于采集。
+- Windows 和 Android 的原生高性能模式都可按设备关闭标准虚拟屏回退。关闭后，已授权但未能启动高性能模式的加密回环测试均未显示标准画面。下一阶段检查断线到恢复操作的时间、显示器选择和临时偏好保留。长时音画偏差、重配反馈、Android 持续帧率与真机温升耗电仍是日用门槛。未授权的会话和当前用户桌面不用于采集。
 
 ## 证据与复现
 
 * [窗口跟随与 22 像素微调](windows-resize-02.csv)、[整像素对照](windows-resize-03.csv)、[旧反馈发出和处理计时](windows-resize-clock-01.csv)、[静帧重挂](windows-gpu-reattach-03.csv)、[Android q36 预览](android-preview.md)
 * [Windows 构建与实机](windows.md)、[Android 构建和 AVD](android.md)、[性能记录](performance.md)
 * [HP 控制通道](hp-control.md)、[媒体通道](hp-media.md)、[H.264 硬解和回退](windows-avc.md)、[Windows 音频](windows-audio.md)
-* [启动器和原屏](windows-desktop-01.json)、[地址、重连、启动和多屏](windows-connection-01.json)、[访客与批准](windows-approval-01.json)、[解码选择首轮](windows-codecs-01.json)、[复测](windows-codecs-02.json)、[高刷与点击](windows-high-rate-01.json)、[光标判定](cursor.md)、[输入](input.md)、[Windows 文件与图片](../../qa/native/exchange_windows/README.md)、[文件边界和资源](../../qa/native/exchange_windows/files.md)、[Mac 实连 HEVC 四轮](windows-lan-hevc-01.json)、[4K 连续性首轮](windows-soak-01.json)、[一小时](windows-soak-02.json)、[90 分钟](windows-soak-03.json)
+* [启动器和原屏](windows-desktop-01.json)、[地址、重连、启动和多屏](windows-connection-01.json)、[访客与批准](windows-approval-01.json)、[解码选择首轮](windows-codecs-01.json)、[复测](windows-codecs-02.json)、[高刷与点击](windows-high-rate-01.json)、[光标判定](cursor.md)、[输入](input.md)、[Windows 文件与图片](../../qa/native/exchange_windows/README.md)、[文件边界和资源](../../qa/native/exchange_windows/files.md)、[Mac 实连 HEVC 四轮](windows-lan-hevc-01.json)、[H.264 四轮，两次欠载](windows-lan-h264-01.json)、[4K 连续性首轮](windows-soak-01.json)、[一小时](windows-soak-02.json)、[90 分钟](windows-soak-03.json)
