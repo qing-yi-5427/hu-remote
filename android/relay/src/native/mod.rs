@@ -442,13 +442,19 @@ fn pump(
             Event::Studio(StudioEvent::Displays { displays, selected }) => {
                 // Preserve the Android menu limit. The shared display model
                 // orders entries and selects the unique main display.
-                let data: Vec<_> = displays
-                    .iter()
+                let data: Vec<_> = ard_core::RemoteDisplay::menu(&displays)
                     .take(32)
-                    .map(|display| {
+                    .map(|(display, side)| {
+                        use ard_core::MonitorSide::*;
+                        let side = side.map(|side| match side {
+                            Left => "left",
+                            Right => "right",
+                            Above => "above",
+                            Below => "below",
+                        });
                         serde_json::json!({
                             "id":display.id, "w":display.width, "h":display.height,
-                            "main":display.main, "epoch":epoch,
+                            "main":display.main, "epoch":epoch, "side":side,
                         })
                     })
                     .collect();

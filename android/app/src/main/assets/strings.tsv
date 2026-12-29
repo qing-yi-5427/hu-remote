@@ -257,6 +257,10 @@ SSH 主机指纹已更改，连接已阻止	SSH 主機指紋已變更，已阻�
 解锁 Mac	解鎖 Mac	Unlock Mac	Mac のロックを解除	Mac 잠금 해제	Mac entsperren	Déverrouiller le Mac	Desbloquear Mac
 请确认焦点在 Mac 密码框。验证后将输入登录密码。	請確認游標位於 Mac 密碼欄位。驗證後將輸入登入密碼。	Make sure the Mac password field is focused. Hu will type your login password after verification.	Mac のパスワード欄が選択されていることを確認してください。認証後にログインパスワードを入力します。	Mac 암호 입력란에 커서가 있는지 확인하세요. 인증 후 로그인 암호가 입력됩니다.	Prüfe, ob das Passwortfeld auf dem Mac aktiv ist. Nach der Bestätigung gibt Hu dein Anmeldepasswort ein.	Vérifiez que le champ de mot de passe du Mac est actif. Après vérification, Hu saisira votre mot de passe.	Asegúrate de que el campo de contraseña del Mac esté activo. Tras la verificación, Hu escribirá tu contraseña de inicio de sesión.
 验证	驗證	Verify	認証	인증	Bestätigen	Vérifier	Verificar
+主显示器左侧	主顯示器左側	Left of main	メインの左	주 화면 왼쪽	Links vom Hauptbildschirm	À gauche de l’écran principal	A la izquierda de la principal
+主显示器右侧	主顯示器右側	Right of main	メインの右	주 화면 오른쪽	Rechts vom Hauptbildschirm	À droite de l’écran principal	A la derecha de la principal
+主显示器上方	主顯示器上方	Above main	メインの上	주 화면 위	Über dem Hauptbildschirm	Au-dessus de l’écran principal	Encima de la principal
+主显示器下方	主顯示器下方	Below main	メインの下	주 화면 아래	Unter dem Hauptbildschirm	Sous l’écran principal	Debajo de la principal
 主显示器	主顯示器	Main display	メインディスプレイ	주 디스플레이	Hauptbildschirm	Écran principal	Pantalla principal
 显示器已变化，请重新选择。	顯示器已變更，請重新選擇。	Displays changed. Choose a display again.	ディスプレイが変更されました。もう一度選択してください。	디스플레이가 변경되었습니다. 다시 선택하세요.	Die Bildschirme haben sich geändert. Bitte erneut auswählen.	Les écrans ont changé. Sélectionnez à nouveau un écran.	Han cambiado las pantallas. Vuelve a elegir una.
 全部显示器	所有顯示器	All displays	すべてのディスプレイ	모든 디스플레이	Alle Bildschirme	Tous les écrans	Todas las pantallas

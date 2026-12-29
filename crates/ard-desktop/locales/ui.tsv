@@ -359,6 +359,10 @@ Windows 文件	Windows file
 专用虚拟屏幕	Dedicated virtual screen
 丢弃	Discarded
 主显示器	Main
+主显示器左侧	Left of main
+主显示器右侧	Right of main
+主显示器上方	Above main
+主显示器下方	Below main
 互	互
 互 · 高级共享	互 · Advanced Sharing
 从 Mac 接收文件	Receive a file from Mac

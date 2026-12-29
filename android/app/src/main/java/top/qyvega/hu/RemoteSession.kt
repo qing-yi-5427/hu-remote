@@ -642,8 +642,15 @@ internal class RemoteSession(
             screen(-1,t("全部显示器"),selectedDisplay == -1L)
             for (i in 0 until offered.length()) {
                 val v=offered.getJSONObject(i)
+                val detail = if (v.optBoolean("main")) t("主显示器") else when (v.optString("side")) {
+                    "left" -> t("主显示器左侧")
+                    "right" -> t("主显示器右侧")
+                    "above" -> t("主显示器上方")
+                    "below" -> t("主显示器下方")
+                    else -> ""
+                }
                 screen(i,"${i+1}   ·   ${v.optInt("w")} × ${v.optInt("h")}",
-                    selectedDisplay == v.optLong("id",-2L), if (v.optBoolean("main")) t("主显示器") else "")
+                    selectedDisplay == v.optLong("id",-2L), detail)
             }
         }
     }

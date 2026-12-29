@@ -59,6 +59,57 @@ pub struct RemoteDisplay {
     pub height: i32,
 }
 
+/// Menu hints only. Never infer a physical side from a display ID or its
+/// sequence number. Legacy display lists have neither a main nor a layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitorSide {
+    Left,
+    Right,
+    Above,
+    Below,
+}
+
+impl RemoteDisplay {
+    fn unique_main(displays: &[Self]) -> Option<&Self> {
+        let mut mains = displays.iter().filter(|d| d.main);
+        let main = mains.next()?;
+        mains.next().is_none().then_some(main)
+    }
+
+    /// Preserve menu order. The combined framebuffer gives a common coordinate
+    /// space even when the backing scales of two displays differ.
+    pub fn menu(displays: &[Self]) -> impl Iterator<Item = (&Self, Option<MonitorSide>)> {
+        let main = Self::unique_main(displays);
+        displays
+            .iter()
+            .map(move |d| (d, main.and_then(|m| d.side_of(m))))
+    }
+
+    fn side_of(&self, main: &Self) -> Option<MonitorSide> {
+        if self.id == main.id
+            || [self.width, self.height, main.width, main.height]
+                .into_iter()
+                .any(|n| n <= 0)
+        {
+            return None;
+        }
+        let (x, y) = (i32::from(self.fb_x), i32::from(self.fb_y));
+        let (mx, my) = (i32::from(main.fb_x), i32::from(main.fb_y));
+        let left = x.saturating_add(self.width) <= mx;
+        let right = mx.saturating_add(main.width) <= x;
+        let above = y.saturating_add(self.height) <= my;
+        let below = my.saturating_add(main.height) <= y;
+        // A diagonal or overlapping layout has no single reliable direction.
+        match (left, right, above, below) {
+            (true, false, false, false) => Some(MonitorSide::Left),
+            (false, true, false, false) => Some(MonitorSide::Right),
+            (false, false, true, false) => Some(MonitorSide::Above),
+            (false, false, false, true) => Some(MonitorSide::Below),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct DisplayInfo {
     pub version: u16,
     pub width: u16,
@@ -261,10 +312,8 @@ impl Selection {
         }
         if !self.decided && displays.len() > 1 {
             self.decided = true;
-            let mut main = displays.iter().filter(|d| d.main);
             if self.prefer_main
-                && let Some(display) = main.next()
-                && main.next().is_none()
+                && let Some(display) = RemoteDisplay::unique_main(&displays)
             {
                 self.selected = Some(display.id);
             }
@@ -272,4 +321,50 @@ impl Selection {
         self.displays = displays;
         self.selected != before
     }
+}
+
+#[test]
+fn menu_sides_require_a_unique_main_and_do_not_follow_ids() {
+    use MonitorSide::*;
+    let monitor = |id, x, y| RemoteDisplay {
+        id,
+        main: id == 50,
+        scale: 1.,
+        x: 0,
+        y: 0,
+        fb_x: x,
+        fb_y: y,
+        width: 1920,
+        height: 1080,
+    };
+    let mut rows = [
+        monitor(23, -1920, -30),
+        monitor(2, 240, -1080),
+        monitor(50, 0, 0),
+        monitor(3, 0, 1080),
+        monitor(1, 1920, 5),
+        monitor(41, 0, 0),
+    ];
+    rows[2].scale = 2.;
+    let sides = |rows: &[RemoteDisplay]| {
+        RemoteDisplay::menu(rows)
+            .map(|(_, side)| side)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        sides(&rows),
+        [
+            Some(Left),
+            Some(Above),
+            None,
+            Some(Below),
+            Some(Right),
+            None
+        ]
+    );
+    rows[4].main = true;
+    assert!(sides(&rows).iter().all(Option::is_none));
+    rows[2].main = false;
+    rows[4].main = false;
+    assert!(sides(&rows).iter().all(Option::is_none));
 }

@@ -654,18 +654,23 @@ impl Viewer {
                 ui.close();
                 return Some(None);
             }
-            for (i, monitor) in self.monitors.iter().enumerate() {
+            for (i, (monitor, side)) in ard_core::RemoteDisplay::menu(&self.monitors).enumerate() {
+                use ard_core::MonitorSide::*;
+                let position = match side {
+                    Some(Left) => Some(t("主显示器左侧")),
+                    Some(Right) => Some(t("主显示器右侧")),
+                    Some(Above) => Some(t("主显示器上方")),
+                    Some(Below) => Some(t("主显示器下方")),
+                    None if monitor.main => Some(t("主显示器")),
+                    None => None,
+                };
                 let name = format!(
                     "{} {} · {} × {}{}",
                     t("显示器"),
                     i + 1,
                     monitor.width,
                     monitor.height,
-                    if monitor.main {
-                        format!(" · {}", t("主显示器"))
-                    } else {
-                        String::new()
-                    }
+                    position.map(|p| format!(" · {p}")).unwrap_or_default()
                 );
                 // A hot-plug can replace a row between pointer down and
                 // pointer up. Keep the widget bound to its display ID.
