@@ -244,6 +244,55 @@ class NativeInputTest {
         assertEquals(1080,geometry.remoteY)
     }
 
+    @Test fun localSplitPreservesPinchFocusEvenWhenOneAxisCannotFit() {
+        val g = pipe.geometry
+        pipe.move(.95f,.9f,false) // cursor far from the inspected region
+        pipe.pinch(.25f,.25f,.25f,.25f,3f)
+        val before = checkNotNull(g.bounds)
+        val x = g.remoteX
+        val y = g.remoteY
+        g.viewport(0,0,1.5f)
+        assertFalse(g.valid)
+        g.viewport(960,1400,1.5f)
+        pipe.inset(0f)
+        val split = checkNotNull(g.bounds)
+        assertEquals(2880f,split.width,.01f)
+        assertEquals(-480f,split.left,.01f)
+        assertEquals(0f,split.top,.01f)
+        assertEquals(x,g.remoteX)
+        assertEquals(y,g.remoteY)
+        assertEquals(listOf(0),sink.clicks)
+        g.viewport(2160,1440,1.5f)
+        val after = checkNotNull(g.bounds)
+        assertEquals(before.left,after.left,.01f)
+        assertEquals(before.top,after.top,.01f)
+        pipe.move(.25f,.25f,false)
+        assertEquals(960f,g.remoteX.toFloat(),1f)
+        assertEquals(440f,g.remoteY.toFloat(),1f)
+    }
+
+    @Test fun edgePanSurvivesLocalResizeButNotAReplacementDesktop() {
+        val g = pipe.geometry
+        pipe.zoomAtPointer(3f)
+        pipe.move(2f,2f,true)
+        g.viewport(1080,720,1.25f)
+        val edge = checkNotNull(g.bounds)
+        assertEquals(1080f,edge.left + edge.width,.01f)
+        assertEquals(720f,edge.top + edge.height,.01f)
+        assertEquals(3839,g.remoteX)
+        assertEquals(2159,g.remoteY)
+        assertTrue(g.localX < 1080f && g.localY < 720f)
+        pipe.inset(.45f)
+        assertTrue(g.localY < 720f * .55f)
+        pipe.inset(0f)
+        g.raster(0,0)
+        g.raster(3840,2160)
+        val fit = checkNotNull(g.bounds)
+        assertEquals(1080f,fit.width,.01f)
+        assertEquals(0f,fit.left,.01f)
+        assertEquals(56.25f,fit.top,.01f)
+    }
+
     @Test fun anchoredGesturesEndOnceOnRotation() {
         pipe.magnify(MagnifyPhase.BEGIN,1.12f)
         pipe.move(.05f,.05f,true)

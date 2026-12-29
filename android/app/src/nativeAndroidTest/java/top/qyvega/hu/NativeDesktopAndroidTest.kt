@@ -87,6 +87,20 @@ class NativeDesktopAndroidTest {
         onActivity { activity -> action(checkNotNull(activity.session?.web)) }
     }
 
+    private fun ActivityScenario<MainActivity>.resizeZoomedWindow(surface: DesktopSurface) {
+        // Resize the shared host of the actual input and graphics views.
+        val full = surface.width
+        for (w in listOf(full / 2, full)) {
+            input {
+                val host = it.parent as View
+                host.layoutParams = host.layoutParams.apply { width = if (w == full) MATCH else w }
+            }
+            await("zoom in resized window at $w") {
+                surface.width == w && near(surface.rgb(.625f,.375f),239,76,89)
+            }
+        }
+    }
+
     private fun useDesktop(profile: Profile = peer, direct: Boolean = true,
                            run: ActivityScenario<MainActivity>.(DesktopSurface) -> Unit) {
         val prefs = Preferences(context)
@@ -263,6 +277,7 @@ class NativeDesktopAndroidTest {
         assertTrue(near(surface.rgb(.75f,.75f),249,192,63))
         input { it.pipe.zoomAtPointer(3f) }
         await("window zoom") { near(surface.rgb(.625f,.375f),239,76,89) }
+        resizeZoomedWindow(surface)
         input { it.pipe.zoomAtPointer(.25f) }
         await("window fit") { near(surface.rgb(.625f,.375f),40,184,134) }
     }
@@ -293,6 +308,7 @@ class NativeDesktopAndroidTest {
             it.pipe.zoomAtPointer(3f)
         }
         await("zoomed desktop") { near(surface.rgb(.625f,.375f),239,76,89) }
+        resizeZoomedWindow(surface)
         input { it.pipe.zoomAtPointer(.25f) }
         await("restored fit") { near(surface.rgb(.625f,.375f),40,184,134) }
     }

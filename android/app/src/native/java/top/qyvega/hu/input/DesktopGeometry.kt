@@ -17,6 +17,10 @@ internal class DesktopGeometry {
     private var remoteH = 0
     private var density = 1f
     private var zoom = 1f
+    // Preferred center in desktop fractions. A narrow intermediate layout
+    // may clamp an axis; do not turn that temporary limit into a user pan.
+    private var centerX = .5f
+    private var centerY = .5f
     private var left = 0f
     private var top = 0f
     private var width = 0f
@@ -41,7 +45,7 @@ internal class DesktopGeometry {
         w = viewWidth
         h = viewHeight
         density = scale
-        resetZoom()
+        layout()
     }
 
     fun raster(pixelsWide: Int, pixelsHigh: Int) {
@@ -53,6 +57,12 @@ internal class DesktopGeometry {
 
     private fun resetZoom() {
         zoom = 1f
+        centerX = .5f
+        centerY = .5f
+        layout()
+    }
+
+    private fun layout() {
         pan = 0f
         if (w <= 0 || h <= 0 || remoteW <= 0 || remoteH <= 0) {
             bounds = null
@@ -60,17 +70,20 @@ internal class DesktopGeometry {
             height = 0f
             return
         }
-        val scale = min(w.toFloat() / remoteW, h.toFloat() / remoteH)
+        val scale = min(w.toFloat() / remoteW, h.toFloat() / remoteH) * zoom
         width = remoteW * scale
         height = remoteH * scale
-        left = (w - width) / 2
-        top = (h - height) / 2
-        reveal()
+        left = clampOffset(w * .5f - centerX * width, width, w)
+        top = clampOffset(h * .5f - centerY * height, height, h)
+        // A two-finger gesture can inspect a region away from the pointer.
+        if (inset > 0f) reveal() else publish()
     }
 
     fun inset(fraction: Float) {
         if (!fraction.isFinite()) return
-        inset = fraction.coerceIn(0f, .95f)
+        val next = fraction.coerceIn(0f, .95f)
+        if (inset == next) return
+        inset = next
         if (valid) reveal()
     }
 
@@ -112,9 +125,17 @@ internal class DesktopGeometry {
         val px = (if (relative) x * width else -left) + dx * w
         val py = (if (relative) y * height else pan - top) + dy * h
         inside = relative || (px in 0f..width && py in 0f..height)
-        x = (px / width).coerceIn(0f, 1f)
-        y = (py / height).coerceIn(0f, 1f)
-        if (relative && (zoom > 1f || inset > 0f)) reveal()
+        // 1.0 is just outside the image. Keep the hotspot on the final
+        // remote pixel even when panning up to the keyboard's top edge.
+        x = (px / width).coerceIn(0f, 1f - .5f / remoteW)
+        y = (py / height).coerceIn(0f, 1f - .5f / remoteH)
+        if (relative && (zoom > 1f || inset > 0f)) {
+            val beforeX = left
+            val beforeY = top
+            reveal()
+            if (left != beforeX) centerX = (w * .5f - left) / width
+            if (top != beforeY) centerY = (h * .5f - top) / height
+        }
     }
 
     fun atPointer(ratio: Float) {
@@ -135,6 +156,8 @@ internal class DesktopGeometry {
         height *= factor
         left = clampOffset(nextX * w - (x * w - left) * factor, width, w)
         top = clampOffset(nextY * h + pan - (y * h + pan - top) * factor, height, h)
+        centerX = (w * .5f - left) / width
+        centerY = (h * .5f - top) / height
         publish()
     }
 }

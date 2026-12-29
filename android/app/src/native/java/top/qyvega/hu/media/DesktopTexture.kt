@@ -8,6 +8,7 @@ import android.opengl.GLSurfaceView
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import android.util.Size
 import android.view.TextureView
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -36,7 +37,8 @@ internal class DesktopTexture(
         private var surface = EGL.EGL_NO_SURFACE
         private val pending = AtomicBoolean()
         private var failed = false
-        @Volatile private var initialized = false
+        private var redrawAfterSwap = false
+        @Volatile private var size: Size? = null
 
         private inline fun guarded(block: () -> Unit) {
             if (failed || current !== this || stopped) return
@@ -67,22 +69,31 @@ internal class DesktopTexture(
             surface = EGL.eglCreateWindowSurface(d, config, image, intArrayOf(EGL.EGL_NONE), 0)
             check(surface != EGL.EGL_NO_SURFACE && EGL.eglMakeCurrent(d, surface, surface, context))
             renderer.onSurfaceCreated(null, null)
-            initialized = true
             resize(width, height)
         }
 
         fun resize(width: Int, height: Int) = guarded {
+            val next = Size(width, height)
+            if (size == next) return@guarded
             renderer.onSurfaceChanged(null, width, height)
+            // The first swap after a resize can still target the previous
+            // buffer. Repaint even when the desktop is completely idle.
+            redrawAfterSwap = size != null
+            size = next
             queue()
         }
 
         fun queue() {
-            if (!initialized || !pending.compareAndSet(false, true)) return
+            if (size == null || !pending.compareAndSet(false, true)) return
             worker.post {
                 pending.set(false)
                 guarded {
                     renderer.onDrawFrame(null)
                     check(EGL.eglSwapBuffers(display, surface))
+                    if (redrawAfterSwap) {
+                        redrawAfterSwap = false
+                        if (!stopped && current === this) queue()
+                    }
                 }
             }
         }
