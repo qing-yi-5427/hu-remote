@@ -106,6 +106,7 @@ pub fn run(args: impl Iterator<Item = String>) -> eframe::Result {
             message,
         )))
     })?;
+    let codecs = codec::Capabilities::for_launch(&config);
     let path = profiles::path().ok();
     i18n::load(path.as_deref());
     if let Some(language) = config
@@ -131,12 +132,17 @@ pub fn run(args: impl Iterator<Item = String>) -> eframe::Result {
     eframe::run_native(
         t("互 · 高级共享"),
         options,
-        Box::new(move |cc| Ok(Box::new(Studio::new(cc, config, &icon)))),
+        Box::new(move |cc| Ok(Box::new(Studio::new(cc, config, &icon, codecs)))),
     )
 }
 
 impl Studio {
-    fn new(cc: &eframe::CreationContext<'_>, config: Config, icon: &egui::IconData) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        config: Config,
+        icon: &egui::IconData,
+        codecs: codec::Capabilities,
+    ) -> Self {
         let ctx = &cc.egui_ctx;
         theme::install(ctx);
         let hwnd = cc
@@ -218,7 +224,7 @@ impl Studio {
             paused_control: false,
             licenses: None,
             form: form::Form::default(),
-            codecs: codec::Capabilities::default(),
+            codecs,
             first_update: true,
             bar_pinned: false,
             _appearance: appearance,

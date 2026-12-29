@@ -8,7 +8,10 @@ use std::{
     io,
     os::windows::process::CommandExt,
     process::{Command, Stdio},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc, OnceLock,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     time::{Duration, Instant},
 };
 
@@ -119,35 +122,51 @@ fn choose(
 enum Probe {
     #[default]
     Idle,
-    Waiting(Receiver<Status>),
+    Waiting(Receiver<Status>, Arc<OnceLock<Context>>),
     Finished(Status),
 }
 
 impl Probe {
-    fn check(&mut self, ctx: &Context, kind: Kind) -> Option<Status> {
-        let status = match self {
-            Self::Idle => {
-                let (send, receive) = mpsc::channel();
-                let ctx = ctx.clone();
-                let worker = std::thread::Builder::new()
-                    .name("hu-video-capabilities".into())
-                    .spawn(move || {
-                        let status = run(kind).unwrap_or(Status::Failed);
-                        let _ = send.send(status);
-                        ctx.request_repaint();
-                    });
-                if worker.is_ok() {
-                    *self = Self::Waiting(receive);
-                    return None;
+    fn start(kind: Kind) -> Self {
+        let (send, receive) = mpsc::channel();
+        let wake = Arc::new(OnceLock::<Context>::new());
+        let notify = Arc::clone(&wake);
+        let worker = std::thread::Builder::new()
+            .name("hu-video-capabilities".into())
+            .spawn(move || {
+                let status = run(kind).unwrap_or(Status::Failed);
+                if send.send(status).is_ok()
+                    && let Some(ctx) = notify.get()
+                {
+                    ctx.request_repaint();
                 }
-                Status::Failed
+            });
+        if worker.is_ok() {
+            Self::Waiting(receive, wake)
+        } else {
+            Self::Finished(Status::Failed)
+        }
+    }
+
+    fn check(&mut self, ctx: Option<&Context>, kind: Kind) -> Option<Status> {
+        if matches!(self, Self::Idle) {
+            *self = Self::start(kind);
+        }
+        let status = match self {
+            Self::Waiting(result, wake) => {
+                // Autostart may precede window creation. Register before
+                // reading so a completion cannot fall between poll and wake.
+                if let Some(ctx) = ctx {
+                    wake.get_or_init(|| ctx.clone());
+                }
+                match result.try_recv() {
+                    Ok(status) => status,
+                    Err(TryRecvError::Empty) => return None,
+                    Err(TryRecvError::Disconnected) => Status::Failed,
+                }
             }
-            Self::Waiting(result) => match result.try_recv() {
-                Ok(status) => status,
-                Err(TryRecvError::Empty) => return None,
-                Err(TryRecvError::Disconnected) => Status::Failed,
-            },
             Self::Finished(status) => return Some(*status),
+            Self::Idle => unreachable!(),
         };
         *self = Self::Finished(status);
         Some(status)
@@ -161,7 +180,19 @@ pub(super) struct Capabilities {
 }
 
 impl Capabilities {
+    pub(super) fn for_launch(config: &super::Config) -> Self {
+        let mut checks = Self::default();
+        if config.autostart && config.hp() {
+            checks.resolve(None, config);
+        }
+        checks
+    }
+
     pub fn decision(&mut self, ctx: &Context, config: &super::Config) -> Decision {
+        self.resolve(Some(ctx), config)
+    }
+
+    fn resolve(&mut self, ctx: Option<&Context>, config: &super::Config) -> Decision {
         choose(config.profile.video_codec, config.direct_gpu, |kind| {
             match kind {
                 Kind::Hardware => &mut self.hardware,
@@ -332,11 +363,15 @@ mod tests {
         .unwrap();
         cfg.direct_gpu = true;
         let (tx, rx) = mpsc::channel();
+        let wake = Arc::new(OnceLock::new());
         let mut checks = Capabilities {
-            hardware: Probe::Waiting(rx),
+            hardware: Probe::Waiting(rx, wake.clone()),
             software: Probe::Idle,
         };
+        assert_eq!(checks.resolve(None, &cfg), Decision::Checking);
+        assert!(wake.get().is_none());
         assert_eq!(checks.decision(&ctx, &cfg), Decision::Checking);
+        assert!(wake.get().is_some());
         cfg.profile.video_codec = Preference::H264;
         assert_eq!(
             checks.decision(&ctx, &cfg),
@@ -365,11 +400,8 @@ mod tests {
         }
         let (tx, rx) = mpsc::channel();
         drop(tx);
-        let mut pending = Probe::Waiting(rx);
-        assert_eq!(
-            pending.check(&Context::default(), Kind::Hardware),
-            Some(Status::Failed)
-        );
+        let mut pending = Probe::Waiting(rx, Arc::default());
+        assert_eq!(pending.check(None, Kind::Hardware), Some(Status::Failed));
         assert!(matches!(pending, Probe::Finished(Status::Failed)));
     }
 }
