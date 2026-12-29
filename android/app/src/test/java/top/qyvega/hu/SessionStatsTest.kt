@@ -103,6 +103,20 @@ class SessionStatsTest {
         assertFalse("软件解码" in sample("codec" to "h264", "decoder" to "MediaCodec").text())
     }
 
+    @Test fun recoveryReasonsAreBoundedAndOnlyExplainMatchingStreams() {
+        val recovered = sample("codec" to "h264", "recoveryAttempts" to 2, "lastTrigger" to 1, "autoH264Trigger" to 5)
+        assertTrue("自动改用 H.264   ·   视频解码失败" in recovered.text())
+        assertTrue("尝试恢复画面   2 次   ·   最近原因   画面数据不完整" in recovered.text())
+        assertEquals(mapOf("codec" to "h264", "recoveryAttempts" to 2, "lastTrigger" to "assembly-gap",
+            "autoH264Trigger" to "decoder"), recovered.report)
+        for (mode in listOf("standard", "hevc", "h264")) {
+            val ignored = sample("codec" to mode, "recoveryAttempts" to 0, "lastTrigger" to "private",
+                "autoH264Trigger" to if (mode == "h264") 999 else 5)
+            assertEquals(sample("codec" to mode).text(), ignored.text())
+            assertEquals(mapOf("codec" to mode), ignored.report)
+        }
+    }
+
     @Test fun unknownCodecAndLocalDecoderCannotLeakIntoReport() {
         val stats = sample("codec" to "private", "decoder" to "local decoder", "host" to "private",
             "user" to "private", "clipboard" to "private", "adaptiveLevel" to 1, "audio" to true,

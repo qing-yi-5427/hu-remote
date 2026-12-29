@@ -17,7 +17,7 @@ mod texture_slots;
 use super::{connection, jni_result};
 use ard_core::{
     SessionControl, VideoOptions,
-    hp_control::AvcLayout,
+    hp_control::{AvcLayout, ControlStats, Failure},
     hp_media::{AvcColor, CaptureQueue, MediaEvent, MediaStats, StreamConfig, VideoCodec},
 };
 use jni::{
@@ -448,8 +448,25 @@ fn percentile(samples: &VecDeque<jint>, percent: usize) -> jint {
     ordered[(ordered.len() * percent).div_ceil(100) - 1]
 }
 
+// Generation metadata only. Keep these small reason codes in sync with
+// SessionStats.reason, without sending server text or adding frame callbacks.
+fn recovery_reason(failure: Option<Failure>) -> jint {
+    use Failure::*;
+    match failure {
+        None => 0,
+        Some(AssemblyGap) => 1,
+        Some(GpuPressure | Overloaded) => 2,
+        Some(MediaClosed | MediaStopped | MediaConnect) => 3,
+        Some(NoPicture | Stalled) => 4,
+        Some(Decoder | UnsupportedVideo) => 5,
+        Some(Presentation) => 6,
+        Some(_) => 7,
+    }
+}
+
 struct Stream {
     config: StreamConfig,
+    control_stats: ControlStats,
     queue: CaptureQueue<Slot>,
     discarded: Rc<RefCell<Vec<jint>>>,
     pending: HashMap<jint, Pending>,
@@ -473,9 +490,10 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(config: StreamConfig) -> Result<Self, ()> {
+    fn new(config: StreamConfig, control_stats: ControlStats) -> Result<Self, ()> {
         Ok(Self {
             config,
+            control_stats,
             queue: CaptureQueue::new(config).map_err(|_| ())?,
             discarded: Rc::default(),
             pending: HashMap::new(),
@@ -514,7 +532,13 @@ impl Stream {
                         generation,
                         1,
                         [info.width.into(), info.height.into(), info.stripes.into()],
-                        &[flags, jint::from(self.config.capture_without_cursor)],
+                        &[
+                            flags,
+                            jint::from(self.config.capture_without_cursor),
+                            self.control_stats.recoveries.min(jint::MAX as u64) as jint,
+                            recovery_reason(self.control_stats.last_recovery),
+                            recovery_reason(self.control_stats.codec_fallback),
+                        ],
                     )?;
                 }
                 let now = Instant::now();
@@ -942,7 +966,11 @@ impl Presenter<'_, '_> {
             .lock()
             .unwrap()
             .begin(config.generation, Instant::now());
-        self.stream = Some(Stream::new(config)?);
+        let control_stats = self
+            .control
+            .video_control_stats(config.generation)
+            .unwrap_or_default();
+        self.stream = Some(Stream::new(config, control_stats)?);
         Ok(())
     }
 

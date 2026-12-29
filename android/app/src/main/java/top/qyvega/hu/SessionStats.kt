@@ -10,7 +10,23 @@ internal class SessionStats(read: (String) -> Any?) {
     private val hardware = read("hardware") as? Boolean
     private val skippedInputs = count(read("skippedBeforeDecode"))
     private val slowAudio = read("audioSlowFallback") == true
+    private val attempts = count(read("recoveryAttempts"))?.takeIf { it > 0 && (codec == "h264" || codec == "hevc") }
+    private val lastTrigger = attempts?.let { reason(read("lastTrigger")) }
+    private val h264Trigger = if (codec == "h264") reason(read("autoH264Trigger")) else null
     private val decoder = (read("decoder") as? String)?.take(80)?.trim().orEmpty()
+
+    // Same compact codes as media.rs recovery_reason. Neither the panel nor the
+    // exported report should copy arbitrary text from the bridge.
+    private fun reason(raw: Any?) = when (count(raw)) {
+        1 -> "assembly-gap" to "画面数据不完整"
+        2 -> "overloaded" to "视频处理积压"
+        3 -> "media-stopped" to "媒体连接中断"
+        4 -> "stalled" to "画面更新中断"
+        5 -> "decoder" to "视频解码失败"
+        6 -> "presentation" to "无法显示画面"
+        7 -> "startup" to "高性能模式启动失败"
+        else -> null
+    }
 
     // The local decoder name, profile and arbitrary bridge fields must never appear in a report.
     val report: Map<String, Any> = buildMap {
@@ -29,6 +45,9 @@ internal class SessionStats(read: (String) -> Any?) {
             for (key in listOf("drops", "lost", "packets", "backlog", "audioUnderruns", "adaptiveLevel", "mediaRejected")) {
                 count(read(key))?.let { put(key, it) }
             }
+            attempts?.let { put("recoveryAttempts", it) }
+            lastTrigger?.let { put("lastTrigger", it.first) }
+            h264Trigger?.let { put("autoH264Trigger", it.first) }
             val n = count(read("surfaceIntervals"))
             val long = count(read("surfaceLong"))
             if (n != null && n in 1..120 && long != null && long <= n) {
@@ -66,6 +85,14 @@ internal class SessionStats(read: (String) -> Any?) {
             }
             if (codec != "unknown" && (report["adaptiveLevel"] == 1 || report["adaptiveLevel"] == 2)) {
                 add(t("自动 Retina 已请求较低分辨率，以保持画面流畅。"))
+            }
+            h264Trigger?.let {
+                val cause = if (lastTrigger == it) "" else "   ·   " + t(it.second)
+                add(t("本次连接已自动改用 H.264") + cause)
+            }
+            attempts?.let {
+                val cause = lastTrigger?.let { trigger -> "   ·   " + t("最近原因") + "   " + t(trigger.second) }.orEmpty()
+                add(t("尝试恢复画面") + "   " + t("%d 次").replace("%d", it.toString()) + cause)
             }
             metric("fps")?.let { add(t("画面提交") + "   $it /s") }
             val output = listOfNotNull(metric("surfaceHz")?.let { "$it Hz" },

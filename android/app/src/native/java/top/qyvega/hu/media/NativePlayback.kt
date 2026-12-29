@@ -61,8 +61,9 @@ internal class NativePlayback(
         val width: Int,
         val height: Int,
         val stripes: Int,
-        val flags: Int,
+        meta: IntArray,
     ) : VideoFeed {
+        private val flags = meta[0]
         @Volatile var layer: VideoLayer? = null
         @Volatile var audio: AacPlayback? = null
         // Only QA's direct single-picture decoder and real AudioTrack can
@@ -89,6 +90,12 @@ internal class NativePlayback(
             .put("encrypted", true).put("nativeSrtp", true).put("hpGeneration", epoch)
             .put("sinkGeneration", id).put("audioGeneration", id).put("reofferGeneration", id - 1)
             .put("sampleVisible", false).put("stage","waiting").put("audio",false)
+            .apply {
+                if (meta.size >= 5) {
+                    if (meta[2] > 0) put("recoveryAttempts", meta[2]).put("lastTrigger", meta[3])
+                    if (meta[4] > 0) put("autoH264Trigger", meta[4])
+                }
+            }
 
         private inline fun main(crossinline action: () -> Unit) {
             ui.post { if (!closed && active === this && !disposed) action() }
@@ -453,7 +460,7 @@ internal class NativePlayback(
                     audioChanges++
                     if (old === previous) old.hold() else old.close()
                 }
-                val next = Generation(generation, first, second, third, meta[0])
+                val next = Generation(generation, first, second, third, meta)
                 active = next
                 try {
                     next.start()
