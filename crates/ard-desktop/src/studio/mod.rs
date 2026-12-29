@@ -54,6 +54,7 @@ struct Studio {
     qa: Option<qa::Probe>,
     config: Config,
     controls: controls::Controls,
+    background: controls::BackgroundLimit,
     selection: selection::Selection,
     hwnd: isize,
     icon: egui::TextureHandle,
@@ -171,6 +172,7 @@ impl Studio {
             qa,
             config,
             controls: controls::Controls::default(),
+            background: controls::BackgroundLimit::default(),
             selection: selection::Selection::default(),
             hwnd,
             icon: ctx.load_texture(
@@ -347,6 +349,7 @@ impl Studio {
     }
 
     fn detach(&mut self) {
+        self.background = controls::BackgroundLimit::default();
         self.controls = controls::Controls::default();
         self.selection = selection::Selection::default();
         self.minimized = false;
@@ -401,6 +404,7 @@ impl Studio {
                 .last_disconnect
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
         self.last_disconnect = Some(Instant::now());
+        let background = std::mem::take(&mut self.background);
         self.detach();
         self.message = message;
         if self.config.profile.reconnect
@@ -410,6 +414,7 @@ impl Studio {
             && self.failures < recovery::MAX_RETRIES
             && (established || self.failures > 0)
         {
+            self.background = background;
             let delay = reconnect_delay(self.failures, self.config.is_virtual());
             self.failures += 1;
             self.retry_at = Some(Instant::now() + delay);
@@ -456,6 +461,22 @@ impl Studio {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.reap(ctx);
+        // Expiration wins over a retry, pending login and queued input on resume.
+        let minimized = ctx
+            .input(|i| i.viewport().minimized)
+            .unwrap_or(self.minimized || self.background.running());
+        if self
+            .background
+            .expired(ctx, minimized, self.viewer.as_ref())
+        {
+            self.config.autostart = false;
+            self.detach();
+            self.failures = 0;
+            self.message = t("会话已在后台自动断开。").into();
+            self.config.signal("MANUAL");
+            ctx.request_repaint();
+            return;
+        }
         self.selection.poll();
         if self.config.autostart || self.retry_at.is_some_and(|at| Instant::now() >= at) {
             self.config.autostart = false;
@@ -524,6 +545,10 @@ impl Studio {
                         }
                     }
                     self.viewer = Some(viewer);
+                    if minimized {
+                        // Start the background timer even on an idle first frame.
+                        ctx.request_repaint();
+                    }
                 }
                 Update::Event(event) => self.session_event(ctx, event),
                 Update::Clipboard(reply) => {
@@ -551,19 +576,12 @@ impl Studio {
             }
         }
         self.standard_handoff(ctx);
-        self.maintain(ctx);
+        self.maintain(ctx, minimized);
     }
 
-    fn maintain(&mut self, ctx: &egui::Context) {
+    fn maintain(&mut self, ctx: &egui::Context, minimized: bool) {
         let Some(viewer) = &self.viewer else { return };
         let c = &viewer.control;
-        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if self.controls.expired(ctx, minimized, viewer) {
-            self.detach();
-            self.message = t("会话已在后台自动断开。").into();
-            self.config.signal("MANUAL");
-            return;
-        }
         if minimized != self.minimized {
             self.minimized = minimized;
             let _ = c.video_visible(!minimized);

@@ -14,7 +14,6 @@ pub(super) struct Controls {
     draft: Option<Draft>,
     confirm: Option<TypingPermit>,
     verify: Option<Verification>,
-    hidden: Option<Instant>,
     lock_requested: bool,
     can_type_password: bool,
 }
@@ -55,10 +54,67 @@ impl From<StudioControls> for Draft {
     }
 }
 
-fn timeout(hidden: Option<Instant>, minutes: u8) -> Option<Instant> {
-    hidden
-        .filter(|_| minutes != 0)
-        .map(|t| t + Duration::from_secs(u64::from(minutes) * 60))
+/// Owned by the window for the entire reconnect chain. Replacing a viewer
+/// discards its dialogs and input grants, but must not extend this limit.
+#[derive(Default)]
+pub(super) struct BackgroundLimit {
+    minutes: u8,
+    hidden: Option<Instant>,
+}
+
+impl BackgroundLimit {
+    pub(super) fn running(&self) -> bool {
+        self.hidden.is_some()
+    }
+
+    fn remaining(
+        &mut self,
+        now: Instant,
+        minimized: bool,
+        minutes: Option<u8>,
+    ) -> Option<Duration> {
+        // No viewer during a redial. Keep the last active setting.
+        if let Some(minutes) = minutes {
+            self.minutes = minutes;
+        }
+        if self.minutes == 0 {
+            self.hidden = None;
+            return None;
+        }
+        let limit = Duration::from_secs(u64::from(self.minutes) * 60);
+        let elapsed = self
+            .hidden
+            .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+        // A restore can be the first UI tick after the deadline.
+        if elapsed >= limit {
+            return Some(Duration::ZERO);
+        }
+        if !minimized {
+            self.hidden = None;
+            return None;
+        }
+        self.hidden.get_or_insert(now);
+        Some(limit - elapsed)
+    }
+
+    pub(super) fn expired(
+        &mut self,
+        ctx: &Context,
+        minimized: bool,
+        viewer: Option<&Viewer>,
+    ) -> bool {
+        let minutes = viewer
+            .and_then(|v| v.input.studio())
+            .map(|s| s.idle_minutes);
+        match self.remaining(Instant::now(), minimized, minutes) {
+            None => false,
+            Some(Duration::ZERO) => true,
+            Some(wait) => {
+                ctx.request_repaint_after(wait);
+                false
+            }
+        }
+    }
 }
 
 impl Controls {
@@ -76,21 +132,6 @@ impl Controls {
 
     pub fn blocking(&self) -> bool {
         self.draft.is_some() || self.confirm.is_some() || self.verify.is_some()
-    }
-
-    pub fn expired(&mut self, ctx: &Context, minimized: bool, viewer: &Viewer) -> bool {
-        if minimized {
-            self.hidden.get_or_insert_with(Instant::now);
-        } else {
-            self.hidden = None;
-        }
-        let minutes = viewer.input.studio().map_or(0, |s| s.idle_minutes);
-        let Some(deadline) = timeout(self.hidden, minutes) else {
-            return false;
-        };
-        let now = Instant::now();
-        ctx.request_repaint_after(deadline.saturating_duration_since(now));
-        now >= deadline
     }
 
     fn can_confirm(&self) -> bool {
@@ -373,11 +414,38 @@ mod tests {
     }
 
     #[test]
-    fn background_timer_uses_hidden_time_and_can_be_disabled() {
-        let now = Instant::now();
-        assert_eq!(timeout(None, 5), None);
-        assert_eq!(timeout(Some(now), 0), None);
-        assert_eq!(timeout(Some(now), 5), Some(now + Duration::from_secs(300)));
+    fn background_limit_survives_loss_and_checks_the_deadline_before_restore() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut timer = BackgroundLimit::default();
+        assert_eq!(timer.remaining(start, false, Some(5)), None);
+        assert_eq!(
+            timer.remaining(at(10), true, Some(5)),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            timer.remaining(at(300), true, None),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            timer.remaining(at(309), true, Some(5)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(timer.remaining(at(310), false, None), Some(Duration::ZERO));
+
+        let mut timer = BackgroundLimit::default();
+        assert_eq!(timer.remaining(start, true, Some(0)), None);
+        assert_eq!(
+            timer.remaining(at(5), true, Some(5)),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(timer.remaining(at(304), false, None), None);
+        assert_eq!(
+            timer.remaining(at(310), true, None),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(timer.remaining(at(400), true, Some(0)), None);
+        assert_eq!(timer.remaining(at(800), true, None), None);
     }
 
     #[test]
