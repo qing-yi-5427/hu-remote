@@ -14,10 +14,11 @@ import android.view.ContentInfo
 import android.view.View
 import android.widget.EditText
 import android.widget.TextView
-import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** Run this class alone in a fresh isolated upgrade APK. No clipboard access or connection. */
 class EditorAddressAndroidTest {
@@ -140,20 +141,28 @@ class EditorAddressAndroidTest {
         check(!prefs.flag("lock"))
         try {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-                lateinit var field: EditText
+                val detached = CountDownLatch(1)
+                lateinit var screen: MainActivity
                 scenario.onActivity { a ->
+                    screen = a
                     a.edit()
-                    field = a.field("IP 地址或主机名")
+                    val field = a.field("IP 地址或主机名")
                     field.setText("desk.invalid")
                     check(field.isAttachedToWindow)
-                    prefs.set("lock",true)
+                    field.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                        override fun onViewAttachedToWindow(v: View) = Unit
+                        override fun onViewDetachedFromWindow(v: View) = detached.countDown()
+                    })
+                    prefs.set("lock", true)
+                    // Cover the task with Home, without a second test Activity.
+                    check(a.moveTaskToBack(true))
                 }
-                scenario.moveToState(Lifecycle.State.CREATED)
-                scenario.onActivity { a ->
-                    check(!a.canInteract && !field.isAttachedToWindow)
+                check(detached.await(5, TimeUnit.SECONDS))
+                runner.runOnMainSync {
+                    check(!screen.canInteract && !screen.isDestroyed && screen.root.isAttachedToWindow)
                     val children = arrayListOf<View>()
-                    a.root.addChildrenForAccessibility(children)
-                    check(children.single() === a.root.getChildAt(0) && a.root.childCount == 1)
+                    screen.root.addChildrenForAccessibility(children)
+                    check(children.single() === screen.root.getChildAt(0) && screen.root.childCount == 1)
                 }
             }
         } finally { prefs.set("lock",false) }
