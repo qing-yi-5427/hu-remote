@@ -526,11 +526,12 @@ impl VideoAssembler {
         // Only a complete later unit proves there is a hole. Keep the first
         // such unit's deadline even when many more pictures arrive. If the
         // gap closes, any next gap has to stand on its own evidence.
+        let stripes = self.config.answer.video.stripes;
         if self.refresh_at.is_none()
             && !self.pictures.is_empty()
-            && self.config.answer.video.stripes == 4
+            && matches!(stripes, 1 | 4)
             && self.config.feedback.full_intra
-            && self.stats.pictures >= 4
+            && self.stats.pictures >= u64::from(stripes)
             && self.repair_don != Some(don)
         {
             self.refresh_at = self
@@ -713,6 +714,33 @@ mod tests {
             (a.stats.skipped, a.stats.buffered_bytes, a.stall),
             (1, 0, None)
         );
+    }
+
+    #[test]
+    fn single_picture_stream_requests_a_missing_restart_only_once() {
+        let now = Instant::now();
+        let mut config = StreamConfig {
+            codec: VideoCodec::Hevc,
+            ..Default::default()
+        };
+        config.answer.video.stripes = 1;
+        for already_sent in [false, true] {
+            let mut a = VideoAssembler::new(config, now);
+            put(&mut a, now, 0, 0, 0, 19);
+            assert_eq!(a.ready.pop_front().unwrap().don, 0);
+            put(&mut a, now, 2, 2, 0, 1);
+            if already_sent {
+                put(&mut a, now + REORDER, 3, 3, 0, 19);
+            }
+            assert_eq!(a.request_refresh(now + 2 * REORDER), !already_sent);
+            if !already_sent {
+                put(&mut a, now + 3 * REORDER, 3, 3, 0, 19);
+            }
+            assert!(!a.request_refresh(now + 4 * REORDER));
+            a.tick(now + a.stall_after + Duration::from_millis(1));
+            assert_eq!(a.ready.pop_front().unwrap().don, 3);
+            assert_eq!((a.stats.skipped, a.stall), (1, None));
+        }
     }
 
     #[test]
