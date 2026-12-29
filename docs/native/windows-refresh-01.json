@@ -134,5 +134,17 @@
       {"name":"part-gap-59-h264-restore-1","errors":[],"side":"late","afterFirMs":33.37,"queuedMs":15.771,"presentIntervalMs":100.977,"overallMaxMs":221.324,"before":620,"after":624,"ack":1920,"mixed":[],"fullSets":480,"nextCompleteMs":100.977,"audioStarts":1,"underflows":1,"afterAudioMs":[87.79],"firMs":59.69,"restartMs":66.1,"lateMs":83.22},
       {"name":"part-gap-59-hevc-fir-1","errors":["invalid or incomplete HP feedback","incomplete or out-of-order stripe sets"],"side":"repair","afterFirMs":18.89,"queuedMs":0.0,"presentIntervalMs":85.885,"overallMaxMs":237.216,"before":620,"after":640,"ack":1905,"mixed":[],"fullSets":476,"nextCompleteMs":85.885,"audioStarts":1,"underflows":1,"afterAudioMs":[84.28],"firMs":59.28,"restartMs":66.28,"lateMs":null}
     ]
+  },
+  "macGpuStall": {
+    "testOnly": true,
+    "codec": "h264",
+    "muted": true,
+    "pauseMs": 780,
+    "workerAfterSeconds": 9,
+    "harnessSha256": "8c50462a2f75c7a16dae066d7613a2005f25218a75cfbde44cfb9055b55293c5",
+    "sessions": [
+      {"run":89,"build":"a664b4161deebaa1b3ba1e472f7616b5c452a603","exeSha256":"29301aac6a77f6614fd328a817fa3d5c07a7182b00a60ae0a8675e6e8a1fe8fa","seconds":28,"gpuPauseUs":780067,"errors":["audio continuity"],"videoGeneration":2,"intervalMs":{"n":1375,"p50":17.7862,"p95":19.9683,"p99":26.752,"max":1039.8145},"before":[37260,37261,37262,37263],"after":[64242,64243,64244,64245],"mixed":0,"audio":{"starts":2,"decoded":2543,"underflows":1,"interrupted_samples_after_start":3840,"pcm":{"cleared":0,"dropped":0,"played":1218240,"queued":2400,"underflows":1,"written":1220640}}},
+      {"run":90,"build":"896cf273dc34ea52055cc9262ac6c19a29a01cc7","exeSha256":"368f7340cc0d10b48bc9d1b148d2331e1d0903da156aae8c75155ad99f2b1295","seconds":28,"gpuPauseUs":780478,"errors":["video queue"],"videoGeneration":1,"intervalMs":{"n":1410,"p50":17.7599,"p95":19.4709,"p99":24.3433,"max":783.2708},"before":[64999,65000,65001,65002],"after":[65143,65144,65145,65146],"mixed":0,"audio":{"starts":1,"decoded":2584,"underflows":0,"interrupted_samples_after_start":0,"pcm":{"cleared":0,"dropped":0,"played":1237440,"queued":2880,"underflows":0,"written":1240320}},"firDon":65131,"restartDon":65142,"requestToRestartUs":198366,"firstFragmentAgeUs":145397,"skippedFrames":35}
+    ]
   }
 }

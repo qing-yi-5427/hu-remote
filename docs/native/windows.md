@@ -88,6 +88,8 @@ python -X utf8 -B qa/native/test_submissions.py
 
 较早发起请求后，两种编码的请求时刻从暂停附近的标记后约 679 ms 提前到 539 ms。都从 DON 756 恢复，各提交 447/480 幅，缺 33 幅，无混带或逆序，回执 1920/1920。首次恢复提交比该帧尾包晚 124/126 ms，至 DON 792 已缩到 1.81/8.57 ms。两轮都在音频输入结束 80–86 ms 后欠载一次，没有排队丢弃。故障注入全部未通过无损标准。不响应刷新时要多等一段时间，最多从溢出起等 200 ms。另以 HEVC 暂停 1130 ms 触发二次溢出，只发一次刷新请求，换流后恢复，间隔 1302.25 ms，拒收一条反馈，音频欠载两次。
 
+[第 89、90 轮](windows-refresh-01.json)在同一台真实 Mac 上各连接 28 秒，4K60 H.264 四带 NVDEC，静音，只暂停本机 GPU 线程一次。`a664b41` 暂停 780.07 ms，画面间隔 1039.81 ms，换流一次，音频启动两次、欠载一次。`896cf27` 暂停 780.48 ms，间隔 783.27 ms，刷新请求后 198.37 ms 从完整独立画面恢复，其首片已到达 145.40 ms。仍在原流，跳过 35 幅，音频启动一次、欠载零次。两轮均只登录一次，没有混带。此项是故障恢复试验，不能代替无损长测。复现时用下述工具的 `build mac-before` 和 `build mac-early` 加空闲编号，仅给 `qa/native/studio.py` 子进程设置 `HU_QA_PAUSE_PLAYER=780`，使用各自的 QA 程序和 `--mode h264 --density 4k --seconds 28`。
+
 在开发目录运行 `python -B dist/native/windows-refresh-01/fragment.py --help`。用 `build early 164` 创建独立 QA 客户端，用 `probe 164 hevc manual .work/ui-164` 检查菜单。替换末两个参数为 `stall`、`no-reply` 或 `double` 和未使用的目录可检查故障。历史对照分别用 `menu-before`、`menu`、`delayed`。测试只在归档源码中插入停顿，结果以提交记录和实际收到的请求为准，故障试验按预期返回非零。
 
 ### 启动器与原屏
