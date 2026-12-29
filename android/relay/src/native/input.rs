@@ -177,14 +177,6 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_magnify(
     })
 }
 
-fn valid_keys(edges: &[jint]) -> bool {
-    !edges.is_empty()
-        && edges.len() <= 1024
-        && edges
-            .iter()
-            .all(|k| (1..=0x0110_ffff).contains(&k.unsigned_abs()))
-}
-
 #[unsafe(no_mangle)]
 extern "system" fn Java_top_qyvega_hu_SessionNative_keys(
     env: JNIEnv,
@@ -205,18 +197,9 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_keys(
         };
         let mut buf = Zeroizing::new([0i32; 1024]);
         let edges = &mut buf[..len as usize];
-        if env.get_int_array_region(&array, 0, edges).is_err() || !valid_keys(edges) {
-            return false;
-        }
-        for &key in edges.iter() {
-            if c.control.key(key.unsigned_abs(), key > 0).is_err() {
-                // A lost release is unsafe. The protocol writer closes on
-                // queue overflow; enforce this even on other write failures.
-                c.control.disconnect();
-                return false;
-            }
-        }
-        true
+        // Admission is all-or-nothing. The core closes on queue overflow
+        // or write failure and rejects invalid actions without a partial send.
+        env.get_int_array_region(&array, 0, edges).is_ok() && c.control.key_batch(edges).is_ok()
     })
 }
 
@@ -503,11 +486,5 @@ mod tests {
         assert_eq!(point(-1, 0), None);
         assert_eq!(point(0, 65536), None);
         assert_eq!(point(65535, 0), Some((65535, 0)));
-        assert!(valid_keys(&[0xffeb, 99, -99, -0xffeb]));
-        assert!(valid_keys(&[0x0110_ffff, -0x0110_ffff]));
-        assert!(!valid_keys(&[]));
-        assert!(!valid_keys(&[0xffeb, 0, -0xffeb]));
-        assert!(!valid_keys(&[i32::MIN]));
-        assert!(!valid_keys(&[42; 1025]));
     }
 }

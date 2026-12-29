@@ -188,6 +188,23 @@ impl SessionControl {
         self.shared.queue(Input::Key { keysym, pressed })
     }
 
+    /// One keyboard action in wire order. Positive keysyms go down, negative
+    /// keysyms go up. A chord cannot be split by a concurrent mode change.
+    pub fn key_batch(&self, edges: &[i32]) -> Result<(), Error> {
+        if !(1..=1024).contains(&edges.len())
+            || edges
+                .iter()
+                .any(|k| !(1..=0x0110_ffff).contains(&k.unsigned_abs()))
+        {
+            return Err(Error::Input("按键序列无效。"));
+        }
+        if let [key] = edges {
+            return self.key(key.unsigned_abs(), *key > 0);
+        }
+        self.shared
+            .queue(Input::KeyBatch(Zeroizing::new(edges.to_vec())))
+    }
+
     pub fn type_text(&self, text: &str) -> Result<(), Error> {
         self.enqueue_text(text, TypingGrant::ordinary(&self.shared))
     }
@@ -1512,16 +1529,8 @@ fn open_session(
                         None => Err(Error::Protocol("未建立虚拟屏。")),
                     },
                     input => {
-                        if matches!(
-                            input,
-                            Input::Pointer {
-                                buttons: 1..,
-                                geometry: Some(_),
-                                ..
-                            } | Input::Key { pressed: true, .. }
-                                | Input::Wheel { .. }
-                                | Input::Scroll { .. }
-                        ) && let Some(driver) = &driver
+                        if input.active()
+                            && let Some(driver) = &driver
                         {
                             driver.note_input();
                         }
@@ -2022,6 +2031,44 @@ mod tests {
             assert_eq!(control.set_view_only(false).is_ok(), !locked);
             assert_eq!(control.accepts_input(), !locked);
         }
+    }
+
+    #[test]
+    fn one_chord_is_one_queue_entry_and_releases_only_its_own_keys() {
+        let (rfb, control) = advanced_rfb(false);
+        for bad in [
+            &[][..],
+            &[0xffeb, 0, -0xffeb],
+            &[i32::MIN],
+            &[0x0111_0000],
+            &[42; 1025],
+        ] {
+            assert!(control.key_batch(bad).is_err());
+        }
+        control
+            .key_batch(&[0xffe1, 0xffeb, 99, -99, -0xffeb])
+            .unwrap();
+        control.set_view_only(true).unwrap();
+        assert!(control.key_batch(&[99, -99]).is_err());
+        let pending = std::mem::take(&mut rfb.shared.pending.lock().unwrap().queue);
+        assert_eq!(pending.len(), 2);
+        let mut state = PointerState::default();
+        for item in pending {
+            item.input
+                .send(&rfb.outbound, &rfb.shared, &mut state)
+                .unwrap();
+        }
+        let out = rfb.outbound.lock().unwrap();
+        let edges = out.inner[..48]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|key| {
+                assert_eq!(key[0], 4);
+                i32::from_be_bytes(key[4..].try_into().unwrap()) * if key[1] == 1 { 1 } else { -1 }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(edges, [0xffe1, 0xffeb, 99, -99, -0xffeb, -0xffe1]);
     }
 
     #[test]

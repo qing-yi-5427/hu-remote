@@ -472,18 +472,8 @@ impl Exchange {
         ctx.request_repaint();
     }
     fn finder_chord(c: &SessionControl) -> bool {
-        let mut sent = true;
-        for (symbol, down) in [
-            (0xffe9, true),
-            (0xffeb, true),
-            (99, true),
-            (99, false),
-            (0xffeb, false),
-            (0xffe9, false),
-        ] {
-            sent &= c.key(symbol, down).is_ok();
-        }
-        sent
+        c.key_batch(&[0xffe9, 0xffeb, 99, -99, -0xffeb, -0xffe9])
+            .is_ok()
     }
 
     fn downloaded(&mut self, name: String, content: Option<files::Content>) {

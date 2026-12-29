@@ -274,6 +274,7 @@ pub(crate) enum Input {
         keysym: u32,
         pressed: bool,
     },
+    KeyBatch(Zeroizing<Vec<i32>>),
     Scroll {
         x: u16,
         y: u16,
@@ -313,12 +314,41 @@ pub(crate) struct PointerState {
 }
 
 impl PointerState {
+    fn track_key(&mut self, keysym: u32, pressed: bool) -> Result<(), Error> {
+        if pressed {
+            if !self.pressed.contains(&keysym) {
+                if self.pressed.len() >= 512 {
+                    return Err(Error::Input("按下的按键过多。"));
+                }
+                self.pressed.push(keysym);
+            }
+        } else {
+            self.pressed.retain(|key| *key != keysym);
+        }
+        Ok(())
+    }
+
     pub(crate) fn buttons_down(&self) -> bool {
         self.buttons != 0
     }
 }
 
 impl Input {
+    pub(crate) fn active(&self) -> bool {
+        match self {
+            Self::KeyBatch(edges) => edges.iter().any(|&edge| edge > 0),
+            Self::Key { pressed: true, .. }
+            | Self::Pointer {
+                buttons: 1..,
+                geometry: Some(_),
+                ..
+            }
+            | Self::Wheel { .. }
+            | Self::Scroll { .. } => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn send(
         self,
         writer: &Mutex<Outbound<impl Write>>,
@@ -488,16 +518,21 @@ impl Input {
             }
             Self::Key { keysym, pressed } => {
                 if shared.advanced.enabled {
-                    if pressed && !state.pressed.contains(&keysym) {
-                        if state.pressed.len() >= 512 {
-                            return Err(Error::Input("按下的按键过多。"));
-                        }
-                        state.pressed.push(keysym);
-                    } else if !pressed {
-                        state.pressed.retain(|key| *key != keysym);
-                    }
+                    state.track_key(keysym, pressed)?;
                 }
                 send(writer, &key_event(keysym, pressed))?;
+            }
+            Self::KeyBatch(edges) => {
+                let mut data = Zeroizing::new(Vec::with_capacity(edges.len() * 8));
+                for &edge in edges.iter() {
+                    let (keysym, pressed) = (edge.unsigned_abs(), edge > 0);
+                    if shared.advanced.enabled {
+                        state.track_key(keysym, pressed)?;
+                    }
+                    data.extend_from_slice(&key_event(keysym, pressed));
+                }
+                // At most 8 KiB, so even the largest batch fits one tunnel record.
+                send(writer, &data)?;
             }
             Self::TypeText(text, grant) => {
                 let mut data = Zeroizing::new(Vec::with_capacity(text.len() * 16));

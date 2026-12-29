@@ -215,13 +215,11 @@ impl RemoteInput {
 
     pub fn chord(&mut self, control: &SessionControl, modifiers: &[u32], symbol: u32) {
         self.release(control);
-        for &modifier in modifiers {
-            let _ = control.key(modifier, true);
-        }
-        tap(control, symbol);
-        for &modifier in modifiers.iter().rev() {
-            let _ = control.key(modifier, false);
-        }
+        let mut edges = Vec::with_capacity(modifiers.len() * 2 + 2);
+        edges.extend(modifiers.iter().map(|&m| m as i32));
+        edges.extend([symbol as i32, -(symbol as i32)]);
+        edges.extend(modifiers.iter().rev().map(|&m| -(m as i32)));
+        let _ = control.key_batch(&edges);
     }
 
     pub fn process(
@@ -1268,11 +1266,6 @@ impl Screen {
             to_remote(local_px.y, extent.y, self.source[1]),
         )
     }
-}
-
-fn tap(control: &SessionControl, symbol: u32) {
-    let _ = control.key(symbol, true);
-    let _ = control.key(symbol, false);
 }
 
 fn unicode(ch: char) -> u32 {
