@@ -76,7 +76,7 @@ def main():
             return
         filters = [
             "--skip", "does_not_search_current_working_directory",
-            "--skip", "clock_probe::", "--skip", "muted_rate_ledger",
+            "--skip", "muted_rate_ledger",
         ]
         if os.environ.get("HU_QA_AUDIO_DEFER") != "1":
             filters.extend(["--skip", "muted_wasapi_late_packet_then_expiry"])

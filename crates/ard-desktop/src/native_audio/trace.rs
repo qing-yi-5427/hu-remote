@@ -55,7 +55,6 @@ struct Row {
     skew: Option<i64>,
     wait: WaitStats,
     startup: Option<super::preparation::Startup>,
-    drift: Option<water::Sample>,
 }
 
 pub(super) struct Trace {
@@ -149,7 +148,6 @@ impl Trace {
             skew: stats.av_skew_us,
             wait: stats.wait,
             startup: None,
-            drift: stats.drift.map(|d| water::Sample::new(d, stats)),
         }
     }
 
@@ -380,7 +378,6 @@ mod tests {
             },
             retry: now,
             last_input: now,
-            experiment: false,
         };
         let mut inbox = Inbox {
             generation: Some(7),

@@ -9,7 +9,6 @@ const RECENT: u32 = 12;
 const PULLS: u32 = 200;
 const STEP_MILLIHZ: u32 = 250;
 const LEVELS: u32 = 7;
-const MAX_PREFETCH: u32 = 32;
 const MAX_DEBIT: u32 = STEP_MILLIHZ * LEVELS * RECENT * 2 / 1000;
 const GAP: Duration = Duration::from_millis(100);
 
@@ -28,9 +27,9 @@ pub(super) struct Guard {
 }
 
 impl Guard {
-    pub(super) fn new(ordinary_capacity: u32) -> Self {
+    fn new(ordinary_capacity: u32, activation_margin: u32) -> Self {
         Self {
-            activation_margin: MAX_PREFETCH,
+            activation_margin,
             floor: ordinary_capacity + PERIOD + SPARE + MAX_DEBIT,
             learned: 0,
             base_low: u32::MAX,
@@ -46,10 +45,6 @@ impl Guard {
 
     pub(super) fn millihz(&self) -> u32 {
         self.rate
-    }
-
-    pub(super) fn learned(&self) -> u32 {
-        self.learned
     }
 
     fn clear_recent(&mut self) {
@@ -130,19 +125,13 @@ pub(super) struct Meter {
 }
 
 impl Meter {
-    pub(super) fn new(size: u32) -> Self {
+    pub(super) fn with_margin(size: u32, activation_margin: u32) -> Self {
         Self {
-            guard: Guard::new(size),
+            guard: Guard::new(size, activation_margin),
             window: Window::default(),
             last_arrival: None,
             last_clock: None,
         }
-    }
-
-    pub(super) fn with_margin(size: u32, activation_margin: u32) -> Self {
-        let mut meter = Self::new(size);
-        meter.guard.activation_margin = activation_margin;
-        meter
     }
 
     fn reject(&mut self) {
@@ -205,7 +194,7 @@ mod tests {
 
     #[test]
     fn growth_of_one_statistic_or_an_incomplete_window_does_not_qualify() {
-        let mut guard = Guard::new(1056);
+        let mut guard = Guard::new(1056 + 57, PERIOD);
         for _ in 0..30 {
             guard.accept(96, 3200);
         }
@@ -221,16 +210,16 @@ mod tests {
             guard.accept(2750, 5200);
             assert_eq!(guard.millihz(), (n + 1) * 250);
         }
-        assert!(guard.stop_if_low(1625));
+        assert!(guard.stop_if_low(1682));
         assert_eq!((guard.millihz(), guard.low_stops), (0, 1));
-        assert_eq!(guard.learned(), LEARN);
+        assert_eq!(guard.learned, LEARN);
     }
 
     #[test]
     fn stale_input_clock_discontinuity_and_invalidated_pcm_disarm_immediately() {
         let t = Instant::now();
         for kind in 0..6 {
-            let mut meter = Meter::new(1056);
+            let mut meter = Meter::with_margin(1056 + 57, PERIOD);
             for n in 1..=8400 {
                 let at = t + Duration::from_millis(n * 10);
                 meter.arrival(at, true);
@@ -247,7 +236,7 @@ mod tests {
                 4 => meter.pull(end, 84_010_000, None),
                 _ => meter.pull(end + Duration::from_millis(101), 84_010_000, Some(5000)),
             }
-            assert_eq!(meter.guard.learned(), 0);
+            assert_eq!(meter.guard.learned, 0);
             assert_eq!(meter.guard.millihz(), 0);
             assert_eq!(meter.guard.resets, 1);
         }
@@ -265,7 +254,8 @@ mod tests {
                 (fields[12], fields[7] / fields[5])
             })
             .collect::<Vec<_>>();
-        let mut guard = Guard::new(1056);
+        // Keep the historical device-side projection comparable.
+        let mut guard = Guard::new(1056, 32);
         let mut first = None;
         let mut minimum = u32::MAX;
         let mut total = 0_u64;

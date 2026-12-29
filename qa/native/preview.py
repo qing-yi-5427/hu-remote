@@ -24,6 +24,7 @@ def probe(exe, env):
         "AUDIO_TIMING",
         "AUDIO_WATER",
         "AUDIO_DRIFT",
+        "AUDIO_TRIM",
         "AUDIO_PREPARE",
         "AUDIO_MMCSS",
         "AUDIO_DEFER",

@@ -277,8 +277,6 @@ fn muted_wasapi_device_invalidation_and_reopen() {
         stats: AudioDiagnostics::default(),
         retry: time,
         last_input: time,
-        #[cfg(feature = "qa")]
-        experiment: false,
     };
     playback.input(silent(time, 1, 0));
     assert!(playback.stats.active && playback.device.is_some());
@@ -382,16 +380,11 @@ fn does_not_search_current_working_directory() {
 #[test]
 #[ignore = "dedicated 122 s silent endpoint test, run qa/native/audio/rate_trial.py"]
 fn muted_rate_ledger() {
-    let software = std::env::var("HU_QA_AUDIO_TRIM").as_deref() == Ok("1");
     for name in [
         "HU_QA_CLOCK_PROBE",
         "HU_QA_AUDIO_TIMING",
         "HU_QA_AUDIO_WATER",
-        if software {
-            "HU_QA_AUDIO_TRIM"
-        } else {
-            "HU_QA_AUDIO_DRIFT"
-        },
+        "HU_QA_AUDIO_TRIM",
     ] {
         assert_eq!(std::env::var(name).as_deref(), Ok("1"));
     }
@@ -419,16 +412,7 @@ fn muted_rate_ledger() {
         }
         if n.is_multiple_of(100) && n > 0 {
             let stats = audio.stats();
-            if software {
-                assert!(stats.drift.is_none());
-                assert!(stats.trim.is_some());
-            } else {
-                let trial = stats.drift.expect("explicit muted trial");
-                if n.is_multiple_of(1000) {
-                    eprintln!("rate_step_s={} rate_state={trial:?}", n / 100);
-                }
-                assert_eq!(trial.disarmed, 0, "{trial:?}");
-            }
+            assert!(stats.trim.is_some());
             assert_eq!(stats.errors + stats.underflows + stats.dropped_samples, 0);
             assert!(stats.muted && stats.silent_samples == stats.rendered_samples);
         }
@@ -461,15 +445,7 @@ fn muted_rate_ledger() {
         stats.decoded * 480,
         stats.played_samples + stats.queued_samples as u64 + stats.trim.map_or(0, |c| c.extra)
     );
-    if software {
-        stats.trim.unwrap().verify_active();
-        return;
-    }
-    let trial = stats.drift.unwrap();
-    assert_eq!(trial.disarmed, 0);
-    assert!(trial.changes >= 1 && trial.active_ticks >= 2400);
-    assert!(trial.active_minimum.is_some_and(|n| n >= 1584));
-    assert!((trial.extra * 100_000).abs_diff(trial.expected as i64) <= 100_000);
+    stats.trim.unwrap().verify_active();
 }
 
 #[test]

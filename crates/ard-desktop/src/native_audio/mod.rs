@@ -71,8 +71,6 @@ pub struct AudioDiagnostics {
     #[cfg(feature = "qa")]
     pub device_elapsed_us: u64,
     #[cfg(feature = "qa")]
-    drift: Option<device::DriftStats>,
-    #[cfg(feature = "qa")]
     pub(crate) trim: Option<trim::Counts>,
     pub wait: deferral::WaitStats,
     #[cfg(feature = "qa")]
@@ -341,8 +339,6 @@ struct Playback {
     stats: AudioDiagnostics,
     retry: Instant,
     last_input: Instant,
-    #[cfg(feature = "qa")]
-    experiment: bool,
 }
 
 impl Playback {
@@ -358,10 +354,6 @@ impl Playback {
     }
 
     fn fail(&mut self, err: AudioError) {
-        #[cfg(feature = "qa")]
-        {
-            self.experiment = false;
-        }
         self.reset();
         self.stats.errors += 1;
         self.stats.last_error = Some(err);
@@ -414,15 +406,9 @@ impl Playback {
             trial.meter.arrival(frame.first_at, good && frame.lost == 0);
         }
         if self.device.is_none() {
-            #[cfg(feature = "qa")]
-            if self.experiment {
-                self.stats.drift = Some(device::DriftStats::unavailable());
-            }
             match Device::open(
                 #[cfg(feature = "qa")]
                 &mut self.stats.startup,
-                #[cfg(feature = "qa")]
-                self.experiment,
             ) {
                 Ok(device) => {
                     self.device = Some(device);
@@ -432,12 +418,6 @@ impl Playback {
                 }
                 Err(error) => self.fail(error.into()),
             }
-        }
-        #[cfg(feature = "qa")]
-        if self.experiment
-            && let Some(device) = &mut self.device
-        {
-            device.note_arrival(frame.first_at, good && frame.lost == 0);
         }
     }
 }
@@ -453,16 +433,10 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
         stats: AudioDiagnostics::default(),
         retry: Instant::now(),
         last_input: Instant::now(),
-        #[cfg(feature = "qa")]
-        experiment: trace.is_some()
-            && shared.muted.load(Ordering::Acquire)
-            && std::env::var("HU_QA_AUDIO_WATER").as_deref() == Ok("1")
-            && std::env::var("HU_QA_AUDIO_DRIFT").as_deref() == Ok("1"),
     };
     #[cfg(feature = "qa")]
     if trace.is_some()
         && shared.muted.load(Ordering::Acquire)
-        && !playback.experiment
         && std::env::var("HU_QA_AUDIO_TRIM").as_deref() == Ok("1")
     {
         playback.pcm.trial = Some(trim::Trial::new());
@@ -509,18 +483,6 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
         if next != revision {
             revision = next;
             playback.reset();
-        }
-        #[cfg(feature = "qa")]
-        if playback.experiment
-            && (!shared.muted.load(Ordering::Acquire)
-                || !trace.as_ref().is_some_and(trace::Trace::recording))
-        {
-            playback.experiment = false;
-            if let Some(device) = &mut playback.device
-                && let Err(error) = device.cancel_experiment()
-            {
-                playback.fail(error.into());
-            }
         }
         #[cfg(feature = "qa")]
         if let Some(trial) = &mut playback.pcm.trial

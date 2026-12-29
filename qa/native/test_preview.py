@@ -55,6 +55,7 @@ class PreviewTest(unittest.TestCase):
             self.exe,
             {
                 "HU_QA_AUDIO_WATER": "1",
+                "HU_QA_AUDIO_TRIM": "1",
                 "HU_QA_STRIPE_CLOCKS": "1",
                 "HU_QA_STRIPE_ESTIMATE": "1",
                 "HU_QA_VIDEO_CATCH_UP": "0",
@@ -68,6 +69,7 @@ class PreviewTest(unittest.TestCase):
             opts["qa_environment"],
             {
                 "AUDIO_WATER": "1",
+                "AUDIO_TRIM": "1",
                 "STRIPE_CLOCKS": "1",
                 "STRIPE_ESTIMATE": "1",
                 "VIDEO_CATCH_UP": "0",
