@@ -187,14 +187,18 @@ impl Chrome {
     }
 
     pub(super) fn tick(&mut self, app: &Studio, ctx: &Context, root: &Path) {
+        let Some(viewer) = app.viewer.as_ref() else {
+            return;
+        };
         let hp = app.config.session == Session::HighPerformance;
         if !fixture(&app.config)
-            || !app.viewer.as_ref().is_some_and(|v| {
-                v.has_frame()
-                    && v.control.display_size() == (if hp { (3840, 2160) } else { (960, 600) })
-                    && (!hp || v.player.is_some())
-                    && v.control.peer_addr().is_ok_and(|p| p.ip().is_loopback())
-            })
+            || !viewer.has_frame()
+            || viewer.control.display_size() != (if hp { (3840, 2160) } else { (960, 600) })
+            || (hp && viewer.player.is_none())
+            || !viewer
+                .control
+                .peer_addr()
+                .is_ok_and(|p| p.ip().is_loopback())
             || matches!(self.steps[self.step], Step::End)
         {
             return;
@@ -210,7 +214,7 @@ impl Chrome {
         }
         match self.steps[self.step] {
             Step::Screens(count, selected) => {
-                if app.monitors.len() != count || app.selected != selected {
+                if viewer.monitors.len() != count || viewer.selected != selected {
                     return;
                 }
             }
@@ -296,7 +300,7 @@ impl Chrome {
                     label,
                     "upload" | "download" | "clipboard" | "input" | "panels-closed"
                 ) {
-                    let exchange = app
+                    let exchange = viewer
                         .exchange
                         .as_ref()
                         .and_then(|panel| panel.current_panel());
@@ -371,12 +375,12 @@ impl Chrome {
                 self.report
                     .push(json!({"name":label,"ok":ok,"size":shot.size,
                     "popup":egui::Popup::is_any_open(ctx),"display":app.display.is_some(),
-                    "exchange":app.exchange.as_ref().and_then(|panel| panel.current_panel()),
+                    "exchange":viewer.exchange.as_ref().and_then(|panel| panel.current_panel()),
                     "input":app.controls.editing(), "input_blocked":app.controls.blocking(),
                     "diagnostics":app.diagnostics.is_some(),"avatar":app.diagnostics.as_ref().is_some_and(|panel| panel.has_icon()),
                     "mini":app.mode.mini,"full":app.mode.fullscreen,"pin":app.bar_pinned,
-                    "monitors":app.monitors.iter().map(|d|d.id).collect::<Vec<_>>(),
-                    "selected":app.selected,
+                    "monitors":viewer.monitors.iter().map(|d|d.id).collect::<Vec<_>>(),
+                    "selected":viewer.selected,
                     "monitor_menu":self.targets.contains_key("monitors"),
                     "monitor_rows":self.targets.contains_key("monitor-all"),
                     "drag":self.drag}));

@@ -231,12 +231,8 @@ impl Panel {
                 input.sources
             ));
         }
-        for (i, m) in app.monitors.iter().enumerate() {
-            let selected = if app.selected == Some(m.id) {
-                "✓ "
-            } else {
-                ""
-            };
+        for (i, m) in v.monitors.iter().enumerate() {
+            let selected = if v.selected == Some(m.id) { "✓ " } else { "" };
             let primary = if m.main {
                 t("主显示器")
             } else {
@@ -307,7 +303,7 @@ impl Panel {
                     t("10 秒提交间隔")
                 ));
             } else {
-                theme::hint(ui, t("最近 10 秒画面更新不足"));
+                theme::hint(ui, t("等待更多画面更新以统计间隔"));
             }
             if let Some(window) = status.pipeline {
                 ui.label(format!(

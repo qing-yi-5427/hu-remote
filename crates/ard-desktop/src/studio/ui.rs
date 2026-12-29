@@ -87,7 +87,7 @@ impl Studio {
             }
         }
         if quick && !v.profile.read_only {
-            if let Some(exchange) = &mut self.exchange {
+            if let Some(exchange) = &mut v.exchange {
                 exchange.send_button(ui, &v.control, &v.profile);
             }
             v.keys_menu(ui, action, t("按键"));
@@ -113,7 +113,7 @@ impl Studio {
                         ui.separator();
                     }
                     if !v.profile.read_only
-                        && let Some(exchange) = &mut self.exchange
+                        && let Some(exchange) = &mut v.exchange
                     {
                         let _rows = exchange.menu(ui, &v.control, &v.profile);
                         #[cfg(feature = "qa")]
@@ -140,49 +140,11 @@ impl Studio {
                         };
                         ui.close();
                     }
-                    if !self.config.is_virtual() && self.monitors.len() > 1 {
-                        let _monitors = ui.menu_button(t("显示器"), |ui| {
-                            let all = ui.selectable_label(self.selected.is_none(), t("所有显示器"));
+                    if !self.config.is_virtual() {
+                        v.monitor_menu(ui, false, |_name, _row| {
                             #[cfg(feature = "qa")]
-                            qa::chrome::target(&mut self.qa, "monitor-all", &all);
-                            if all.clicked() {
-                                let _ = v.control.select_display(None);
-                                ui.close();
-                            }
-                            for (i, monitor) in self.monitors.iter().enumerate() {
-                                let name = format!(
-                                    "{} {} · {} × {}{}",
-                                    t("显示器"),
-                                    i + 1,
-                                    monitor.width,
-                                    monitor.height,
-                                    if monitor.main {
-                                        format!(" · {}", t("主显示器"))
-                                    } else {
-                                        String::new()
-                                    }
-                                );
-                                // A hot-plug can replace a row between pointer down
-                                // and pointer up. Keep the widget bound to its ID.
-                                let row = ui
-                                    .push_id(("monitor", monitor.id), |ui| {
-                                        ui.selectable_label(self.selected == Some(monitor.id), name)
-                                    })
-                                    .inner;
-                                #[cfg(feature = "qa")]
-                                if let Some(name) =
-                                    ["monitor-left", "monitor-main", "monitor-right"].get(i)
-                                {
-                                    qa::chrome::target(&mut self.qa, name, &row);
-                                }
-                                if row.clicked() {
-                                    let _ = v.control.select_display(Some(monitor.id));
-                                    ui.close();
-                                }
-                            }
+                            qa::chrome::target(&mut self.qa, _name, _row);
                         });
-                        #[cfg(feature = "qa")]
-                        qa::chrome::target(&mut self.qa, "monitors", &_monitors.response);
                     }
                     if self.config.is_virtual() && {
                         let display = ui.button(t("显示与音频设置"));
@@ -293,6 +255,7 @@ impl Studio {
     pub(super) fn ui(&mut self, ctx: &egui::Context) {
         let mut action = None;
         let mut overlays = Vec::new();
+        let menu_was_open = egui::Popup::is_any_open(ctx);
         if self.viewer.is_none() && window::fullscreen_pressed(ctx) {
             action = Some(Action::Fullscreen);
         }
@@ -301,8 +264,8 @@ impl Studio {
             && self.diagnostics.is_none()
             && self.licenses.is_none()
             && !self.controls.blocking()
-            && !self.exchange.as_ref().is_some_and(|e| e.blocking())
-            && !egui::Popup::is_any_open(ctx)
+            && !self.viewer.as_ref().is_some_and(Viewer::exchanging)
+            && !menu_was_open
             && !self
                 .viewer
                 .as_ref()
@@ -318,7 +281,7 @@ impl Studio {
                 .frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill))
                 .show(ctx, |ui| self.bar(ui, &mut action));
         } else if self.bar_pinned
-            || egui::Popup::is_any_open(ctx)
+            || menu_was_open
             || ctx.input(|i| {
                 !i.pointer.any_down() && i.pointer.hover_pos().is_some_and(|pos| pos.y <= BAR)
             })
@@ -341,17 +304,12 @@ impl Studio {
             overlays.push(r);
         }
 
-        let mut exchanging = false;
-        if let (Some(exchange), Some(v)) = (&mut self.exchange, &self.viewer) {
-            let blocked = !v.has_frame()
-                || self.licenses.is_some()
+        if let Some(v) = &mut self.viewer {
+            let blocked = self.licenses.is_some()
                 || self.display.is_some()
                 || self.diagnostics.is_some()
-                || self.controls.blocking()
-                || v.editing_text()
-                || egui::Popup::is_any_open(ctx);
-            exchange.tick(ctx, &v.control, &v.profile, blocked);
-            exchanging = exchange.blocking();
+                || self.controls.blocking();
+            v.tick_exchange(ctx, blocked);
         }
         if let Some(page) = &mut self.licenses {
             if let Some(v) = &mut self.viewer {
@@ -364,7 +322,8 @@ impl Studio {
                 self.licenses = None;
             }
         } else if let Some(viewer) = &mut self.viewer {
-            let blocked = exchanging
+            let blocked = menu_was_open
+                || viewer.exchanging()
                 || self.display.is_some()
                 || self.diagnostics.is_some()
                 || self.controls.blocking()
@@ -372,9 +331,6 @@ impl Studio {
                     .iter()
                     .any(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))));
             let pressed = viewer.ui(ctx, self.mode, blocked);
-            if let Some(exchange) = &mut self.exchange {
-                exchange.panel(ctx, &viewer.control);
-            }
             self.input_dialogs(ctx);
             if let Some(mut panel) = self.diagnostics.take()
                 && !panel.show(ctx, self)

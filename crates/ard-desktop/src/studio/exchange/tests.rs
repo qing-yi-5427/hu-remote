@@ -39,6 +39,28 @@ fn delayed_text_and_expired_image_cannot_satisfy_the_next_panel_request() {
 }
 
 #[test]
+fn original_desktop_allows_panel_images_without_changing_text_sync() {
+    let images = ImageSync::default();
+    images.manual_images_only();
+    let now = Instant::now();
+    images.local_image(9);
+    assert!(!images.syncs_images());
+    assert!(images.0.borrow().publishing.is_none());
+    images.request(Read::Automatic, 9, now);
+    images.0.borrow_mut().image("image/png", vec![1], now);
+    assert!(images.completed());
+    assert!(images.0.borrow().reply.is_none());
+    images.request(Read::Automatic, 9, now);
+    assert!(images.text(text("hello")).is_some());
+    assert!(images.begin_manual(Read::Image, 9, now));
+    images.0.borrow_mut().image("image/png", vec![1], now);
+    assert!(matches!(
+        images.0.borrow_mut().reply.take(),
+        Some((_, Reply::Image(..)))
+    ));
+}
+
+#[test]
 fn disable_or_newer_clipboard_revokes_workers_and_pending_paste() {
     for cancel in 0..4 {
         let x = ImageSync::default();

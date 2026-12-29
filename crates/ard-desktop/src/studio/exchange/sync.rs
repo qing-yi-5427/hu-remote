@@ -123,6 +123,7 @@ pub(super) struct Flow {
     recheck: Option<Instant>,
     pub reply: Option<(Ticket, Reply)>,
     pub automatic_completed: bool,
+    manual_images_only: bool,
     pub publishing: Option<Publish>,
     pub delivered: Option<u32>,
     initial: Option<u32>,
@@ -296,7 +297,8 @@ impl Flow {
             }
         } else {
             self.automatic_completed = true;
-            if self.blocked
+            if self.manual_images_only
+                || self.blocked
                 || ticket.sequence == 0
                 || self.publishing.is_some()
                 || self.ready_paste.is_some()
@@ -308,7 +310,7 @@ impl Flow {
     }
 
     pub fn queue(&mut self, sequence: u32, kind: Send) {
-        if sequence == 0 || kind != Send::Manual && self.blocked {
+        if sequence == 0 || kind != Send::Manual && (self.blocked || self.manual_images_only) {
             return;
         }
         let same = self.publishing.is_some_and(|p| p.sequence == sequence);
@@ -345,6 +347,12 @@ impl Flow {
 pub(crate) struct ImageSync(pub(super) Rc<RefCell<Flow>>);
 
 impl ImageSync {
+    pub(crate) fn manual_images_only(&self) {
+        self.0.borrow_mut().manual_images_only = true;
+    }
+    pub(crate) fn syncs_images(&self) -> bool {
+        !self.0.borrow().manual_images_only
+    }
     pub(crate) fn blocked(&self) -> bool {
         let f = self.0.borrow();
         f.blocked || f.applying

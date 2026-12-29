@@ -333,7 +333,7 @@ SSH 标准虚拟会话	Standard session over SSH
 更多操作	More actions
 锁定	Lock
 原屏	Original display
-最近 10 秒画面更新不足	Too few updates in the last 10 s
+等待更多画面更新以统计间隔	Waiting for more frames to measure intervals
 10 秒更新间隔	Update interval (10 s)
 次更新	updates
 次合并	coalesced
@@ -620,3 +620,4 @@ IP、主机名或 vnc:// 地址	IP address, hostname, or vnc:// address
 高性能模式不可用时会提示原因。网络中断仍按自动重连设置处理。	You’ll see why high performance failed. Your reconnect setting still applies to network interruptions.
 本机支持 HEVC 4:4:4 硬件解码，将优先尝试 HEVC。	HEVC 4:4:4 hardware decoding is available. HEVC will be tried first.
 未确认本机支持 HEVC 4:4:4 硬件解码，将使用 H.264。	HEVC 4:4:4 hardware decoding could not be confirmed. This connection will use H.264.
+单独打开文件会话	Open a separate file session

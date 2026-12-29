@@ -639,7 +639,9 @@ impl Clipboard {
         sequence: Sequence,
     ) -> Result<bool, String> {
         let text = windows_text(sequence, || self.send_allowed(control)).map_err(str::to_owned)?;
-        if let Some(images) = &self.images {
+        if let Some(images) = &self.images
+            && images.syncs_images()
+        {
             if let Some(seq) = text.image(explicit, sequence, macdesk_studio::image_sequence) {
                 if !same_copy(sequence, raw::seq_num(), self.send_allowed(control)) {
                     return Err(LOCAL_CHANGED.to_owned());

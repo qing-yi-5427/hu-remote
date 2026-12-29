@@ -29,7 +29,7 @@ use crate::{
     window,
 };
 use ard_core::{
-    AdvancedOptions, Event, MonitorChoice, RemoteDisplay, StudioEvent,
+    AdvancedOptions, Event, MonitorChoice, StudioEvent,
     hp_control::{DisplayRequest, State},
 };
 use ard_links::appearance;
@@ -55,7 +55,6 @@ struct Studio {
     config: Config,
     controls: controls::Controls,
     selection: selection::Selection,
-    exchange: Option<exchange::Exchange>,
     hwnd: isize,
     icon: egui::TextureHandle,
     task: Option<Task>,
@@ -79,9 +78,7 @@ struct Studio {
     resizing: bool,
     minimized: bool,
     state: State,
-    monitors: Vec<RemoteDisplay>,
     resume_monitor: Option<MonitorChoice>,
-    selected: Option<u32>,
     awake: Option<KeepAwake>,
     awake_status: Option<Receiver<AwakeStatus>>,
     keep_status: Option<AwakeStatus>,
@@ -172,7 +169,6 @@ impl Studio {
             config,
             controls: controls::Controls::default(),
             selection: selection::Selection::default(),
-            exchange: None,
             hwnd,
             icon: ctx.load_texture(
                 "Hu Studio",
@@ -203,9 +199,7 @@ impl Studio {
             resizing: false,
             minimized: false,
             state: State::Idle,
-            monitors: vec![],
             resume_monitor: None,
-            selected: None,
             awake: None,
             awake_status: None,
             keep_status: None,
@@ -298,6 +292,7 @@ impl Studio {
             return Err(t("虚拟屏幕尺寸无效。").into());
         }
         let video = self.prepare_video(ctx, req, plan.profile.read_only)?;
+        plan.color = ard_core::FrameQuality::Adaptive;
         plan.advanced = Some(AdvancedOptions {
             view_only: plan.profile.read_only,
             resume_as_viewer: self.paused_control,
@@ -337,7 +332,6 @@ impl Studio {
     fn detach(&mut self) {
         self.controls = controls::Controls::default();
         self.selection = selection::Selection::default();
-        self.exchange = None;
         self.minimized = false;
         self.awake.take();
         self.awake_status = None;
@@ -367,8 +361,6 @@ impl Studio {
         self.session_profile = None;
         self.task = None;
         self.ready_since = None;
-        self.monitors.clear();
-        self.selected = None;
         self.resizing = false;
         self.retry_at = None;
     }
@@ -413,10 +405,6 @@ impl Studio {
             return;
         };
         match event {
-            Event::Studio(StudioEvent::Displays { displays, selected }) => {
-                self.monitors = displays;
-                self.selected = selected;
-            }
             Event::Studio(StudioEvent::VideoState(state)) => {
                 if state == State::Streaming {
                     self.ready_since.get_or_insert_with(Instant::now);
@@ -437,11 +425,6 @@ impl Studio {
             ) => {
                 if let Some(player) = &viewer.player {
                     player.playback.refresh();
-                }
-            }
-            Event::Studio(other) => {
-                if let Some(exchange) = &mut self.exchange {
-                    exchange.event(ctx, &viewer.control, other);
                 }
             }
             event => viewer.event(ctx, event),
@@ -500,11 +483,7 @@ impl Studio {
                             Duration::from_secs(8),
                         );
                     }
-                    if !viewer.profile.read_only {
-                        let exchange = exchange::Exchange::new(self.hwnd);
-                        viewer.bind_exchange(&exchange);
-                        self.exchange = Some(exchange);
-                    }
+                    viewer.enable_exchange(self.hwnd);
                     self.controls.start(
                         self.config.login,
                         viewer.profile.read_only,

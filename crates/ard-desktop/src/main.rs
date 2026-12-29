@@ -700,6 +700,14 @@ impl App {
             Ok(mut plan) => {
                 if !compatibility {
                     plan.profile.virtual_display = false;
+                    if !cfg!(feature = "legacy") && self.profile.auth == Auth::Mac {
+                        // Keep the original viewer's combined desktop, full
+                        // color and window controls on the existing socket.
+                        plan.advanced = Some(ard_core::AdvancedOptions {
+                            view_only: plan.profile.read_only,
+                            ..Default::default()
+                        });
+                    }
                 }
                 plan.discovery_hint = connection::discovery_hint(&self.discovered, &plan.main);
                 self.plan = Some(plan);
@@ -1084,6 +1092,9 @@ impl App {
                         if self.mode.fullscreen {
                             viewer.fullscreen_changed(ctx, true);
                         }
+                        if plan.advanced.is_some() {
+                            viewer.enable_exchange(self.hwnd);
+                        }
                         if let Some(sync) = self.session_clipboard {
                             viewer.set_clipboard(sync);
                         }
@@ -1107,6 +1118,11 @@ impl App {
                     self.task = None;
                     if let Some(viewer) = &self.viewer {
                         self.session_clipboard = Some(viewer.clipboard_enabled());
+                        if let Some(ext) =
+                            self.plan.as_mut().and_then(|plan| plan.advanced.as_mut())
+                        {
+                            ext.resume_monitor = viewer.control.monitor_choice();
+                        }
                     }
                     if self
                         .stable_since
@@ -1327,7 +1343,8 @@ impl eframe::App for App {
             self.locked_ui(ctx);
         } else if let Some(viewer) = &mut self.viewer {
             let modal = self.confirm_type.is_some() || self.verify.is_some();
-            if let Some(action) = viewer.ui(ctx, self.mode, modal) {
+            viewer.tick_exchange(ctx, modal);
+            if let Some(action) = viewer.ui(ctx, self.mode, modal || viewer.exchanging()) {
                 self.viewer_action(ctx, action);
             }
             self.unlock_dialog(ctx);

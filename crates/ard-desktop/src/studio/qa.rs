@@ -223,7 +223,7 @@ impl Probe {
                     "standard_fallback":app.standard_retry,"retiring":app.retiring.is_some(),
                     "virtual_login":v.control.virtual_login_granted(),
                     "outcome":v.control.video_outcome().map(|outcome|format!("{outcome:?}")),
-                    "monitors":app.monitors.len(),"resizing":app.resizing,"minimized":app.minimized,
+                    "monitors":v.monitors.len(),"resizing":app.resizing,"minimized":app.minimized,
                     "awake":match app.keep_status {
                         Some(AwakeStatus::Active) => "active",
                         Some(AwakeStatus::Failed(_)) => "failed",

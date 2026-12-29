@@ -233,6 +233,8 @@ pub struct Plan {
     pub password: Zeroizing<String>,
     pub discovery_hint: Option<IpAddr>,
     pub advanced: Option<ard_core::AdvancedOptions>,
+    // Selecting display tools must not implicitly change color fidelity.
+    pub color: FrameQuality,
     consent: Option<(String, bool)>,
 }
 
@@ -276,6 +278,7 @@ impl Plan {
             password: Zeroizing::new(password.to_owned()),
             discovery_hint: None,
             advanced: None,
+            color: FrameQuality::FullColor,
             consent,
         })
     }
@@ -359,6 +362,7 @@ pub fn start(plan: &Plan, ctx: &egui::Context) -> std::io::Result<Task> {
         password: plan.password.clone(),
         discovery_hint: plan.discovery_hint,
         advanced: plan.advanced.clone(),
+        color: plan.color,
         consent: plan.consent.clone(),
     };
     let context = ctx.clone();
@@ -571,10 +575,8 @@ fn open(
     let quality = |peer| {
         if apple_mode && (force_reduced || ard_links::prefers_reduced_color(peer)) {
             FrameQuality::ReducedColor
-        } else if plan.advanced.is_some() {
-            FrameQuality::Adaptive
         } else {
-            FrameQuality::FullColor
+            plan.color
         }
     };
     let local = |host: &str, port, end, cancel: &ConnectCancellation| {

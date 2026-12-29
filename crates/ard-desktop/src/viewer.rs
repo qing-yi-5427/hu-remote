@@ -60,6 +60,9 @@ pub struct Viewer {
     pub control: SessionControl,
     pub(crate) player: Option<crate::studio::media::Player>,
     pub(crate) studio: bool,
+    pub(crate) exchange: Option<Box<crate::studio::exchange::Exchange>>,
+    pub(crate) monitors: Vec<ard_core::RemoteDisplay>,
+    pub(crate) selected: Option<u32>,
     pub(crate) video_position: Option<macdesk_studio::native_video::Position>,
     info: DesktopInfo,
     pub(crate) profile: Profile,
@@ -149,6 +152,9 @@ impl Viewer {
             control,
             player: None,
             studio: false,
+            exchange: None,
+            monitors: Vec::new(),
+            selected: None,
             video_position: None,
             clipboard: Clipboard::new(hwnd)
                 .directions(profile.clipboard_to_mac, profile.clipboard_to_windows),
@@ -175,6 +181,35 @@ impl Viewer {
 
     pub(crate) fn bind_exchange(&mut self, exchange: &crate::studio::exchange::Exchange) {
         self.clipboard.bind_images(exchange.images());
+    }
+
+    pub(crate) fn enable_exchange(&mut self, hwnd: isize) {
+        if self.profile.read_only {
+            return;
+        }
+        let exchange = Box::new(crate::studio::exchange::Exchange::new(hwnd));
+        // The main original-screen viewer has always synced text only.
+        // Offer image transfers explicitly, without opting users into sync.
+        if !self.studio {
+            exchange.images().manual_images_only();
+        }
+        self.bind_exchange(&exchange);
+        self.exchange = Some(exchange);
+    }
+
+    pub(crate) fn exchanging(&self) -> bool {
+        self.exchange.as_ref().is_some_and(|e| e.blocking())
+    }
+
+    pub(crate) fn tick_exchange(&mut self, ctx: &egui::Context, blocked: bool) {
+        if self.exchange.is_none() {
+            return;
+        }
+        let blocked =
+            blocked || !self.has_frame() || self.editing_text() || egui::Popup::is_any_open(ctx);
+        if let Some(exchange) = &mut self.exchange {
+            exchange.tick(ctx, &self.control, &self.profile, blocked);
+        }
     }
 
     pub(crate) fn editing_text(&self) -> bool {
@@ -208,6 +243,15 @@ impl Viewer {
 
     pub fn event(&mut self, ctx: &egui::Context, event: Event) {
         match event {
+            Event::Studio(ard_core::StudioEvent::Displays { displays, selected }) => {
+                self.monitors = displays;
+                self.selected = selected;
+            }
+            Event::Studio(other) => {
+                if let Some(exchange) = &mut self.exchange {
+                    exchange.event(ctx, &self.control, other);
+                }
+            }
             Event::ClipboardChanged => {
                 self.update_clipboard_focus(ctx);
                 self.clipboard.changed();
@@ -336,6 +380,9 @@ impl Viewer {
     }
 
     pub fn ui(&mut self, ctx: &egui::Context, mode: Mode, modal_open: bool) -> Option<Action> {
+        // Drawing the toolbar can close a popup. The dismissing press
+        // still belongs to the local window for this entire input batch.
+        let modal_open = modal_open || egui::Popup::is_any_open(ctx);
         let mut action = None;
         self.video_position = None;
         if self.player.is_some()
@@ -374,7 +421,8 @@ impl Viewer {
             fullscreen_extent = mode.fullscreen.then(|| ctx.content_rect());
             self.full_toolbar.bounds = Some(self.toolbar(ctx, mode, &mut action));
         }
-        let blocked = egui::Popup::is_any_open(ctx) || self.text_entry || modal_open;
+        let blocked =
+            egui::Popup::is_any_open(ctx) || self.text_entry || modal_open || self.exchanging();
         self.canvas(
             ctx,
             blocked,
@@ -385,6 +433,9 @@ impl Viewer {
         );
         if self.text_entry {
             self.text_window(ctx);
+        }
+        if let Some(exchange) = &mut self.exchange {
+            exchange.panel(ctx, &self.control);
         }
         if let Some(notice) = self.clipboard.poll(ctx, &self.control) {
             self.notice(ctx, notice);
@@ -446,7 +497,7 @@ impl Viewer {
             self.info.height
         ));
         if gaps.is_empty() {
-            ui.label(t("最近 10 秒画面更新不足"));
+            ui.label(t("等待更多画面更新以统计间隔"));
         } else {
             let p95 = gaps[(gaps.len() * 95).div_ceil(100) - 1];
             ui.label(format!(
@@ -470,6 +521,65 @@ impl Viewer {
             stats.framebuffer.decode_micros / n,
             stats.snapshot_micros / n
         ));
+    }
+
+    pub(crate) fn monitor_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        toolbar: bool,
+        mut target: impl FnMut(&'static str, &egui::Response),
+    ) {
+        if self.monitors.len() <= 1 {
+            return;
+        }
+        let contents = |ui: &mut egui::Ui| {
+            let all = ui.selectable_label(self.selected.is_none(), t("所有显示器"));
+            target("monitor-all", &all);
+            if all.clicked() {
+                ui.close();
+                return Some(None);
+            }
+            for (i, monitor) in self.monitors.iter().enumerate() {
+                let name = format!(
+                    "{} {} · {} × {}{}",
+                    t("显示器"),
+                    i + 1,
+                    monitor.width,
+                    monitor.height,
+                    if monitor.main {
+                        format!(" · {}", t("主显示器"))
+                    } else {
+                        String::new()
+                    }
+                );
+                // A hot-plug can replace a row between pointer down and
+                // pointer up. Keep the widget bound to its display ID.
+                let row = ui
+                    .push_id(("monitor", monitor.id), |ui| {
+                        ui.selectable_label(self.selected == Some(monitor.id), name)
+                    })
+                    .inner;
+                if let Some(name) = ["monitor-left", "monitor-main", "monitor-right"].get(i) {
+                    target(name, &row);
+                }
+                if row.clicked() {
+                    ui.close();
+                    return Some(Some(monitor.id));
+                }
+            }
+            None
+        };
+        let menu = if toolbar {
+            theme::command_menu(ui, Glyph::Monitor, t("显示器"), contents)
+        } else {
+            ui.menu_button(t("显示器"), contents)
+        };
+        target("monitors", &menu.response);
+        if let Some(id) = menu.inner.flatten()
+            && let Err(error) = self.control.select_display(id)
+        {
+            self.notice(ui.ctx(), error.to_string());
+        }
     }
 
     fn toolbar(&mut self, ctx: &egui::Context, mode: Mode, action: &mut Option<Action>) -> Rect {
@@ -509,6 +619,10 @@ impl Viewer {
                             theme::hint(ui, format!("{} × {}", self.info.width, self.info.height));
                         }
                     }
+                    // Reserve space after the device name and resolution,
+                    // including the longer English labels and fullscreen exit.
+                    let quick_monitors = !icon_only
+                        && ui.available_width() >= if mode.fullscreen { 735.0 } else { 605.0 };
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if mode.fullscreen && fullscreen_exit(ui, icon_only).clicked() {
                             *action = Some(Action::Fullscreen);
@@ -535,6 +649,9 @@ impl Viewer {
                             {
                                 *action = Some(Action::Pin);
                                 ui.close();
+                            }
+                            if !quick_monitors {
+                                self.monitor_menu(ui, false, |_, _| {});
                             }
                             if ui.button(t("刷新画面")).clicked() {
                                 let _ = self.control.refresh();
@@ -589,12 +706,27 @@ impl Viewer {
                         } else {
                             self.clipboard_menu(ui, ctx, label_for(t("剪贴板")));
                             self.keys_menu(ui, action, label_for(t("按键")));
-                            if theme::command(ui, Glyph::Folder, label_for(t("文件工具")))
+                            let files = label_for(t("文件工具"));
+                            if let Some(exchange) = &mut self.exchange {
+                                theme::command_menu(ui, Glyph::Folder, files, |ui| {
+                                    exchange.menu(ui, &self.control, &self.profile);
+                                    ui.separator();
+                                    if ui.button(t("单独打开文件会话")).clicked() {
+                                        *action = Some(Action::Studio);
+                                        ui.close();
+                                    }
+                                })
+                                .response
+                                .on_hover_text(t("打开文件发送与接收工具"));
+                            } else if theme::command(ui, Glyph::Folder, files)
                                 .on_hover_text(t("打开文件发送与接收工具"))
                                 .clicked()
                             {
                                 *action = Some(Action::Studio);
                             }
+                        }
+                        if quick_monitors {
+                            self.monitor_menu(ui, true, |_, _| {});
                         }
                     });
                 });
