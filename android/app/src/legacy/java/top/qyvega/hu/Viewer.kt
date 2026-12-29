@@ -17,6 +17,7 @@ import java.io.Closeable
 
 internal const val supportsStandardFallback = false
 internal const val supportsStandardQuality = false
+internal const val supportsAudioRecovery = false
 internal fun requestedPixels(@Suppress("UNUSED_PARAMETER") fixed: String): String? = null
 internal const val viewerCreationError = "请更新 Android 系统 WebView"
 internal fun viewerDiagnostics(out: JSONObject) {

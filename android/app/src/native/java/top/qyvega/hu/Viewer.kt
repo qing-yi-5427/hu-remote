@@ -18,6 +18,7 @@ import java.util.concurrent.Semaphore
 
 internal const val supportsStandardFallback = true
 internal const val supportsStandardQuality = true
+internal const val supportsAudioRecovery = true
 /** Use the connection's own bounds and Retina rounding for fixed sizes. */
 internal fun requestedPixels(fixed: String): String? {
     val size = runCatching { SessionNative.displaySize(fixed, 1, 1, 1.0, 1, 1, 0, 0) }.getOrNull()
@@ -217,7 +218,8 @@ internal class Viewer(
                     exchange?.hidden()
                     updateInput()
                 }
-            }, { if (current && attempt == epoch) s.audioInterrupted(this) }).also {
+            }, { if (current && attempt == epoch) s.audioInterrupted(this) },
+                recoverSlowAudio = a.prefs.flag("recoverSlowAudio", true)).also {
                 // First presentation precedes connected(). Inherit mute even across a redial gap.
                 it.mute(s.playbackMuted)
                 it.visibility(window.visible)

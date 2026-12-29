@@ -8,6 +8,7 @@ internal class SessionStats(read: (String) -> Any?) {
     private val codec = (read("codec") as? String)?.takeIf { it == "standard" || it == "h264" || it == "hevc" }
         ?: if (updates != null) "standard" else "unknown"
     private val hardware = read("hardware") as? Boolean
+    private val slowAudio = read("audioSlowFallback") == true
     private val decoder = (read("decoder") as? String)?.take(80)?.trim().orEmpty()
 
     // The local decoder name, profile and arbitrary bridge fields must never appear in a report.
@@ -74,6 +75,7 @@ internal class SessionStats(read: (String) -> Any?) {
             val audio = listOfNotNull(metric("audioQueueMs")?.let { t("音频缓冲") + "   $it ms" },
                 metric("audioUnderruns")?.let { t("欠载") + " $it" })
             if (audio.isNotEmpty()) add(audio.joinToString("   ·   "))
+            if (slowAudio) add(t("系统音频解码过慢，已切换到兼容解码器。"))
             metric("backlog")?.let { add(t("解码积压") + "   " + it) }
             metric("lost")?.let { add(t("丢包") + "   " + it) }
             metric("mediaRejected")?.let { add(t("媒体拒收") + "   " + it) }

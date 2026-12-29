@@ -32,6 +32,7 @@ internal class NativePlayback(
     private val cadence: Boolean = false,
     private val parallel: Boolean = false,
     private val planeSlots: Boolean = false,
+    private val recoverSlowAudio: Boolean = true,
 ) : Closeable {
     companion object {
         @Volatile internal var testPanelVote = false
@@ -98,7 +99,7 @@ internal class NativePlayback(
             require(stripes == 1 || stripes == 4)
             val mode = if (activity.window.isWideColorGamut) flags or 1 else flags
             audio = AacPlayback(activity, ::fetch, ::audioStatus, { main { interrupted() } },
-                audioOutput?.invoke(), outputTiming) { token, pcm ->
+                audioOutput?.invoke(), outputTiming, recoverSlowAudio) { token, pcm ->
                 SessionNative.decodeEld(handle, epoch, id, token, pcm)
             }.also { it.mute(true) }
             layer = VideoLayer(parent,width,height,stripes,mode,previous?.layer,::status,this)
@@ -286,6 +287,7 @@ internal class NativePlayback(
                 .put("audioHardware",playback?.hardware).put("audioErrors",audioErrors)
                 .put("audioBackend",playback?.backend).put("audioQueueDrops",playback?.dropped)
                 .put("audioRestarts",playback?.restarts).put("audioFailure",playback?.lastCodecFailure)
+                .put("audioSlowFallback",playback?.slowFallback == true && playback.backend == "FFmpeg")
                 .put("decoderErrors",decoderErrors).put("generationAgeMs",now-started)
                 .put("activeCadence",cadence)
             outputTiming?.rates?.let { rates ->

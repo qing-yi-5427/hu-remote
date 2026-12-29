@@ -24,6 +24,7 @@ internal class AacPlayback(
     interrupted: () -> Unit,
     audio: PcmOutput? = null,
     private val timing: OutputTiming? = null,
+    private val recoverSlowAudio: Boolean = true,
     private val software: ((Int, ByteArray) -> Int)? = null,
 ) : MediaCodec.Callback(), Closeable {
     private class UnitIn(val token: Int, val size: Int, val concealed: Int, val epoch: Int)
@@ -61,6 +62,36 @@ internal class AacPlayback(
         private set
     @Volatile var hardware = false
         private set
+    @Volatile var slowFallback = false
+        private set
+
+    // MediaCodec can stop returning PCM without ever raising onError. Arm
+    // only when a real queue has formed, never poll during normal playback.
+    private var watchedEpoch: Int? = null
+    private val delayedSwitch = Runnable {
+        val epoch = watchedEpoch
+        watchedEpoch = null
+        if (epoch == session.get() && backlogged()) {
+            slowFallback = true
+            restarts++
+            candidates.clear()
+            releaseDecoder(retry = true)
+            start()
+        }
+    }
+
+    private fun backlogged() = codec != null && software != null && recoverSlowAudio &&
+        !closed.get() && !failed && !muted && queued.size + waiting.size >= 12
+
+    private fun watchBacklog() {
+        val epoch = if (backlogged()) session.get() else null
+        if (watchedEpoch == epoch) return
+        if (watchedEpoch != null) worker.removeCallbacks(delayedSwitch)
+        watchedEpoch = epoch
+        // 120 ms of unconfirmed input must persist for another 180 ms.
+        // Even a completely stalled codec then has room in the 64-unit queue.
+        if (epoch != null) worker.postDelayed(delayedSwitch, 180)
+    }
 
     init {
         worker.post {
@@ -162,6 +193,7 @@ internal class AacPlayback(
     private fun releaseDecoder(retry: Boolean = false) {
         val previous = codec
         codec = null
+        watchBacklog()
         input.clear()
         // Keep each original token until the decoder returns its PCM. If
         // an OEM codec disappears mid-session the replacement must receive
@@ -186,6 +218,7 @@ internal class AacPlayback(
                 else {
                     queued.addLast(UnitIn(token, size, concealed, epoch))
                     guard(1) { pump() }
+                    watchBacklog()
                 }
             }) discard(token)
     }
@@ -277,6 +310,7 @@ internal class AacPlayback(
                 }
             } finally {
                 codec.releaseOutputBuffer(index, false)
+                watchBacklog()
             }
         }
     }
@@ -290,6 +324,7 @@ internal class AacPlayback(
         muted = value
         session.incrementAndGet()
         audio.mute(value)
+        worker.post { watchBacklog() }
     }
 
     override fun close() {

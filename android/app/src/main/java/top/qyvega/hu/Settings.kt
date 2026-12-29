@@ -242,6 +242,11 @@ internal class Settings(a: MainActivity) : Design(a) {
         connection.add(hint(t("仅在前台高性能会话中启用，可能增加耗电或降低吞吐量。")).apply { pad(10,5) })
         connection.add(switch("自动同步剪贴板",prefs.flag("sync",true)) { prefs.set("sync",it) })
         connection.add(switch("返回桌面时进入画中画",prefs.flag("pip")) { prefs.set("pip",it) })
+        if (supportsAudioRecovery) {
+            connection.add(switch("声音持续卡顿时切换解码器",prefs.flag("recoverSlowAudio",true)) {
+                prefs.set("recoverSlowAudio",it)
+            })
+        }
         connection.add(switch("后台继续播放声音",prefs.flag("backgroundAudio",true)) { prefs.set("backgroundAudio",it) })
         val timeout = prefs.value("timeout","10").toIntOrNull() ?: 10
         fun duration(minutes: Int) = when (minutes) {
