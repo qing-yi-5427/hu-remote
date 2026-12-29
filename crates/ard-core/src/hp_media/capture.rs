@@ -408,6 +408,38 @@ impl<T> CaptureQueue<T> {
         Ok(())
     }
 
+    /// After losing compressed input, only resume from a complete independent
+    /// desktop. The caller must submit these units in order before presenting.
+    /// Mark the same cut used by the assembler so old callbacks cannot fill
+    /// missing rows. No decoder resources are released under the inbox lock.
+    pub fn mark_restart(&self, waiting: &VecDeque<VideoPicture>) -> bool {
+        let Some(first) = waiting.front() else {
+            return false;
+        };
+        let count = usize::from(self.config.answer.video.stripes);
+        if self.held
+            || self.stats.commits == 0
+            || !matches!(count, 1 | 4)
+            || waiting.len() < count
+            || !first.random_access
+            || self.last_don.is_none_or(|don| first.don <= don)
+            || self
+                .latest
+                .is_none_or(|last| extend(last, first.frame) <= last)
+            || !waiting.iter().take(count).enumerate().all(|(i, p)| {
+                p.generation == self.config.generation
+                    && p.codec == self.config.codec
+                    && first.don.checked_add(i as u64) == Some(p.don)
+                    && p.stripe as usize == i
+                    && p.frame == first.frame
+            })
+        {
+            return false;
+        }
+        first.assembly.repair_at(first.don);
+        first.assembly.repair_floor() == first.don
+    }
+
     /// Retire a decoder token explicitly consumed as a reference without
     /// producing an output. Never use this to skip an unsubmitted access unit.
     pub fn retire(&mut self, don: u64) -> bool {

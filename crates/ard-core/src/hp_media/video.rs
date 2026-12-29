@@ -107,7 +107,9 @@ impl AssemblyGate {
     // Publish the cut before clearing the hole. Decoder callbacks and poll()
     // can run before the first replacement unit reaches the presentation queue.
     pub(super) fn repair_at(&self, don: u64) {
-        self.0.repair_floor.store(don, Ordering::Release);
+        // An independent decoder restart may be selected while the network
+        // has already advanced to a later complete replacement.
+        self.0.repair_floor.fetch_max(don, Ordering::Release);
     }
 
     pub(super) fn repair_floor(&self) -> u64 {

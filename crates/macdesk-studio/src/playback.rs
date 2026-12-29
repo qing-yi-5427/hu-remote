@@ -24,6 +24,7 @@ use std::{
 };
 
 const MAX_INPUT: usize = 128;
+const REFRESH_LIMIT: Duration = Duration::from_millis(200);
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Only the negotiated picture details are needed at the presentation
@@ -120,14 +121,52 @@ struct Pending {
 }
 
 impl Pending {
+    fn pop(&mut self) -> Option<VideoPicture> {
+        let picture = self.pictures.pop_front()?;
+        self.bytes -= picture.data.len();
+        #[cfg(feature = "qa")]
+        self.pressure.pop();
+        Some(picture)
+    }
+
+    fn collect(
+        &mut self,
+        batch: &mut Vec<VideoPicture>,
+        stream: Option<&mut Stream>,
+    ) -> Option<u64> {
+        let overflow = self.overflow.take();
+        if overflow.is_none()
+            && let Some(active) = stream
+            && let Some(until) = active.refresh_until
+            && self
+                .pictures
+                .front()
+                .is_none_or(|p| p.generation == active.config.generation)
+        {
+            if Instant::now() >= until {
+                self.clear_pictures();
+                return Some(active.config.generation);
+            }
+            // Keep at most an incomplete candidate between wakes. A stripe
+            // is not a safe point to restart a shared prediction chain.
+            let stripes = usize::from(active.config.answer.video.stripes);
+            while self.pictures.len() >= stripes && !active.queue.mark_restart(&self.pictures) {
+                self.pop();
+            }
+            if self.pictures.len() < stripes {
+                return None;
+            }
+            active.refresh_until = None;
+        }
+        self.take_batch(batch);
+        overflow
+    }
+
     fn take_batch(&mut self, batch: &mut Vec<VideoPicture>) {
         while batch.len() < BATCH {
-            let Some(picture) = self.pictures.pop_front() else {
+            let Some(picture) = self.pop() else {
                 break;
             };
-            self.bytes -= picture.data.len();
-            #[cfg(feature = "qa")]
-            self.pressure.pop();
             batch.push(picture);
         }
     }
@@ -199,8 +238,8 @@ impl VideoInput {
             }
             if pending.pictures.len() >= MAX_INPUT || picture.data.len() > MAX_BYTES - pending.bytes
             {
-                // Never skip an arbitrary inter-coded picture then continue
-                // decoding a corrupted chain. Ask for a fresh generation.
+                // Never decode a broken prediction chain. The GPU owner can
+                // request a complete replacement or retire this generation.
                 pending.overflow = Some(picture.generation);
                 pending.clear_pictures();
             } else {
@@ -377,6 +416,7 @@ struct Stream {
     acknowledged: bool,
     waiting_for: Option<&'static str>,
     prepared: Option<Presented>,
+    refresh_until: Option<Instant>,
 }
 
 impl Stream {
@@ -401,6 +441,7 @@ impl Stream {
             acknowledged: false,
             waiting_for: None,
             prepared: None,
+            refresh_until: None,
         })
     }
 
@@ -600,9 +641,14 @@ fn run(
     loop {
         batch.clear();
         let now = Instant::now();
+        let mut required = 1;
         let timeout = stream
             .as_ref()
             .and_then(|s| {
+                if let Some(until) = s.refresh_until {
+                    required = usize::from(s.config.answer.video.stripes);
+                    return Some(until);
+                }
                 let sample = s
                     .cursor
                     .deadline()
@@ -617,7 +663,11 @@ fn run(
             inbox
                 .wake
                 .wait_timeout_while(state, timeout, |s| {
-                    !s.stop && !s.dirty && !s.moved && s.pictures.is_empty() && s.overflow.is_none()
+                    !s.stop
+                        && !s.dirty
+                        && !s.moved
+                        && s.pictures.len() < required
+                        && s.overflow.is_none()
                 })
                 .unwrap()
                 .0
@@ -633,15 +683,15 @@ fn run(
         if dirty {
             position.clone_from(&pending.position);
         }
-        let overflow = pending.overflow.take();
         let input = pending.input.take();
         pending.moved = false;
         let pointer = pending.pointer;
         let overlay = pending.overlay.clone();
         #[cfg(feature = "qa")]
         if !dirty
-            && overflow.is_none()
+            && pending.overflow.is_none()
             && let Some(active) = &mut stream
+            && active.refresh_until.is_none()
             && active.attached
             && active.waiting_for.is_none()
         {
@@ -649,7 +699,7 @@ fn run(
                 .pressure
                 .consider(&pending.pictures, &mut active.queue, &mut active.gpu);
         }
-        pending.take_batch(&mut batch);
+        let overflow = pending.collect(&mut batch, stream.as_mut());
         let age = pending.pictures.front().map_or(0, |p| {
             p.first_at.elapsed().as_millis().min(u128::from(u32::MAX)) as u32
         });
@@ -706,23 +756,34 @@ fn run(
                     return Err(OVERFLOW);
                 };
                 if !active.queue.holding() {
-                    if active.visible().is_none() || active.prepared.is_some() {
-                        return Err(OVERFLOW);
+                    let retry = active.refresh_until.take().is_some();
+                    if !retry {
+                        if active.visible().is_none() || active.prepared.is_some() {
+                            return Err(OVERFLOW);
+                        }
+                        active.cursor.reset();
+                        active.gpu.pointer(None)?;
+                        observe(Notice::Failed {
+                            generation,
+                            detail: OVERFLOW,
+                            retaining_picture: true,
+                        });
                     }
-                    // The compressed chain is broken but the attached image
-                    // and audio still belong to the authorized stream. Retire
-                    // the old decoder at the usual generation handoff.
-                    active.queue.hold();
-                    active.cursor.reset();
-                    active.gpu.pointer(None)?;
-                    control
-                        .video_queue_overflow(generation)
-                        .map_err(|_| OVERFLOW)?;
-                    observe(Notice::Failed {
-                        generation,
-                        detail: OVERFLOW,
-                        retaining_picture: true,
-                    });
+                    // Keep the attached surface and audio running while a
+                    // complete refresh can still repair this generation. A
+                    // second overflow or timeout uses normal bounded recovery.
+                    if !retry
+                        && config.feedback.full_intra
+                        && matches!(config.answer.video.stripes, 1 | 4)
+                        && control.request_intra_for(generation).is_ok()
+                    {
+                        active.refresh_until = Some(Instant::now() + REFRESH_LIMIT);
+                    } else {
+                        active.queue.hold();
+                        control
+                            .video_queue_overflow(generation)
+                            .map_err(|_| OVERFLOW)?;
+                    }
                 }
             }
             if stream.is_none() {
@@ -735,7 +796,7 @@ fn run(
                 )?);
             }
             let active = stream.as_mut().unwrap();
-            if active.queue.holding() {
+            if active.queue.holding() || active.refresh_until.is_some() {
                 // Still honor clipping, window withdrawal and virtual-display
                 // revocation. Do not submit another access unit or frame.
                 return active.publish(&control, position.as_ref(), dirty, &observe);

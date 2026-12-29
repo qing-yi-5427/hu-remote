@@ -40,7 +40,13 @@ impl Fixture {
     }
 
     fn submit_stamp(&mut self, don: u64, frame: u16, stripe: u8, sender_ntp: Option<u64>) {
-        let p = VideoPicture {
+        let mut p = self.unit(don, frame, stripe);
+        p.stamp.sender_ntp = sender_ntp;
+        self.queue.submit(&p).unwrap();
+    }
+
+    fn unit(&self, don: u64, frame: u16, stripe: u8) -> VideoPicture {
+        VideoPicture {
             generation: self.config.generation,
             don,
             frame,
@@ -51,13 +57,9 @@ impl Fixture {
             data: Vec::new(),
             timestamp: 0,
             first_at: self.now,
-            stamp: MediaStamp {
-                sender_ntp,
-                ..MediaStamp::arrival(self.now)
-            },
+            stamp: MediaStamp::arrival(self.now),
             assembly: self.gate.clone(),
-        };
-        self.queue.submit(&p).unwrap();
+        }
     }
 
     fn decode(&mut self, don: u64) {
@@ -117,6 +119,33 @@ fn late_batch_cannot_publish_half_a_capture_during_handoff() {
     f.decode(9);
     f.drain();
     assert_eq!(&f.last[..3], &[3, 12, 1]);
+}
+
+#[test]
+fn decoder_restart_needs_a_whole_newer_capture_and_cannot_undo_a_network_repair() {
+    let mut f = Fixture::new(VideoCodec::Hevc);
+    f.full(65534, 0);
+    f.submit(4, 65535, 0);
+    f.decode(4);
+    let mut pending =
+        std::collections::VecDeque::from_iter((0..4).map(|i| f.unit(20 + u64::from(i), 0, i)));
+    assert!(!f.queue.mark_restart(&pending));
+    pending[0].random_access = true;
+    pending[3].frame = 1;
+    assert!(!f.queue.mark_restart(&pending));
+    pending[3].frame = 0;
+    pending[2].stripe = 1;
+    assert!(!f.queue.mark_restart(&pending));
+    pending[2].stripe = 2;
+    pending[2].don += 1;
+    assert!(!f.queue.mark_restart(&pending));
+    pending[2].don -= 1;
+    assert_eq!(f.gate.repair_floor(), 0);
+    assert!(f.queue.mark_restart(&pending));
+    assert_eq!(f.gate.repair_floor(), 20);
+    f.gate.repair_at(40);
+    assert!(!f.queue.mark_restart(&pending));
+    assert_eq!(f.gate.repair_floor(), 40);
 }
 
 #[test]
