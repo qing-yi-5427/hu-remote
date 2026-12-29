@@ -697,6 +697,61 @@ impl Viewer {
         }
     }
 
+    fn window_options(
+        &mut self,
+        ui: &mut egui::Ui,
+        mode: Mode,
+        quick_monitors: bool,
+        action: &mut Option<Action>,
+    ) {
+        if ui
+            .button(if mode.mini {
+                t("恢复窗口")
+            } else {
+                t("小窗模式")
+            })
+            .clicked()
+        {
+            *action = Some(Action::Mini);
+            ui.close();
+        }
+        if ui
+            .button(if mode.pin {
+                t("取消置顶")
+            } else {
+                t("窗口置顶")
+            })
+            .clicked()
+        {
+            *action = Some(Action::Pin);
+            ui.close();
+        }
+        if !quick_monitors {
+            self.monitor_menu(ui, false, |_, _| {});
+        }
+        self.quality_menu(ui);
+        if ui.button(t("刷新画面")).clicked() {
+            let _ = self.control.refresh();
+            ui.close();
+        }
+        ui.separator();
+        if !self.profile.read_only
+            && ui
+                .checkbox(&mut self.profile.reverse_scroll, t("反转鼠标滚动方向"))
+                .changed()
+        {
+            *action = Some(Action::ReverseScroll(self.profile.reverse_scroll));
+        }
+        if let Some(choice) = ui
+            .menu_button(t("外观"), theme::appearance_choices)
+            .inner
+            .flatten()
+        {
+            *action = Some(Action::Appearance(choice));
+        }
+        self.diagnostics(ui);
+    }
+
     fn toolbar(&mut self, ctx: &egui::Context, mode: Mode, action: &mut Option<Action>) -> Rect {
         toolbar_panel(ctx)
             .show(ctx, |ui| {
@@ -743,55 +798,16 @@ impl Viewer {
                             *action = Some(Action::Fullscreen);
                         }
                         theme::command_menu(ui, Glyph::Window, label_for(t("窗口")), |ui| {
-                            if ui
-                                .button(if mode.mini {
-                                    t("恢复窗口")
-                                } else {
-                                    t("小窗模式")
-                                })
-                                .clicked()
-                            {
-                                *action = Some(Action::Mini);
-                                ui.close();
-                            }
-                            if ui
-                                .button(if mode.pin {
-                                    t("取消置顶")
-                                } else {
-                                    t("窗口置顶")
-                                })
-                                .clicked()
-                            {
-                                *action = Some(Action::Pin);
-                                ui.close();
-                            }
-                            if !quick_monitors {
-                                self.monitor_menu(ui, false, |_, _| {});
-                            }
-                            self.quality_menu(ui);
-                            if ui.button(t("刷新画面")).clicked() {
-                                let _ = self.control.refresh();
-                                ui.close();
-                            }
-                            ui.separator();
-                            if !self.profile.read_only
-                                && ui
-                                    .checkbox(
-                                        &mut self.profile.reverse_scroll,
-                                        t("反转鼠标滚动方向"),
-                                    )
-                                    .changed()
-                            {
-                                *action = Some(Action::ReverseScroll(self.profile.reverse_scroll));
-                            }
-                            if let Some(choice) = ui
-                                .menu_button(t("外观"), theme::appearance_choices)
-                                .inner
-                                .flatten()
-                            {
-                                *action = Some(Action::Appearance(choice));
-                            }
-                            self.diagnostics(ui);
+                            let bounds = ui.ctx().content_rect().size();
+                            ui.set_width((bounds.x - 30.).clamp(135., 266.));
+                            theme::menu_scroll(ui);
+                            egui::ScrollArea::vertical()
+                                .id_salt("window-menu")
+                                .max_height((bounds.y - 98.).max(60.))
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    self.window_options(ui, mode, quick_monitors, action)
+                                });
                         })
                         .response
                         .on_hover_text(t("窗口选项"));
