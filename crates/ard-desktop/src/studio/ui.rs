@@ -166,10 +166,7 @@ impl Studio {
                     #[cfg(feature = "qa")]
                     qa::chrome::target(&mut self.qa, "input", &_input);
                     ui.separator();
-                    if ui.button(t("适应窗口 / 原始像素")).clicked() {
-                        v.toggle_actual();
-                        ui.close();
-                    }
+                    v.scale_menu(ui);
                     if ui.button(t("刷新画面")).clicked() {
                         let _ = v.control.refresh();
                         ui.close();

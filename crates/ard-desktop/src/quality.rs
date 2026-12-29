@@ -124,7 +124,23 @@ impl Viewer {
         };
         let mut next = self.profile.quality;
         let title = tf("标准画质 · {}", &[&label(Some(current))]);
-        ui.menu_button(title, |ui| {
+        // Scrolling can move this row under a stationary pointer. If a flyout
+        // would cover its parent, require a deliberate click to open it.
+        use egui::containers::menu::{MenuState, SubMenu, SubMenuButton};
+        let button = ui.add(egui::Button::new(title).right_text(SubMenuButton::RIGHT_ARROW));
+        let id = SubMenu::id_from_widget_id(button.id);
+        let open = MenuState::from_ui(ui, |state, _| state.open_item == Some(id));
+        let viewport = ui.ctx().content_rect();
+        let room =
+            (button.rect.left() - viewport.left()).max(viewport.right() - button.rect.right());
+        let width = ui.available_width();
+        let margin = egui::Frame::menu(ui.style()).total_margin().sum().x;
+        if !open && !button.clicked() && room < width + 2.0 * margin {
+            return;
+        }
+        SubMenu::new().show(ui, &button, |ui| {
+            ui.set_width(width);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             choices(ui, &mut next);
             theme::hint(ui, t("只影响本次连接，自动重连时保留。"));
         });

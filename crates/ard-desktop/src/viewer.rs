@@ -199,6 +199,19 @@ enum Scale {
     Zoom(f32),
 }
 
+impl Scale {
+    // A pinch is neither Fit nor Actual, even at 100% logical scale on a HiDPI screen.
+    fn menu_actions(self) -> &'static [(Self, &'static str)] {
+        const FIT: (Scale, &str) = (Scale::Fit, "适应窗口");
+        const ACTUAL: (Scale, &str) = (Scale::Actual, "显示原始像素 (1∶1)");
+        match self {
+            Self::Fit => &[ACTUAL],
+            Self::Actual => &[FIT],
+            Self::Zoom(_) => &[FIT, ACTUAL],
+        }
+    }
+}
+
 /// Local view preferences for retrying this connection only. Never
 /// transfer a drag, pending input, clipboard data or remote pixels.
 #[derive(Clone, Copy, Default)]
@@ -430,13 +443,31 @@ impl Viewer {
         self.control.recycle_frame(frame);
     }
 
+    fn select_scale(&mut self, scale: Scale) {
+        self.scale = scale;
+        self.pan = Pan::default();
+    }
+
     pub(crate) fn toggle_actual(&mut self) {
-        self.scale = if self.scale == Scale::Actual {
+        self.select_scale(if self.scale == Scale::Actual {
             Scale::Fit
         } else {
             Scale::Actual
-        };
-        self.pan = Pan::default();
+        });
+    }
+
+    pub(crate) fn scale_menu(&mut self, ui: &mut egui::Ui) {
+        for &(target, label) in self.scale.menu_actions() {
+            let mut item = ui.button(t(label));
+            if target == Scale::Actual {
+                item = item.on_hover_text(Pan::hint(&self.profile));
+            }
+            if item.clicked() {
+                self.select_scale(target);
+                ui.close();
+                break;
+            }
+        }
     }
 
     pub fn has_frame(&self) -> bool {
@@ -868,11 +899,7 @@ impl Viewer {
                             }),
                         )
                         .on_hover_text(if self.scale == Scale::Actual {
-                            if Pan::shortcut(&self.profile).ctrl {
-                                t("原始像素尺寸。按住 Ctrl+Alt 并拖动可平移。")
-                            } else {
-                                t("原始像素尺寸。按住 Alt 并拖动可平移。")
-                            }
+                            Pan::hint(&self.profile)
                         } else {
                             t("单击切换为原始像素尺寸。")
                         })
@@ -1284,6 +1311,14 @@ fn fullscreen_exit(ui: &mut egui::Ui, icon_only: bool) -> egui::Response {
 }
 
 impl Pan {
+    fn hint(profile: &Profile) -> &'static str {
+        if Self::shortcut(profile).ctrl {
+            t("原始像素尺寸。按住 Ctrl+Alt 并拖动可平移。")
+        } else {
+            t("原始像素尺寸。按住 Alt 并拖动可平移。")
+        }
+    }
+
     fn shortcut(profile: &Profile) -> egui::Modifiers {
         // Alt-click must reach the Mac when it means Command or Control.
         if profile.read_only || profile.modifier_layout().as_str().ends_with('o') {
@@ -1769,6 +1804,18 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::ALT,
         }
+    }
+
+    #[test]
+    fn pinched_view_can_fit_or_show_physical_pixels_in_one_step() {
+        for scale in [Scale::Zoom(0.75), Scale::Zoom(1.0), Scale::Zoom(1.25)] {
+            let choices = scale.menu_actions();
+            assert!(
+                choices.len() == 2 && choices[0].0 == Scale::Fit && choices[1].0 == Scale::Actual
+            );
+        }
+        assert!(matches!(Scale::Fit.menu_actions(), [(Scale::Actual, _)]));
+        assert!(matches!(Scale::Actual.menu_actions(), [(Scale::Fit, _)]));
     }
 
     #[test]
