@@ -3,6 +3,7 @@ package top.qyvega.hu
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
@@ -88,8 +89,16 @@ class NativeApprovalAndroidTest {
                             }
                         }
                     }
+                    if (case == "control-disconnect") scenario.moveToState(Lifecycle.State.CREATED)
                     send(3)
                     expect(3)
+                    if (case == "control-disconnect") {
+                        scenario.until("closed in background") { a ->
+                            assertFalse(a.foreground || a.dialogs.any { it.isShowing })
+                            a.session == null
+                        }
+                        scenario.moveToState(Lifecycle.State.RESUMED)
+                    }
                 }
                 if (case == "observe-cancel" || approve && case != "control-disconnect") {
                     scenario.onActivity { a -> checkNotNull(a.session).end() }
@@ -104,6 +113,11 @@ class NativeApprovalAndroidTest {
                         }
                     }
                 }
+                if (case == "control-disconnect") {
+                    scenario.onActivity { it.dialogs.single { d -> d.isShowing }.dismiss() }
+                    scenario.moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
+                    scenario.onActivity { assertTrue(it.dialogs.none { d -> d.isShowing }) }
+                }
                 send(4)
                 expect(4)
             }
@@ -116,16 +130,19 @@ class NativeApprovalAndroidTest {
         val prefs = Preferences(context)
         val sync = prefs.flag("sync", true)
         val reconnect = prefs.flag("reconnect", true)
+        val timeout = prefs.value("timeout", "10")
         val discover = prefs.flag("discover", false)
         try {
             prefs.set("discover", false)
             prefs.set("sync", false)
             prefs.set("reconnect", true)
+            prefs.set("timeout", "10")
             listOf("observe", "control", "control-readonly", "control-disconnect",
                 "observe-denied", "control-unsupported", "observe-cancel").forEachIndexed(::exercise)
         } finally {
             prefs.set("sync", sync)
             prefs.set("reconnect", reconnect)
+            prefs.set("timeout", timeout)
             prefs.set("discover", discover)
         }
     }

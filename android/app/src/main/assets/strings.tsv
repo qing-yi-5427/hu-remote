@@ -164,6 +164,7 @@ SSH 用户（默认同上）	SSH 使用者（預設同上）	SSH user (same by d
 后台继续播放声音	在背景繼續播放音訊	Keep playing audio in background	バックグラウンドで音声を再生	백그라운드 오디오 재생	Ton im Hintergrund weiter abspielen	Continuer l’audio en arrière-plan	Reproducir audio en segundo plano
 立即断开	立即中斷	Disconnect immediately	すぐに切断	즉시 연결 끊기	Sofort trennen	Déconnexion immédiate	Desconectar de inmediato
 保持连接	保持連線	Stay connected	接続を維持	연결 유지	Verbunden bleiben	Rester connecté	Mantener la conexión
+已达到后台超时时间，连接已断开。	已達背景逾時時間，連線已中斷。	Disconnected when the background time limit was reached.	バックグラウンドの制限時間に達したため切断しました。	백그라운드 제한 시간에 도달하여 연결이 끊겼습니다.	Die Verbindung wurde nach Ablauf des Zeitlimits im Hintergrund getrennt.	La connexion a été fermée à la fin du délai en arrière-plan.	Se ha cerrado la conexión al agotarse el tiempo en segundo plano.
 后台超时	背景逾時	Background timeout	バックグラウンドの制限時間	백그라운드 제한 시간	Zeitlimit im Hintergrund	Délai en arrière-plan	Límite en segundo plano
 隐私与安全	隱私權與安全性	Privacy & security	プライバシーとセキュリティ	개인정보 보호 및 보안	Datenschutz und Sicherheit	Confidentialité et sécurité	Privacidad y seguridad
 应用锁	App 鎖定	App lock	アプリロック	앱 잠금	App-Sperre	Verrouillage de l’app	Bloqueo de la app

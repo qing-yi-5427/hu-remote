@@ -20,6 +20,11 @@ import java.util.UUID
 internal class RetryChoices(val observing: Boolean, val muted: Boolean,
                            val quality: StandardQuality, val captures: CaptureChoices)
 
+// Held only by the current Activity while it waits to become interactive.
+// No Login, Session, Activity, or callback survives through this notice.
+internal class SessionNotice(val profile: Profile, val message: String,
+                             val retry: RetryChoices?, val backgroundTimeout: Boolean)
+
 internal class RemoteSession(
     a: MainActivity,
     val profile: Profile,
@@ -109,7 +114,9 @@ internal class RemoteSession(
     private var imeHeight=0
     private val held=mutableMapOf<String,TextView>()
     private val timeout=Runnable { fail(t("连接超时"), retry=true) }
-    private val backgroundEnd=Runnable { end() }
+    private val backgroundEnd=Runnable {
+        if (!outputVisible) finishWithNotice(t("已达到后台超时时间，连接已断开。"), retry=true, backgroundTimeout=true)
+    }
     private val diagnostics=object : Runnable {
         override fun run() {
             if (ended || !ready || !a.foreground) return
@@ -729,15 +736,18 @@ internal class RemoteSession(
         else showTools()
     }
 
-    fun fail(message: String, retry: Boolean = false) {
+    fun fail(message: String, retry: Boolean = false) =
+        finishWithNotice(message, retry, backgroundTimeout=false)
+
+    private fun finishWithNotice(message: String, retry: Boolean, backgroundTimeout: Boolean) {
         if (ended) return
         end()
-        if (!a.foreground || a.isFinishing || a.isDestroyed) return
+        if (a.isFinishing || a.isDestroyed) return
         val choices = if (retry && saved && profile.auth=="account" && profile.remember && !authFailed && !hostError) {
             captures.lostControl()
             RetryChoices(observing,audio.muted,standardQuality,captures)
         } else null
-        a.home?.connectionFailed(profile,message,choices)
+        a.sessionEnded(SessionNotice(profile, message, choices, backgroundTimeout))
     }
 
     fun end(returnHome: Boolean = true) {

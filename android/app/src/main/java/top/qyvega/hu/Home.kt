@@ -220,14 +220,19 @@ internal class Home(a: MainActivity) : Design(a) {
         }
     }
 
-    fun connectionFailed(profile: Profile, message: String, retry: RetryChoices?) {
-        panel(t("连接失败")) {
-            body.add(text(message).apply { pad(5,9) })
-            if (retry != null && profile in saved) {
-                option("play",t("连接"),profile.title) { a.select(profile,retry) }
+    fun sessionEnded(notice: SessionNotice) {
+        val profile = notice.profile
+        panel(t(if (notice.backgroundTimeout) "后台超时" else "连接失败")) {
+            body.add(text(notice.message).apply { pad(5,9) })
+            if (notice.retry != null && profile in saved) {
+                option("play",t("连接"),profile.title) { a.select(profile,notice.retry) }
             }
-            option("edit",t("编辑 Mac")) { a.edit(profile) }
-            option("chart",t("诊断与反馈")) { a.support.feedback() }
+            if (notice.backgroundTimeout) {
+                option("settings",t("设置")) { navigate("settings") }
+            } else {
+                option("edit",t("编辑 Mac")) { a.edit(profile) }
+                option("chart",t("诊断与反馈")) { a.support.feedback() }
+            }
         }
     }
 

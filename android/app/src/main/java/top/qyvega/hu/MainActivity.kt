@@ -38,6 +38,7 @@ class MainActivity : Activity() {
     private var locked = false
     internal val canInteract get() = foreground && !locked && !isInPictureInPictureMode && !isFinishing && !isDestroyed
     private var launchId: String? = null
+    private var pendingNotice: SessionNotice? = null
     private var picker: ((List<Uri>) -> Unit)? = null
     internal val canAutoPip get() = prefs.flag("pip") && !lockedByDefault && !locked &&
         picker==null && dialogs.none { it.isShowing } && !isFinishing
@@ -84,14 +85,30 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         cancelRead()
         if (session == null) launchId = intent.getStringExtra("profile")
-        if (foreground && !locked) launchShortcut()
+        if (foreground && !locked) resumeHome()
     }
 
-    private fun launchShortcut() {
-        val id = launchId ?: return
+    internal fun sessionEnded(notice: SessionNotice) {
+        if (session != null || isFinishing || isDestroyed) return
+        pendingNotice = notice
+        resumeHome()
+    }
+
+    private fun resumeHome() {
+        if (!canInteract || session != null) return
+        val id = launchId
         launchId = null
-        if (session != null) return
-        vault.profiles().firstOrNull { it.id == id }?.let { select(it) }
+        if (id != null) {
+            vault.profiles().firstOrNull { it.id == id }?.let {
+                pendingNotice = null
+                select(it)
+                return
+            }
+        }
+        val notice = pendingNotice ?: return
+        val target = home ?: return
+        pendingNotice = null
+        target.sessionEnded(notice)
     }
 
     @Suppress("DEPRECATION")
@@ -212,6 +229,7 @@ class MainActivity : Activity() {
         editor = null
         page = "home"
         home = null
+        pendingNotice = null
         val resolved = if (discoveryEnabled) nearby.firstOrNull { it.service == p.service && it.port == p.port }?.ip else null
         val remote = RemoteSession(this,p,login,resolved,fromSaved,retry)
         session = remote
@@ -292,7 +310,7 @@ class MainActivity : Activity() {
         else {
             session?.resume()
             updateDiscovery()
-            launchShortcut()
+            resumeHome()
         }
     }
 
@@ -363,7 +381,7 @@ class MainActivity : Activity() {
             locked = false
             root.removeView(lockCover)
             if (session == null) home() else session?.resume()
-            launchShortcut()
+            resumeHome()
         }
     }
 
