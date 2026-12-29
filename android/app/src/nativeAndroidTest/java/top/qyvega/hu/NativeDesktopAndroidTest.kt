@@ -422,6 +422,8 @@ class NativeDesktopAndroidTest {
     @Test fun reconnectReplacesSurfaceAndInvalidatesOldKeyboard() {
         FixtureLink().use { link ->
             useDesktop(peer.copy(port=link.port)) { old ->
+                input { it.pipe.pinch(.25f,.25f,.25f,.25f,3f) }
+                await("manual crop") { near(old.rgb(.625f,.375f),239,76,89) }
                 lateinit var original: android.view.inputmethod.InputConnection
                 input {
                     it.inputOptions = it.inputOptions.copy(systemShortcuts = true)
@@ -447,6 +449,8 @@ class NativeDesktopAndroidTest {
                 val next = plane()
                 assertNotSame(old,next)
                 assertFalse(checkNotNull(old.layer).holder.surface.isValid)
+                await("reconnected crop") { near(next.rgb(.625f,.375f),239,76,89) }
+                input { it.pipe.zoomAtPointer(.25f) }
                 await("replacement raster") { near(next.rgb(.75f,.25f),40,184,134) }
                 input {
                     // A reconnect may reuse the overlay, but an older editor

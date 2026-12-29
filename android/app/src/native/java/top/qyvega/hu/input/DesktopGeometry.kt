@@ -15,6 +15,7 @@ internal class DesktopGeometry {
     private var h = 0
     private var remoteW = 0
     private var remoteH = 0
+    private var suspendedSize: Pair<Int, Int>? = null
     private var density = 1f
     private var zoom = 1f
     // Preferred center in desktop fractions. A narrow intermediate layout
@@ -48,11 +49,24 @@ internal class DesktopGeometry {
         layout()
     }
 
+    /** No pixels or usable coordinates while the same session is redialing.
+     * Keep only its local framing, including through a failed retry. */
+    fun suspendRaster() {
+        if (remoteW <= 0 || remoteH <= 0) return
+        suspendedSize = remoteW to remoteH
+        remoteW = 0
+        remoteH = 0
+        layout()
+    }
+
     fun raster(pixelsWide: Int, pixelsHigh: Int) {
-        if (remoteW == pixelsWide && remoteH == pixelsHigh) return
+        val previous = suspendedSize
+        if (previous == null && remoteW == pixelsWide && remoteH == pixelsHigh) return
+        suspendedSize = null
         remoteW = pixelsWide
         remoteH = pixelsHigh
-        resetZoom()
+        if (previous != null && previous.first == remoteW && previous.second == remoteH) layout()
+        else resetZoom()
     }
 
     private fun resetZoom() {

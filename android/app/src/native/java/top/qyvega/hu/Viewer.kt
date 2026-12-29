@@ -386,7 +386,7 @@ internal class Viewer(
         surface?.stop()
         surface = null
         display.removeAllViews()
-        geometry.raster(0, 0)
+        if (closed) geometry.raster(0, 0) else geometry.suspendRaster()
         web.nativeMagnifyAvailable = false
         web.remoteCursor.visible = false
         web.remoteCursor.system(0)

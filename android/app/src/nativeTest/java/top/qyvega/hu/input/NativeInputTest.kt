@@ -271,6 +271,24 @@ class NativeInputTest {
         assertEquals(440f,g.remoteY.toFloat(),1f)
     }
 
+    @Test fun redialRestoresOnlyTheSameRasterAndKeepsInputInvalidWhileWaiting() {
+        val g = pipe.geometry
+        g.pinch(.25f,.25f,.25f,.25f,3f)
+        val crop = checkNotNull(g.bounds)
+        g.suspendRaster()
+        g.viewport(1080,720,1.25f)
+        g.suspendRaster()
+        assertFalse(g.valid)
+        assertNull(g.bounds)
+        assertEquals(0,g.remoteX)
+        g.raster(3840,2160)
+        assertEquals(crop.width / 2,checkNotNull(g.bounds).width,.01f)
+        assertEquals(crop.left / 2,checkNotNull(g.bounds).left,.01f)
+        g.suspendRaster()
+        g.raster(1920,1080)
+        assertEquals(1080f,checkNotNull(g.bounds).width,.01f)
+    }
+
     @Test fun edgePanSurvivesLocalResizeButNotAReplacementDesktop() {
         val g = pipe.geometry
         pipe.zoomAtPointer(3f)
