@@ -498,7 +498,7 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
             }
             Ok(Event::RemoteEnded) => {
                 publish(Update::Ended {
-                    reason: ard_core::Error::RemoteEnded.to_string(),
+                    reason: connection_error(&ard_core::Error::RemoteEnded),
                     end: if session.control.had_virtual_display() {
                         End::VirtualEnded
                     } else {
@@ -509,7 +509,7 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
             }
             Ok(Event::Disconnected(reason)) => {
                 publish(Update::Ended {
-                    reason,
+                    reason: t(&reason).to_owned(),
                     end: End::Interrupted,
                 });
                 return;

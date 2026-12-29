@@ -768,7 +768,7 @@ impl App {
             self.retries += 1;
             self.retry_at = Some(Instant::now() + wait);
             self.inform(tf(
-                "连接中断（{}/{}）· {}",
+                "重连尝试 {}/{} · {}",
                 &[&self.retries, &MAX_RETRIES, &reason],
             ));
             ctx.request_repaint_after(wait);
