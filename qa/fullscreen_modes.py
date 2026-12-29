@@ -152,6 +152,8 @@ def windows_reader(hwnd=None):
         check(window_pid(hwnd, c.byref(owner)))
     rect = bind("GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
     client = bind("GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+    to_screen = bind("ClientToScreen", w.BOOL, w.HWND, c.POINTER(w.POINT))
+    style = bind("GetWindowLongW", w.LONG, w.HWND, c.c_int)
     placement = bind("GetWindowPlacement", w.BOOL, w.HWND, c.POINTER(Placement))
     iconic = bind("IsIconic", w.BOOL, w.HWND)
     zoomed = bind("IsZoomed", w.BOOL, w.HWND)
@@ -198,6 +200,9 @@ def windows_reader(hwnd=None):
         bounds, area, pid = w.RECT(), w.RECT(), w.DWORD()
         check(rect(hwnd, c.byref(bounds)))
         check(client(hwnd, c.byref(area)))
+        origin = w.POINT()
+        check(to_screen(hwnd, c.byref(origin)))
+        window_style = style(hwnd, -16) & 0xffffffff  # GWL_STYLE
         saved = Placement(length=c.sizeof(Placement))
         check(placement(hwnd, c.byref(saved)))
         check(window_pid(hwnd, c.byref(pid)))
@@ -205,7 +210,8 @@ def windows_reader(hwnd=None):
             raise RuntimeError("Window owner changed")
         # A maximized HWND can look correct while restoring to another screen.
         # Keep these workspace coordinates separate from the visible screen bounds.
-        return dict(displays=displays, normalWorkspace=edges(saved.normal), window=dict(
+        return dict(displays=displays, normalWorkspace=edges(saved.normal),
+                    windowStyle=window_style, clientOrigin=[origin.x, origin.y], window=dict(
             hwnd=hwnd, pid=pid.value, display=target, bounds=edges(bounds), client=[area.right, area.bottom],
             maximized=bool(zoomed(hwnd)), minimized=bool(iconic(hwnd)), dpi=check(dpi(hwnd))))
 
@@ -438,7 +444,7 @@ def _window_recorded(sample):
             and all(type(window.get(k)) is bool for k in ("maximized", "minimized")))
 
 
-def verdict(samples, *, cycles=1, max_gap_ms=None):
+def verdict(samples, *, cycles=1, max_gap_ms=None, native_border=False):
     """Require a distinct fullscreen entry and full restoration for each requested cycle."""
     failures = display_verdict(samples, max_gap_ms=max_gap_ms)
     if not samples or not all(_window_recorded(s) for s in samples):
@@ -470,6 +476,7 @@ def verdict(samples, *, cycles=1, max_gap_ms=None):
     size = [full[2] - full[0], full[3] - full[1]]
     completed = 0
     start = None
+    guarded = False
 
     def check_exit(start, end):
         nonlocal completed
@@ -488,6 +495,8 @@ def verdict(samples, *, cycles=1, max_gap_ms=None):
             failures.append("inconclusive: saved normal bounds changed, unmaximize to check monitor and size")
         elif len(tail) < 2 or any(s["window"] != window for s in tail):
             failures.append("inconclusive: window did not settle at its original bounds for two samples")
+        elif native_border and not guarded:
+            failures.append("inconclusive: missing native fullscreen WS_BORDER or aligned client origin")
         else:
             completed += 1
 
@@ -498,6 +507,15 @@ def verdict(samples, *, cycles=1, max_gap_ms=None):
                 (window["bounds"] != full or not current["maximized"])):
             if start is not None and start < index:
                 check_exit(start, index)
+            if start != index:
+                guarded = False
+            # Style and bounds change in separate Win32 messages. Require
+            # one matching sample in *each* run, without counting transitions
+            # to a different style as separate fullscreen entries.
+            style = sample.get("windowStyle")
+            if (type(style) is int and (style & 0xc0cf0000) == 0x00800000  # BORDER, no popup/child/frame
+                    and sample.get("clientOrigin") == full[:2]):
+                guarded = True
             start = index + 1
     if start is not None:
         check_exit(start, len(samples))
@@ -531,6 +549,8 @@ def main():
     logs.add_argument("--replay", help="check an existing Windows JSONL file offline, with the original --interval-ms")
     parser.add_argument("--interval-ms", type=int, default=50, help="target sampling period")
     parser.add_argument("--cycles", type=int, default=1, help="minimum complete F11 cycles on Windows")
+    parser.add_argument("--native-border", action="store_true",
+                        help="also verify the Windows original-screen fullscreen style and client origin")
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--hwnd", type=lambda value: int(value, 0), help="pin a Windows HWND, decimal or hex")
     target.add_argument("--displays-only", action="store_true", help="skip the Windows window check")
@@ -546,6 +566,8 @@ def main():
         parser.error("--hwnd and --displays-only are for Windows")
     if args.cycles != 1 and (not windows or args.displays_only):
         parser.error("--cycles requires a Windows window")
+    if args.native_border and (not windows or args.displays_only):
+        parser.error("--native-border requires a Windows window")
     samples = []
     if args.replay is not None:
         if args.hwnd is not None:
@@ -571,7 +593,7 @@ def main():
     gap = max(50, args.interval_ms * 3)
     if windows:
         failures = (display_verdict(samples, max_gap_ms=gap) if args.displays_only else
-                    verdict(samples, cycles=args.cycles, max_gap_ms=gap))
+                    verdict(samples, cycles=args.cycles, max_gap_ms=gap, native_border=args.native_border))
         if failures:
             sys.exit("\n".join(failures))
         scope = "outputs only" if args.displays_only else "outputs and window restore"

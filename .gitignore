@@ -27,6 +27,7 @@
 !/qa/keep_awake_ssh_loopback.py
 !/qa/native_loopback.py
 !/qa/fullscreen_modes.py
+!/qa/fullscreen_report.py
 !/qa/fullscreen_modes.md
 !/qa/test_fullscreen_modes.py
 !/qa/office-replay.mjs

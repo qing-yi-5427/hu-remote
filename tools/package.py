@@ -70,7 +70,8 @@ def source_entries(update_manifest=ROOT / "update.json"):
             yield path, path.relative_to(ROOT)
     for name in ["tools/package.py", "tools/native_build.py", "tools/generate_license_catalog.py",
                  "qa/native_loopback.py", "qa/keep_awake_ssh_loopback.py", "qa/update_loopback.py",
-                 "qa/fullscreen_modes.py", "qa/test_fullscreen_modes.py", "qa/fullscreen_modes.md",
+                 "qa/fullscreen_modes.py", "qa/fullscreen_report.py", "qa/test_fullscreen_modes.py",
+                 "qa/fullscreen_modes.md",
                  "qa/hp_input_breakdown.py", "qa/test_hp_input_breakdown.py", "qa/office-replay.mjs"]:
         yield ROOT / name, name
 
