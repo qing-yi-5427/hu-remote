@@ -49,9 +49,9 @@
 | 平台 | 交付与回滚 | 验证 |
 |---|---|---|
 | Windows x64 | `dist/native/preview-x64-09` 中的便携包和配套源码。完整解压后运行，不覆盖正式安装。共用设置，退出预览不会撤回已保存的修改。 | [包内程序 36/36](windows-preview-09.json)，[解码路径和适用范围](windows.md#第九次-x64-原生预览回归) |
-| Android 11+ | `dist/native/android-q43` 中的三 ABI 独立包名预览和校验工具，版本码 3006。不能直接降回旧版本码。 | [交付记录](../../android/tests/results/avd-delivery-q43.json)、[与 q38 双向覆盖](../../android/tests/results/avd-preview-q43.json)、[AVD 51/51](../../android/tests/results/avd-validation-q43.json)。温机性能未通过 |
+| Android 11+ | `dist/native/android-q47` 中的三 ABI 独立包名预览和校验工具，版本码 3006。不能直接降回旧版本码。 | [交付记录](../../android/tests/results/avd-delivery-q47.json)、[与 q43 双向覆盖](../../android/tests/results/avd-preview-q47.json)、[AVD 51/51](../../android/tests/results/avd-validation-q47.json)。温机性能未通过 |
 
-两份预览均未发布。[q43](android.md#q43-的签名预览与回退) 本轮通过画中画返回和屏幕重配，间歇性旧反馈仍待观察，保留 q38 可回退。真实终端硬件表现、长时音画与实物操作仍需独立验证。实际构建提交及摘要以对应的交付记录为准。后续 QA 专项改动不会自动进入已生成的预览包。
+两份预览均未发布。[q47](android.md#q47-的重试与升级) 验证了重试时恢复显示器和缩放。本轮通过屏幕重配，间歇性旧反馈仍待观察，保留 q43 可回退。真实终端硬件表现、长时音画与实物操作仍需独立验证。实际构建提交及摘要以对应的交付记录为准。后续 QA 专项改动不会自动进入已生成的预览包。
 
 ### 当前验证边界
 

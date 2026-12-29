@@ -1,0 +1,48 @@
+{
+  "sha256Sums": "165c5480b3f50c0398f8916effeeff12ee974f803cca106851f9057e9bdb30dd",
+  "manifest": {
+    "schema": 1,
+    "candidate": "q47",
+    "release": false,
+    "android": {
+      "applicationId": "top.qyvega.hu.nativeqa.preview",
+      "versionName": "0.3.6",
+      "versionCode": 3006,
+      "debuggable": false,
+      "minSdk": 30,
+      "targetSdk": 35,
+      "abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86_64"
+      ]
+    },
+    "coreCommit": "ff8fc43e341b9ca03e51a687c463a1994eeaa218",
+    "buildCommit": "ff8fc43e341b9ca03e51a687c463a1994eeaa218",
+    "files": {
+      "Hu-Remote-native.apk": {
+        "bytes": 18031238,
+        "sha256": "7376538ac0334a5c65cbd5ae14369752154bde0726c384574a7c54b6b2b80c9b"
+      },
+      "hu-android-aac-source.zip": {
+        "bytes": 12060700,
+        "sha256": "ec38adeb86c92da1218b4be7912a480cb3bc85416c539d4a27066034ca283fac"
+      }
+    },
+    "jniSha256": {
+      "lib/arm64-v8a/libhuaac.so": "cffc5f4654fa84a33efeab0954b6907b7a0157ffe27e41edb3bd615fb9a7afcb",
+      "lib/arm64-v8a/libhurelay.so": "3358b5c6f54780f09e6628b8465abcc047d34663baa04d1ee18f04c83e2ca301",
+      "lib/armeabi-v7a/libhuaac.so": "c22683ba7f0127d034653a981b47449b5c8a00511e98ad06420172de3eca1541",
+      "lib/armeabi-v7a/libhurelay.so": "81a11f14f569ceefb23092068b4be07f046ee0bbb07643c62f85dd14d722e754",
+      "lib/x86_64/libhuaac.so": "0120e6d112e0be567bab2bfdf6f8a319e26114249def01753b4d21bf91cfc286",
+      "lib/x86_64/libhurelay.so": "f63c722a6da0a909cb60829589e036f31e4356cfc018510dac3a8c106f08940c"
+    },
+    "checks": {
+      "coldUpgradeOnOfflineEmulator": true,
+      "physicalDeviceAcceptance": false,
+      "performanceAcceptance": false,
+      "previousApkSha256": "90a045eb21bae241f650876b679bc5f27ad9fb7cf7db499500060e426a05b278",
+      "coldReportSha256": "6b6edba08f2dec27ac836a4f4423c16b95655e2dbc0731bd4ec0021215493a2c"
+    }
+  }
+}
