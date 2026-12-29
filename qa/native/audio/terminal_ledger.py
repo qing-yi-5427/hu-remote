@@ -41,10 +41,14 @@ def clock_trim(data, played):
         return None
     t = data["trim"]
     c = counts(t, ("extra", "integral", "active_frames", "phase", "peak_millihz", "rate_millihz"))
+    # A discontinuity cancels a fractional position, never a whole frame.
+    retired = integer(t.get("retired_phase", 0))
+    relearns = integer(t.get("relearns", 0))
     if (type(t.get("stopped")) is not bool
             or not c["rate_millihz"] <= c["peak_millihz"] <= 1750
             or c["phase"] >= 48_000_000
-            or c["integral"] != c["extra"] * 48_000_000 + c["phase"]
+            or retired > relearns * 47_999_999
+            or c["integral"] != c["extra"] * 48_000_000 + c["phase"] + retired
             or c["active_frames"] > played
             or not 250 * c["active_frames"] <= c["integral"] <= c["peak_millihz"] * c["active_frames"]):
         raise ValueError("invalid application sample rate or accumulated phase")
@@ -109,6 +113,8 @@ def inspect(summary, prefix):
         reasons.append("unverified_device_continuity")
     if trim and trim["stopped"]:
         reasons.append("trim_stopped")
+    if trim and trim.get("relearns"):
+        reasons.append("trim_interrupted")
     if t["silent"] != t["rendered"] or t["rendered"] < summary["played"]:
         reasons.append("not_a_verified_muted_release")
     return {

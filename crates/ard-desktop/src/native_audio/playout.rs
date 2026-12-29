@@ -82,7 +82,7 @@ impl Playout {
             if self.ring.stats.written != 0
                 && let Some(trial) = &mut self.trial
             {
-                trial.stop();
+                trial.discontinuity();
             }
         }
         self.ring.reset();
@@ -120,7 +120,15 @@ impl Playout {
             first: self.ring.stats.written,
             stamp,
         });
+        #[cfg(feature = "qa")]
+        let before = self.ring.stats.dropped;
         self.ring.write(samples);
+        #[cfg(feature = "qa")]
+        if self.ring.stats.dropped != before
+            && let Some(t) = &mut self.trial
+        {
+            t.discontinuity();
+        }
         self.trim();
     }
 

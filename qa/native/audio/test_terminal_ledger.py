@@ -50,6 +50,14 @@ class ClosingLedger(unittest.TestCase):
             with self.assertRaises(ValueError):
                 inspect(bad, PREFIX)
 
+        t["trim"].update(phase=300, retired_phase=200, relearns=1)
+        interrupted = inspect(data, PREFIX)
+        self.assertIn("trim_interrupted", interrupted["unverified"])
+        self.assertFalse(interrupted["closed_muted_ledger"])
+        t["trim"]["relearns"] = 0
+        with self.assertRaises(ValueError):
+            inspect(data, PREFIX)
+
     def test_old_log_and_incomplete_worker_are_not_interchangeable(self):
         data = report()
         self.assertTrue(inspect(data, PREFIX)["closed_muted_ledger"])

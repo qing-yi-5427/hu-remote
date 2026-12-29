@@ -134,6 +134,11 @@ impl Meter {
         }
     }
 
+    pub(super) fn discontinuity(&mut self) {
+        self.last_arrival = None;
+        self.reject();
+    }
+
     fn reject(&mut self) {
         self.guard.reset();
         self.window = Window::default();

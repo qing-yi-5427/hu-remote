@@ -11,6 +11,8 @@ pub(crate) struct Counts {
     pub extra: u64,
     integral: u64,
     phase: u32,
+    retired_phase: u64,
+    relearns: u32,
     active_frames: u64,
     rate_millihz: u32,
     peak_millihz: u32,
@@ -32,7 +34,7 @@ impl Counts {
         assert!(self.phase < 48_000_000);
         assert_eq!(
             self.integral,
-            self.extra * 48_000_000 + u64::from(self.phase)
+            self.extra * 48_000_000 + u64::from(self.phase) + self.retired_phase
         );
     }
 }
@@ -54,14 +56,34 @@ impl Trial {
         }
     }
 
+    // No interpolation history, partial source time or queue baseline can
+    // cross a break in the PCM stream. Keep the lifetime accounting intact.
+    pub fn discontinuity(&mut self) {
+        if self.counts.stopped {
+            return;
+        }
+        self.counts.retired_phase += u64::from(self.counts.phase);
+        self.counts.phase = 0;
+        self.counts.rate_millihz = 0;
+        self.counts.relearns += 1;
+        self.trim = ClockTrim::default();
+        self.pulled = 0;
+        self.meter.discontinuity();
+    }
+
     pub fn stop(&mut self) {
+        if self.counts.stopped {
+            return;
+        }
         self.counts.stopped = true;
         self.counts.rate_millihz = 0;
         self.trim = ClockTrim::default();
     }
 
     pub fn observe(&mut self, now: Instant, stats: &AudioDiagnostics, queued: Option<usize>) {
-        if stats.device_buffer_samples != 1056 || stats.device_starts != 1 {
+        // A new generation may reopen the endpoint. Validate its actual
+        // capacity again and never rearm after a device/decoder failure.
+        if stats.device_buffer_samples != 1056 || stats.device_starts == 0 || stats.errors != 0 {
             self.stop();
         }
         let total = (stats.rendered_samples + u64::from(stats.device_buffer_samples))
@@ -101,9 +123,10 @@ impl Trial {
         let rate = self.meter.guard.millihz();
         self.trim.set_millihz(rate);
         let previous = ring.stats.played;
+        let playing = ring.is_playing();
         if !self.trim.read(ring, output) {
-            if previous != 0 {
-                self.stop();
+            if playing {
+                self.discontinuity();
             }
             return false;
         }
@@ -118,4 +141,42 @@ impl Trial {
         c.extra += ring.stats.played - previous - output.len() as u64;
         true
     }
+}
+
+#[test]
+fn underrun_retires_only_the_fraction_and_relearns_from_fresh_pulls() {
+    use std::time::Duration;
+    let mut trial = Trial::new();
+    let mut ring = PcmRing::new(4096, 480, 3840, 2880).unwrap();
+    let mut output = [[0.0; 2]; AUDIO_SAMPLES];
+    let mut at = Instant::now();
+    for round in 1..=2 {
+        for n in 1..=8400 {
+            at += Duration::from_millis(10);
+            trial.meter.arrival(at, true);
+            trial
+                .meter
+                .pull(at, n * 10_000, Some(if n <= 6000 { 2800 } else { 5000 }));
+            assert_eq!(trial.meter.guard.millihz(), if n == 8400 { 250 } else { 0 });
+        }
+        ring.write(&[[0.5, -0.25]; 1550]);
+        for _ in 0..3 {
+            assert!(trial.read(&mut ring, &mut output));
+        }
+        assert!(!trial.read(&mut ring, &mut output));
+        assert_eq!(ring.stats.underruns, round);
+        assert_eq!(trial.required(480), 480);
+        let c = trial.counts;
+        assert!(!c.stopped);
+        assert_eq!((c.phase, c.extra, c.rate_millihz), (0, 0, 0));
+        assert_eq!(
+            (c.retired_phase, c.integral),
+            (round * 360000, round * 360000)
+        );
+        assert!(!trial.read(&mut ring, &mut output));
+        assert_eq!(u64::from(trial.counts.relearns), round);
+    }
+    trial.stop();
+    trial.discontinuity();
+    assert!(trial.counts.stopped);
 }
