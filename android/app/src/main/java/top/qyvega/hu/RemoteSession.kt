@@ -1,5 +1,6 @@
 package top.qyvega.hu
 
+import android.app.AlarmManager
 import android.app.PictureInPictureParams
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -114,9 +115,26 @@ internal class RemoteSession(
     private var imeHeight=0
     private val held=mutableMapOf<String,TextView>()
     private val timeout=Runnable { fail(t("连接超时"), retry=true) }
-    private val backgroundEnd=Runnable {
-        if (!outputVisible) finishWithNotice(t("已达到后台超时时间，连接已断开。"), retry=true, backgroundTimeout=true)
+    private var disconnectAt: Long? = null
+    private val backgroundEnd = AlarmManager.OnAlarmListener { expireBackground() }
+    private val timeoutFallback = Runnable { expireBackground() }
+
+    private fun clearBackgroundLimit() {
+        if (disconnectAt == null) return
+        disconnectAt = null
+        handler.removeCallbacks(timeoutFallback)
+        runCatching { a.getSystemService(AlarmManager::class.java).cancel(backgroundEnd) }
     }
+
+    // A wake or a retry may reach the main thread before the alarm. Always
+    // check the current deadline, including after a rapid stop/start/stop.
+    internal fun expireBackground(): Boolean {
+        val limit = disconnectAt ?: return false
+        if (SystemClock.elapsedRealtime() < limit) return false
+        finishWithNotice(t("已达到后台超时时间，连接已断开。"), retry=true, backgroundTimeout=true)
+        return true
+    }
+
     private val diagnostics=object : Runnable {
         override fun run() {
             if (ended || !ready || !a.foreground) return
@@ -161,6 +179,7 @@ internal class RemoteSession(
     }
 
     private fun dial(testPage: String?) {
+        if (ended || expireBackground()) return
         val target=route
         val wakeAddress=target.wake.takeUnless { wakeSent }.orEmpty()
         wakeSent=true
@@ -179,7 +198,7 @@ internal class RemoteSession(
                 val connection=Relay.start(a,target.host,target.port,target.fallback.ifEmpty { null },
                     target.fallbackPort,tunnel?.port,resolved,allowSshFallback=target.canFallbackToSsh)
                 a.runOnUiThread {
-                    if (ended) { connection.close(); tunnel?.close(); return@runOnUiThread }
+                    if (ended || expireBackground()) { connection.close(); tunnel?.close(); return@runOnUiThread }
                     relay=connection
                     ssh=tunnel
                     runCatching {
@@ -690,8 +709,8 @@ internal class RemoteSession(
     }
 
     fun showOutput() {
-        if (ended || outputVisible) return
-        handler.removeCallbacks(backgroundEnd)
+        if (ended || outputVisible || expireBackground()) return
+        clearBackgroundLimit()
         outputVisible=true
         viewer?.visibility(true)
         audio.resume(ready)
@@ -699,6 +718,7 @@ internal class RemoteSession(
 
     fun resume() {
         showOutput() // Also handles a successful unlock after onStart.
+        if (ended) return
         syncWifi()
         web?.inputForeground=a.canInteract
         if (ready) {
@@ -725,7 +745,16 @@ internal class RemoteSession(
         viewer?.visibility(false)
         val minutes=a.prefs.value("timeout","10").toIntOrNull() ?: 10
         if (minutes<0) { end(); return }
-        if (minutes>0) handler.postDelayed(backgroundEnd,minutes*60000L)
+        if (minutes>0) {
+            // Handler time excludes deep sleep. Count it without waking the tablet.
+            val delay = minutes*60_000L
+            val limit = SystemClock.elapsedRealtime()+delay
+            disconnectAt = limit
+            runCatching {
+                a.getSystemService(AlarmManager::class.java).setExact(
+                    AlarmManager.ELAPSED_REALTIME,limit,"Hu background timeout",backgroundEnd,handler)
+            }.onFailure { handler.postDelayed(timeoutFallback,delay) }
+        }
         audio.background(a.prefs.flag("backgroundAudio",true))
     }
 
@@ -757,6 +786,7 @@ internal class RemoteSession(
         wifi?.close()
         ready=false
         updatePip()
+        clearBackgroundLimit()
         handler.removeCallbacksAndMessages(null)
         screen.viewTreeObserver.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener)
         a.dialogs.toList().forEach { it.dismiss() }

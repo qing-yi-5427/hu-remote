@@ -180,7 +180,7 @@ internal class Viewer(
     }
 
     private fun begin() {
-        if (!current) return
+        if (!current || s.expireBackground()) return
         if (web.width <= 0 || web.height <= 0) {
             ui.postDelayed({ begin() }, 16)
             return
