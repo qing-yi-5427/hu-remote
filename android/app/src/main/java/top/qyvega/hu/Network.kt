@@ -30,7 +30,7 @@ import java.util.ArrayDeque
 
 data class Nearby(val service: String, val ip: String, val port: Int)
 
-internal enum class DiscoveryState { SEARCHING, OFFLINE, UNAVAILABLE }
+internal enum class DiscoveryState { SEARCHING, EMPTY, OFFLINE, UNAVAILABLE }
 
 /** Keep the first usable address of each family. A link-local IPv6 literal
  * without an interface cannot identify a destination on a multi-homed tablet. */
@@ -88,7 +88,9 @@ internal class Discovery(context: Context, private val update: (List<Nearby>,Dis
             return
         }
         update(emptyList(),DiscoveryState.SEARCHING)
-        val current=NsdScan(app, { update(it,DiscoveryState.SEARCHING) }) {
+        val current=NsdScan(app, {
+            update(it,if (it.isEmpty()) DiscoveryState.EMPTY else DiscoveryState.SEARCHING)
+        }) {
             update(emptyList(),DiscoveryState.UNAVAILABLE)
             if (!closed && retries++<3) main.postDelayed(retry,5000)
         }
@@ -108,7 +110,7 @@ internal class Discovery(context: Context, private val update: (List<Nearby>,Dis
 
 /** Android 11 NSD can resolve only one discovered service at a time. */
 @Suppress("DEPRECATION")
-private class NsdScan(context: Context, private val update: (List<Nearby>) -> Unit, private val failed:()->Unit) : Closeable {
+private class NsdScan(context: Context, update: (List<Nearby>) -> Unit, private val failed:()->Unit) : Closeable {
     private val nsd = context.getSystemService(NsdManager::class.java)
     // Android manages multicast reception for foreground discovery from T
     // extension 7. On older releases hold a lock only while the picker scans.
@@ -116,73 +118,115 @@ private class NsdScan(context: Context, private val update: (List<Nearby>) -> Un
         SdkExtensions.getExtensionVersion(Build.VERSION_CODES.TIRAMISU) < 7)
         runCatching { context.applicationContext.getSystemService(WifiManager::class.java)
             ?.createMulticastLock("Hu:Discovery") }.getOrNull() else null
-    private val main = Handler(Looper.getMainLooper())
-    private val queue = ArrayDeque<NsdServiceInfo>()
-    private val live = mutableMapOf<String, NsdServiceInfo>()
-    private val found = mutableMapOf<String, Nearby>()
-    private var busy = false
     private var closed = false
-    private fun emit() = update(found.values.sortedBy { it.service })
-    private val listener = object : NsdManager.DiscoveryListener {
-        override fun onDiscoveryStarted(type: String) = Unit
-        override fun onDiscoveryStopped(type: String) = Unit
-        override fun onStartDiscoveryFailed(type: String, code: Int) { main.post { if (!closed) { close(); failed() } } }
-        override fun onStopDiscoveryFailed(type: String, code: Int) = Unit
-        override fun onServiceLost(info: NsdServiceInfo) {
-            main.post {
-                if (closed) return@post
-                live.remove(info.serviceName)
-                if (found.remove(info.serviceName) != null) emit()
-            }
-        }
-        override fun onServiceFound(info: NsdServiceInfo) {
-            main.post {
-                if (closed || live.size >= 128 || info.serviceName.isNullOrBlank()) return@post
-                live[info.serviceName] = info
-                queue.removeAll { it.serviceName == info.serviceName }
-                queue.add(info)
-                next()
-            }
-        }
+    private val listener = DiscoveryResults(update, { close(); failed() }) { info, callback ->
+        nsd.resolveService(info, callback)
     }
 
     fun start() {
+        listener.start()
         runCatching { multicast?.acquire() }
         runCatching { nsd.discoverServices("_rfb._tcp.", NsdManager.PROTOCOL_DNS_SD, listener) }
             .onFailure { close(); failed() }
     }
 
+    override fun close() {
+        if (closed) return
+        closed = true
+        listener.close()
+        runCatching { nsd.stopServiceDiscovery(listener) }
+        runCatching { if (multicast?.isHeld == true) multicast.release() }
+    }
+}
+
+/** Serialize NSD lookups on the main thread. Each announcement supersedes
+ * any pending result or retry for the same name. */
+@Suppress("DEPRECATION")
+internal class DiscoveryResults(
+    private val update: (List<Nearby>) -> Unit,
+    private val failed: () -> Unit,
+    private val resolve: (NsdServiceInfo, NsdManager.ResolveListener) -> Unit
+) : NsdManager.DiscoveryListener, Closeable {
+    private val main = Handler(Looper.getMainLooper())
+    private class Lookup(val service: NsdServiceInfo, var retried: Boolean = false)
+    private val queue = ArrayDeque<String>()
+    private val live = mutableMapOf<String, Lookup>()
+    private val found = mutableMapOf<String, Nearby>()
+    private var busy = false
+    private var closed = false
+    private val noResults = Runnable { if (!closed && found.isEmpty()) update(emptyList()) }
+    private fun emit() {
+        main.removeCallbacks(noResults)
+        update(found.values.sortedBy { it.service })
+    }
+
+    fun start() { main.postDelayed(noResults, 6000) }
+
+    override fun onDiscoveryStarted(type: String) = Unit
+    override fun onDiscoveryStopped(type: String) = Unit
+    override fun onStartDiscoveryFailed(type: String, code: Int) { main.post { if (!closed) failed() } }
+    override fun onStopDiscoveryFailed(type: String, code: Int) = Unit
+    override fun onServiceLost(info: NsdServiceInfo) {
+        main.post {
+            if (closed) return@post
+            live.remove(info.serviceName)
+            queue.remove(info.serviceName)
+            if (found.remove(info.serviceName) != null) emit()
+        }
+    }
+    override fun onServiceFound(info: NsdServiceInfo) {
+        main.post {
+            val name = info.serviceName
+            if (closed || name.isNullOrBlank() || (live.size >= 128 && name !in live)) return@post
+            live[name] = Lookup(info)
+            if (name !in queue) queue.add(name)
+            next()
+        }
+    }
+
     private fun next() {
         if (busy || closed) return
-        val service = queue.poll() ?: return
-        if (live[service.serviceName] !== service) return next()
+        val name = queue.poll() ?: return
+        val lookup = live.getValue(name)
         busy = true
         val resolver = object : NsdManager.ResolveListener {
-            override fun onResolveFailed(info: NsdServiceInfo, code: Int) { main.post { busy = false; next() } }
+            override fun onResolveFailed(info: NsdServiceInfo, code: Int) {
+                main.post {
+                    // An older resolution may still be winding down after a refresh.
+                    // Try this announcement once more, without delaying other Macs.
+                    if (live[name] === lookup && !lookup.retried) {
+                        lookup.retried = true
+                        main.postDelayed({
+                            if (live[name] === lookup) { queue.add(name); next() }
+                        }, 750)
+                    }
+                    busy = false
+                    next()
+                }
+            }
             override fun onServiceResolved(info: NsdServiceInfo) {
                 main.post {
                     val ip = preferredServiceAddress(if (Build.VERSION.SDK_INT >= 34) info.hostAddresses
                         else listOfNotNull(info.host))
-                    if (!closed && live[service.serviceName] === service && !ip.isNullOrBlank() &&
-                        info.port in 1..65535) {
-                        found[service.serviceName] = Nearby(service.serviceName, ip, info.port)
-                        emit()
+                    if (live[name] === lookup && !ip.isNullOrBlank() && info.port in 1..65535) {
+                        val device = Nearby(name, ip, info.port)
+                        if (found.put(name, device) != device) emit()
                     }
                     busy = false
                     next()
                 }
             }
         }
-        runCatching { nsd.resolveService(service, resolver) }.onFailure { resolver.onResolveFailed(service, 0) }
+        runCatching { resolve(lookup.service, resolver) }
+            .onFailure { resolver.onResolveFailed(lookup.service, 0) }
     }
 
     override fun close() {
-        if (closed) return
         closed = true
-        runCatching { nsd.stopServiceDiscovery(listener) }
-        runCatching { if (multicast?.isHeld == true) multicast.release() }
+        main.removeCallbacksAndMessages(null)
         queue.clear()
         live.clear()
+        found.clear()
     }
 }
 

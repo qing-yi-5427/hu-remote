@@ -8,7 +8,7 @@ import android.view.*
 import android.widget.*
 
 internal class Home(a: MainActivity) : Design(a) {
-    private val list = column()
+    private val nearbyList = column()
     private val saved = a.vault.profiles()
     private val pages = linkedMapOf("home" to ("mac" to "我的 Mac"), "input" to ("keyboard" to "键盘与指针"),
         "settings" to ("settings" to "设置"))
@@ -72,7 +72,8 @@ internal class Home(a: MainActivity) : Design(a) {
                         if (a.support.crashed) {
                             body.add(item("chart",t("上次意外退出"),t("查看诊断与反馈"),card) { a.support.feedback() },gap=8)
                         }
-                        body.add(list)
+                        addSaved(body)
+                        body.add(nearbyList)
                         body.add(Accessories(a).create())
                         devices()
                     }
@@ -157,18 +158,18 @@ internal class Home(a: MainActivity) : Design(a) {
         return hero
     }
 
-    fun devices() {
-        if (a.page != "home") return
-        list.removeAllViews()
-        if (saved.isEmpty()) list.add(welcome(),gap=4)
+    // Discovery can update during a press or while the keyboard is focused
+    // on a saved Mac. Only rebuild the nearby section on those callbacks.
+    private fun addSaved(body: LinearLayout) {
+        if (saved.isEmpty()) body.add(welcome(),gap=4)
         else {
-            list.add(heading("已保存"),gap=3)
+            body.add(heading("已保存"),gap=3)
             var line = row()
             val cols = size.savedColumns
             saved.forEachIndexed { index, profile ->
                 if (index % cols == 0) {
                     line = row()
-                    list.add(line,gap=9)
+                    body.add(line,gap=9)
                 }
                 val pane = column().apply {
                     background = target(card,23)
@@ -189,12 +190,17 @@ internal class Home(a: MainActivity) : Design(a) {
             }
             repeat((cols - saved.size%cols)%cols) { line.add(Space(a),0,WRAP,1f,10) }
         }
+    }
+
+    fun devices() {
+        if (a.page != "home") return
+        nearbyList.removeAllViews()
         val auto = a.discoveryEnabled
         val localHeader=row().apply {
             add(heading("局域网中的 Mac"),0,WRAP,1f)
             if (auto) add(icon("refresh",t("重新查找"),0,accent,17) { a.refreshDiscovery() },d(44),d(44))
         }
-        list.add(localHeader,gap=when {
+        nearbyList.add(localHeader,gap=when {
             size.height < 290 -> 4
             compact || size.height < 560 -> 9
             else -> if (auto) 13 else 22
@@ -205,16 +211,21 @@ internal class Home(a: MainActivity) : Design(a) {
                 !auto -> "自动发现已关闭"
                 a.discoveryState==DiscoveryState.OFFLINE -> "连接局域网后自动查找"
                 a.discoveryState==DiscoveryState.UNAVAILABLE -> "暂时无法查找，请重试"
+                a.discoveryState==DiscoveryState.EMPTY -> "暂未发现 Mac"
                 a.nearby.isNotEmpty() -> "已发现的设备都在已保存列表中"
                 else -> "正在查找设备"
             }
-            list.add(item("wifi",t(title),
-                t(if (auto) "输入 IP 地址或主机名" else "点按以开启自动发现"),card) {
+            val detail=when {
+                !auto -> "点按以开启自动发现"
+                a.discoveryState==DiscoveryState.EMPTY -> "检查 Mac 的屏幕共享，或点按输入地址。"
+                else -> "输入 IP 地址或主机名"
+            }
+            nearbyList.add(item("wifi",t(title),t(detail),card) {
                 if (auto) a.edit() else a.enableDiscovery()
             }
                 .apply { add(Glyph(a,"next",secondary,16),d(18),d(30)) },gap=6)
         } else nearby.forEach { mac ->
-            list.add(item("mac",mac.service,mac.ip,card) {
+            nearbyList.add(item("mac",mac.service,mac.ip,card) {
                 a.edit(Profile(service=mac.service,host=mac.ip,port=mac.port,label=mac.service))
             },gap=7)
         }
