@@ -609,3 +609,7 @@ IP、主机名或 vnc:// 地址	IP address, hostname, or vnc:// address
 正式版会替换此文件夹中的预览程序并重新启动。已保存的连接会保留。	The stable release will replace the preview in this folder and restart the app. Your saved connections will be kept.
 如需保留两个版本，请取消并将正式版下载到其他文件夹。	To keep both versions, cancel and download the stable release to a different folder.
 切换版本	Switch
+请确认两台设备在同一网络，且 Mac 已开启屏幕共享。	Check that both devices are on the same network and Screen Sharing is on for your Mac.
+查找局域网中的 Mac	Find a Mac on this network
+选择连接配置	Choose a connection
+这台 Mac 有多个已保存的连接。{}	Multiple connections saved for this Mac · {}

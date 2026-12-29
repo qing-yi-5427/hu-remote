@@ -14,7 +14,12 @@ use std::{
 use windows_sys::{Win32::NetworkManagement::Dns::*, core::w};
 
 type Devices = BTreeMap<String, Discovered>;
-static BROWSES: LazyLock<Mutex<BTreeMap<usize, Devices>>> = LazyLock::new(Mutex::default);
+struct Browse {
+    devices: Devices,
+    changed: SyncSender<()>,
+}
+
+static BROWSES: LazyLock<Mutex<BTreeMap<usize, Browse>>> = LazyLock::new(Mutex::default);
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 type HostQueries = BTreeMap<usize, (String, SyncSender<IpAddr>)>;
 static HOST_QUERIES: LazyLock<Mutex<HostQueries>> = LazyLock::new(Mutex::default);
@@ -77,16 +82,17 @@ unsafe extern "system" fn found(status: u32, context: *const c_void, head: *cons
     let Ok(mut browses) = BROWSES.lock() else {
         return;
     };
-    let Some(devices) = browses.get_mut(&(context as usize)) else {
+    let Some(browse) = browses.get_mut(&(context as usize)) else {
         return;
     };
+    let mut changed = false;
     for (owner, hostname, port, ttl) in targets {
         let key = owner.to_lowercase();
         let Some(display) = key.strip_suffix("._rfb._tcp.local") else {
             continue;
         };
         if ttl == 0 {
-            devices.remove(&key);
+            changed |= browse.devices.remove(&key).is_some();
             continue;
         }
         if hostname.is_empty() || display.is_empty() || port == 0 {
@@ -105,24 +111,45 @@ unsafe extern "system" fn found(status: u32, context: *const c_void, head: *cons
         let title = owner
             .get(..owner.len() - "._rfb._tcp.local".len())
             .unwrap_or(&owner);
-        devices.insert(
-            key,
-            Discovered {
-                name: title.to_owned(),
-                hostname,
-                host,
-                port,
-            },
-        );
+        let device = Discovered {
+            name: title.to_owned(),
+            hostname,
+            host,
+            port,
+        };
+        if browse.devices.get(&key) != Some(&device) {
+            browse.devices.insert(key, device);
+            changed = true;
+        }
+    }
+    if changed {
+        // Do not wait for the UI or call application code from DNSAPI.
+        let _ = browse.changed.try_send(());
     }
 }
 
 pub fn discover(duration: Duration) -> io::Result<Vec<Discovered>> {
+    discover_with_updates(duration, |_| {})
+}
+
+/// Report full snapshots from the caller's thread as services change.
+/// The final return includes any last additions and goodbyes during cancellation.
+pub fn discover_with_updates(
+    duration: Duration,
+    mut publish: impl FnMut(Vec<Discovered>),
+) -> io::Result<Vec<Discovered>> {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (changed, updates) = mpsc::sync_channel(1);
     BROWSES
         .lock()
         .map_err(|_| io::Error::other("设备发现不可用"))?
-        .insert(id, Devices::new());
+        .insert(
+            id,
+            Browse {
+                devices: Devices::new(),
+                changed,
+            },
+        );
     let request = DNS_SERVICE_BROWSE_REQUEST {
         Version: 1,
         InterfaceIndex: 0,
@@ -137,13 +164,25 @@ pub fn discover(duration: Duration) -> io::Result<Vec<Discovered>> {
     // A numeric context also makes late callbacks after cancellation harmless.
     let status = unsafe { DnsServiceBrowse(&request, &mut cancel) };
     if status == windows_sys::Win32::Foundation::DNS_REQUEST_PENDING {
-        std::thread::sleep(duration);
+        let start = Instant::now();
+        while let Some(left) = duration.checked_sub(start.elapsed()) {
+            if updates.recv_timeout(left).is_err() {
+                break;
+            }
+            let snapshot = BROWSES.lock().ok().and_then(|b| {
+                b.get(&id)
+                    .map(|browse| browse.devices.values().cloned().collect())
+            });
+            let Some(snapshot) = snapshot else { break };
+            publish(snapshot);
+        }
         unsafe { DnsServiceBrowseCancel(&cancel) };
     }
     let devices = BROWSES
         .lock()
         .map_err(|_| io::Error::other("设备发现不可用"))?
         .remove(&id)
+        .map(|browse| browse.devices)
         .unwrap_or_default();
     if status != windows_sys::Win32::Foundation::DNS_REQUEST_PENDING {
         return Err(io::Error::from_raw_os_error(status));
@@ -311,7 +350,18 @@ mod tests {
     #[ignore = "requires an authorized Mac advertising _rfb._tcp on this LAN"]
     fn supplied_service_is_returned_by_windows() {
         let expected = std::env::var("PERCHDESK_TEST_HOST").expect("set expected test address");
-        let devices = discover(Duration::from_secs(3)).expect("Windows DNS-SD request");
-        assert!(devices.iter().any(|d| d.host == expected && d.port > 0));
+        let contains =
+            |devices: &[Discovered]| devices.iter().any(|d| d.host == expected && d.port > 0);
+        let start = Instant::now();
+        let mut first = None;
+        let devices = discover_with_updates(Duration::from_secs(3), |snapshot| {
+            if first.is_none() && contains(&snapshot) {
+                first = Some(start.elapsed());
+            }
+        })
+        .expect("Windows DNS-SD request");
+        let first = first.expect("expected an incremental service update");
+        assert!(contains(&devices));
+        eprintln!("known service first {first:?}, final {:?}", start.elapsed());
     }
 }

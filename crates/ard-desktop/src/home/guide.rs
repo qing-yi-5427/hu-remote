@@ -85,7 +85,6 @@ impl App {
         });
         let (find, enter) = guide.inner;
         if find {
-            self.filter.clear();
             self.scan(ctx);
         } else if enter {
             self.focus_address = true;

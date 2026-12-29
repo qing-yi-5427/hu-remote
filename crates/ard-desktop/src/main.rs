@@ -101,7 +101,8 @@ struct App {
     path: Option<PathBuf>,
     profiles: Vec<Profile>,
     discovered: Vec<Discovered>,
-    scanning: Option<Receiver<Result<Vec<Discovered>, String>>>,
+    scanning: Option<home::DiscoveryScan>,
+    discovery_choice: Option<Discovered>,
     discovery_started: bool,
     discovery_message: String,
     profile: Profile,
@@ -208,6 +209,7 @@ impl App {
             profiles: Vec::new(),
             discovered: Vec::new(),
             scanning: None,
+            discovery_choice: None,
             discovery_started: false,
             discovery_message: String::new(),
             profile: Profile::default(),
@@ -394,28 +396,6 @@ impl App {
         }
     }
 
-    fn select_discovered(&mut self, index: usize) {
-        let found = &self.discovered[index];
-        let hostname = found.hostname.trim_end_matches('.');
-        let preferred_host = if hostname.is_empty() {
-            &found.host
-        } else {
-            hostname
-        };
-        let existing = self.profiles.iter().find(|profile| {
-            (profile.host.eq_ignore_ascii_case(&found.host)
-                || profile.host.eq_ignore_ascii_case(preferred_host))
-                && profile.port == found.port.to_string()
-        });
-        let profile = existing.cloned().unwrap_or_else(|| Profile {
-            name: found.name.clone(),
-            host: preferred_host.to_owned(),
-            port: found.port.to_string(),
-            ..Profile::default()
-        });
-        self.select_profile(profile);
-    }
-
     fn apply_startup(&mut self, ctx: &egui::Context) {
         let Some(startup) = self.launch.take() else {
             return;
@@ -479,17 +459,6 @@ impl App {
             text: text.into(),
             error: false,
         });
-    }
-
-    fn scan(&mut self, ctx: &egui::Context) {
-        if self.scanning.is_some() {
-            return;
-        }
-        self.discovery_message.clear();
-        self.discovery_started = true;
-        self.scanning = Some(background(ctx, || {
-            ard_links::discover(Duration::from_secs(3)).map_err(|error| error.to_string())
-        }));
     }
 
     fn wake_mac(&mut self, ctx: &egui::Context) {
@@ -1015,13 +984,7 @@ impl App {
                 }
             }
         }
-        if let Some(result) = self.scanning.as_ref().and_then(poll_background) {
-            self.scanning = None;
-            match result {
-                Ok(devices) => self.discovered = devices,
-                Err(error) => self.discovery_message = tf("局域网查找失败。{}", &[&error]),
-            }
-        }
+        self.poll_discovery();
         if let Some(result) = self.wake.as_ref().and_then(poll_background) {
             self.wake = None;
             self.wake_status = Some(match result {
@@ -1629,6 +1592,62 @@ mod launcher_tests {
         assert!(egui::TextEdit::load_state(&ctx, id).is_none());
     }
 
+    fn click_launcher(app: &mut App, ctx: &egui::Context, button: egui::accesskit::Rect) {
+        let pos = egui::pos2(
+            ((button.x0 + button.x1) / 2.0) as f32,
+            ((button.y0 + button.y1) / 2.0) as f32,
+        );
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, super::HOME_MIN)),
+                    events: click_at(pos, pressed),
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &mut eframe::Frame::_new_kittest()),
+            );
+        }
+    }
+
+    #[test]
+    fn a_lan_service_with_two_logins_waits_for_an_explicit_choice() {
+        let one = profile("first", "Home", "mini.local");
+        let mut two = profile("second", "Office", "192.0.2.14");
+        two.username = "work".into();
+        let (mut app, ctx) = launcher(&[one, two], Startup::default(), false);
+        app.discovered.push(Discovered {
+            name: "Nearby Mac".into(),
+            hostname: "Mini.local.".into(),
+            host: "192.0.2.14".into(),
+            port: 5900,
+        });
+        let click = |app: &mut App, label: &str| {
+            first_screen(app, &ctx);
+            let screen = first_screen(app, &ctx);
+            let target = screen
+                .nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == Role::Button && n.label().is_some_and(|s| s.starts_with(label))
+                })
+                .unwrap_or_else(|| panic!("button {label}"))
+                .1
+                .bounds()
+                .unwrap();
+            click_launcher(app, &ctx, target);
+        };
+        click(&mut app, "Nearby Mac");
+        assert!(app.discovery_choice.is_some() && app.profile.id.is_empty());
+        app.discovered.clear();
+        click(&mut app, "Office\nwork");
+        assert!(app.discovery_choice.is_none());
+        assert_eq!(
+            (&*app.profile.id, &*app.profile.username),
+            ("second", "work")
+        );
+        assert!(app.studio.is_none() && app.task.is_none());
+    }
+
     #[test]
     fn minimum_launcher_keeps_both_routes_and_cancel_inside_the_window() {
         let (mut app, ctx) = launcher(&[], Startup::default(), false);
@@ -1660,20 +1679,7 @@ mod launcher_tests {
         let note = bounds(message);
         let button = bounds(super::t("取消"));
         assert!(note.y1 <= button.y0 && button.x0 > note.x0);
-        let pos = egui::pos2(
-            ((button.x0 + button.x1) / 2.0) as f32,
-            ((button.y0 + button.y1) / 2.0) as f32,
-        );
-        for pressed in [true, false] {
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, super::HOME_MIN)),
-                    events: click_at(pos, pressed),
-                    ..Default::default()
-                },
-                |ctx| app.update(ctx, &mut eframe::Frame::_new_kittest()),
-            );
-        }
+        click_launcher(&mut app, &ctx, button);
         assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
         drop(sender);
     }

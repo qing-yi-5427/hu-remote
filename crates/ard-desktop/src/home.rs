@@ -5,7 +5,9 @@ use crate::profiles::{Auth, ModifierLayout, Profile, ScreenMode, VideoCodec, Vir
 use crate::theme::{self, Glyph, palette};
 use crate::{App, Notice, Verification};
 
+mod discovery;
 mod guide;
+pub(crate) use discovery::DiscoveryScan;
 
 pub(super) fn password_id() -> egui::Id {
     egui::Id::new("launcher-password")
@@ -162,7 +164,8 @@ fn display_mode_heading(ui: &mut Ui, screen: ScreenMode, selected: &mut VirtualR
 impl App {
     pub fn home(&mut self, ctx: &egui::Context) {
         let connecting = self.task.is_some() || self.retry_at.is_some();
-        let busy = self.connection_guide
+        let busy = self.discovery_choice.is_some()
+            || self.connection_guide
             || self.delete_confirmation
             || self.confirm_rebind
             || connecting
@@ -184,6 +187,7 @@ impl App {
             )
             .show(ctx, |ui| self.connection_form(ui, ctx, busy, connecting));
         self.settings.confirm_update(ctx);
+        self.show_discovery_choice(ctx);
         if self.connection_guide {
             self.show_connection_guide(ctx);
         }
@@ -309,7 +313,6 @@ impl App {
                                     .inner
                                     .clicked()
                                 {
-                                    self.filter.clear();
                                     self.scan(ctx);
                                 }
                                 if ui.add_enabled_ui(self.profile_save.is_none(), |ui| {
@@ -413,15 +416,13 @@ impl App {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let known_device = self.discovered.iter().any(|device| {
-                            self.profile.host.eq_ignore_ascii_case(&device.host)
-                                || self
-                                    .profile
-                                    .host
-                                    .eq_ignore_ascii_case(device.hostname.trim_end_matches('.'))
-                        });
+                        let known_device = self
+                            .discovered
+                            .iter()
+                            .any(|device| device.matches(&self.profile.host, &self.profile.port));
                         if device_row(
                             ui,
+                            "manual",
                             t("手动连接"),
                             "",
                             self.profile.id.is_empty() && !known_device,
@@ -442,26 +443,40 @@ impl App {
                             } else if !self.discovery_message.is_empty() {
                                 theme::hint(ui, &self.discovery_message);
                             } else if self.discovered.is_empty() {
+                                theme::hint(ui, t("未发现设备"));
+                            }
+                            if self.scanning.is_none() && self.discovered.is_empty() {
                                 theme::hint(
                                     ui,
-                                    if self.discovery_started {
-                                        t("未发现设备")
-                                    } else {
-                                        t("选择「查找设备」开始")
-                                    },
+                                    t("请确认两台设备在同一网络，且 Mac 已开启屏幕共享。"),
                                 );
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.link(t("重试")).clicked() {
+                                            self.scan(ctx);
+                                        }
+                                        if ui.link(t("手动输入")).clicked() {
+                                            self.focus_address = true;
+                                        }
+                                    });
+                                });
                             }
                             let mut discovered_selected = None;
                             for (index, device) in self.discovered.iter().enumerate() {
-                                if !matches(&device.name, &device.host) {
+                                if !matches(&device.name, &device.host)
+                                    && !device.hostname.to_lowercase().contains(&query)
+                                {
                                     continue;
                                 }
                                 let selected = self.profile.id.is_empty()
-                                    && (self.profile.host.eq_ignore_ascii_case(&device.host)
-                                        || self.profile.host.eq_ignore_ascii_case(
-                                            device.hostname.trim_end_matches('.'),
-                                        ));
-                                if device_row(ui, &device.name, &device.host, selected, !busy)
+                                    && device.matches(&self.profile.host, &self.profile.port);
+                                let id = ("lan", &device.name, &device.hostname, device.port);
+                                let host = if device.port == 5900 {
+                                    device.host.clone()
+                                } else {
+                                    format!("{} · {}", device.host, device.port)
+                                };
+                                if device_row(ui, id, &device.name, &host, selected, !busy)
                                     .clicked()
                                 {
                                     discovered_selected = Some(index);
@@ -489,6 +504,7 @@ impl App {
                         for profile in rows {
                             let response = device_row(
                                 ui,
+                                ("saved", &profile.id),
                                 profile.title(),
                                 &if profile.port == "5900" {
                                     profile.host.clone()
@@ -517,7 +533,11 @@ impl App {
                         ui.add_space(17.0);
                         if !self.discovery_started && self.discovered.is_empty() {
                             section(ui, t("局域网"));
-                            theme::hint(ui, t("选择「查找设备」开始"));
+                            ui.add_enabled_ui(!busy, |ui| {
+                                if ui.link(t("查找局域网中的 Mac")).clicked() {
+                                    self.scan(ctx);
+                                }
+                            });
                         }
                     });
             });
@@ -1293,6 +1313,7 @@ fn mode_tile(
 
 fn device_row(
     ui: &mut Ui,
+    identity: impl std::hash::Hash,
     name: &str,
     address: &str,
     selected: bool,
@@ -1300,8 +1321,11 @@ fn device_row(
 ) -> egui::Response {
     let colors = palette(ui);
     let height = if address.is_empty() { 38.0 } else { 48.0 };
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), height),
+    // New services may be inserted above a row between mouse down and up.
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(identity),
         if enabled {
             Sense::click()
         } else {

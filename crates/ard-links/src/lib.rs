@@ -13,7 +13,7 @@ pub use address::{connect_local, is_local_name};
 pub use ard_resolve::resolve as resolve_host;
 pub use shell::{create_named_shortcut, create_shortcut, verify_user};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Discovered {
     pub name: String,
     pub hostname: String,
@@ -21,8 +21,18 @@ pub struct Discovered {
     pub port: u16,
 }
 
+impl Discovered {
+    pub fn matches(&self, host: &str, port: &str) -> bool {
+        let host = host.trim().trim_end_matches('.');
+        !host.is_empty()
+            && port.trim().parse::<u16>() == Ok(self.port)
+            && (host.eq_ignore_ascii_case(self.host.trim_end_matches('.'))
+                || host.eq_ignore_ascii_case(self.hostname.trim_end_matches('.')))
+    }
+}
+
 mod discovery;
-pub use discovery::discover;
+pub use discovery::{discover, discover_with_updates};
 
 /// Estimate whether a standard session should use reduced color from its connected peer.
 pub fn prefers_reduced_color(peer: IpAddr) -> bool {
