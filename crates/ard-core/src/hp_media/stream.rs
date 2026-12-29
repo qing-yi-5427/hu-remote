@@ -123,7 +123,14 @@ impl Stream {
     }
 
     pub fn deadline(&self) -> Instant {
-        self.next_rate.min(self.next_report)
+        let periodic = self.next_rate.min(self.next_report);
+        if self.silent {
+            periodic
+        } else {
+            self.video
+                .refresh_at
+                .map_or(periodic, |at| at.min(periodic))
+        }
     }
 
     fn ms(&self, now: Instant) -> f64 {
@@ -299,19 +306,21 @@ impl Stream {
                 buffered: self.video.stats.buffered,
             });
         }
-        if now >= self.next_rate {
+        let rate_due = now >= self.next_rate;
+        if rate_due {
             self.next_rate = now + RATE_INTERVAL;
             self.video.tick(now);
             self.deliver_video(tr, now, deliver)?;
-            if !self.silent && self.video.request_refresh(now) {
-                tr.feedback(id, 1, &full_intra_request(self.config.video_ssrc))?;
-            }
-            if !self.silent
-                && self.config.feedback.rate_control
-                && let Some(rate) = self.rate.report(self.config.video_ssrc, self.ms(now))
-            {
-                tr.feedback(id, 1, &rate)?;
-            }
+        }
+        if !self.silent && self.video.request_refresh(now) {
+            tr.feedback(id, 1, &full_intra_request(self.config.video_ssrc))?;
+        }
+        if rate_due
+            && !self.silent
+            && self.config.feedback.rate_control
+            && let Some(rate) = self.rate.report(self.config.video_ssrc, self.ms(now))
+        {
+            tr.feedback(id, 1, &rate)?;
         }
         if now >= self.next_report {
             self.next_report = now + REPORT_INTERVAL;

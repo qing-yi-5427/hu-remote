@@ -239,6 +239,7 @@ pub(super) struct VideoAssembler {
     next: Option<i64>,
     last_frame: Option<u16>,
     repair_don: Option<i64>,
+    pub(super) refresh_at: Option<Instant>,
     provisional: Option<(i64, Instant)>,
     stalled: bool,
 }
@@ -262,6 +263,7 @@ impl VideoAssembler {
             next: None,
             last_frame: None,
             repair_don: None,
+            refresh_at: None,
             provisional: None,
             stalled: false,
         }
@@ -517,7 +519,27 @@ impl VideoAssembler {
             });
             don += 1;
         }
+        if self.next != Some(don) {
+            self.refresh_at = None;
+        }
         self.next = Some(don);
+        // Only a complete later unit proves there is a hole. Keep the first
+        // such unit's deadline even when many more pictures arrive. If the
+        // gap closes, any next gap has to stand on its own evidence.
+        if self.refresh_at.is_none()
+            && !self.pictures.is_empty()
+            && self.config.answer.video.stripes == 4
+            && self.config.feedback.full_intra
+            && self.stats.pictures >= 4
+            && self.repair_don != Some(don)
+        {
+            self.refresh_at = self
+                .pictures
+                .range((don + 1)..)
+                .filter_map(|(_, p)| p.built.as_ref().map(|_| p.updated))
+                .min()
+                .map(|at| at + 2 * REORDER);
+        }
     }
 
     fn stop(&mut self, buffered: usize) {
@@ -526,6 +548,7 @@ impl VideoAssembler {
             buffered,
         });
         self.stalled = true;
+        self.refresh_at = None;
         self.pictures.clear();
         self.params.clear();
         self.stats.buffered_bytes = 0;
@@ -533,21 +556,13 @@ impl VideoAssembler {
         self.gate.0.pending.store(UNKNOWN, Ordering::Release);
     }
 
-    /// Only the periodic feedback tick calls this. A quiet desktop, a partial
-    /// picture on its own, and short reordering aren't evidence of a lost DON.
+    /// Do not wait for the next rate report or renew the assembly timeout.
     pub fn request_refresh(&mut self, now: Instant) -> bool {
-        let Some(next) = self.next else { return false };
-        if self.config.answer.video.stripes != 4
-            || !self.config.feedback.full_intra
-            || self.stats.pictures < 4
-            || self.repair_don == Some(next)
-            || !self.pictures.range((next + 1)..).any(|(_, picture)| {
-                picture.built.is_some()
-                    && now.saturating_duration_since(picture.updated) >= 2 * REORDER
-            })
-        {
+        if self.refresh_at.is_none_or(|at| at > now) {
             return false;
         }
+        self.refresh_at = None;
+        let Some(next) = self.next else { return false };
         self.repair_don = Some(next);
         self.replacement(next).is_none()
     }
@@ -698,6 +713,22 @@ mod tests {
             (a.stats.skipped, a.stats.buffered_bytes, a.stall),
             (1, 0, None)
         );
+    }
+
+    #[test]
+    fn closing_a_hole_cancels_its_wake_and_does_not_hasten_the_next_one() {
+        let now = Instant::now();
+        let mut a = running(now);
+        put(&mut a, now, 65535, 0, 1, 1);
+        put(&mut a, now + REORDER, 1, 0, 3, 1);
+        assert_eq!(a.refresh_at, Some(now + 2 * REORDER));
+        put(&mut a, now + REORDER, 65534, 0, 0, 1);
+        assert_eq!(a.refresh_at, Some(now + 3 * REORDER));
+        assert!(!a.request_refresh(now + 2 * REORDER));
+        put(&mut a, now + 2 * REORDER, 0, 0, 2, 1);
+        assert_eq!(a.refresh_at, None);
+        assert!(!a.request_refresh(now + IDLE));
+        assert_eq!(a.ready.len(), 4);
     }
 
     #[test]
