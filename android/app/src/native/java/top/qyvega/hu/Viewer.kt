@@ -18,6 +18,16 @@ import java.util.concurrent.Semaphore
 
 internal const val supportsStandardFallback = true
 internal const val supportsStandardQuality = true
+/** Use the connection's own bounds and Retina rounding for fixed sizes. */
+internal fun requestedPixels(fixed: String): String? {
+    val size = runCatching { SessionNative.displaySize(fixed, 1, 1, 1.0, 1, 1, 0, 0) }.getOrNull()
+        ?.takeIf { it > 0L } ?: return null
+    val scale = size.toInt() and 255
+    val width = (size ushr 24).toInt() * scale
+    val height = ((size ushr 8).toInt() and 65535) * scale
+    return "$width × $height px"
+}
+
 internal const val viewerCreationError = "无法载入查看器"
 internal fun viewerDiagnostics(@Suppress("UNUSED_PARAMETER") out: JSONObject) = Unit
 
@@ -147,7 +157,7 @@ internal class Viewer(
     }
 
     private fun scheduleResize() {
-        if (profile.session != "share" && profile.resolution.startsWith("window")) {
+        if (profile.session != "share" && profile.resolution.startsWith("window", true)) {
             ui.removeCallbacks(resize)
             if (!window.held) ui.postDelayed(resize, 250)
         }

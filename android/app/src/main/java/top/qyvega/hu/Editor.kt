@@ -39,7 +39,7 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
     private var password = cached.password
     private var passphrase = cached.passphrase
     private var expanded = original.usesSsh || original.wake.isNotEmpty() || original.fallback.isNotEmpty()
-    private var custom = model.resolution.substringBefore('@').takeIf { 'x' in it } ?: "2560x1440"
+    private val resolution = ResolutionDraft(original.resolution)
     private var fields = mutableMapOf<String,EditText>()
     private var passwordChanged = false
     private var keyChanged = false
@@ -107,6 +107,71 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
         field.requestRectangleOnScreen(Rect(0,-d(4),field.width,field.height+d(4)),true)
     }
 
+    private fun resolutionControls(settings: LinearLayout, hp: Boolean) {
+        settings.add(heading("分辨率"),gap=5)
+        val labels = listOf("自动 Retina","更多空间","固定 4K","自定义尺寸").map(::t).toMutableList()
+        val choices = mutableListOf("window@auto","window","3840x2160@1","custom")
+        val selected = resolution.selected
+        val preset = original.resolution
+        if (preset.startsWith("window", true) && preset !in choices) {
+            // Older window presets still have their own logical scale.
+            choices += preset
+            labels += t("跟随窗口") + when (preset.substringAfter('@')) {
+                "2" -> " · Retina 2×"
+                "1" -> " · 1×"
+                else -> " · " + t("自动")
+            }
+        }
+        val chosen = choices.indexOf(selected).takeIf { it >= 0 } ?: 3
+        settings.add(item("mac",labels[chosen],fill=card) {
+            panel(t("分辨率")) {
+                labels.forEachIndexed { i, label ->
+                    option(if (i==chosen) "check" else "mac",label) {
+                        snapshot()
+                        resolution.selected=choices[i]
+                        a.home()
+                    }
+                }
+            }
+        })
+        if (chosen == 0 && hp) {
+            settings.add(hint(t("网络或解码跟不上时，自动降低分辨率，稳定后恢复。选择其他分辨率可关闭。")).apply { pad(6,5) })
+        }
+        if (chosen != 3) return
+        val widthField = input("x",resolution.size.substringBefore('x'),"宽度",number=true)
+        val heightField = input("y",resolution.size.substringAfter('x'),"高度",number=true)
+        val preview = hint("").apply { pad(6,4) }
+        fun refresh() {
+            resolution.size = "${widthField.text}x${heightField.text}"
+            val size = resolution.value(true)
+            val pixels = size?.let(::requestedPixels)
+            preview.text = when {
+                size == null -> t("请输入偶数尺寸，至少 800 × 480，总像素不超过 4K")
+                pixels != null -> t("请求画面") + "  " + pixels
+                else -> ""
+            }
+            preview.show(preview.text.isNotEmpty())
+        }
+        val listener = object : android.text.TextWatcher {
+            override fun afterTextChanged(s: android.text.Editable?) { refresh() }
+            override fun beforeTextChanged(s: CharSequence?,start:Int,count:Int,after:Int) = Unit
+            override fun onTextChanged(s: CharSequence?,start:Int,before:Int,count:Int) = Unit
+        }
+        widthField.addTextChangedListener(listener)
+        heightField.addTextChangedListener(listener)
+        settings.add(row().apply {
+            add(widthField,0,WRAP,1f)
+            add(text(" × "),WRAP)
+            add(heightField,0,WRAP,1f)
+        },gap=8)
+        settings.add(segments(listOf("1×","Retina 2×"), if (resolution.retina) 1 else 0) {
+            resolution.retina = it == 1
+            refresh()
+        },gap=6)
+        settings.add(preview)
+        refresh()
+    }
+
     fun build(host: LinearLayout, title: View) {
         fields.clear()
         compact = a.compactLandscape
@@ -159,36 +224,17 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
             val settings = column()
             fun modeOptions() {
                 settings.removeAllViews()
+                fields.remove("x")
+                fields.remove("y")
                 val hp = model.mode=="highperf" && !model.ssh
                 settings.add(hint(t(when {
                     model.mode=="share" -> "操作 Mac 显示器上的桌面。"
                     model.ssh -> "SSH 隧道使用标准模式，不传输声音。"
-                    hp -> "随窗口调整分辨率，最高 60 帧，支持 Mac 声音。"
+                    hp -> "最高 60 帧，支持 Mac 声音。"
                     else -> "请求独立桌面，实际分辨率由 Mac 决定。"
                 })).apply { pad(6,7) })
+                if (model.session != "share") resolutionControls(settings, hp)
                 if (hp) {
-                    settings.add(heading("分辨率"),gap=5)
-                    val labels = listOf("自动 Retina","更多空间","固定 4K","自定义尺寸")
-                    val choices = listOf("window@auto","window","3840x2160@1","custom")
-                    val chosen = choices.indexOf(model.resolution).takeIf { it >= 0 } ?: 3
-                    settings.add(item("mac",t(labels[chosen]),fill=card) {
-                        panel(t("分辨率")) {
-                            labels.forEachIndexed { i, s ->
-                                option(if (i==chosen) "check" else "mac",t(s)) {
-                                    snapshot()
-                                    model=model.copy(resolution=choices[i])
-                                    a.home()
-                                }
-                            }
-                        }
-                    })
-                    if (chosen==3) {
-                        val xy = row()
-                        xy.add(input("x",custom.substringBefore("x"),"宽度",number=true),0,WRAP,1f)
-                        xy.add(text(" × "),WRAP)
-                        xy.add(input("y",custom.substringAfter("x"),"高度",number=true),0,WRAP,1f)
-                        settings.add(xy,gap=8)
-                    }
                     settings.add(heading("视频格式"),gap=6)
                     val codecs = listOf("h264","auto","hevc")
                     val fallback = if (supportsStandardFallback) column().apply {
@@ -348,7 +394,6 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
             sshPort=port("sshPort",model.sshPort),sshUser=v("sshUser",model.sshUser))
         fields["password"]?.let { password=it.text.toString() }
         fields["phrase"]?.let { passphrase=it.text.toString() }
-        if (fields["x"]!=null) custom = v("x","") + "x" + v("y","")
     }
 
     private fun submit(connect: Boolean) {
@@ -367,14 +412,9 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
             else -> null
         }
         if (bad!=null) return a.notice(t(bad))
-        var save = p
-        if (p.resolution=="custom" || 'x' in p.resolution && p.resolution!="3840x2160@1") {
-            val w = custom.substringBefore("x").toIntOrNull() ?: 0
-            val h = custom.substringAfter("x").toIntOrNull() ?: 0
-            if (w !in 800..7680 || h !in 480..4320 || w*h>8294400 || w%2!=0 || h%2!=0)
-                return a.notice(t("请输入偶数尺寸，至少 800 × 480，总像素不超过 4K"))
-            save=p.copy(resolution="${w}x${h}@1")
-        }
+        val size = resolution.value(p.session != "share")
+            ?: return a.notice(t("请输入偶数尺寸，至少 800 × 480，总像素不超过 4K"))
+        val save = p.copy(resolution=size)
         val login = Login(password, if(save.usesSsh) privateKey?.clone() else null, if(save.usesSsh) passphrase else "")
         a.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(a.root.windowToken,0)
         if (connect) a.open(save,login)
