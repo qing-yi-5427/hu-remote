@@ -12,10 +12,27 @@ use super::{
 };
 use crate::i18n::tf;
 use ard_core::RemoteInfo;
-use ard_core::hp_control::{VideoCodec, feedback::NetworkStats};
+use ard_core::hp_control::{ControlStats, Failure, VideoCodec, feedback::NetworkStats};
 use egui::{ColorImage, Context, TextureHandle, Ui};
 use report::Report;
 use std::{io::Cursor, sync::Arc};
+
+/// Only fixed reason codes and a connection-local retry count. Keep the
+/// more specific assembly failure separate from the public "stalled" error.
+pub(super) fn recovery_info(stats: ControlStats) -> Option<serde_json::Value> {
+    if stats.recoveries == 0 && stats.codec_fallback.is_none() {
+        return None;
+    }
+    let cause = |f: Failure| match f {
+        Failure::AssemblyGap => "assembly-gap",
+        _ => f.code(),
+    };
+    Some(serde_json::json!({
+        "attempts": stats.recoveries,
+        "lastTrigger": stats.last_recovery.map(cause),
+        "autoH264Trigger": stats.codec_fallback.map(cause),
+    }))
+}
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -252,6 +269,23 @@ impl Panel {
                 State::Closed => "已关闭",
             });
             ui.strong(title);
+            if let Some(stats) = report.control {
+                if let Some(trigger) = stats.codec_fallback {
+                    ui.label(tf(
+                        "自动模式已改用 H.264（{}）。仅对本次连接生效。",
+                        &[&super::recovery::failure_label(trigger)],
+                    ));
+                }
+                if let Some(trigger) = stats.last_recovery {
+                    ui.label(tf(
+                        "尝试恢复了 {} 次。最近一次是因为{}。",
+                        &[
+                            &stats.recoveries.to_string(),
+                            &super::recovery::failure_label(trigger),
+                        ],
+                    ));
+                }
+            }
             if let Some(p) = status.last {
                 let video = p.stream;
                 ui.label(format!(
@@ -453,6 +487,25 @@ mod tests {
     use super::*;
     use egui::Color32;
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    #[test]
+    fn recovery_report_ignores_regular_offers_and_keeps_distinct_triggers() {
+        let mut stats = ControlStats {
+            offers: 3,
+            ..Default::default()
+        };
+        assert!(recovery_info(stats).is_none());
+        stats.codec_fallback = Some(Failure::Decoder);
+        assert!(recovery_info(stats).unwrap()["lastTrigger"].is_null());
+        stats.recoveries = 1;
+        stats.last_recovery = Some(Failure::AssemblyGap);
+        assert_eq!(
+            recovery_info(stats),
+            Some(serde_json::json!({
+                "attempts": 1, "lastTrigger": "assembly-gap", "autoH264Trigger": "decoder"
+            }))
+        );
+    }
 
     #[test]
     fn modal_diagnostics_keeps_export_in_reach_above_a_long_report() {

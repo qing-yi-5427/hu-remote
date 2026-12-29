@@ -113,7 +113,7 @@ impl<'a> Driver<'a> {
         };
         let display_hold = matches!(input, Input::Hold);
         let actions = hp.handle(input, self.route.now());
-        let grace = hp.stats().message1_grace;
+        let stats = hp.stats();
         self.route.quiet.store(hp.quiet(), Ordering::Release);
         for action in actions {
             match action {
@@ -128,7 +128,7 @@ impl<'a> Driver<'a> {
                 }
                 Action::Ports(ports) => self.worker()?.set_ports(ports)?,
                 Action::Activate(stream) => {
-                    if self.route.activated(stream) {
+                    if self.route.activated(stream, stats) {
                         publish_video(self.shared, stream);
                         self.worker()?.commit_answer(stream, pending.take())?;
                         self.committed = Some(stream.generation);
@@ -167,7 +167,7 @@ impl<'a> Driver<'a> {
                 Action::State(state) => {
                     let failure = match state {
                         State::Failed(reason) => {
-                            Some((reason, self.route.finish_hp(reason, grace)))
+                            Some((reason, self.route.finish_hp(reason, stats.message1_grace)))
                         }
                         _ => None,
                     };

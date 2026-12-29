@@ -7,7 +7,7 @@ fn writable() -> (MemoryRfb, SessionControl) {
     let route = rfb.shared.advanced.route.as_ref().unwrap();
     route.display_info(&display(5), (0, 0));
     route.offered(stream.generation);
-    assert!(route.activated(stream));
+    assert!(route.activated(stream, Default::default()));
     assert!(control.before_present(1) && control.presented(1));
     let mut pending = rfb.shared.pending.lock().unwrap();
     pending.queue.clear();
@@ -66,7 +66,7 @@ fn retained_picture_and_unacknowledged_replacement_cannot_authorize_text() {
     assert!(c.typing_permit().is_none());
     next.generation = 2;
     route.offered(2);
-    assert!(route.activated(next));
+    assert!(route.activated(next, Default::default()));
     assert!(c.typing_permit().is_none());
     assert!(c.before_present(2));
     assert!(c.typing_permit().is_none());
@@ -82,7 +82,7 @@ fn replace_display(rfb: &MemoryRfb, c: &SessionControl) {
     assert_eq!(route.display_info(&display(5), (0, 0)), GateAction::Restart);
     stream.generation += 1;
     route.offered(stream.generation);
-    assert!(route.activated(stream));
+    assert!(route.activated(stream, Default::default()));
     assert!(c.before_present(stream.generation) && c.presented(stream.generation));
     // Don't let the writer observe the temporary denial. Leave all
     // user-originated inputs in the queue in their original order.

@@ -76,22 +76,28 @@ impl Lost {
 }
 
 fn explanation(outcome: Option<VideoOutcome>) -> &'static str {
+    match outcome {
+        Some(VideoOutcome::Failed(failure)) => failure_label(failure),
+        _ => t("高性能连接已中断"),
+    }
+}
+
+pub(super) fn failure_label(failure: Failure) -> &'static str {
     use Failure::*;
-    t(match outcome {
-        Some(VideoOutcome::Failed(failure)) => match failure {
-            NoMessage1 | BadMessage1 => "Mac 未提供高性能模式",
-            NoAnswer | BadAnswer | Offer => "Mac 没有响应高性能请求",
-            MediaConnect | MediaClosed => "媒体通道已关闭",
-            NoEncryption => "未能及时启用连接加密",
-            NoPicture => "未收到画面",
-            NoVirtualDisplay => "Mac 未提供可用的虚拟屏幕",
-            UnsupportedVideo => "Mac 发送了不受支持的视频格式",
-            Decoder => "视频无法解码",
-            Presentation => "无法显示视频画面",
-            Overloaded | GpuPressure => "本机处理速度不足",
-            MediaStopped | Stalled | AssemblyGap => "Mac 停止发送画面",
-        },
-        _ => "高性能连接已中断",
+    t(match failure {
+        NoMessage1 | BadMessage1 => "Mac 未提供高性能模式",
+        NoAnswer | BadAnswer | Offer => "Mac 没有响应高性能请求",
+        MediaConnect | MediaClosed => "媒体通道已关闭",
+        NoEncryption => "未能及时启用连接加密",
+        NoPicture => "未收到画面",
+        NoVirtualDisplay => "Mac 未提供可用的虚拟屏幕",
+        UnsupportedVideo => "Mac 发送了不受支持的视频格式",
+        Decoder => "视频无法解码",
+        Presentation => "无法显示视频画面",
+        Overloaded => "本机处理速度不足",
+        GpuPressure => "视频处理队列已满",
+        AssemblyGap => "画面数据不完整",
+        MediaStopped | Stalled => "画面更新中断",
     })
 }
 

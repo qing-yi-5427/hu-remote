@@ -330,7 +330,8 @@ impl HpSession {
         self.recoveries.len()
     }
 
-    fn count_recovery(&mut self) {
+    fn count_recovery(&mut self, trigger: Failure) {
+        self.stats.last_recovery = Some(trigger);
         self.recoveries.push_back(self.now);
         self.stats.recoveries += 1;
     }
@@ -343,6 +344,7 @@ impl HpSession {
             self.deferred_fault.get_or_insert(reason);
             return;
         }
+        let trigger = reason;
         let replacement = self.reoffering();
         if replacement {
             // The new answer is committed but the first surface is still
@@ -395,13 +397,13 @@ impl HpSession {
                     reason,
                     Failure::Decoder | Failure::Presentation | Failure::Overloaded
                 ))
-            && self.switch_codec(reason);
+            && self.switch_codec(trigger);
         // A full input queue also breaks the prediction chain. Keep the
         // acknowledged still, but revoke its typing target before reoffering.
         if switch || assembly_gap || gpu_pressure {
             self.actions.push(Action::HoldPicture);
         }
-        self.count_recovery();
+        self.count_recovery(trigger);
         self.change_stream(Change::Recovery);
     }
 
@@ -425,7 +427,7 @@ impl HpSession {
             });
             return;
         }
-        self.count_recovery();
+        self.count_recovery(Failure::MediaClosed);
         self.stats.media_restarts += 1;
         self.last_reopen = Some(self.now);
         self.media_ready = false;

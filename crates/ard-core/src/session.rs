@@ -1723,7 +1723,7 @@ mod tests {
         stream.answer.video.width = 2;
         stream.answer.video.height = 1;
         route.offered(stream.generation);
-        assert!(route.activated(stream));
+        assert!(route.activated(stream, Default::default()));
         assert!(control.before_present(1));
         assert!(control.presented(1));
         rfb.no_frame();
@@ -1794,7 +1794,7 @@ mod tests {
         stream.answer.video.width = 2;
         stream.answer.video.height = 1;
         route.offered(stream.generation);
-        assert!(route.activated(stream));
+        assert!(route.activated(stream, Default::default()));
         assert!(control.before_present(1) && control.presented(1));
         assert!(control.accepts_input());
         assert!(
@@ -1876,7 +1876,7 @@ mod tests {
         stream.answer.video.width = 2;
         stream.answer.video.height = 1;
         route.offered(stream.generation);
-        assert!(route.activated(stream));
+        assert!(route.activated(stream, Default::default()));
         assert!(control.before_present(3));
         assert!(!control.presented(2));
         rfb.no_frame();

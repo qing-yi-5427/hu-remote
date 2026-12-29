@@ -5,7 +5,8 @@ pub(crate) mod driver;
 use crate::{
     Error, Event, SessionControl, StudioEvent,
     hp_control::{
-        AvcLayout, DisplayRequest, Failure, GateAction, StreamConfig, VideoCodec, VirtualGate,
+        AvcLayout, ControlStats, DisplayRequest, Failure, GateAction, StreamConfig, VideoCodec,
+        VirtualGate,
     },
     hp_cursor::Capture,
     hp_media::{AnswerPending, FeedbackGate, MediaEvent},
@@ -149,6 +150,7 @@ struct Ownership {
     // Keep the outstanding offer and its display authority under one lock.
     offered: Option<u64>,
     active: Option<StreamConfig>,
+    control_stats: ControlStats,
     visible: bool,
     acknowledged: u64,
     capture: Capture,
@@ -233,6 +235,7 @@ impl Route {
                 outcome: None,
                 offered: None,
                 active: None,
+                control_stats: ControlStats::default(),
                 visible: false,
                 acknowledged: 0,
                 capture: Capture::default(),
@@ -405,7 +408,7 @@ impl Route {
         }
     }
 
-    pub(crate) fn activated(&self, stream: StreamConfig) -> bool {
+    pub(crate) fn activated(&self, stream: StreamConfig, stats: ControlStats) -> bool {
         let mut state = self.inner.lock().unwrap();
         if state.offered != Some(stream.generation)
             || state.outcome.is_some()
@@ -416,6 +419,7 @@ impl Route {
         state.offered = None;
         state.gate.activated(stream.answer.video);
         state.active = Some(stream);
+        state.control_stats = stats;
         state.permitted = false;
         self.progress
             .generation
@@ -596,6 +600,14 @@ impl SessionControl {
         self.shared.advanced.route.as_ref().and_then(Route::active)
     }
 
+    /// Cumulative decisions at activation. Never label a retained image with
+    /// the pending replacement's diagnostics or use these as an input grant.
+    pub fn video_control_stats(&self, generation: u64) -> Option<ControlStats> {
+        let route = self.shared.advanced.route.as_ref()?;
+        let state = route.inner.lock().unwrap();
+        (state.active?.generation == generation).then_some(state.control_stats)
+    }
+
     /// True only for the last acknowledged surface during recovery or
     /// replacement. It may stay visible, but must never take another frame.
     /// Recheck on every hold: losing display authority also revokes the still.
@@ -762,7 +774,7 @@ fn cursor_changes_only_after_the_permitted_generation_is_visible() {
         stream.capture_without_cursor = generation == 1;
         let old = route.cursor_capture();
         route.offered(stream.generation);
-        assert!(route.activated(stream));
+        assert!(route.activated(stream, Default::default()));
         assert_eq!(route.cursor_capture(), old);
         let mut state = route.inner.lock().unwrap();
         assert!(state.acknowledge(generation).is_none());
@@ -913,12 +925,12 @@ mod fallback_tests {
         stream.answer.video.width = 1280;
         stream.answer.video.height = 720;
         r.offered(stream.generation);
-        assert!(r.activated(stream));
+        assert!(r.activated(stream, Default::default()));
         assert_eq!(r.finish_hp(NoMessage1, true), Failed(NoMessage1));
         assert!(r.hp());
         assert!(r.active().is_none());
         r.offered(stream.generation);
-        assert!(!r.activated(stream));
+        assert!(!r.activated(stream, Default::default()));
         assert!(r.active().is_none());
         assert!(!r.input() && !r.exchange());
     }

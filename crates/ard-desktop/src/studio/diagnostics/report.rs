@@ -132,6 +132,7 @@ pub(super) struct Report {
     pub at: Instant,
     pub video: Option<Snapshot>,
     pub audio: Option<AudioDiagnostics>,
+    pub control: Option<super::ControlStats>,
     pub json: String,
 }
 
@@ -172,6 +173,7 @@ impl Report {
             }
         }
         let mut audio = None;
+        let mut control = None;
         if let (Some(p), Some(s)) = (v.player.as_ref(), video.as_ref()) {
             let stats = p.audio.stats();
             let generation = s
@@ -181,6 +183,10 @@ impl Report {
             if stats.generation.is_some() && stats.generation == generation {
                 audio = Some(stats);
             }
+            control = generation.and_then(|id| v.control.video_control_stats(id));
+            if let Some(info) = control.and_then(super::recovery_info) {
+                value["mediaRecovery"] = info;
+            }
             hp(&mut value, app.state, s, audio);
         }
         let json = serde_json::to_string_pretty(&value).expect("diagnostic JSON value");
@@ -188,6 +194,7 @@ impl Report {
             at: Instant::now(),
             video,
             audio,
+            control,
             json,
         }
     }

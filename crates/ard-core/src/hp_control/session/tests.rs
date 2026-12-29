@@ -288,6 +288,7 @@ fn ordinary_resize_preserves_feedback_but_recovery_retires_it() {
     ));
     assert!(s.handle(Input::Reoffer, 3).is_empty());
     assert!(fault(&mut s, Failure::Decoder, 4).is_empty());
+    assert_eq!(s.stats().last_recovery, None);
     s.handle(Input::GeometryPending(true), 5);
     assert!(matches!(
         s.handle(Input::Tick, 5002).as_slice(),
@@ -351,6 +352,7 @@ fn retry_same_codec_for_gpu_pressure_and_first_two_assembly_gaps() {
         let mut s = streaming(auto());
         for i in 0..3 {
             let actions = fault(&mut s, reason, 10 + i);
+            assert_eq!(s.stats().last_recovery, Some(reason));
             assert!(matches!(actions.first(), Some(Action::HoldPicture)));
             let active = accept(&mut s, 10 + i);
             s.handle(Input::Presented(active.generation), 10 + i);
@@ -363,6 +365,10 @@ fn retry_same_codec_for_gpu_pressure_and_first_two_assembly_gaps() {
                 }
             );
         }
+        assert_eq!(
+            s.stats().codec_fallback,
+            (reason == Failure::AssemblyGap).then_some(reason)
+        );
         fault(&mut s, reason, 50);
         assert_eq!(s.state(), State::Failed(Failure::Stalled));
         assert_eq!(s.stats().recoveries, 3);

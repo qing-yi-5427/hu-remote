@@ -57,7 +57,7 @@ fn activated(granted: bool) -> (MemoryRfb, SessionControl) {
     let (rfb, control, stream) = opening(granted);
     let route = rfb.shared.advanced.route.as_ref().unwrap();
     route.offered(stream.generation);
-    assert!(route.activated(stream));
+    assert!(route.activated(stream, Default::default()));
     (rfb, control)
 }
 
@@ -86,7 +86,15 @@ fn frozen_capture_rejects_late_outputs_until_a_replacement_is_acknowledged() {
     for generation in [2, 3] {
         next.generation = generation;
         route.offered(next.generation);
-        assert!(route.activated(next));
+        let stats = crate::hp_control::ControlStats {
+            offers: generation,
+            recoveries: generation - 1,
+            last_recovery: Some(crate::hp_control::Failure::AssemblyGap),
+            ..Default::default()
+        };
+        assert!(route.activated(next, stats));
+        assert_eq!(control.video_control_stats(generation), Some(stats));
+        assert_eq!(control.video_control_stats(generation - 1), None);
         assert!(control.before_present(generation));
         assert!(control.video_frozen(1));
         assert!(!control.video_frozen(generation));
@@ -140,7 +148,7 @@ fn lost_display_disowns_queued_answers_even_before_the_first_picture() {
             assert_eq!(route.display_info(&display(5), (0, 0)), GateAction::None);
             if presented_first {
                 route.offered(1);
-                assert!(route.activated(stream));
+                assert!(route.activated(stream, Default::default()));
                 assert!(control.before_present(1) && control.presented(1));
                 assert!(route.begin_resize(NEXT, false).unwrap());
                 stream.generation += 1;
@@ -148,7 +156,7 @@ fn lost_display_disowns_queued_answers_even_before_the_first_picture() {
             let old = stream.generation;
             route.offered(old);
             if answered_early {
-                assert!(route.activated(stream));
+                assert!(route.activated(stream, Default::default()));
                 assert!(control.before_present(old));
             }
             // The TCP reader updates ownership synchronously. No writer
@@ -162,16 +170,16 @@ fn lost_display_disowns_queued_answers_even_before_the_first_picture() {
                     .load(std::sync::atomic::Ordering::Acquire),
                 0
             );
-            assert!(!route.activated(stream));
+            assert!(!route.activated(stream, Default::default()));
             assert!(control.video_config().is_none());
             assert!(!control.before_present(old) && !control.presented(old));
             assert!(!control.video_frozen(1));
             assert!(!control.accepts_keyboard_input() && control.exchange_permit().is_none());
             route.offered(old + 1);
-            assert!(!route.activated(stream)); // cannot consume the new slot
+            assert!(!route.activated(stream, Default::default())); // cannot consume the new slot
             stream.generation += 1;
-            assert!(route.activated(stream));
-            assert!(!route.activated(stream)); // once only
+            assert!(route.activated(stream, Default::default()));
+            assert!(!route.activated(stream, Default::default())); // once only
             assert!(control.before_present(old + 1));
             assert!(control.exchange_permit().is_none());
             assert!(control.presented(old + 1));
@@ -197,13 +205,13 @@ fn an_offer_during_loss_or_before_a_second_loss_cannot_revive_the_display() {
         }
         assert_eq!(route.display_info(&display(5), (0, 0)), GateAction::Restart);
         stream.generation = generation;
-        assert!(!route.activated(stream));
+        assert!(!route.activated(stream, Default::default()));
         assert!(!control.before_present(generation));
         assert!(!control.accepts_keyboard_input());
     }
     stream.generation = 4;
     route.offered(4);
-    assert!(route.activated(stream));
+    assert!(route.activated(stream, Default::default()));
     assert!(control.before_present(4) && control.presented(4));
     assert!(control.accepts_input());
 }
@@ -259,7 +267,7 @@ fn exchange_permit_cannot_cross_virtual_ownership_loss_or_keep_a_session_alive()
     assert_eq!(route.display_info(&display(5), (0, 0)), GateAction::Restart);
     next.generation = 2;
     route.offered(next.generation);
-    assert!(route.activated(next));
+    assert!(route.activated(next, Default::default()));
     assert!(control.before_present(2));
     assert!(control.exchange_permit().is_none());
     assert!(control.presented(2));

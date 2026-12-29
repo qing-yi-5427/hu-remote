@@ -536,7 +536,11 @@ Mac 未批准这次屏幕共享请求。	The Mac did not approve the screen shar
 重新检查	Check again
 剪贴板文本超过 1 MiB。	Clipboard text exceeds 1 MiB.
 HEVC 4:4:4 连接失败（{}）。	HEVC 4:4:4 connection failed ({}).
-Mac 停止发送画面	the Mac stopped sending video
+画面更新中断	video updates stopped
+画面数据不完整	a video frame was incomplete
+视频处理队列已满	the video queue filled up
+自动模式已改用 H.264（{}）。仅对本次连接生效。	Auto switched to H.264 for this connection ({}).
+尝试恢复了 {} 次。最近一次是因为{}。	Recovery attempts · {}. Most recently, {}.
 Mac 发送了不受支持的视频格式	the Mac sent an unsupported video format
 已切换到标准虚拟屏幕。该模式没有远程声音。	Switched to a standard virtual screen. Remote audio is unavailable in this mode.
 Mac 未提供可用的虚拟屏幕	the Mac did not provide a usable virtual screen

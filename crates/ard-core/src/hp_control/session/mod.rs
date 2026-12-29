@@ -246,6 +246,8 @@ pub struct ControlStats {
     pub codec_fallback: Option<Failure>,
     pub presentation_fallback: bool,
     pub recoveries: u64,
+    /// Trigger before the retry policy groups e.g. a missing picture and a full GPU queue.
+    pub last_recovery: Option<Failure>,
     pub media_restarts: u64,
 }
 

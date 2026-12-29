@@ -289,6 +289,13 @@ impl Probe {
                             "commits":last.queue.commits,"quantiles_ms":s.quantiles(),
                             "correlated_commits":last.queue.correlated_commits,
                             "first_correlated_commits":last.queue.first_correlated_commits});
+                        if let Some(info) = v
+                            .control
+                            .video_control_stats(video.generation)
+                            .and_then(super::diagnostics::recovery_info)
+                        {
+                            sample["video"]["mediaRecovery"] = info;
+                        }
                     }
                     if let Some(e) = s.failed {
                         sample["failure"] = json!(e);
