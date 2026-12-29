@@ -648,7 +648,18 @@ impl VideoAssembler {
                         IDLE
                     }
             });
-        if overflow || expired {
+        // A quiet tail already spent a full assembly interval waiting for
+        // its missing fragment. A complete refresh need not wait a second
+        // interval. Keep the original failure deadline and accept late data
+        // until the replacement really covers the entire desktop.
+        let waiting_tail = self.next.is_some_and(|next| {
+            self.repair_don == Some(next)
+                && self.pictures.get(&next).is_some_and(|p| {
+                    p.built.is_none()
+                        && now.saturating_duration_since(p.updated) >= self.stall_after
+                })
+        });
+        if overflow || expired || waiting_tail {
             if let Some(don) = self.next.and_then(|next| self.replacement(next)) {
                 if !self.allow_resync {
                     self.gate.repair_at(don as u64);
@@ -656,7 +667,7 @@ impl VideoAssembler {
                 self.discard_before(don, true);
                 self.next = Some(don);
                 self.emit();
-            } else {
+            } else if overflow || expired {
                 self.stop(self.pictures.len());
                 return;
             }
@@ -792,6 +803,22 @@ mod tests {
         assert_eq!(a.ready.pop_front().unwrap().don, 65534);
         assert_eq!((a.stats.skipped, a.gate.repair_floor()), (0, 0));
         assert!(!a.request_refresh(due + IDLE));
+
+        // Only an independently decodable, complete replacement ends the
+        // wait. A partial reply must neither retire the tail nor fail early.
+        let mut a = running(now);
+        part(&mut a, 0, now);
+        assert!(a.request_refresh(due));
+        for i in [2, 0, 3] {
+            put(&mut a, due, i, 1, i as u8, if i == 0 { 19 } else { 1 });
+            assert!(a.ready.is_empty() && a.stall.is_none());
+        }
+        put(&mut a, due + REORDER, 1, 1, 1, 1);
+        assert_eq!(
+            a.ready.iter().map(|p| p.don).collect::<Vec<_>>(),
+            [65536, 65537, 65538, 65539]
+        );
+        assert_eq!((a.stats.skipped, a.gate.repair_floor()), (1, 65536));
 
         for enabled in [false, true] {
             let mut a = running(now);
