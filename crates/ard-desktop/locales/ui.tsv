@@ -600,3 +600,12 @@ IP、主机名或 vnc:// 地址	IP address, hostname, or vnc:// address
 放弃接收的文件？	Discard the received file?
 文件尚未保存到 Windows。放弃后需要重新接收。	This file hasn't been saved to Windows. If you discard it, you'll need to receive it again.
 放弃	Discard
+原生预览 {}	Native preview {}
+检查正式版	Check stable release
+暂无更新的正式版。	No newer stable release.
+正式版 {} 可用	Stable {} is available
+切换到正式版…	Switch to stable…
+切换到正式版 {}？	Switch to stable {}?
+正式版会替换此文件夹中的预览程序并重新启动。已保存的连接会保留。	The stable release will replace the preview in this folder and restart the app. Your saved connections will be kept.
+如需保留两个版本，请取消并将正式版下载到其他文件夹。	To keep both versions, cancel and download the stable release to a different folder.
+切换版本	Switch

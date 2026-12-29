@@ -2833,11 +2833,13 @@ mod launcher_tests {
             .iter()
             .filter_map(|(_, node)| node.label().or_else(|| node.value()))
             .collect();
-        assert_eq!(
-            labels.iter().filter(|label| **label == "检查更新").count(),
-            1
-        );
-        assert!(labels.contains(&format!("当前版本 {}", crate::settings::VERSION).as_str()));
+        let (version, action) = if cfg!(feature = "legacy") {
+            ("当前版本", "检查更新")
+        } else {
+            ("原生预览", "检查正式版")
+        };
+        assert_eq!(labels.iter().filter(|label| **label == action).count(), 1);
+        assert!(labels.contains(&format!("{version} {}", crate::settings::VERSION).as_str()));
         assert!(labels.iter().any(|label| label.contains("开源许可")));
         assert!(!labels.contains(&"设置"));
 
@@ -2860,7 +2862,7 @@ mod launcher_tests {
             screen
                 .nodes
                 .iter()
-                .any(|(_, node)| node.label() == Some("检查更新"))
+                .any(|(_, node)| node.label() == Some(action))
         );
     }
 

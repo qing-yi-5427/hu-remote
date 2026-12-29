@@ -183,6 +183,7 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(23, 10)),
             )
             .show(ctx, |ui| self.connection_form(ui, ctx, busy, connecting));
+        self.settings.confirm_update(ctx);
         if self.connection_guide {
             self.show_connection_guide(ctx);
         }
