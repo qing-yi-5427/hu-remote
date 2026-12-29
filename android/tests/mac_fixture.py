@@ -140,9 +140,9 @@ def numbered_motion(index, fmt=PIXEL_FORMAT):
     return update(struct.pack(">HHHHi", 352, 204, 256, 192, 0) + b"".join(rows))
 
 
-def picture(fmt=PIXEL_FORMAT):
-    w, h = (v // 2 for v in SIZE)
-    display = (struct.pack(">HHHHi4HIHHI", 0, 0, 0, 0, 1101, *SIZE, 1, 0, 1, *SIZE, 0)
+def picture(fmt=PIXEL_FORMAT, size=SIZE):
+    w, h = (v // 2 for v in size)
+    display = (struct.pack(">HHHHi4HIHHI", 0, 0, 0, 0, 1101, *size, 1, 0, 1, *size, 0)
                + fmt)
     return update(display, *(raw(i % 2 * w, i // 2 * h, w, h, color, fmt)
                              for i, color in enumerate(COLORS)))
@@ -405,7 +405,7 @@ class Session:
         self.stats.update(virtualRequest=True, virtual=True, encryptedVirtual=1)
 
     def frame(self):
-        self.send(picture(self.pixel_format))
+        self.send(picture(self.pixel_format, self.size))
         self.last_picture = time.monotonic()
         self.stats["frames"] += 1
 
@@ -457,7 +457,7 @@ class Session:
             if changed & (1 << bit):
                 self.stats[name] += 1
         if changed and not self.high_performance:
-            self.send(update(raw(min(x, SIZE[0]-10), min(y, SIZE[1]-10), 10, 10, (244, 244, 244), self.pixel_format)))
+            self.send(update(raw(min(x, self.size[0]-10), min(y, self.size[1]-10), 10, 10, (244, 244, 244), self.pixel_format)))
             self.stats["frames"] += 1
 
     def transfer(self, message):

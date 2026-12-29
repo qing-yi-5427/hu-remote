@@ -94,6 +94,15 @@ def peer(args, out, temp, clicks=None):
             sender_reports=args.sender_reports,
         )
 
+    class FirstClick(Session):
+        def frame(self):
+            super().frame()
+            clicks.data.setdefault("picture_ns", time.monotonic_ns())
+
+        def pointer(self, message):
+            clicks.pointer(message)
+            super().pointer(message)
+
     class ChromeFixture(Session):
         def frame(self):
             super().frame()
@@ -217,13 +226,17 @@ def peer(args, out, temp, clicks=None):
                         from monitor_fixture import WindowsMonitors
 
                         session = WindowsMonitors(client, key, args.monitors)
+                    elif clicks:
+                        session = FirstClick(client, key, lambda: None)
+                        session.size = size
+                        state.update(clicks=clicks.data, size=size)
                     else:
                         session = (ChromeFixture if args.chrome else Session)(
                             client, key, lambda: None
                         )
                 state["sessions"].append(session.stats)
                 try:
-                    if streams:
+                    if streams or clicks:
                         session.run()
                     else:
                         session.run(motion_fps=args.hz, motion_numbered=True)
@@ -326,7 +339,12 @@ def main():
         action="store_true",
         help="sample the loopback client job from a separate Python process",
     )
-    ap.add_argument("--clicks", type=int, default=0, help="private-desktop 4K AVC marker responses")
+    ap.add_argument(
+        "--clicks",
+        type=int,
+        default=0,
+        help="4K AVC markers, or one first click for 1080p share on a private desktop",
+    )
     ap.add_argument(
         "--hevc-vui",
         choices=("source", "p3"),
@@ -375,26 +393,35 @@ def main():
     if args.build == "package" and (not args.exe or args.host or args.account):
         ap.error("--build package requires --exe and the silent loopback peer")
     clicks = None
+    first_click = args.mode == "share" and args.clicks == 1
     if args.clicks:
         if (
             args.host
             or args.account
-            or args.build not in ("native", "reference")
-            or args.mode != "h264"
-            or args.size != "3840x2160"
-            or args.stripes != 4
+            or args.chrome
+            or args.monitors
             or args.no_nvdec
             or args.interactive
             or args.auto_codec
             or args.media_only_route
             or args.pause_ms
             or args.numbered
+        ):
+            ap.error("--clicks requires an isolated synthetic loopback")
+        if first_click:
+            if args.size != "1920x1080":
+                ap.error("startup requires --mode share --size 1920x1080 --clicks 1")
+        elif (
+            args.build not in ("native", "reference")
+            or args.mode != "h264"
+            or args.size != "3840x2160"
+            or args.stripes != 4
             or not 1 <= args.clicks <= min(1024, (args.seconds - 3) * 10)
         ):
             ap.error("--clicks requires 4K AVC, synthetic loopback, DXGI tracing and enough time")
         from hp_clicks.driver import Clicks
 
-        clicks = Clicks(args.clicks, args.build, args.hz)
+        clicks = Clicks(args.clicks, args.build, args.hz, first=first_click)
     if args.monitors and (
         args.host
         or args.account
@@ -578,6 +605,7 @@ def main():
             args.seconds + 22 + args.pause_ms / 1000,
             out / "process.log",
             finished,
+            sample_ms=45 if first_click else 500,
             private_driver=clicks,
             separate_sampler=args.separate_sampler,
         )
@@ -654,6 +682,20 @@ def main():
         or any(len(clicks.data[k]) != args.clicks for k in ("posted_ns", "down_ns", "up_ns"))
     ):
         errors.append("incomplete synthetic click sequence")
+    elif first_click:
+        action = clicks.data
+        result["first_click_ms"] = {
+            stage: round((ns - result["started_ns"]) / 1e6, 3)
+            for stage, ns in [
+                ("picture_sent", action["picture_ns"]),
+                ("posted", action["posted_ns"][0]),
+                ("received", action["down_ns"][0]),
+                ("released", action["up_ns"][0]),
+            ]
+        }
+        stages = list(result["first_click_ms"].values())
+        if stages[0] < 0 or stages != sorted(stages):
+            errors.append("out-of-order first click")
     if package is not None:
         runtime, problems = preview.observations(rows, out, hp=hp, no_nvdec=args.no_nvdec)
         result.update(package=package, runtime=runtime)
@@ -666,9 +708,9 @@ def main():
         source="LAN" if args.host else "loopback",
         keep_awake=args.keep_awake,
         discovery_hint_provided=args.discovery_ip is not None,
-        requested_size=args.size if hp else None,
+        requested_size=args.size if hp or first_click else None,
         hevc_vui=state.get("hevc_vui") if state else None,
-        requested_motion_hz=args.hz if not hp and not args.host else None,
+        requested_motion_hz=args.hz if not hp and not args.host and not first_click else None,
         video_hz=state.get("video_hz") if state else None,
         sender_reports=state.get("sender_reports") if state else None,
         media_only_route=args.media_only_route,

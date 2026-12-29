@@ -12,9 +12,10 @@ import win32process as process
 
 
 class Clicks:
-    def __init__(self, count, build, hz):
+    def __init__(self, count, build, hz, *, first=False):
         self.count = count
-        self.reference = build == "reference"
+        self.first = first
+        self.reference = build in ("reference", "release")
         self.hz = hz
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -44,7 +45,12 @@ class Clicks:
             self.data["down_ns" if mask else "up_ns"].append(time.monotonic_ns())
 
     def observe(self, desktop, group, pid, signals):
-        if self.thread is not None or len(self.data["markers"]) < self.hz:
+        if self.thread is not None:
+            return
+        if self.first:
+            if "picture_ns" not in self.data:
+                return
+        elif len(self.data["markers"]) < self.hz:
             return
         handles = [int(s[7:]) for s in signals if s.startswith("WINDOW:")]
         if len(handles) != 1 or "AUTHENTICATED" not in signals:
@@ -78,7 +84,11 @@ class Clicks:
             for i in range(self.count):
                 # Stagger relative to 60 and 120 Hz; allow down/up to coalesce
                 # in the same UI frame, as a real short click can.
-                if self.stop.wait(0.078 + ((i * 7) % 17) * 0.001):
+                if self.first:
+                    delay = max(0, (self.data["picture_ns"] - time.monotonic_ns()) / 1e9 + 0.12)
+                else:
+                    delay = 0.078 + ((i * 7) % 17) * 0.001
+                if self.stop.wait(delay):
                     return
                 self.post(group, pid, hwnd, target, i)
         except (OSError, ValueError, pywintypes.error) as exc:
