@@ -32,6 +32,12 @@ class KeyAck(TestCase):
             with self.assertRaises(ack.native_upgrade.probe.ProbeError):
                 ack.samples(data, mode)
 
+    def test_launch_requires_ordered_milestones_and_readback(self):
+        self.assertEqual(ack.samples("100,200,300,1100,1", "launch")["tapToEchoMs"], 1)
+        for invalid in ("100,90,300,1100,1", "100,200,300,299,1", "100,200,300,1100,0", "100,200,300"):
+            with self.assertRaises(ack.native_upgrade.probe.ProbeError):
+                ack.samples(invalid, "launch")
+
     def test_ack_requires_both_verified_edges(self):
         sink = Mock()
         peer = ack.KeyboardPeer(None, None, sink, 2)

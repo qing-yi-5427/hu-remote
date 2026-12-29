@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.View
 import android.view.Window
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
@@ -63,7 +64,28 @@ class InputAckAndroidTest {
         return count
     }
 
-    private fun waitForDesktop(scenario: ActivityScenario<MainActivity>, visual: Boolean) {
+    private fun selectSaved(scenario: ActivityScenario<MainActivity>): Long {
+        val deadline = SystemClock.elapsedRealtime() + 5000
+        var tap = 0L
+        while (tap == 0L && SystemClock.elapsedRealtime() < deadline) {
+            scenario.onActivity { activity ->
+                val matches = arrayListOf<View>()
+                activity.window.decorView.findViewsWithText(matches, direct.label, View.FIND_VIEWS_WITH_TEXT)
+                val name = matches.singleOrNull { it.isShown && it.width > 0 }
+                if (name != null && activity.hasWindowFocus()) {
+                    var card: View = name
+                    while (!card.isClickable) card = card.parent as View
+                    tap = SystemClock.elapsedRealtimeNanos()
+                    check(card.performClick())
+                }
+            }
+            if (tap == 0L) SystemClock.sleep(16)
+        }
+        check(tap > 0)
+        return tap
+    }
+
+    private fun waitForDesktop(scenario: ActivityScenario<MainActivity>, visual: Boolean, pollMs: Long) {
         val deadline = SystemClock.elapsedRealtime() + 15000
         while (SystemClock.elapsedRealtime() < deadline) {
             var ready = false
@@ -79,7 +101,7 @@ class InputAckAndroidTest {
                 }
             }
             if (ready && (!visual || marker() == 0)) return
-            SystemClock.sleep(75)
+            SystemClock.sleep(pollMs)
         }
         error("Synthetic desktop did not settle")
     }
@@ -116,26 +138,42 @@ class InputAckAndroidTest {
         check(BuildConfig.DEBUG && context.packageName == "top.qyvega.hu.nativeqa.upgrade.debug")
         check(Build.HARDWARE in listOf("ranchu", "goldfish") || Build.PRODUCT.startsWith("sdk_gphone"))
         val mode = InstrumentationRegistry.getArguments().getString("huKeyResponse")
-        check(mode == "ack" || (mode == "window" && Build.VERSION.SDK_INT >= 35))
-        val visual = mode == "window"
-        val warm = if (visual) 4 else 8
-        val count = if (visual) 32 else 128
+        val launch = mode == "launch"
+        val visual = mode == "window" || launch
+        check(mode == "seed" || mode == "ack" || (visual && Build.VERSION.SDK_INT >= 35))
+        val warm = if (launch) 0 else if (visual) 4 else 8
+        val count = if (launch) 1 else if (visual) 32 else 128
         val prefs = Preferences(context)
         for (flag in listOf("discover", "sync", "reconnect", "autoKeyboard")) prefs.set(flag, false)
+        if (mode == "seed") {
+            // A separate instrumentation process seeds only the disposable package.
+            val vault = Vault(context)
+            check(vault.profiles().isEmpty())
+            vault.save(direct.copy(remember = true), Login("fixture-pass"))
+            check(context.getSharedPreferences("connections", 0).edit().commit())
+            return
+        }
         val samples = ArrayList<String>(count)
         Socket("127.0.0.1", 15924).use { socket ->
             socket.soTimeout = 2000
             val replies = DataInputStream(socket.getInputStream())
             check(replies.readInt() == 0x48554131)
+            val origin = SystemClock.elapsedRealtimeNanos()
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-                scenario.onActivity { activity -> activity.open(direct, Login("fixture-pass")) }
-                waitForDesktop(scenario, visual)
+                val tap = if (launch) selectSaved(scenario) else {
+                    scenario.onActivity { activity -> activity.open(direct, Login("fixture-pass")) }
+                    0L
+                }
+                waitForDesktop(scenario, visual, if (launch) 16 else 75)
                 for (sequence in 1..(warm + count)) {
                     val start = key(scenario)
                     check(replies.readUnsignedShort() == sequence)
                     val ack = SystemClock.elapsedRealtimeNanos()
                     val (visible, attempts) = if (visual) waitForResponse(sequence) else 0L to 0
-                    if (sequence > warm) {
+                    if (launch) {
+                        val milestones = listOf(tap, start, ack, visible).map { (it - origin) / 1000 }
+                        samples.add(milestones.joinToString(",") + ",$attempts")
+                    } else if (sequence > warm) {
                         val feedback = if (visual) (visible - start) / 1000 else 0
                         samples.add(listOf((ack - start) / 1000, feedback, attempts).joinToString(","))
                     }

@@ -2,7 +2,8 @@
 
 Run native_upgrade.py --build-only first. The target is restricted to the
 same isolated AVD and temporary package. No hardware key timestamp, other
-window content, real machine or physical scanout is sampled.
+window content, real machine or physical scanout is sampled. Launch mode
+starts at Activity launch in an instrumentation process, after seeding.
 """
 
 import argparse
@@ -27,7 +28,7 @@ else:
     import standard_compare
 
 check = native_upgrade.check
-CASES = {"ack": (8, 128), "window": (4, 32)}
+CASES = {"ack": (8, 128), "window": (4, 32), "launch": (0, 1)}
 TEST = "top.qyvega.hu.InputAckAndroidTest"
 
 
@@ -40,6 +41,15 @@ def percentiles(values):
 
 
 def samples(raw, mode):
+    if mode == "launch":
+        check(re.fullmatch(r"(?:[0-9]{1,8},){4}[0-9]{1,4}", raw), "invalid launch timings")
+        tap, key, ack, seen, scans = map(int, raw.split(","))
+        check(0 < tap < key < ack <= seen and scans > 0, "incomplete launch")
+        return {
+            "fromLaunchUs": {"tap": tap, "key": key, "ack": ack, "echo": seen},
+            "tapToEchoMs": (seen - tap) / 1000,
+            "copies": scans,
+        }
     rows = raw.split("/")
     warm, count = CASES[mode]
     check(len(rows) == count, "missing responses")
@@ -123,8 +133,8 @@ def trial(emulator, key, mode, row):
                     with accept(display) as client:
                         session = KeyboardPeer(client, key, reply, total)
                         session.run(
-                            motion_fps=60 if mode == "window" else 0,
-                            echo_keys=mode == "window",
+                            motion_fps=60 if mode != "ack" else 0,
+                            echo_keys=mode != "ack",
                         )
                         stats = session.stats
                         row.update(
@@ -195,8 +205,10 @@ def run(serial, mode, pairs, seed, record):
             row = {"variant": variant, "passed": False}
             record["trials"].append(row)
             install(variant)
+            if mode == "launch" and len(record["trials"]) == 1:
+                emulator.test(["-e", "huKeyResponse", "seed", "-e", "class", TEST], 1)
             trial(emulator, key, mode, row)
-            print(variant, row["ack"], row.get("window", {}))
+            print(variant, row.get("ack", row.get("fromLaunchUs")), row.get("window", {}))
     record["complete"] = True
 
 
