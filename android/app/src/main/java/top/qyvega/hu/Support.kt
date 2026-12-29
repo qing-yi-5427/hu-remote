@@ -159,7 +159,20 @@ internal class Support(a: MainActivity) : Design(a) {
     }
 
     private var busy=false
+    private fun previewInfo() {
+        val installed = a.packageManager.getPackageInfo(a.packageName,0).lastUpdateTime
+        val whenInstalled = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(installed))
+        val message = t("预览版与正式版分别保存设备和设置。更新时请直接安装同一来源、签名相同的原生预览版 APK。请勿先卸载，否则会清空预览版数据。") +
+            "\n\n${t("上次安装")}  $whenInstalled\n${a.packageName}"
+        ask("${t("原生预览版")}  ${BuildConfig.VERSION_NAME}",message,t("应用信息")) {
+            runCatching { a.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+a.packageName))) }
+                .onFailure { a.notice(t("系统不支持此操作")) }
+        }
+    }
+
     fun checkUpdate() {
+        // Native previews are installed side by side. Published preview APKs have another package ID.
+        if (BuildConfig.NATIVE_PREVIEW) return previewInfo()
         if (busy) return
         if (pending.isFile && verified(pending)) return installUpdate()
         busy=true

@@ -209,7 +209,7 @@ internal class Settings(a: MainActivity) : Design(a) {
     }
 
     private fun service() {
-        ask(t("辅助功能快捷键服务"),t("仅在控制 Mac 时转发外接键盘快捷键，不读取屏幕内容，不记录按键。你可以随时在系统设置中关闭。"),t("打开设置")) {
+        ask(a.getString(R.string.hu_shortcut_service),t("仅在控制 Mac 时转发外接键盘快捷键，不读取屏幕内容，不记录按键。你可以随时在系统设置中关闭。"),t("打开设置")) {
             runCatching { a.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
                 .onFailure { a.notice(t("系统不支持此操作")) }
         }
@@ -272,7 +272,11 @@ internal class Settings(a: MainActivity) : Design(a) {
         })
         privacy.add(hint(t("开启后，返回应用需要指纹、面容或锁屏密码，并停用自动画中画。")).apply { pad(10,5) })
         val more = section(app,"关于")
-        more.add(item("refresh",t("检查更新"),"Hu · Android  ${BuildConfig.VERSION_NAME}") { a.support.checkUpdate() })
+        val preview = BuildConfig.NATIVE_PREVIEW
+        val edition = if (preview) t("原生预览版") else "Hu · Android"
+        more.add(item("refresh",t(if (preview) "版本与更新" else "检查更新"),"$edition  ${BuildConfig.VERSION_NAME}") {
+            a.support.checkUpdate()
+        })
         more.add(item("chart",t("诊断与反馈")) { a.support.feedback() })
         more.add(item("help",t("开源许可")) { a.support.licenses() })
     }

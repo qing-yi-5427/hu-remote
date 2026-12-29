@@ -60,6 +60,7 @@ android {
         targetSdk 35
         versionCode huCode.toInteger()
         versionName huVersion
+        buildConfigField 'boolean', 'NATIVE_PREVIEW', 'false'
         if (observe) {
             testApplicationId 'top.qyvega.hu.nativeqa.debug.observe'
             testInstrumentationRunner 'top.qyvega.hu.LanObserve'
@@ -111,6 +112,7 @@ android {
             debuggable false
             matchingFallbacks = ['release']
             if (nativeViewer) {
+                buildConfigField 'boolean', 'NATIVE_PREVIEW', 'true'
                 minifyEnabled true
                 proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'native.pro'
             }
@@ -130,6 +132,7 @@ android {
             }
         }
     }
+    if (nativeViewer) sourceSets.preview.res.srcDir 'src/nativePreview/res'
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
