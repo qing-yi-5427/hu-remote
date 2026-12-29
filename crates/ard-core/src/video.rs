@@ -45,6 +45,9 @@ pub struct VideoOptions {
     /// Only an automatically selected HEVC codec can change to another
     /// codec or standard RFB. Explicit HEVC never permits either change.
     pub auto_hevc_fallback: bool,
+    /// Allow a granted virtual login to continue without high-performance
+    /// media. Independent of codec negotiation within a high-performance stream.
+    pub allow_standard_fallback: bool,
     pub allow_stripe_fallback: bool,
     /// Optional read-only timing diagnostics for this connection's handshake.
     #[cfg(windows)]
@@ -60,6 +63,7 @@ impl VideoOptions {
             deliver,
             single_stream: cfg!(target_os = "android"),
             auto_hevc_fallback: false,
+            allow_standard_fallback: true,
             allow_stripe_fallback: true,
             #[cfg(windows)]
             control_timing: None,
@@ -492,10 +496,10 @@ impl Route {
             && state.active.is_none()
             && !state.held
             && state.acknowledged == 0;
-        let fallback_allowed = self
-            .options
-            .as_ref()
-            .is_some_and(|opts| opts.codec != VideoCodec::Hevc || opts.auto_hevc_fallback);
+        let fallback_allowed = self.options.as_ref().is_some_and(|opts| {
+            opts.allow_standard_fallback
+                && (opts.codec != VideoCodec::Hevc || opts.auto_hevc_fallback)
+        });
         let outcome = if initial && grace && state.gate.can_wait_for_virtual() {
             VideoOutcome::StartupTimeout
         } else if initial
@@ -829,6 +833,19 @@ mod fallback_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn high_performance_only_keeps_the_granted_standard_display_closed() {
+        for codec in [H264, Hevc] {
+            let mut opts = VideoOptions::new(codec, Arc::new(|_| {}));
+            opts.auto_hevc_fallback = codec == Hevc;
+            opts.allow_standard_fallback = false;
+            let r = Route::new(true, Some(opts), None).unwrap();
+            r.encrypted();
+            assert_eq!(r.finish_hp(NoMessage1, false), Failed(NoMessage1));
+            assert!(!r.pixels() && !r.input() && !r.exchange());
         }
     }
 
