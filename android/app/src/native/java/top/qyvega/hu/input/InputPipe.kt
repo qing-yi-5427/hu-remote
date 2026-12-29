@@ -177,12 +177,16 @@ internal class InputPipe(
     fun button(mask: Int) {
         if (!active || mask !in 0..7) return
         physicalButtons = mask
+        // A paste can delay the press. Cancel the live IME check now and
+        // any check queued by an earlier click when the press is replayed.
+        if (mask != 0 && pending != null) target?.cancelKeyboardCheck()
         if (awaitingRaster || skipHeldClick) {
             skipHeldClick = mask != 0
             return
         }
         point({
             if (mask == buttons || mask != 0 && buttons == 0 && !geometry.inside) return@point
+            if (mask != 0) target?.cancelKeyboardCheck()
             val previous = buttons
             buttons = mask
             target?.pointer(geometry.remoteX, geometry.remoteY, mask)

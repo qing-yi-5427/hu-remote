@@ -12,6 +12,7 @@ class NativeInputTest {
         var resume: ((Boolean) -> Unit)? = null
         var failOn: Int? = null
         var keyboardChecks = 0
+        var pendingKeyboard = false
         var scrolls = 0
         override fun keys(edges: IntArray): Boolean {
             if (edges.any { it == failOn }) return false
@@ -23,8 +24,8 @@ class NativeInputTest {
         override fun magnify(x: Int, y: Int, phase: Int, ratio: Double) { gestures.add(Triple(x,y,phase)) }
         override fun copy(id: Long, accepted: Boolean) { copies.add(if (accepted) id else -id) }
         override fun beforePaste(resume: (Boolean) -> Unit) { this.resume = resume }
-        override fun checkKeyboard() { keyboardChecks++ }
-        override fun cancelKeyboardCheck() = Unit
+        override fun checkKeyboard() { keyboardChecks++; pendingKeyboard = true }
+        override fun cancelKeyboardCheck() { pendingKeyboard = false }
         override fun cursorMoved() = Unit
     }
 
@@ -70,6 +71,36 @@ class NativeInputTest {
         assertEquals(chord,sink.edges)
         assertEquals(listOf(33L),sink.copies)
         assertEquals(listOf(1,0),sink.clicks)
+    }
+
+    @Test fun aSecondPressCancelsTheImeProbeUntilAnotherClickCompletes() {
+        pipe.button(1)
+        pipe.button(0)
+        assertTrue(sink.pendingKeyboard)
+        pipe.button(1)
+        assertFalse(sink.pendingKeyboard)
+        pipe.move(.1f, 0f, true)
+        pipe.button(0)
+        assertFalse(sink.pendingKeyboard)
+        pipe.button(1)
+        pipe.button(0)
+        assertTrue(sink.pendingKeyboard)
+        assertEquals(2, sink.keyboardChecks)
+        assertEquals(listOf(1, 0, 1, 1, 0, 1, 0), sink.clicks)
+    }
+
+    @Test fun pasteQueueDoesNotExtendOrReviveAStaleImeProbe() {
+        pipe.button(1)
+        pipe.button(0)
+        pipe.keys(listOf(command, 118, -118, -command))
+        pipe.button(1)
+        assertFalse(sink.pendingKeyboard)
+        pipe.button(0)
+        pipe.button(4)
+        pipe.button(0)
+        checkNotNull(sink.resume)(true)
+        assertFalse(sink.pendingKeyboard)
+        assertEquals(listOf(1, 0, 1, 0, 4, 0), sink.clicks)
     }
 
     @Test fun resizeKeepsKeyboardAndSkipsClicksUntilTheHeldButtonIsReleased() {

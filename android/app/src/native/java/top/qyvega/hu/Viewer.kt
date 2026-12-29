@@ -74,7 +74,7 @@ internal class Viewer(
     private var desktopHeight = 0
     private var hiddenCursor = false
     private val keyboard = Runnable {
-        if (current && web.acceptsInput) web.setKeyboard(web.remoteCursor.text, true)
+        if (current && web.acceptsInput && !web.pipe.dragging) web.setKeyboard(web.remoteCursor.text, true)
     }
     private val current get() = !closed && a.session === s
     private fun status(name: String) = s.event("status", JSONObject().put("event", name))
