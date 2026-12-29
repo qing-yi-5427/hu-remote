@@ -82,7 +82,7 @@ impl App {
             (Some(profile), None) => profile.clone(),
             (None, None) => new_connection(device),
         };
-        self.select_profile(profile);
+        self.choose_profile(profile);
     }
 
     pub(super) fn show_discovery_choice(&mut self, ctx: &egui::Context) {
@@ -140,7 +140,7 @@ impl App {
             self.discovery_choice = None;
         } else if let Some(p) = choice {
             self.discovery_choice = None;
-            self.select_profile(p);
+            self.choose_profile(p);
         }
     }
 }

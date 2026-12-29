@@ -13,6 +13,13 @@ pub(super) fn password_id() -> egui::Id {
     egui::Id::new("launcher-password")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoginField {
+    Address,
+    Account,
+    Password,
+}
+
 #[derive(Default)]
 enum FormAction {
     #[default]
@@ -162,6 +169,23 @@ fn display_mode_heading(ui: &mut Ui, screen: ScreenMode, selected: &mut VirtualR
 }
 
 impl App {
+    /// Only an explicit selection should move the caret. Background saves
+    /// and the automatic selection of a single saved Mac use select_profile.
+    pub(super) fn choose_profile(&mut self, profile: Profile) {
+        self.select_profile(profile);
+        self.form_focus = if self.status.is_some() || self.preference_error.is_some() {
+            None
+        } else if self.profile.host.trim().is_empty() {
+            Some(LoginField::Address)
+        } else if self.profile.auth == Auth::Mac && self.profile.username.trim().is_empty() {
+            Some(LoginField::Account)
+        } else if self.password.is_empty() {
+            Some(LoginField::Password)
+        } else {
+            None
+        };
+    }
+
     pub fn home(&mut self, ctx: &egui::Context) {
         let connecting = self.task.is_some() || self.retry_at.is_some();
         let busy = self.discovery_choice.is_some()
@@ -304,7 +328,7 @@ impl App {
                                 if theme::command(ui, Glyph::Add, t(if compact { "新建" } else { "新建连接" }))
                                     .on_hover_text(t("新建连接"))
                                     .clicked() {
-                                    self.select_profile(Profile::default());
+                                    self.choose_profile(Profile::default());
                                 }
                                 if ui
                                     .add_enabled_ui(self.scanning.is_none(), |ui| {
@@ -430,7 +454,7 @@ impl App {
                         )
                         .clicked()
                         {
-                            self.select_profile(Profile::default());
+                            self.choose_profile(Profile::default());
                         }
                         ui.add_space(17.0);
                         if self.discovery_started || !self.discovered.is_empty() {
@@ -456,7 +480,7 @@ impl App {
                                             self.scan(ctx);
                                         }
                                         if ui.link(t("手动输入")).clicked() {
-                                            self.focus_address = true;
+                                            self.form_focus = Some(LoginField::Address);
                                         }
                                     });
                                 });
@@ -521,7 +545,7 @@ impl App {
                         }
                         if let Some((profile, double)) = profile_selected {
                             let selected = profile.id.clone();
-                            self.select_profile(profile);
+                            self.choose_profile(profile);
                             if double
                                 && self.profile.id == selected
                                 && self.preference_error.is_none()
@@ -613,7 +637,11 @@ impl App {
             .id_salt(scroll_id)
             .max_height(max_height)
             .auto_shrink([false, true]);
-        if self.focus_address {
+        let focus = self
+            .form_focus
+            .take()
+            .filter(|_| !busy && ctx.input(|i| i.focused));
+        if focus.is_some() {
             scroll = scroll.vertical_scroll_offset(0.);
         }
         scroll.show(ui, |ui| {
@@ -627,7 +655,8 @@ impl App {
                 ui.add_enabled_ui(!busy, |ui| {
                     self.mode_picker(ui);
                     ui.add_space(8.0);
-                    address_focus = guide::address(ui, &mut self.profile, &mut self.focus_address);
+                    address_focus =
+                        guide::address(ui, &mut self.profile, focus == Some(LoginField::Address));
                     ui.add_space(5.0);
                     if self.profile.screen == ScreenMode::Original {
                         ui.horizontal(|ui| {
@@ -637,6 +666,22 @@ impl App {
                         });
                         ui.add_space(5.0);
                     }
+                    let mut password = |ui: &mut Ui, label| {
+                        let response = password_field(
+                            ui,
+                            label,
+                            &mut self.password,
+                            &mut self.password_visible,
+                        );
+                        if focus == Some(LoginField::Password) {
+                            response.request_focus();
+                            response.scroll_to_me(None);
+                        }
+                        if response.changed() {
+                            self.credential_source = None;
+                        }
+                        enter_login = response.lost_focus() || response.has_focus();
+                    };
                     if self.profile.auth == Auth::Mac {
                         let available = ui.available_width();
                         row(
@@ -645,35 +690,24 @@ impl App {
                             t("密码"),
                             ((available - 12.0) * 0.51).max(154.0),
                             |ui, label| {
-                                field(
+                                let account = field(
                                     ui,
                                     label,
                                     &mut self.profile.username,
                                     t("Mac 账户名称"),
                                     256,
                                 );
-                            },
-                            |ui, label| {
-                                if password_field(
-                                    ui,
-                                    label,
-                                    &mut self.password,
-                                    &mut self.password_visible,
-                                ) {
-                                    self.credential_source = None;
+                                if focus == Some(LoginField::Account) {
+                                    account.request_focus();
+                                    account.scroll_to_me(None);
                                 }
                             },
+                            password,
                         );
-                    } else if password_field_labeled(
-                        ui,
-                        &mut self.password,
-                        &mut self.password_visible,
-                    ) {
-                        self.credential_source = None;
+                    } else {
+                        let label = field_label(ui, t("VNC 密码"));
+                        password(ui, label);
                     }
-                    enter_login = ctx
-                        .data_mut(|m| m.remove_temp::<bool>(egui::Id::new("login-enter")))
-                        .unwrap_or_default();
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut self.profile.remember, t("记住密码"))
                             .on_hover_text(t("自动记密需登录成功。手动保存配置会立即更新。"));
@@ -885,7 +919,7 @@ impl App {
         match action {
             FormAction::None => {}
             FormAction::Connect if self.profile.host.trim().is_empty() => {
-                self.focus_address = true;
+                self.form_focus = Some(LoginField::Address);
                 self.fail(t("请输入 Mac 地址或查找设备。"));
                 ctx.request_repaint();
             }
@@ -1009,6 +1043,9 @@ impl App {
                     }
                 });
             if !cfg!(feature = "legacy") {
+                if self.profile.video_codec == VideoCodec::Auto {
+                    theme::hint(ui, t("自动模式仅在确认本机支持 HEVC 4:4:4 硬件解码时优先使用该格式，否则使用 H.264。"));
+                }
                 standard_fallback(ui, &mut self.profile);
             }
             ui.checkbox(&mut self.profile.keep_awake, t("会话期间保持 Mac 唤醒"))
@@ -1447,7 +1484,13 @@ fn field_label(ui: &mut Ui, name: &str) -> egui::Id {
     .id
 }
 
-fn field(ui: &mut Ui, label: egui::Id, value: &mut String, hint: &str, max: usize) {
+fn field(
+    ui: &mut Ui,
+    label: egui::Id,
+    value: &mut String,
+    hint: &str,
+    max: usize,
+) -> egui::Response {
     let response = ui
         .add_sized(
             [ui.available_width(), 34.0],
@@ -1458,6 +1501,7 @@ fn field(ui: &mut Ui, label: egui::Id, value: &mut String, hint: &str, max: usiz
         )
         .labelled_by(label);
     underline(ui, &response);
+    response
 }
 
 fn underline(ui: &Ui, response: &egui::Response) {
@@ -1471,12 +1515,12 @@ fn underline(ui: &Ui, response: &egui::Response) {
         .line_segment([line.left_bottom(), line.right_bottom()], stroke);
 }
 
-fn password_field_labeled(ui: &mut Ui, password: &mut String, visible: &mut bool) -> bool {
-    let label = field_label(ui, t("VNC 密码"));
-    password_field(ui, label, password, visible)
-}
-
-fn password_field(ui: &mut Ui, label: egui::Id, password: &mut String, visible: &mut bool) -> bool {
+fn password_field(
+    ui: &mut Ui,
+    label: egui::Id,
+    password: &mut String,
+    visible: &mut bool,
+) -> egui::Response {
     ui.horizontal(|ui| {
         let width = (ui.available_width() - 46.0).max(80.0);
         let response = ui
@@ -1494,10 +1538,6 @@ fn password_field(ui: &mut Ui, label: egui::Id, password: &mut String, visible: 
         if !response.has_focus() {
             theme::forget_password_edit(ui.ctx(), password_id());
         }
-        if response.lost_focus() || response.has_focus() {
-            ui.ctx()
-                .data_mut(|m| m.insert_temp(egui::Id::new("login-enter"), true));
-        }
         let glyph = if *visible { Glyph::EyeOff } else { Glyph::Eye };
         if theme::command(ui, glyph, "")
             .on_hover_text(if *visible {
@@ -1509,7 +1549,7 @@ fn password_field(ui: &mut Ui, label: egui::Id, password: &mut String, visible: 
         {
             *visible = !*visible;
         }
-        response.changed()
+        response
     })
     .inner
 }

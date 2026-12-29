@@ -2,7 +2,7 @@ use super::{App, Profile, Ui, egui, field, row, t, theme, underline};
 
 /// Use the same host and port fields for saved profiles, discovery and
 /// manual entry. Normalize before the form checks the credential binding.
-pub(super) fn address(ui: &mut Ui, profile: &mut Profile, focus: &mut bool) -> bool {
+pub(super) fn address(ui: &mut Ui, profile: &mut Profile, focus: bool) -> bool {
     let mut active = false;
     let mut finish = false;
     row(
@@ -26,7 +26,7 @@ pub(super) fn address(ui: &mut Ui, profile: &mut Profile, focus: &mut bool) -> b
                 .labelled_by(label)
                 .on_hover_text(t("可在左上角查找设备，或输入 Mac 的地址。"));
             underline(ui, &host);
-            if std::mem::take(focus) {
+            if focus {
                 host.request_focus();
                 host.scroll_to_me(Some(egui::Align::Center));
             }
@@ -40,7 +40,9 @@ pub(super) fn address(ui: &mut Ui, profile: &mut Profile, focus: &mut bool) -> b
                             .any(|e| matches!(e, egui::Event::Paste(text) if text == &profile.host))
                     });
         },
-        |ui, label| field(ui, label, &mut profile.port, "5900", 5),
+        |ui, label| {
+            field(ui, label, &mut profile.port, "5900", 5);
+        },
     );
     if finish && let Some((name, port)) = crate::connection::entered_address(&profile.host) {
         profile.host = name;
@@ -87,7 +89,7 @@ impl App {
         if find {
             self.scan(ctx);
         } else if enter {
-            self.focus_address = true;
+            self.form_focus = Some(super::LoginField::Address);
         }
         if find || enter || guide.should_close() {
             self.connection_guide = false;

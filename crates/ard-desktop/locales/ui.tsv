@@ -645,3 +645,103 @@ Mac 分辨率将继续跟随窗口。	Mac resolution will follow the window agai
 已连接到 Mac，但没收到完整画面。请检查网络和屏幕共享设置后重试。	Connected to the Mac but no complete picture arrived. Check your network and Screen Sharing settings, then try again.
 首次画面	Time to first picture
 最近一次恢复	Last recovery
+关于	About
+只读会话不能向 Mac 发送内容。	You can’t send content to the Mac in view-only mode.
+Mac 账户名或密码过长。	The Mac username or password is too long.
+Mac 账户登录参数不受支持。	This Mac uses unsupported sign-in settings.
+Mac 账户登录参数无效。	The Mac returned invalid sign-in settings.
+无法加密 Mac 账户登录信息。	Couldn’t encrypt the Mac sign-in details.
+VNC 专用密码模式下，剪贴板仅支持 Latin-1 字符。	When using a VNC password, the clipboard only supports Latin-1 characters.
+VNC 模式会在远端发送文本时自动接收。	In VNC mode, text from the remote clipboard is received automatically.
+一次最多可键入 4096 个字符。	Type up to 4,096 characters at a time.
+按下的按键过多。	Too many keys are held down.
+按键序列无效。	Invalid key sequence.
+无效或不支持的捏合手势。	Invalid or unsupported pinch gesture.
+无效或不支持的滚动手势。	Invalid or unsupported scroll gesture.
+此会话不允许切换控制权限。	Control permissions can’t be changed in this session.
+请先完成或取消文件传输。	Finish or cancel the file transfer first.
+请等当前文件传输完成。	Wait for the current file transfer to finish.
+该会话不支持图片或文件传输。	This session doesn’t support image or file transfers.
+这台 Mac 未提供所选的原生文件传输能力。	This Mac doesn’t support the selected file transfer method.
+仅支持一次传输一个不超过 128 MiB 的普通文件。	Transfer one regular file at a time, up to 128 MiB.
+压缩后的图片超过 7 MiB。	The compressed image exceeds 7 MiB.
+发送图片支持 PNG 和 JPEG。	Use PNG or JPEG to send an image.
+剪贴板标签过多。	Too many clipboard tags.
+剪贴板格式错误。	Invalid clipboard format.
+剪贴板项目过多。	Too many clipboard items.
+文件接收内存不足。	There isn’t enough memory to receive the file.
+临时存储未能及时写入，已取消接收。	Download canceled because temporary storage was too slow.
+无法写入临时文件，已取消接收。	Download canceled because the temporary file couldn’t be written.
+Mac 发送了多余的文件数据。	The Mac sent more file data than expected.
+Mac 在文件信息之前发送了数据。	The Mac sent file data before the file details.
+Mac 提前结束了上传。	The Mac ended the upload before it finished.
+Mac 未确认文件传输，操作超时。	Timed out waiting for the Mac to confirm the file transfer.
+Mac 没有保存文件。	The Mac didn’t save the file.
+Mac 没有完整发送所选文件。	The Mac sent only part of the selected file.
+Mac 返回的文件与所选路径不符。	The file from the Mac doesn’t match the selected path.
+显示选择需要 Mac 账户。	Sign in with a Mac account to choose a display.
+该会话不支持切换显示器。	This session doesn’t support switching displays.
+此显示器已断开。	This display has been disconnected.
+未建立虚拟屏。	No virtual display is active.
+Mac 显示器信息不完整。	The Mac sent incomplete display information.
+此会话未请求虚拟屏。	This session didn’t request a virtual display.
+虚拟屏幕名称无效。	Invalid virtual display name.
+虚拟显示需要使用 Mac 账户登录。	Sign in with a Mac account to use a virtual display.
+Mac 未批准虚拟屏幕。	The Mac didn’t approve the virtual display.
+Mac 未确认虚拟显示画面。	The Mac didn’t confirm the virtual display image.
+高性能会话需要虚拟屏。	High Performance requires a virtual display.
+高性能协商需要加密连接。	High Performance requires an encrypted connection.
+请输入有效的 Mac 地址和端口。	Enter a valid Mac address and port.
+找不到 Mac 地址	Mac address not found
+此连接取消令牌正在使用。	Another connection is already using this cancellation token.
+未分派视频控制消息。	A video control message wasn’t delivered.
+无法生成媒体会话的随机数。	Couldn’t generate a random value for the media session.
+无法生成媒体协商请求。	Couldn’t create the media negotiation request.
+Mac 媒体协商应答无效。	The Mac returned an invalid response during media setup.
+Mac 媒体协商属性列表无效。	The Mac sent an invalid property list during media setup.
+Mac 媒体参数编码无效。	The Mac sent incorrectly encoded media settings.
+Mac 加密会话的数据校验失败。	Data verification failed for the encrypted Mac session.
+Mac 加密数据包长度无效。	The Mac sent an encrypted packet with an invalid length.
+远端消息超过允许的大小。	The remote message is too large.
+Mac 会话加密缺少登录密钥。	The sign-in key needed for session encryption is missing.
+Mac 传输消息超过允许的大小。	The transfer message from the Mac is too large.
+Mac 文件传输消息超过允许的大小。	The file transfer message from the Mac is too large.
+Mac 请求的会话加密方式不受支持。	The session encryption method requested by the Mac isn’t supported.
+Mac 重复协商会话加密。	The Mac tried to negotiate session encryption again.
+Mac 剪贴板格式无效。	The Mac sent an invalid clipboard format.
+Mac 用户信息超过允许的大小。	The Mac sent more user information than allowed.
+Mac 输入源描述已截断。	The Mac sent an incomplete input source description.
+远端屏幕尺寸不受支持。	The remote screen dimensions aren’t supported.
+远端光标尺寸不受支持。	The remote cursor dimensions aren’t supported.
+Mac 光标解压长度不匹配。	The decompressed Mac cursor has an unexpected size.
+单帧包含过多更新区域。	This frame contains too many update regions.
+单帧更新过大。	This frame update is too large.
+Hextile 子区域超出边界。	A Hextile region is out of bounds.
+Mac 发送了不完整的压缩数据。	The Mac sent incomplete compressed data.
+Mac 发送的数据解压后超出允许的大小。	The decompressed data from the Mac is too large.
+RRE 图块包含过多子区域。	The RRE tile contains too many subregions.
+RRE 子区域超出边界。	An RRE region is out of bounds.
+ZRLE 原始图块的像素数据不完整。	The raw ZRLE tile has incomplete pixel data.
+ZRLE 游程超出边界。	A ZRLE run is out of bounds.
+ZRLE 颜色索引无效。	Invalid ZRLE color index.
+压缩图像大小不受支持。	Unsupported compressed image size.
+压缩数据包含多余字节。	The compressed data contains extra bytes.
+彩色图块的像素数据不完整。	The color tile has incomplete pixel data.
+收到超出屏幕边界的图像。	An incoming image extends beyond the screen.
+无效的 Hextile 图块。	Invalid Hextile tile.
+无效的 ZRLE 调色板。	Invalid ZRLE palette.
+无法解压 Mac 发送的数据。	Couldn’t decompress the data from the Mac.
+解压后的图像包含多余数据。	The decompressed image contains extra data.
+MVS Rice 系数超出范围。	An MVS Rice coefficient is out of range.
+MVS 位流提前结束。	The MVS bitstream ended early.
+MVS 位流结束标记错误。	Invalid MVS end marker.
+MVS 色度系数的 Huffman 编码无效。	Invalid Huffman code for an MVS chroma coefficient.
+MVS 量化表长度错误。	Invalid MVS quantization table length.
+ARD 图像超出屏幕边界。	The ARD image extends beyond the screen.
+ARD 灰度数据解压长度错误。	The decompressed ARD grayscale data has an unexpected size.
+不支持的 ARD 图像编码。	Unsupported ARD image encoding.
+MVS 主体偏移量无效。	Invalid MVS payload offset.
+MVS 增量块缺少完整基准。	The MVS delta block has no complete reference.
+MVS 更新头部无效。	Invalid MVS update header.
+MVS 重复块缺少前一个 DCT 块。	The MVS repeat block has no preceding DCT block.
+自动模式仅在确认本机支持 HEVC 4:4:4 硬件解码时优先使用该格式，否则使用 H.264。	Auto prefers HEVC 4:4:4 only when hardware decoding is confirmed on this PC. Otherwise it uses H.264.

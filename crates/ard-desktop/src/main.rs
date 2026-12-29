@@ -119,7 +119,7 @@ struct App {
     preference_error: Option<String>,
     confirm_rebind: bool,
     connection_guide: bool,
-    focus_address: bool,
+    form_focus: Option<home::LoginField>,
     pending_clock: viewer::SessionClock,
     studio_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     studio_login: Option<Receiver<bool>>,
@@ -227,7 +227,7 @@ impl App {
             preference_error: None,
             confirm_rebind: false,
             connection_guide: false,
-            focus_address: false,
+            form_focus: None,
             pending_clock: viewer::SessionClock::begin(),
             studio_cancel: None,
             studio_login: None,
@@ -345,6 +345,7 @@ impl App {
     }
 
     fn select_profile(&mut self, profile: Profile) {
+        self.form_focus = None;
         let refresh = self.preference_base.is_some() && profile.id == self.profile.id;
         let result = self.flush_preferences();
         if let Err(error) = &result
@@ -410,7 +411,7 @@ impl App {
             let by_id = self.profiles.iter().find(|p| p.id == key);
             let by_name = || self.profiles.iter().find(|p| p.title() == key);
             if let Some(profile) = by_id.or_else(by_name).cloned() {
-                self.select_profile(profile);
+                self.choose_profile(profile);
                 if !self.password.is_empty() {
                     self.connect(ctx);
                 }
@@ -1589,24 +1590,46 @@ mod launcher_tests {
         args.next().map(|arg| arg.to_string_lossy().into_owned())
     }
 
+    fn login_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, super::HOME_MIN)),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.home(ctx),
+        );
+    }
+
+    #[test]
+    fn explicit_selection_focuses_the_missing_login_without_connecting() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let mut choose = |p: Profile, user: &str, password: &str| {
+            app.choose_profile(p);
+            login_frame(&mut app, &ctx, vec![]);
+            login_frame(&mut app, &ctx, vec![egui::Event::Text("typed".into())]);
+            assert!(app.task.is_none() && app.studio.is_none());
+            assert!(!app.password_visible);
+            assert_eq!(app.profile.username, user);
+            assert_eq!(app.password.as_str(), password);
+        };
+        let mut p = profile("test", "Desk", "desk.local");
+        choose(p.clone(), "fixture-user", "typed");
+        p.username.clear();
+        choose(p.clone(), "typed", "");
+        p.auth = super::Auth::Vnc;
+        p.screen = ScreenMode::Original;
+        choose(p, "", "typed");
+    }
+
     #[test]
     fn address_edits_keep_the_port_visible_and_clear_a_previous_login() {
-        fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, super::HOME_MIN)),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| app.home(ctx),
-            );
-        }
         let (mut app, ctx) = launcher(&[], Startup::default(), false);
-        app.focus_address = true;
+        app.choose_profile(Profile::default());
         app.profile.port = "5902".into();
-        frame(&mut app, &ctx, vec![]);
+        login_frame(&mut app, &ctx, vec![]);
         let link = "vnc://Mini.local:5905/";
-        frame(&mut app, &ctx, vec![egui::Event::Paste(link.into())]);
+        login_frame(&mut app, &ctx, vec![egui::Event::Paste(link.into())]);
         assert_eq!(
             (&*app.profile.host, &*app.profile.port),
             ("Mini.local", "5905")
@@ -1614,14 +1637,14 @@ mod launcher_tests {
         assert!(app.task.is_none() && app.studio.is_none());
         app.password.push_str("synthetic");
         app.credential_source = Some(app.profile.clone());
-        frame(&mut app, &ctx, vec![egui::Event::Text(":5".into())]);
+        login_frame(&mut app, &ctx, vec![egui::Event::Text(":5".into())]);
         assert_eq!(
             (&*app.profile.host, &*app.profile.port),
             ("Mini.local:5", "5905")
         );
         assert!(app.password.is_empty() && app.credential_source.is_none());
-        frame(&mut app, &ctx, vec![egui::Event::Text("909".into())]);
-        frame(
+        login_frame(&mut app, &ctx, vec![egui::Event::Text("909".into())]);
+        login_frame(
             &mut app,
             &ctx,
             vec![egui::Event::Key {
@@ -1632,7 +1655,7 @@ mod launcher_tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        frame(&mut app, &ctx, vec![]);
+        login_frame(&mut app, &ctx, vec![]);
         assert_eq!(
             (&*app.profile.host, &*app.profile.port),
             ("Mini.local", "5909")
