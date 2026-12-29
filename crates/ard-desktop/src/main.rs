@@ -744,6 +744,9 @@ impl App {
             plan.profile.quality = viewer.profile.quality;
             if let Some(ext) = &mut plan.advanced {
                 ext.resume_monitor = viewer.control.monitor_choice();
+                // Keep the login grant immutable. A temporary pause must
+                // already be effective when the next socket requests control.
+                ext.resume_as_viewer = !ext.view_only && viewer.profile.read_only;
             }
             let _ = viewer.stop();
         }
@@ -1183,8 +1186,9 @@ impl App {
                         if self.mode.fullscreen {
                             viewer.fullscreen_changed(ctx, true);
                         }
-                        if plan.advanced.is_some() {
+                        if let Some(ext) = &plan.advanced {
                             viewer.enable_exchange(self.hwnd);
+                            viewer.profile.read_only |= ext.resume_as_viewer;
                         }
                         if let Some(view) = self.resume_view.take() {
                             viewer.restore_view(view);

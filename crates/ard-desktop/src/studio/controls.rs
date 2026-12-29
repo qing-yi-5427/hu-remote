@@ -17,7 +17,6 @@ pub(super) struct Controls {
     hidden: Option<Instant>,
     lock_requested: bool,
     can_type_password: bool,
-    may_control: bool,
 }
 
 struct Verification {
@@ -66,7 +65,6 @@ impl Controls {
     pub fn start(&mut self, login: Login, read_only: bool, has_password: bool) {
         *self = Self {
             can_type_password: login == Login::Account && has_password && !read_only,
-            may_control: login != Login::Observe && !read_only,
             ..Self::default()
         };
     }
@@ -106,17 +104,7 @@ impl Controls {
     }
 
     pub fn menu(&mut self, ui: &mut Ui, viewer: &mut Viewer) -> egui::Response {
-        if self.may_control {
-            let mut view = viewer.profile.read_only;
-            if theme::menu_check(ui, &mut view, t("仅查看")).changed() {
-                viewer.prepare_dialog();
-                match viewer.control.set_view_only(view) {
-                    Ok(()) => viewer.profile.read_only = view,
-                    Err(e) => viewer.show_notice(ui.ctx(), e.to_string()),
-                }
-                ui.close();
-            }
-        }
+        viewer.view_only_option(ui);
         if !viewer.profile.read_only {
             if ui
                 .add_enabled(

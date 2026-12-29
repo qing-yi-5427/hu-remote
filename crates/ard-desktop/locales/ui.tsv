@@ -83,6 +83,9 @@ HEVC 4:4:4（实验）	HEVC 4:4:4 (experimental)
 复制 {}+C，粘贴 {}+V。	Copy with {}+C, paste with {}+V.
 部分 Win 组合键可能由 Windows 先处理。	Windows may handle some Win shortcuts first.
 仅查看	View only
+恢复键鼠控制	Resume keyboard and mouse control
+恢复控制后，剪贴板将按原设置同步。	Clipboard sync will resume with your previous settings.
+暂停键鼠控制和剪贴板同步。取消勾选即可恢复。	Pause keyboard, mouse and clipboard sync. Clear this option to resume.
 兼容连接使用独立会话	Separate session in compatibility mode
 以标准协议请求 Mac 提供独立的登录会话。	Request a separate Mac login session over the standard protocol.
 降低色彩带宽	Reduce color bandwidth

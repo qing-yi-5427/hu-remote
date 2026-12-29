@@ -352,6 +352,13 @@ impl SessionControl {
         self.shared.queue(Input::SelectDisplay(id))
     }
 
+    /// True only if the original login allows the user to resume control.
+    /// Live input and transfer checks still apply when the mode is changed.
+    pub fn can_toggle_view_only(&self) -> bool {
+        let ext = &self.shared.advanced;
+        self.shared.native && ext.enabled && !ext.observe_only
+    }
+
     pub fn set_view_only(&self, enabled: bool) -> Result<(), Error> {
         let ext = &self.shared.advanced;
         if !self.shared.native || !ext.enabled || (!enabled && ext.observe_only) {
@@ -2028,6 +2035,7 @@ mod tests {
             assert_eq!(control.accepts_input(), may_send);
             assert_eq!(control.accepts_keyboard_input(), may_send);
             assert_eq!(control.request_clipboard().is_ok(), may_send);
+            assert_eq!(control.can_toggle_view_only(), !locked);
             assert_eq!(control.set_view_only(false).is_ok(), !locked);
             assert_eq!(control.accepts_input(), !locked);
         }

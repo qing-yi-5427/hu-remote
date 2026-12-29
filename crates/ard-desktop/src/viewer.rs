@@ -697,6 +697,47 @@ impl Viewer {
         }
     }
 
+    pub(crate) fn view_only_option(&mut self, ui: &mut egui::Ui) {
+        if !self.control.can_toggle_view_only() {
+            return;
+        }
+        let mut view = self.profile.read_only;
+        if theme::menu_check(ui, &mut view, t("仅查看"))
+            .on_hover_text(t("暂停键鼠控制和剪贴板同步。取消勾选即可恢复。"))
+            .changed()
+        {
+            self.change_view_only(ui, view);
+        }
+    }
+
+    // Only a temporary pause is actionable. A second, explicit click
+    // inside the popup keeps a stray toolbar click from granting input.
+    pub(crate) fn view_only_status(&mut self, ui: &mut egui::Ui) {
+        if self.control.can_toggle_view_only() {
+            ui.menu_button(t("仅查看"), |ui| {
+                if self.profile.clipboard
+                    && (self.profile.clipboard_to_mac || self.profile.clipboard_to_windows)
+                {
+                    theme::hint(ui, t("恢复控制后，剪贴板将按原设置同步。"));
+                }
+                if ui.button(t("恢复键鼠控制")).clicked() {
+                    self.change_view_only(ui, false);
+                }
+            });
+        } else {
+            theme::hint(ui, t("仅查看"));
+        }
+    }
+
+    fn change_view_only(&mut self, ui: &mut egui::Ui, view: bool) {
+        self.suspend_canvas(ui.ctx());
+        match self.control.set_view_only(view) {
+            Ok(()) => self.profile.read_only = view,
+            Err(error) => self.show_notice(ui.ctx(), error.to_string()),
+        }
+        ui.close();
+    }
+
     fn window_options(
         &mut self,
         ui: &mut egui::Ui,
@@ -735,6 +776,7 @@ impl Viewer {
             ui.close();
         }
         ui.separator();
+        self.view_only_option(ui);
         if !self.profile.read_only
             && ui
                 .checkbox(&mut self.profile.reverse_scroll, t("反转鼠标滚动方向"))
@@ -834,7 +876,7 @@ impl Viewer {
                             self.toggle_actual();
                         }
                         if self.profile.read_only {
-                            theme::hint(ui, t("仅查看"));
+                            self.view_only_status(ui);
                         } else {
                             self.clipboard_menu(ui, ctx, label_for(t("剪贴板")));
                             self.keys_menu(ui, action, label_for(t("按键")));

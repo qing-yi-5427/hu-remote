@@ -123,6 +123,8 @@ impl Studio {
             }
             v.keys_menu(ui, action, t("按键"));
             v.clipboard_menu(ui, &ctx, t("剪贴板"));
+        } else if quick {
+            v.view_only_status(ui);
         }
         let title = if width >= 395. { t("工具") } else { "" };
         let can_hold =
