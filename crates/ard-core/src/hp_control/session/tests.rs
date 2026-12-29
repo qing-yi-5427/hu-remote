@@ -481,6 +481,46 @@ fn restart_consumes_the_old_answer_without_activating_its_media() {
 }
 
 #[test]
+fn a_live_link_can_refresh_a_still_desktop_without_extending_the_watchdog() {
+    let mut s = streaming(auto());
+    s.handle(Input::Media(1), 1920);
+    assert!(s.handle(Input::Tick, 2250).is_empty());
+    assert!(matches!(
+        s.handle(Input::Tick, 2251).as_slice(),
+        [Action::RequestIntra { generation: 1 }]
+    ));
+    assert!(s.handle(Input::Tick, 2900).is_empty());
+    s.handle(Input::Picture(1), 2950);
+    assert!(s.handle(Input::Tick, 3100).is_empty());
+    assert_eq!(s.stats().offers, 1);
+    s.handle(Input::Media(1), 5000);
+    assert!(matches!(
+        s.handle(Input::Tick, 5200).as_slice(),
+        [Action::RequestIntra { generation: 1 }]
+    ));
+    s.handle(Input::Media(1), 5900);
+    s.handle(Input::Tick, 5951);
+    assert!(s.reoffering());
+    assert_eq!(s.stats().recoveries, 1);
+}
+
+#[test]
+fn no_idle_refresh_on_silence_hidden_or_stale_media_or_disabled_feedback() {
+    let mut s = streaming(auto());
+    s.handle(Input::Video(1), 700);
+    s.handle(Input::Media(99), 1720);
+    assert!(s.handle(Input::Tick, 2400).is_empty());
+    s.handle(Input::Visible(false), 2401);
+    s.handle(Input::Media(1), 2500);
+    assert!(s.handle(Input::Tick, 2600).is_empty());
+    let mut config = auto();
+    config.feedback.full_intra = false;
+    let mut s = streaming(config);
+    s.handle(Input::Media(1), 2000);
+    assert!(s.handle(Input::Tick, 2400).is_empty());
+}
+
+#[test]
 fn hidden_time_and_privacy_hold_do_not_consume_presentation_budget() {
     let mut s = open(auto());
     accept(&mut s, 0);

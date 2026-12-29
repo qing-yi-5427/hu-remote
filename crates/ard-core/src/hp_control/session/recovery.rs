@@ -6,9 +6,14 @@
 use super::*;
 
 impl HpSession {
-    pub(super) fn reset_watchdogs(&mut self) {
+    pub(super) fn note_picture(&mut self) {
         self.last_media = self.now;
         self.last_picture = self.now;
+        self.refresh_requested = false;
+    }
+
+    pub(super) fn reset_watchdogs(&mut self) {
+        self.note_picture();
         self.output = None;
         self.overload_at = None;
     }
@@ -118,6 +123,22 @@ impl HpSession {
             self.fault(Failure::MediaStopped);
         } else if self.now - self.last_picture > STALL_MS {
             self.fault(Failure::Stalled);
+        } else if self.now - self.last_picture >= REFRESH_AFTER_MS
+            && !self.refresh_requested
+            && self.config.feedback.full_intra
+            && self.output.is_none()
+            && self.overload_at.is_none()
+            && !self.geometry_pending
+            // A once-per-second packet sample can trail the last picture.
+            && self.last_media.saturating_sub(self.last_picture) > 1000
+            && let Some(stream) = self.active
+        {
+            // Ask once on the current stream, without resetting either
+            // deadline, changing codecs or interrupting audio.
+            self.refresh_requested = true;
+            self.actions.push(Action::RequestIntra {
+                generation: stream.generation,
+            });
         }
     }
 

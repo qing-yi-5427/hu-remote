@@ -155,6 +155,12 @@ python -X utf8 -B qa/native/soak.py .work/long-4k --output .work/long-4k.json
 python -X utf8 -B qa/native/mac_modes.py --host $mac --discovery-ip $peer --account $accountFile --output .work/mode-after.json
 ```
 
+### 4K 长测中的停画与恢复
+
+第 78 次未通过。Mac 虚拟屏启动采样 51/51 为 3840 × 2160、60 Hz，Windows QA `2c0141f6` + `6022a365`，只读、静音、四条带 NVDEC。计划 5400 秒，3149 ms 首次就绪，1289.5 秒以 `Failed(Stalled)` 中断。停画时音频包与视频发送方报告仍增加。三次重建后各只提交 6、7、7 张画面。两次音频补写超时，不能从现有记录断定首因。测试连接与 SSH 保活均已释放。原始清单漏列 `HU_QA_AUDIO_TRIM`，已修复后续记录。本轮终结记录显示校正有效帧为 0，无法据此评价校正。
+
+同日用 Windows 加密回环单独检查恢复。4K HEVC 四条带，在 60 帧后停止视频并保持音频。原生前一构建 `a75157d6` 约 3 秒后重建。候选 `c13b519d` 在停画约 2278 ms 后发出一次完整画面请求，响应时沿用原流，284 帧共 1136 次条带确认。忽略请求时仍在原期限重建。三次无拒收反馈。恢复窗口内有响应的一次未观察到音频欠载，结束采样仍有一次欠载。连续播放检查因人为停画未通过，本实验只验证恢复分支。共享核心的 `a_live_link_can_refresh_a_still_desktop_without_extending_the_watchdog` 覆盖定时及重试，真实 Mac 对该请求的响应仍须复测。
+
 ### Windows 4K 60 Hz 四条带 HEVC 4:4:4 回环
 
 复用 Android 生成的 3840×544 RExt 条带，每帧四条带，最后一条带裁至桌面底部。测试只在本地加密回环使用合成图案和静音。原始流的矩阵为 BT.709、范围为 limited，未注明原色与传递函数。可选的 `--hevc-vui p3` 通过 FFmpeg 的 `hevc_metadata` 将原色标为 Display P3，传递函数标为 sRGB。每次运行核对媒体摘要、参数集顺序、分辨率、色度格式和范围，逐字节核对 SPS 以外的 NAL。两种色标分别统计。修改元数据只用于定位兼容性，未对网络流改写或转码。

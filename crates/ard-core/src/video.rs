@@ -96,7 +96,7 @@ impl VideoOptions {
 pub(crate) struct Progress {
     pub generation: AtomicU64,
     pub pictures: AtomicU64,
-    pub packets: AtomicU64,
+    pub packets: [AtomicU64; 2],
     pub commits: AtomicU64,
     pub decoder: AtomicU64,
     pub buffered: AtomicU64,
@@ -126,7 +126,9 @@ impl Progress {
                 }
                 MediaEvent::TransportError(_) => counters.closed.store(true, Ordering::Release),
                 MediaEvent::Stats(report) if report.generation == active => {
-                    counters.packets.store(report.packets[1], Ordering::Release)
+                    for (dest, value) in counters.packets.iter().zip(report.packets) {
+                        dest.store(value, Ordering::Release);
+                    }
                 }
                 _ => return,
             }

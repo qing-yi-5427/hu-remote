@@ -30,7 +30,7 @@ pub(crate) struct Driver<'a> {
     cursor: CursorPolicy,
     configured_cursor: Capture,
     last_pictures: u64,
-    last_packets: u64,
+    last_packets: [u64; 2],
     last_load: Instant,
 }
 
@@ -55,7 +55,7 @@ impl<'a> Driver<'a> {
             configured_cursor: cursor.offer(),
             cursor,
             last_pictures: 0,
-            last_packets: 0,
+            last_packets: [0; 2],
             last_load: Instant::now(),
         };
         if let Some(opts) = &route.options {
@@ -248,15 +248,20 @@ impl<'a> Driver<'a> {
         let id = p.generation.load(Ordering::Acquire);
         if id != 0 {
             let pictures = p.pictures.load(Ordering::Acquire);
-            let packets = p.packets.load(Ordering::Acquire);
+            let [audio, video] = p.packets.each_ref().map(|n| n.load(Ordering::Acquire));
             if pictures != self.last_pictures {
                 self.feed(Input::Picture(id))?;
                 self.last_pictures = pictures;
             }
-            if packets != self.last_packets {
+            if video != 0 && video != self.last_packets[1] {
                 self.feed(Input::Video(id))?;
-                self.last_packets = packets;
+            } else if audio != 0 && audio != self.last_packets[0] {
+                // Coalesce authenticated RTP on muted and audible sessions.
+                // Audio can distinguish a quiet desktop from a dead link,
+                // but cannot establish or keep a picture alive.
+                self.feed(Input::Media(id))?;
             }
+            self.last_packets = [audio, video];
             if p.stalled.swap(false, Ordering::AcqRel) {
                 self.feed(Input::Fault {
                     generation: id,

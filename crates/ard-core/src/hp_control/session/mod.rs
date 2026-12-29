@@ -31,6 +31,7 @@ const FIRST_FRAME_MS: u64 = 5000;
 const RESIZE_PICTURE_MS: u64 = 2500;
 const AVC_IDR_GRACE_MS: u64 = 300;
 const STALL_MS: u64 = 3000;
+const REFRESH_AFTER_MS: u64 = STALL_MS - 750;
 const RECOVERY_MAX: usize = 3;
 const RECOVERY_WINDOW_MS: u64 = 30000;
 
@@ -272,6 +273,7 @@ pub struct HpSession {
     picture_wait: Option<(u64, u64)>,
     last_media: u64,
     last_picture: u64,
+    refresh_requested: bool,
     valid_video: bool,
     primed: bool,
     idr_at: Option<u64>,
@@ -312,6 +314,7 @@ impl HpSession {
             picture_wait: None,
             last_media: now_ms,
             last_picture: now_ms,
+            refresh_requested: false,
             valid_video: false,
             primed: false,
             idr_at: None,
@@ -432,8 +435,7 @@ impl HpSession {
                 self.picture_wait = None;
                 self.idr_at = None;
                 self.presenter_pending = false;
-                self.last_picture = self.now;
-                self.last_media = self.now;
+                self.note_picture();
                 self.end_change(true);
                 self.set_state(State::Streaming);
             }
@@ -449,8 +451,7 @@ impl HpSession {
                 self.valid_video = true;
             }
             Input::Picture(generation) if self.current(generation) => {
-                self.last_media = self.now;
-                self.last_picture = self.now;
+                self.note_picture();
                 self.valid_video = true;
             }
             Input::Fault { generation, reason } if self.current(generation) => self.fault(reason),
