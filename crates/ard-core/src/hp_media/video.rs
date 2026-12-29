@@ -69,6 +69,7 @@ pub(super) struct Stall {
 struct Gate {
     origin: Instant,
     pending: AtomicU32,
+    released: AtomicU64,
     repair_floor: AtomicU64,
     guard_until: AtomicU64,
     input_until: AtomicU64,
@@ -85,10 +86,22 @@ impl AssemblyGate {
         Self(Arc::new(Gate {
             origin: now,
             pending: AtomicU32::new(0),
+            released: AtomicU64::new(0),
             repair_floor: AtomicU64::new(0),
             guard_until: AtomicU64::new(0),
             input_until: AtomicU64::new(0),
         }))
+    }
+
+    // Moving pictures out of the assembler does not synchronously submit
+    // them to the decoder. Publish the last released DON before clearing
+    // pending, including when a single late packet releases a whole batch.
+    pub(super) fn release_through(&self, don: u64) {
+        self.0.released.store(don, Ordering::Release);
+    }
+
+    pub(super) fn released(&self) -> u64 {
+        self.0.released.load(Ordering::Acquire)
     }
 
     // Publish the cut before clearing the hole. Decoder callbacks and poll()
@@ -561,6 +574,7 @@ impl VideoAssembler {
             don += 1;
         }
         if self.next != Some(don) {
+            self.gate.release_through((don - 1) as u64);
             self.refresh_at = None;
         }
         self.next = Some(don);
@@ -891,6 +905,7 @@ mod tests {
             if late {
                 fragment(&mut a, at, true);
                 assert_eq!(a.ready.len(), 6);
+                assert_eq!(a.gate.released(), 65539);
                 assert_eq!((a.stats.skipped, a.gate.repair_floor()), (0, 0));
             } else {
                 put(&mut a, at, 127, 3, 0, 1);

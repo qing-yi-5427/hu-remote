@@ -91,6 +91,35 @@ impl Fixture {
 }
 
 #[test]
+fn late_batch_cannot_publish_half_a_capture_during_handoff() {
+    let mut f = Fixture::new(VideoCodec::H264);
+    f.full(10, 0);
+    f.submit(4, 11, 0);
+    f.decode(4);
+    f.now += Duration::from_millis(130);
+    // The missing packet released the remaining stripes at once, but
+    // platform callbacks and input submissions can alternate.
+    f.gate.release_through(7);
+    for i in 1..4 {
+        assert!(f.queue.poll(f.now).is_none());
+        f.submit(4 + i, 11, i as u8);
+        f.decode(4 + i);
+    }
+    f.drain();
+    assert_eq!(&f.last[..3], &[2, 11, 15]);
+    assert!(f.queue.acknowledge(11, f.now));
+
+    // Real sparse captures are still eligible behind a newer submission.
+    f.gate.release_through(12);
+    f.submit(8, 12, 0);
+    f.decode(8);
+    f.submit(9, 13, 1);
+    f.decode(9);
+    f.drain();
+    assert_eq!(&f.last[..3], &[3, 12, 1]);
+}
+
+#[test]
 fn repair_holds_old_fragments_until_a_complete_desktop_decodes() {
     let mut f = Fixture::new(VideoCodec::H264);
     f.full(10, 0);

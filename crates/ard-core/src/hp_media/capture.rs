@@ -754,7 +754,17 @@ impl<T> CaptureQueue<T> {
             self.stats.guarded_waits += 1;
         }
         let source = source?;
-        if self.last_don? < self.timing.gate.as_ref()?.repair_floor() {
+        let last_don = self.last_don?;
+        let gate = self.timing.gate.as_ref()?;
+        // A sparse timer can expire while a fragment is missing. Seeing the
+        // hole clear before the decoder has received the other stripes must
+        // not expose a partial update. Once a newer capture has reached us,
+        // normal decoder debt checks suffice, even under continuous input.
+        if last_don < gate.repair_floor()
+            || (self.latest == Some(source)
+                && self.groups[&source].mask != self.full
+                && last_don < gate.released())
+        {
             return None;
         }
         while self
