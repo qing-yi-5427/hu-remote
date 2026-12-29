@@ -37,6 +37,8 @@ impl App {
             return;
         }
         self.filter.clear();
+        // The previous scan must not supply rows or connection hints if this one fails.
+        self.discovered.clear();
         self.discovery_message.clear();
         self.discovery_started = true;
         let latest = Arc::new(Mutex::new(None));

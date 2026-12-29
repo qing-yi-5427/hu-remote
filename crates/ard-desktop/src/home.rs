@@ -186,6 +186,24 @@ impl App {
         };
     }
 
+    fn manual_entry_label(&self) -> &'static str {
+        t(if self.profile.id.is_empty() {
+            "手动输入"
+        } else {
+            "手动添加"
+        })
+    }
+
+    fn manual_entry(&mut self) {
+        if self.profile.id.is_empty() {
+            // Resume a draft without losing its port, login or display settings.
+            self.form_focus = Some(LoginField::Address);
+        } else {
+            // A single saved Mac may have been selected automatically on startup.
+            self.choose_profile(Profile::default());
+        }
+    }
+
     pub fn home(&mut self, ctx: &egui::Context) {
         let connecting = self.task.is_some() || self.retry_at.is_some();
         let busy = self.discovery_choice.is_some()
@@ -476,11 +494,13 @@ impl App {
                                 );
                                 ui.add_enabled_ui(!busy, |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        if ui.link(t("重试")).clicked() {
+                                        if theme::button(ui, t("重试"), false).clicked() {
                                             self.scan(ctx);
                                         }
-                                        if ui.link(t("手动输入")).clicked() {
-                                            self.form_focus = Some(LoginField::Address);
+                                        if theme::button(ui, self.manual_entry_label(), false)
+                                            .clicked()
+                                        {
+                                            self.manual_entry();
                                         }
                                     });
                                 });
@@ -558,7 +578,8 @@ impl App {
                         if !self.discovery_started && self.discovered.is_empty() {
                             section(ui, t("局域网"));
                             ui.add_enabled_ui(!busy, |ui| {
-                                if ui.link(t("查找局域网中的 Mac")).clicked() {
+                                if theme::button(ui, t("查找局域网中的 Mac"), false).clicked()
+                                {
                                     self.scan(ctx);
                                 }
                             });

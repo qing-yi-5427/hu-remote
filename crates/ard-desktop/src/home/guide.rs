@@ -81,7 +81,7 @@ impl App {
                 let find = ui.add_enabled_ui(self.scanning.is_none(), |ui| {
                     theme::button(ui, t("查找设备"), true)
                 }).inner.clicked();
-                let enter = theme::button(ui, t("手动输入"), false).clicked();
+                let enter = theme::button(ui, self.manual_entry_label(), false).clicked();
                 (find, enter)
             })
         });
@@ -89,7 +89,7 @@ impl App {
         if find {
             self.scan(ctx);
         } else if enter {
-            self.form_focus = Some(super::LoginField::Address);
+            self.manual_entry();
         }
         if find || enter || guide.should_close() {
             self.connection_guide = false;

@@ -791,6 +791,14 @@ impl App {
         } else {
             t("正在重新连接…").to_owned()
         };
+        let retry_now = self.retry_at.is_some()
+            && self.task.is_none()
+            && self
+                .plan
+                .as_ref()
+                .is_some_and(|p| !p.profile.virtual_display);
+        let mut cancel = ctx.input(|i| i.focused && i.key_pressed(egui::Key::Escape));
+        let mut resume = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space((ui.available_height() - 126.).max(0.) / 2.);
             ui.vertical_centered(|ui| {
@@ -802,13 +810,31 @@ impl App {
                         .on_hover_text(&reason.text);
                 }
                 ui.add_space(10.);
-                if theme::button(ui, t("取消重连"), false).clicked() {
-                    self.stop(ctx);
-                    self.inform(t("连接已取消。"));
-                    ctx.request_repaint();
+                if retry_now {
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+                        ui.allocate_ui_with_layout(
+                            vec2(width, 34.),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| cancel |= theme::button(ui, t("取消重连"), false).clicked(),
+                        );
+                        resume = theme::button(ui, t("立即重连"), true).clicked();
+                    });
+                } else {
+                    cancel |= theme::button(ui, t("取消重连"), false).clicked();
                 }
             });
         });
+        if cancel {
+            self.stop(ctx);
+            self.inform(t("连接已取消。"));
+            ctx.request_repaint();
+        } else if resume {
+            // Expedite the existing attempt. Keep the retry count, session choices
+            // and the usual single dial path in poll().
+            self.retry_at = Some(Instant::now());
+            ctx.request_repaint();
+        }
     }
 
     fn start_task(&mut self, ctx: &egui::Context) {
@@ -1709,6 +1735,45 @@ mod launcher_tests {
         }
     }
 
+    fn click_label(app: &mut App, ctx: &egui::Context, label: &str) {
+        first_screen(app, ctx);
+        let screen = first_screen(app, ctx);
+        let rect = screen
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == Role::Button && n.label().is_some_and(|s| s.starts_with(label))
+            })
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("missing action {label}"));
+        click_launcher(app, ctx, rect);
+    }
+
+    #[test]
+    fn manual_entry_after_an_empty_scan_separates_the_saved_mac_from_a_draft() {
+        let saved = profile("home", "Home", "old.local");
+        let (mut app, ctx) = launcher(std::slice::from_ref(&saved), Startup::default(), false);
+        assert_eq!(app.profile.id, saved.id);
+        app.discovery_started = true;
+        app.password.push_str("fixture");
+        app.credential_source = Some(app.profile.clone());
+        click_label(&mut app, &ctx, super::t("手动添加"));
+        assert!(app.profile.id.is_empty() && app.profile.username.is_empty());
+        assert!(app.password.is_empty() && app.credential_source.is_none());
+        login_frame(&mut app, &ctx, vec![egui::Event::Text("new.local".into())]);
+        assert_eq!(app.profile.host, "new.local");
+        app.profile.port = "5903".into();
+        app.discovery_started = false;
+        app.connection_guide = true;
+        click_label(&mut app, &ctx, super::t("手动输入"));
+        assert!(!app.connection_guide && app.task.is_none() && app.studio.is_none());
+        assert_eq!(
+            (&*app.profile.host, &*app.profile.port),
+            ("new.local", "5903")
+        );
+        assert_eq!(app.profiles[0].host, "old.local");
+    }
+
     #[test]
     fn a_lan_service_with_two_logins_waits_for_an_explicit_choice() {
         let one = profile("first", "Home", "mini.local");
@@ -1721,25 +1786,10 @@ mod launcher_tests {
             host: "192.0.2.14".into(),
             port: 5900,
         });
-        let click = |app: &mut App, label: &str| {
-            first_screen(app, &ctx);
-            let screen = first_screen(app, &ctx);
-            let target = screen
-                .nodes
-                .iter()
-                .find(|(_, n)| {
-                    n.role() == Role::Button && n.label().is_some_and(|s| s.starts_with(label))
-                })
-                .unwrap_or_else(|| panic!("button {label}"))
-                .1
-                .bounds()
-                .unwrap();
-            click_launcher(app, &ctx, target);
-        };
-        click(&mut app, "Nearby Mac");
+        click_label(&mut app, &ctx, "Nearby Mac");
         assert!(app.discovery_choice.is_some() && app.profile.id.is_empty());
         app.discovered.clear();
-        click(&mut app, "Office\nwork");
+        click_label(&mut app, &ctx, "Office\nwork");
         assert!(app.discovery_choice.is_none());
         assert_eq!(
             (&*app.profile.id, &*app.profile.username),
@@ -2847,6 +2897,68 @@ mod launcher_tests {
         });
         assert!(!app.mode.fullscreen && !app.mode.mini && !app.mode.pin);
         assert!(app.launcher_restore.is_none() && app.plan.is_none() && app.retry_at.is_none());
+    }
+
+    #[test]
+    fn early_retry_spends_the_pending_attempt_and_escape_cancels_it() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let mut source = profile("id", "Private device", "fixture.invalid");
+        source.read_only = true;
+        app.plan = Some(super::Plan::new(&source, "fixture").unwrap());
+        app.retries = 3;
+        app.retry_at = Some(super::Instant::now() + super::Duration::from_secs(8));
+        ctx.enable_accesskit();
+        // Exercise the real compact layout without polling a live connection.
+        let render = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, super::MINI_MIN)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.reconnecting(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        let tree = render(&mut app, vec![]);
+        let rect = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(super::t("立即重连")))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap();
+        assert!(rect.x1 <= f64::from(super::MINI_MIN.x) && rect.y1 <= f64::from(super::MINI_MIN.y));
+        let pos = egui::pos2(
+            ((rect.x0 + rect.x1) / 2.) as f32,
+            ((rect.y0 + rect.y1) / 2.) as f32,
+        );
+        for press in [true, false] {
+            render(&mut app, click_at(pos, press));
+        }
+        assert!(app.retry_at.unwrap() <= super::Instant::now());
+        assert!(app.plan.as_ref().unwrap().profile.read_only && app.retries == 3);
+        assert!(app.task.is_none());
+        app.plan.as_mut().unwrap().profile.virtual_display = true;
+        let tree = render(&mut app, vec![]);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some(super::t("立即重连")))
+        );
+        render(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.plan.is_none() && app.retry_at.is_none());
     }
 
     #[test]

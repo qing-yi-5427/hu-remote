@@ -67,6 +67,7 @@ enum Action {
     Login,
     Back,
     Answer,
+    RetryNow,
     Cancel,
 }
 
@@ -512,6 +513,15 @@ impl Studio {
                 let next = super::Duration::from_secs(seconds.saturating_sub(1));
                 ui.ctx()
                     .request_repaint_after(remaining.saturating_sub(next));
+                if !self.config.is_virtual() {
+                    return footer(
+                        ui,
+                        ("取消", Action::Cancel),
+                        ("立即重连", Action::RetryNow),
+                        true,
+                    );
+                }
+                theme::hint(ui, t("为避免虚拟屏幕冲突，重连前会短暂等待。"));
             }
             ui.add_space(10.);
             return if theme::button(ui, t("取消"), false).clicked() {
@@ -655,6 +665,11 @@ impl Studio {
         }
         match click {
             Action::Idle => (),
+            Action::RetryNow => {
+                // Do not restart a login or clear the disconnect budget.
+                self.retry_at = Some(super::Instant::now());
+                ctx.request_repaint();
+            }
             Action::Licenses => self.licenses = Some(licenses::Page::new(false)),
             Action::Back | Action::Cancel => {
                 self.config.autostart = false;
