@@ -19,7 +19,8 @@ import java.util.UUID
 
 /** A manual retry may keep local choices, never a viewer, login, key or transfer. */
 internal class RetryChoices(val observing: Boolean, val muted: Boolean,
-                           val quality: StandardQuality, val captures: CaptureChoices)
+                           val quality: StandardQuality, val captures: CaptureChoices,
+                           val heldDisplay: Long = 0L)
 
 // Held only by the current Activity while it waits to become interactive.
 // No Login, Session, Activity, or callback survives through this notice.
@@ -45,6 +46,8 @@ internal class RemoteSession(
     val qualityControl get()=viewer?.qualityControl()
     var standardQuality=retry?.quality ?: profile.standardQuality
         private set
+    // Only the packed display request survives a redial or tunnel replacement.
+    var heldDisplay=retry?.heldDisplay ?: 0L
     var route=profile
         private set
     private var wakeSent=false
@@ -632,6 +635,13 @@ internal class RemoteSession(
                 })
             }
             if (displays.length()>1) option("mac",t("切换显示器")) { displays() }
+            viewer?.windowControl()?.let { change ->
+                body.add(switch("暂停自动调整分辨率",heldDisplay!=0L) { hold ->
+                    close()
+                    if (!change(hold)) a.notice(t("画面正在切换，请稍后重试。"))
+                })
+                body.add(hint(t("仅本次会话有效。开启后，旋转或分屏只缩放本地画面。")).apply { pad(10,2) })
+            }
             qualityControl?.let { control ->
                 option("mac",t("标准画质"),t(control.active.label)) {
                     qualityPicker(standardQuality,live=true) { choice ->
@@ -850,7 +860,7 @@ internal class RemoteSession(
         if (a.isFinishing || a.isDestroyed) return
         val choices = if (retry && saved && profile.auth=="account" && profile.remember && !authFailed && !hostError) {
             captures.lostControl()
-            RetryChoices(observing,audio.muted,standardQuality,captures)
+            RetryChoices(observing,audio.muted,standardQuality,captures,heldDisplay)
         } else null
         a.sessionEnded(SessionNotice(profile, message, choices, backgroundTimeout))
     }

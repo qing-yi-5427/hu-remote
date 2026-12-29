@@ -21,6 +21,18 @@ class WindowFollowTest {
         assertEquals(0L, view.next(1250) { it })
     }
 
+    @Test fun explicitResumeUsesTheRestoredBoundsButNeverThePipWindow() {
+        val view = WindowFollow()
+        view.miniature(true)
+        view.resumeFollowing()
+        assertEquals(0L, view.next(1200) { error("read PiP bounds") })
+        view.miniature(false)
+        assertEquals(0L, view.next(1200) { 1080 })
+        view.resumeFollowing()
+        assertEquals(1080L, view.next(1200) { assertEquals(1200L, it); 1080 })
+        assertTrue(view.canAdapt)
+    }
+
     @Test fun hiddenAndReenteredWindowKeepsItsLastRequestedMode() {
         val view = WindowFollow()
         view.visible = false

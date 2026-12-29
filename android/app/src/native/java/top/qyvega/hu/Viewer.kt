@@ -53,13 +53,15 @@ internal class Viewer(
     @Volatile private var playback: NativePlayback? = null
     private var nextMode = profile.session
     private var requested = 0L
+    private val followWindow = profile.session != "share" && profile.resolution.startsWith("window", true)
     private val window = WindowFollow().apply { visible = s.outputVisible }
+    private val following get() = followWindow && s.heldDisplay == 0L
     private var originalCursor = true
     private var resizing = false
     private var adaptiveLevel = 0
     private var videoHidden = false
     private val resize = Runnable {
-        if (!current || !s.ready || window.held || resizing || videoHidden || a.isInPictureInPictureMode ||
+        if (!current || !s.ready || !following || window.held || resizing || videoHidden || a.isInPictureInPictureMode ||
             web.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true) return@Runnable
         val hp = nextMode == "highperf"
         if (hp && !readRequestedDisplay()) return@Runnable
@@ -142,7 +144,7 @@ internal class Viewer(
     }
 
     private fun adapt(generation: Long): Int {
-        if (!current || !s.ready || !a.foreground || !window.canAdapt || resizing || videoHidden ||
+        if (!current || !s.ready || !following || !a.foreground || !window.canAdapt || resizing || videoHidden ||
             web.pipe.dragging || a.isInPictureInPictureMode ||
             !profile.resolution.equals("window@auto", ignoreCase = true) ||
             web.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true) return adaptiveLevel
@@ -158,7 +160,7 @@ internal class Viewer(
     }
 
     private fun scheduleResize() {
-        if (profile.session != "share" && profile.resolution.startsWith("window", true)) {
+        if (following) {
             ui.removeCallbacks(resize)
             if (!window.held) ui.postDelayed(resize, 250)
         }
@@ -194,8 +196,11 @@ internal class Viewer(
             .put("standardQuality", s.standardQuality.code)
             .put("readOnly", profile.observe).put("observing", s.observing)
         if (profile.session != "share") {
-            val size = if (requested > 0 && (!window.canAdapt || a.isInPictureInPictureMode)) requested
-                else displaySize()
+            val size = when {
+                followWindow && s.heldDisplay > 0L -> s.heldDisplay
+                requested > 0 && (!window.canAdapt || a.isInPictureInPictureMode) -> requested
+                else -> displaySize()
+            }
             requested = size
             if (size <= 0L) return state("disconnected")
             options.put("virtualSize", JSONArray().put((size ushr 24).toInt())
@@ -454,6 +459,25 @@ internal class Viewer(
     private fun readQuality(attempt: Int, request: String?) = runCatching {
         StandardQuality.preset(SessionNative.standardQuality(handle, attempt, request))
     }.getOrNull()
+
+    fun windowControl(): ((Boolean) -> Boolean)? {
+        if (!followWindow || !current || !s.ready) return null
+        val attempt = epoch
+        return fun(hold: Boolean): Boolean {
+            if (!current || !s.ready || epoch != attempt || videoHidden || resizing) return false
+            if (hold) {
+                if (nextMode == "highperf" && !readRequestedDisplay()) return false
+                if (requested <= 0L) return false
+                s.heldDisplay = requested
+                ui.removeCallbacks(resize)
+            } else {
+                s.heldDisplay = 0L
+                window.resumeFollowing()
+                scheduleResize()
+            }
+            return true
+        }
+    }
 
     fun qualityControl(): QualityControl? {
         val attempt = epoch

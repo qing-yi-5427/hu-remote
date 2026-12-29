@@ -339,6 +339,15 @@ class NativeDesktopAndroidTest {
         resizeZoomedWindow(surface)
         input { it.pipe.zoomAtPointer(.25f) }
         await("restored fit") { near(surface.rgb(.625f,.375f),40,184,134) }
+        for (hold in listOf(true,false)) onActivity { a ->
+            val session = checkNotNull(a.session)
+            session.menu()
+            val row = checkNotNull(a.option(a.t("暂停自动调整分辨率")))
+            assertEquals(!hold, row.isActivated)
+            assertTrue(row.performClick())
+            assertEquals(hold, session.heldDisplay > 0L)
+            assertEquals(peer.resolution, session.profile.resolution)
+        }
     }
 
     @Test fun readOnlyQualityIsTemporaryAndFollowsTheAutomaticReconnect() {
@@ -357,6 +366,7 @@ class NativeDesktopAndroidTest {
                     assertTrue(session.observing)
                     assertEquals(saved.standardQuality, session.profile.standardQuality)
                     session.menu()
+                    assertNull(a.option(a.t("暂停自动调整分辨率")))
                     val row = checkNotNull(a.option(a.t("标准画质")))
                     assertSame(row, a.option(a.t(before.label)))
                     assertTrue(row.performClick())

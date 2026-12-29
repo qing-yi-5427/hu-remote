@@ -142,6 +142,21 @@ class NativeResizeAndroidTest {
             assertTrue(checkNotNull(a.session).exchange.permitted)
             assertNotNull((view.pipe.target as Viewer).confirmTyping())
             mark()
+            val change = checkNotNull((view.pipe.target as Viewer).windowControl())
+            assertTrue(change(true))
+            view.layoutParams = FrameLayout.LayoutParams(1024, 720)
+        }
+        // A large split-screen change still updates local input geometry.
+        // The peer rejects any new request after the confirmed 1280x720.
+        until("held size") { view, _ -> view.width == 1024 }
+        SystemClock.sleep(550)
+        onActivity { a ->
+            val view = checkNotNull(a.session?.web)
+            val state = view.snapshot()
+            assertFalse(state.getBoolean("geometryPending"))
+            assertEquals(replacement, state.getLong("sinkGeneration"))
+            assertTrue(view.acceptsInput)
+            assertEquals(1280, checkNotNull(view.pipe.geometry.bounds).pixelsWide)
         }
     }
 

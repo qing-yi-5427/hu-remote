@@ -21,6 +21,14 @@ internal class WindowFollow {
         restored = 0
     }
 
+    /** An explicit resume should use the current window, even after a PiP restore. */
+    fun resumeFollowing() {
+        if (!held) {
+            restoring = false
+            restored = 0
+        }
+    }
+
     /** read(previous) returns previous again for a sub-threshold change. */
     fun next(requested: Long, read: (Long) -> Long): Long {
         if (held) return 0
