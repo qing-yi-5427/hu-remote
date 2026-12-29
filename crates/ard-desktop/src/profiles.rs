@@ -92,6 +92,10 @@ pub enum VirtualResolution {
 }
 
 impl VirtualResolution {
+    pub fn follows_window(self) -> bool {
+        !matches!(self, Self::Fixed4k | Self::FixedWindow)
+    }
+
     pub fn studio_argument(self) -> &'static str {
         match self {
             Self::Auto => "auto",

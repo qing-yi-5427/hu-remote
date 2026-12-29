@@ -623,3 +623,8 @@ IP、主机名或 vnc:// 地址	IP address, hostname, or vnc:// address
 单独打开文件会话	Open a separate file session
 恢复声音	Unmute
 音量为 0。可在“显示与音频设置”中调整。	Volume is at zero. Adjust it in Display and audio settings.
+保持当前分辨率	Keep current resolution
+本次连接只缩放本地画面，避免 Mac 窗口重新排列和声音短暂中断。	Resize the local picture without rearranging Mac windows or interrupting audio. This applies only to this connection.
+已保持 Mac 分辨率，调整窗口只缩放画面。	Mac resolution locked. Resizing the window scales the picture.
+Mac 分辨率将继续跟随窗口。	Mac resolution will follow the window again.
+已保持当前分辨率。更改虚拟屏尺寸或在“工具”中取消保持即可恢复调整。	Resolution is locked. Change the virtual screen size or clear “Keep current resolution” in Tools.

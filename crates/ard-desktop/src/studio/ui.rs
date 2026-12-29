@@ -2,6 +2,25 @@ use super::*;
 use crate::theme::{Glyph, TitleIcon};
 use eframe::egui::{Align, Layout, Sense, Ui, WindowLevel};
 
+fn hold_item(ui: &mut Ui, follow: &mut follow::Follow, v: &mut Viewer, resizing: bool) {
+    let mut hold = follow.fixed_request().is_some();
+    let response = ui.add_enabled_ui(!resizing && v.has_frame(), |ui| {
+        theme::menu_check(ui, &mut hold, t("保持当前分辨率")).on_hover_text(t(
+            "本次连接只缩放本地画面，避免 Mac 窗口重新排列和声音短暂中断。",
+        ))
+    });
+    if response.inner.changed() {
+        follow.hold_current(hold);
+        let message = if hold {
+            t("已保持 Mac 分辨率，调整窗口只缩放画面。")
+        } else {
+            t("Mac 分辨率将继续跟随窗口。")
+        };
+        v.show_notice(ui.ctx(), message);
+        ui.close();
+    }
+}
+
 impl Studio {
     fn fullscreen(&mut self, ctx: &egui::Context) {
         let enable = !self.mode.fullscreen;
@@ -106,6 +125,8 @@ impl Studio {
             v.clipboard_menu(ui, &ctx, t("剪贴板"));
         }
         let title = if width >= 395. { t("工具") } else { "" };
+        let can_hold =
+            self.config.is_virtual() && self.config.profile.virtual_resolution.follows_window();
         let tools = theme::command_menu(ui, Glyph::More, title, |ui| {
             ui.set_width((width - 24.).clamp(134., 232.));
             theme::menu_scroll(ui);
@@ -160,6 +181,9 @@ impl Studio {
                             #[cfg(feature = "qa")]
                             qa::chrome::target(&mut self.qa, _name, _row);
                         });
+                    }
+                    if can_hold {
+                        hold_item(ui, &mut self.follow, v, self.resizing);
                     }
                     if self.config.is_virtual() && {
                         let display = ui.button(t("显示与音频设置"));

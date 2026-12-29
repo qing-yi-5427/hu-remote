@@ -290,7 +290,11 @@ impl Studio {
             return Ok(());
         }
         let mut plan = self.config.plan()?;
-        let req = self.config.request(ctx, self.content(ctx));
+        let held = self
+            .follow
+            .fixed_request()
+            .filter(|_| self.failures > 0 && self.config.is_virtual());
+        let req = held.or_else(|| self.config.request(ctx, self.content(ctx)));
         if self.config.is_virtual() && req.is_none() {
             return Err(t("虚拟屏幕尺寸无效。").into());
         }
@@ -308,8 +312,12 @@ impl Studio {
         });
         self.state = State::Idle;
         self.session_profile = Some(plan.profile.clone());
-        self.follow
-            .start(req, self.config.profile.virtual_resolution);
+        if let Some(request) = held {
+            self.follow.accepted(request);
+        } else {
+            self.follow
+                .start(req, self.config.profile.virtual_resolution);
+        }
         self.task = Some(connection::start(&plan, ctx).map_err(|e| e.to_string())?);
         self.message = t("正在连接 Mac…").into();
         Ok(())

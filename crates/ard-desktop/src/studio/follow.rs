@@ -73,12 +73,19 @@ impl Follow {
         // FixedWindow is calculated with the original monitor's scale and
         // aspect ratio. Never recalculate it on DPI or monitor changes.
         self.restore = None;
-        self.fixed = target.filter(|_| {
-            matches!(
-                setting,
-                VirtualResolution::Fixed4k | VirtualResolution::FixedWindow
-            )
-        });
+        self.fixed = target.filter(|_| !setting.follows_window());
+        self.suspend();
+    }
+
+    pub fn fixed_request(&self) -> Option<DisplayRequest> {
+        self.fixed
+    }
+
+    /// Pin the accepted mode, never a window size still being debounced.
+    /// The same request also survives an automatic redial.
+    pub fn hold_current(&mut self, hold: bool) {
+        self.restore = None;
+        self.fixed = self.last.filter(|_| hold);
         self.suspend();
     }
 
@@ -242,6 +249,25 @@ mod tests {
         assert_eq!(f.poll(at, HP, || Some(mode(1440))), Step::Send(mode(1440)));
         f.accepted(mode(1440)); // gate has consumed its retry
         assert_eq!(f.poll(at + DEBOUNCE, HP, || Some(mode(1440))), Step::Idle);
+    }
+
+    #[test]
+    fn holding_current_size_cancels_pending_follow_until_resumed_or_reconfigured() {
+        let (mut f, now) = follow();
+        assert_eq!(f.poll(now, HP, || Some(mode(1536))), Step::Wait(DEBOUNCE));
+        f.hold_current(true);
+        assert_eq!(f.fixed_request(), Some(mode(1280)));
+        assert_eq!(f.poll(now + DEBOUNCE, HP, || panic!()), Step::Idle);
+        f.hold_current(false);
+        assert_eq!(f.poll(now, HP, || Some(mode(1920))), Step::Wait(DEBOUNCE));
+        assert_eq!(
+            f.poll(now + DEBOUNCE, HP, || Some(mode(1920))),
+            Step::Send(mode(1920))
+        );
+        f.accepted(mode(1920));
+        f.hold_current(true);
+        f.select(None, VirtualResolution::Retina);
+        assert_eq!(f.fixed_request(), None);
     }
 
     #[test]

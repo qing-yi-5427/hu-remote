@@ -42,6 +42,7 @@ pub(super) fn report_awake(ctx: &Context, viewer: &mut super::Viewer, status: Aw
 struct Size {
     resolution: VirtualResolution,
     fixed: String,
+    held: Option<(VirtualResolution, DisplayRequest)>,
 }
 
 impl Size {
@@ -49,10 +50,20 @@ impl Size {
         Self {
             resolution: cfg.profile.virtual_resolution,
             fixed: cfg.profile.fixed_window.to_string(),
+            held: None,
         }
     }
 
+    fn held(&self) -> Option<DisplayRequest> {
+        self.held
+            .filter(|(mode, _)| *mode == self.resolution)
+            .map(|(_, request)| request)
+    }
+
     fn preview(&self, ctx: &Context, size: Vec2) -> Result<DisplayRequest, &'static str> {
+        if let Some(held) = self.held() {
+            return Ok(held);
+        }
         let fixed = if self.resolution == VirtualResolution::FixedWindow {
             FixedWindowSize::parse(&self.fixed)
                 .ok_or(t("请输入 640 × 480 至 16384 × 16384 像素的内容区尺寸。"))?
@@ -86,6 +97,12 @@ impl Size {
         }
         match self.preview(ui.ctx(), size) {
             Ok(request) => {
+                if self.held().is_some() {
+                    theme::hint(
+                        ui,
+                        t("已保持当前分辨率。更改虚拟屏尺寸或在“工具”中取消保持即可恢复调整。"),
+                    );
+                }
                 let mode = request.mode().expect("validated desktop mode");
                 theme::hint(
                     ui,
@@ -213,6 +230,12 @@ impl Dialog {
     /// values from before opening, just like the explicit cancel button.
     pub(super) fn show(&mut self, ctx: &Context, app: &mut Studio) -> bool {
         let content = app.content(ctx);
+        let selected = app.config.profile.virtual_resolution;
+        self.size.held = app
+            .follow
+            .fixed_request()
+            .filter(|_| selected.follows_window())
+            .map(|req| (selected, req));
         let outcome = self.editor(ctx, content, |dialog, ui| dialog.options(ui, app));
         let apply = outcome.inner.0.clicked();
         let cancel = outcome.inner.1.clicked();
