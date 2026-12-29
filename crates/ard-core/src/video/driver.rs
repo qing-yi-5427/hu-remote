@@ -59,7 +59,7 @@ impl<'a> Driver<'a> {
             last_load: Instant::now(),
         };
         if let Some(opts) = &route.options {
-            let mut cfg = Config::for_display(opts.codec, route.request, opts.single_stream);
+            let mut cfg = Config::for_display(opts.codec, route.request, opts.avc_layout);
             cfg.capture_without_cursor = driver.configured_cursor.without_cursor;
             cfg.capture_on_virtual_display = driver.configured_cursor.on_virtual_display;
             cfg.auto_hevc_fallback = opts.auto_hevc_fallback;

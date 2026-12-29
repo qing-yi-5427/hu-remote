@@ -17,6 +17,7 @@ mod texture_slots;
 use super::{connection, jni_result};
 use ard_core::{
     SessionControl, VideoOptions,
+    hp_control::AvcLayout,
     hp_media::{CaptureQueue, MediaEvent, MediaStats, StreamConfig, VideoCodec},
 };
 use jni::{
@@ -272,6 +273,13 @@ impl Setup {
         let (format, fallback) = select(codec, formats)?;
         let mut options = VideoOptions::new(format, Arc::new(move |event| output.receive(event)));
         options.auto_hevc_fallback = fallback;
+        // Bit 3 means only a four-stripe AVC decoder matched the raster.
+        // The normal one-layout retry remains available on Mac refusal.
+        options.avc_layout = if formats & 8 != 0 {
+            AvcLayout::FourStripes
+        } else {
+            AvcLayout::Single
+        };
         Some(options)
     }
 
@@ -1203,6 +1211,7 @@ mod tests {
         assert_eq!(select("hevc", 1), None);
         assert_eq!(select("hevc", 7), Some((Hevc, false)));
         assert_eq!(select("h264", 7), Some((H264, false)));
+        assert_eq!(select("auto", 11), Some((H264, false)));
         assert_eq!(select("other", 7), None);
     }
 

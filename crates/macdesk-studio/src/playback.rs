@@ -267,7 +267,7 @@ fn predict(video: &VideoOptions, request: DisplayRequest, nvdec: bool) -> Option
         return None;
     }
     let stripes =
-        Config::for_display(video.codec, Some(request), video.single_stream).requested_stripes;
+        Config::for_display(video.codec, Some(request), video.avc_layout).requested_stripes;
     if stripes != 4 {
         return None;
     }

@@ -11,9 +11,9 @@ import java.nio.ByteBuffer
  * advertising "video/hevc" usually means Main/Main10 (4:2:0). Apple's
  * four-band session needs a full 8-bit sample at every chroma position. */
 internal object NativeVideo {
-    private data class Device(
+    internal class Device(
         val name: String, val hardware: Boolean, val lowLatency: Boolean,
-        val video: MediaCodecInfo.VideoCapabilities,
+        val supports: (Int, Int) -> Boolean,
     )
 
     private val list by lazy { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }
@@ -30,32 +30,48 @@ internal object NativeVideo {
                     it == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV444Flexible ||
                     it == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV444Interleaved
                 }) return@runCatching null
+            val video = checkNotNull(caps.videoCapabilities)
             Device(info.name, info.isHardwareAccelerated,
-                caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency),
-                checkNotNull(caps.videoCapabilities))
+                caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) { w, h ->
+                runCatching { video.isSizeSupported(w, h) }.getOrDefault(false)
+            }
         }.getOrNull()
     }.sortedWith(compareByDescending<Device> { it.hardware }.thenByDescending { it.lowLatency })
 
-    // Flags are consumed by native::media::select. Never change a saved
-    // preference or hide an unavailable explicit codec behind another one.
+    // Use the same ordered list and coded raster as engine(). AVC keeps
+    // the platform decoder-by-MIME attempt when size metadata is incomplete.
+    internal fun formats(width: Int, height: Int, avc: List<Device>, planar: List<Device>,
+                         hasSoftwareHevc: () -> Boolean): Int {
+        val rows = codedVideoHeight(height, 4)
+        val full = avc.firstOrNull { it.supports(width, height) }
+        val bands = if (full == null) avc.firstOrNull { it.supports(width, rows) } else null
+        val hevc = planar.firstOrNull { it.supports(width, rows) }
+        // The Rust selector allows a codec change only in Auto. Prefer the
+        // known AVC path when both offer hardware decoding at this size.
+        val preferHevc = hevc?.hardware == true && (full ?: bands)?.hardware != true
+        return (if (avc.isNotEmpty()) 1 else 0) or
+            (if (hevc != null || hasSoftwareHevc()) 2 else 0) or
+            (if (preferHevc) 4 else 0) or (if (bands != null) 8 else 0)
+    }
+
     fun settings(options: JSONObject): String {
         if (options.optString("mode") == "highperf") {
             val requested = options.getString("codec")
-            val h264 = requested != "hevc" && avc.isNotEmpty()
-            val hevc = requested != "h264" && (planar.isNotEmpty() || software)
-            val preferHevc = hevc && planar.any { it.hardware } && avc.none { it.hardware }
-            val mask = (if (h264) 1 else 0) or (if (hevc) 2 else 0) or (if (preferHevc) 4 else 0)
+            val size = options.getJSONArray("virtualSize")
+            val scale = size.getInt(2)
+            val mask = formats(size.getInt(0) * scale, size.getInt(1) * scale,
+                if (requested == "hevc") emptyList() else avc,
+                if (requested == "h264") emptyList() else planar
+            ) { requested != "h264" && software }
             options.put("videoFormats", mask)
         }
         return options.toString()
     }
 
     fun engine(hevc: Boolean, width: Int, height: Int, stripes: Int, parallel: Boolean = false): VideoEngine {
-        val rows = if (stripes == 1) height else (height + 63) / 64 * 16
+        val rows = codedVideoHeight(height, stripes)
         val candidates = if (hevc) planar else avc
-        val choice = candidates.firstOrNull {
-            runCatching { it.video.isSizeSupported(width, rows) }.getOrDefault(false)
-        }
+        val choice = candidates.firstOrNull { it.supports(width, rows) }
         if (choice != null) return VideoEngine(name = choice.name)
         if (!hevc) return VideoEngine() // Let MediaCodec handle an unreported AVC size.
         check(stripes == 4 && software)

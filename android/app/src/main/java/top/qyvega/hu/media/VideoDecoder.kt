@@ -15,6 +15,10 @@ import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+// Four independently decoded stripes use the height of an aligned band.
+internal fun codedVideoHeight(height: Int, stripes: Int) =
+    if (stripes == 1) height else ((height + 63) / 64) * 16
+
 /** Compressed input goes straight from Rust to the codec's direct buffer.
  * Keep the high-rate callbacks typed and off the Activity thread. */
 internal interface VideoFeed {
@@ -93,7 +97,7 @@ internal class VideoDecoder(
     private val planarPending = ArrayDeque<Int>(2)
     private val planarSignal = AtomicBoolean()
     private var rasterWidth = width
-    private var rasterHeight = if (stripes == 1) height else ((height + 63) / 64) * 16
+    private var rasterHeight = codedVideoHeight(height, stripes)
     private var paused = false
     private var lastToken = 0
 

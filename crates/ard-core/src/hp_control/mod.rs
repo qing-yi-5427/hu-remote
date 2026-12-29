@@ -142,4 +142,4 @@ pub use negotiation::{
 };
 
 mod session;
-pub use session::{Action, Config, ControlStats, Failure, HpSession, Input, State};
+pub use session::{Action, AvcLayout, Config, ControlStats, Failure, HpSession, Input, State};

@@ -242,13 +242,27 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
                             model=model.copy(allowStandardFallback=it)
                         })
                         add(hint(t("切换仅对本次连接生效。标准模式不传输 Mac 声音。")).apply { pad(6,2) })
-                        show(model.codec!="hevc")
                     } else null
+                    val advice = hint("").apply { pad(6,5) }
+                    fun explainCodec() {
+                        if (fallback == null) return
+                        fallback.show(model.codec != "hevc")
+                        advice.text = when (model.codec) {
+                            "auto" -> t("按画面尺寸优先选用硬件解码。两种格式都支持硬解时，优先使用 H.264。")
+                            "hevc" -> t("固定使用 HEVC 4:4:4。软件解码可能增加耗电和发热。")
+                            else -> ""
+                        }
+                        advice.show(advice.text.isNotEmpty())
+                    }
                     settings.add(segments(listOf("H.264",t("自动"),"HEVC"),codecs.indexOf(model.codec)) {
                         model=model.copy(codec=codecs[it])
-                        fallback?.show(model.codec!="hevc")
+                        explainCodec()
                     })
-                    if (fallback!=null) settings.add(fallback,gap=5)
+                    if (fallback!=null) {
+                        settings.add(advice)
+                        settings.add(fallback,gap=5)
+                        explainCodec()
+                    }
                 }
             }
             second.add(segments(listOf(t("高性能"),t("标准虚拟屏"),t("原屏")),modes.indexOf(model.mode)) {

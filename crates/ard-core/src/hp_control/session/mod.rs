@@ -35,6 +35,15 @@ const REFRESH_AFTER_MS: u64 = STALL_MS - 750;
 const RECOVERY_MAX: usize = 3;
 const RECOVERY_WINDOW_MS: u64 = 30000;
 
+/// Initial AVC offer. A rejected layout may still use the existing single
+/// retry with the other layout. HEVC 4:4:4 always requires four stripes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AvcLayout {
+    BySize,
+    Single,
+    FourStripes,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub codec: VideoCodec,
@@ -68,15 +77,23 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn for_display(codec: VideoCodec, request: Option<DisplayRequest>, android: bool) -> Self {
+    pub fn for_display(
+        codec: VideoCodec,
+        request: Option<DisplayRequest>,
+        layout: AvcLayout,
+    ) -> Self {
         let avc = codec == VideoCodec::H264;
-        let large = !android
-            && request.and_then(|r| r.mode().ok()).is_some_and(|m| {
-                u32::from(m.pixel_width) * u32::from(m.pixel_height) >= 3840 * 2000
-            });
+        let split = !avc
+            || match layout {
+                AvcLayout::Single => false,
+                AvcLayout::FourStripes => true,
+                AvcLayout::BySize => request.and_then(|r| r.mode().ok()).is_some_and(|m| {
+                    u32::from(m.pixel_width) * u32::from(m.pixel_height) >= 3840 * 2000
+                }),
+            };
         Self {
             codec,
-            requested_stripes: if avc && !large { 1 } else { 4 },
+            requested_stripes: if split { 4 } else { 1 },
             allow_stripe_fallback: avc,
             capture_on_virtual_display: true,
             ..Self::default()

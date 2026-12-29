@@ -4,7 +4,9 @@
 pub(crate) mod driver;
 use crate::{
     Error, Event, SessionControl, StudioEvent,
-    hp_control::{DisplayRequest, Failure, GateAction, StreamConfig, VideoCodec, VirtualGate},
+    hp_control::{
+        AvcLayout, DisplayRequest, Failure, GateAction, StreamConfig, VideoCodec, VirtualGate,
+    },
     hp_cursor::Capture,
     hp_media::{AnswerPending, FeedbackGate, MediaEvent},
     protocol::Input,
@@ -39,9 +41,8 @@ pub struct VideoOptions {
     pub codec: VideoCodec,
     pub local_cursor: bool,
     pub deliver: MediaDelivery,
-    /// Android decoders generally use a single surface, Windows may accept
-    /// a four-stripe stream. This selects negotiation, not a resize.
-    pub single_stream: bool,
+    /// Decoder layout for the first offer. The backing resolution is unchanged.
+    pub avc_layout: AvcLayout,
     /// Only an automatically selected HEVC codec can change to another
     /// codec or standard RFB. Explicit HEVC never permits either change.
     pub auto_hevc_fallback: bool,
@@ -61,7 +62,11 @@ impl VideoOptions {
             codec,
             local_cursor: true,
             deliver,
-            single_stream: cfg!(target_os = "android"),
+            avc_layout: if cfg!(target_os = "android") {
+                AvcLayout::Single
+            } else {
+                AvcLayout::BySize
+            },
             auto_hevc_fallback: false,
             allow_standard_fallback: true,
             allow_stripe_fallback: true,

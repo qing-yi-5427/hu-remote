@@ -128,20 +128,22 @@ fn media_only_route_never_offers_to_the_console_while_waiting_for_a_virtual_disp
 
 #[test]
 fn avc_layout_uses_backing_pixels_and_respects_platform() {
-    let layout = |w, h, scale, android| {
+    use AvcLayout::{BySize, FourStripes, Single};
+    let layout = |w, h, scale, policy| {
         Config::for_display(
             VideoCodec::H264,
             Some(DisplayRequest::new(w, h, scale)),
-            android,
+            policy,
         )
         .requested_stripes
     };
-    assert_eq!(layout(3840, 2160, 1, false), 4);
-    assert_eq!(layout(1920, 1080, 2, false), 4);
-    assert_eq!(layout(2560, 1440, 1, false), 1);
-    assert_eq!(layout(1920, 1080, 2, true), 1);
+    assert_eq!(layout(3840, 2160, 1, BySize), 4);
+    assert_eq!(layout(1920, 1080, 2, BySize), 4);
+    assert_eq!(layout(2560, 1440, 1, BySize), 1);
+    assert_eq!(layout(1920, 1080, 2, Single), 1);
+    assert_eq!(layout(1440, 2560, 1, FourStripes), 4);
     assert_eq!(
-        Config::for_display(VideoCodec::Hevc, None, true).requested_stripes,
+        Config::for_display(VideoCodec::Hevc, None, Single).requested_stripes,
         4
     );
 }
