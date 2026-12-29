@@ -184,6 +184,37 @@ impl Fragments {
         self.bytes.extend_from_slice(payload);
     }
 
+    /// Within one fragmented NAL, a continuation requires its immediate
+    /// predecessor and a non-final fragment its immediate successor on this
+    /// SSRC (RFC 6184 §5.8, RFC 7798 §4.4.3). Don't infer packet numbers
+    /// between separate NALs, or from the picture's advertised count.
+    fn missing_expired_fragment(&self, highest: i64) -> bool {
+        let cutoff = highest - super::srtp::REPLAY as i64;
+        let seq = |piece: &Piece| self.first_seq + i64::from(piece.order);
+        for (i, piece) in self.ordered.iter().enumerate() {
+            let n = seq(piece);
+            if n - 1 > cutoff {
+                break;
+            }
+            let Part::Fragment(_, fu) = piece.part else {
+                continue;
+            };
+            if fu & 0x80 == 0 && (i == 0 || seq(&self.ordered[i - 1]) != n - 1) {
+                return true;
+            }
+            if fu & 0x40 == 0
+                && n < cutoff
+                && self
+                    .ordered
+                    .get(i + 1)
+                    .is_none_or(|next| seq(next) != n + 1)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn assemble(&self, codec: VideoCodec) -> Option<AccessUnit> {
         nal::assemble(
             codec,
@@ -231,7 +262,7 @@ pub(super) struct VideoAssembler {
     pub allow_resync: bool,
     pub stall_after: Duration,
     params: VecDeque<Parameters>,
-    avc_seq: [Option<i64>; 4],
+    highest_seq: [Option<i64>; 4],
     pictures: BTreeMap<i64, Picture>,
     recycled: Vec<Fragments>,
     first: Option<i64>,
@@ -255,7 +286,7 @@ impl VideoAssembler {
             allow_resync: config.answer.video.stripes == 1,
             stall_after: Duration::from_millis(200),
             params: VecDeque::new(),
-            avc_seq: [None; 4],
+            highest_seq: [None; 4],
             pictures: BTreeMap::new(),
             recycled: Vec::new(),
             first: None,
@@ -297,14 +328,9 @@ impl VideoAssembler {
             self.stats.malformed += 1;
             return;
         };
-        let seq = if self.config.codec == VideoCodec::H264 {
-            let reference = self.avc_seq[usize::from(stripe)].get_or_insert(i64::from(rtp.seq));
-            let seq = extend(*reference, rtp.seq);
-            *reference = (*reference).max(seq);
-            seq
-        } else {
-            i64::from(rtp.seq)
-        };
+        let reference = self.highest_seq[usize::from(stripe)].get_or_insert(i64::from(rtp.seq));
+        let seq = extend(*reference, rtp.seq);
+        *reference = (*reference).max(seq);
         if matches!(parsed.part, Part::AvcParameters) {
             // This envelope is not a picture. Its count and frame fields can
             // disagree with the adjacent packet that determines the actual DON.
@@ -648,18 +674,20 @@ impl VideoAssembler {
                         IDLE
                     }
             });
-        // A quiet tail already spent a full assembly interval waiting for
-        // its missing fragment. A complete refresh need not wait a second
-        // interval. Keep the original failure deadline and accept late data
-        // until the replacement really covers the entire desktop.
-        let waiting_tail = self.next.is_some_and(|next| {
+        // A quiet tail has already waited a full interval. On a busy
+        // stream SRTP may stop accepting a required fragment even sooner.
+        // In either case only a complete replacement can end the wait early.
+        let can_replace = self.next.is_some_and(|next| {
             self.repair_don == Some(next)
                 && self.pictures.get(&next).is_some_and(|p| {
                     p.built.is_none()
-                        && now.saturating_duration_since(p.updated) >= self.stall_after
+                        && (now.saturating_duration_since(p.updated) >= self.stall_after
+                            || self.highest_seq[usize::from(p.stripe)].is_some_and(|highest| {
+                                p.fragments.missing_expired_fragment(highest)
+                            }))
                 })
         });
-        if overflow || expired || waiting_tail {
+        if overflow || expired || can_replace {
             if let Some(don) = self.next.and_then(|next| self.replacement(next)) {
                 if !self.allow_resync {
                     self.gate.repair_at(don as u64);
@@ -827,6 +855,48 @@ mod tests {
             assert_eq!(a.request_refresh(due), enabled);
             a.tick(now + IDLE + Duration::from_millis(1));
             assert_eq!(a.stall.unwrap().expected_don, Some(65534));
+        }
+    }
+
+    #[test]
+    fn repair_only_after_a_required_fragment_expires_on_its_own_stream() {
+        let now = Instant::now();
+        let at = now + 3 * REORDER;
+        let fragment = |a: &mut VideoAssembler, time, end| {
+            a.push(
+                &Rtp {
+                    ssrc: a.config.answer.video.ssrc,
+                    seq: if end { 65535 } else { 65534 },
+                    timestamp: 0,
+                    payload_type: VideoCodec::Hevc.payload_type(),
+                    extension: &[0, 0, 0, 0, 0, 2, 0, 0],
+                    payload: &[49 << 1, 1, if end { 0x41 } else { 0x81 }, 255, 254, 0x80],
+                },
+                time,
+                MediaStamp::arrival(time),
+            );
+        };
+        for late in [true, false] {
+            let mut a = running(now);
+            fragment(&mut a, now, false);
+            put(&mut a, now, 65535, 0, 1, 1);
+            assert!(a.request_refresh(now + 2 * REORDER));
+            for i in 0..4 {
+                put(&mut a, at, i, 1, i as u8, if i == 0 { 19 } else { 1 });
+            }
+            // RTP sequence wrap. A different SSRC cannot close the window.
+            put(&mut a, at, 130, 3, 2, 1);
+            put(&mut a, at, 126, 2, 0, 1);
+            assert!(a.ready.is_empty() && a.stall.is_none());
+            if late {
+                fragment(&mut a, at, true);
+                assert_eq!(a.ready.len(), 6);
+                assert_eq!((a.stats.skipped, a.gate.repair_floor()), (0, 0));
+            } else {
+                put(&mut a, at, 127, 3, 0, 1);
+                assert_eq!(a.ready.len(), 4);
+                assert_eq!((a.stats.skipped, a.gate.repair_floor()), (2, 65536));
+            }
         }
     }
 

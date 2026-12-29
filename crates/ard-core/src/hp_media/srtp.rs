@@ -23,7 +23,7 @@ pub const FEEDBACK_CAPACITY: usize = MAX_REPORT + 4 + TAG;
 
 const TAG: usize = 10;
 const MASTER_BYTES: usize = 46;
-const REPLAY: u64 = 128;
+pub(super) const REPLAY: u64 = 128;
 const MAX_SOURCES: usize = 64;
 
 // Each entry is a complete, unchanged FEEDBACK command. Only picture

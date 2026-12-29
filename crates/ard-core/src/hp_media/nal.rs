@@ -16,7 +16,8 @@ pub(super) enum Part {
     HevcUnit,
     AvcParameters,
     Aggregate(usize),
-    Fragment(usize),
+    /// Payload offset and the AVC or HEVC FU header (S, E, type).
+    Fragment(usize, u8),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -95,8 +96,8 @@ pub(super) fn parse(p: &[u8], codec: VideoCodec) -> Option<Packet> {
                 1..=23 => (Part::AvcUnit, None),
                 24 => (Part::Aggregate(1), None),
                 25 => (Part::Aggregate(3), Some(word(p, 1)?)),
-                28 if p.len() >= 3 => (Part::Fragment(2), None),
-                29 if p.len() >= 5 => (Part::Fragment(4), Some(word(p, 2)?)),
+                28 if p.len() >= 3 => (Part::Fragment(2, p[1]), None),
+                29 if p.len() >= 5 => (Part::Fragment(4, p[1]), Some(word(p, 2)?)),
                 _ => return None,
             }
         }
@@ -104,7 +105,7 @@ pub(super) fn parse(p: &[u8], codec: VideoCodec) -> Option<Packet> {
         match (*p.first()? >> 1) & 63 {
             0..=47 => (Part::HevcUnit, Some(word(p, 2)?)),
             48 => (Part::Aggregate(4), Some(word(p, 2)?)),
-            49 => (Part::Fragment(5), Some(word(p, 3)?)),
+            49 if p.len() >= 5 => (Part::Fragment(5, p[2]), Some(word(p, 3)?)),
             _ => return None,
         }
     };
@@ -195,8 +196,7 @@ impl Builder {
             }
             Part::AvcParameters => parameters(p, |n| self.unit(n)),
             Part::Aggregate(offset) => aggregate(&p[offset..], self.avc, |n| self.unit(n)),
-            Part::Fragment(offset) => {
-                let fu = p[if self.avc { 1 } else { 2 }];
+            Part::Fragment(offset, fu) => {
                 let kind = fu & if self.avc { 31 } else { 63 };
                 if fu & 0x80 != 0 {
                     let start = if self.avc {
