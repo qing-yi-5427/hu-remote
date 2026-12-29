@@ -7,6 +7,7 @@ import msvcrt
 import os
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -232,7 +233,9 @@ def run(
     separate_sampler=False,
 ):
     """Verify the child PID before WM_CLOSE. Optional QA drivers stay on the private desktop."""
-    with isolated() as (name, desktop, group):
+    # The launcher reads only stdout. Sharing one handle with stderr lets
+    # a partial diagnostic line swallow a real login or window notification.
+    with tempfile.TemporaryFile() as diagnostics, isolated() as (name, desktop, group):
         with log.open("wb") as output:
             rd, wr = os.pipe()
             try:
@@ -240,9 +243,11 @@ def run(
                 start.lpDesktop = name
                 start.dwFlags = 0x100
                 start.hStdInput = msvcrt.get_osfhandle(rd)
-                start.hStdOutput = start.hStdError = msvcrt.get_osfhandle(output.fileno())
+                start.hStdOutput = msvcrt.get_osfhandle(output.fileno())
+                start.hStdError = msvcrt.get_osfhandle(diagnostics.fileno())
                 os.set_inheritable(rd, True)
                 os.set_inheritable(output.fileno(), True)
+                os.set_inheritable(diagnostics.fileno(), True)
                 t0 = time.monotonic()
                 started_ns = time.perf_counter_ns()
                 ph, th, pid, _ = process.CreateProcess(
@@ -261,6 +266,7 @@ def run(
                 raise
             finally:
                 os.close(rd)
+                os.set_inheritable(diagnostics.fileno(), False)
         rows = []
         events = []
         requested = timed_out = forced = False
@@ -306,6 +312,10 @@ def run(
                         break
                     time.sleep(0.04)
                 remain = len(job.QueryInformationJobObject(group, job.JobObjectBasicProcessIdList))
+                # Keep both streams for post-run checks, ordered within each.
+                diagnostics.seek(0)
+                with log.open("ab") as output:
+                    output.write(diagnostics.read())
                 hz = ctypes.c_longlong()
                 if not ctypes.windll.kernel32.QueryPerformanceFrequency(ctypes.byref(hz)):
                     raise OSError("cannot read performance counter frequency")
