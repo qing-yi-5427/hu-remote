@@ -27,7 +27,7 @@ from lan import ROOT, resolve, summarize
 from process_tree import run
 from submissions import native_samples, source_errors
 
-BASELINE = "afe4b018d4af2e4be7384762237f56ed6b0652a63a936007cc94b94a381aa8d8"
+BASELINE = "d485cea35adc5438276504a82deb70013f1639e798808a3278fe355503fb4156"
 
 
 def write(path, value):
@@ -474,7 +474,7 @@ def main():
     digest = hashlib.sha256(exe.read_bytes()).hexdigest()
     package = preview.identity(exe) if args.build == "package" else None
     if args.build == "release" and digest != BASELINE:
-        ap.error("published v0.3.5 hash mismatch")
+        ap.error("published v0.3.6 hash mismatch")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     with (

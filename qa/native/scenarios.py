@@ -27,7 +27,7 @@ def scenarios(description, cases, exercise):
     exe = exe.resolve(strict=True)
     sha = hashlib.sha256(exe.read_bytes()).hexdigest()
     if args.build == "release" and sha != BASELINE:
-        parser.error("published v0.3.5 hash mismatch")
+        parser.error("published v0.3.6 hash mismatch")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     data = {"build": args.build, "sha256": sha, "cases": []}

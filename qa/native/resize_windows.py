@@ -1,7 +1,7 @@
 """Exercise HP window following against a loopback-only resize peer.
 
 Use the same saved window, drag, pending keyboard and pointer events for
-the v0.3.5 Windows binary and a native build. No OS input injection,
+the v0.3.6 Windows binary and a native build. No OS input injection,
 desktop activation, remote addresses or real accounts are accepted.
 """
 

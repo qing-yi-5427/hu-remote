@@ -1,6 +1,6 @@
 """Upgrade one new QA-only package on the isolated, offline x86_64 AVD.
 
-The reference source is a local archive of v0.3.5. Build with --build-only
+The reference source is a local archive of v0.3.6. Build with --build-only
 before using --disposable-emulator. No production package or store is opened.
 """
 
@@ -28,7 +28,7 @@ else:
 HERE = Path(__file__).resolve().parent
 CURRENT = HERE.parent
 BASE = CURRENT / ".qa/baseline/android"
-REFERENCE = "0dfb136"
+REFERENCE = "78186050ba9ba6073c9d7f92a2ed0d505c7b11d0"
 APP = "top.qyvega.hu.nativeqa.upgrade.debug"
 TEST = APP + ".test"
 APK = {APP: "debug/app-debug.apk", TEST: "androidTest/debug/app-debug-androidTest.apk"}
@@ -46,17 +46,18 @@ def verify_reference():
     prefix = "android/app/"
     paths = ("build.gradle", "src/main/java", "src/main/AndroidManifest.xml", "src/main/assets/strings.tsv")
     tree = probe.run(
-        "git", "-C", str(CURRENT.parent), "ls-tree", "-r", REFERENCE, "--", *(prefix + path for path in paths)
+        "git", "-C", str(CURRENT.parent), "ls-tree", "-r", REFERENCE, "--",
+        "Cargo.toml", *(prefix + path for path in paths)
     )
     seen = set()
     for row in tree.splitlines():
         metadata, name = row.split("\t")
-        check(name.startswith(prefix) and ".." not in name, "unexpected reference path")
+        check(name == "Cargo.toml" or (name.startswith(prefix) and ".." not in name), "unexpected reference path")
         data = (BASE.parent / name).read_bytes()
         git_blob = b"blob " + str(len(data)).encode() + b"\0" + data
         check(hashlib.sha1(git_blob).hexdigest() == metadata.split()[-1], "reference source changed")
         seen.add(name)
-    check(len(seen) > 20, "missing archived v0.3.5 application")
+    check("Cargo.toml" in seen and len(seen) > 20, "missing archived v0.3.6 application")
     for item in (BASE / "app/src/main/java").rglob("*"):
         if item.suffix in (".kt", ".java"):
             check(item.relative_to(BASE.parent).as_posix() in seen, "unexpected application source")

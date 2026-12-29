@@ -1,4 +1,4 @@
-"""Alternate v0.3.5 and native Android HP sessions on a dedicated offline AVD.
+"""Alternate v0.3.6 and native Android HP sessions on a dedicated offline AVD.
 
 A and B receive the same generated H.264 access units and AAC-ELD silence.
 A's frozen test APK always requests a 1920x1080 desktop. Issue that same

@@ -1,4 +1,4 @@
-"""Build v0.3.5 with the same post-Present timestamp hook as native QA.
+"""Build v0.3.6 with the same post-Present timestamp hook as native QA.
 
 Use a clean archive to leave the reference and current checkout unmodified.
 """
@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SHA = "0dfb1360cb3dd5ba250bfcfbf1b7697fd36c419d"
+SHA = "78186050ba9ba6073c9d7f92a2ed0d505c7b11d0"
 
 
 def main():
@@ -18,7 +18,7 @@ def main():
     root.mkdir(exist_ok=True)
     dst = root / "reference"
     dst.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="v035-", dir=root) as tmp:
+    with tempfile.TemporaryDirectory(prefix="v036-", dir=root) as tmp:
         tmp = Path(tmp)
         tree = tmp / "source"
         archive = tmp / "source.tar"
@@ -40,7 +40,7 @@ def main():
         if text.count(marker) != 1 or hook + marker not in (ROOT / src / path.name).read_text(
             encoding="utf8"
         ):
-            raise RuntimeError("v0.3.5 and candidate QA hook mismatch")
+            raise RuntimeError("v0.3.6 and candidate QA hook mismatch")
         path.write_text(text.replace(marker, hook + marker), encoding="utf8", newline="\n")
         target = dst / "target"
         subprocess.run(

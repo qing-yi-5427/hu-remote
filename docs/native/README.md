@@ -7,6 +7,11 @@
 * Windows x64 的 hu-remote.exe 为 18,767,360 字节，SHA-256 为 `afe4b018d4af2e4be7384762237f56ed6b0652a63a936007cc94b94a381aa8d8`。
 * Android 的 hu-android-0.3.5.apk 为 17,207,600 字节，SHA-256 为 `e90e083c743924edaa07a341aad7071150ab58ba55df1f7b5f3342113db2279c`。
 
+2026-12-29 起，对照更新到 [v0.3.6](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.3.6)（`78186050ba9ba6073c9d7f92a2ed0d505c7b11d0`）。沿用 0.3.5 的历史数据和固定协议样本。两版间 Android 应用代码和查看器相同。Windows 的两次全屏修复已分别在 `7ce0550`、`2832580` 接入，Studio 也使用相同的窗口保护。版本信息和更新清单随 `fca179a` 对齐。新对照使用 `.work/stable/hu-remote.exe`，计时版由 `qa/native/reference.py` 构建。
+
+* Windows x64 为 18,767,360 字节，SHA-256 为 `d485cea35adc5438276504a82deb70013f1639e798808a3278fe355503fb4156`。
+* Android 为 17,207,600 字节，SHA-256 为 `670271ee9074c1d0c87c594b607863c0d4ccf9cbe9bbf9a0ca1c0847744eae94`。
+
 [覆盖矩阵](coverage.md)和[性能记录](performance.md)分别跟踪用户行为及性能证据。未取得同场景结果的项目保持开放。独立工作树中只做开发构建，不覆盖正式安装，不更新线上版本或合并主分支。回滚时直接使用正式二进制并从基线工作树构建。开发分支上的功能提交可逐个撤回，保留原版验证路径，直至每项验收通过。
 
 ## 依赖和数据路径

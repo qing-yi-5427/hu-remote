@@ -1,6 +1,6 @@
 """Compare the original-screen viewer and launcher on private Windows desktops.
 
-Use the instrumented v0.3.5 build and a browser-free QA build. Every profile,
+Use the instrumented v0.3.6 build and a browser-free QA build. Every profile,
 image and VNC response is synthetic. No real discovery, input or installation.
 """
 

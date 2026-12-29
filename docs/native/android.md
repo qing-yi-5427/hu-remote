@@ -421,7 +421,7 @@ python -B android/tests/variant_compare.py --disposable-emulator emulator-5588 -
 
 ### 复现旧版和隔离升级
 
-仅在还没有旧版对照目录的工作树运行第一段。需要能找到 `0dfb136` 提交的 Git 仓库。使用 Android SDK 35、NDK 28 以上、JDK 17、Rust Android 目标、cargo-ndk、Python 3.11 以上和带 x264 的 FFmpeg。离线参数要求事先准备 Gradle 和 Cargo 缓存。命令从仓库根目录的独立 PowerShell 7.4 会话运行，只构建测试应用，不读取发行签名参数。
+仅在还没有旧版对照目录的工作树运行第一段。需要能找到 `7818605`（v0.3.6）的 Git 仓库。此前按 `0dfb136` 录制的对照数据仍属 v0.3.5。使用 Android SDK 35、NDK 28 以上、JDK 17、Rust Android 目标、cargo-ndk、Python 3.11 以上和带 x264 的 FFmpeg。离线参数要求事先准备 Gradle 和 Cargo 缓存。命令从仓库根目录的独立 PowerShell 7.4 会话运行，只构建测试应用，不读取发行签名参数。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -430,7 +430,7 @@ $env:Path = $env:Path.Replace([string][char]34, '')
 $env:HU_SIGN_FILE = $null
 if ((Test-Path android/.qa/baseline) -or (Test-Path android/.qa/old-android.zip)) { throw 'Keep the existing baseline' }
 New-Item -Type Directory -Path android/.qa -Force | Out-Null
-git archive --format=zip -o android/.qa/old-android.zip 0dfb1360cb3dd5ba250bfcfbf1b7697fd36c419d -- android crates/ard-core crates/ard-resolve crates/macdesk-studio/src/srtp.rs tools/native_build.py vendor/viewer build.ps1 Cargo.toml
+git archive --format=zip -o android/.qa/old-android.zip 78186050ba9ba6073c9d7f92a2ed0d505c7b11d0 -- android crates/ard-core crates/ard-resolve crates/macdesk-studio/src/srtp.rs tools/native_build.py vendor/viewer build.ps1 Cargo.toml
 [IO.Compression.ZipFile]::ExtractToDirectory("$PWD/android/.qa/old-android.zip", "$PWD/android/.qa/baseline")
 Remove-Item -LiteralPath android/.qa/old-android.zip
 Push-Location android/.qa/baseline/android
