@@ -243,9 +243,10 @@ fn skipping_pending_avc_keeps_in_flight_and_catch_up_accounting_separate() {
     assert!(!f.queue.catching_up());
     let s = f.queue.stats;
     assert_eq!(
-        (s.submitted, s.skipped, s.retired, s.decoded, s.commits),
-        (16, 13, 1, 2, 2)
+        (s.submitted, s.retired, s.decoded, s.commits),
+        (16, 1, 2, 2)
     );
+    assert_eq!(s.submitted - s.retired - s.decoded, 13);
 }
 
 #[test]

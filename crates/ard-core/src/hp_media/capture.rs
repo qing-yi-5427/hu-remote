@@ -74,7 +74,6 @@ pub struct CaptureStats {
     pub submitted: u64,
     pub decoded: u64,
     pub retired: u64,
-    pub skipped: u64,
     pub late: u64,
     pub superseded: u64,
     /// Minimum cumulative eligible output count across the negotiated stripes.
@@ -422,9 +421,7 @@ impl<T> CaptureQueue<T> {
         {
             return false;
         }
-        let skipped = self.pending.remove(&don).is_some();
-        self.stats.skipped += u64::from(skipped);
-        skipped
+        self.pending.remove(&don).is_some()
     }
 
     pub fn backlog(&self) -> usize {

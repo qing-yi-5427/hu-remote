@@ -417,6 +417,7 @@ struct Samples {
     last: Option<Instant>,
     accepted: u64,
     burst: u64,
+    skipped_before_decode: u64,
     peak_pending: usize,
     decoder_us: VecDeque<jint>,
     assembly_us: VecDeque<jint>,
@@ -753,6 +754,7 @@ impl Stream {
                     if !self.queue.skip_before_decode(picture.don) {
                         return Err(());
                     }
+                    self.samples.skipped_before_decode += 1;
                 }
             }
             _ => (),
@@ -861,7 +863,7 @@ impl Stream {
             count(lost),
             count(network.rejected.iter().sum()),
             count(
-                stats.skipped
+                samples.skipped_before_decode
                     + stats.retired
                     + stats.late
                     + stats.superseded
