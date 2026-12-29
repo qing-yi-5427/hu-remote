@@ -302,6 +302,10 @@ python -B qa/native/hp_lifecycle.py --build package --exe $nativeExe --output .w
 
 Windows Studio 与 Android 的共享桌面都从唯一主屏开始。首次收到多个显示器且主屏标记不唯一时，保留合并视图。旧式 1101 列表只含编号和尺寸，按原顺序显示，收到非空 DisplayInfo2 后忽略旧式列表。多屏菜单按合并画面的 X、Y 排序。用户选择后如锁屏导致全部编号更换，按逻辑坐标、主副屏属性和同类屏幕中的次序恢复。明确选择全部时保持合并。只剩一个屏幕时不提供切换菜单。
 
+同一会话自动重连时，用户手选的显示器或合并视图只在内存保留。新连接收到经认证的多屏详细列表后，先按原编号再按同类屏幕次序恢复。系统自动选择的主屏不算手动偏好。手动重新登录、新建 Android 隧道、只有旧式列表时不沿用。Android 菜单标明主屏和选中项，旧布局的失效点击不会改选同位置的新显示器。
+
+加密回环中，Windows 断线后 513 ms 重新建连，520 ms 请求重编号的左屏 150，未先切到 131，恢复后菜单和后续切换正确。离线 Android 模拟器的左屏、右屏重编号和全部屏三组，从失活到恢复焦点、允许输入且回读目标色块分别为 619、619、651 ms。全部屏另有一次断线前菜单至选屏回显 4144 ms，同包复测 175 ms，原因未确认。两端计时终点不同，尚无实机多显示器结果。
+
 ```powershell
 python -B -m unittest discover -s qa/native -p test_monitor_fixture.py
 python -B qa/native/windows_ab.py --build release --mode share --monitors auto --seconds 5 --output .work/monitors-release
