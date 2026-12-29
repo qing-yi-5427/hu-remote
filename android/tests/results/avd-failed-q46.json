@@ -1,0 +1,103 @@
+{
+  "emulator": true,
+  "synthetic": true,
+  "passed": false,
+  "stage": "instrumentation",
+  "apkAndSourceSha256": {
+    "app-preview.apk": "22853281eb9bfdcfa348561281c86dd60d701f7ea3a00171764fd47e613b04c2",
+    "hu-android-aac-source.zip": "ec38adeb86c92da1218b4be7912a480cb3bc85416c539d4a27066034ca283fac",
+    "app-debug.apk": "7ba628ef6ff49ccfd5911b87de37d00bf3c7d6fa395b533aac29389292687f02",
+    "app-debug-androidTest.apk": "fec0a9e26baf9bbfa6886e716d58b5a03716d4eb88477b08698ec45db4e40f34",
+    "hu-offline-probe-debug.apk": "edfc1709ba0a526d713f387f05788022ffa597b64909655469c1b743c4ad0a5f",
+    "hu-lan-observer-debug.apk": "5d379a5cb97386fde304eeecfcb06c4eba1a718efc6749bbd1aaeb1cf3488665"
+  },
+  "kotlin": {
+    "tests": 296,
+    "errors": 0,
+    "failures": 0,
+    "skipped": 0
+  },
+  "device": {
+    "api": 35,
+    "abi": "x86_64",
+    "viewport": "2160x1440",
+    "density": 260
+  },
+  "unchanged": true,
+  "buildCommit": "5d10ce110ef95a7aab29189bd422cb6cd3291aa7",
+  "observedAndroidTests": {
+    "passed": 51,
+    "expected": 51,
+    "failures": [],
+    "ignored": 0
+  },
+  "upgrade": {
+    "passed": true,
+    "cold": true,
+    "TotalTimeMs": 200,
+    "priorSha256": "90a045eb21bae241f650876b679bc5f27ad9fb7cf7db499500060e426a05b278",
+    "apkSha256": "22853281eb9bfdcfa348561281c86dd60d701f7ea3a00171764fd47e613b04c2",
+    "retained": true
+  },
+  "rollback": {
+    "passed": true,
+    "cold": true,
+    "TotalTimeMs": 369,
+    "priorSha256": "22853281eb9bfdcfa348561281c86dd60d701f7ea3a00171764fd47e613b04c2",
+    "apkSha256": "90a045eb21bae241f650876b679bc5f27ad9fb7cf7db499500060e426a05b278",
+    "retained": true
+  },
+  "observedResize": {
+    "offers": 3,
+    "requestCount": 2,
+    "heldMs": 732,
+    "dragDown": 1,
+    "dragUp": 1,
+    "clickDown": 1,
+    "clickUp": 1,
+    "f8WhilePending": true,
+    "centerClick": true,
+    "queuedVideoFeedback": 2,
+    "rejectedBeforeAnswer": 0,
+    "rejectedPriorBeforeMedia": 4,
+    "rejectedVideoFeedback": 4,
+    "rejectedAudioFeedback": 0,
+    "rejectedFeedback": 4
+  },
+  "fixtureFailures": [
+    "feedback"
+  ],
+  "independentMedia": {
+    "sampleMs": 5303,
+    "width": 1920,
+    "height": 1080,
+    "stripes": 1,
+    "commitsHz": 59.9,
+    "decodedHz": 59.9,
+    "packetToCommitP50Ms": 30.757,
+    "packetToCommitP95Ms": 48.912,
+    "packetToCommitP99Ms": 51.207,
+    "referenceOnlyDelta": 0,
+    "skippedBeforeDecodeDelta": 0,
+    "audioFramesHz": 99.7,
+    "audioQueueDrops": 0,
+    "initialUnderruns": 0,
+    "underrunsDelta": 0,
+    "audioUnderruns": 0,
+    "audioExpandedMs": 30,
+    "decoderErrors": 0,
+    "audioErrors": 0
+  },
+  "guest": {
+    "complete": false,
+    "passed": false,
+    "recorded": 7,
+    "failures": []
+  },
+  "startup": {
+    "complete": false,
+    "passed": false,
+    "recorded": 7,
+    "failures": []
+  }
+}
