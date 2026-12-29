@@ -637,3 +637,5 @@ Mac 分辨率将继续跟随窗口。	Mac resolution will follow the window agai
 只影响本次连接，自动重连时保留。	Kept during automatic retries for this session only.
 已请求标准画质 · {}	Requested standard quality · {}
 当前会话不支持切换标准画质。	Standard quality is unavailable in this session.
+{} 秒后重新连接	Reconnecting in {} s
+取消重连	Cancel reconnect

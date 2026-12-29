@@ -725,6 +725,80 @@ impl App {
         }
     }
 
+    fn original_ended(&mut self, ctx: &egui::Context, reason: String, end: connection::End) {
+        self.task = None;
+        if let (Some(mut viewer), Some(plan)) = (self.viewer.take(), &mut self.plan) {
+            self.resume_view = Some(viewer.view_position());
+            plan.profile.clipboard = viewer.clipboard_enabled();
+            plan.profile.quality = viewer.profile.quality;
+            if let Some(ext) = &mut plan.advanced {
+                ext.resume_monitor = viewer.control.monitor_choice();
+            }
+            let _ = viewer.stop();
+        }
+        if self
+            .stable_since
+            .take()
+            .is_some_and(|start| start.elapsed() >= Duration::from_secs(10))
+        {
+            self.retries = 0;
+        }
+        self.confirm_type = None;
+        if matches!(&self.verify, Some((Verification::TypePassword(_), _))) {
+            self.verify = None;
+        }
+        let reconnect = self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.profile.reconnect);
+        if let Some(wait) = retry_delay(reconnect, end.retryable(), end.established(), self.retries)
+        {
+            self.retries += 1;
+            self.retry_at = Some(Instant::now() + wait);
+            self.inform(tf(
+                "连接中断（{}/{}）· {}",
+                &[&self.retries, &MAX_RETRIES, &reason],
+            ));
+            ctx.request_repaint_after(wait);
+        } else {
+            self.stop(ctx);
+            self.fail(reason);
+        }
+    }
+
+    /// Keep the original viewport throughout an automatic retry. The old
+    /// viewer, its inputs and the remote pixels are already gone.
+    fn reconnecting(&mut self, ctx: &egui::Context) {
+        let title = if let Some(at) = self.retry_at {
+            let remaining = at.saturating_duration_since(Instant::now());
+            let seconds = remaining.as_secs_f32().ceil() as u64;
+            ctx.request_repaint_after(
+                remaining.saturating_sub(Duration::from_secs(seconds.saturating_sub(1))),
+            );
+            tf("{} 秒后重新连接", &[&seconds])
+        } else {
+            t("正在重新连接…").to_owned()
+        };
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space((ui.available_height() - 126.).max(0.) / 2.);
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Image::new(&self.brand_icon).fit_to_exact_size(vec2(30., 30.)));
+                theme::heading(ui, &title, 18.);
+                if let Some(reason) = &self.status {
+                    let message = egui::RichText::new(&reason.text).color(theme::palette(ui).muted);
+                    ui.add(egui::Label::new(message).truncate())
+                        .on_hover_text(&reason.text);
+                }
+                ui.add_space(10.);
+                if theme::button(ui, t("取消重连"), false).clicked() {
+                    self.stop(ctx);
+                    self.inform(t("连接已取消。"));
+                    ctx.request_repaint();
+                }
+            });
+        });
+    }
+
     fn start_task(&mut self, ctx: &egui::Context) {
         let Some(plan) = &self.plan else { return };
         self.label = plan.main.label();
@@ -732,8 +806,8 @@ impl App {
         match connection::start(plan, ctx) {
             Ok(task) => self.task = Some(task),
             Err(error) => {
+                self.stop(ctx);
                 self.fail(tf("无法启动连接。{}", &[&error]));
-                self.plan = None;
             }
         }
     }
@@ -790,6 +864,12 @@ impl App {
     }
 
     fn mark_original_window(&mut self, ctx: &egui::Context) {
+        if self.launcher_restore.is_some() {
+            if self.status.as_ref().is_some_and(|n| !n.error) {
+                self.status = None;
+            }
+            return;
+        }
         let normal = self
             .fullscreen_restore
             .clone()
@@ -844,8 +924,10 @@ impl App {
                 self.placement.exit_fullscreen(ctx, self.hwnd, restore, min);
             }
         }
-        if let Some(viewer) = &mut self.viewer {
+        if self.launcher_restore.is_some() {
             window::set_resize_border(self.hwnd, !enable);
+        }
+        if let Some(viewer) = &mut self.viewer {
             viewer.fullscreen_changed(ctx, enable);
         }
     }
@@ -1120,48 +1202,7 @@ impl App {
                         viewer.receive_clipboard(ctx, reply);
                     }
                 }
-                Update::Ended { reason, end } => {
-                    self.task = None;
-                    if let (Some(viewer), Some(plan)) = (&self.viewer, &mut self.plan) {
-                        self.resume_view = Some(viewer.view_position());
-                        plan.profile.clipboard = viewer.clipboard_enabled();
-                        plan.profile.quality = viewer.profile.quality;
-                        if let Some(ext) = &mut plan.advanced {
-                            ext.resume_monitor = viewer.control.monitor_choice();
-                        }
-                    }
-                    if self
-                        .stable_since
-                        .take()
-                        .is_some_and(|start| start.elapsed() >= Duration::from_secs(10))
-                    {
-                        self.retries = 0;
-                    }
-                    self.viewer = None;
-                    self.confirm_type = None;
-                    if matches!(&self.verify, Some((Verification::TypePassword(_), _))) {
-                        self.verify = None;
-                    }
-                    self.reset_mode(ctx);
-                    let reconnect = self
-                        .plan
-                        .as_ref()
-                        .is_some_and(|plan| plan.profile.reconnect);
-                    if let Some(wait) =
-                        retry_delay(reconnect, end.retryable(), end.established(), self.retries)
-                    {
-                        self.retries += 1;
-                        self.retry_at = Some(Instant::now() + wait);
-                        self.inform(tf(
-                            "连接中断（{}/{}）· {}",
-                            &[&self.retries, &MAX_RETRIES, &reason],
-                        ));
-                        ctx.request_repaint_after(wait);
-                    } else {
-                        self.plan = None;
-                        self.fail(reason);
-                    }
-                }
+                Update::Ended { reason, end } => self.original_ended(ctx, reason, end),
             }
         }
         if self.viewer.as_ref().is_some_and(Viewer::has_frame) {
@@ -1338,7 +1379,7 @@ impl eframe::App for App {
             self.apply_startup(ctx);
         }
         // Ctrl +/- and Ctrl+0 in the viewer belong to Mac, not egui's local UI zoom.
-        ctx.options_mut(|options| options.zoom_with_keyboard = self.viewer.is_none());
+        ctx.options_mut(|options| options.zoom_with_keyboard = self.launcher_restore.is_none());
         if self.viewer.is_none() && window::fullscreen_pressed(ctx) {
             self.set_fullscreen(ctx, !self.mode.fullscreen);
         }
@@ -1354,6 +1395,8 @@ impl eframe::App for App {
                 self.viewer_action(ctx, action);
             }
             self.unlock_dialog(ctx);
+        } else if self.launcher_restore.is_some() {
+            self.reconnecting(ctx);
         } else if let Some(licenses) = &mut self.licenses {
             let state = licenses.show(ctx);
             if state.back_clicked {
@@ -2737,6 +2780,46 @@ mod launcher_tests {
                 .iter()
                 .all(|cmd| matches!(cmd, ViewportCommand::Minimized(true)))
         );
+    }
+
+    #[test]
+    fn automatic_retry_keeps_the_viewer_window_and_hides_the_connection_form() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let mut host = profile("id", "Private device", "private.local");
+        host.reconnect = true;
+        app.launch = None;
+        app.plan = Some(super::Plan::new(&host, "fixture").unwrap());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.mark_original_window(ctx);
+            app.set_mini(ctx, true);
+            app.mode.pin = true;
+            app.set_fullscreen(ctx, true);
+            app.original_ended(ctx, "offline".into(), super::connection::End::Interrupted);
+        });
+        assert!(app.retry_at.is_some() && app.mode.fullscreen && app.mode.pin);
+        assert!(app.mini_restore.is_some() && app.launcher_restore.is_some());
+        app.retry_at = Some(super::Instant::now() + super::Duration::from_secs(5));
+        let screen = first_screen(&mut app, &ctx);
+        assert!(
+            screen
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some(super::t("取消重连")))
+        );
+        assert!(
+            !screen
+                .nodes
+                .iter()
+                .any(|(_, n)| matches!(n.role(), Role::TextInput | Role::PasswordInput))
+        );
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.retry_at = None;
+            app.mark_original_window(ctx);
+            assert!(app.status.is_none());
+            app.original_ended(ctx, "bye".into(), super::connection::End::RemoteEnded);
+        });
+        assert!(!app.mode.fullscreen && !app.mode.mini && !app.mode.pin);
+        assert!(app.launcher_restore.is_none() && app.plan.is_none() && app.retry_at.is_none());
     }
 
     #[test]
