@@ -16,8 +16,10 @@ class UpgradeAndroidTest {
         host = "127.0.0.1", port = 15921, remember = true, mode = "share", codec = "auto")
     private val tunnel = direct.copy(id = "synthetic-tunnel", label = "Remote ✓",
         host = "saved.invalid", mode = "highperf", codec = "hevc", resolution = "3840x2160@2",
-        fallback = "backup.invalid", fallbackPort = 15901, reduced = true,
+        fallback = "backup.invalid", fallbackPort = 15901,
         sshFallback = true, sshHost = "tunnel.invalid", sshPort = 15922, sshUser = "offline")
+        // Both builds must read the original on-disk flag, even when its Kotlin model changes.
+        .let { Profile.fromJson(it.toJson().put("reduced", true)) }
     private val temporary = direct.copy(id = "synthetic-tmp", mode = "virtual", remember = false)
     private val consent = direct.copy(id = "synthetic-observe", auth = "observe", readOnly = true)
     private val all = listOf(direct, tunnel, temporary, consent)
@@ -43,6 +45,7 @@ class UpgradeAndroidTest {
     }
 
     private fun verify() {
+        check(tunnel.reduced)
         check(vault.profiles().toSet() == all.toSet())
         check(prefs.locale == "ja" && prefs.dark)
         check(!prefs.flag("discover", true) && !prefs.flag("sync", true) && !prefs.flag("reconnect", true))
