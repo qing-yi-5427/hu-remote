@@ -10,6 +10,8 @@ import android.graphics.Rect
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.PixelCopy
+import android.view.View
+import android.view.WindowInsets
 import android.widget.EditText
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
@@ -97,6 +99,14 @@ abstract class ViewerCases {
         } finally { v.delete(p.id) }
     }
 
+    private fun View.clickNamed(label: String): Boolean {
+        val matches=ArrayList<View>()
+        findViewsWithText(matches,label,View.FIND_VIEWS_WITH_TEXT or View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+        var view=matches.firstOrNull { it.isShown } ?: return false
+        while (!view.isClickable) view=view.parent as? View ?: return false
+        return view.performClick()
+    }
+
     @Test fun homeAndEditor() {
         assumeTrue(args.getString("huUi")=="true")
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -119,6 +129,21 @@ abstract class ViewerCases {
                 found
             }
             focus("IP 地址或主机名")
+            scenario.onActivity { a ->
+                (a.currentFocus as EditText).setText("draft.local")
+                a.window.insetsController?.hide(WindowInsets.Type.ime())
+            }
+            waitUntil(3000) {
+                var opened=false
+                scenario.onActivity { a -> opened=a.root.clickNamed(a.t("连接指南")) }
+                opened
+            }
+            scenario.onActivity { a ->
+                val dialog=a.dialogs.single { it.isShowing }
+                assertTrue(checkNotNull(dialog.window).decorView.clickNamed(a.t("返回")))
+            }
+            focus("IP 地址或主机名")
+            scenario.onActivity { assertEquals("draft.local",(it.currentFocus as EditText).text.toString()) }
             scenario.onActivity { it.edit(host.copy(service="Nearby Mac",user="")) }
             focus("Mac 用户名")
             scenario.onActivity { it.select(host.copy(port=0)) }
@@ -146,14 +171,7 @@ abstract class ViewerCases {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { a ->
                 val previous=a.discoveryEnabled
-                fun click(label:String) {
-                    val matches=ArrayList<android.view.View>()
-                    a.root.findViewsWithText(matches,a.t(label),android.view.View.FIND_VIEWS_WITH_TEXT or
-                        android.view.View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
-                    var v=matches.first { it.isShown }
-                    while(!v.isClickable) v=v.parent as android.view.View
-                    assertTrue(v.performClick())
-                }
+                fun click(label:String) = assertTrue(a.root.clickNamed(a.t(label)))
                 try {
                     a.prefs.set("discover",false)
                     a.home("home")

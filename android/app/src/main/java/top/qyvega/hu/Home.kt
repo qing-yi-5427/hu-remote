@@ -58,8 +58,8 @@ internal class Home(a: MainActivity) : Design(a) {
                     else pages.getValue(active).second
                 add(text(t(name),when { full -> 27; compact || size.small -> 21; else -> 23 },ink,true),
                     0,WRAP,1f,if (editing) 12 else 4)
+                if (!rail && active=="home") add(icon("help",t("连接指南")) { help() },d(44),d(44),gap=6)
                 if (!editing && active=="home") {
-                    if (!rail) add(icon("help",t("连接指南")) { help() },d(44),d(44),gap=6)
                     add(icon("add",t("添加 Mac"),blue,android.graphics.Color.WHITE) { a.edit() },d(44),d(44),gap=10)
                 }
             }
@@ -242,6 +242,7 @@ internal class Home(a: MainActivity) : Design(a) {
                 option("settings",t("设置")) { navigate("settings") }
             } else {
                 option("edit",t("编辑 Mac")) { a.edit(profile) }
+                option("help",t("连接指南")) { help(profile) }
                 option("chart",t("诊断与反馈")) { a.support.feedback() }
             }
         }
@@ -277,14 +278,18 @@ internal class Home(a: MainActivity) : Design(a) {
         }
     }
 
-    private fun help() {
+    private fun help(failed: Profile? = null) {
         panel(t("连接指南"),536) {
             listOf("在 Mac 上打开「系统设置 → 通用 → 共享 → 屏幕共享」，允许你的账户访问。",
                 "在同一网络下选择 Mac，也可以填写地址和屏幕共享端口。首次登录请核对设备。",
                 "Apple 芯片 Mac 可使用高性能虚拟屏和声音。原屏会显示 Mac 当前的桌面。",
                 "用单指移动指针，双指滚动或轻点右击，三指轻点打开键盘。在「键盘与指针」查看或更改修饰键映射。"
             ).forEachIndexed { i, line -> body.add(text("${i+1}.  " + t(line)).apply { pad(5,8) }) }
-            done(t("添加 Mac")) { close(); a.edit() }
+            when {
+                a.editor != null -> done(t("返回")) { close() }
+                failed != null -> done(t("编辑 Mac")) { close(); a.edit(failed) }
+                else -> done(t("添加 Mac")) { close(); a.edit() }
+            }
         }
     }
 }
