@@ -8,19 +8,107 @@ use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand, pos2, vec2};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow,
 };
 use windows_sys::Win32::UI::{
-    HiDpi::GetDpiForWindow,
+    HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
     Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
     WindowsAndMessaging::{
-        GetClientRect, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT,
-        HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsZoomed, SW_RESTORE, SW_SHOWMAXIMIZED,
-        SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_NCDESTROY, WM_NCHITTEST,
+        GWL_STYLE, GetClientRect, GetWindowLongW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
+        HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsZoomed,
+        STYLESTRUCT, SW_RESTORE, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPOS, WM_NCDESTROY, WM_NCHITTEST,
+        WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_BORDER, WS_CHILD, WS_MAXIMIZE, WS_MINIMIZE,
+        WS_OVERLAPPEDWINDOW, WS_POPUP,
     },
 };
 
 const SETTLE: Duration = Duration::from_millis(225);
+
+// A screen-sized, unframed WGL surface can get special presentation treatment
+// even without a request for exclusive fullscreen. Keep the windowed border
+// bit through winit's style change, before the first fullscreen swap. Winit's
+// undecorated WM_NCCALCSIZE still gives the client the entire monitor.
+fn fullscreen_style(old: u32, new: u32) -> u32 {
+    if old & WS_BORDER != 0 && new & (WS_OVERLAPPEDWINDOW | WS_CHILD | WS_POPUP) == 0 {
+        new | WS_BORDER
+    } else {
+        new
+    }
+}
+
+pub fn guard_fullscreen(hwnd: isize) {
+    if hwnd != 0 {
+        // SAFETY: installed from the root HWND's UI thread, with no borrowed data.
+        unsafe { SetWindowSubclass(hwnd as HWND, Some(fullscreen_proc), 2, 0) };
+    }
+}
+
+// After monitor re-enumeration Windows may propose rcMonitor plus a standard
+// non-client border. The frameless viewer draws into that border itself. Only
+// strip this exact expansion. Never redirect a move to a different monitor.
+fn fit_fullscreen_border(hwnd: HWND, pos: &mut WINDOWPOS) {
+    if pos.flags & (SWP_NOMOVE | SWP_NOSIZE) != 0 {
+        return;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: read-only queries of our own root HWND and local buffers.
+    unsafe {
+        let mask = WS_OVERLAPPEDWINDOW | WS_CHILD | WS_POPUP | WS_MAXIMIZE | WS_MINIMIZE;
+        if GetWindowLongW(hwnd, GWL_STYLE) as u32 & mask != WS_BORDER {
+            return;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+            return;
+        }
+        let m = info.rcMonitor;
+        let mut frame = m;
+        if AdjustWindowRectExForDpi(&mut frame, WS_BORDER, 0, 0, GetDpiForWindow(hwnd)) != 0
+            && [pos.x, pos.y, pos.cx, pos.cy] == rect_xywh(frame)
+        {
+            [pos.x, pos.y, pos.cx, pos.cy] = rect_xywh(m);
+        }
+    }
+}
+
+fn rect_xywh(rect: RECT) -> [i32; 4] {
+    [
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    ]
+}
+
+unsafe extern "system" fn fullscreen_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: both messages supply a writable structure until the handler
+    // returns. Let winit select its target monitor first.
+    unsafe {
+        if msg == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(fullscreen_proc), id);
+        }
+        let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+        if msg == WM_STYLECHANGING && wparam as i32 == GWL_STYLE && lparam != 0 {
+            let style = &mut *(lparam as *mut STYLESTRUCT);
+            style.styleNew = fullscreen_style(style.styleOld, style.styleNew);
+        } else if msg == WM_WINDOWPOSCHANGING && lparam != 0 {
+            fit_fullscreen_border(hwnd, &mut *(lparam as *mut WINDOWPOS));
+        }
+        result
+    }
+}
 
 // This attribute is write-only and scoped to our root HWND. We own its
 // default (FALSE). Leave the user's system-wide animation settings alone.
@@ -590,7 +678,11 @@ impl Placement {
             return;
         }
         if let Some(saved) = &snapshot.saved {
-            if SavedPlacement::capture(hwnd).as_ref() == Some(saved) {
+            // capture() rebases a maximized window's normal placement to its
+            // monitor. Verify Windows' raw restore monitor before skipping.
+            if SavedPlacement::capture(hwnd).as_ref() == Some(saved)
+                && (!snapshot.maximized || SavedPlacement::normal_on_current_monitor(hwnd))
+            {
                 self.changed(ctx);
                 return;
             }

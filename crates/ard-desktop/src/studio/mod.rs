@@ -154,6 +154,7 @@ impl Studio {
             let ctx = ctx.clone();
             appearance::watch(path, move |a| theme::set_appearance(&ctx, a)).ok()
         });
+        window::guard_fullscreen(hwnd);
         theme::set_taskbar_icon(hwnd);
         window::set_resize_border(hwnd, true);
         let mut placement = window::Placement::default();

@@ -189,6 +189,7 @@ impl App {
             })
             .unwrap_or_default();
         if hwnd != 0 {
+            window::guard_fullscreen(hwnd);
             theme::set_taskbar_icon(hwnd);
         }
         let locked = path

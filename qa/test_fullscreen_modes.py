@@ -1,6 +1,7 @@
 import copy
 import ctypes as c
 import inspect
+import json
 import unittest
 from unittest.mock import mock_open, patch
 
@@ -32,6 +33,22 @@ def trace(dpi=144, primary=False, maximized=False):
     return [before, during, copy.deepcopy(before), copy.deepcopy(before)]
 
 
+def secondary_trace():
+    """Two complete trips on a 60 Hz secondary, with a separate 4K primary."""
+    rows = trace(primary=True)
+    for index, sample in enumerate(rows):
+        hd = sample["displays"]["HD"]
+        hd["bounds"] = hd["work"] = [-1920, 0, 0, 1080]
+        normal = [-1800, 90, -180, 950]
+        sample["normalWorkspace"] = normal
+        sample["window"].update(display="HD", dpi=96, bounds=hd["bounds"] if index == 1 else normal,
+                                client=[1920, 1080] if index == 1 else [1620, 860])
+    rows.extend(copy.deepcopy(rows[1:]))
+    for index, sample in enumerate(rows):
+        sample.update(platform="win32", elapsedMs=index * 10, readMs=1)
+    return rows
+
+
 class FullscreenModes(unittest.TestCase):
     def test_mixed_displays(self):
         for dpi in (96, 120, 144, 192):
@@ -46,6 +63,114 @@ class FullscreenModes(unittest.TestCase):
                 samples = trace()
                 samples[index]["displays"]["4K"].update(update)
                 self.assertIn("Windows display mode", verdict(samples)[0])
+
+    def test_issue_6_secondary_fullscreen_primary_desktop_downscales_but_signal_keeps_4k(self):
+        rows = secondary_trace()
+        self.assertEqual(verdict(rows, cycles=2), [])
+        # Model the three Advanced Display screenshots. Raw CCD fractions,
+        # source fields and positions are simulated, not supplied by the reporter.
+        for sample in rows[4:]:
+            primary = sample["displays"]["4K"]
+            primary["signals"][0].update(hz=[99900, 1000], pathHz=[999, 10])
+        for sample in rows[5:]:
+            primary = sample["displays"]["4K"]
+            primary.update(pixels=[1920, 1080], bounds=[0, 0, 1920, 1080], work=[0, 0, 1920, 1080])
+            primary["signals"][0].update(sourcePixels=[1920, 1080], scaling=3)
+        failures = verdict(rows, cycles=2, max_gap_ms=50)
+        self.assertEqual(failures, display_verdict(rows, max_gap_ms=50))
+        self.assertTrue(all("4K (primary)" in failure for failure in failures))
+        report = "\n".join(failures)
+        self.assertIn("active signal vSync 100.00 Hz (100/1) -> 99.90 Hz (999/10)", report)
+        self.assertIn("CCD path refresh 100.00 Hz (100/1) -> 99.90 Hz (999/10)", report)
+        self.assertIn("sample 5 at 40 ms", failures[0])
+        self.assertIn("GDI desktop pixels 3840x2160 -> 1920x1080", report)
+        self.assertIn("CCD source pixels 3840x2160 -> 1920x1080", report)
+        self.assertIn("active signal pixels unchanged at 3840x2160", report)
+        self.assertNotIn("active signal pixels 3840x2160 ->", report)
+        self.assertEqual(report.count("CCD source pixels"), 1)
+        self.assertIn("sample 6 at 50 ms", report)
+        self.assertNotIn("60.00 Hz", report)
+
+    def test_desktop_source_and_target_pixel_changes_are_independent_even_if_transient(self):
+        for key, layer in (("desktop", "GDI desktop pixels"), ("sourcePixels", "CCD source pixels"),
+                           ("pixels", "active signal pixels")):
+            with self.subTest(layer=layer):
+                rows = secondary_trace()
+                primary = rows[1]["displays"]["4K"]
+                if key == "desktop":
+                    primary["pixels"] = [1920, 1080]
+                else:
+                    primary["signals"][0][key] = [1920, 1080]
+                failures = verdict(rows, cycles=2)
+                self.assertEqual(len(failures), 1)
+                self.assertIn(f"{layer} 3840x2160 -> 1920x1080", failures[0])
+                self.assertIn("sample 2", failures[0])
+
+    def test_path_refresh_is_not_target_vsync_and_reduced_fractions_compare_equal(self):
+        rows = secondary_trace()
+        path = rows[1]["displays"]["4K"]["signals"][0]
+        path.update(hz=[10000, 100], pathHz=[100000, 1000])
+        self.assertEqual(verdict(rows, cycles=2), [])
+        path["pathHz"] = [100000, 1001]
+        failures = verdict(rows, cycles=2)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("CCD path refresh 100.00 Hz (100/1) -> 99.90 Hz (100000/1001)", failures[0])
+        self.assertIn("active signal vSync unchanged at 100.00 Hz", failures[0])
+
+    def test_cloned_target_enumeration_order_and_duplicate_ids(self):
+        rows = secondary_trace()
+        for sample in rows:
+            targets = sample["displays"]["4K"]["signals"]
+            targets.append(dict(targets[0], targetId=2))
+        targets.reverse()
+        self.assertEqual(display_verdict(rows), [])
+        targets[0]["targetId"] = targets[1]["targetId"]
+        self.assertIn("inconclusive", display_verdict(rows)[0])
+
+    def test_unavailable_target_does_not_hide_desktop_change_or_invent_a_signal_change(self):
+        rows = secondary_trace()
+        primary = rows[4]["displays"]["4K"]
+        primary["signals"][0]["available"] = False
+        primary["pixels"] = [1920, 1080]
+        failures = verdict(rows, cycles=2)
+        self.assertEqual(len(failures), 2)
+        self.assertIn("inconclusive: active target unavailable on 4K", failures[0])
+        self.assertIn("GDI desktop pixels 3840x2160 -> 1920x1080", failures[1])
+        self.assertTrue(all("sample 5" in f for f in failures))
+
+    def test_sub_hundredth_hz_change_in_monitor_without_window_is_visible(self):
+        rows = secondary_trace()
+        for row in rows:
+            row["displays"]["4K"]["signals"][0]["hz"] = [159975, 1000]
+        rows[-1]["displays"]["4K"]["signals"][0]["hz"] = [159976, 1000]
+        failures = verdict(rows, cycles=2)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("159.975 Hz (6399/40) -> 159.976 Hz (19997/125)", failures[0])
+
+    def test_offline_replay_of_windows_jsonl_never_opens_a_device_or_writes_a_file(self):
+        rows = secondary_trace()
+        args = ["probe", "--replay", "trial.jsonl", "--interval-ms", "10", "--cycles", "2"]
+        with patch("fullscreen_modes.sys.platform", "linux"), patch("fullscreen_modes.sys.argv", args), \
+                patch("fullscreen_modes.windows_reader") as reader, patch("builtins.print") as output:
+            log = mock_open(read_data="".join(json.dumps(s) + "\n" for s in rows))
+            with patch("builtins.open", log):
+                main()
+            log.assert_called_once_with("trial.jsonl", encoding="utf-8-sig")
+            log().write.assert_not_called()
+            self.assertIn("PASS", output.call_args.args[0])
+            rows[4]["displays"]["4K"]["signals"][0]["sourcePixels"] = [1920, 1080]
+            with patch("builtins.open", mock_open(read_data="".join(json.dumps(s) + "\n" for s in rows))), \
+                    self.assertRaisesRegex(SystemExit, "CCD source pixels"):
+                main()
+            reader.assert_not_called()
+
+    def test_offline_replay_rejects_corrupt_or_non_windows_samples(self):
+        for row in ("{", "", '{"platform":"darwin"}'):
+            with patch("fullscreen_modes.sys.argv", ["probe", "--replay", "bad.jsonl"]), \
+                    patch("builtins.open", mock_open(read_data=row + "\n")), patch("sys.stderr"), \
+                    self.assertRaises(SystemExit) as exit_status:
+                main()
+            self.assertEqual(exit_status.exception.code, 2)
 
     def test_maximized_visible_bounds_alone_cannot_certify_the_restore_target(self):
         samples = trace(maximized=True)

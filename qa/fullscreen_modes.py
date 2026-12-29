@@ -317,46 +317,116 @@ def _signal_key(signal):
     for field in ("pixels", "sourcePixels", "hz", "pathHz"):
         if not _positive_pair(signal[field]):
             raise ValueError("invalid signal dimensions or rate")
-    if (signal["available"] is not True or not signal["adapter"] or not signal["sourceAdapter"]
+    if signal["available"] is False:
+        raise ValueError("active target unavailable")
+    if (signal["available"] is not True
+            or any(not isinstance(signal[k], str) or not signal[k] for k in ("adapter", "sourceAdapter"))
             or type(signal["boost"]) is not bool
             or any(type(signal[k]) is not int or signal[k] < 0
                    for k in ("sourceId", "targetId", "rotation", "scan", "scaling"))):
-        raise ValueError("unavailable output")
+        raise ValueError("invalid signal metadata")
     return {**signal, "hz": Fraction(*signal["hz"]), "pathHz": Fraction(*signal["pathHz"])}
+
+
+def _desktop_state(display):
+    desktop = {k: display[k] for k in ("pixels", "hz", "bounds", "primary", "dpi")}
+    if (not _positive_pair(desktop["pixels"]) or not _rect(desktop["bounds"])
+            or type(desktop["primary"]) is not bool
+            or type(desktop["dpi"]) is not int or desktop["dpi"] <= 0
+            or type(desktop["hz"]) is not int or desktop["hz"] <= 1):
+        raise ValueError("unknown desktop mode")
+    return desktop
+
+
+def _target_states(display):
+    targets = {}
+    for raw in display["signals"]:
+        signal = _signal_key(raw)
+        key = signal["adapter"], signal["targetId"]
+        if key in targets:
+            raise ValueError("duplicate target")
+        targets[key] = signal
+    if not targets:
+        raise ValueError("missing signal")
+    return targets
+
+
+def _value(value):
+    if isinstance(value, Fraction):
+        hz = f"{float(value):.3f}".removesuffix("0")
+        return f"{hz} Hz ({value.numerator}/{value.denominator})"
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        return f"{value[0]}x{value[1]}"
+    return str(value)
+
+
+def _target_changes(targets, paths):
+    # Compare each layer with its own baseline. Rotation, scaling and a
+    # virtual refresh rate can all make adjacent layers differ legitimately.
+    for adapter, target in sorted(targets.keys() ^ paths.keys()):
+        event = "removed" if (adapter, target) in targets else "added"
+        yield f"active signal target {adapter}/{target} {event}"
+    for key, old in targets.items():
+        if key not in paths or paths[key] == old:
+            continue
+        new = paths[key]
+        for field, label in (
+            ("sourcePixels", "CCD source pixels"), ("pixels", "active signal pixels"),
+            ("hz", "active signal vSync"), ("pathHz", "CCD path refresh"),
+            ("sourceAdapter", "CCD source adapter"), ("sourceId", "CCD source ID"),
+            ("rotation", "active signal path rotation"), ("scaling", "CCD path scaling"),
+            ("scan", "active signal scan"), ("boost", "CCD path refresh boost"),
+        ):
+            if old[field] != new[field]:
+                change = f"{label} {_value(old[field])} -> {_value(new[field])}"
+                if field == "sourcePixels" and old["pixels"] == new["pixels"]:
+                    change += f" (active signal pixels unchanged at {_value(new['pixels'])})"
+                if field == "pathHz" and old["hz"] == new["hz"]:
+                    change += f" (active signal vSync unchanged at {_value(new['hz'])})"
+                yield f"target {key[0]}/{key[1]} {change}"
 
 
 def display_verdict(samples, *, max_gap_ms=None):
     """Compare outputs independently of window movement and taskbar work-area changes."""
     failures = _quality(samples, max_gap_ms)
-    baseline = None
-    for sample in samples:
+    desktops, targets, topology = {}, {}, None
+    incomplete, first_seen = {}, {}
+    for number, sample in enumerate(samples, 1):
         displays = _displays(sample)
         if not displays:
             continue
-        modes, signals = {}, {}
+        if topology is None:
+            topology = set(displays)
+        where = f"sample {number}"
+        if "elapsedMs" in sample:
+            where += f" at {sample['elapsedMs']} ms"
+        if displays.keys() != topology:
+            first_seen.setdefault("Windows display mode: topology changed", where)
         for name, d in displays.items():
+            # Keep valid GDI changes even when the CCD target is unavailable
+            # during a mode switch. Never count an incomplete sample as a pass.
             try:
-                modes[name] = [d[k] for k in ("bounds", "primary", "pixels", "hz", "dpi")]
-                if (not _positive_pair(d["pixels"]) or not _rect(d["bounds"]) or type(d["primary"]) is not bool
-                        or type(d["dpi"]) is not int or d["dpi"] <= 0
-                        or type(d["hz"]) is not int or d["hz"] <= 1):
-                    raise ValueError("unknown desktop mode")
-                signals[name] = [_signal_key(s) for s in d["signals"]]
-                if not signals[name]:
-                    raise ValueError("missing signal")
-            except (KeyError, TypeError, ValueError, ZeroDivisionError):
-                failures.append(f"inconclusive: missing desktop mode or active signal on {name}")
-        if baseline is None:
-            baseline = modes, signals
-        elif modes.keys() != baseline[0].keys():
-            failures.append("Windows display mode: topology changed")
-        else:
-            for name in modes:
-                if modes[name] != baseline[0][name]:
-                    failures.append(f"Windows display mode: desktop or DPI changed on {name}")
-                if signals.get(name) != baseline[1].get(name):
-                    failures.append(f"Windows display mode: active signal or output path changed on {name}")
-    return list(dict.fromkeys(failures))
+                desktop = _desktop_state(d)
+                initial = desktops.setdefault(name, desktop)
+                role = "primary" if initial["primary"] else "secondary"
+                prefix = f"Windows display mode: {name} ({role}) "
+                if desktop != initial:
+                    for key, old in initial.items():
+                        if desktop[key] != old:
+                            change = f"GDI desktop {key} {_value(old)} -> {_value(desktop[key])}"
+                            first_seen.setdefault(prefix + change, where)
+                paths = _target_states(d)
+            except (KeyError, TypeError, ValueError) as error:
+                reason = str(error) if isinstance(error, ValueError) else "missing desktop mode or active signal"
+                incomplete.setdefault(f"inconclusive: {reason} on {name}", where)
+                continue
+            original = targets.setdefault(name, paths)
+            if paths != original:
+                for change in _target_changes(original, paths):
+                    first_seen.setdefault(prefix + change, where)
+    for change, where in (incomplete | first_seen).items():
+        failures.append(f"{change} (first seen in {where})")
+    return failures
 
 
 def _window_recorded(sample):
@@ -456,16 +526,18 @@ def capture(read, seconds, interval_ms):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=int, default=20)
-    parser.add_argument("--out", required=True, help="new JSONL file")
+    logs = parser.add_mutually_exclusive_group(required=True)
+    logs.add_argument("--out", help="capture to a new JSONL file")
+    logs.add_argument("--replay", help="check an existing Windows JSONL file offline, with the original --interval-ms")
     parser.add_argument("--interval-ms", type=int, default=50, help="target sampling period")
     parser.add_argument("--cycles", type=int, default=1, help="minimum complete F11 cycles on Windows")
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--hwnd", type=lambda value: int(value, 0), help="pin a Windows HWND, decimal or hex")
     target.add_argument("--displays-only", action="store_true", help="skip the Windows window check")
     args = parser.parse_args()
-    if sys.platform not in ("win32", "darwin") or args.seconds < 5:
+    if args.replay is None and (sys.platform not in ("win32", "darwin") or args.seconds < 5):
         parser.error("run on Windows or macOS for at least five seconds")
-    windows = sys.platform == "win32"
+    windows = args.replay is not None or sys.platform == "win32"
     if args.cycles < 1 or not 5 <= args.interval_ms <= 1000:
         parser.error("use a positive cycle count and a sampling period of 5 to 1000 ms")
     if args.hwnd is not None and args.hwnd <= 0:
@@ -474,15 +546,28 @@ def main():
         parser.error("--hwnd and --displays-only are for Windows")
     if args.cycles != 1 and (not windows or args.displays_only):
         parser.error("--cycles requires a Windows window")
-    if windows and not args.displays_only and args.hwnd is None:
-        print("Focus the windowed Hu Remote within 5 s. Toggle F11 twice per cycle.", flush=True)
-        time.sleep(5)
-    read = windows_reader(0 if args.displays_only else args.hwnd) if windows else mac_reader()
     samples = []
-    with open(args.out, "x", encoding="utf-8") as out:
-        for sample in capture(read, args.seconds, args.interval_ms):
-            print(json.dumps(sample), file=out, flush=True)
-            samples.append(sample)
+    if args.replay is not None:
+        if args.hwnd is not None:
+            parser.error("--replay uses the HWND recorded in the file")
+        with open(args.replay, encoding="utf-8-sig") as log:
+            for number, line in enumerate(log, 1):
+                try:
+                    sample = json.loads(line)
+                except json.JSONDecodeError:
+                    parser.error(f"invalid JSON at line {number}")
+                if not isinstance(sample, dict) or sample.get("platform") != "win32":
+                    parser.error(f"expected a Windows sample at line {number}")
+                samples.append(sample)
+    else:
+        if windows and not args.displays_only and args.hwnd is None:
+            print("Focus the windowed Hu Remote within 5 s. Toggle F11 twice per cycle.", flush=True)
+            time.sleep(5)
+        read = windows_reader(0 if args.displays_only else args.hwnd) if windows else mac_reader()
+        with open(args.out, "x", encoding="utf-8") as out:
+            for sample in capture(read, args.seconds, args.interval_ms):
+                print(json.dumps(sample), file=out, flush=True)
+                samples.append(sample)
     gap = max(50, args.interval_ms * 3)
     if windows:
         failures = (display_verdict(samples, max_gap_ms=gap) if args.displays_only else
@@ -491,7 +576,8 @@ def main():
             sys.exit("\n".join(failures))
         scope = "outputs only" if args.displays_only else "outputs and window restore"
         count = len(samples[0]["displays"])
-        print(f"PASS: sampled Windows {scope} ({count} desktop sources). Mac not assessed.")
+        action = "replayed" if args.replay is not None else "sampled"
+        print(f"PASS: {action} Windows {scope} ({count} desktop sources). Mac not assessed.")
         if count < 2:
             print("Only one desktop source captured. Extended dual-screen operation not verified.")
     else:
