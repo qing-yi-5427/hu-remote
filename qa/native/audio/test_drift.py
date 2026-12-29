@@ -79,5 +79,8 @@ class Drift(unittest.TestCase):
         run["samples"][3]["video"]["gen"] = 2
         with self.assertRaises(ValueError):
             analyze(run)
+        del run["samples"][3]["video"]
+        with self.assertRaises(ValueError):
+            analyze(run)
         with self.assertRaises(ValueError):
             analyze(dict(run_samples(0), retries=1))

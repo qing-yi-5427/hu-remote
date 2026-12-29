@@ -41,8 +41,9 @@ def analyze(window, seconds=180, *, terminal=None):
     short = len(samples) < 3 or times[-1] - times[0] < 60
     if (short and terminal is None) or any(b <= a for a, b in itertools.pairwise(times)):
         raise ValueError("need increasing times spanning at least one minute")
-    if len({s["video"]["gen"] for s in samples}) != 1:
-        raise ValueError("multiple generations")
+    generations = {(s.get("video") or {}).get("gen") for s in samples}
+    if None in generations or len(generations) != 1:
+        raise ValueError("missing or mixed video generations invalidate drift fit")
     errors = (
         "underflows",
         "decode_errors",
