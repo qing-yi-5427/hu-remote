@@ -302,7 +302,7 @@ internal class Viewer(
             7 -> web.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
             8 -> {
                 displays = JSONArray(text ?: "[]")
-                s.event("displays", JSONObject().put("items", displays))
+                s.event("displays", JSONObject().put("items", displays).put("selectedId", number))
             }
             9, 12 -> exchange?.incoming(kind == 9, number, text.orEmpty(), bytes)
             10 -> exchange?.progress(number, bytes)
@@ -386,7 +386,7 @@ internal class Viewer(
             return false
         }
         nextMode = "virtual"
-        a.notice(a.t("高性能连接已中断。已切换到标准模式。"))
+        a.notice(a.t("已切换到标准模式，无法播放 Mac 声音。"))
         return true
     }
 
@@ -425,7 +425,7 @@ internal class Viewer(
             "display" -> {
                 // Keep the id that the user saw. If a display was unplugged
                 // while the menu was open, never target its index replacement.
-                if (data.optInt("epoch", epoch) != epoch) return
+                if (data.optInt("epoch", epoch) != epoch) return a.notice(a.t("显示器已变化，请重新选择。"))
                 val index = data.optInt("index", -2)
                 val id = when {
                     index == -1 -> -1L
@@ -433,7 +433,7 @@ internal class Viewer(
                     data.has("id") -> data.optLong("id", -2L).takeIf { it >= 0L } ?: return
                     else -> displays.optJSONObject(index)?.optLong("id") ?: return
                 }
-                SessionNative.selectDisplay(handle, epoch, id)
+                if (!SessionNative.selectDisplay(handle, epoch, id)) a.notice(a.t("显示器已变化，请重新选择。"))
             }
             "observe" -> {
                 if (!SessionNative.observe(handle, epoch, s.observing)) {

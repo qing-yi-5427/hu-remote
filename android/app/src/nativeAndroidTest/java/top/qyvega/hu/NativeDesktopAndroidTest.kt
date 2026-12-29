@@ -191,7 +191,10 @@ class NativeDesktopAndroidTest {
             }
             menu()
             onActivity { a ->
-                assertNotNull(a.option("2   ·   384 × 600"))
+                val main=checkNotNull(a.option("2   ·   384 × 600"))
+                assertTrue(main.isSelected)
+                assertSame(main,a.option(a.t("主显示器")))
+                assertFalse(checkNotNull(a.option(a.t("全部显示器"))).isSelected)
                 assertNotNull(a.option("3   ·   264 × 600"))
                 assertTrue(checkNotNull(a.option("1   ·   312 × 600")).performClick())
             }
@@ -210,6 +213,7 @@ class NativeDesktopAndroidTest {
             }
             menu()
             onActivity { a ->
+                assertTrue(checkNotNull(a.option("1   ·   312 × 600")).isSelected)
                 // Keep this menu open while the old left display disappears.
                 checkNotNull(a.session).command("display", JSONObject().put("index", 2))
             }
@@ -221,7 +225,7 @@ class NativeDesktopAndroidTest {
             }
             menu()
             onActivity { a ->
-                assertNotNull(a.option("1   ·   560 × 600"))
+                assertTrue(checkNotNull(a.option("1   ·   560 × 600")).isSelected)
                 assertNotNull(a.option("2   ·   400 × 600"))
                 assertTrue(checkNotNull(a.option(a.t("全部显示器"))).performClick())
             }

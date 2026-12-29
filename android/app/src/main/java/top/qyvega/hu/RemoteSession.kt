@@ -42,6 +42,7 @@ internal class RemoteSession(
     private val audio=SessionAudio { command("audio",JSONObject().put("muted",it)) }
     internal val playbackMuted get() = audio.playbackMuted
     private var displays=JSONArray()
+    private var selectedDisplay: Long?=null
     private var authFailed=false
     private var hostError=false
     private var stats: SessionStats?=null
@@ -218,6 +219,7 @@ internal class RemoteSession(
         ssh=null
         a.io.execute { previousRelay?.close(); previousTunnel?.close() }
         displays=JSONArray()
+        selectedDisplay=null
         route=profile.forTunnel()
         label.text=t(if (fallback) "正在通过 SSH 连接" else "正在重连")
         // Rebuilding a failed tunnel bypasses the viewer's reconnect timer.
@@ -258,6 +260,8 @@ internal class RemoteSession(
                     val source=viewer
                     if (value=="reconnecting") {
                         suspendInput()
+                        displays=JSONArray()
+                        selectedDisplay=null
                         label.text=t("正在重连")
                         handler.removeCallbacks(timeout)
                         handler.postDelayed(timeout,65000)
@@ -275,7 +279,10 @@ internal class RemoteSession(
             "consent" -> if (value=="waiting") label.text=t("等待 Mac 允许")
             "trackpad" -> web?.nativeMagnifyAvailable=data.optBoolean("magnify")
             "keyboard" -> if (ready && !observing) web?.setKeyboard(data.optBoolean("show"),true)
-            "displays" -> displays=data.optJSONArray("items") ?: JSONArray()
+            "displays" -> {
+                displays=data.optJSONArray("items") ?: JSONArray()
+                selectedDisplay=if (data.has("selectedId")) data.getLong("selectedId") else null
+            }
             "stats" -> if (ready) {
                 stats=a.support.saveStats(data)
                 syncWifi()
@@ -552,10 +559,17 @@ internal class RemoteSession(
             command("display",request)
         }
         panel(t("切换显示器")) {
-            option("mac",t("全部显示器")) { select(-1) }
+            fun screen(index: Int, label: String, selected: Boolean, detail: String = "") {
+                body.add(item(if (selected) "check" else "mac",label,detail) {
+                    close()
+                    select(index)
+                }.apply { isSelected=selected })
+            }
+            screen(-1,t("全部显示器"),selectedDisplay == -1L)
             for (i in 0 until offered.length()) {
                 val v=offered.getJSONObject(i)
-                option("mac","${i+1}   ·   ${v.optInt("w")} × ${v.optInt("h")}") { select(i) }
+                screen(i,"${i+1}   ·   ${v.optInt("w")} × ${v.optInt("h")}",
+                    selectedDisplay == v.optLong("id",-2L), if (v.optBoolean("main")) t("主显示器") else "")
             }
         }
     }
