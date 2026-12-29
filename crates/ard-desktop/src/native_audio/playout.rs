@@ -45,6 +45,8 @@ pub(super) struct Playout {
     ring: PcmRing,
     #[cfg(feature = "qa")]
     cleared: u64,
+    #[cfg(feature = "qa")]
+    pub(super) trial: Option<super::trim::Trial>,
     marks: VecDeque<Marker>,
     device: VecDeque<Marker>,
     sync: AvSync,
@@ -57,6 +59,8 @@ impl Default for Playout {
             ring: PcmRing::default(),
             #[cfg(feature = "qa")]
             cleared: 0,
+            #[cfg(feature = "qa")]
+            trial: None,
             marks: VecDeque::with_capacity(32),
             device: VecDeque::with_capacity(32),
             sync: AvSync::default(),
@@ -75,6 +79,11 @@ impl Playout {
         #[cfg(feature = "qa")]
         {
             self.cleared += self.ring.queued() as u64;
+            if self.ring.stats.written != 0
+                && let Some(trial) = &mut self.trial
+            {
+                trial.stop();
+            }
         }
         self.ring.reset();
         self.marks.clear();
@@ -126,7 +135,12 @@ impl Playout {
         self.ring.is_playing().then(|| self.ring.queued())
     }
 
-    pub fn short(&self, requested: usize) -> bool {
+    pub fn short(&mut self, requested: usize) -> bool {
+        #[cfg(feature = "qa")]
+        let requested = self
+            .trial
+            .as_mut()
+            .map_or(requested, |t| t.required(requested));
         self.ring.is_playing() && self.ring.queued() < requested
     }
 
@@ -134,7 +148,14 @@ impl Playout {
     /// Return false to submit AUDCLNT_BUFFERFLAGS_SILENT.
     pub fn read(&mut self, output: &mut [Stereo], volume: f32, position: u64) -> bool {
         let first = self.first();
-        if !self.ring.read(output) {
+        #[cfg(feature = "qa")]
+        let ready = match self.trial.as_mut() {
+            Some(t) => t.read(&mut self.ring, output),
+            None => self.ring.read(output),
+        };
+        #[cfg(not(feature = "qa"))]
+        let ready = self.ring.read(output);
+        if !ready {
             return false;
         }
         if let Some(stamp) = self.marks.front().and_then(|mark| mark.at(first)) {
@@ -176,6 +197,11 @@ impl Playout {
         stats.underflows = self.ring.stats.underruns;
         stats.dropped_samples = self.ring.stats.dropped;
         stats.played_samples = self.ring.stats.played;
+        #[cfg(feature = "qa")]
+        if let Some(t) = &self.trial {
+            stats.trim = Some(t.counts);
+            stats.played_samples -= t.counts.extra;
+        }
         stats.queued_samples = self.ring.queued();
         stats.reserve_samples = self.ring.target();
         let recent = self

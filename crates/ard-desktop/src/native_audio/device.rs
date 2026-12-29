@@ -366,6 +366,16 @@ impl Device {
             } else {
                 (head, logical)
             };
+            #[cfg(feature = "qa")]
+            if pcm.trial.is_some() {
+                let queued = pcm.playing_queue();
+                if let Some(t) = &mut pcm.trial {
+                    if gain != 0.0 {
+                        t.stop();
+                    }
+                    t.observe(now, stats, queued);
+                }
+            }
             pcm.played(head, observed);
             let mut available = logical.saturating_sub(padding);
             self.cursor.location(head, padding);

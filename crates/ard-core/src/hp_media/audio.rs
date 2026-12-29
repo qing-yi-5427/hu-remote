@@ -2,6 +2,9 @@
 // Ported from vendor/viewer/ard/hp/{rtp-audio,audio,pcm-ring}.js.
 // See vendor/viewer/LICENSE.
 
+#[cfg(any(test, feature = "qa"))]
+pub(super) mod trim;
+
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -283,23 +286,35 @@ impl PcmRing {
         }
     }
 
-    pub fn read(&mut self, output: &mut [[f32; 2]]) -> bool {
-        let n = output.len();
+    fn ready(&mut self, n: usize) -> bool {
         self.playing |= self.len >= self.target;
         if self.playing && self.len < n {
             self.playing = false;
             self.target = (self.target + AUDIO_SAMPLES * 2).min(self.max_target);
             self.stats.underruns += 1;
         }
-        if !self.playing {
-            output.fill([0.0; 2]);
-            return false;
-        }
+        self.playing
+    }
+
+    fn peek(&self, output: &mut [[f32; 2]]) {
+        let n = output.len();
         let first = n.min(self.samples.len() - self.start);
         output[..first].copy_from_slice(&self.samples[self.start..self.start + first]);
         output[first..].copy_from_slice(&self.samples[..n - first]);
+    }
+
+    fn consume(&mut self, n: usize) {
         self.advance(n);
         self.stats.played += n as u64;
+    }
+
+    pub fn read(&mut self, output: &mut [[f32; 2]]) -> bool {
+        if !self.ready(output.len()) {
+            output.fill([0.0; 2]);
+            return false;
+        }
+        self.peek(output);
+        self.consume(output.len());
         true
     }
 }

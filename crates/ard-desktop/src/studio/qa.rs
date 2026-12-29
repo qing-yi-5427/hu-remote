@@ -240,6 +240,9 @@ impl Probe {
                         "device":a.device_starts,"skew_us":a.av_skew_us,"errors":a.errors,
                         "decode_errors":a.decode_errors,"concealed":a.concealed,"unavailable":a.unavailable,
                         "queue":a.queued_samples,"reserve":a.reserve_samples,"dropped":a.dropped_samples});
+                    if let Some(trim) = a.trim {
+                        sample["audio"]["trim"] = json!(trim);
+                    }
                     if let Some(estimate) = a.estimated_video_skew_us {
                         sample["audio"]["estimated_video_skew_us"] = json!(estimate);
                         sample["audio"]["estimate_generation"] = json!(a.generation);

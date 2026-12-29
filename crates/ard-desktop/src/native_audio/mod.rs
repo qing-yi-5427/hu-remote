@@ -4,12 +4,16 @@
 mod decoder;
 mod deferral;
 mod device;
+#[cfg(feature = "qa")]
+mod low_water;
 mod playout;
 mod preparation;
 #[cfg(feature = "qa")]
 mod terminal;
 #[cfg(feature = "qa")]
 mod trace;
+#[cfg(feature = "qa")]
+mod trim;
 
 use std::{
     collections::VecDeque,
@@ -68,6 +72,8 @@ pub struct AudioDiagnostics {
     pub device_elapsed_us: u64,
     #[cfg(feature = "qa")]
     drift: Option<device::DriftStats>,
+    #[cfg(feature = "qa")]
+    pub(crate) trim: Option<trim::Counts>,
     pub wait: deferral::WaitStats,
     #[cfg(feature = "qa")]
     pub startup: preparation::Startup,
@@ -403,6 +409,10 @@ impl Playback {
         } else {
             self.stats.decode_errors += 1;
         }
+        #[cfg(feature = "qa")]
+        if let Some(trial) = &mut self.pcm.trial {
+            trial.meter.arrival(frame.first_at, good && frame.lost == 0);
+        }
         if self.device.is_none() {
             #[cfg(feature = "qa")]
             if self.experiment {
@@ -449,6 +459,14 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
             && std::env::var("HU_QA_AUDIO_WATER").as_deref() == Ok("1")
             && std::env::var("HU_QA_AUDIO_DRIFT").as_deref() == Ok("1"),
     };
+    #[cfg(feature = "qa")]
+    if trace.is_some()
+        && shared.muted.load(Ordering::Acquire)
+        && !playback.experiment
+        && std::env::var("HU_QA_AUDIO_TRIM").as_deref() == Ok("1")
+    {
+        playback.pcm.trial = Some(trim::Trial::new());
+    }
     #[cfg(feature = "qa")]
     let mut prepared = {
         let now = Instant::now();
@@ -503,6 +521,13 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
             {
                 playback.fail(error.into());
             }
+        }
+        #[cfg(feature = "qa")]
+        if let Some(trial) = &mut playback.pcm.trial
+            && (!shared.muted.load(Ordering::Acquire)
+                || !trace.as_ref().is_some_and(trace::Trace::recording))
+        {
+            trial.stop();
         }
         if let Some((stamp, at)) = shown {
             playback.pcm.shown(stamp, at);

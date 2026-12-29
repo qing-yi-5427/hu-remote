@@ -99,6 +99,7 @@ impl Worker {
             rendered: stats.rendered_samples,
             silent: stats.silent_samples,
             pcm: pcm.balance(),
+            trim: pcm.trial.as_ref().map(|t| t.counts),
         }
     }
 }
@@ -141,6 +142,8 @@ pub(super) struct Snapshot {
     rendered: u64,
     silent: u64,
     pcm: Pcm,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trim: Option<super::trim::Counts>,
 }
 
 #[cfg(test)]

@@ -26,6 +26,8 @@ mod video;
 mod worker;
 
 pub use crate::hp_control::{StreamConfig, VideoCodec};
+#[cfg(any(test, feature = "qa"))]
+pub use audio::trim::ClockTrim;
 pub use audio::{
     AUDIO_CHANNELS, AUDIO_RATE, AUDIO_SAMPLES, AUDIO_SPECIFIC_CONFIG, AudioArrival, AudioFrame,
     AudioStats, MAX_CONCEALED_FRAMES, PcmRing, PlaybackStats,

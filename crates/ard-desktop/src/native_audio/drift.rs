@@ -11,9 +11,7 @@ use windows::{
     core::GUID,
 };
 
-#[path = "low_water.rs"]
-mod low_water;
-use low_water::Meter;
+use super::super::low_water::Meter;
 
 const PRIVATE_SESSION: GUID = GUID::from_u128(0xc072ac8e_97c1_491b_ba9f_e30a651f8aa9);
 const PERIOD: u32 = AUDIO_SAMPLES as u32;

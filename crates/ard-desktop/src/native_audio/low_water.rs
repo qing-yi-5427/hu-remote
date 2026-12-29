@@ -15,6 +15,7 @@ const GAP: Duration = Duration::from_millis(100);
 
 pub(super) struct Guard {
     floor: u32,
+    activation_margin: u32,
     learned: u32,
     base_low: u32,
     base_sum: u32,
@@ -29,6 +30,7 @@ pub(super) struct Guard {
 impl Guard {
     pub(super) fn new(ordinary_capacity: u32) -> Self {
         Self {
+            activation_margin: MAX_PREFETCH,
             floor: ordinary_capacity + PERIOD + SPARE + MAX_DEBIT,
             learned: 0,
             base_low: u32::MAX,
@@ -95,7 +97,7 @@ impl Guard {
             return;
         }
 
-        let floor = (self.floor + MAX_PREFETCH).max(self.base_low + PERIOD);
+        let floor = (self.floor + self.activation_margin).max(self.base_low + PERIOD);
         let headroom = self.recent_low.saturating_sub(floor).min(
             self.recent_mean
                 .saturating_sub(self.base_sum / LEARN + PERIOD),
@@ -135,6 +137,12 @@ impl Meter {
             last_arrival: None,
             last_clock: None,
         }
+    }
+
+    pub(super) fn with_margin(size: u32, activation_margin: u32) -> Self {
+        let mut meter = Self::new(size);
+        meter.guard.activation_margin = activation_margin;
+        meter
     }
 
     fn reject(&mut self) {

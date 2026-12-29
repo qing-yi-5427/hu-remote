@@ -35,6 +35,24 @@ def owner(source, *extra):
     return {**data, "generation": gen}
 
 
+def clock_trim(data, played):
+    """The device frame count and the PCM source count are independently measured."""
+    if "trim" not in data:
+        return None
+    t = data["trim"]
+    c = counts(t, ("extra", "integral", "active_frames", "phase", "peak_millihz", "rate_millihz"))
+    if (type(t.get("stopped")) is not bool
+            or not c["rate_millihz"] <= c["peak_millihz"] <= 1750
+            or c["phase"] >= 48_000_000
+            or c["integral"] != c["extra"] * 48_000_000 + c["phase"]
+            or c["active_frames"] > played
+            or not 250 * c["active_frames"] <= c["integral"] <= c["peak_millihz"] * c["active_frames"]):
+        raise ValueError("invalid application sample rate or accumulated phase")
+    if c["active_frames"] and integer(t.get("minimum")) < 1584 + 57:
+        raise ValueError("insufficient reserve during clock correction")
+    return t
+
+
 def inspect(summary, prefix):
     """Absence is a legacy log. A null or malformed new snapshot is not."""
     if "terminal" not in summary:
@@ -58,7 +76,9 @@ def inspect(summary, prefix):
             or pcm["written"] != pcm["played"] + pcm["queued"] + pcm["dropped"] + pcm["cleared"]
             or pcm["queued"] > FRAME * MAX_FRAMES):
         raise ValueError("terminal PCM counts do not balance")
-    if (t["rendered"] != summary["rendered"] or pcm["played"] != summary["played"]
+    trim = clock_trim(t, summary["played"])
+    inputs = summary["played"] + (trim["extra"] if trim else 0)
+    if (t["rendered"] != summary["rendered"] or pcm["played"] != inputs
             or pcm["underflows"] != summary["underflows"]):
         raise ValueError("terminal submission counts disagree with the journal")
     if (worker["revision"] > admission["revision"]
@@ -87,13 +107,16 @@ def inspect(summary, prefix):
             or t["device_starts"] != 1 or summary["starts"] != 1
             or summary["triggers"] or summary["waits"] != summary["rescued"]):
         reasons.append("unverified_device_continuity")
-    if t["silent"] != t["rendered"] or t["rendered"] < pcm["played"]:
+    if trim and trim["stopped"]:
+        reasons.append("trim_stopped")
+    if t["silent"] != t["rendered"] or t["rendered"] < summary["played"]:
         reasons.append("not_a_verified_muted_release")
     return {
         "version": 1,
         "admission": admission,
         "worker": worker,
         "pcm": pcm,
+        **({"trim": trim} if trim else {}),
         "active": t["active"],
         **totals,
         "pending_at_close": pending,
@@ -118,7 +141,12 @@ def compare_snapshot(tail, row):
     decoded = tail["decoded"] - integer(a["decoded"])
     released = tail["rendered"] - integer(a["silent"])
     queued = tail["pcm"]["queued"] - integer(a["queue"])
-    if not 0 <= accepted <= decoded or released < 0 or decoded * FRAME != released + queued:
+    trim = clock_trim(a, integer(a["silent"]))
+    if (trim is None) != ("trim" not in tail):
+        raise ValueError("application clock changed")
+    extra = tail["trim"]["extra"] - trim["extra"] if trim else 0
+    if (not 0 <= accepted <= decoded or released < 0 or extra < 0
+            or decoded * FRAME != released + extra + queued):
         raise ValueError("snapshot and terminal observations conflict")
     return {
         "window_pending_input": decoded - accepted,
@@ -126,5 +154,6 @@ def compare_snapshot(tail, row):
         "after_window_decoded": decoded,
         "after_window_released_pairs": released,
         "queue_change_pairs": queued,
+        **({"after_window_trim_pairs": extra} if trim else {}),
         "same_pcm_ledger": decoded == released == queued == 0,
     }

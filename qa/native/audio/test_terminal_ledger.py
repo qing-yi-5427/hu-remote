@@ -35,6 +35,21 @@ def report(n=10, queue=960):
 
 
 class ClosingLedger(unittest.TestCase):
+    def test_source_and_device_must_agree_with_the_independent_clock_integral(self):
+        data = report(320)
+        t = data["terminal"]
+        t["pcm"]["played"] += 1
+        t["pcm"]["queued"] -= 1
+        t["trim"] = {"extra": 1, "phase": 500, "integral": 48_000_500,
+                     "active_frames": 96001, "peak_millihz": 500, "rate_millihz": 0,
+                     "minimum": 1700, "stopped": False}
+        self.assertTrue(inspect(data, PREFIX)["closed_muted_ledger"])
+        for key, value in [("extra", 0), ("phase", 499), ("minimum", 1640), ("integral", 0)]:
+            bad = copy.deepcopy(data)
+            bad["terminal"]["trim"][key] = value
+            with self.assertRaises(ValueError):
+                inspect(bad, PREFIX)
+
     def test_old_log_and_incomplete_worker_are_not_interchangeable(self):
         data = report()
         self.assertTrue(inspect(data, PREFIX)["closed_muted_ledger"])

@@ -69,6 +69,13 @@ def analyze(window, seconds=180, *, terminal=None):
         # On a muted run all material is consumed by silent buffer releases.
         # A nonconstant residual implies active sound, startup, or dry slots.
         residual = a["silent"] + a["queue"] - a["decoded"] * 480
+        if "trim" in a:
+            from terminal_ledger import clock_trim
+
+            trim = clock_trim(a, a["silent"])
+            if trim["stopped"]:
+                raise ValueError("application clock stopped")
+            residual += trim["extra"]
         if offset is None:
             offset = residual
         if residual != offset or residual < 0:
