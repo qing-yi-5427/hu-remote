@@ -248,6 +248,8 @@ SSH 主机指纹已更改，连接已阻止	SSH 主機指紋已變更，已阻�
 声音	音訊	Audio	音声	오디오	Ton	Audio	Audio
 切换显示器	切換顯示器	Switch display	ディスプレイを切り替える	디스플레이 전환	Bildschirm wechseln	Changer d’écran	Cambiar de pantalla
 恢复声音	恢復音訊	Unmute	消音を解除	음소거 해제	Ton einschalten	Réactiver le son	Activar sonido
+刷新画面	重新整理畫面	Refresh screen	画面を更新	화면 새로고침	Bild aktualisieren	Actualiser l’écran	Actualizar pantalla
+仅高性能模式可播放 Mac 声音。	僅高效能模式可播放 Mac 音訊。	Mac audio is available only in high-performance mode.	Mac の音声は高性能モードでのみ再生できます。	Mac 사운드는 고성능 모드에서만 재생됩니다.	Mac-Audio ist nur im Hochleistungsmodus verfügbar.	Le son du Mac est disponible uniquement en mode haute performance.	El audio del Mac solo está disponible en el modo de alto rendimiento.
 静音	靜音	Mute	消音	음소거	Stummschalten	Couper le son	Silenciar
 画中画	子母畫面	Picture-in-picture	ピクチャインピクチャ	화면 속 화면	Bild im Bild	Image dans l’image	Imagen en imagen
 会话诊断	連線診斷	Session diagnostics	セッション診断	세션 진단	Sitzungsdiagnose	Diagnostic de session	Diagnóstico de sesión

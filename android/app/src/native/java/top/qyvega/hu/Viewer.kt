@@ -495,6 +495,15 @@ internal class Viewer(
         }
     }
 
+    fun pictureRefresh(): PictureRefresh? {
+        val attempt = epoch
+        if (!current || !s.ready || (surface == null && playback == null)) return null
+        return PictureRefresh(playback != null) {
+            current && s.ready && epoch == attempt && !videoHidden && !resizing &&
+                SessionNative.refresh(handle, attempt)
+        }
+    }
+
     fun qualityControl(): QualityControl? {
         val attempt = epoch
         if (!current || !s.ready || surface == null) return null

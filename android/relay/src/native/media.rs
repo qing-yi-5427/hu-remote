@@ -1109,6 +1109,7 @@ impl Presenter<'_, '_> {
                     continue;
                 }
                 s.failed = true;
+                self.control.video_interrupted(generation);
                 s.queue.hold();
                 *self.sink.packets.lock().unwrap() = Packets::default();
                 let _ = self.output.call(generation, 10, [0; 3], &[]);

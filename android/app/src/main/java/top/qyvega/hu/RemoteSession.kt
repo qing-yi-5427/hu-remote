@@ -25,6 +25,8 @@ internal class SessionDisplay {
     var crop: Crop? = null
 }
 
+internal class PictureRefresh(val hasAudio: Boolean, val request: () -> Boolean)
+
 /** A manual retry may keep local choices, never a viewer, login, key or transfer. */
 internal class RetryChoices(val observing: Boolean, val muted: Boolean,
                            val quality: StandardQuality, val captures: CaptureChoices,
@@ -52,6 +54,7 @@ internal class RemoteSession(
     var exchange=Exchange(a,this)
         private set
     val qualityControl get()=viewer?.qualityControl()
+    private var nextRefreshMs=0L
     var standardQuality=retry?.quality ?: profile.standardQuality
         private set
     val displayState = retry?.display ?: SessionDisplay()
@@ -495,7 +498,12 @@ internal class RemoteSession(
                 tool("file","文件传输") { exchange.files() }
             }
         }
-        tool(if (audio.muted) "mute" else "audio",if (audio.muted) "恢复声音" else "静音") { mute() }
+        val picture=viewer?.pictureRefresh()
+        if (picture!=null && !picture.hasAudio) {
+            tool("refresh","刷新画面") { refreshPicture(picture) }
+        } else {
+            tool(if (audio.muted) "mute" else "audio",if (audio.muted) "恢复声音" else "静音") { mute() }
+        }
         tool("more","更多") { menu() }
         tool("power","断开连接",color("FF958D")) { end() }
     }
@@ -658,11 +666,21 @@ internal class RemoteSession(
                     }
                 }
             }
-            option(if (audio.muted) "mute" else "audio",t(if(audio.muted) "恢复声音" else "静音")) { mute() }
+            val picture=viewer?.pictureRefresh()
+            if (picture!=null) option("refresh",t("刷新画面")) { refreshPicture(picture) }
+            option(if (audio.muted) "mute" else "audio",t(if(audio.muted) "恢复声音" else "静音"),
+                if (picture?.hasAudio==false) t("仅高性能模式可播放 Mac 声音。") else "") { mute() }
             option("pip",t("画中画")) { afterFocus { pip() } }
             option("chart",t("会话诊断")) { diagnostics() }
             option("power",t("断开连接"),danger=true) { end() }
         }
+    }
+
+    private fun refreshPicture(picture: PictureRefresh) {
+        val now=SystemClock.elapsedRealtime()
+        if (now<nextRefreshMs) return
+        if (picture.request()) nextRefreshMs=now+500
+        else if (ready && !ended) a.notice(t("画面正在切换，请稍后重试。"))
     }
 
     fun audioInterrupted(source: Viewer) {

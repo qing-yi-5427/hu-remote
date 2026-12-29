@@ -171,11 +171,7 @@ impl Studio {
                         ui.close();
                     }
                     if ui.button(t("刷新画面")).clicked() {
-                        let _ = if v.player.is_some() {
-                            v.control.request_intra()
-                        } else {
-                            v.control.refresh()
-                        };
+                        let _ = v.control.refresh();
                         ui.close();
                     }
                     v.quality_menu(ui);

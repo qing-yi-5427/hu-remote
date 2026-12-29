@@ -523,7 +523,17 @@ impl SessionControl {
         Ok(())
     }
 
+    /// Refresh the active transport, including a negotiated return to RFB.
     pub fn refresh(&self) -> Result<(), Error> {
+        if self
+            .shared
+            .advanced
+            .route
+            .as_ref()
+            .is_some_and(|route| route.hp())
+        {
+            return self.request_intra();
+        }
         self.shared.queue(Input::Refresh)
     }
 

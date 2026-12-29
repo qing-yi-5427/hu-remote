@@ -281,6 +281,18 @@ class NativeDesktopAndroidTest {
         assertTrue(near(surface.rgb(.75f,.25f),40,184,134))
         assertTrue(near(surface.rgb(.25f,.75f),64,130,234))
         assertTrue(near(surface.rgb(.75f,.75f),249,192,63))
+
+        // The fixture coalesces full updates within 250 ms. Only a new
+        // non-incremental request restores the original red square.
+        SystemClock.sleep(300)
+        onActivity { a ->
+            val session = checkNotNull(a.session)
+            assertTrue(session.observe(true))
+            session.menu()
+            assertTrue(checkNotNull(a.option(a.t("刷新画面"))).performClick())
+            assertTrue(session.observing)
+        }
+        await("read-only screen refresh") { near(surface.rgb(.255f,.257f),239,76,89) }
     }
 
     @Test fun compositedWindowSwitchKeepsDirtyRegionsAndScaling() = useDesktop(direct = false) { surface ->

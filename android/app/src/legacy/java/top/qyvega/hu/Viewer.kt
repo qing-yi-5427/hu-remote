@@ -214,6 +214,8 @@ internal class Viewer(
 
     fun rememberView() = Unit
     fun windowControl(): ((Boolean) -> Boolean)? = null
+    fun pictureRefresh(): PictureRefresh? = null
+
     fun qualityControl(): QualityControl? = null
 
     fun command(name: String, data: JSONObject) {
