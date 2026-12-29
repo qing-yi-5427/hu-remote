@@ -41,13 +41,14 @@ class MainActivity : Activity() {
     private var launchId: String? = null
     private var pendingNotice: SessionNotice? = null
     private var picker: ((List<Uri>) -> Unit)? = null
+    private var picked: List<Uri>? = null
     internal val canAutoPip get() = prefs.flag("pip") && !lockedByDefault && !locked &&
         picker==null && dialogs.none { it.isShowing } && !isFinishing
     private val lockCover by lazy {
         FrameLayout(this).apply {
             setBackgroundColor(color("111622"))
             isClickable = true
-            isFocusable = true
+            isFocusableInTouchMode = true
             elevation = dp(100).toFloat()
         }
     }
@@ -86,17 +87,19 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         cancelRead()
         if (session == null) launchId = intent.getStringExtra("profile")
-        if (foreground && !locked) resumeHome()
+        if (foreground && !locked) resumeForegroundActions()
     }
 
     internal fun sessionEnded(notice: SessionNotice) {
         if (session != null || isFinishing || isDestroyed) return
         pendingNotice = notice
-        resumeHome()
+        resumeForegroundActions()
     }
 
-    private fun resumeHome() {
-        if (!canInteract || session != null) return
+    private fun resumeForegroundActions() {
+        if (!canInteract) return
+        deliverPicked()
+        if (session != null) return
         val id = launchId
         launchId = null
         if (id != null) {
@@ -152,12 +155,13 @@ class MainActivity : Activity() {
 
     internal fun home(target: String = page) {
         if (locked || session != null || isDestroyed) return
+        val position = if (target == page) home?.position() else null
         if (target != page) cancelRead()
         page = target
         applyWindow(false)
         root.glass(dark,0,desktop=true)
         root.removeAllViews()
-        home = Home(this).also { root.addView(it.create(), MATCH,MATCH) }
+        home = Home(this).also { root.addView(it.create(position), MATCH,MATCH) }
         updateDiscovery()
     }
 
@@ -311,7 +315,7 @@ class MainActivity : Activity() {
         else {
             session?.resume()
             updateDiscovery()
-            resumeHome()
+            resumeForegroundActions()
         }
     }
 
@@ -364,9 +368,24 @@ class MainActivity : Activity() {
         }
     }
 
+    // Only the home container or the session frame sits below the lock.
+    // Leave its surface attached, but keep focus traversal on the unlock UI.
+    private fun blockContent(block: Boolean) {
+        val content = root.getChildAt(0) as? ViewGroup ?: return
+        content.importantForAccessibility = if (block) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        content.descendantFocusability = if (block) ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            else ViewGroup.FOCUS_BEFORE_DESCENDANTS
+    }
+
     private fun cover() {
         if (locked) return
+        // Unlock rebuilds the form. Keep the draft strictly in the existing
+        // editor, just as on rotation. Never send field text to saved state.
+        editor?.snapshot()
         locked = true
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        blockContent(true)
         session?.web?.inputForeground = false
         dialogs.toList().forEach { it.dismiss() }
         lockCover.removeAllViews()
@@ -381,8 +400,12 @@ class MainActivity : Activity() {
         verify(t("解锁互")) {
             locked = false
             root.removeView(lockCover)
-            if (session == null) home() else session?.resume()
-            resumeHome()
+            if (session == null) home() else {
+                blockContent(false)
+                applyWindow(true)
+                if (foreground) session?.resume()
+            }
+            resumeForegroundActions()
         }
     }
 
@@ -409,8 +432,10 @@ class MainActivity : Activity() {
     }
 
     internal fun pick(multiple: Boolean, call: (List<Uri>) -> Unit) {
-        if (picker != null) return
-        picker = call
+        if (picker != null || !canInteract) return
+        val owner = session
+        val draft = editor
+        picker = { uris -> if (session === owner && editor === draft) call(uris) }
         session?.updatePip()
         runCatching {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
@@ -421,15 +446,25 @@ class MainActivity : Activity() {
     @Deprecated("System document picker")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode,resultCode,data)
-        if (requestCode != 101) return
-        val call = picker
-        picker = null
-        session?.updatePip()
+        if (requestCode != 101 || picker == null || picked != null) return
         val clip = data?.clipData
         val uris = if (resultCode != RESULT_OK) emptyList()
             else if (clip == null) listOfNotNull(data?.data)
             else (0 until minOf(clip.itemCount,MAX_PICKED_FILES)).mapNotNull { clip.getItemAt(it).uri }
-        call?.invoke(uris.filter { it.scheme == "content" && it.authority != "$packageName.share" })
+        picked = uris.filter { it.scheme == "content" && it.authority != "$packageName.share" }
+        deliverPicked()
+    }
+
+    // A document result can arrive while paused or behind the app lock.
+    // Keep just the selection until the user returns to the same context.
+    private fun deliverPicked() {
+        val uris = picked ?: return
+        if (!canInteract) return
+        val call = picker
+        picked = null
+        picker = null
+        session?.updatePip()
+        call?.invoke(uris)
     }
 
     internal fun notifyPermission() {
@@ -444,6 +479,8 @@ class MainActivity : Activity() {
         cancelRead()
         unlockSignal?.cancel()
         unlockSignal = null
+        picker = null
+        picked = null
         discovery?.close()
         dialogs.toList().forEach { it.dismiss() }
         session?.end(false)

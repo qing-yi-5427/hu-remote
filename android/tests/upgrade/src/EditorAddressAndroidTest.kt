@@ -1,6 +1,11 @@
 package top.qyvega.hu
 
+import android.app.Activity
+import android.app.Instrumentation
 import android.content.ClipData
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.os.Build
@@ -66,8 +71,12 @@ class EditorAddressAndroidTest {
             try {
                 scenario.editSaved(old)
                 scenario.onActivity { a ->
-                    check(a.fallbackToggle()?.stateDescription == a.t("开"))
-                    check(checkNotNull(a.fallbackToggle()).performClick())
+                    val toggle = checkNotNull(a.fallbackToggle())
+                    check(toggle.stateDescription == a.t("开"))
+                    val on = toggle.createAccessibilityNodeInfo()
+                    check(on.className == "android.widget.Switch" && on.isCheckable && on.isChecked)
+                    check(toggle.performClick())
+                    check(!toggle.createAccessibilityNodeInfo().isChecked)
                     check(a.find("HEVC", View.FIND_VIEWS_WITH_TEXT).performClick())
                     check(a.fallbackToggle() == null)
                     check(a.find("自动", View.FIND_VIEWS_WITH_TEXT).performClick())
@@ -86,6 +95,39 @@ class EditorAddressAndroidTest {
                 }
             } finally { vault.delete(old.id) }
         }
+    }
+
+    @Test fun documentSelectionWaitsForForegroundAndStaysWithItsEditor() {
+        val runner = InstrumentationRegistry.getInstrumentation()
+        check(BuildConfig.DEBUG && runner.targetContext.packageName == "top.qyvega.hu.nativeqa.upgrade.debug")
+        check(Build.HARDWARE in listOf("ranchu", "goldfish"))
+        val uri = Uri.parse("content://fixture.invalid/selection")
+        val result = Instrumentation.ActivityResult(Activity.RESULT_OK, Intent().setData(uri))
+        val filter = IntentFilter(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            addDataType("*/*")
+        }
+        val monitor = runner.addMonitor(filter, result, true)
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                var deliveries = 0
+                scenario.onActivity { a ->
+                    a.edit()
+                    a.pick(false) { uris ->
+                        check(a.canInteract && a.editor != null && uris == listOf(uri))
+                        deliveries++
+                    }
+                }
+                runner.waitForIdleSync()
+                scenario.onActivity { a ->
+                    check(deliveries == 1)
+                    a.pick(false) { deliveries++ }
+                    a.exitEditor()
+                }
+                runner.waitForIdleSync()
+                scenario.onActivity { check(deliveries == 1 && monitor.hits == 2) }
+            }
+        } finally { runner.removeMonitor(monitor) }
     }
 
     @Test fun pasteCorrectRotateAndSave() {

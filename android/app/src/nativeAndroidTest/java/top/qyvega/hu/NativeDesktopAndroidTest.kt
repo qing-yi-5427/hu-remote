@@ -213,11 +213,14 @@ class NativeDesktopAndroidTest {
             onActivity { a ->
                 val main=checkNotNull(a.option("2   ·   384 × 600"))
                 assertTrue(main.isSelected)
+                val selected = main.createAccessibilityNodeInfo()
+                assertTrue(selected.isCheckable && selected.isChecked)
                 assertSame(main,a.option(a.t("主显示器")))
                 assertFalse(checkNotNull(a.option(a.t("全部显示器"))).isSelected)
                 assertSame(checkNotNull(a.option("3   ·   264 × 600")), a.option(a.t("主显示器右侧")))
                 val left = checkNotNull(a.option("1   ·   312 × 600"))
                 assertSame(left, a.option(a.t("主显示器左侧")))
+                assertFalse(left.createAccessibilityNodeInfo().isChecked)
                 assertTrue(left.performClick())
             }
             acknowledged(2) // selected physical peer follows renumbering

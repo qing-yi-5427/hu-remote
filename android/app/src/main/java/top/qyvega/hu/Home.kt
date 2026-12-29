@@ -6,6 +6,7 @@ import android.content.pm.ShortcutManager
 import android.graphics.drawable.Icon
 import android.view.*
 import android.widget.*
+import androidx.core.view.OneShotPreDrawListener
 
 internal class Home(a: MainActivity) : Design(a) {
     private val nearbyList = column()
@@ -15,7 +16,31 @@ internal class Home(a: MainActivity) : Design(a) {
     private val size = a.layoutSize
     private val compact = size.compactLandscape
 
-    fun create(): View {
+    private var settingsPane: ScrollView? = null
+
+    // A picker (speed, shortcuts, language...) rebuilds the current page.
+    // Keep only geometry and a keyboard position, never the old view tree.
+    data class Position(val y: Int, val width: Int, val focusIndex: Int)
+
+    fun position(): Position? {
+        val pane = settingsPane ?: return null
+        val focused = pane.findFocus()
+        val index = if (focused == null || pane.isInTouchMode) -1
+            else pane.getFocusables(View.FOCUS_FORWARD).indexOf(focused)
+        return Position(pane.scrollY,pane.width,index)
+    }
+
+    private fun restore(pane: ScrollView, position: Position) {
+        OneShotPreDrawListener.add(pane) {
+            // A split/stacked layout change can reorder keyboard targets.
+            if (position.focusIndex >= 0 && position.width == pane.width && !pane.isInTouchMode) {
+                pane.getFocusables(View.FOCUS_FORWARD).getOrNull(position.focusIndex)?.requestFocus()
+            }
+            pane.scrollTo(0,position.y)
+        }
+    }
+
+    fun create(position: Position? = null): View {
         val editing = a.page == "edit"
         val rail = if (editing) size.editorRail else size.rail
         val narrow = rail && size.iconRail
@@ -41,8 +66,11 @@ internal class Home(a: MainActivity) : Design(a) {
                     val entry = icon(tab.first,t(tab.second),fill,tint) { navigate(page) }
                     entry.isSelected = selected
                     add(entry,d(46),d(46),gap=if (page=="home" && size.height >= 270) 12 else 4)
-                } else add(item(tab.first,t(tab.second),fill=fill,tint=tint) { navigate(page) },
-                    gap=if (page=="home") 26 else 6)
+                } else {
+                    val entry = item(tab.first,t(tab.second),fill=fill,tint=tint) { navigate(page) }
+                    entry.isSelected = selected
+                    add(entry,gap=if (page=="home") 26 else 6)
+                }
             }
             add(Space(a), MATCH,0,1f)
             if (narrow) add(icon("help",t("连接指南"),0) { help() },d(46),d(46),gap=4)
@@ -80,7 +108,12 @@ internal class Home(a: MainActivity) : Design(a) {
                     "input" -> Settings(a).input(body)
                     else -> Settings(a).general(body)
                 }
-                add(scroll(body), MATCH,0,1f,if (compact || size.height < 560) 3 else 10)
+                val pane = scroll(body)
+                if (active != "home") {
+                    settingsPane = pane
+                    if (position != null) restore(pane,position)
+                }
+                add(pane, MATCH,0,1f,if (compact || size.height < 560) 3 else 10)
             }
         }
         if (rail) {

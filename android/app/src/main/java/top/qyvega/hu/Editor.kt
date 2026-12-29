@@ -15,6 +15,7 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
+import androidx.core.view.OneShotPreDrawListener
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 
@@ -45,6 +46,7 @@ internal class Editor(a: MainActivity, private val original: Profile, initial: L
     private var passwordChanged = false
     private var keyChanged = false
     private lateinit var networkFields: LinearLayout
+    private var formPane: ScrollView? = null
     // Opening a saved device for editing should not summon the keyboard.
     private var focusKey: String? = when {
         !existing && model.host.isBlank() -> "host"
@@ -135,7 +137,7 @@ internal class Editor(a: MainActivity, private val original: Profile, initial: L
         settings.add(item("mac",labels[chosen],fill=card) {
             panel(t("分辨率")) {
                 labels.forEachIndexed { i, label ->
-                    option(if (i==chosen) "check" else "mac",label) {
+                    choice("mac",label,i==chosen) {
                         snapshot()
                         resolution.selected=choices[i]
                         a.home()
@@ -386,6 +388,10 @@ internal class Editor(a: MainActivity, private val original: Profile, initial: L
             body.add(second,gap=12)
         }
         val form = scroll(body)
+        // A resolution or route change rebuilds the form, possibly with fewer rows.
+        val y = formPane?.scrollY ?: 0
+        formPane = form
+        if (y > 0) OneShotPreDrawListener.add(form) { form.scrollTo(0,y) }
         host.add(form,MATCH,0,1f,if (compact) 4 else 12)
         val actions = row()
         actions.add(button(t("保存")) { submit(false) },0,WRAP,1f)
@@ -421,7 +427,11 @@ internal class Editor(a: MainActivity, private val original: Profile, initial: L
     }
 
     fun snapshot() {
-        val focused = fields.entries.firstOrNull { it.value.hasFocus() }
+        // A touch user can scroll far past an EditText without moving focus.
+        // Don't pull the page back to that field when a picker closes.
+        val focused = fields.entries.firstOrNull { (_,field) ->
+            field.hasFocus() && (!field.isInTouchMode || !field.isLaidOut || field.getLocalVisibleRect(Rect()))
+        }
         focusKey = focused?.key
         focusOffset = focused?.value?.selectionStart ?: -1
         imeWasVisible = focused?.value?.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
@@ -533,6 +543,7 @@ internal class Editor(a: MainActivity, private val original: Profile, initial: L
             .hideSoftInputFromWindow(a.root.windowToken,0)
         privateKey?.fill(0)
         fields.clear()
+        formPane = null
         password = ""
         passphrase = ""
     }

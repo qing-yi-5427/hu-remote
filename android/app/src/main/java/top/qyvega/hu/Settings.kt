@@ -80,7 +80,7 @@ internal class Settings(a: MainActivity) : Design(a) {
         mouse.add(item("mouse",t("指针速度"),"${opts.speed}×") {
             panel(t("指针速度")) {
                 listOf(.5f,.75f,1f,1.25f,1.5f,2f,3f).forEach { v ->
-                    option(if (opts.speed==v) "check" else "mouse","${v}×") { prefs.set("speed",v.toString()); a.home() }
+                    choice("mouse","${v}×",opts.speed==v) { prefs.set("speed",v.toString()); a.home() }
                 }
             }
         })
@@ -117,7 +117,7 @@ internal class Settings(a: MainActivity) : Design(a) {
                 body.add(row().apply {
                     pad(10,10)
                     background = target(if (active) alpha(accent,22) else 0,16)
-                    isSelected = active
+                    radio(active)
                     add(column().apply {
                         add(text(zoomName(mode),15,if (active) accent else ink,true))
                         add(hint(zoomHint(mode)),gap=3)
@@ -148,7 +148,7 @@ internal class Settings(a: MainActivity) : Design(a) {
                     minimumHeight = d(49)
                     pad(10,8)
                     background = target(if (active) alpha(accent,22) else 0,16)
-                    isSelected = active
+                    radio(active)
                     add(text(modifiers.summary(layout),15,if (active) accent else ink,true),0,WRAP,1f)
                     if (active) add(Glyph(a,"check",accent,20),d(20),d(24),gap=4)
                 }.action {
@@ -225,7 +225,7 @@ internal class Settings(a: MainActivity) : Design(a) {
         look.add(item("settings",t("语言"), prefs.languages[prefs.locale].orEmpty()) {
             panel(t("语言")) {
                 (mapOf("" to t("跟随系统")) + prefs.languages).forEach { (lang,label) ->
-                    option(if (prefs.value("language")==lang) "check" else "next", label) {
+                    choice("next",label,prefs.value("language")==lang) {
                         prefs.set("language",lang)
                         a.home()
                     }
@@ -260,7 +260,7 @@ internal class Settings(a: MainActivity) : Design(a) {
         connection.add(item("power",t("后台超时"),duration(timeout)) {
             panel(t("后台超时")) {
                 listOf(-1,1,5,10,30,60,0).forEach { minutes ->
-                    option(if (minutes==timeout) "check" else "power",duration(minutes)) {
+                    choice("power",duration(minutes),minutes==timeout) {
                         prefs.set("timeout",minutes.toString()); a.home()
                     }
                 }

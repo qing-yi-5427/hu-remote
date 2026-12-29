@@ -13,10 +13,9 @@ internal fun Design.qualityPicker(selected: StandardQuality, live: Boolean, chan
                 StandardQuality.REDUCED -> t("标准模式始终省流量")
                 else -> ""
             }
-            body.add(item(if (quality == selected) "check" else "mac",t(quality.label),detail) {
-                close()
+            choice("mac",t(quality.label),quality == selected,detail) {
                 if (quality != selected) change(quality)
-            }.apply { isSelected = quality == selected })
+            }
         }
     }
 }

@@ -699,10 +699,7 @@ internal class RemoteSession(
         }
         panel(t("切换显示器")) {
             fun screen(index: Int, label: String, selected: Boolean, detail: String = "") {
-                body.add(item(if (selected) "check" else "mac",label,detail) {
-                    close()
-                    select(index)
-                }.apply { isSelected=selected })
+                choice("mac",label,selected,detail) { select(index) }
             }
             screen(-1,t("全部显示器"),selectedDisplay == -1L)
             for (i in 0 until offered.length()) {
