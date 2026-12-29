@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.SystemClock
 import android.view.PixelCopy
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
@@ -154,18 +155,29 @@ abstract class ViewerCases {
             }
             await { it.session?.ready==true && it.hasWindowFocus() && it.session!!.web!!.inputForeground }
             lateinit var session:RemoteSession
-            scenario.onActivity { session=it.session!!; session.pip() }
+            scenario.onActivity { session=it.session!! }
+            scenario.moveToState(Lifecycle.State.CREATED)
+            scenario.onActivity { assertFalse(session.outputVisible) }
+            scenario.moveToState(Lifecycle.State.STARTED)
+            scenario.onActivity {
+                assertSame(session,it.session)
+                assertTrue(session.outputVisible)
+                assertFalse(session.web!!.inputForeground)
+            }
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            await { it.hasWindowFocus() && session.web!!.inputForeground }
+            scenario.onActivity { session.pip() }
             await { it.isInPictureInPictureMode && !session.web!!.inputForeground }
             SystemClock.sleep(900)
             scenario.onActivity {
-                assertTrue(session.ready)
+                assertTrue(session.ready && session.outputVisible)
                 assertFalse(session.web!!.shortcut("Cmd+A"))
                 it.startActivity(Intent(it,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
             }
             await { !it.isInPictureInPictureMode && it.hasWindowFocus() && session.web?.inputForeground==true }
             scenario.onActivity {
                 assertSame(session,it.session)
-                assertTrue(session.ready)
+                assertTrue(session.ready && session.outputVisible)
                 session.end()
                 it.prefs.set("sync",true)
             }

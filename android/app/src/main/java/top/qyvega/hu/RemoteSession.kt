@@ -682,13 +682,18 @@ internal class RemoteSession(
         if (ready) { dock.collapse(false); buildDock(); frame.requestApplyInsets(); frame.post { if (!ended) updatePip() } }
     }
 
-    fun resume() {
+    fun showOutput() {
+        if (ended || outputVisible) return
         handler.removeCallbacks(backgroundEnd)
         outputVisible=true
         viewer?.visibility(true)
+        audio.resume(ready)
+    }
+
+    fun resume() {
+        showOutput() // Also handles a successful unlock after onStart.
         syncWifi()
         web?.inputForeground=a.canInteract
-        audio.resume(ready)
         if (ready) {
             handler.removeCallbacks(diagnostics)
             handler.post(diagnostics)
@@ -706,8 +711,9 @@ internal class RemoteSession(
     }
 
     fun background() {
+        if (ended || !outputVisible) return
         wifi?.pause()
-        if (a.isInPictureInPictureMode) return
+        // onStop ends visibility even if the last reported mode was PiP.
         outputVisible=false
         viewer?.visibility(false)
         val minutes=a.prefs.value("timeout","10").toIntOrNull() ?: 10

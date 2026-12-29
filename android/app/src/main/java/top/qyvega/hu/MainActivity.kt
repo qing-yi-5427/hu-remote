@@ -254,6 +254,12 @@ class MainActivity : Activity() {
         } else if (!locked) session?.configuration()
     }
 
+    override fun onStart() {
+        super.onStart()
+        // A split-screen or PiP window may be visible without input focus.
+        if (!locked) session?.showOutput()
+    }
+
     override fun onResume() {
         super.onResume()
         foreground = true
