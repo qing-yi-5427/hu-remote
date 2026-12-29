@@ -43,7 +43,7 @@
 
 | 平台 | 交付与回滚 | 验证 |
 |---|---|---|
-| Windows x64 | `dist/native/preview-x64-02` 中的便携包和配套源码。完整解压后运行，不覆盖正式安装。共用设置，退出预览不会撤回已保存的修改。 | [包内程序 36/36](windows-preview-02.json)，[解码路径和适用范围](windows.md#第二次-x64-原生预览回归) |
+| Windows x64 | `dist/native/preview-x64-03` 中的便携包和配套源码。完整解压后运行，不覆盖正式安装。共用设置，退出预览不会撤回已保存的修改。 | [包内程序 36/36](windows-preview-03.json)，[解码路径和适用范围](windows.md#第三次-x64-原生预览回归) |
 | Android 11+ | `dist/native/android-q36` 中的三 ABI 独立包名预览和校验工具，保留 q35 回退材料。 | [签名、升级和回退](android.md)，[交付记录](../../android/tests/results/avd-delivery-q36.json)，AVD 46 项分别通过 45、44、46 项 |
 
 两份预览均未发布。Android 的重配和解码长尾、真实终端硬件表现、长时音画与实物操作仍需独立验证。实际构建提交及摘要以对应的交付记录为准。后续 QA 专项改动不会自动进入已生成的预览包。
