@@ -139,12 +139,25 @@ internal class RemoteSession(
         dial(testPage)
     }
 
+    private fun timeoutAfter(ms: Long) {
+        handler.removeCallbacks(timeout)
+        handler.postDelayed(timeout,ms)
+    }
+
+    // Native login can itself take most of the dial or consent timeout.
+    // RFB then permits up to 60 s of real progress on a large first rectangle.
+    // Allow room for virtual display setup, but leave stall detection to Rust.
+    fun preparingPicture(virtual: Boolean) {
+        if (ended || ready) return
+        timeoutAfter(75_000)
+        label.text=t(if (virtual) "正在创建虚拟屏" else "已连接，正在接收画面")
+    }
+
     private fun dial(testPage: String?) {
         val target=route
         val wakeAddress=target.wake.takeUnless { wakeSent }.orEmpty()
         wakeSent=true
-        handler.removeCallbacks(timeout)
-        handler.postDelayed(timeout,if (profile.auth=="account") 55000 else 135000)
+        timeoutAfter(if (profile.auth=="account") 55_000 else 135_000)
         a.io.execute {
             var tunnel: Tunnel?=null
             try {
@@ -287,8 +300,7 @@ internal class RemoteSession(
                         displays=JSONArray()
                         selectedDisplay=null
                         label.text=t("正在重连")
-                        handler.removeCallbacks(timeout)
-                        handler.postDelayed(timeout,65000)
+                        timeoutAfter(65_000)
                     } else wifi?.pause()
                     handler.post {
                         if (ended || source!==viewer || retryTunnel()) return@post

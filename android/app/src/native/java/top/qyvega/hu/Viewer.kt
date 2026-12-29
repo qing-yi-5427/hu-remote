@@ -295,7 +295,7 @@ internal class Viewer(
             1 -> {
                 web.nativeMagnifyAvailable = number and 2L != 0L
                 if (profile.auth == "account") status("login-confirmed")
-                status(if (profile.session == "share") "waiting-picture" else "virtual-display-requested")
+                s.preparingPicture(profile.session != "share")
                 exchange = NativeExchange(a, s, handle, epoch)
                 if (playback == null) desktop()
                 else if (!window.visible) SessionNative.videoVisible(handle, epoch, false)
