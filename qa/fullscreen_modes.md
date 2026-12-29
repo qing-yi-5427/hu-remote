@@ -2,6 +2,27 @@
 
 Windows 端分别记录桌面模式、活动输出信号和目标窗口。Mac 端独立记录活动显示器的逻辑尺寸、像素尺寸和报告刷新率。脚本只写指定的新日志文件，不改显示模式、不发送按键、不读取画面。
 
+## 复测 #6 的新反馈
+
+[v0.3.5 用户反馈和三张截图](https://github.com/qing-yi-5427/hu-remote/issues/6#issuecomment-8170589061)中，Mac 使用 1920×1080 原屏，Windows 上的「互」在 1080p 60 Hz 副屏反复切换全屏。异常出现在接入 Intel Graphics 的 4K **主屏**。
+
+| 操作 | 主屏桌面模式 | 主屏活动信号 |
+| --- | --- | --- |
+| 全屏前 | 3840×2160，100 Hz | 3840×2160，100 Hz |
+| 副屏全屏时 | 3840×2160，99.90 Hz | 3840×2160，99.90 Hz |
+| 退出后 | 1920×1080，99.90 Hz | 3840×2160，99.90 Hz |
+
+1. 保留当前显示设置，记录显卡型号、驱动版本和两屏初始模式。选择「使用 Mac 原屏」，把普通窗口移到副屏，等画面稳定。运行下方命令，5 秒内切回「互」。
+2. 用 F11 完成 10 次全屏往返，每次进出各停留约 2 秒，最后保持窗口不动。再用新文件名测试工具栏按钮。记录黑屏时间点，并在「高级显示」选回同一块主屏核对上表三阶段。
+3. 只要一块屏的模式变化，哪怕随后恢复，也保留日志。反馈者在双屏都为 60 Hz 时没有遇到异常。已有同刷新率环境可单独作为对照，不能替代混合刷新率测试。
+
+```powershell
+python -B qa/fullscreen_modes.py --seconds 65 --interval-ms 10 --cycles 10 --out secondary-f11.jsonl
+python -B qa/fullscreen_modes.py --replay secondary-f11.jsonl --interval-ms 10 --cycles 10
+```
+
+第二行只在本地回放 Windows 日志，支持 v0.3.5 原始 JSONL。沿用采集时的 `--interval-ms`、`--cycles` 或 `--displays-only`。截图只体现系统显示的数值，不能从中推断精确分数、原始显示源字段或触发原因。
+
 ## 实机步骤
 
 1. 保留现有 Windows 扩展桌面配置。在「高级显示」对照两屏的桌面模式和活动信号模式。在同一设备、布局及连接配置下分别运行原版、PR 版和待合并版，记录构建摘要。目标复现环境为 1920×1080 60 Hz 与 3840×2160 100 Hz。缺少该组合、混合 DPI 或负坐标等条件时逐项标为未验证。
@@ -40,7 +61,7 @@ python -B qa/fullscreen_modes.py --seconds 90 --interval-ms 10 --displays-only -
 - 脚本跟踪初始 HWND 和进程 ID，不检查应用名。每轮全屏要求外框和客户区都覆盖原屏，DPI 与显示器一致。退出后至下次进入前，末尾须连续两次采到与基线相同的窗口位置、尺寸、客户区、屏幕、DPI 和最大化状态。下一次进入前允许一条窗口过渡样本，最后一轮须稳定到采集结束。所有样本都检查输出变化、窗口身份、换屏及最小化。快速切换导致还原样本不足时，缩短采样间隔重测，不能用单条匹配判定通过。
 - 最大化时每轮还检查 `normalWorkspace`。这是 Windows 保存的普通窗口工作区坐标。脚本会考虑顶部或左侧任务栏的偏移。若坐标仍留在另一屏，或某轮稳定后坐标发生变化，会标为证据不足。跨 DPI 移动后 Windows 可能合理地重新定位，须实际解除最大化，记录普通窗口所在屏、尺寸及标题栏可操作性。即使自动检查通过，跨屏用例仍需完成这一步。
 - [QueryDisplayConfig](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-querydisplayconfig) 返回活动路径。按源设备名关联 GDI 设备，在其 `signals` 数组中按适配器与目标 ID 跟踪各输出。`signals[].pixels` 为[目标信号的有效像素](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_video_signal_info)，`hz` 为垂直同步频率，`pathHz` 为路径刷新率，两者以分子、分母记录。竖屏桌面 2160×3840 可对应 3840×2160 的原生信号，要按同一输出前后对照。信号读数不等于面板瞬时 VRR 或应用帧率。
-- 若 Windows 的同一输出从 3840×2160、100 Hz 变成 1920×1080、60 Hz，保留切换前后日志并核实「高级显示」和显示器 OSD。若仅窗口矩形、所在屏或 DPI 变化，优先排查窗口还原。不要通过应用强写旧模式。
+- 报告对比每个屏幕自身的基线，标出每种变化最早出现的样本号和时间。`GDI desktop pixels` 是 Windows 桌面尺寸，`CCD source pixels` 对应 `signals[].sourcePixels`，`active signal pixels` 对应目标有效像素。`active signal vSync` 与 `CCD path refresh` 分开比较精确分数。即使整数刷新率未变，100 → 99.90 Hz 也能单独检出。源尺寸变化同时目标像素不变时，不应将其报告为信号降至 1080p。不要通过应用强写旧模式。
 - Mac 的 [CGDisplayMode](https://developer.apple.com/documentation/coregraphics/cgdisplaymode) 读数中，`Width`、`Height` 是逻辑尺寸，`PixelWidth`、`PixelHeight` 是像素尺寸。1920×1080 点可对应 3840×2160 像素。`RefreshRate` 为 0 表示读数未知。两端显示器 ID 独立，ARD 请求的 60 Hz 不能证明 Windows 输出为 60 Hz。
 - 随窗口模式允许 Mac 虚拟桌面跟随稳定后的画面区变化。固定 4K、自定义画面和原屏应只缩放显示。Windows PASS 仅覆盖实际采到的状态。`--displays-only` 不验证窗口。此工具不评估画面、闪烁、黑屏或性能，也不能排除采样间隔内的瞬态。
 
