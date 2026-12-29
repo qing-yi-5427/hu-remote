@@ -1,0 +1,55 @@
+{
+  "upgradeRollbackUpgrade": [
+    {
+      "reportSha256": "72137f4ada64fd7d29a3200f724636e5e9ba927bcecc2b9a3834a45525aabda0",
+      "emulator": true,
+      "passed": true,
+      "stage": "complete",
+      "priorSha256": "276acfc3e4ceb9060226914aaf68970ac68d0835003893330acb000163b9ea51",
+      "apkSha256": "a0794e6fdcf5361b71bb31b28000da56fb60741e746e39c381612b1eb797d2d1",
+      "cold": true,
+      "TotalTimeMs": 573,
+      "WaitTimeMs": 574,
+      "home": {
+        "nodes": 75,
+        "labels": 19,
+        "controls": 11
+      },
+      "retained": true
+    },
+    {
+      "reportSha256": "51c01693d52b3892b1b999374dc6a2bcb5ed5de16c6aa46d005ca1fbb64734b7",
+      "emulator": true,
+      "passed": true,
+      "stage": "complete",
+      "priorSha256": "a0794e6fdcf5361b71bb31b28000da56fb60741e746e39c381612b1eb797d2d1",
+      "apkSha256": "276acfc3e4ceb9060226914aaf68970ac68d0835003893330acb000163b9ea51",
+      "cold": true,
+      "TotalTimeMs": 457,
+      "WaitTimeMs": 459,
+      "home": {
+        "nodes": 75,
+        "labels": 19,
+        "controls": 11
+      },
+      "retained": true
+    },
+    {
+      "reportSha256": "128047e7d05900fc6e2a27b457b8cc6fa80440130512f4e9c097d80594834936",
+      "emulator": true,
+      "passed": true,
+      "stage": "complete",
+      "priorSha256": "276acfc3e4ceb9060226914aaf68970ac68d0835003893330acb000163b9ea51",
+      "apkSha256": "a0794e6fdcf5361b71bb31b28000da56fb60741e746e39c381612b1eb797d2d1",
+      "cold": true,
+      "TotalTimeMs": 471,
+      "WaitTimeMs": 473,
+      "home": {
+        "nodes": 75,
+        "labels": 19,
+        "controls": 11
+      },
+      "retained": true
+    }
+  ]
+}
