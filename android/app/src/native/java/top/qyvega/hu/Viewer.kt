@@ -55,7 +55,7 @@ internal class Viewer(
     private var requested = 0L
     private val followWindow = profile.session != "share" && profile.resolution.startsWith("window", true)
     private val window = WindowFollow().apply { visible = s.outputVisible }
-    private val following get() = followWindow && s.heldDisplay == 0L
+    private val following get() = followWindow && s.displayState.heldDisplay == 0L
     private var originalCursor = true
     private var resizing = false
     private var adaptiveLevel = 0
@@ -106,6 +106,7 @@ internal class Viewer(
         web.setOnFocusChangeListener { _, focused -> if (focused) s.exchange.viewerReady() }
         web.setOnDragListener { _, event -> s.exchange.drag(event) }
         web.pipe.target = this
+        geometry.restore(s.displayState.crop)
         geometry.present = {
             surface?.place(it)
             playback?.place(it)
@@ -195,9 +196,14 @@ internal class Viewer(
             .put("reduced", s.standardQuality == StandardQuality.REDUCED)
             .put("standardQuality", s.standardQuality.code)
             .put("readOnly", profile.observe).put("observing", s.observing)
+        // The Rust route carries changes across its own automatic redials.
+        // Seed only the first attempt of a replacement route.
+        if (attempt == 1 && mode == "share" && profile.auth == "account") {
+            options.put("monitorChoice", s.displayState.monitor)
+        }
         if (profile.session != "share") {
             val size = when {
-                followWindow && s.heldDisplay > 0L -> s.heldDisplay
+                followWindow && s.displayState.heldDisplay > 0L -> s.displayState.heldDisplay
                 requested > 0 && (!window.canAdapt || a.isInPictureInPictureMode) -> requested
                 else -> displaySize()
             }
@@ -460,6 +466,16 @@ internal class Viewer(
         StandardQuality.preset(SessionNative.standardQuality(handle, attempt, request))
     }.getOrNull()
 
+    fun rememberView() {
+        if (closed || epoch == 0) return
+        s.displayState.crop = geometry.crop()
+        if (profile.session == "share" && profile.auth == "account") {
+            s.displayState.monitor = runCatching {
+                SessionNative.monitorChoice(handle, epoch)?.let { JSONArray(it) }
+            }.getOrNull()
+        }
+    }
+
     fun windowControl(): ((Boolean) -> Boolean)? {
         if (!followWindow || !current || !s.ready) return null
         val attempt = epoch
@@ -468,10 +484,10 @@ internal class Viewer(
             if (hold) {
                 if (nextMode == "highperf" && !readRequestedDisplay()) return false
                 if (requested <= 0L) return false
-                s.heldDisplay = requested
+                s.displayState.heldDisplay = requested
                 ui.removeCallbacks(resize)
             } else {
-                s.heldDisplay = 0L
+                s.displayState.heldDisplay = 0L
                 window.resumeFollowing()
                 scheduleResize()
             }

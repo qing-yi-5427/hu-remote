@@ -38,6 +38,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+// An in-memory bookmark for an account reconnect after replacing the route.
+// It never carries a connection, authorization or a request for a wire display.
+type MonitorBookmark = (Option<u32>, Option<(bool, usize)>);
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Options {
@@ -56,6 +60,8 @@ struct Options {
     observing: bool,
     #[serde(default)]
     virtual_size: Option<(u32, u32, u8)>,
+    #[serde(default)]
+    monitor_choice: Option<MonitorBookmark>,
 }
 
 impl Options {
@@ -217,7 +223,15 @@ impl Route {
             identity: self.target.identity.clone(),
         };
         let reduced = Cell::new(false);
-        let resume_monitor = *self.resume_monitor.lock().unwrap();
+        let resume_monitor = if options.mode == "share" && options.auth == "account" {
+            let mut choice = self.resume_monitor.lock().unwrap();
+            if let Some((id, role)) = options.monitor_choice {
+                *choice = Some(ard_core::MonitorChoice { id, role });
+            }
+            *choice
+        } else {
+            None
+        };
         let session = ard_core::connect_advanced(
             details,
             &self.cancel,
@@ -727,6 +741,7 @@ mod tests {
                         reduced: false,
                         standard_quality: None,
                         virtual_size: None,
+                        monitor_choice: None,
                     },
                     "fixture-pass".into(),
                     None,

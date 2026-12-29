@@ -17,10 +17,18 @@ import top.qyvega.hu.input.CaptureChoices
 import top.qyvega.hu.input.RemoteInputView
 import java.util.UUID
 
+/** Same-Mac retries only. No Surface, cursor, stream handle or input permission. */
+internal class SessionDisplay {
+    data class Crop(val width: Int, val height: Int, val zoom: Float, val centerX: Float, val centerY: Float)
+    var heldDisplay = 0L
+    var monitor: JSONArray? = null
+    var crop: Crop? = null
+}
+
 /** A manual retry may keep local choices, never a viewer, login, key or transfer. */
 internal class RetryChoices(val observing: Boolean, val muted: Boolean,
                            val quality: StandardQuality, val captures: CaptureChoices,
-                           val heldDisplay: Long = 0L)
+                           val display: SessionDisplay)
 
 // Held only by the current Activity while it waits to become interactive.
 // No Login, Session, Activity, or callback survives through this notice.
@@ -46,8 +54,7 @@ internal class RemoteSession(
     val qualityControl get()=viewer?.qualityControl()
     var standardQuality=retry?.quality ?: profile.standardQuality
         private set
-    // Only the packed display request survives a redial or tunnel replacement.
-    var heldDisplay=retry?.heldDisplay ?: 0L
+    val displayState = retry?.display ?: SessionDisplay()
     var route=profile
         private set
     private var wakeSent=false
@@ -325,6 +332,7 @@ internal class RemoteSession(
         if (!fallback && !reopen) return false
         cancelRetry()
         canReopenTunnel=false
+        if (reopen) viewer?.rememberView()
         suspendInput()
         authenticated=false
         handler.removeCallbacks(diagnostics)
@@ -636,7 +644,7 @@ internal class RemoteSession(
             }
             if (displays.length()>1) option("mac",t("切换显示器")) { displays() }
             viewer?.windowControl()?.let { change ->
-                body.add(switch("暂停自动调整分辨率",heldDisplay!=0L) { hold ->
+                body.add(switch("暂停自动调整分辨率",displayState.heldDisplay!=0L) { hold ->
                     close()
                     if (!change(hold)) a.notice(t("画面正在切换，请稍后重试。"))
                 })
@@ -856,11 +864,13 @@ internal class RemoteSession(
     private fun finishWithNotice(message: String, retry: Boolean, backgroundTimeout: Boolean) {
         if (ended) return
         a.support.recordFailure(if (backgroundTimeout) SessionStage.BACKGROUND_TIMEOUT else stage,firstPictureMs)
+        val mayRetry = retry && saved && profile.auth=="account" && profile.remember && !authFailed && !hostError
+        if (mayRetry) viewer?.rememberView()
         end()
         if (a.isFinishing || a.isDestroyed) return
-        val choices = if (retry && saved && profile.auth=="account" && profile.remember && !authFailed && !hostError) {
+        val choices = if (mayRetry) {
             captures.lostControl()
-            RetryChoices(observing,audio.muted,standardQuality,captures,heldDisplay)
+            RetryChoices(observing,audio.muted,standardQuality,captures,displayState)
         } else null
         a.sessionEnded(SessionNotice(profile, message, choices, backgroundTimeout))
     }

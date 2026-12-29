@@ -35,6 +35,7 @@ internal object SessionNative {
     external fun observe(handle: Long, epoch: Int, on: Boolean): Boolean
     /** Null reads the last preset. "auto" restores the connected route's recommendation. */
     external fun standardQuality(handle: Long, epoch: Int, request: String?): String?
+    external fun monitorChoice(handle: Long, epoch: Int): String?
     external fun selectDisplay(handle: Long, epoch: Int, id: Long): Boolean
     external fun updates(handle: Long, epoch: Int): Long
     external fun upload(handle: Long, epoch: Int, textures: IntArray, limit: Int, stride: Boolean, previous: Long): Long

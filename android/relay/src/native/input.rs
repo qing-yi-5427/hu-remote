@@ -286,6 +286,33 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_standardQuality(
     })
 }
 
+/// Called once before a route is replaced. The worker may already have
+/// transferred the last authenticated selection into the redial slot.
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_monitorChoice(
+    env: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+) -> jni::sys::jstring {
+    jni_result(env, "Display choice unavailable", |env| {
+        let Some(route) = route(id) else {
+            return Ok(std::ptr::null_mut());
+        };
+        let choice = match route.live.lock().unwrap().as_ref() {
+            Some(c) if c.epoch == epoch => c.control.monitor_choice(),
+            Some(_) => None,
+            None => *route.resume_monitor.lock().unwrap(),
+        };
+        let Some(choice) = choice else {
+            return Ok(std::ptr::null_mut());
+        };
+        let local: MonitorBookmark = (choice.id, choice.role);
+        let json = serde_json::to_string(&local).map_err(|_| ())?;
+        env.new_string(json).map(JString::into_raw).map_err(|_| ())
+    })
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_top_qyvega_hu_SessionNative_selectDisplay(
     _: JNIEnv,

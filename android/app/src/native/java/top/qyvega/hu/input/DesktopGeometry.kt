@@ -1,5 +1,6 @@
 package top.qyvega.hu.input
 
+import top.qyvega.hu.SessionDisplay.Crop
 import kotlin.math.min
 import kotlin.math.round
 
@@ -15,7 +16,7 @@ internal class DesktopGeometry {
     private var h = 0
     private var remoteW = 0
     private var remoteH = 0
-    private var suspendedSize: Pair<Int, Int>? = null
+    private var suspended: Crop? = null
     private var density = 1f
     private var zoom = 1f
     // Preferred center in desktop fractions. A narrow intermediate layout
@@ -49,24 +50,36 @@ internal class DesktopGeometry {
         layout()
     }
 
+    fun crop(): Crop? = if (remoteW > 0 && remoteH > 0)
+        Crop(remoteW, remoteH, zoom, centerX, centerY) else suspended
+
+    fun restore(previous: Crop?) {
+        check(remoteW == 0 && remoteH == 0)
+        suspended = previous
+    }
+
     /** No pixels or usable coordinates while the same session is redialing.
      * Keep only its local framing, including through a failed retry. */
     fun suspendRaster() {
         if (remoteW <= 0 || remoteH <= 0) return
-        suspendedSize = remoteW to remoteH
+        suspended = crop()
         remoteW = 0
         remoteH = 0
         layout()
     }
 
     fun raster(pixelsWide: Int, pixelsHigh: Int) {
-        val previous = suspendedSize
+        val previous = suspended
         if (previous == null && remoteW == pixelsWide && remoteH == pixelsHigh) return
-        suspendedSize = null
+        suspended = null
         remoteW = pixelsWide
         remoteH = pixelsHigh
-        if (previous != null && previous.first == remoteW && previous.second == remoteH) layout()
-        else resetZoom()
+        if (previous != null && previous.width == remoteW && previous.height == remoteH) {
+            zoom = previous.zoom
+            centerX = previous.centerX
+            centerY = previous.centerY
+            layout()
+        } else resetZoom()
     }
 
     private fun resetZoom() {

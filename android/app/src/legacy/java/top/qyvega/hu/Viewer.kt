@@ -212,6 +212,7 @@ internal class Viewer(
 
     fun visibility(@Suppress("UNUSED_PARAMETER") visible: Boolean) = Unit
 
+    fun rememberView() = Unit
     fun windowControl(): ((Boolean) -> Boolean)? = null
     fun qualityControl(): QualityControl? = null
 

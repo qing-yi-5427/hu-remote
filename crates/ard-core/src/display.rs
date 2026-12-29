@@ -204,8 +204,10 @@ pub(crate) fn select_message(id: Option<u32>) -> [u8; 8] {
 /// a grant or a wire request. Wait for the new authenticated display list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonitorChoice {
-    id: Option<u32>,
-    role: Option<(bool, usize)>,
+    /// None is an explicit choice of the combined desktop.
+    pub id: Option<u32>,
+    /// Main flag and spatial rank among displays with the same flag, if known.
+    pub role: Option<(bool, usize)>,
 }
 
 impl MonitorChoice {

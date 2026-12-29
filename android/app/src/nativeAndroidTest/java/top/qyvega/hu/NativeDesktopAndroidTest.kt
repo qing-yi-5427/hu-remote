@@ -235,6 +235,11 @@ class NativeDesktopAndroidTest {
                 assertFalse(earlier("other"))
                 val owner = view.pipe.target as Viewer
                 assertNotNull(owner.confirmTyping())
+                owner.rememberView()
+                val choice = checkNotNull((view.context as MainActivity).session?.displayState?.monitor)
+                assertEquals(150L, choice.getLong(0))
+                assertFalse(choice.getJSONArray(1).getBoolean(0))
+                assertEquals(0, choice.getJSONArray(1).getInt(1))
             }
             menu()
             onActivity { a ->
@@ -256,6 +261,11 @@ class NativeDesktopAndroidTest {
             }
             acknowledged(4)
             menu(single = true)
+            input { view ->
+                (view.pipe.target as Viewer).rememberView()
+                val choice = checkNotNull((view.context as MainActivity).session?.displayState?.monitor)
+                assertTrue(choice.isNull(0) && choice.isNull(1))
+            }
         }
     }
 
@@ -345,7 +355,7 @@ class NativeDesktopAndroidTest {
             val row = checkNotNull(a.option(a.t("暂停自动调整分辨率")))
             assertEquals(!hold, row.isActivated)
             assertTrue(row.performClick())
-            assertEquals(hold, session.heldDisplay > 0L)
+            assertEquals(hold, session.displayState.heldDisplay > 0L)
             assertEquals(peer.resolution, session.profile.resolution)
         }
     }
