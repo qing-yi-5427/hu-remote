@@ -340,7 +340,9 @@ impl Studio {
         self.awake_status = None;
         self.keep_status = None;
         self.diagnostics = None;
-        self.display = None;
+        if let Some(draft) = self.display.take() {
+            draft.interrupted(&mut self.muted, &mut self.volume);
+        }
         if let Some(surface) = self.surface.take() {
             surface.revoke();
         }

@@ -621,3 +621,5 @@ IP、主机名或 vnc:// 地址	IP address, hostname, or vnc:// address
 本机支持 HEVC 4:4:4 硬件解码，将优先尝试 HEVC。	HEVC 4:4:4 hardware decoding is available. HEVC will be tried first.
 未确认本机支持 HEVC 4:4:4 硬件解码，将使用 H.264。	HEVC 4:4:4 hardware decoding could not be confirmed. This connection will use H.264.
 单独打开文件会话	Open a separate file session
+恢复声音	Unmute
+音量为 0。可在“显示与音频设置”中调整。	Volume is at zero. Adjust it in Display and audio settings.

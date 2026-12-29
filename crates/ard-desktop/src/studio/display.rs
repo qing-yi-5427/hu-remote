@@ -126,6 +126,13 @@ impl Dialog {
         }
     }
 
+    // A dropped connection ends a live preview without an Apply or
+    // Cancel gesture. Retain reductions only, so reconnect cannot get louder.
+    pub(super) fn interrupted(&self, muted: &mut bool, volume: &mut f32) {
+        *muted |= self.muted;
+        *volume = volume.min(self.volume);
+    }
+
     fn audio_options(&mut self, ui: &mut Ui) -> (bool, bool) {
         let compact = ui.available_width() < 316.;
         let controls = |ui: &mut Ui| {
@@ -266,6 +273,16 @@ mod tests {
             &[][..],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn disconnect_during_preview_never_unmutes_or_increases_volume() {
+        let cfg = config("highperf");
+        let mut settings = (false, 0.8);
+        Dialog::new(&cfg, true, true, 0.4).interrupted(&mut settings.0, &mut settings.1);
+        assert_eq!(settings, (true, 0.4));
+        Dialog::new(&cfg, true, false, 1.0).interrupted(&mut settings.0, &mut settings.1);
+        assert_eq!(settings, (true, 0.4));
     }
 
     #[test]

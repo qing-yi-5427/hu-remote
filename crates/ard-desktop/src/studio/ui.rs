@@ -86,6 +86,18 @@ impl Studio {
                 *action = Some(Action::Mini);
             }
         }
+        let show_audio = width >= 420.;
+        let was_muted = self.muted;
+        if show_audio && v.player.is_some() {
+            let (icon, hint) = if self.muted {
+                (Glyph::Muted, t("恢复声音"))
+            } else {
+                (Glyph::Sound, t("静音"))
+            };
+            if theme::command(ui, icon, "").on_hover_text(hint).clicked() {
+                self.muted = !self.muted;
+            }
+        }
         if quick && !v.profile.read_only {
             if let Some(exchange) = &mut v.exchange {
                 exchange.send_button(ui, &v.control, &v.profile);
@@ -106,6 +118,9 @@ impl Studio {
                     {
                         *action = Some(Action::Mini);
                         ui.close();
+                    }
+                    if !show_audio && v.player.is_some() {
+                        theme::menu_check(ui, &mut self.muted, t("静音"));
                     }
                     if !quick && !v.profile.read_only {
                         v.keys_menu(ui, action, t("按键"));
@@ -183,6 +198,14 @@ impl Studio {
         #[cfg(feature = "qa")]
         qa::chrome::target(&mut self.qa, "tools", &tools.response);
         tools.response.on_hover_text(t("工具"));
+        if self.muted != was_muted
+            && let Some(p) = &v.player
+        {
+            p.audio.set_muted(self.muted);
+            if !self.muted && self.volume == 0. {
+                v.show_notice(&ctx, t("音量为 0。可在“显示与音频设置”中调整。"));
+            }
+        }
     }
 
     fn bar(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
