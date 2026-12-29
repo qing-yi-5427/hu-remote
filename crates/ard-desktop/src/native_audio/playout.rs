@@ -79,14 +79,19 @@ impl Playout {
         #[cfg(feature = "qa")]
         {
             self.cleared += self.ring.queued() as u64;
-            if self.ring.stats.written != 0
-                && let Some(trial) = &mut self.trial
-            {
-                trial.discontinuity();
-            }
         }
         self.ring.reset();
         self.marks.clear();
+        self.reset_clock();
+    }
+
+    pub(super) fn reset_clock(&mut self) {
+        #[cfg(feature = "qa")]
+        if self.ring.stats.written != 0
+            && let Some(trial) = &mut self.trial
+        {
+            trial.discontinuity();
+        }
         self.device.clear();
         self.sync = AvSync::default();
         self.last_heard = None;

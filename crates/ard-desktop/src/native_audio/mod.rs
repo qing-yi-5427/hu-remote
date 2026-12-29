@@ -4,6 +4,7 @@
 mod decoder;
 mod deferral;
 mod device;
+mod endpoint;
 #[cfg(feature = "qa")]
 mod low_water;
 mod playout;
@@ -342,14 +343,22 @@ struct Playback {
 }
 
 impl Playback {
-    fn reset(&mut self) {
+    fn close_output(&mut self) {
         self.device = None;
-        self.decoder = None;
-        self.pcm.reset();
         self.stats.active = false;
         self.stats.device_buffer_samples = 0;
         self.stats.device_padding_samples = 0;
         self.stats.device_position_samples = 0;
+        #[cfg(feature = "qa")]
+        {
+            self.stats.device_elapsed_us = 0;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.close_output();
+        self.decoder = None;
+        self.pcm.reset();
         self.retry = Instant::now();
     }
 
@@ -406,19 +415,41 @@ impl Playback {
             trial.meter.arrival(frame.first_at, good && frame.lost == 0);
         }
         if self.device.is_none() {
-            match Device::open(
-                #[cfg(feature = "qa")]
-                &mut self.stats.startup,
-            ) {
-                Ok(device) => {
-                    self.device = Some(device);
-                    self.stats.device_starts += 1;
-                    self.stats.active = true;
-                    self.stats.last_error = None;
-                }
-                Err(error) => self.fail(error.into()),
-            }
+            self.open_device();
         }
+    }
+
+    fn open_device(&mut self) {
+        match Device::open(
+            #[cfg(feature = "qa")]
+            &mut self.stats.startup,
+        ) {
+            Ok(device) => {
+                self.device = Some(device);
+                self.stats.device_starts += 1;
+                self.stats.active = true;
+                self.stats.last_error = None;
+            }
+            Err(error) => self.fail(error.into()),
+        }
+    }
+
+    fn follow_output(&mut self, wake: Wake) -> Wake {
+        if !self
+            .device
+            .as_ref()
+            .and_then(|d| d.output.as_ref())
+            .is_some_and(endpoint::DefaultOutput::changed)
+        {
+            return wake;
+        }
+        // Stop the old endpoint before opening the current default. The AAC
+        // stream and PCM not yet submitted to WASAPI remain in order.
+        self.close_output();
+        self.pcm.reset_clock();
+        self.open_device();
+        // Never treat a pending event on the old handle as a new pull.
+        Wake::Control
     }
 }
 
@@ -521,6 +552,7 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
             continue;
         }
         let now = Instant::now();
+        let wake = playback.follow_output(wake);
         let render = matches!(wake, Wake::Render)
             || playback
                 .device

@@ -118,6 +118,8 @@ python -B -m unittest discover -s qa/native/audio -v
 
 静音设备脚本增补了端点使用中重置、定时器待触发时关闭、超时缺包，以及实际打开端点后向统一故障处理注入 `AUDCLNT_E_DEVICE_INVALIDATED`，等冷却结束再获取默认设备。启用补写时通过 12 项和 DLL 搜索隔离检查，关闭补写和 MMCSS 后通过 11 项和隔离检查。故障注入没有更改任何真实端点，仍需物理拔线和系统默认设备切换验证。
 
+即使旧设备仍可用，Windows 客户端也会跟随[默认播放端点变化](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-immnotificationclient-ondefaultdevicechanged)。按[注册期限](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-immdeviceenumerator-registerendpointnotificationcallback)持有回调，只置位，不保存设备 ID。工作线程合并通知并重开输出，保留 AAC 和未提交 PCM，清空旧端点的播放时钟与音画关联。真实静音端点收到测试注入的播放通知后重开一次，录音和通信角色通知均未触发重开。物理热插拔待验。
+
 ## 长测与异常定位
 
 第 62 轮约 193 秒的实机记录在 91.366 秒软件队列为 0，随后恢复到 2,880。92.818–94.270 秒之间出现一次软件欠载，储备由 2,880 升到 4,800。两次快照间收到 145 个单元，队列增加 1,440 对样本，静音设备提交量增加 70,080 对样本。监测到的无 PCM 时隙增量为 (70,080 − 145 × 480 + 1,440) ÷ 48 = 40 ms。没有解码错误或丢包。快照无法确定当时网络、调度或端点是否发生停顿，也不能判定物理声卡可闻缺口。

@@ -31,7 +31,7 @@ use windows::{
     core::{Error, Result},
 };
 
-use super::{AudioDiagnostics, AudioError, Stereo, playout::Playout};
+use super::{AudioDiagnostics, AudioError, Stereo, endpoint::DefaultOutput, playout::Playout};
 
 pub(super) struct Signal(OwnedHandle);
 
@@ -148,6 +148,7 @@ impl StreamCursor {
 }
 
 pub(super) struct Device {
+    pub(super) output: Option<DefaultOutput>,
     render: IAudioRenderClient,
     clock: IAudioClock,
     client: IAudioClient,
@@ -189,6 +190,9 @@ impl Device {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            // Subscribe first so a change during activation is not missed.
+            // Endpoint error recovery also works without notifications.
+            let output = DefaultOutput::watch(&enumerator).ok();
             let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             #[cfg(feature = "qa")]
@@ -199,6 +203,7 @@ impl Device {
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &format, None)?;
             let size = client.GetBufferSize()?;
             Self::start(
+                output,
                 client,
                 size,
                 #[cfg(feature = "qa")]
@@ -210,6 +215,7 @@ impl Device {
     }
 
     fn start(
+        output: Option<DefaultOutput>,
         client: IAudioClient,
         size: u32,
         #[cfg(feature = "qa")] startup: &mut super::preparation::Startup,
@@ -244,6 +250,7 @@ impl Device {
                 startup.mmcss = registration.is_some();
             }
             Ok(Self {
+                output,
                 _audio_thread: registration,
                 deferral: super::deferral::Deferral::open(&client, size),
                 render,

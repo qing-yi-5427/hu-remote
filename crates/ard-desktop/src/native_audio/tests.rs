@@ -82,6 +82,13 @@ fn correlate_only_presented_audio_and_split_sample_boundaries() {
     }
     p.stats(now + Duration::from_secs(2), &mut stats);
     assert!(stats.av_skew_us.is_none());
+    assert!(p.read(&mut data, 1.0, 960));
+    p.reset_clock();
+    p.played(1200, shown);
+    p.shown(stamp(now, 1), shown);
+    p.stats(shown, &mut stats);
+    assert!(stats.av_skew_us.is_none());
+    assert_eq!(stats.queued_samples, 6 * AUDIO_SAMPLES - 240);
     p.reset();
     p.conceal(50);
     p.stats(now, &mut stats);
@@ -302,6 +309,36 @@ fn muted_wasapi_device_invalidation_and_reopen() {
     assert_eq!(playback.stats.errors, 1);
     playback.pcm.stats(Instant::now(), &mut playback.stats);
     assert_eq!(playback.stats.queued_samples, AUDIO_SAMPLES);
+
+    // A default change does not necessarily invalidate the old device.
+    // Simulate a driver notifying several roles, without changing them.
+    use windows::Win32::Media::Audio::{eCapture, eCommunications, eConsole, eRender};
+    let watch = |p: &Playback, flow, role| {
+        p.device
+            .as_ref()
+            .unwrap()
+            .output
+            .as_ref()
+            .unwrap()
+            .notify(flow, role);
+    };
+    watch(&playback, eCapture, eConsole);
+    watch(&playback, eRender, eCommunications);
+    assert!(matches!(playback.follow_output(Wake::Render), Wake::Render));
+    assert_eq!(playback.stats.device_starts, 2);
+    watch(&playback, eRender, eConsole);
+    watch(&playback, eRender, eConsole);
+    assert!(matches!(
+        playback.follow_output(Wake::Render),
+        Wake::Control
+    ));
+    assert!(matches!(playback.follow_output(Wake::Render), Wake::Render));
+    assert_eq!(playback.stats.device_starts, 3);
+    assert_eq!(playback.stats.errors, 1);
+    assert!(playback.stats.active && playback.decoder.is_some());
+    playback.input(silent(time, 1, 53));
+    playback.pcm.stats(Instant::now(), &mut playback.stats);
+    assert_eq!(playback.stats.queued_samples, 2 * AUDIO_SAMPLES);
     playback.reset();
 }
 
