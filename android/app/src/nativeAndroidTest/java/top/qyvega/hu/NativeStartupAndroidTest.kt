@@ -4,6 +4,8 @@ import android.os.SystemClock
 import android.view.View
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -21,7 +23,8 @@ class NativeStartupAndroidTest {
         assertTrue(BuildConfig.DEBUG && isTestEmulator())
     }
 
-    private fun exercise(port: Int, codec: String, minimum: Long, error: String?, retry: Boolean = true) {
+    private fun exercise(port: Int, codec: String, minimum: Long, error: String?,
+                         retry: Boolean = true, expectedStage: String = "virtual_display") {
         val profile = Profile(host = "127.0.0.1", port = port, mode = "highperf", codec = codec,
             resolution = "1920x1080@1", user = "fixture")
         val prefs = Preferences(context)
@@ -34,7 +37,9 @@ class NativeStartupAndroidTest {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 val start = SystemClock.elapsedRealtime()
                 scenario.onActivity { a ->
+                    a.support.saveStats(JSONObject().put("codec", "h264").put("width", 1234))
                     a.open(profile, Login("fixture-pass"))
+                    assertTrue(JSONObject(a.support.report()).getJSONObject("video").length() == 0)
                     assertNotNull(a.session)
                 }
                 var complete = false
@@ -49,6 +54,12 @@ class NativeStartupAndroidTest {
                                 it.window?.decorView?.findViewsWithText(views, message, View.FIND_VIEWS_WITH_TEXT)
                             }
                             assertTrue("Unexpected terminal state", views.isNotEmpty())
+                            val report = JSONObject(a.support.report())
+                            assertTrue(report.getJSONObject("video").length() == 0)
+                            val stage = report.getJSONObject("failure").getString("stage")
+                            assertEquals(expectedStage, stage)
+                            assertFalse(report.toString().contains("fixture"))
+                            assertFalse(report.toString().contains(message))
                             complete = true
                         } else if (session.ready) {
                             assertTrue("Premature framebuffer or input", error == null)
@@ -80,7 +91,7 @@ class NativeStartupAndroidTest {
         exercise(15915, "h264", 5_000, "Mac 未提供可用的虚拟屏幕。请重试。")
 
     @Test fun explicitHevcDoesNotUseTheOrdinaryLoginOnFailure() =
-        exercise(15916, "hevc", 5_000, "HEVC 4:4:4 连接失败。请重试。")
+        exercise(15916, "hevc", 5_000, "HEVC 4:4:4 连接失败。请重试。", expectedStage = "media")
 
     @Test fun automaticModeCanResumeAnAuthorizedStandardVirtualScreenInPlace() =
         exercise(15917, "auto", 5_000, null)

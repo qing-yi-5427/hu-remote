@@ -71,6 +71,7 @@ internal class RemoteSession(
     private var selectedDisplay: Long?=null
     private var authFailed=false
     private var hostError=false
+    private var stage=SessionStage.CONNECT
     private var stats: SessionStats?=null
     private var showStats: TextView?=null
     private val frame=FrameLayout(a).apply { setBackgroundColor(Color.BLACK) }
@@ -93,8 +94,16 @@ internal class RemoteSession(
             exchange.onFocus()
         }
     }
-    private val loading=column().apply { gravity=Gravity.CENTER; glass(dark,26,.91f); pad(24) }
+    private val loadingCard=column().apply { gravity=Gravity.CENTER; glass(dark,26,.91f); pad(24) }
+    private val loading=scroll(loadingCard)
     private val label=text(t("正在连接"),17,ink,true).apply { gravity=Gravity.CENTER }
+    private val waitReason=hint(t("等待上一次虚拟屏幕会话结束")).apply { gravity=Gravity.CENTER; show(false) }
+    private val retryNow=button(t("立即重连"),true) {
+        if (route.session=="share" && a.canInteract && a.hasWindowFocus()) startRetry()
+    }.apply { pad(8,10); show(false) }
+    private var retryAt=0L
+    private var pendingRetry: (() -> Unit)?=null
+    private val retryTick=Runnable { refreshRetry() }
     private val dock=SessionDock(a).apply { onCollapsed = { restoreFullscreen() } }
     private val hideSystemBars=Runnable { restoreFullscreen() }
 
@@ -145,15 +154,21 @@ internal class RemoteSession(
     }
 
     fun start(testPage: String?) {
+        // A new attempt may fail before the first picture or the first sample.
+        a.support.clearStats()
         a.root.removeAllViews()
         a.root.setBackgroundColor(Color.BLACK)
         a.root.addView(frame,MATCH,MATCH)
         frame.addView(screen,MATCH,MATCH)
         screen.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
-        loading.add(ImageView(a).apply { setImageResource(R.drawable.hu) },d(54),d(54))
-        loading.add(label,gap=12)
-        loading.add(hint(profile.title).apply { gravity=Gravity.CENTER; maxLines=2 },gap=6)
-        loading.add(button(t("取消")) { end() },gap=19)
+        loadingCard.add(ImageView(a).apply { setImageResource(R.drawable.hu) },d(54),d(54))
+        loadingCard.add(label,gap=12)
+        loadingCard.add(hint(profile.title).apply { gravity=Gravity.CENTER; maxLines=2 },gap=6)
+        loadingCard.add(waitReason,gap=6)
+        loadingCard.add(row().apply {
+            add(button(t("取消")) { end() },0,WRAP,1f)
+            add(retryNow,0,WRAP,1f,10)
+        },gap=19)
         frame.addView(loading, FrameLayout.LayoutParams(minOf(d(342),a.windowManager.currentWindowMetrics.bounds.width()-d(30)),WRAP,Gravity.CENTER))
         frame.addView(dock,FrameLayout.LayoutParams(MATCH,WRAP,Gravity.TOP))
         frame.addView(shelf,FrameLayout.LayoutParams(WRAP,WRAP,Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM))
@@ -163,6 +178,43 @@ internal class RemoteSession(
         dock.visibility=View.GONE
         if (testPage!=null && BuildConfig.DEBUG) loading.show(false)
         dial(testPage)
+    }
+
+    // The viewer owns the attempt budget. One pending action can be consumed
+    // by its deadline or the user, never by both. Virtual sessions must wait.
+    fun reconnectAfter(ms: Long, action: () -> Unit) {
+        if (ended || ready || a.session !== this) return
+        pendingRetry=action
+        retryAt=SystemClock.elapsedRealtime()+ms
+        waitReason.show(route.session!="share")
+        retryNow.show(route.session=="share" && ms>=1000L)
+        refreshRetry()
+    }
+
+    private fun refreshRetry() {
+        if (pendingRetry==null) return
+        handler.removeCallbacks(retryTick)
+        val left=retryAt-SystemClock.elapsedRealtime()
+        if (left<=0L) return startRetry()
+        val visible=outputVisible && a.canInteract
+        if (visible) label.text=t("%d 秒后自动重连").replace("%d",((left+999)/1000).toString())
+        // No countdown wakeups while hidden. Resume accounts for deep sleep.
+        handler.postDelayed(retryTick,if (visible) (left-1)%1000+1 else left)
+    }
+
+    private fun cancelRetry() {
+        pendingRetry=null
+        handler.removeCallbacks(retryTick)
+        retryNow.show(false)
+        waitReason.show(false)
+    }
+
+    private fun startRetry() {
+        val action=pendingRetry ?: return
+        cancelRetry()
+        if (ended || ready || a.session !== this || expireBackground()) return
+        label.text=t("正在重连")
+        action()
     }
 
     private fun timeoutAfter(ms: Long) {
@@ -176,12 +228,14 @@ internal class RemoteSession(
     fun preparingPicture(virtual: Boolean) {
         if (ended || ready) return
         timeoutAfter(75_000)
+        stage=if (virtual) SessionStage.VIRTUAL_DISPLAY else SessionStage.FIRST_PICTURE
         label.text=t(if (virtual) "正在创建虚拟屏" else "已连接，正在接收画面")
     }
 
     private fun dial(testPage: String?) {
         if (ended || expireBackground()) return
         val target=route
+        stage=if (target.ssh) SessionStage.SSH else SessionStage.CONNECT
         val wakeAddress=target.wake.takeUnless { wakeSent }.orEmpty()
         wakeSent=true
         timeoutAfter(if (profile.auth=="account") 55_000 else 135_000)
@@ -202,6 +256,7 @@ internal class RemoteSession(
                     if (ended || expireBackground()) { connection.close(); tunnel?.close(); return@runOnUiThread }
                     relay=connection
                     ssh=tunnel
+                    stage=SessionStage.CONNECT
                     runCatching {
                         viewer=Viewer(a,this,screen,connection,testPage)
                         web?.apply {
@@ -265,6 +320,7 @@ internal class RemoteSession(
         val fallback=route.canFallbackToSsh && !authenticated && relay?.claimSshFallback()==true
         val reopen=route.ssh && canReopenTunnel && ssh?.isConnected==false && a.prefs.flag("reconnect",true)
         if (!fallback && !reopen) return false
+        cancelRetry()
         canReopenTunnel=false
         suspendInput()
         authenticated=false
@@ -287,7 +343,7 @@ internal class RemoteSession(
         // A fresh target can dial immediately. An old virtual desktop must
         // be allowed to retire before another desktop can be requested.
         if (reopen && route.session != "share") {
-            handler.postDelayed({ if (!ended && a.session === this) dial(null) },6000L)
+            reconnectAfter(6000L) { dial(null) }
         } else dial(null)
         return true
     }
@@ -298,8 +354,9 @@ internal class RemoteSession(
         when (kind) {
             "loaded" -> label.text=t("正在连接")
             "status" -> when(data.optString("event")) {
-                "authenticating" -> label.text=t("正在验证账户")
+                "authenticating" -> { stage=SessionStage.LOGIN; label.text=t("正在验证账户") }
                 "signin" -> if (profile.auth=="account" && !authFailed) {
+                    stage=SessionStage.LOGIN
                     label.text=t("正在验证账户")
                     command("login",JSONObject().put("user",profile.user).put("password",login.password))
                 }
@@ -310,19 +367,20 @@ internal class RemoteSession(
                             .onFailure { a.notice(t("无法保存设备")) }.isSuccess
                     }
                 }
-                "virtual-display-requested" -> label.text=t("正在创建虚拟屏")
-                "waiting-picture" -> label.text=t("已连接，正在接收画面")
+                "virtual-display-requested" -> { stage=SessionStage.VIRTUAL_DISPLAY; label.text=t("正在创建虚拟屏") }
+                "waiting-picture" -> { stage=SessionStage.FIRST_PICTURE; label.text=t("已连接，正在接收画面") }
                 "mirraWin:ready" -> connected()
                 "mirraWin:ended" -> suspendInput()
                 "virtual-display-ended" -> end()
             }
-            "authError" -> authFailed=true
-            "hostError" -> hostError=true
+            "authError" -> { authFailed=true; stage=SessionStage.LOGIN }
+            "hostError" -> { hostError=true; stage=SessionStage.IDENTITY }
             "state" -> when (value) {
                 "connecting" -> label.text=t("正在连接")
                 "reconnecting","disconnected" -> {
                     val source=viewer
                     if (value=="reconnecting") {
+                        stage=SessionStage.RECONNECT
                         suspendInput()
                         displays=JSONArray()
                         selectedDisplay=null
@@ -339,7 +397,10 @@ internal class RemoteSession(
                     }
                 }
             }
-            "consent" -> if (value=="waiting") label.text=t("等待 Mac 允许")
+            "consent" -> if (value=="waiting") {
+                stage=SessionStage.APPROVAL
+                label.text=t("等待 Mac 允许")
+            }
             "trackpad" -> web?.nativeMagnifyAvailable=data.optBoolean("magnify")
             "keyboard" -> if (ready && !observing) web?.setKeyboard(data.optBoolean("show"),true)
             "displays" -> {
@@ -381,7 +442,9 @@ internal class RemoteSession(
         showStats?.text=statsText()
         canReopenTunnel=route.ssh
         handler.removeCallbacks(timeout)
+        cancelRetry()
         ready=true
+        stage=SessionStage.STREAMING
         updatePip()
         if (miniRequested) command("mini",JSONObject().put("active",true))
         loading.show(false)
@@ -731,6 +794,7 @@ internal class RemoteSession(
         // Android can abort entry after accepting the PiP request. A resumed
         // full-size activity must release the miniature layout/input hold.
         if (miniRequested != a.isInPictureInPictureMode) mini(a.isInPictureInPictureMode)
+        refreshRetry()
         syncWifi()
         web?.inputForeground=a.canInteract
         if (ready) {
@@ -777,11 +841,14 @@ internal class RemoteSession(
         else showTools()
     }
 
-    fun fail(message: String, retry: Boolean = false) =
+    fun fail(message: String, retry: Boolean = false, at: SessionStage = stage) {
+        stage=at
         finishWithNotice(message, retry, backgroundTimeout=false)
+    }
 
     private fun finishWithNotice(message: String, retry: Boolean, backgroundTimeout: Boolean) {
         if (ended) return
+        a.support.recordFailure(if (backgroundTimeout) SessionStage.BACKGROUND_TIMEOUT else stage,firstPictureMs)
         end()
         if (a.isFinishing || a.isDestroyed) return
         val choices = if (retry && saved && profile.auth=="account" && profile.remember && !authFailed && !hostError) {
@@ -799,6 +866,7 @@ internal class RemoteSession(
         ready=false
         updatePip()
         clearBackgroundLimit()
+        cancelRetry()
         handler.removeCallbacksAndMessages(null)
         screen.viewTreeObserver.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener)
         a.dialogs.toList().forEach { it.dismiss() }

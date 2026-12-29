@@ -231,6 +231,9 @@ SSH 主机指纹已更改，连接已阻止	SSH 主機指紋已變更，已阻�
 无法建立连接	無法建立連線	Couldn’t connect	接続できません	연결할 수 없습니다	Keine Verbindung möglich	Connexion impossible	No se pudo conectar
 正在验证账户	正在驗證帳號	Verifying account…	アカウントを確認中…	계정 확인 중…	Account wird geprüft…	Vérification du compte…	Verificando cuenta…
 正在创建虚拟屏	正在建立虛擬螢幕	Creating virtual display…	仮想ディスプレイを作成中…	가상 디스플레이 생성 중…	Virtuelles Display wird erstellt…	Création de l’écran virtuel…	Creando pantalla virtual…
+%d 秒后自动重连	%d 秒後自動重新連線	Reconnecting in %d s	%d 秒後に自動で再接続	%d초 후 자동으로 다시 연결	Erneute Verbindung in %d s	Reconnexion dans %d s	Reconexión en %d s
+立即重连	立即重新連線	Retry now	今すぐ再接続	지금 다시 연결	Jetzt verbinden	Réessayer	Reintentar
+等待上一次虚拟屏幕会话结束	等待上一次虛擬螢幕連線結束	Waiting for the previous virtual display session to end	前の仮想ディスプレイの終了を待っています	이전 가상 디스플레이 세션이 끝날 때까지 기다리는 중	Die vorherige Sitzung mit virtuellem Display muss zuerst enden	En attente de la fermeture de l’écran virtuel précédent	Esperando a que se cierre la pantalla virtual anterior
 正在重连	正在重新連線	Reconnecting…	再接続中…	다시 연결 중…	Erneute Verbindung…	Reconnexion…	Reconectando…
 设备身份校验失败，请核对地址和密钥	裝置身分驗證失敗，請核對位址和金鑰	Couldn’t verify the Mac. Check the address and key.	Mac を確認できません。アドレスと鍵を確認してください。	Mac을 확인할 수 없습니다. 주소와 키를 확인하세요.	Der Mac konnte nicht überprüft werden. Prüfe Adresse und Schlüssel.	Impossible de vérifier le Mac. Vérifiez l’adresse et la clé.	No se pudo verificar el Mac. Revisa la dirección y la clave.
 登录失败，请检查账户、密码或共享权限	登入失敗，請檢查帳號、密碼或共享權限	Sign-in failed. Check your account, password and sharing permissions.	ログインできません。アカウント、パスワード、共有のアクセス権を確認してください。	로그인에 실패했습니다. 계정, 암호 및 공유 권한을 확인하세요.	Anmeldung fehlgeschlagen. Prüfe Account, Passwort und Freigaberechte.	Échec de la connexion. Vérifiez le compte, le mot de passe et les autorisations de partage.	Error al iniciar sesión. Revisa la cuenta, la contraseña y los permisos de uso compartido.

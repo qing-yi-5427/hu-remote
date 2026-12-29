@@ -398,10 +398,12 @@ internal class Viewer(
         readyAt = 0
     }
 
-    private fun mediaFailed() = s.fail(a.t("高性能连接失败，未切换到标准模式。请重试或在“编辑 Mac”中选择标准虚拟屏。"))
+    private fun mediaFailed() = s.fail(a.t("高性能连接失败，未切换到标准模式。请重试或在“编辑 Mac”中选择标准虚拟屏。"),
+        at=SessionStage.MEDIA)
 
     private fun decoderFailed() = s.fail(a.t(if (profile.codec != "hevc" && !profile.allowStandardFallback)
-        "本机无法解码此视频格式。请在“编辑 Mac”中更改视频格式或选择标准虚拟屏。" else "本机无法解码此视频格式"))
+        "本机无法解码此视频格式。请在“编辑 Mac”中更改视频格式或选择标准虚拟屏。" else "本机无法解码此视频格式"),
+        at=SessionStage.DECODER)
 
     private fun useStandard(): Boolean {
         if (nextMode != "highperf") return true
@@ -423,8 +425,10 @@ internal class Viewer(
         if (result == 4) return s.end()
         if (end == HpAttempt.End.MEDIA) return mediaFailed()
         if (result == 7 || end == HpAttempt.End.DECODER) return decoderFailed()
-        if (end == HpAttempt.End.REJECTED) return s.fail(a.t("Mac 未提供可用的虚拟屏幕。请重试。"), retry=true)
-        if (end == HpAttempt.End.HEVC) return s.fail(a.t("HEVC 4:4:4 连接失败。请重试。"), retry=true)
+        if (end == HpAttempt.End.REJECTED) return s.fail(a.t("Mac 未提供可用的虚拟屏幕。请重试。"),
+            retry=true,at=SessionStage.VIRTUAL_DISPLAY)
+        if (end == HpAttempt.End.HEVC) return s.fail(a.t("HEVC 4:4:4 连接失败。请重试。"),
+            retry=true,at=SessionStage.MEDIA)
         if (result == 2) s.event("authError", JSONObject())
         if (result == 3) s.event("hostError", JSONObject())
         val missingPicture = result == 8
@@ -435,12 +439,14 @@ internal class Viewer(
             if (delay != null) {
                 if (end?.standard == true && !useStandard()) return
                 state("reconnecting")
-                ui.postDelayed({ begin() },delay)
+                s.reconnectAfter(delay) { begin() }
                 return
             }
         }
-        if (missingPicture) return s.fail(a.t("已连接到 Mac，但没收到完整画面。请检查网络和屏幕共享设置后重试。"), retry=true)
-        if (end == HpAttempt.End.STARTUP) return s.fail(a.t("等待 Mac 启动高性能会话超时。请重试。"), retry=true)
+        if (missingPicture) return s.fail(a.t("已连接到 Mac，但没收到完整画面。请检查网络和屏幕共享设置后重试。"),
+            retry=true,at=SessionStage.FIRST_PICTURE)
+        if (end == HpAttempt.End.STARTUP) return s.fail(a.t("等待 Mac 启动高性能会话超时。请重试。"),
+            retry=true,at=SessionStage.VIRTUAL_DISPLAY)
         if (decoderError) return decoderFailed()
         state("disconnected")
     }

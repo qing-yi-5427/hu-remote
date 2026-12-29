@@ -145,11 +145,15 @@ class NativeDesktopAndroidTest {
         }
     }
 
+    private fun View.caption(label: String): View? {
+        val matches = arrayListOf<View>()
+        findViewsWithText(matches, label, View.FIND_VIEWS_WITH_TEXT)
+        return matches.singleOrNull { (it as? android.widget.TextView)?.text?.toString() == label }
+    }
+
     private fun MainActivity.option(label: String): View? {
         val root = dialogs.last { it.isShowing }.window?.decorView ?: return null
-        val matches = arrayListOf<View>()
-        root.findViewsWithText(matches, label, View.FIND_VIEWS_WITH_TEXT)
-        var option = matches.singleOrNull { (it as? android.widget.TextView)?.text?.toString() == label } ?: return null
+        var option = root.caption(label) ?: return null
         while (!option.isClickable) option = option.parent as? View ?: return null
         return option
     }
@@ -375,6 +379,39 @@ class NativeDesktopAndroidTest {
         }
     }
 
+    @Test fun interruptedDesktopCanRetryOnceOrCancelTheCountdown() {
+        FixtureLink().use { link ->
+            useDesktop(peer.copy(port=link.port,readOnly=true)) {
+                // Refuse subsequent TCP dials so the automatic 500 ms retry
+                // leads to the one-second wait, then two seconds, not five.
+                link.close()
+                for (seconds in 1..2) {
+                    await("reconnect countdown $seconds",3000) {
+                        var tapped=false
+                        onActivity { a ->
+                            val root=a.window.decorView
+                            val text=a.t("%d 秒后自动重连").replace("%d",seconds.toString())
+                            if (root.caption(text)?.isShown!=true) return@onActivity
+                            val retry=root.caption(a.t("立即重连"))?.takeIf { it.isShown } ?: return@onActivity
+                            val session=checkNotNull(a.session)
+                            assertTrue(!session.ready && session.observing)
+                            assertFalse(checkNotNull(session.web).remoteInput)
+                            if (seconds==1) {
+                                tapped=retry.performClick()
+                                assertFalse(retry.isShown)
+                                retry.performClick() // A second activation cannot start a second dial.
+                            } else {
+                                tapped=checkNotNull(root.caption(a.t("取消"))).performClick()
+                                assertNull(a.session)
+                            }
+                        }
+                        tapped
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun savedRetryKeepsLocalChoicesWithoutRewritingTheVault() {
         FixtureLink().use { link ->
             val saved = peer.copy(port=link.port, remember=true)
@@ -400,6 +437,9 @@ class NativeDesktopAndroidTest {
                         var offered = false
                         onActivity { a ->
                             if (a.session == null && a.dialogs.any { it.isShowing }) {
+                                val failure = JSONObject(a.support.report()).getJSONObject("failure")
+                                assertEquals("streaming", failure.getString("stage"))
+                                assertTrue(failure.getLong("firstPictureMs") >= 0)
                                 offered = checkNotNull(a.option(a.t("连接"))).performClick()
                             }
                         }
@@ -408,6 +448,7 @@ class NativeDesktopAndroidTest {
                     assertNotSame(original,plane())
                     onActivity { a ->
                         val next = checkNotNull(a.session)
+                        assertFalse(JSONObject(a.support.report()).has("failure"))
                         assertTrue(next.observing && next.playbackMuted)
                         assertTrue(checkNotNull(next.web).captureChoices.shortcutsSuspended)
                         assertFalse(checkNotNull(next.web).remoteInput)

@@ -16,6 +16,12 @@ import java.net.URL
 import java.security.MessageDigest
 import javax.net.ssl.HttpsURLConnection
 
+// Failure reports carry a local milestone, never a peer-supplied error or profile.
+internal enum class SessionStage {
+    CONNECT, SSH, IDENTITY, LOGIN, APPROVAL, VIRTUAL_DISPLAY, FIRST_PICTURE,
+    DECODER, MEDIA, STREAMING, RECONNECT, BACKGROUND_TIMEOUT
+}
+
 internal class Support(a: MainActivity) : Design(a) {
     private val repo = "qing-yi-5427/hu-remote"
     private val pending get() = File(a.cacheDir,"updates/hu.apk")
@@ -39,7 +45,16 @@ internal class Support(a: MainActivity) : Design(a) {
                 ?.forEach { it.delete() }
         }
     }
-    fun clearStats() { stats = JSONObject() }
+    private var failure: JSONObject? = null
+
+    fun clearStats() {
+        stats = JSONObject()
+        failure = null
+    }
+
+    fun recordFailure(stage: SessionStage, firstPictureMs: Long?) {
+        failure = JSONObject().put("stage", stage.name.lowercase()).put("firstPictureMs",firstPictureMs)
+    }
 
     fun saveStats(json: JSONObject): SessionStats {
         val sample = SessionStats(json::opt)
@@ -48,7 +63,7 @@ internal class Support(a: MainActivity) : Design(a) {
     }
     internal fun report() = JSONObject().put("app", BuildConfig.VERSION_NAME)
         .put("android",Build.VERSION.SDK_INT).apply { viewerDiagnostics(this) }
-        .put("abi",Build.SUPPORTED_ABIS.firstOrNull()).put("lastExit", lastExit).put("video",stats)
+        .put("abi",Build.SUPPORTED_ABIS.firstOrNull()).put("lastExit", lastExit).put("video",stats).put("failure",failure)
         .put("id",java.util.UUID.randomUUID().toString()).toString(2)
 
     fun feedback() {
