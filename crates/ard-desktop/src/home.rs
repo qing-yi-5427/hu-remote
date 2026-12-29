@@ -1014,9 +1014,7 @@ impl App {
             ui.checkbox(&mut self.profile.keep_awake, t("会话期间保持 Mac 唤醒"))
                 .on_hover_text(t("需要在 Mac 上启用远程登录（SSH），并允许此 Mac 账户登录。会话期间防止 Mac 因空闲熄屏或休眠，实体显示器也可能保持亮起。"));
         }
-        ui.add_enabled_ui(self.profile.auth==Auth::Mac && !self.profile.ssh, |ui|{
-            ui.checkbox(&mut self.profile.reduced_color,t("降低色彩带宽"));
-        });
+        crate::quality::preference(ui, &mut self.profile);
         if self.profile.screen == ScreenMode::Dynamic {
             ui.horizontal_wrapped(|ui| {
                 if theme::button(ui, t("兼容连接"), false)

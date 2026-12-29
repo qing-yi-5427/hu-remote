@@ -11,8 +11,8 @@ use super::{
     t, theme, vec2,
 };
 use crate::i18n::tf;
+use ard_core::RemoteInfo;
 use ard_core::hp_control::{VideoCodec, feedback::NetworkStats};
-use ard_core::{FrameQuality, RemoteInfo};
 use egui::{ColorImage, Context, TextureHandle, Ui};
 use report::Report;
 use std::{io::Cursor, sync::Arc};
@@ -205,15 +205,7 @@ impl Panel {
             "共享控制"
         };
         ui.label(format!("{} · {}", t(session), t(mode)));
-        let quality = info.quality.map(|q| {
-            t(match q {
-                FrameQuality::FullColor => "全彩",
-                FrameQuality::ReducedColor => "数千色",
-                FrameQuality::Adaptive => "自适应",
-                FrameQuality::Gray16 => "16 阶灰度",
-                FrameQuality::Halftone => "半色调",
-            })
-        });
+        let quality = info.quality.map(|q| crate::quality::label(Some(q)));
         let tunnel = if info.encrypted {
             "ARD · AES-128-CBC"
         } else {

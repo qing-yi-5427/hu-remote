@@ -87,15 +87,9 @@ mod tests {
             let n = |i: usize| fields[i].parse::<u16>().unwrap();
             match fields[0] {
                 "quality" => {
-                    use crate::FrameQuality::*;
                     let preset = match fields[1] {
-                        "millions" => FullColor,
-                        "thousands" => ReducedColor,
-                        "gray" => Gray16,
-                        "halftone" => Halftone,
-                        "adaptive" => Adaptive,
-                        "highperf" => FullColor,
-                        _ => panic!("unknown preset"),
+                        "highperf" => crate::FrameQuality::FullColor,
+                        code => crate::FrameQuality::from_code(code).expect("known preset"),
                     };
                     assert_eq!(
                         crate::protocol::apple_encodings(preset, true, fields[1] == "highperf"),

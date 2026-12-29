@@ -49,6 +49,44 @@ fn setup() -> (MemoryRfb, SessionControl, PointerState) {
 }
 
 #[test]
+fn standard_quality_switch_keeps_the_selected_display_and_does_not_require_control() {
+    use FrameQuality::*;
+    let (mut rfb, c, mut state) = setup();
+    assert_eq!(c.standard_quality(), None);
+    assert!(c.set_standard_quality(Some(Adaptive)).is_err());
+    rfb.shared.advanced.info.lock().unwrap().quality = Some(FullColor);
+    detail(&mut rfb, &[(6, 0, 1, true), (9, -1, 0, false)]);
+    c.select_display(Some(9)).unwrap();
+    let _ = drain(&rfb, &mut state);
+    for (quality, first) in [
+        (Gray16, 1001_i32),
+        (Halftone, 1000),
+        (Adaptive, 1011),
+        (ReducedColor, 1002),
+        (FullColor, 16),
+    ] {
+        c.set_standard_quality(Some(quality)).unwrap();
+        let bytes = drain(&rfb, &mut state);
+        assert_eq!(bytes[0], 2);
+        assert_eq!(bytes[4..8], first.to_be_bytes());
+        let n = 4 + 4 * u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
+        assert_eq!(bytes[n..n + 8], select_message(Some(9)));
+        assert_eq!(bytes[n + 8..n + 18], [3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
+        assert_eq!(
+            bytes[n + 18..],
+            [9, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1]
+        );
+        assert_eq!(c.standard_quality(), Some(quality));
+        c.set_standard_quality(Some(quality)).unwrap();
+        assert!(drain(&rfb, &mut state).is_empty());
+    }
+    c.set_standard_quality(Some(Adaptive)).unwrap();
+    assert_eq!(c.set_standard_quality(None).unwrap(), FullColor);
+    let _ = drain(&rfb, &mut state);
+    assert_eq!(c.standard_quality(), Some(FullColor));
+}
+
+#[test]
 fn a_monitor_request_cancels_confirmation_before_any_reply() {
     let (mut rfb, c) = advanced_rfb(false);
     rfb.shared.advanced.selection.lock().unwrap().prefer_main = true;

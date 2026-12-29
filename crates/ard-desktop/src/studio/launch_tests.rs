@@ -47,7 +47,7 @@ fn direct_profiles_cross_both_sides_of_the_launch_contract() {
         reverse_scroll: true,
         reconnect: false,
         allow_standard_fallback: false,
-        reduced_color: true,
+        quality: Some(ard_core::FrameQuality::ReducedColor),
         ..Profile::default()
     };
     profiles::store(&path, std::slice::from_ref(&profile)).unwrap();
@@ -87,7 +87,8 @@ fn direct_profiles_cross_both_sides_of_the_launch_contract() {
                     actual.clipboard_to_windows,
                     app.profile.clipboard_to_windows
                 );
-                assert!(actual.keep_awake && actual.reverse_scroll && actual.reduced_color);
+                assert!(actual.keep_awake && actual.reverse_scroll);
+                assert_eq!(actual.quality, Some(ard_core::FrameQuality::ReducedColor));
                 assert!(actual.virtual_display && !actual.reconnect && !actual.remember);
             }
         }
@@ -143,5 +144,14 @@ fn old_saved_profile_shared_and_tunneled_choices_do_not_cross_over() {
     assert!(tunnel.profile.fallback.is_empty() && !tunnel.profile.keep_awake);
     assert!(tunnel.awake_user.is_none() && !tunnel.hp());
     assert_eq!(tunnel.plan().unwrap().main.label(), "[::1]:5900");
+    #[cfg(not(feature = "legacy"))]
+    {
+        use ard_core::FrameQuality::*;
+        for quality in [FullColor, ReducedColor, Gray16, Halftone, Adaptive] {
+            app.profile.quality = Some(quality);
+            let plan = open(&app, true).plan().unwrap();
+            assert_eq!(plan.profile.quality, Some(quality));
+        }
+    }
     assert_eq!(fs::read(path).unwrap(), old);
 }

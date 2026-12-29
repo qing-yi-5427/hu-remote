@@ -36,6 +36,9 @@ pub struct AdvancedOptions {
     /// the first wire record. Only local UI can resume permitted control.
     pub resume_as_viewer: bool,
     pub prefer_main: bool,
+    /// An explicit user choice applies to standard pixels, including an
+    /// authorized fallback. Leave the HP negotiation itself unchanged.
+    pub standard_quality: Option<crate::FrameQuality>,
     /// Only carry a local selection across retries of the same shared desktop.
     pub resume_monitor: Option<crate::MonitorChoice>,
     /// Width and height in Mac points, followed by backing scale (1 or 2).
@@ -95,6 +98,8 @@ pub(crate) struct AdvancedState {
     pub transfer: Mutex<Option<crate::exchange::Job>>,
     pub reads: Mutex<crate::exchange::Reads>,
     pub info: Mutex<crate::RemoteInfo>,
+    pub standard_quality: Option<crate::FrameQuality>,
+    pub automatic_quality: crate::FrameQuality,
     pub bitmap: [u8; 16],
     pub observe_only: bool,
     pub view_only: AccessFlag,
@@ -126,6 +131,8 @@ impl AdvancedState {
             transfer: Mutex::default(),
             reads: Mutex::default(),
             info: Mutex::default(),
+            standard_quality: options.standard_quality,
+            automatic_quality: Default::default(),
             bitmap,
             observe_only,
             display,

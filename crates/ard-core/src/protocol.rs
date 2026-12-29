@@ -110,17 +110,26 @@ fn auto_update(width: u16, height: u16) -> [u8; 16] {
 }
 
 fn request_update(
-    writer: &Mutex<Outbound<impl Write>>,
+    out: &mut Outbound<impl Write>,
+    shared: &Shared,
     width: u16,
     height: u16,
-    native: bool,
+    initial: bool,
 ) -> io::Result<()> {
-    if width > 0 && height > 0 {
-        let mut outbound = writer.lock().unwrap();
-        outbound.send(&full_request(width, height, false))?;
-        if native {
-            outbound.send(&auto_update(width, height))?;
-        }
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let quiet = !initial
+        && shared
+            .advanced
+            .route
+            .as_ref()
+            .is_some_and(|r| r.quiet.load(Ordering::Acquire));
+    if !quiet {
+        out.send(&full_request(width, height, false))?;
+    }
+    if shared.native {
+        out.send(&auto_update(width, height))?;
     }
     Ok(())
 }
@@ -131,25 +140,21 @@ fn refresh_rfb(
     width: u16,
     height: u16,
 ) -> io::Result<()> {
-    if let Some(route) = shared.advanced.route.as_ref()
-        && route.quiet.load(Ordering::Acquire)
-    {
-        if width > 0 && height > 0 {
-            send(writer, &auto_update(width, height))?;
-        }
-        Ok(())
-    } else {
-        request_update(writer, width, height, shared.native)
-    }
+    request_update(&mut writer.lock().unwrap(), shared, width, height, false)
 }
 
 pub(crate) fn resume_rfb(writer: &Mutex<Outbound<impl Write>>, shared: &Shared) -> io::Result<()> {
-    send(
-        writer,
-        &apple_encodings(FrameQuality::Adaptive, true, false),
-    )?;
+    let quality = shared
+        .advanced
+        .standard_quality
+        .unwrap_or(FrameQuality::Adaptive);
     let (w, h) = shared.dimensions();
-    refresh_rfb(writer, shared, w, h)
+    let mut out = writer.lock().unwrap();
+    out.send(&apple_encodings(quality, true, false))?;
+    request_update(&mut out, shared, w, h, false)?;
+    drop(out);
+    shared.advanced.info.lock().unwrap().quality = Some(quality);
+    Ok(())
 }
 
 /// Apple selects the first supported data encoding. High performance has
@@ -205,6 +210,7 @@ pub(crate) fn setup(
         viewer[34..45].copy_from_slice(&[0xb0, 0, 0x0c, 0x03, 0x90, 0, 0, 0, 0, 0, 0x40]);
         let route = shared.advanced.route.as_ref();
         let hp = route.is_some_and(|r| r.hp());
+        let quality = shared.advanced.standard_quality.unwrap_or(quality);
         let encodings = apple_encodings(quality, shared.advanced.enabled, hp);
         if shared.advanced.enabled {
             shared.advanced.info.lock().unwrap().quality =
@@ -231,13 +237,14 @@ pub(crate) fn setup(
         send(writer, &PIXEL_FORMAT)?;
         send(writer, &set_encodings(STANDARD_ENCODINGS))?;
     }
-    request_update(writer, width, height, shared.native)
+    request_update(&mut writer.lock().unwrap(), shared, width, height, true)
 }
 
 pub(crate) enum Input {
     Video(Signal),
     ViewportChanged,
     SelectDisplay(Option<u32>),
+    Quality(FrameQuality),
     /// Apply the latest automatic choice without committing a user choice.
     ReconcileDisplay,
     ViewOnly(bool),
@@ -598,6 +605,25 @@ impl Input {
                 let enabled = enabled && shared.advanced.writable().is_ok();
                 shared.clipboard_sync.store(enabled, Ordering::Release);
                 send(writer, &clipboard_sync(enabled))?;
+            }
+            Self::Quality(quality) => {
+                let ext = &shared.advanced;
+                if shared
+                    .standard_quality()
+                    .is_none_or(|current| current == quality)
+                {
+                    return Ok(());
+                }
+                // Repeat the choice already sent by this writer, never a stale
+                // menu snapshot. A quality change does not switch monitors.
+                let mut out = writer.lock().unwrap();
+                out.send(&apple_encodings(quality, true, false))?;
+                if ext.display == crate::DisplayMode::Shared {
+                    out.send(&select_message(state.sent_display))?;
+                }
+                request_update(&mut out, shared, width, height, false)?;
+                drop(out);
+                ext.info.lock().unwrap().quality = Some(quality);
             }
             Self::Refresh => refresh_rfb(writer, shared, width, height)?,
         }

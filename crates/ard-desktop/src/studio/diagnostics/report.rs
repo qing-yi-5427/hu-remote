@@ -6,12 +6,14 @@
 //! Keep profiles, credentials, desktop names, avatars, clipboard contents,
 //! addresses, source identifiers and raw transport state out of both.
 
-use super::{FrameQuality, RemoteInfo, State, Studio, Viewer};
+use super::{RemoteInfo, State, Studio, Viewer};
 use crate::{
     native_audio::AudioDiagnostics,
     studio::{AwakeStatus, media::Snapshot},
 };
-use ard_core::{SessionStats, hp_control::feedback::NetworkStats, hp_media::VideoCodec};
+use ard_core::{
+    FrameQuality, SessionStats, hp_control::feedback::NetworkStats, hp_media::VideoCodec,
+};
 use serde_json::{Value, json};
 use std::time::Instant;
 use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetSystemTime};
@@ -24,16 +26,6 @@ fn utc() -> String {
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
     )
-}
-
-fn quality(q: FrameQuality) -> &'static str {
-    match q {
-        FrameQuality::Halftone => "halftone",
-        FrameQuality::Gray16 => "gray",
-        FrameQuality::ReducedColor => "thousands",
-        FrameQuality::FullColor => "millions",
-        FrameQuality::Adaptive => "adaptive",
-    }
 }
 
 fn network(index: usize, stats: NetworkStats) -> Value {
@@ -49,7 +41,7 @@ fn base(info: &RemoteInfo, desktop: (u16, u16), stats: SessionStats, read_only: 
     json!({
         "product": "互", "version": env!("CARGO_PKG_VERSION"), "time": utc(),
         "connected": true, "encrypted": info.encrypted, "viewOnly": read_only,
-        "desktop": desktop, "quality": info.quality.map(quality),
+        "desktop": desktop, "quality": info.quality.map(FrameQuality::code),
         "video": "inactive", "renderer": "egui-glow",
         "rfb": {
             "receivedBytes": stats.received_bytes, "decodedUpdates": stats.decoded_updates,

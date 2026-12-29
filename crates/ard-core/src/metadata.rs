@@ -24,7 +24,7 @@ pub struct RemoteInfo {
     /// Some older senders use a square 32-bit bitmap instead of a PNG.
     /// The two source representations never coexist for the same user.
     pub avatar_raw: Option<Arc<[u8]>>,
-    /// ARD desktop encoding preference sent during setup, independent of
+    /// Latest ARD desktop encoding preference sent to the Mac, independent of
     /// the negotiated high-performance codec.
     pub quality: Option<crate::FrameQuality>,
     /// True only once both directions have switched to the ARD tunnel.

@@ -131,7 +131,7 @@ impl Config {
             allow_standard_fallback: get("--standard-fallback") != Some("0"),
             reverse_scroll: on("--reverse-scroll"),
             read_only: on("--view-only"),
-            reduced_color: on("--reduced-color"),
+            quality: crate::quality::parse(on("--reduced-color"), get("--standard-quality")),
             keep_awake: on("--keep-awake") && !ssh,
             key_layout: get("--modifier-layout")
                 .and_then(ModifierLayout::from_code)

@@ -176,6 +176,7 @@ impl Studio {
                         };
                         ui.close();
                     }
+                    v.quality_menu(ui);
                     if !self.config.is_virtual() {
                         v.monitor_menu(ui, false, |_name, _row| {
                             #[cfg(feature = "qa")]

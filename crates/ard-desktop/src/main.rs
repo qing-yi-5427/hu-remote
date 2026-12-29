@@ -9,6 +9,7 @@ mod licenses;
 mod native_audio;
 mod profile_save;
 mod profiles;
+mod quality;
 mod studio;
 mod studio_launch;
 use profile_save::PendingProfileSave;
@@ -435,7 +436,8 @@ impl App {
                 } else {
                     ScreenMode::Original
                 };
-                self.profile.reduced_color = std::env::var_os("MACDESK_QA_REDUCED_COLOR").is_some();
+                self.profile.quality = std::env::var_os("MACDESK_QA_REDUCED_COLOR")
+                    .map(|_| ard_core::FrameQuality::ReducedColor);
                 self.password =
                     Zeroizing::new(std::env::var("MACDESK_QA_PASSWORD").unwrap_or_default());
                 if !studio {
@@ -623,8 +625,12 @@ impl App {
         if !self.profile.reconnect {
             command.arg("--reconnect").arg("0");
         }
-        if self.profile.reduced_color {
-            command.arg("--reduced-color").arg("1");
+        if let Some(choice) = self.profile.quality {
+            if choice == ard_core::FrameQuality::ReducedColor {
+                command.arg("--reduced-color").arg("1");
+            } else if !cfg!(feature = "legacy") {
+                command.args(["--standard-quality", choice.code()]);
+            }
         }
         if let Some(ssh) = ssh {
             command
@@ -1119,6 +1125,7 @@ impl App {
                     if let (Some(viewer), Some(plan)) = (&self.viewer, &mut self.plan) {
                         self.resume_view = Some(viewer.view_position());
                         plan.profile.clipboard = viewer.clipboard_enabled();
+                        plan.profile.quality = viewer.profile.quality;
                         if let Some(ext) = &mut plan.advanced {
                             ext.resume_monitor = viewer.control.monitor_choice();
                         }

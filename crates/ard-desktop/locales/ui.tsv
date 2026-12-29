@@ -628,3 +628,12 @@ IP、主机名或 vnc:// 地址	IP address, hostname, or vnc:// address
 已保持 Mac 分辨率，调整窗口只缩放画面。	Mac resolution locked. Resizing the window scales the picture.
 Mac 分辨率将继续跟随窗口。	Mac resolution will follow the window again.
 已保持当前分辨率。更改虚拟屏尺寸或在“工具”中取消保持即可恢复调整。	Resolution is locked. Change the virtual screen size or clear “Keep current resolution” in Tools.
+标准画质	Standard picture quality
+标准画质 · {}	Quality · {}
+自动选择会在 SSH 或公网连接时降低色彩带宽。高性能视频不受影响。	Auto uses fewer colors over SSH or public addresses. High Performance video is unaffected.
+标准画面保留全彩，可能需要更多带宽。	Standard sessions use full color, which may need more bandwidth.
+允许 Mac 按画面内容压缩色彩，减少带宽占用。	Let the Mac compress colors based on screen content to save bandwidth.
+仅降低标准画面的色彩带宽，不影响高性能视频。	Use fewer colors in standard sessions. High Performance video is unaffected.
+只影响本次连接，自动重连时保留。	Kept during automatic retries for this session only.
+已请求标准画质 · {}	Requested standard quality · {}
+当前会话不支持切换标准画质。	Standard quality is unavailable in this session.

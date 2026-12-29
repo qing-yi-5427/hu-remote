@@ -79,6 +79,7 @@ struct Studio {
     minimized: bool,
     state: State,
     resume_monitor: Option<MonitorChoice>,
+    session_quality: Option<ard_core::FrameQuality>,
     resume_view: Option<crate::viewer::ViewPosition>,
     awake: Option<KeepAwake>,
     awake_status: Option<Receiver<AwakeStatus>>,
@@ -201,6 +202,7 @@ impl Studio {
             minimized: false,
             state: State::Idle,
             resume_monitor: None,
+            session_quality: None,
             resume_view: None,
             awake: None,
             awake_status: None,
@@ -273,6 +275,7 @@ impl Studio {
         if self.failures == 0 {
             self.standard_retry = false;
             self.resume_monitor = None;
+            self.session_quality = self.config.profile.quality;
             self.resume_view = None;
         }
         self.reap(ctx);
@@ -300,11 +303,13 @@ impl Studio {
         }
         let video = self.prepare_video(ctx, req, plan.profile.read_only)?;
         plan.color = ard_core::FrameQuality::Adaptive;
+        plan.profile.quality = self.session_quality;
         plan.advanced = Some(AdvancedOptions {
             view_only: plan.profile.read_only,
             resume_as_viewer: self.paused_control,
             prefer_main: true,
             resume_monitor: self.resume_monitor,
+            standard_quality: None,
             virtual_size: req.map(|r| (r.width, r.height, r.scale)),
             video,
             choose_display: self.selection.handler(&self.config, ctx),
@@ -357,6 +362,7 @@ impl Studio {
         debug_assert!(self.viewer.is_none() || self.pending.is_none());
         if let Some(mut viewer) = self.viewer.take() {
             self.resume_monitor = viewer.control.monitor_choice();
+            self.session_quality = viewer.profile.quality;
             self.resume_view = Some(viewer.view_position());
             // The immutable permission came from login. Keep a controller's
             // local choice distinct across loss and reconnect.

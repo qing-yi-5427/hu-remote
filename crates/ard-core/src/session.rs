@@ -301,6 +301,26 @@ impl SessionControl {
             .monitor_choice()
     }
 
+    /// The desktop encoding the client last requested. A high-performance
+    /// stream and a still-gated virtual framebuffer are not standard desktops.
+    pub fn standard_quality(&self) -> Option<FrameQuality> {
+        self.shared.standard_quality()
+    }
+
+    /// None restores the recommendation for this connection, including
+    /// tunneled or fallback routes whose local socket looks like loopback.
+    pub fn set_standard_quality(
+        &self,
+        choice: Option<FrameQuality>,
+    ) -> Result<FrameQuality, Error> {
+        if self.standard_quality().is_none() {
+            return Err(Error::Input("当前会话不支持切换标准画质。"));
+        }
+        let quality = choice.unwrap_or(self.shared.advanced.automatic_quality);
+        self.shared.queue(Input::Quality(quality))?;
+        Ok(quality)
+    }
+
     pub fn select_display(&self, id: Option<u32>) -> Result<(), Error> {
         let ext = &self.shared.advanced;
         if !ext.enabled || !self.shared.native || ext.display == DisplayMode::Virtual {
@@ -641,6 +661,14 @@ impl Mailbox {
 }
 
 impl Shared {
+    pub(crate) fn standard_quality(&self) -> Option<FrameQuality> {
+        let ext = &self.advanced;
+        if !self.native || !ext.enabled || !ext.rfb_allowed() || !ext.exchange_allowed() {
+            return None;
+        }
+        ext.info.lock().unwrap().quality
+    }
+
     pub(crate) fn send_event(&self, event: Event) {
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -882,6 +910,7 @@ impl Shared {
             // An active transfer can always be stopped. The writer only
             // cancels the matching job id, even across a route transition.
             Input::Refresh
+            | Input::Quality(_)
             | Input::SelectDisplay(_)
             | Input::ReconcileDisplay
             | Input::ClipboardSync { .. }
@@ -1369,6 +1398,13 @@ fn open_session(
         let video = video.filter(|_| crate::hp_control::offers_high_performance(&init.bitmap));
         ext.route = Some(crate::video::Route::new(virtual_granted, video, request)?);
     }
+    // HP always starts with adaptive as its standard fallback. A fresh
+    // standard dial evaluates the real peer again.
+    ext.automatic_quality = if ext.route.as_ref().is_some_and(|r| r.hp()) {
+        FrameQuality::Adaptive
+    } else {
+        quality
+    };
     drop(options);
     let native = init.native;
     let (events, receiver) = EventQueue::channel();
@@ -1652,6 +1688,41 @@ mod tests {
         assert!(matches!(rfb.events.try_recv(), Ok(Event::SystemCursor(7))));
         route.cursor_event(&shared, None);
         rfb.no_frame();
+    }
+
+    #[test]
+    fn standard_quality_is_only_applied_after_authorized_hp_fallback() {
+        use crate::{
+            hp_control::{Failure, VideoCodec},
+            video::{Route, VideoOptions},
+        };
+        use FrameQuality::*;
+        let mut rfb = MemoryRfb::new();
+        let video = VideoOptions::new(VideoCodec::H264, Arc::new(|_| {}));
+        let ext = &mut Arc::get_mut(&mut rfb.shared).unwrap().advanced;
+        ext.enabled = true;
+        ext.standard_quality = Some(Gray16);
+        ext.route = Some(Route::new(true, Some(video), None).unwrap());
+        let shared = &rfb.shared;
+        let route = shared.advanced.route.as_ref().unwrap();
+        setup(shared, &rfb.outbound, 2, 1, ReducedColor).unwrap();
+        let login = std::mem::take(&mut rfb.outbound.lock().unwrap().inner);
+        let hp = crate::protocol::apple_encodings(Adaptive, true, true);
+        assert!(login.windows(hp.len()).any(|v| v == hp));
+        route.encrypted();
+        assert_eq!(shared.standard_quality(), None);
+        Input::Quality(Halftone)
+            .send(&rfb.outbound, shared, &mut PointerState::default())
+            .unwrap();
+        assert!(rfb.outbound.lock().unwrap().inner.is_empty());
+        assert_eq!(
+            route.finish_hp(Failure::NoMessage1, false),
+            crate::VideoOutcome::Standard
+        );
+        crate::protocol::resume_rfb(&rfb.outbound, shared).unwrap();
+        let wire = &rfb.outbound.lock().unwrap().inner;
+        assert!(wire.starts_with(&crate::protocol::apple_encodings(Gray16, true, false)));
+        assert_eq!(shared.advanced.info.lock().unwrap().quality, Some(Gray16));
     }
 
     #[test]

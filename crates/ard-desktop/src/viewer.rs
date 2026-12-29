@@ -698,6 +698,7 @@ impl Viewer {
                             if !quick_monitors {
                                 self.monitor_menu(ui, false, |_, _| {});
                             }
+                            self.quality_menu(ui);
                             if ui.button(t("刷新画面")).clicked() {
                                 let _ = self.control.refresh();
                                 ui.close();

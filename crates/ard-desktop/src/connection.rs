@@ -571,10 +571,16 @@ fn open(
     } else {
         DisplayMode::Shared
     };
-    let force_reduced = plan.profile.reduced_color || tunnel.is_some();
+    // Keep the underlying network recommendation available when a user
+    // clears an override in an advanced session. Basic sessions have no menu.
+    let mut advanced = plan.advanced.clone();
+    let mut setting = plan.profile.quality;
+    if let Some(ext) = &mut advanced {
+        ext.standard_quality = setting.take();
+    }
     let quality = |peer| {
-        if apple_mode && (force_reduced || ard_links::prefers_reduced_color(peer)) {
-            FrameQuality::ReducedColor
+        if apple_mode {
+            crate::quality::resolve(setting, peer, tunnel.is_some(), plan.color)
         } else {
             plan.color
         }
@@ -585,7 +591,7 @@ fn open(
     };
     // Use the same endpoint policy, SSH ownership, cancellation and saved
     // host pin for the main viewer and the independent Studio process.
-    let session = match (local_name, plan.advanced.clone()) {
+    let session = match (local_name, advanced) {
         (true, Some(ext)) => {
             ard_core::connect_advanced(options, cancel, display, quality, local, ext)
         }

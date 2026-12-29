@@ -74,6 +74,32 @@ pub enum FrameQuality {
     Halftone,
 }
 
+impl FrameQuality {
+    /// Stable names from the original desktop presets. An automatic choice
+    /// belongs to the connection policy and has no encoding of its own.
+    pub const PRESETS: [Self; 5] = [
+        Self::FullColor,
+        Self::Adaptive,
+        Self::ReducedColor,
+        Self::Gray16,
+        Self::Halftone,
+    ];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::FullColor => "millions",
+            Self::ReducedColor => "thousands",
+            Self::Adaptive => "adaptive",
+            Self::Gray16 => "gray",
+            Self::Halftone => "halftone",
+        }
+    }
+
+    pub fn from_code(value: &str) -> Option<Self> {
+        Self::PRESETS.into_iter().find(|q| q.code() == value)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionStats {
     pub received_bytes: u64,
