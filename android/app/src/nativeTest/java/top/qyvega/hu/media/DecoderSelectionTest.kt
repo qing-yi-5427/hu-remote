@@ -18,6 +18,27 @@ class DecoderSelectionTest {
         assertEquals(544, codedVideoHeight(2160, 4))
     }
 
+    @Test fun portraitPrefersBandHardwareOnlyWithTheConfiguredRate() {
+        val bands = Device("tall", true, false, { w, h, rate ->
+            w == 1440 && h == 640 && rate == 240.0
+        }, avc.supports)
+        val devices = listOf(cpu, bands)
+        assertEquals(9, NativeVideo.formats(1440, 2560, devices, emptyList()) { false })
+        assertEquals(11, NativeVideo.formats(1440, 2560, devices, listOf(hevc)) { false })
+        assertEquals(1, NativeVideo.formats(1440, 2688, devices, emptyList()) { false })
+        assertEquals(1, NativeVideo.formats(1440, 1920, devices, emptyList()) { false })
+    }
+
+    @Test fun decoderSelectionSurvivesIncompleteVendorMetadata() {
+        val broken = Device("bad", true, true) { _, _ -> error("size") }
+        val unknown = Device("unknown", true, true, { _, _, _ -> error("rate") }, avc.supports)
+        val fast = Device("fast", true, false, { _, _, rate -> rate <= 60 }, avc.supports)
+        val devices = listOf(cpu, broken, unknown, fast)
+        assertEquals(fast, NativeVideo.preferred(devices, 1920, 1080, 1))
+        assertEquals(unknown, NativeVideo.preferred(devices, 1920, 272, 4))
+        assertEquals(cpu, NativeVideo.preferred(devices, 1440, 2560, 1))
+    }
+
     @Test fun autoUsesHardwareAtTheRequestedSizeWithoutInventingDecoderSupport() {
         val devices = listOf(avc, cpu)
         assertEquals(7, NativeVideo.formats(1440, 2560, devices, listOf(hevc)) { false })

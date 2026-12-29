@@ -13,8 +13,12 @@ import java.nio.ByteBuffer
 internal object NativeVideo {
     internal class Device(
         val name: String, val hardware: Boolean, val lowLatency: Boolean,
+        val rates: (Int, Int, Double) -> Boolean = { _, _, _ -> false },
         val supports: (Int, Int) -> Boolean,
-    )
+    ) {
+        fun atRate(w: Int, rows: Int, stripes: Int) =
+            runCatching { rates(w, rows, videoOperatingRate(stripes).toDouble()) }.getOrDefault(false)
+    }
 
     private val list by lazy { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }
     private val avc by lazy { devices(MediaFormat.MIMETYPE_VIDEO_AVC) }
@@ -23,8 +27,8 @@ internal object NativeVideo {
 
     @Suppress("DEPRECATION")
     private fun devices(mime: String): List<Device> = list.mapNotNull { info ->
-        if (info.isEncoder || info.isAlias || mime !in info.supportedTypes) return@mapNotNull null
         runCatching {
+            if (info.isEncoder || info.isAlias || mime !in info.supportedTypes) return@runCatching null
             val caps = info.getCapabilitiesForType(mime)
             if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC && !caps.colorFormats.any {
                     it == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV444Flexible ||
@@ -32,23 +36,31 @@ internal object NativeVideo {
                 }) return@runCatching null
             val video = checkNotNull(caps.videoCapabilities)
             Device(info.name, info.isHardwareAccelerated,
-                caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) { w, h ->
-                runCatching { video.isSizeSupported(w, h) }.getOrDefault(false)
-            }
+                caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency),
+                video::areSizeAndRateSupported, video::isSizeSupported)
         }.getOrNull()
-    }.sortedWith(compareByDescending<Device> { it.hardware }.thenByDescending { it.lowLatency })
+    }
+
+    internal fun preferred(devices: List<Device>, width: Int, rows: Int, stripes: Int): Device? =
+        devices.filter { runCatching { it.supports(width, rows) }.getOrDefault(false) }
+            .maxWithOrNull(compareBy({ it.hardware }, { it.atRate(width, rows, stripes) }, { it.lowLatency }))
 
     // Use the same ordered list and coded raster as engine(). AVC keeps
     // the platform decoder-by-MIME attempt when size metadata is incomplete.
     internal fun formats(width: Int, height: Int, avc: List<Device>, planar: List<Device>,
                          hasSoftwareHevc: () -> Boolean): Int {
         val rows = codedVideoHeight(height, 4)
-        val full = avc.firstOrNull { it.supports(width, height) }
-        val bands = if (full == null) avc.firstOrNull { it.supports(width, rows) } else null
-        val hevc = planar.firstOrNull { it.supports(width, rows) }
+        val full = preferred(avc, width, height, 1)
+        // A software decoder may accept a tall portrait raster that exceeds
+        // the hardware height limit. Only trade direct output for GLES when
+        // hardware explicitly covers all four input pictures per refresh.
+        val bands = if (full?.hardware == true) null else preferred(avc, width, rows, 4)?.takeIf {
+            full == null || it.hardware && it.atRate(width, rows, 4)
+        }
+        val hevc = preferred(planar, width, rows, 4)
         // The Rust selector allows a codec change only in Auto. Prefer the
         // known AVC path when both offer hardware decoding at this size.
-        val preferHevc = hevc?.hardware == true && (full ?: bands)?.hardware != true
+        val preferHevc = hevc?.hardware == true && (bands ?: full)?.hardware != true
         return (if (avc.isNotEmpty()) 1 else 0) or
             (if (hevc != null || hasSoftwareHevc()) 2 else 0) or
             (if (preferHevc) 4 else 0) or (if (bands != null) 8 else 0)
@@ -71,7 +83,7 @@ internal object NativeVideo {
     fun engine(hevc: Boolean, width: Int, height: Int, stripes: Int, parallel: Boolean = false): VideoEngine {
         val rows = codedVideoHeight(height, stripes)
         val candidates = if (hevc) planar else avc
-        val choice = candidates.firstOrNull { it.supports(width, rows) }
+        val choice = preferred(candidates, width, rows, stripes)
         if (choice != null) return VideoEngine(name = choice.name)
         if (!hevc) return VideoEngine() // Let MediaCodec handle an unreported AVC size.
         check(stripes == 4 && software)

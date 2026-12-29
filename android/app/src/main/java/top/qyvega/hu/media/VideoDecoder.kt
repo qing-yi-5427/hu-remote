@@ -15,6 +15,9 @@ import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+// Each band is one input picture at the decoder.
+internal fun videoOperatingRate(stripes: Int) = 60 * stripes
+
 // Four independently decoded stripes use the height of an aligned band.
 internal fun codedVideoHeight(height: Int, stripes: Int) =
     if (stripes == 1) height else ((height + 63) / 64) * 16
@@ -164,7 +167,7 @@ internal class VideoDecoder(
                 val low = caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
                 val format = MediaFormat.createVideoFormat(mime, width, rasterHeight).apply {
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
-                    setInteger(MediaFormat.KEY_OPERATING_RATE, 60 * stripes)
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, videoOperatingRate(stripes))
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, (width * rasterHeight).coerceIn(1024 * 1024, 4 * 1024 * 1024))
                     if (low) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     // Every decoded stripe is a different part of the desktop.

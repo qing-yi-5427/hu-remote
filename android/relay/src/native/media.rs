@@ -277,7 +277,7 @@ impl Setup {
         let (format, fallback) = select(codec, formats)?;
         let mut options = VideoOptions::new(format, Arc::new(move |event| output.receive(event)));
         options.auto_hevc_fallback = fallback;
-        // Bit 3 means only a four-stripe AVC decoder matched the raster.
+        // Bit 3 prefers four stripes for size limits or usable band hardware.
         // The normal one-layout retry remains available on Mac refusal.
         options.avc_layout = if formats & 8 != 0 {
             AvcLayout::FourStripes
