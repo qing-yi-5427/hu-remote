@@ -442,7 +442,22 @@ impl VideoAssembler {
             && self.config.codec == VideoCodec::H264
             && !unit.random_access
             && pic.stripe != 0;
+        let frame = pic.frame;
         pic.built = Some(unit);
+        // A newer capture still arriving behind the same hole after the
+        // reorder interval gives the sender more time to return an IDR.
+        // Move only the request. emit() cancels it if this unit fills the gap.
+        if self
+            .refresh_at
+            .is_some_and(|at| now < at && at - now <= REORDER)
+            && self.pictures.values().any(|p| {
+                p.built.is_some()
+                    && delta(frame, p.frame) >= 2
+                    && now.saturating_duration_since(p.updated) >= REORDER
+            })
+        {
+            self.refresh_at = Some(now);
+        }
         if self.next.is_none() && key {
             if provisional {
                 // A later stripe's intra slice must not discard the first
@@ -729,6 +744,23 @@ mod tests {
             (a.stats.skipped, a.stats.buffered_bytes, a.stall),
             (1, 0, None)
         );
+    }
+
+    #[test]
+    fn progress_across_captures_advances_only_the_request() {
+        let now = Instant::now();
+        let mut a = running(now);
+        put(&mut a, now, 65535, 0, 1, 1);
+        put(&mut a, now + REORDER - Duration::from_millis(1), 0, 1, 2, 1);
+        assert!(!a.request_refresh(now + REORDER));
+        put(&mut a, now + REORDER, 1, 1, 3, 1);
+        assert!(!a.request_refresh(now + REORDER));
+        put(&mut a, now + REORDER, 2, 2, 0, 1);
+        assert!(a.request_refresh(now + REORDER));
+        assert!(!a.request_refresh(now + 2 * REORDER));
+        put(&mut a, now + 4 * REORDER, 65534, 0, 0, 1);
+        assert_eq!(a.ready.len(), 5);
+        assert_eq!((a.stats.skipped, a.gate.repair_floor()), (0, 0));
     }
 
     #[test]
