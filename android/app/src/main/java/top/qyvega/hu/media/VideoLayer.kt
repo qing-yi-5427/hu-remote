@@ -181,7 +181,8 @@ internal class VideoLayer(
     }
 
     fun decode(token: Int, key: Boolean, data: ByteArray) = decoder.decode(token, key, data.size - 16, data)
-    fun decode(token: Int, key: Boolean, size: Int) = decoder.decode(token, key, size)
+    fun decode(token: Int, key: Boolean, size: Int, restart: Boolean = false) =
+        decoder.decode(token, key, size, restart = restart)
     fun present(words: IntArray) = decoder.present(words)
     fun discard(token: Int) = decoder.discard(token)
     fun omit(tokens: IntArray) = decoder.omit(tokens)

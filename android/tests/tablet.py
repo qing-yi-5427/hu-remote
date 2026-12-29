@@ -45,14 +45,14 @@ GAPS = """audioReceiveGaps audioReceiveGapPeakUs audioReceiveGapsBlocked
 GAP_DELTAS = [key + "Delta" for key in GAPS if not key.endswith("PeakUs")]
 POINT = RELAY + GAPS + """elapsedPollMs hpGeneration sinkGeneration audioGeneration reofferGeneration assemblyStalls
     videoChanges audioChanges
-    submitted referenceOnly catchUps supersededOutputs processingQueueSize oldestQueuedAgeMs pendingCommits
+    submitted referenceOnly skippedBeforeDecode catchUps supersededOutputs processingQueueSize oldestQueuedAgeMs pendingCommits
     peakBatchFeedUs peakBatchFlushUs peakBatchChannel peakBatchAccepted
     audioBurstHits videoBurstHits audioQueuePeakBytes videoQueuePeakBytes
     pictures commits decoded updates videoPackets audioPackets audioFrames feedback batches rejected
     relayErrors audioErrors relaySample relayAgeMs peakBatchUs peakFlushUs receiveRetries""".split()
 MEDIA = POINT + GAP_DELTAS + [key + "Delta" for key in RELAY] + list(MINIMUM) + """cycle window elapsedMs settledMs
     initialUnderruns underrunsDelta maxPollGapMs sampleStartMs picturesHz decodedHz commitsHz updatesHz
-    submittedDelta referenceOnlyDelta catchUpsDelta supersededOutputsDelta
+    submittedDelta referenceOnlyDelta skippedBeforeDecodeDelta catchUpsDelta supersededOutputsDelta
     modeMilliHz appMilliHz rateReads rateChanges surfaceVoteMilliHz surfaceVoteCount surfaceVoteErrors
     audioFramesHz audioUnderruns audioConcealed audioQueueMs audioWorkerMs audioDroppedSamples
     audioBaseMs audioTargetMs audioStartFrames audioExpandedMs pcmSamples pcmExcluded

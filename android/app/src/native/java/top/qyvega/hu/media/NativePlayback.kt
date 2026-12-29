@@ -33,6 +33,7 @@ internal class NativePlayback(
     private val parallel: Boolean = false,
     private val planeSlots: Boolean = false,
     private val recoverSlowAudio: Boolean = true,
+    private val recoverSlowVideo: Boolean = true,
 ) : Closeable {
     companion object {
         @Volatile internal var testPanelVote = false
@@ -72,6 +73,7 @@ internal class NativePlayback(
         val placement = LayerAuthority()
         private val received = AtomicInteger()
         private val ready = AtomicInteger()
+        private val skipped = AtomicInteger()
         private val sent = AtomicInteger()
         private val accepted = AtomicInteger()
         private val deliveries = AtomicInteger()
@@ -134,6 +136,11 @@ internal class NativePlayback(
             // An omitted output is still a completed reference decode.
             ready.incrementAndGet()
             reply(13,token)
+        }
+
+        override fun skipped(first: Int, until: Int) {
+            skipped.addAndGet(until - first)
+            reply(20, first, until)
         }
 
         private fun status(message: String) {
@@ -274,6 +281,7 @@ internal class NativePlayback(
             val commits = accepted.get()
             val inputs = received.get()
             val decoded = ready.get()
+            val skippedInputs = skipped.get()
             val playback = audio
             val running = stage == 3 && viewVisible && !hidden && !disposed
             val record = JSONObject(stats.toString())
@@ -281,7 +289,8 @@ internal class NativePlayback(
                 .put("virtual",viewVisible && !hidden).put("reoffering",stage == 1 || stage == 2).put("commits",commits)
                 .put("submitted",inputs).put("decoded",decoded).put("batches",deliveries.get())
                 .put("pendingCommits",maxOf(0,outgoing-commits))
-                .put("processingQueueSize",maxOf(0,inputs-decoded))
+                .put("skippedBeforeDecode",skippedInputs)
+                .put("processingQueueSize",maxOf(0,inputs-decoded-skippedInputs))
                 .put("videoChanges",videoChanges).put("audioChanges",audioChanges)
                 .put("audioFrames",playback?.decoded).put("audioConcealed",playback?.silenceFrames)
                 .put("audioHardware",playback?.hardware).put("audioErrors",audioErrors)
@@ -306,7 +315,8 @@ internal class NativePlayback(
                 2 -> {
                     deliveries.incrementAndGet()
                     received.incrementAndGet()
-                    layer?.decode(first,second != 0,third)
+                    layer?.decode(first, second and 1 != 0, third,
+                        restart = recoverSlowVideo && second and 2 != 0)
                 }
                 3 -> {
                     deliveries.incrementAndGet()

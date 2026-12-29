@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger
 object HpLoopback {
     const val REPORT = "hp-loopback.json"
     private const val SETTLE_MS = 2200L
-    private val sinkCounters = listOf("submitted", "referenceOnly", "catchUps", "supersededOutputs",
+    private val sinkCounters = listOf("submitted", "referenceOnly", "skippedBeforeDecode", "catchUps", "supersededOutputs",
         "audioDeliveryGaps", "videoDeliveryGaps", "submitGaps")
     private val relayCounters = listOf("audioRejected", "videoRejected", "rejectedOtherPort",
         "configurations", "relayCommits", "audioBatches", "videoBatches", "singleVideoBatches",

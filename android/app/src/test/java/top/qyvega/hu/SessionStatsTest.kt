@@ -96,8 +96,9 @@ class SessionStatsTest {
         assertEquals(mapOf("codec" to "hevc", "adaptiveLevel" to 1), stats.report)
         val stable = sample("codec" to "h264", "hardware" to true, "decoder" to "MediaCodec", "adaptiveLevel" to 0)
         assertTrue("硬件解码" in stable.text() && "较低分辨率" !in stable.text())
-        val recovered = sample("codec" to "h264", "audioSlowFallback" to true)
+        val recovered = sample("codec" to "h264", "audioSlowFallback" to true, "skippedBeforeDecode" to 14)
         assertTrue("兼容解码器" in recovered.text() && "兼容解码器" !in stable.text())
+        assertTrue("为追上实时画面跳过的帧   14" in recovered.text() && "为追上实时画面跳过的帧" !in stable.text())
         assertEquals(mapOf("codec" to "h264"), recovered.report)
         assertFalse("软件解码" in sample("codec" to "h264", "decoder" to "MediaCodec").text())
     }

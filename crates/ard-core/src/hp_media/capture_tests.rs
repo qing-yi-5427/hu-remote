@@ -216,6 +216,39 @@ fn superseded_callback_and_capture_wrap_cannot_repaint_older_rows() {
 }
 
 #[test]
+fn skipping_pending_avc_keeps_in_flight_and_catch_up_accounting_separate() {
+    let mut f = Fixture::new(VideoCodec::H264);
+    f.submit(0, 0, 0);
+    assert!(!f.queue.skip_before_decode(0)); // Other stripes can still need it.
+    f.config.answer.video.stripes = 1;
+    f.queue = CaptureQueue::new(f.config).unwrap();
+    f.submit(0, 0, 0);
+    f.queue.decoded(0, 3840, 2160, 0, f.now).unwrap();
+    let first = f.queue.poll(f.now).unwrap();
+    assert!(f.queue.acknowledge(first.source, f.now));
+    for don in 1..=15 {
+        f.submit(don, don as u16, 0);
+    }
+    f.now += Duration::from_millis(250);
+    assert!(f.queue.commit_reference_only(f.now, true, &[1, 2]));
+    assert!(f.queue.retire(1));
+    for don in 2..15 {
+        assert!(f.queue.skip_before_decode(don));
+    }
+    assert!(!f.queue.skip_before_decode(2));
+    assert_eq!(f.queue.backlog(), 1);
+    f.queue.decoded(15, 3840, 2160, 15, f.now).unwrap();
+    let next = f.queue.poll(f.now).unwrap();
+    assert!(f.queue.acknowledge(next.source, f.now));
+    assert!(!f.queue.catching_up());
+    let s = f.queue.stats;
+    assert_eq!(
+        (s.submitted, s.skipped, s.retired, s.decoded, s.commits),
+        (16, 13, 1, 2, 2)
+    );
+}
+
+#[test]
 fn catch_up_uses_only_a_complete_newer_desktop() {
     let mut f = Fixture::new(VideoCodec::Hevc);
     f.full(0, 0);

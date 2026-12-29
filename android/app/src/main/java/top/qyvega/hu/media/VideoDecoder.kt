@@ -34,6 +34,7 @@ internal interface VideoFeed {
     fun decoded(token: Int, width: Int, height: Int)
     fun committed(serial: Int)
     fun retired(token: Int)
+    fun skipped(first: Int, until: Int) {}
 }
 
 internal interface PlanarDecoder : Closeable {
@@ -194,7 +195,7 @@ internal class VideoDecoder(
         if (!posted) screen.reject(surface)
     }
 
-    fun decode(token: Int, key: Boolean, size: Int, data: ByteArray? = null) {
+    fun decode(token: Int, key: Boolean, size: Int, data: ByteArray? = null, restart: Boolean = false) {
         if (closed.get()) return
         val arrived = if (timings != null || pace != null) System.nanoTime() else 0
         if (size <= 0 || count.incrementAndGet() > 192 || queued.addAndGet(size) > 16 * 1024 * 1024) {
@@ -205,6 +206,7 @@ internal class VideoDecoder(
             guarded(6) {
                 require(token > lastToken)
                 lastToken = token
+                if (restart && key) catchUpTo(token, arrived)
                 require(awaiting.size < 192)
                 awaiting[token] = arrived
                 if (!paused) pace?.submitted(arrived)
@@ -213,6 +215,26 @@ internal class VideoDecoder(
                 feed()
             }
         }
+    }
+
+    private fun catchUpTo(token: Int, arrived: Long) {
+        if (paused || pace == null || feed == null || units.size < 12) return
+        val first = units.first.token
+        if (arrived - checkNotNull(awaiting[first]) < 120_000_000L) return
+        // Only the worker owns this FIFO. Leave all in-flight inputs and
+        // output slots alone, even if they were marked reference-only.
+        val waiting = units.size
+        check(token - first == waiting)
+        var bytes = 0
+        while (units.isNotEmpty()) {
+            val unit = units.removeFirst()
+            awaiting.remove(unit.token)
+            omit.remove(unit.token)
+            bytes += unit.size
+        }
+        queued.addAndGet(-bytes)
+        count.addAndGet(-waiting)
+        feed.skipped(first, token)
     }
 
     private fun feedPlanar(decoder: PlanarDecoder) {

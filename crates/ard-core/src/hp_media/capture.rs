@@ -74,6 +74,7 @@ pub struct CaptureStats {
     pub submitted: u64,
     pub decoded: u64,
     pub retired: u64,
+    pub skipped: u64,
     pub late: u64,
     pub superseded: u64,
     /// Minimum cumulative eligible output count across the negotiated stripes.
@@ -408,6 +409,22 @@ impl<T> CaptureQueue<T> {
         let retired = self.pending.remove(&don).is_some();
         self.stats.retired += u64::from(retired);
         retired
+    }
+
+    /// Only after the worker confirms a queued input never entered the codec.
+    /// The successor must be a complete, independently decodable desktop.
+    pub fn skip_before_decode(&mut self, don: u64) -> bool {
+        if self.held
+            || self.full != 1
+            || self.config.codec != VideoCodec::H264
+            || self.stats.commits == 0
+            || self.last_don.is_none_or(|last| don >= last)
+        {
+            return false;
+        }
+        let skipped = self.pending.remove(&don).is_some();
+        self.stats.skipped += u64::from(skipped);
+        skipped
     }
 
     pub fn backlog(&self) -> usize {

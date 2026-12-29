@@ -18,7 +18,7 @@ use super::{connection, jni_result};
 use ard_core::{
     SessionControl, VideoOptions,
     hp_control::AvcLayout,
-    hp_media::{CaptureQueue, MediaEvent, MediaStats, StreamConfig, VideoCodec},
+    hp_media::{AvcColor, CaptureQueue, MediaEvent, MediaStats, StreamConfig, VideoCodec},
 };
 use jni::{
     JNIEnv, JavaVM,
@@ -400,6 +400,7 @@ impl Drop for Slot {
 struct Pending {
     don: u64,
     omitted: bool,
+    restart: bool,
     burst: bool,
     submitted: Instant,
 }
@@ -526,11 +527,26 @@ impl Stream {
                 if let Some(trace) = self.trace.as_mut() {
                     trace.bind(self.video_token, video.stamp);
                 }
+                // An intra picture is not necessarily an IDR. Resolve the slice's
+                // PPS and SPS with an empty parser, never using previous frames.
+                let restart = video.random_access
+                    && video.codec == VideoCodec::H264
+                    && self.direct
+                    && self.config.answer.video.stripes == 1
+                    && self.visible
+                    && self.queue.stats.commits > 0
+                    && !self.gate.blocked()
+                    && sink.foreground.load(Ordering::Acquire)
+                    && self.pending.len() >= 12
+                    && AvcColor::default()
+                        .metadata_for_picture(&video.data)
+                        .is_some();
                 self.pending.insert(
                     self.video_token,
                     Pending {
                         don: video.don,
                         omitted: false,
+                        restart,
                         burst: false,
                         submitted: now,
                     },
@@ -550,7 +566,8 @@ impl Stream {
                         self.video_token,
                     );
                 }
-                (2, self.video_token, jint::from(video.key), video.data)
+                let flags = jint::from(video.key) | (jint::from(restart) << 1);
+                (2, self.video_token, flags, video.data)
             }
             MediaEvent::Audio(audio) => {
                 // Don't expose audio while the virtual-display identity gate
@@ -627,6 +644,7 @@ impl Stream {
 
     fn feedback(
         &mut self,
+        sink: &Sink,
         output: &mut Output,
         control: &SessionControl,
         kind: jint,
@@ -717,6 +735,26 @@ impl Stream {
                 }
             }
             19 => self.muted = token != 0,
+            20 => {
+                // One FIFO range confirmed by the decoder worker. Packets that
+                // have entered the codec already left this generation's mailbox.
+                let end = width;
+                if token <= 0
+                    || token >= end
+                    || end - token > MAX_UNITS as jint
+                    || !self.pending.get(&end).is_some_and(|p| p.restart)
+                {
+                    return Err(());
+                }
+                let mut packets = sink.packets.lock().unwrap();
+                for id in token..end {
+                    packets.take(generation, id).ok_or(())?;
+                    let picture = self.pending.remove(&id).ok_or(())?;
+                    if !self.queue.skip_before_decode(picture.don) {
+                        return Err(());
+                    }
+                }
+            }
             _ => (),
         }
         Ok(())
@@ -822,7 +860,13 @@ impl Stream {
             count(network.packets[1]),
             count(lost),
             count(network.rejected.iter().sum()),
-            count(stats.retired + stats.late + stats.superseded + network.assembly.discarded),
+            count(
+                stats.skipped
+                    + stats.retired
+                    + stats.late
+                    + stats.superseded
+                    + network.assembly.discarded,
+            ),
             percentile(&samples.decode_to_commit_us, 95),
             percentile(&samples.packet_to_commit_us, 50),
             percentile(&samples.packet_to_commit_us, 95),
@@ -975,7 +1019,7 @@ impl Presenter<'_, '_> {
                     .as_mut()
                     .filter(|s| !s.failed && !s.gate.frozen() && s.config.generation == generation)
                 {
-                    s.feedback(&mut self.output, self.control, kind, args)?;
+                    s.feedback(self.sink, &mut self.output, self.control, kind, args)?;
                 }
             }
             Work::Stop => return Ok(()),
