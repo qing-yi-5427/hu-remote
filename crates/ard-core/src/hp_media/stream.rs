@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::hp_control::feedback::{
-    NetworkStats, Reception, VideoRateFeedback, picture_ack, reception_report,
+    NetworkStats, Reception, VideoRateFeedback, full_intra_request, picture_ack, reception_report,
 };
 
 use super::{
@@ -303,6 +303,9 @@ impl Stream {
             self.next_rate = now + RATE_INTERVAL;
             self.video.tick(now);
             self.deliver_video(tr, now, deliver)?;
+            if !self.silent && self.video.request_refresh(now) {
+                tr.feedback(id, 1, &full_intra_request(self.config.video_ssrc))?;
+            }
             if !self.silent
                 && self.config.feedback.rate_control
                 && let Some(rate) = self.rate.report(self.config.video_ssrc, self.ms(now))

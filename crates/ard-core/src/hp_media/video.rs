@@ -69,6 +69,7 @@ pub(super) struct Stall {
 struct Gate {
     origin: Instant,
     pending: AtomicU32,
+    repair_floor: AtomicU64,
     guard_until: AtomicU64,
     input_until: AtomicU64,
 }
@@ -84,9 +85,20 @@ impl AssemblyGate {
         Self(Arc::new(Gate {
             origin: now,
             pending: AtomicU32::new(0),
+            repair_floor: AtomicU64::new(0),
             guard_until: AtomicU64::new(0),
             input_until: AtomicU64::new(0),
         }))
+    }
+
+    // Publish the cut before clearing the hole. Decoder callbacks and poll()
+    // can run before the first replacement unit reaches the presentation queue.
+    pub(super) fn repair_at(&self, don: u64) {
+        self.0.repair_floor.store(don, Ordering::Release);
+    }
+
+    pub(super) fn repair_floor(&self) -> u64 {
+        self.0.repair_floor.load(Ordering::Acquire)
     }
 
     pub fn blocks(&self, frame: u16, include_future: bool) -> bool {
@@ -225,6 +237,8 @@ pub(super) struct VideoAssembler {
     first: Option<i64>,
     reference: Option<i64>,
     next: Option<i64>,
+    last_frame: Option<u16>,
+    repair_don: Option<i64>,
     provisional: Option<(i64, Instant)>,
     stalled: bool,
 }
@@ -246,6 +260,8 @@ impl VideoAssembler {
             first: None,
             reference: None,
             next: None,
+            last_frame: None,
+            repair_don: None,
             provisional: None,
             stalled: false,
         }
@@ -481,6 +497,9 @@ impl VideoAssembler {
             let unit = pic.built.unwrap();
             self.stats.buffered_bytes -= unit.data.len();
             self.stats.pictures += 1;
+            if self.last_frame.is_none_or(|f| delta(pic.frame, f) > 0) {
+                self.last_frame = Some(pic.frame);
+            }
             self.stats.keys += u64::from(unit.key);
             self.ready.push_back(VideoPicture {
                 generation: self.config.generation,
@@ -514,6 +533,54 @@ impl VideoAssembler {
         self.gate.0.pending.store(UNKNOWN, Ordering::Release);
     }
 
+    /// Only the periodic feedback tick calls this. A quiet desktop, a partial
+    /// picture on its own, and short reordering aren't evidence of a lost DON.
+    pub fn request_refresh(&mut self, now: Instant) -> bool {
+        let Some(next) = self.next else { return false };
+        if self.config.answer.video.stripes != 4
+            || !self.config.feedback.full_intra
+            || self.stats.pictures < 4
+            || self.repair_don == Some(next)
+            || !self.pictures.range((next + 1)..).any(|(_, picture)| {
+                picture.built.is_some()
+                    && now.saturating_duration_since(picture.updated) >= 2 * REORDER
+            })
+        {
+            return false;
+        }
+        self.repair_don = Some(next);
+        self.replacement(next).is_none()
+    }
+
+    fn replacement(&self, next: i64) -> Option<i64> {
+        if !self.allow_resync && self.repair_don != Some(next) {
+            return None;
+        }
+        self.pictures.range((next + 1)..).find_map(|(&don, p)| {
+            if !p.built.as_ref()?.random_access {
+                return None;
+            }
+            if self.allow_resync {
+                return Some(don);
+            }
+            // Stripes share a decoder, but a random access point in a sparse
+            // update cannot repair pixels that only the lost capture changed.
+            // Require all four stripes in decode order from one newer capture.
+            (p.stripe == 0
+                && delta(p.frame, self.last_frame?) > 0
+                && (1..4).all(|stripe| {
+                    self.pictures
+                        .get(&(don + i64::from(stripe)))
+                        .is_some_and(|other| {
+                            other.frame == p.frame
+                                && other.stripe == stripe
+                                && other.built.is_some()
+                        })
+                }))
+            .then_some(don)
+        })
+    }
+
     pub fn tick(&mut self, now: Instant) {
         if self.stalled {
             return;
@@ -536,13 +603,10 @@ impl VideoAssembler {
                     }
             });
         if overflow || expired {
-            if self.allow_resync
-                && let Some(next) = self.next
-                && let Some((&don, _)) = self
-                    .pictures
-                    .range((next + 1)..)
-                    .find(|(_, pic)| pic.built.as_ref().is_some_and(|unit| unit.random_access))
-            {
+            if let Some(don) = self.next.and_then(|next| self.replacement(next)) {
+                if !self.allow_resync {
+                    self.gate.repair_at(don as u64);
+                }
                 self.discard_before(don, true);
                 self.next = Some(don);
                 self.emit();
@@ -570,5 +634,98 @@ impl VideoAssembler {
                 0
             };
         self.gate.0.pending.store(pending, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // One complete HEVC access unit per packet, with independent capture and DON counters.
+    fn put(a: &mut VideoAssembler, at: Instant, don: u16, frame: u16, stripe: u8, kind: u8) {
+        let [hi, lo] = don.to_be_bytes();
+        let [fh, fl] = frame.to_be_bytes();
+        a.push(
+            &Rtp {
+                ssrc: a.config.answer.video.ssrc.wrapping_add(stripe.into()),
+                seq: don,
+                timestamp: frame.into(),
+                payload_type: VideoCodec::Hevc.payload_type(),
+                extension: &[0, 0, 0, 0, 0, 1, fh, fl],
+                payload: &[kind << 1, 1, hi, lo, 0x80],
+            },
+            at,
+            MediaStamp::arrival(at),
+        );
+    }
+
+    fn running(now: Instant) -> VideoAssembler {
+        let mut config = StreamConfig {
+            codec: VideoCodec::Hevc,
+            ..Default::default()
+        };
+        config.answer.video.stripes = 4;
+        let mut a = VideoAssembler::new(config, now);
+        for i in 0..4 {
+            let kind = if i == 0 { 19 } else { 1 };
+            put(&mut a, now, 65530 + i, 65535, i as u8, kind);
+        }
+        assert_eq!(a.ready.drain(..).count(), 4);
+        a
+    }
+
+    #[test]
+    fn refresh_only_for_a_persistent_hole_and_keep_the_original_deadline() {
+        let now = Instant::now();
+        let mut a = running(now);
+        assert!(!a.request_refresh(now + IDLE));
+        put(&mut a, now, 65535, 0, 1, 1);
+        assert!(!a.request_refresh(now + REORDER));
+        assert!(a.request_refresh(now + 2 * REORDER));
+        assert!(!a.request_refresh(now + 3 * REORDER));
+        for i in [2, 0, 3, 1] {
+            let kind = if i == 0 { 19 } else { 1 };
+            put(&mut a, now + 3 * REORDER, i, 1, i as u8, kind);
+        }
+        assert!(a.ready.is_empty());
+        a.tick(now + a.stall_after + Duration::from_millis(1));
+        assert_eq!(
+            a.ready.iter().map(|p| p.don).collect::<Vec<_>>(),
+            [65536, 65537, 65538, 65539]
+        );
+        assert_eq!(a.gate.repair_floor(), 65536);
+        assert_eq!(
+            (a.stats.skipped, a.stats.buffered_bytes, a.stall),
+            (1, 0, None)
+        );
+    }
+
+    #[test]
+    fn sparse_mixed_repeated_old_or_dependent_captures_still_stall() {
+        let now = Instant::now();
+        for (last, frame, kind, enabled) in [
+            (None, 1, 19, true),
+            (Some(3), 2, 19, true),
+            (Some(2), 1, 19, true),
+            (Some(3), 1, 21, true),
+            (Some(3), 1, 19, false),
+            (Some(3), 65535, 19, true),
+        ] {
+            let mut a = running(now);
+            a.config.feedback.full_intra = enabled;
+            put(&mut a, now, 65535, 0, 1, 1);
+            assert_eq!(a.request_refresh(now + 2 * REORDER), enabled);
+            let first = if frame == 65535 { frame } else { 1 };
+            let at = now + 3 * REORDER;
+            put(&mut a, at, 0, first, 0, kind);
+            put(&mut a, at, 1, first, 1, 1);
+            put(&mut a, at, 2, first, 2, 1);
+            if let Some(stripe) = last {
+                put(&mut a, at, 3, frame, stripe, 1);
+            }
+            a.tick(now + a.stall_after + Duration::from_millis(1));
+            assert_eq!(a.stall.unwrap().expected_don, Some(65534));
+            assert!(a.ready.is_empty());
+        }
     }
 }

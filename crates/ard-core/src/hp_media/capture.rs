@@ -388,6 +388,12 @@ impl<T> CaptureQueue<T> {
         let latest = self.latest.get_or_insert(i64::from(picture.frame));
         let source = extend(*latest, picture.frame);
         *latest = (*latest).max(source);
+        if picture.don != 0 && picture.don == picture.assembly.repair_floor() {
+            // Keep the old surface visible, but never use it to fill a sparse
+            // update after a broken prediction chain.
+            self.established = 0;
+            self.begin_catch_up(source, picture.first_at);
+        }
         self.pending.insert(
             picture.don,
             Meta {
@@ -748,6 +754,9 @@ impl<T> CaptureQueue<T> {
             self.stats.guarded_waits += 1;
         }
         let source = source?;
+        if self.last_don? < self.timing.gate.as_ref()?.repair_floor() {
+            return None;
+        }
         while self
             .groups
             .first_key_value()

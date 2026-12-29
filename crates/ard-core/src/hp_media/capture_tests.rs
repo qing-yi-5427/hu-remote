@@ -91,6 +91,30 @@ impl Fixture {
 }
 
 #[test]
+fn repair_holds_old_fragments_until_a_complete_desktop_decodes() {
+    let mut f = Fixture::new(VideoCodec::H264);
+    f.full(10, 0);
+    f.submit(4, 11, 0);
+    f.decode(4);
+    f.gate.repair_at(20);
+    f.now += Duration::from_millis(220);
+    assert!(f.queue.poll(f.now).is_none());
+    f.submit(5, 11, 1);
+    f.submit(20, 15, 0);
+    f.decode(5); // Late callback from before the gap.
+    f.decode(20);
+    f.now += Duration::from_millis(50);
+    assert!(f.queue.poll(f.now).is_none());
+    for stripe in 1..4 {
+        f.submit(20 + stripe, 15, stripe as u8);
+        f.decode(20 + stripe);
+    }
+    f.drain();
+    assert_eq!(&f.last[..3], &[2, 15, 15]);
+    assert_eq!(f.queue.stats.superseded, 2);
+}
+
+#[test]
 fn correlation_follows_current_stripes_in_screen_order_not_callback_or_clock_order() {
     for codec in [VideoCodec::Hevc, VideoCodec::H264] {
         for order in [[0, 1, 2, 3], [3, 2, 0, 1], [2, 1, 3, 0]] {
