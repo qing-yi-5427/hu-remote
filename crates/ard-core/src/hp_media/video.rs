@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -71,6 +71,7 @@ struct Gate {
     pending: AtomicU32,
     released: AtomicU64,
     repair_floor: AtomicU64,
+    decoder_refresh: AtomicBool,
     guard_until: AtomicU64,
     input_until: AtomicU64,
 }
@@ -88,6 +89,7 @@ impl AssemblyGate {
             pending: AtomicU32::new(0),
             released: AtomicU64::new(0),
             repair_floor: AtomicU64::new(0),
+            decoder_refresh: AtomicBool::new(false),
             guard_until: AtomicU64::new(0),
             input_until: AtomicU64::new(0),
         }))
@@ -114,6 +116,12 @@ impl AssemblyGate {
 
     pub(super) fn repair_floor(&self) -> u64 {
         self.0.repair_floor.load(Ordering::Acquire)
+    }
+
+    /// The delivery callback can lose compressed units while the decoder
+    /// is blocked. Let this generation's media worker send the request.
+    pub fn request_decoder_refresh(&self) {
+        self.0.decoder_refresh.store(true, Ordering::Release);
     }
 
     pub fn blocks(&self, frame: u16, include_future: bool) -> bool {
@@ -618,6 +626,11 @@ impl VideoAssembler {
     /// Ask once without discarding late packets or renewing the assembly timeout.
     pub fn request_refresh(&mut self, now: Instant) -> bool {
         let Some(next) = self.next else { return false };
+        let requested = &self.gate.0.decoder_refresh;
+        let decoder = requested.load(Ordering::Acquire)
+            && requested.swap(false, Ordering::AcqRel)
+            && self.config.feedback.full_intra
+            && !self.stalled;
         // A static desktop can end on an incomplete update. With no complete
         // unit behind it, wait a full stall interval since the last progress.
         // The regular stream poll also runs when no new packets arrive.
@@ -633,11 +646,11 @@ impl VideoAssembler {
             |at| now >= at,
         );
         if !due {
-            return false;
+            return decoder;
         }
         self.refresh_at = None;
         self.repair_don = Some(next);
-        self.replacement(next).is_none()
+        self.replacement(next).is_none() || decoder
     }
 
     fn replacement(&self, next: i64) -> Option<i64> {
@@ -773,6 +786,21 @@ mod tests {
         }
         assert_eq!(a.ready.drain(..).count(), 4);
         a
+    }
+
+    #[test]
+    fn input_overflow_requests_once_on_its_own_stream_without_faking_packet_loss() {
+        let now = Instant::now();
+        let mut a = running(now);
+        a.gate.request_decoder_refresh();
+        a.gate.request_decoder_refresh();
+        assert!(!running(now).request_refresh(now));
+        assert!(a.request_refresh(now));
+        assert!(!a.request_refresh(now));
+        assert!(a.repair_don.is_none() && a.stall.is_none());
+        a.config.feedback.full_intra = false;
+        a.gate.request_decoder_refresh();
+        assert!(!a.request_refresh(now));
     }
 
     #[test]

@@ -690,13 +690,9 @@ impl SessionControl {
     }
     pub fn request_intra(&self) -> Result<(), Error> {
         if let Some(stream) = self.video_config() {
-            self.request_intra_for(stream.generation)?;
+            self.shared.signal(Signal::NeedKey(stream.generation))?;
         }
         Ok(())
-    }
-    /// Never redirect a delayed decoder request to a replacement stream.
-    pub fn request_intra_for(&self, generation: u64) -> Result<(), Error> {
-        self.shared.signal(Signal::NeedKey(generation))
     }
     pub fn set_local_cursor(&self, enabled: bool) -> Result<(), Error> {
         self.shared.signal(Signal::LocalCursor(enabled))

@@ -79,9 +79,51 @@ fn enqueue_clock_matches_exact_generation_fifo_and_remains_bounded() {
         )));
     }
     let pending = input.0.pending.lock().unwrap();
-    assert_eq!(pending.overflow, Some(config.generation));
+    assert_eq!(
+        pending.overflow,
+        Some(Overflow {
+            generation: config.generation,
+            refresh_until: None,
+        })
+    );
     assert!(pending.pictures.is_empty());
     assert!(pending.pressure.0.as_ref().unwrap().is_empty());
+    assert_eq!(pending.bytes, 0);
+}
+
+#[test]
+fn blocked_consumer_can_receive_one_refresh_but_cannot_loop_on_overflow() {
+    let input = VideoInput::default();
+    let send = input.delivery(Arc::new(|_| panic!()));
+    let config = StreamConfig {
+        generation: 9,
+        ..Default::default()
+    };
+    let gate = AssemblyGate::new(Instant::now());
+    input.0.pending.lock().unwrap().refreshable = Some(config.generation);
+    let push = |n| {
+        send(MediaEvent::Video(picture(
+            &config,
+            &gate,
+            n as u64,
+            vec![1],
+        )))
+    };
+    for n in 0..=MAX_INPUT + 1 {
+        push(n);
+    }
+    {
+        let mut pending = input.0.pending.lock().unwrap();
+        let mut batch = Vec::new();
+        let loss = pending.collect(&mut batch, None).unwrap();
+        assert!(loss.refresh_until.is_some() && batch.is_empty());
+        assert_eq!(pending.pictures.len(), 1);
+    }
+    for n in 0..MAX_INPUT {
+        push(n);
+    }
+    let pending = input.0.pending.lock().unwrap();
+    assert!(pending.overflow.as_ref().unwrap().refresh_until.is_none());
     assert_eq!(pending.bytes, 0);
 }
 

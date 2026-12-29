@@ -104,6 +104,12 @@ impl Coverage {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Overflow {
+    generation: u64,
+    refresh_until: Option<Instant>,
+}
+
 #[derive(Default)]
 struct Pending {
     stop: bool,
@@ -115,7 +121,8 @@ struct Pending {
     position: Option<Position>,
     pictures: VecDeque<VideoPicture>,
     bytes: usize,
-    overflow: Option<u64>,
+    refreshable: Option<u64>,
+    overflow: Option<Overflow>,
     #[cfg(feature = "qa")]
     pressure: pressure::Arrivals,
 }
@@ -133,20 +140,27 @@ impl Pending {
         &mut self,
         batch: &mut Vec<VideoPicture>,
         stream: Option<&mut Stream>,
-    ) -> Option<u64> {
-        let overflow = self.overflow.take();
-        if overflow.is_none()
-            && let Some(active) = stream
+    ) -> Option<Overflow> {
+        if self.overflow.is_some() {
+            // Do not drain any response before the owner observes the loss.
+            return self.overflow.take();
+        }
+        self.refreshable = stream.as_ref().and_then(|s| {
+            s.visible().filter(|_| {
+                s.prepared.is_none()
+                    && s.refresh_until.is_none()
+                    && !s.queue.holding()
+                    && s.config.feedback.full_intra
+                    && matches!(s.config.answer.video.stripes, 1 | 4)
+            })
+        });
+        if let Some(active) = stream
             && let Some(until) = active.refresh_until
             && self
                 .pictures
                 .front()
                 .is_none_or(|p| p.generation == active.config.generation)
         {
-            if Instant::now() >= until {
-                self.clear_pictures();
-                return Some(active.config.generation);
-            }
             // Keep at most an incomplete candidate between wakes. A stripe
             // is not a safe point to restart a shared prediction chain.
             let stripes = usize::from(active.config.answer.video.stripes);
@@ -154,12 +168,19 @@ impl Pending {
                 self.pop();
             }
             if self.pictures.len() < stripes {
-                return None;
+                if Instant::now() < until {
+                    return None;
+                }
+                self.clear_pictures();
+                return Some(Overflow {
+                    generation: active.config.generation,
+                    refresh_until: None,
+                });
             }
             active.refresh_until = None;
         }
         self.take_batch(batch);
-        overflow
+        None
     }
 
     fn take_batch(&mut self, batch: &mut Vec<VideoPicture>) {
@@ -226,7 +247,11 @@ impl VideoInput {
                 return;
             };
             let mut pending = queue.pending.lock().unwrap();
-            if pending.stop || pending.overflow == Some(picture.generation) {
+            if pending.stop
+                || pending.overflow.as_ref().is_some_and(|lost| {
+                    lost.generation == picture.generation && lost.refresh_until.is_none()
+                })
+            {
                 return;
             }
             if pending
@@ -238,9 +263,18 @@ impl VideoInput {
             }
             if pending.pictures.len() >= MAX_INPUT || picture.data.len() > MAX_BYTES - pending.bytes
             {
-                // Never decode a broken prediction chain. The GPU owner can
-                // request a complete replacement or retire this generation.
-                pending.overflow = Some(picture.generation);
+                // The GPU may be blocked. Start the bounded refresh now and
+                // retain the response in the same FIFO. A second overflow
+                // before recovery has no permission to ask again.
+                let generation = picture.generation;
+                let refresh_until = (pending.refreshable.take() == Some(generation)).then(|| {
+                    picture.assembly.request_decoder_refresh();
+                    Instant::now() + REFRESH_LIMIT
+                });
+                pending.overflow = Some(Overflow {
+                    generation,
+                    refresh_until,
+                });
                 pending.clear_pictures();
             } else {
                 pending.bytes += picture.data.len();
@@ -750,7 +784,7 @@ fn run(
         }
         batch.retain(|p| p.generation == generation);
         let result = (|| {
-            if overflow == Some(generation) {
+            if let Some(lost) = overflow.filter(|lost| lost.generation == generation) {
                 const OVERFLOW: &str = "GPU input queue overflow";
                 let Some(active) = stream.as_mut() else {
                     return Err(OVERFLOW);
@@ -772,12 +806,8 @@ fn run(
                     // Keep the attached surface and audio running while a
                     // complete refresh can still repair this generation. A
                     // second overflow or timeout uses normal bounded recovery.
-                    if !retry
-                        && config.feedback.full_intra
-                        && matches!(config.answer.video.stripes, 1 | 4)
-                        && control.request_intra_for(generation).is_ok()
-                    {
-                        active.refresh_until = Some(Instant::now() + REFRESH_LIMIT);
+                    if !retry && lost.refresh_until.is_some() {
+                        active.refresh_until = lost.refresh_until;
                     } else {
                         active.queue.hold();
                         control
