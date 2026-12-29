@@ -1157,3 +1157,7 @@ python -B android/tests/native_upgrade.py --build-only
 python -B android/tests/native_input.py --disposable-emulator emulator-5588 --mode launch --pairs 4 --seed 1226 --report android/.qa/launch.json
 python -B android/tests/native_upgrade.py --disposable-emulator emulator-5588 --report android/.qa/upgrade.json
 ```
+
+## q41 的窗口切换
+
+`ff7d92f` 的[整套验收失败](../../android/tests/results/avd-failed-q41.json)。离线 HuNativeQA 从 q38 升级、回退到 q38 均保留数据，冷启首页分别为 384、735 ms。APK 签名、三 ABI、16 KiB、源码和许可检查通过。Kotlin 293 项通过，设备 49/50。请求返回前台时，系统仍在进入画中画，WindowManager 随后中止该切换，11 秒内未恢复焦点。独立重配在新应答后、新画面前拒收两条旧视频反馈。访客与启动检查未完整结束。保留 q38，未交付 q41。
