@@ -1,0 +1,113 @@
+{
+  "emulator": true,
+  "synthetic": true,
+  "passed": false,
+  "stage": "instrumentation",
+  "apkAndSourceSha256": {
+    "app-preview.apk": "6dd60bc21033e8de939099ea02b3876e7f47a797127666c51c4895e2c50503b4",
+    "hu-android-aac-source.zip": "ec38adeb86c92da1218b4be7912a480cb3bc85416c539d4a27066034ca283fac",
+    "app-debug.apk": "e48d43a7048fb9802cf908ce0d300e81842532bdad90222a996fa81df18dfad8",
+    "app-debug-androidTest.apk": "5620a010c543f430db279843f0b424b5cbd8bb8add8e8d683cd61204a1e382b8",
+    "hu-offline-probe-debug.apk": "073cca81ad237e955187c0bc1c55bbc7f513e49e37185d7a79bf733d779a2fa2",
+    "hu-lan-observer-debug.apk": "5d379a5cb97386fde304eeecfcb06c4eba1a718efc6749bbd1aaeb1cf3488665"
+  },
+  "kotlin": {
+    "tests": 296,
+    "errors": 0,
+    "failures": 0,
+    "skipped": 0
+  },
+  "device": {
+    "api": 35,
+    "abi": "x86_64",
+    "viewport": "2160x1440",
+    "density": 260
+  },
+  "unchanged": true,
+  "buildCommit": "3c131c9fce86549d5b1c603627cc201c1e51c7d2",
+  "observedAndroidTests": {
+    "passed": 50,
+    "expected": 51,
+    "ignored": 0,
+    "failures": [
+      "NativeResizeAndroidTest:87"
+    ]
+  },
+  "suiteResize": {
+    "complete": false,
+    "passed": false,
+    "failures": [
+      "session",
+      "resize-order",
+      "media",
+      "keyboard",
+      "pointer",
+      "drag",
+      "click",
+      "teardown",
+      "coordinates"
+    ],
+    "offers": 1,
+    "frames": 152,
+    "requestCount": 0,
+    "dragDown": 1,
+    "dragUp": 0,
+    "heldMs": 0,
+    "f8WhilePending": false,
+    "centerClick": false,
+    "queuedVideoFeedback": 0,
+    "rejectedPriorBeforeMedia": 0,
+    "rejectedFeedback": 0
+  },
+  "separateTrace": {
+    "complete": true,
+    "passed": false,
+    "failures": [
+      "feedback"
+    ],
+    "offers": 3,
+    "frames": 427,
+    "requestCount": 2,
+    "dragDown": 1,
+    "dragUp": 1,
+    "heldMs": 741,
+    "f8WhilePending": true,
+    "centerClick": true,
+    "queuedVideoFeedback": 6,
+    "rejectedPriorBeforeMedia": 6,
+    "rejectedFeedback": 6,
+    "handover": [
+      {
+        "offer": 1,
+        "sendUs": 38,
+        "rejectedOld": 0
+      },
+      {
+        "offer": 2,
+        "sendUs": 56,
+        "rejectedOld": 6,
+        "firstObservedUs": 11102,
+        "lastObservedUs": 21644
+      },
+      {
+        "offer": 3,
+        "sendUs": 57,
+        "rejectedOld": 0
+      }
+    ]
+  },
+  "observedMedia": {
+    "sampleMs": 5122,
+    "width": 1920,
+    "height": 1080,
+    "stripes": 1,
+    "commitsHz": 58.5,
+    "decodedHz": 60.1,
+    "packetToCommitP50Ms": 61.147,
+    "packetToCommitP95Ms": 100.693,
+    "packetToCommitP99Ms": 115.389,
+    "skippedBeforeDecodeDelta": 0,
+    "audioQueueDrops": 0,
+    "audioUnderruns": 0
+  }
+}
