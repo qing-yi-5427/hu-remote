@@ -56,7 +56,75 @@ pub enum Action {
     ReverseScroll(bool),
 }
 
+/// Time the user's wait through all automatic attempts, including backoff.
+/// Login, a partial framebuffer and a new media offer are not pictures.
+#[derive(Clone, Copy)]
+pub(crate) struct SessionClock {
+    started: Instant,
+    pub ready_since: Option<Instant>,
+    first: Option<Duration>,
+    restored: Option<Duration>,
+}
+
+impl SessionClock {
+    pub fn begin() -> Self {
+        Self {
+            started: Instant::now(),
+            ready_since: None,
+            first: None,
+            restored: None,
+        }
+    }
+
+    pub fn presented(&mut self, now: Instant) {
+        if self.ready_since.is_some() {
+            return;
+        }
+        self.ready_since = Some(now);
+        let wait = now.saturating_duration_since(self.started);
+        if self.first.is_some() {
+            self.restored = Some(wait);
+        } else {
+            self.first = Some(wait);
+        }
+    }
+
+    pub fn interrupted(mut self, now: Instant) -> Self {
+        if self.ready_since.take().is_some() {
+            self.started = now;
+        }
+        self
+    }
+
+    pub fn diagnostics(&self, ui: &mut egui::Ui) {
+        for (key, elapsed) in [("首次画面", self.first), ("最近一次恢复", self.restored)]
+        {
+            if let Some(d) = elapsed {
+                ui.label(format!("{} · {} ms", t(key), d.as_millis()));
+            }
+        }
+    }
+}
+
+#[test]
+fn waits_include_failed_attempts_and_ignore_subsequent_frames() {
+    let mut timer = SessionClock::begin();
+    let now = timer.started;
+    let at = |ms| now + Duration::from_millis(ms);
+    timer = timer.interrupted(at(900));
+    timer.presented(at(2000));
+    timer.presented(at(2500));
+    assert_eq!(timer.ready_since, Some(at(2000)));
+    timer = timer.interrupted(at(3000)).interrupted(at(4200));
+    assert!(timer.ready_since.is_none());
+    timer.presented(at(6100));
+    assert_eq!(timer.first, Some(Duration::from_secs(2)));
+    assert_eq!(timer.restored, Some(Duration::from_millis(3100)));
+    assert_eq!(timer.ready_since, Some(at(6100)));
+}
+
 pub struct Viewer {
+    pub(crate) clock: SessionClock,
     pub control: SessionControl,
     pub(crate) player: Option<crate::studio::media::Player>,
     pub(crate) studio: bool,
@@ -179,6 +247,7 @@ impl Viewer {
             title.to_owned()
         };
         Self {
+            clock: SessionClock::begin(),
             info,
             control,
             player: None,
@@ -541,6 +610,7 @@ impl Viewer {
             self.info.width,
             self.info.height
         ));
+        self.clock.diagnostics(ui);
         if gaps.is_empty() {
             ui.label(t("等待更多画面更新以统计间隔"));
         } else {
@@ -880,6 +950,9 @@ impl Viewer {
                     && self.control.rfb_active()
                 {
                     painter.image(texture.handle.id(), screen.image, uv, Color32::WHITE);
+                    if self.clock.ready_since.is_none() {
+                        self.clock.presented(Instant::now());
+                    }
                 } else {
                     self.suspend_canvas(ctx);
                     return;

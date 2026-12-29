@@ -242,6 +242,7 @@ impl Panel {
         }
         if let Some(status) = &report.video {
             ui.separator();
+            v.clock.diagnostics(ui);
             let title = t(match app.state {
                 State::Idle => "等待连接",
                 State::Offering => "正在协商",

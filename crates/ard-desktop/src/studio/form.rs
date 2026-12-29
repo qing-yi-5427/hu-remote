@@ -676,6 +676,7 @@ impl Studio {
             }
             Action::Connect | Action::Login => {
                 self.failures = 0;
+                self.pending_clock = super::SessionClock::begin();
                 if let Err(e) = self.start(ctx) {
                     self.detach();
                     self.message = e;

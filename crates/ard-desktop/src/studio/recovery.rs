@@ -111,7 +111,7 @@ impl Studio {
             outcome: v.control.video_outcome(),
             login_granted: v.control.virtual_login_granted(),
             presented: v.control.had_virtual_display(),
-            streaming: self.ready_since.map(|time| time.elapsed()),
+            streaming: v.clock.ready_since.map(|time| time.elapsed()),
             retries: self.failures,
         };
         let action = loss.next();
@@ -173,7 +173,7 @@ impl Studio {
         }
         self.retiring = viewer.player.take().map(|player| player.retire());
         self.standard_retry = true;
-        self.ready_since = None;
+        viewer.clock = viewer.clock.interrupted(std::time::Instant::now());
         self.state = State::Idle;
         #[cfg(feature = "qa")]
         self.config.signal("HP_STANDARD");

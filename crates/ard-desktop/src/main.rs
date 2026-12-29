@@ -120,7 +120,7 @@ struct App {
     confirm_rebind: bool,
     connection_guide: bool,
     focus_address: bool,
-    stable_since: Option<Instant>,
+    pending_clock: viewer::SessionClock,
     studio_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     studio_login: Option<Receiver<bool>>,
     studio_phase: Option<Receiver<&'static str>>,
@@ -228,7 +228,7 @@ impl App {
             confirm_rebind: false,
             connection_guide: false,
             focus_address: false,
-            stable_since: None,
+            pending_clock: viewer::SessionClock::begin(),
             studio_cancel: None,
             studio_login: None,
             studio_phase: None,
@@ -720,6 +720,7 @@ impl App {
                 self.plan = Some(plan);
                 self.resume_view = None;
                 self.retries = 0;
+                self.pending_clock = viewer::SessionClock::begin();
                 self.start_task(ctx);
             }
             Err(error) => self.fail(error),
@@ -729,6 +730,15 @@ impl App {
     fn original_ended(&mut self, ctx: &egui::Context, reason: String, end: connection::End) {
         self.task = None;
         if let (Some(mut viewer), Some(plan)) = (self.viewer.take(), &mut self.plan) {
+            let now = Instant::now();
+            if viewer
+                .clock
+                .ready_since
+                .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(10))
+            {
+                self.retries = 0;
+            }
+            self.pending_clock = viewer.clock.interrupted(now);
             self.resume_view = Some(viewer.view_position());
             plan.profile.clipboard = viewer.clipboard_enabled();
             plan.profile.quality = viewer.profile.quality;
@@ -736,13 +746,6 @@ impl App {
                 ext.resume_monitor = viewer.control.monitor_choice();
             }
             let _ = viewer.stop();
-        }
-        if self
-            .stable_since
-            .take()
-            .is_some_and(|start| start.elapsed() >= Duration::from_secs(10))
-        {
-            self.retries = 0;
         }
         self.confirm_type = None;
         if matches!(&self.verify, Some((Verification::TypePassword(_), _))) {
@@ -824,7 +827,6 @@ impl App {
         self.task = None;
         self.plan = None;
         self.retry_at = None;
-        self.stable_since = None;
         self.resume_view = None;
         self.confirm_type = None;
         if matches!(&self.verify, Some((Verification::TypePassword(_), _))) {
@@ -1187,8 +1189,8 @@ impl App {
                         if let Some(view) = self.resume_view.take() {
                             viewer.restore_view(view);
                         }
+                        viewer.clock = self.pending_clock;
                         self.viewer = Some(viewer);
-                        self.stable_since = None;
                         self.note_recent();
                     }
                     self.password_visible = false;
@@ -1205,9 +1207,6 @@ impl App {
                 }
                 Update::Ended { reason, end } => self.original_ended(ctx, reason, end),
             }
-        }
-        if self.viewer.as_ref().is_some_and(Viewer::has_frame) {
-            self.stable_since.get_or_insert_with(Instant::now);
         }
         if let Some(when) = self.retry_at {
             let now = Instant::now();

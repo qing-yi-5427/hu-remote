@@ -25,7 +25,7 @@ use crate::{
     licenses,
     profiles::{self, Profile, VirtualResolution},
     theme,
-    viewer::{Action, Mode, Viewer},
+    viewer::{Action, Mode, SessionClock, Viewer},
     window,
 };
 use ard_core::{
@@ -64,7 +64,7 @@ struct Studio {
     viewer: Option<Viewer>,
     surface: Option<VideoSurface>,
     message: String,
-    ready_since: Option<Instant>,
+    pending_clock: SessionClock,
     standard_retry: bool,
     retry_at: Option<Instant>,
     failures: usize,
@@ -188,7 +188,7 @@ impl Studio {
             viewer: None,
             surface: None,
             message: String::new(),
-            ready_since: None,
+            pending_clock: SessionClock::begin(),
             standard_retry: false,
             retry_at: None,
             failures: 0,
@@ -362,6 +362,7 @@ impl Studio {
         }
         debug_assert!(self.viewer.is_none() || self.pending.is_none());
         if let Some(mut viewer) = self.viewer.take() {
+            self.pending_clock = viewer.clock.interrupted(Instant::now());
             self.resume_monitor = viewer.control.monitor_choice();
             self.session_quality = viewer.profile.quality;
             self.resume_view = Some(viewer.view_position());
@@ -381,14 +382,15 @@ impl Studio {
         }
         self.session_profile = None;
         self.task = None;
-        self.ready_since = None;
         self.resizing = false;
         self.retry_at = None;
     }
 
     fn end(&mut self, ctx: &egui::Context, message: String, established: bool, retryable: bool) {
         let stable = self
-            .ready_since
+            .viewer
+            .as_ref()
+            .and_then(|v| v.clock.ready_since)
             .is_some_and(|start| start.elapsed() >= recovery::STABLE);
         if stable {
             self.failures = 0;
@@ -428,7 +430,7 @@ impl Studio {
         match event {
             Event::Studio(StudioEvent::VideoState(state)) => {
                 if state == State::Streaming {
-                    self.ready_since.get_or_insert_with(Instant::now);
+                    viewer.clock.presented(Instant::now());
                 }
                 self.state = state;
             }
@@ -480,8 +482,6 @@ impl Studio {
                         // Guest approval says nothing about account credentials.
                         self.config.signal("APPROVED");
                     }
-                    // Authentication alone is not a usable desktop.
-                    self.ready_since = None;
                     self.message.clear();
                     let mut viewer = Viewer::new(
                         info,
@@ -489,6 +489,7 @@ impl Studio {
                         self.session_profile.clone().unwrap(),
                         self.hwnd,
                     );
+                    viewer.clock = self.pending_clock;
                     viewer.studio = true;
                     if let Some(view) = self.resume_view.take() {
                         viewer.restore_view(view);
@@ -555,9 +556,6 @@ impl Studio {
 
     fn maintain(&mut self, ctx: &egui::Context) {
         let Some(viewer) = &self.viewer else { return };
-        if self.ready_since.is_none() && viewer.player.is_none() && viewer.has_frame() {
-            self.ready_since = Some(Instant::now());
-        }
         let c = &viewer.control;
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if self.controls.expired(ctx, minimized, viewer) {

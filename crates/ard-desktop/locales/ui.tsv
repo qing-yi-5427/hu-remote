@@ -640,3 +640,5 @@ Mac 分辨率将继续跟随窗口。	Mac resolution will follow the window agai
 {} 秒后重新连接	Reconnecting in {} s
 取消重连	Cancel reconnect
 已连接到 Mac，但没收到完整画面。请检查网络和屏幕共享设置后重试。	Connected to the Mac but no complete picture arrived. Check your network and Screen Sharing settings, then try again.
+首次画面	Time to first picture
+最近一次恢复	Last recovery
