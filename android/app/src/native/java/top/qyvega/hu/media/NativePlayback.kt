@@ -42,6 +42,7 @@ internal class NativePlayback(
     private var previous: Generation? = null
     @Volatile private var closed = false
     private var muted = false
+    private var visible = true
     private var bounds: DesktopBounds? = null
     private var serial = 0
     private var videoChanges = 0
@@ -101,6 +102,7 @@ internal class NativePlayback(
                 SessionNative.decodeEld(handle, epoch, id, token, pcm)
             }.also { it.mute(true) }
             layer = VideoLayer(parent,width,height,stripes,mode,previous?.layer,::status,this)
+                .also { it.background(!visible) }
         }
 
         private fun fetch(token: Int, buffer: ByteBuffer?, completedAudio: Int = 0): Int =
@@ -325,7 +327,7 @@ internal class NativePlayback(
                     previous?.close()
                     previous = null
                     stats.put("stage","measuring")
-                    audio?.mute(muted)
+                    syncAudio()
                     onShown(first,second,third != 0)
                 }
                 10 -> main { hold() }
@@ -351,7 +353,12 @@ internal class NativePlayback(
                 0,0,vw,vh))
         }
 
-        fun syncAudio() { audio?.mute(muted || !viewVisible || hidden) }
+        fun syncAudio() {
+            val silent = muted || !viewVisible || hidden
+            // The local fence also handles AAC packets already in flight.
+            audio?.mute(silent)
+            reply(19, if (silent) 1 else 0)
+        }
 
         fun hide() {
             hidden = true
@@ -450,7 +457,13 @@ internal class NativePlayback(
 
     fun state(value: Int) { stage = value }
 
+    fun visibility(value: Boolean) {
+        visible = value
+        active?.layer?.background(!value)
+    }
+
     fun mute(value: Boolean) {
+        if (muted == value) return
         muted = value
         active?.syncAudio()
     }

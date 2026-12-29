@@ -282,6 +282,25 @@ class NativeDesktopAndroidTest {
         await("window fit") { near(surface.rgb(.625f,.375f),40,184,134) }
     }
 
+    @Test fun returningToAnIdleDesktopConsumesPendingDamage() = useDesktop { surface ->
+        await("initial raster") { near(surface.rgb(.25f,.25f),239,76,89) }
+        val upload = CountDownLatch(1)
+        input {
+            // Keep the test surface attached. Only suspend presentation,
+            // then ask the loopback peer for its single 10x10 tile.
+            (it.pipe.target as Viewer).visibility(false)
+            surface.measure = { _, _, _ -> upload.countDown() }
+            it.pipe.move(.25f,.25f,false)
+            it.pipe.button(1)
+            it.pipe.button(0)
+        }
+        assertFalse(upload.await(350,TimeUnit.MILLISECONDS))
+        input { (it.pipe.target as Viewer).visibility(true) }
+        assertTrue(upload.await(3,TimeUnit.SECONDS))
+        await("last pending tile") { near(surface.rgb(.255f,.257f),244,244,244) }
+        assertTrue(near(surface.rgb(.75f,.75f),249,192,63))
+    }
+
     @Test fun contextLossAndSparseUpdateRepopulateAllTextures() = useDesktop { surface ->
         await("initial raster") { near(surface.rgb(.75f,.75f),249,192,63) }
         onActivity {

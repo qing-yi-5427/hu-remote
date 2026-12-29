@@ -46,6 +46,9 @@ internal class RemoteSession(
     private var authenticated=false
     private val audio=SessionAudio { command("audio",JSONObject().put("muted",it)) }
     internal val playbackMuted get() = audio.playbackMuted
+    // Unlike focus, this survives split screen and picture-in-picture.
+    internal var outputVisible = true
+        private set
     private var displays=JSONArray()
     private var selectedDisplay: Long?=null
     private var authFailed=false
@@ -97,8 +100,8 @@ internal class RemoteSession(
     private val backgroundEnd=Runnable { end() }
     private val diagnostics=object : Runnable {
         override fun run() {
-            if (ended) return
-            if (ready && a.foreground) command("stats")
+            if (ended || !ready || !a.foreground) return
+            command("stats")
             handler.postDelayed(this,1000)
         }
     }
@@ -332,7 +335,7 @@ internal class RemoteSession(
         frame.requestApplyInsets()
         audio.sync()
         handler.removeCallbacks(diagnostics)
-        handler.post(diagnostics)
+        if (a.foreground) handler.post(diagnostics)
         runCatching { SessionService.start(a,this) }.onFailure { a.notice(t("后台连接不可用")) }
         if (a.foreground && !BuildConfig.DEBUG) a.notifyPermission()
     }
@@ -646,17 +649,21 @@ internal class RemoteSession(
 
     fun resume() {
         handler.removeCallbacks(backgroundEnd)
+        outputVisible=true
         viewer?.visibility(true)
         syncWifi()
         web?.inputForeground=a.canInteract
         audio.resume(ready)
         if (ready) {
+            handler.removeCallbacks(diagnostics)
+            handler.post(diagnostics)
             web?.requestFocus()
             exchange.onFocus()
         }
     }
 
     fun pause() {
+        handler.removeCallbacks(diagnostics)
         exchange.onFocusLost()
         dock.collapse(false)
         wifi?.pause()
@@ -666,6 +673,7 @@ internal class RemoteSession(
     fun background() {
         wifi?.pause()
         if (a.isInPictureInPictureMode) return
+        outputVisible=false
         viewer?.visibility(false)
         val minutes=a.prefs.value("timeout","10").toIntOrNull() ?: 10
         if (minutes<0) { end(); return }

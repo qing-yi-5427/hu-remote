@@ -55,6 +55,7 @@ internal class VideoLayer(
     private var closed = false
     private var lost = false
     private var presented = false
+    private var background = false
 
     private fun canReplace(w: Int, h: Int): Boolean = direct && !closed && !lost && presented &&
         width == w && height == h && frame.visibility == View.VISIBLE && cover.visibility == View.GONE
@@ -186,6 +187,14 @@ internal class VideoLayer(
     fun omit(tokens: IntArray) = decoder.omit(tokens)
     fun hold() = decoder.close()
 
+    // Suspension only affects the last step of an authorized presentation.
+    // Keep decoding references and the newest complete picture off screen.
+    fun background(value: Boolean) {
+        if (closed || lost || background == value) return
+        background = value
+        if (presented && cover.visibility == View.GONE) decoder.pause(value)
+    }
+
     fun place(serial: Int, rect: IntArray?) {
         if (closed || lost) return
         if (rect == null) {
@@ -227,7 +236,7 @@ internal class VideoLayer(
 
     private fun commitPlace(serial: Int) {
         if (!placement.commit(serial)) return
-        decoder.pause(false)
+        decoder.pause(background && presented)
         reveal()
     }
 
@@ -252,6 +261,7 @@ internal class VideoLayer(
         val serial = placement.takeVisible(handoff)
         if (serial == 0) return
         if (!presented && direct) updateDisplayRate()
+        if (!presented && background) decoder.pause(true)
         presented = true
         reply("4 $serial 1")
     }

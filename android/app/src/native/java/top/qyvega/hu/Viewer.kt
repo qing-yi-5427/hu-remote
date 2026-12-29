@@ -42,7 +42,7 @@ internal class Viewer(
     @Volatile private var playback: NativePlayback? = null
     private var nextMode = profile.session
     private var requested = 0L
-    private val window = WindowFollow()
+    private val window = WindowFollow().apply { visible = s.outputVisible }
     private var originalCursor = true
     private var resizing = false
     private var adaptiveLevel = 0
@@ -156,7 +156,11 @@ internal class Viewer(
     fun visibility(visible: Boolean) {
         window.visible = visible
         if (!visible) ui.removeCallbacks(resize)
-        if (playback != null) SessionNative.videoVisible(handle, epoch, visible)
+        if (s.ready) surface?.visibility(visible)
+        playback?.let {
+            it.visibility(visible)
+            SessionNative.videoVisible(handle, epoch, visible)
+        }
         if (visible) scheduleResize()
     }
 
@@ -206,6 +210,7 @@ internal class Viewer(
             }, { if (current && attempt == epoch) s.audioInterrupted(this) }).also {
                 // First presentation precedes connected(). Inherit mute even across a redial gap.
                 it.mute(s.playbackMuted)
+                it.visibility(window.visible)
             }
         }
         val credentials = s.accountPassword(this)
@@ -283,6 +288,7 @@ internal class Viewer(
                 if (profile.session != "share") status("virtual-display-requested")
                 exchange = NativeExchange(a, s, handle, epoch)
                 if (playback == null) desktop()
+                else if (!window.visible) SessionNative.videoVisible(handle, epoch, false)
             }
             2 -> exchange?.reply(text)
             3 -> exchange?.changed()
@@ -338,6 +344,7 @@ internal class Viewer(
             sampled = readyAt
             lastUpdates = SessionNative.updates(handle, epoch)
             status("mirraWin:ready")
+            if (!window.visible) surface?.visibility(false)
         }
         exchange?.presented()
         syncCursor()

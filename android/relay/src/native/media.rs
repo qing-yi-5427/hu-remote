@@ -444,6 +444,7 @@ struct Stream {
     serial: jint,
     video_token: jint,
     audio_token: jint,
+    muted: bool,
     started: bool,
     recovery: burst::Recovery,
     direct: bool,
@@ -469,6 +470,7 @@ impl Stream {
             serial: 0,
             video_token: 0,
             audio_token: 0,
+            muted: false,
             started: false,
             recovery: burst::Recovery::default(),
             direct: false,
@@ -541,7 +543,9 @@ impl Stream {
             MediaEvent::Audio(audio) => {
                 // Don't expose audio while the virtual-display identity gate
                 // is waiting for its first authorized on-screen picture.
-                if !self.visible {
+                // Keep receiving and acknowledging audio, but don't allocate
+                // a decoder token or cross JNI just to discard a muted unit.
+                if !self.visible || self.muted {
                     return Ok(());
                 }
                 self.audio_token = self.audio_token.checked_sub(1).ok_or(())?;
@@ -700,6 +704,7 @@ impl Stream {
                     trace.reset();
                 }
             }
+            19 => self.muted = token != 0,
             _ => (),
         }
         Ok(())

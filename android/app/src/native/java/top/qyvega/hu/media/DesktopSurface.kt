@@ -41,6 +41,7 @@ internal class DesktopSurface(
         .apply { put(floatArrayOf(0f,0f, 1f,0f, 0f,1f, 1f,1f)); position(0) }
     @Volatile private var placement: DesktopBounds? = null
     @Volatile private var stopped = false
+    @Volatile private var visible = true
 
     // Preserve the existing per-device switch. Direct owns an independent
     // SurfaceView plane, while TextureView composites through the app window.
@@ -72,8 +73,16 @@ internal class DesktopSurface(
         addView(layer ?: checkNotNull(texture), LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
     }
 
+    fun visibility(value: Boolean) {
+        if (visible == value) return
+        visible = value
+        // Rust coalesces damage until we consume it. The Mac may already
+        // be idle when we return, so don't wait for another FrameReady.
+        if (value) requestRender()
+    }
+
     fun requestRender() {
-        if (stopped) return
+        if (stopped || !visible) return
         layer?.requestRender() ?: texture?.requestRender()
     }
 
