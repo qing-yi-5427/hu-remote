@@ -396,7 +396,9 @@ impl HpSession {
                     Failure::Decoder | Failure::Presentation | Failure::Overloaded
                 ))
             && self.switch_codec(reason);
-        if switch || assembly_gap {
+        // A full input queue also breaks the prediction chain. Keep the
+        // acknowledged still, but revoke its typing target before reoffering.
+        if switch || assembly_gap || gpu_pressure {
             self.actions.push(Action::HoldPicture);
         }
         self.count_recovery();

@@ -350,7 +350,8 @@ fn retry_same_codec_for_gpu_pressure_and_first_two_assembly_gaps() {
     for reason in [Failure::AssemblyGap, Failure::GpuPressure] {
         let mut s = streaming(auto());
         for i in 0..3 {
-            fault(&mut s, reason, 10 + i);
+            let actions = fault(&mut s, reason, 10 + i);
+            assert!(matches!(actions.first(), Some(Action::HoldPicture)));
             let active = accept(&mut s, 10 + i);
             s.handle(Input::Presented(active.generation), 10 + i);
             assert_eq!(
