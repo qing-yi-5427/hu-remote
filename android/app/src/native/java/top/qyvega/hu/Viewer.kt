@@ -17,6 +17,7 @@ import java.io.Closeable
 import java.util.concurrent.Semaphore
 
 internal const val supportsStandardFallback = true
+internal const val supportsStandardQuality = true
 internal const val viewerCreationError = "无法载入查看器"
 internal fun viewerDiagnostics(@Suppress("UNUSED_PARAMETER") out: JSONObject) = Unit
 
@@ -66,7 +67,6 @@ internal class Viewer(
     }
     private var exchange: NativeExchange? = null
     private var displays = JSONArray()
-    private var reduced = false
     private var readyAt = 0L
     private val reconnect = ReconnectPolicy(profile.session != "share")
     private var lastUpdates = 0L
@@ -174,7 +174,9 @@ internal class Viewer(
         val mode = nextMode
         adaptiveLevel = 0
         val options = JSONObject().put("user", profile.user).put("auth", profile.auth)
-            .put("mode", mode).put("codec", profile.codec).put("reduced", profile.reduced || profile.ssh)
+            .put("mode", mode).put("codec", profile.codec)
+            .put("reduced", s.standardQuality == StandardQuality.REDUCED)
+            .put("standardQuality", s.standardQuality.code)
             .put("readOnly", profile.observe).put("observing", s.observing)
         if (profile.session != "share") {
             val size = if (requested > 0 && (!window.canAdapt || a.isInPictureInPictureMode)) requested
@@ -276,7 +278,6 @@ internal class Viewer(
     private fun handleEvent(kind: Int, number: Long, text: String?, bytes: ByteArray?) {
         when (kind) {
             1 -> {
-                reduced = number and 1L != 0L
                 web.nativeMagnifyAvailable = number and 2L != 0L
                 if (profile.auth == "account") status("login-confirmed")
                 if (profile.session != "share") status("virtual-display-requested")
@@ -419,6 +420,20 @@ internal class Viewer(
         state("disconnected")
     }
 
+    private fun readQuality(attempt: Int, request: String?) = runCatching {
+        StandardQuality.preset(SessionNative.standardQuality(handle, attempt, request))
+    }.getOrNull()
+
+    fun qualityControl(): QualityControl? {
+        val attempt = epoch
+        if (!current || !s.ready || surface == null) return null
+        val active = readQuality(attempt, null) ?: return null
+        return QualityControl(active) { choice ->
+            if (!current || !s.ready || epoch != attempt || surface == null) return@QualityControl false
+            readQuality(attempt, choice.code) != null
+        }
+    }
+
     fun command(name: String, data: JSONObject) {
         if (!current) return
         when (name) {
@@ -452,8 +467,11 @@ internal class Viewer(
             "audio" -> playback?.mute(data.optBoolean("muted"))
             "stats" -> if (s.ready) {
                 playback?.let { return s.event("stats", it.stats()) }
+                val desktopQuality = readQuality(epoch, null)
                 val sample = JSONObject().put("width", desktopWidth).put("height", desktopHeight)
-                    .put("codec", "standard").put("encrypted", true).put("reduced", reduced)
+                    .put("codec", "standard").put("encrypted", true)
+                    .put("reduced", desktopQuality == StandardQuality.REDUCED)
+                    .putOpt("quality", desktopQuality?.code)
                     .put("nativeRaw", surface?.layer != null).put("audio", false)
                 val now = SystemClock.elapsedRealtime()
                 if (now - sampled >= 970) {

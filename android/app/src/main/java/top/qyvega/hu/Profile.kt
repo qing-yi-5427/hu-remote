@@ -3,6 +3,21 @@ package top.qyvega.hu
 import org.json.JSONObject
 import java.util.UUID
 
+/** Stable desktop preset names also used by the Rust client. */
+enum class StandardQuality(val code: String, val label: String) {
+    AUTO("auto", "自动"),
+    FULL("millions", "全彩"),
+    ADAPTIVE("adaptive", "自适应"),
+    REDUCED("thousands", "数千色"),
+    GRAY("gray", "16 阶灰度"),
+    HALFTONE("halftone", "半色调");
+
+    companion object {
+        fun preset(code: String?) = entries.firstOrNull { it != AUTO && it.code == code }
+        fun saved(reduced: Boolean, code: String?) = if (reduced) REDUCED else preset(code) ?: AUTO
+    }
+}
+
 data class Profile(
     val id: String = UUID.randomUUID().toString(),
     val label: String = "",
@@ -22,11 +37,12 @@ data class Profile(
     val sshHost: String = "",
     val sshUser: String = "",
     val sshPort: Int = 22,
-    val reduced: Boolean = false,
+    val standardQuality: StandardQuality = StandardQuality.AUTO,
     val remember: Boolean = false,
     val sshFallback: Boolean = false,
     val allowStandardFallback: Boolean = true,
 ) {
+    val reduced get() = standardQuality == StandardQuality.REDUCED
     val title get() = label.ifBlank { service.ifBlank { host } }
     val endpoint get() = (if (':' in host) "[$host]" else host) + if (port == 5900) "" else ":$port"
     val tunnelHost get() = sshHost.ifEmpty { host }
@@ -64,6 +80,7 @@ data class Profile(
         .put("sshFallback", canFallbackToSsh)
         .put("allowStandardFallback", allowStandardFallback)
         .put("reduced", reduced).put("remember", remember)
+        .putOpt("standardQuality", standardQuality.takeUnless { reduced || it == StandardQuality.AUTO }?.code)
 
     companion object {
         fun fromJson(v: JSONObject) = Profile(
@@ -74,7 +91,8 @@ data class Profile(
             readOnly = v.optBoolean("readOnly"), fallback = v.optString("fallback"),
             fallbackPort = v.optInt("fallbackPort", 5900), wake = v.optString("wake"), ssh = v.optBoolean("ssh"),
             sshHost = v.optString("sshHost"), sshUser = v.optString("sshUser"), sshPort = v.optInt("sshPort", 22),
-            reduced = v.optBoolean("reduced"), remember = v.optBoolean("remember"),
+            standardQuality = StandardQuality.saved(v.optBoolean("reduced"), v.optString("standardQuality")),
+            remember = v.optBoolean("remember"),
             allowStandardFallback = v.optBoolean("allowStandardFallback", true),
             sshFallback = v.optBoolean("sshFallback") && !v.optBoolean("ssh") &&
                 v.optString("auth", "account") == "account"

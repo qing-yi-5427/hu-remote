@@ -313,6 +313,47 @@ class NativeDesktopAndroidTest {
         await("restored fit") { near(surface.rgb(.625f,.375f),40,184,134) }
     }
 
+    @Test fun readOnlyQualityIsTemporaryAndFollowsTheAutomaticReconnect() {
+        for (q in StandardQuality.entries) {
+            val profile = peer.copy(standardQuality = q)
+            val json = profile.toJson()
+            assertEquals(q == StandardQuality.REDUCED, json.getBoolean("reduced"))
+            assertEquals(profile, Profile.fromJson(json))
+            assertEquals(peer.binding(), profile.binding())
+        }
+        FixtureLink().use { link ->
+            val saved = peer.copy(port=link.port,readOnly=true,standardQuality=StandardQuality.REDUCED)
+            useDesktop(saved) { original ->
+                fun choose(before: StandardQuality, after: StandardQuality) = onActivity { a ->
+                    val session = checkNotNull(a.session)
+                    assertTrue(session.observing)
+                    assertEquals(saved.standardQuality, session.profile.standardQuality)
+                    session.menu()
+                    val row = checkNotNull(a.option(a.t("标准画质")))
+                    assertSame(row, a.option(a.t(before.label)))
+                    assertTrue(row.performClick())
+                    assertTrue(checkNotNull(a.option(a.t(before.label))).isSelected)
+                    assertTrue(checkNotNull(a.option(a.t(after.label))).performClick())
+                    assertEquals(after, session.standardQuality)
+                }
+                // A menu selection is initially queued. Wait for the writer
+                // to finish SetEncodings and the refresh before killing TCP.
+                fun sent(quality: StandardQuality) = await("sent ${quality.code}") {
+                    var active: StandardQuality? = null
+                    onActivity { active = it.session?.qualityControl?.active }
+                    active == quality
+                }
+                choose(StandardQuality.REDUCED, StandardQuality.GRAY)
+                sent(StandardQuality.GRAY)
+                link.drop()
+                await("read-only reconnect",15_000) { link.count.get() >= 2 }
+                assertNotSame(original,plane())
+                choose(StandardQuality.GRAY, StandardQuality.FULL)
+                sent(StandardQuality.FULL)
+            }
+        }
+    }
+
     @Test fun reconnectReplacesSurfaceAndInvalidatesOldKeyboard() {
         FixtureLink().use { link ->
             useDesktop(peer.copy(port=link.port)) { old ->

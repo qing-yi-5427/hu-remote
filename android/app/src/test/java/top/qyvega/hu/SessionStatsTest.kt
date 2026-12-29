@@ -25,6 +25,16 @@ class SessionStatsTest {
         assertEquals(mapOf("codec" to "standard"), classic.report)
     }
 
+    @Test fun onlyConcreteStandardQualityPresetsReachDiagnostics() {
+        val gray = sample("codec" to "standard", "quality" to "gray")
+        assertTrue("16 阶灰度" in gray.text())
+        assertEquals("gray", gray.report["quality"])
+        for (value in listOf("private", "auto", "highperf")) {
+            assertFalse("quality" in sample("codec" to "standard", "quality" to value).report)
+        }
+        assertFalse("quality" in sample("codec" to "hevc", "quality" to "gray").report)
+    }
+
     @Test fun standardCountsIncludeIdleSecondsAndExcludeLegacyVideoPlaceholders() {
         for (n in listOf(0, 13)) {
             val stats = sample("codec" to "standard", "standardUpdates" to n, "width" to 1920, "height" to 1080,

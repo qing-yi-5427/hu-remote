@@ -29,6 +29,9 @@ internal class RemoteSession(
     val web: RemoteInputView? get()=viewer?.web
     var exchange=Exchange(a,this)
         private set
+    val qualityControl get()=viewer?.qualityControl()
+    var standardQuality=profile.standardQuality
+        private set
     var route=profile
         private set
     private var wakeSent=false
@@ -504,6 +507,14 @@ internal class RemoteSession(
                 })
             }
             if (displays.length()>1) option("mac",t("切换显示器")) { displays() }
+            qualityControl?.let { control ->
+                option("mac",t("标准画质"),t(control.active.label)) {
+                    qualityPicker(standardQuality,live=true) { choice ->
+                        if (ready && control.select(choice)) standardQuality=choice
+                        else a.notice(t("此连接暂时无法切换画质。"))
+                    }
+                }
+            }
             option(if (audio.muted) "mute" else "audio",t(if(audio.muted) "恢复声音" else "静音")) { mute() }
             option("pip",t("画中画")) { afterFocus { pip() } }
             option("chart",t("会话诊断")) { diagnostics() }

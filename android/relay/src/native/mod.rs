@@ -51,10 +51,24 @@ struct Options {
     #[serde(default)]
     video_formats: u8,
     reduced: bool,
+    #[serde(default)]
+    standard_quality: Option<String>,
     read_only: bool,
     observing: bool,
     #[serde(default)]
     virtual_size: Option<(u32, u32, u8)>,
+}
+
+impl Options {
+    fn quality(&self) -> Option<FrameQuality> {
+        if self.reduced {
+            Some(FrameQuality::ReducedColor)
+        } else {
+            self.standard_quality
+                .as_deref()
+                .and_then(FrameQuality::from_code)
+        }
+    }
 }
 
 fn default_standard_fallback() -> bool {
@@ -203,7 +217,7 @@ impl Route {
             auth,
             identity: self.target.identity.clone(),
         };
-        let reduced = Cell::new(options.reduced);
+        let reduced = Cell::new(false);
         let resume_monitor = *self.resume_monitor.lock().unwrap();
         let session = ard_core::connect_advanced(
             details,
@@ -231,7 +245,7 @@ impl Route {
                 });
                 rt.shutdown_background();
                 let (socket, peer) = result?;
-                reduced.set(reduced.get() || peer.reduced_color());
+                reduced.set(peer.reduced_color());
                 let socket = socket.into_std()?;
                 socket.set_nonblocking(false)?;
                 Ok(socket)
@@ -240,6 +254,7 @@ impl Route {
                 view_only: options.read_only || options.auth == "observe",
                 resume_as_viewer: options.observing,
                 prefer_main: true,
+                standard_quality: options.quality(),
                 resume_monitor,
                 virtual_size: options.virtual_size,
                 on_login_submitted,
@@ -247,7 +262,10 @@ impl Route {
                 ..Default::default()
             },
         )?;
-        Ok((session, reduced.get()))
+        let reduced = options
+            .quality()
+            .map_or_else(|| reduced.get(), |q| q == FrameQuality::ReducedColor);
+        Ok((session, reduced))
     }
 }
 
@@ -607,6 +625,17 @@ mod tests {
         });
         let read = |value| serde_json::from_value::<Options>(value).unwrap();
         assert!(read(config.clone()).allow_standard_fallback);
+        assert_eq!(read(config.clone()).quality(), None);
+        config["standardQuality"] = "millions".into();
+        assert_eq!(
+            read(config.clone()).quality(),
+            Some(FrameQuality::FullColor)
+        );
+        config["reduced"] = true.into();
+        assert_eq!(
+            read(config.clone()).quality(),
+            Some(FrameQuality::ReducedColor)
+        );
         config["allowStandardFallback"] = false.into();
         assert!(!read(config).allow_standard_fallback);
     }
@@ -677,6 +706,7 @@ mod tests {
                         read_only: false,
                         observing: false,
                         reduced: false,
+                        standard_quality: None,
                         virtual_size: None,
                     },
                     "fixture-pass".into(),

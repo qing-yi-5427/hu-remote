@@ -213,6 +213,20 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
             second.add(settings,gap=4)
             modeOptions()
         }
+        if (supportsStandardQuality) {
+            val quality = column()
+            fun updateQuality() {
+                quality.removeAllViews()
+                quality.add(item("mac",t("标准画质"),t(model.standardQuality.label),card) {
+                    qualityPicker(model.standardQuality, live=false) {
+                        model=model.copy(standardQuality=it)
+                        updateQuality()
+                    }
+                })
+            }
+            updateQuality()
+            second.add(quality,gap=10)
+        }
         val extra = column()
         second.add(item("settings",t("网络与安全"),"SSH · IPv6 · Wake-on-LAN",card) {
             expanded = !expanded
@@ -240,7 +254,9 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
             fallback.add(input("fallback",model.fallback,"域名、IPv4 或 IPv6"),0,WRAP,1f)
             fallback.add(input("fallbackPort",model.fallbackPort.toString(),"端口",number=true),d(83),gap=8)
             extra.add(fallback)
-            extra.add(switch("标准模式始终省流量",model.reduced) { model=model.copy(reduced=it) })
+            if (!supportsStandardQuality) extra.add(switch("标准模式始终省流量",model.reduced) {
+                model=model.copy(standardQuality=StandardQuality.saved(it,null))
+            })
         }
         if (model.usesSsh) {
             extra.add(heading("使用 SSH 隧道"))

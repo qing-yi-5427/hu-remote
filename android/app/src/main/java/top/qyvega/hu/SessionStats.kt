@@ -19,6 +19,7 @@ internal class SessionStats(read: (String) -> Any?) {
             (read(key) as? Boolean)?.let { put(key, it) }
         }
         if (codec == "standard") {
+            StandardQuality.preset(read("quality") as? String)?.let { put("quality", it.code) }
             updates?.let { put("standardUpdates", it) }
             if (read("nativeRaw") == true) put("nativeRaw", true)
         } else {
@@ -47,6 +48,9 @@ internal class SessionStats(read: (String) -> Any?) {
         val height = report["height"]
         add(if (width != null && height != null) "$width × $height   ·   $mode" else mode)
         if (codec == "standard") {
+            StandardQuality.preset(report["quality"] as? String)?.let {
+                add(t("标准画质") + "   " + t(it.label))
+            }
             val value = updates?.let { t("%d 次").replace("%d", it.toString()) } ?: "—"
             add(t("最近 1 秒的桌面更新") + "   " + value)
         } else {

@@ -266,6 +266,43 @@ extern "system" fn Java_top_qyvega_hu_SessionNative_observe(
     })
 }
 
+// A null request reads the last standard preset. Only the core resolves
+// automatic mode, using the actual route of this exact connection.
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_standardQuality(
+    env: JNIEnv,
+    _: JObject,
+    id: jlong,
+    epoch: jint,
+    request: JString,
+) -> jni::sys::jstring {
+    jni_result(env, "Standard quality unavailable", |env| {
+        let Some(c) = connection(id, epoch) else {
+            return Ok(std::ptr::null_mut());
+        };
+        let quality = if request.is_null() {
+            c.control.standard_quality()
+        } else {
+            let code = read(env, &request)?;
+            let choice = match code.as_str() {
+                "auto" => None,
+                value => match FrameQuality::from_code(value) {
+                    Some(q) => Some(q),
+                    None => return Ok(std::ptr::null_mut()),
+                },
+            };
+            c.control.set_standard_quality(choice).ok()
+        };
+        match quality {
+            Some(q) => env
+                .new_string(q.code())
+                .map(JString::into_raw)
+                .map_err(|_| ()),
+            None => Ok(std::ptr::null_mut()),
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_top_qyvega_hu_SessionNative_selectDisplay(
     _: JNIEnv,

@@ -16,6 +16,7 @@ import java.io.ByteArrayInputStream
 import java.io.Closeable
 
 internal const val supportsStandardFallback = false
+internal const val supportsStandardQuality = false
 internal const val viewerCreationError = "请更新 Android 系统 WebView"
 internal fun viewerDiagnostics(out: JSONObject) {
     out.put("webview", WebView.getCurrentWebViewPackage()?.versionName)
@@ -208,6 +209,8 @@ internal class Viewer(
     fun updateInput() { web.remoteInput = !s.observing }
 
     fun visibility(@Suppress("UNUSED_PARAMETER") visible: Boolean) = Unit
+
+    fun qualityControl(): QualityControl? = null
 
     fun command(name: String, data: JSONObject) {
         if (!closed && !rendererGone) web.evaluateJavascript("window.huCommand?.("+JSONObject.quote(name)+","+data.toString()+")",null)
