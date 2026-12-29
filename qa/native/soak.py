@@ -412,7 +412,7 @@ def summarize(path):
         "keep_awake": data.get("keep_awake", False),
         "lease_samples": dict(Counter(s.get("awake", "unknown") for s in frames)),
         "audio_changes": changes(frames, "audio", AUDIO),
-        "video_changes": changes(frames, "video", VIDEO),
+        "video_changes": changes(frames, "video", (*VIDEO, "mediaRecovery")),
         "network_changes": changes(frames, "network", NETWORK),
         "av_clock_ms": describe(skew),
         "audio_windows": audio_windows(frames, data["seconds"]),
