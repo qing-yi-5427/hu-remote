@@ -261,6 +261,9 @@ dependencies = [
 [[package]]
 name = "ard-resolve"
 version = "0.1.0"
+dependencies = [
+ "mio",
+]
 
 [[package]]
 name = "as-raw-xcb-connection"

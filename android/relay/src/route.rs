@@ -1,15 +1,20 @@
 use ard_core::identity::HostIdentity;
 use serde::Deserialize;
+#[cfg(not(feature = "legacy"))]
+use std::net::TcpStream;
+#[cfg(feature = "legacy")]
+use std::sync::atomic::AtomicBool;
 use std::{
     io,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
+#[cfg(feature = "legacy")]
 use tokio::{net::TcpStream, time::timeout};
 
 #[derive(Deserialize)]
@@ -221,6 +226,66 @@ impl Target {
         &self.primary
     }
 
+    #[cfg(not(feature = "legacy"))]
+    pub fn connect(
+        &self,
+        deadline: Instant,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<(TcpStream, Peer)> {
+        self.ssh_fallback.begin()?;
+        let mut tcp_failed = false;
+        let mut dial = |endpoint: &(String, u16), discovered: Option<SocketAddr>| {
+            tcp_failed = false;
+            let end = deadline.min(Instant::now() + Duration::from_secs(9));
+            let (host, port) = endpoint;
+            let ip = literal(host, *port)?;
+            // A fresh NSD result still has priority over a saved address.
+            if let Some(addr) = discovered
+                && Some(addr) != ip
+                && valid_address(addr)
+                && let Ok(tcp) =
+                    ard_resolve::connect([addr], end, Duration::from_secs(3), &cancelled)
+            {
+                return Ok(tcp);
+            }
+            let mut addresses = match ip {
+                Some(addr) => vec![addr],
+                None => {
+                    let mut resolved = ard_resolve::resolve(host, *port, end, &cancelled)?;
+                    resolved.retain(|&a| Some(a) != discovered);
+                    resolved.sort_by_key(SocketAddr::is_ipv6);
+                    ard_resolve::candidates(&resolved)
+                }
+            };
+            addresses.truncate(8);
+            let count = addresses.len();
+            addresses.retain(|&a| valid_address(a));
+            if addresses.is_empty() {
+                return Err(if count == 0 {
+                    io::ErrorKind::NotFound.into()
+                } else {
+                    invalid()
+                });
+            }
+            // An expired DNS budget or a local rejection is not a failed
+            // TCP attempt and cannot authorize the optional SSH path.
+            let all_valid = count == addresses.len();
+            let mut attempted = false;
+            let targets = addresses.into_iter().inspect(|_| attempted = true);
+            let result = ard_resolve::connect(targets, end, Duration::from_secs(3), &cancelled);
+            result.inspect_err(|err| tcp_failed = all_valid && attempted && connection_failed(err))
+        };
+        let primary = dial(&self.primary, self.discovered);
+        let (connection, fallback) = match (primary, &self.fallback) {
+            (Err(_), Some(backup)) if !cancelled() && Instant::now() < deadline => {
+                (dial(backup, None), true)
+            }
+            (result, _) => (result, false),
+        };
+        self.finish(connection, fallback, tcp_failed && !cancelled())
+    }
+
+    #[cfg(feature = "legacy")]
     pub async fn connect(&self) -> io::Result<(TcpStream, Peer)> {
         self.ssh_fallback.begin()?;
         let mut tcp_failed = false;
@@ -229,6 +294,15 @@ impl Target {
             (Err(_), Some(backup)) => (dial(backup, None, &mut tcp_failed).await, true),
             (result, _) => (result, false),
         };
+        self.finish(connection, fallback, tcp_failed)
+    }
+
+    fn finish(
+        &self,
+        connection: io::Result<TcpStream>,
+        fallback: bool,
+        tcp_failed: bool,
+    ) -> io::Result<(TcpStream, Peer)> {
         let tcp = connection.inspect_err(|_| {
             if tcp_failed {
                 self.ssh_fallback.tcp_failed();
@@ -249,14 +323,17 @@ impl Target {
     }
 }
 
+#[cfg(feature = "legacy")]
 struct CancelLookup(Arc<AtomicBool>);
 
+#[cfg(feature = "legacy")]
 impl Drop for CancelLookup {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
     }
 }
 
+#[cfg(feature = "legacy")]
 async fn dial(
     endpoint: &(String, u16),
     discovered: Option<SocketAddr>,
@@ -311,15 +388,14 @@ async fn dial(
     Err(last)
 }
 
+#[cfg(feature = "legacy")]
 async fn connect_one(
     addr: SocketAddr,
     deadline: Instant,
     tcp_failed: &mut bool,
 ) -> io::Result<TcpStream> {
     *tcp_failed = false;
-    let ip = addr.ip().to_canonical();
-    if ip.is_unspecified() || ip.is_multicast() || matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
-    {
+    if !valid_address(addr) {
         return Err(invalid());
     }
     let budget = deadline.saturating_duration_since(Instant::now());
@@ -327,16 +403,23 @@ async fn connect_one(
         Ok(result) => result,
         Err(_) => Err(io::ErrorKind::TimedOut.into()),
     };
-    result.inspect_err(|err| {
-        *tcp_failed = matches!(
-            err.kind(),
-            io::ErrorKind::ConnectionRefused
-                | io::ErrorKind::TimedOut
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::NetworkDown
-                | io::ErrorKind::NetworkUnreachable
-                | io::ErrorKind::HostUnreachable
-        );
-    })
+    result.inspect_err(|err| *tcp_failed = connection_failed(err))
+}
+
+fn valid_address(addr: SocketAddr) -> bool {
+    let ip = addr.ip().to_canonical();
+    !ip.is_unspecified() && !ip.is_multicast() && !matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
+}
+
+fn connection_failed(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    )
 }

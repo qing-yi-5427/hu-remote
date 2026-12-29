@@ -12,7 +12,7 @@ use std::{
     io::{self, Read, Seek, Write},
     path::Path,
     sync::{Condvar, MutexGuard, atomic::AtomicI32, mpsc},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const MAX_IMAGE: usize = 8 * 1024 * 1024;

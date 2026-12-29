@@ -1,3 +1,6 @@
+mod connect;
+pub use connect::{candidates, connect};
+
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};

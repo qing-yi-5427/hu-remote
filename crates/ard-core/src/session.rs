@@ -1188,21 +1188,14 @@ fn open(
 ) -> Result<TcpStream, Error> {
     let addrs = ard_resolve::resolve(host, port, deadline, || cancel.is_cancelled())
         .map_err(Error::Address)?;
+    let socket = ard_resolve::connect(
+        ard_resolve::candidates(&addrs),
+        deadline,
+        Duration::from_secs(4),
+        || cancel.is_cancelled(),
+    );
     cancel.check()?;
-    let mut last = io::Error::new(io::ErrorKind::NotFound, "找不到 Mac 地址");
-    for addr in addrs {
-        cancel.check()?;
-        let time_left = deadline.saturating_duration_since(Instant::now());
-        if time_left.is_zero() {
-            return Err(Error::Address(io::ErrorKind::TimedOut.into()));
-        }
-        match TcpStream::connect_timeout(&addr, time_left.min(Duration::from_secs(4))) {
-            Ok(socket) => return Ok(socket),
-            Err(error) => last = error,
-        }
-    }
-    cancel.check()?;
-    Err(Error::Address(last))
+    socket.map_err(Error::Address)
 }
 
 pub fn connect(options: ConnectionOptions) -> Result<Session, Error> {

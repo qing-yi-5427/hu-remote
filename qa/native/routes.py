@@ -1,4 +1,4 @@
-"""Pair v0.3.5 and native Studio against two ephemeral loopback endpoints.
+"""Pair the pinned release and native Studio against two ephemeral loopback endpoints.
 
 The first profile, all host identity records, and both listeners are private
 to a single case. Refusals exercise the UI and address policy; no user Mac,

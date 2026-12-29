@@ -35,7 +35,6 @@ use std::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
-    time::Duration,
 };
 use zeroize::Zeroizing;
 
@@ -231,23 +230,11 @@ impl Route {
                 }
             },
             |_, _, deadline, cancel| {
-                // Keep exactly the same NSD, IPv6, fallback, ARD/SSH identity
-                // and peer-quality rules used by the Android comparison build.
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                let result = rt.block_on(async {
-                    tokio::select! {
-                        tcp = self.target.connect() => tcp.map_err(Error::Address),
-                        _ = async { while !cancel.is_cancelled() { tokio::time::sleep(Duration::from_millis(50)).await; } } => Err(Error::Cancelled),
-                        _ = tokio::time::sleep_until(deadline.into()) => Err(Error::Address(std::io::ErrorKind::TimedOut.into())),
-                    }
-                });
-                rt.shutdown_background();
-                let (socket, peer) = result?;
+                let (socket, peer) = self
+                    .target
+                    .connect(deadline, || cancel.is_cancelled())
+                    .map_err(Error::Address)?;
                 reduced.set(peer.reduced_color());
-                let socket = socket.into_std()?;
-                socket.set_nonblocking(false)?;
                 Ok(socket)
             },
             AdvancedOptions {
@@ -694,6 +681,30 @@ mod tests {
         assert!(route(first).is_none());
         assert!(!route(second).unwrap().cancel.is_cancelled());
         close(second);
+    }
+
+    #[test]
+    fn discovered_and_backup_routes_keep_their_quality_and_ssh_boundaries() {
+        use std::time::{Duration, Instant};
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for discovered in [true, false] {
+            let config = serde_json::json!({
+                "identityDir": std::env::temp_dir(), "host": "0.0.0.0", "port": port,
+                "resolvedHost": discovered.then_some("127.0.0.1"),
+                "fallbackHost": "127.0.0.1", "fallbackPort": port, "allowSshFallback": true
+            });
+            let target =
+                Target::try_from(serde_json::from_value::<Config>(config).unwrap()).unwrap();
+            assert!(target.connect(deadline, || true).is_err());
+            assert!(!target.ssh_fallback.claim());
+            let (socket, peer) = target.connect(deadline, || false).unwrap();
+            assert_eq!(tcp.accept().unwrap().1, socket.local_addr().unwrap());
+            assert_eq!(peer.fallback, !discovered);
+            assert_eq!(peer.reduced_color(), !discovered);
+            assert!(!target.ssh_fallback.claim());
+        }
     }
 
     #[test]
