@@ -220,6 +220,17 @@ internal class Home(a: MainActivity) : Design(a) {
         }
     }
 
+    fun connectionFailed(profile: Profile, message: String, retry: RetryChoices?) {
+        panel(t("连接失败")) {
+            body.add(text(message).apply { pad(5,9) })
+            if (retry != null && profile in saved) {
+                option("play",t("连接"),profile.title) { a.select(profile,retry) }
+            }
+            option("edit",t("编辑 Mac")) { a.edit(profile) }
+            option("chart",t("诊断与反馈")) { a.support.feedback() }
+        }
+    }
+
     private fun actions(profile: Profile) {
         panel(profile.title) {
             option("play",t("连接")) { a.select(profile) }

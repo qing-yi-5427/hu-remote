@@ -153,14 +153,17 @@ class MainActivity : Activity() {
         home("home")
     }
 
-    internal fun select(p: Profile) {
+    internal fun select(p: Profile, retry: RetryChoices? = null) {
         val login = runCatching { vault.load(p) }.getOrNull()
-        if (p.auth == "account" && (login == null || login.password.isEmpty())) edit(p)
-        else open(p,login ?: Login())
+        if (p.auth == "account" && (login == null || login.password.isEmpty())) {
+            login?.erase()
+            edit(p)
+        } else open(p,login ?: Login(), fromSaved = true, retry = retry)
     }
 
-    internal fun open(p: Profile, login: Login, testPage: String? = null) {
-        if (locked || session != null || !foreground) return
+    internal fun open(p: Profile, login: Login, testPage: String? = null,
+                      fromSaved: Boolean = false, retry: RetryChoices? = null) {
+        if (locked || session != null || !foreground) { login.erase(); return }
         dialogs.toList().forEach { it.dismiss() }
         discovery?.close()
         discovery = null
@@ -169,7 +172,7 @@ class MainActivity : Activity() {
         page = "home"
         home = null
         val resolved = if (discoveryEnabled) nearby.firstOrNull { it.service == p.service && it.port == p.port }?.ip else null
-        val remote = RemoteSession(this,p,login,resolved)
+        val remote = RemoteSession(this,p,login,resolved,fromSaved,retry)
         session = remote
         applyWindow(true)
         remote.start(if (BuildConfig.DEBUG) testPage else null)

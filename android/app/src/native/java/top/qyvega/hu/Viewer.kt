@@ -420,8 +420,8 @@ internal class Viewer(
         if (result == 4) return s.end()
         if (end == HpAttempt.End.MEDIA) return mediaFailed()
         if (result == 7 || end == HpAttempt.End.DECODER) return decoderFailed()
-        if (end == HpAttempt.End.REJECTED) return s.fail(a.t("Mac 未提供可用的虚拟屏幕。请点“连接”重试。"))
-        if (end == HpAttempt.End.HEVC) return s.fail(a.t("HEVC 4:4:4 连接失败。请点“连接”重试。"))
+        if (end == HpAttempt.End.REJECTED) return s.fail(a.t("Mac 未提供可用的虚拟屏幕。请重试。"), retry=true)
+        if (end == HpAttempt.End.HEVC) return s.fail(a.t("HEVC 4:4:4 连接失败。请重试。"), retry=true)
         if (result == 2) s.event("authError", JSONObject())
         if (result == 3) s.event("hostError", JSONObject())
         val missingPicture = result == 8
@@ -436,8 +436,8 @@ internal class Viewer(
                 return
             }
         }
-        if (missingPicture) return s.fail(a.t("已连接到 Mac，但没收到完整画面。请检查网络和屏幕共享设置后重试。"))
-        if (end == HpAttempt.End.STARTUP) return s.fail(a.t("等待 Mac 启动高性能会话超时。请点“连接”重试。"))
+        if (missingPicture) return s.fail(a.t("已连接到 Mac，但没收到完整画面。请检查网络和屏幕共享设置后重试。"), retry=true)
+        if (end == HpAttempt.End.STARTUP) return s.fail(a.t("等待 Mac 启动高性能会话超时。请重试。"), retry=true)
         if (decoderError) return decoderFailed()
         state("disconnected")
     }
@@ -474,7 +474,7 @@ internal class Viewer(
             }
             "observe" -> {
                 if (!SessionNative.observe(handle, epoch, s.observing)) {
-                    s.fail(a.t("连接已断开，请检查网络和屏幕共享设置"))
+                    s.fail(a.t("连接已断开，请检查网络和屏幕共享设置"), retry=true)
                     return
                 }
                 exchange?.command(name,data)

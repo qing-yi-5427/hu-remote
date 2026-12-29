@@ -149,7 +149,7 @@ class NativeDesktopAndroidTest {
         val root = dialogs.last { it.isShowing }.window?.decorView ?: return null
         val matches = arrayListOf<View>()
         root.findViewsWithText(matches, label, View.FIND_VIEWS_WITH_TEXT)
-        var option = matches.singleOrNull() ?: return null
+        var option = matches.singleOrNull { (it as? android.widget.TextView)?.text?.toString() == label } ?: return null
         while (!option.isClickable) option = option.parent as? View ?: return null
         return option
     }
@@ -369,6 +369,52 @@ class NativeDesktopAndroidTest {
                 assertNotSame(original,plane())
                 choose(StandardQuality.GRAY, StandardQuality.FULL)
                 sent(StandardQuality.FULL)
+            }
+        }
+    }
+
+    @Test fun savedRetryKeepsLocalChoicesWithoutRewritingTheVault() {
+        FixtureLink().use { link ->
+            val saved = peer.copy(port=link.port, remember=true)
+            val store = context.getSharedPreferences("connections", android.content.Context.MODE_PRIVATE)
+            var writes = 0
+            val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                if (key == "secret.${saved.id}") writes++
+            }
+            store.registerOnSharedPreferenceChangeListener(listener)
+            try {
+                useDesktop(saved) { original ->
+                    onActivity { a ->
+                        a.prefs.set("reconnect",false)
+                        val session = checkNotNull(a.session)
+                        assertEquals(1,writes)
+                        assertTrue(session.observe(true))
+                        session.menu()
+                        assertTrue(checkNotNull(a.option(a.t("静音"))).performClick())
+                        checkNotNull(session.web).captureChoices.shortcutsSuspended = true
+                    }
+                    link.drop()
+                    await("manual connection option") {
+                        var offered = false
+                        onActivity { a ->
+                            if (a.session == null && a.dialogs.any { it.isShowing }) {
+                                offered = checkNotNull(a.option(a.t("连接"))).performClick()
+                            }
+                        }
+                        offered
+                    }
+                    assertNotSame(original,plane())
+                    onActivity { a ->
+                        val next = checkNotNull(a.session)
+                        assertTrue(next.observing && next.playbackMuted)
+                        assertTrue(checkNotNull(next.web).captureChoices.shortcutsSuspended)
+                        assertFalse(checkNotNull(next.web).remoteInput)
+                        assertEquals(1,writes)
+                    }
+                }
+            } finally {
+                store.unregisterOnSharedPreferenceChangeListener(listener)
+                Vault(context).delete(saved.id)
             }
         }
     }

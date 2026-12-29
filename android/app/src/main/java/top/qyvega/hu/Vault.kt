@@ -31,6 +31,8 @@ class Vault(context: Context) {
         }
     }
 
+    fun contains(id: String) = prefs.contains("mac.$id")
+
     fun profiles() = prefs.all.filterKeys { it.startsWith("mac.") }.values.mapNotNull {
         runCatching { Profile.fromJson(JSONObject(it as String)) }.getOrNull()
     }.sortedBy { it.title.lowercase() }

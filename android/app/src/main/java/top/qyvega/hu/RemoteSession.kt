@@ -16,11 +16,17 @@ import top.qyvega.hu.input.CaptureChoices
 import top.qyvega.hu.input.RemoteInputView
 import java.util.UUID
 
+/** A manual retry may keep local choices, never a viewer, login, key or transfer. */
+internal class RetryChoices(val observing: Boolean, val muted: Boolean,
+                           val quality: StandardQuality, val captures: CaptureChoices)
+
 internal class RemoteSession(
     a: MainActivity,
     val profile: Profile,
     private val login: Login,
-    private val resolved: String?
+    private val resolved: String?,
+    private var saved: Boolean,
+    retry: RetryChoices?,
 ) : Design(a) {
     val id = UUID.randomUUID().toString()
     private var relay: Relay?=null
@@ -31,7 +37,7 @@ internal class RemoteSession(
     var exchange=Exchange(a,this)
         private set
     val qualityControl get()=viewer?.qualityControl()
-    var standardQuality=profile.standardQuality
+    var standardQuality=retry?.quality ?: profile.standardQuality
         private set
     var route=profile
         private set
@@ -42,13 +48,15 @@ internal class RemoteSession(
     private var recoveredMs: Long?=null
     var ready=false
         private set
-    var observing=profile.observe
+    var observing=profile.observe || retry?.observing == true
         private set
     @Volatile private var ended=false
-    private val captures=CaptureChoices()
+    private val captures=retry?.captures ?: CaptureChoices()
     private var captureTipShown=false
     private var authenticated=false
-    private val audio=SessionAudio { command("audio",JSONObject().put("muted",it)) }
+    private val audio=SessionAudio { command("audio",JSONObject().put("muted",it)) }.apply {
+        if (retry?.muted == true) muted=true
+    }
     internal val playbackMuted get() = audio.playbackMuted
     // Unlike focus, this survives split screen and picture-in-picture.
     internal var outputVisible = true
@@ -100,7 +108,7 @@ internal class RemoteSession(
     }.apply { isFocusable=false }
     private var imeHeight=0
     private val held=mutableMapOf<String,TextView>()
-    private val timeout=Runnable { fail(t("连接超时")) }
+    private val timeout=Runnable { fail(t("连接超时"), retry=true) }
     private val backgroundEnd=Runnable { end() }
     private val diagnostics=object : Runnable {
         override fun run() {
@@ -193,7 +201,7 @@ internal class RemoteSession(
                             }.dialog.setOnCancelListener { end() }
                         }
                         is ChangedKey -> fail(t("SSH 主机指纹已更改，连接已阻止"))
-                        else -> fail(t(if (target.ssh) "无法建立 SSH 隧道" else "无法建立连接"))
+                        else -> fail(t(if (target.ssh) "无法建立 SSH 隧道" else "无法建立连接"), retry=!target.ssh)
                     }
                 }
             }
@@ -257,8 +265,10 @@ internal class RemoteSession(
                 }
                 "login-confirmed" -> {
                     authenticated=true
-                    if (profile.remember || a.vault.profiles().any { it.id==profile.id })
-                        runCatching { a.vault.save(profile,login) }.onFailure { a.notice(t("无法保存设备")) }
+                    if (!saved && (profile.remember || a.vault.contains(profile.id))) {
+                        saved=runCatching { a.vault.save(profile,login) }
+                            .onFailure { a.notice(t("无法保存设备")) }.isSuccess
+                    }
                 }
                 "virtual-display-requested" -> label.text=t("正在创建虚拟屏")
                 "waiting-picture" -> label.text=t("已连接，正在接收画面")
@@ -286,7 +296,7 @@ internal class RemoteSession(
                             hostError -> "设备身份校验失败，请核对地址和密钥"
                             authFailed -> "登录失败，请检查账户、密码或共享权限"
                             else -> "连接已断开，请检查网络和屏幕共享设置"
-                        }))
+                        }), retry=true)
                     }
                 }
             }
@@ -701,15 +711,15 @@ internal class RemoteSession(
         else showTools()
     }
 
-    fun fail(message: String) {
+    fun fail(message: String, retry: Boolean = false) {
         if (ended) return
         end()
         if (!a.foreground || a.isFinishing || a.isDestroyed) return
-        panel(t("连接失败")) {
-            body.add(text(message).apply { pad(5,9) })
-            option("edit",t("编辑 Mac")) { a.edit(profile) }
-            option("chart",t("诊断与反馈")) { a.support.feedback() }
-        }
+        val choices = if (retry && saved && profile.auth=="account" && profile.remember && !authFailed && !hostError) {
+            captures.lostControl()
+            RetryChoices(observing,audio.muted,standardQuality,captures)
+        } else null
+        a.home?.connectionFailed(profile,message,choices)
     }
 
     fun end(returnHome: Boolean = true) {

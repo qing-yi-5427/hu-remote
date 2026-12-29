@@ -71,16 +71,16 @@ class NativeStartupAndroidTest {
     }
 
     @Test fun explicitHevcUsesOneGraceRetryAndNeverShowsRfb() =
-        exercise(15913, "hevc", 26_000, "等待 Mac 启动高性能会话超时。请点“连接”重试。")
+        exercise(15913, "hevc", 26_000, "等待 Mac 启动高性能会话超时。请重试。")
 
     @Test fun pendingVirtualWithRetryDisabledStillWaitsForTheFullGrace() =
-        exercise(15914, "auto", 10_000, "等待 Mac 启动高性能会话超时。请点“连接”重试。", retry = false)
+        exercise(15914, "auto", 10_000, "等待 Mac 启动高性能会话超时。请重试。", retry = false)
 
     @Test fun ungrantedConsoleNeverGetsControlOrStandardPixels() =
-        exercise(15915, "h264", 5_000, "Mac 未提供可用的虚拟屏幕。请点“连接”重试。")
+        exercise(15915, "h264", 5_000, "Mac 未提供可用的虚拟屏幕。请重试。")
 
     @Test fun explicitHevcDoesNotUseTheOrdinaryLoginOnFailure() =
-        exercise(15916, "hevc", 5_000, "HEVC 4:4:4 连接失败。请点“连接”重试。")
+        exercise(15916, "hevc", 5_000, "HEVC 4:4:4 连接失败。请重试。")
 
     @Test fun automaticModeCanResumeAnAuthorizedStandardVirtualScreenInPlace() =
         exercise(15917, "auto", 5_000, null)

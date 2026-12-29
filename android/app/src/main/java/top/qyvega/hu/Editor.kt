@@ -32,7 +32,7 @@ private val addressFilter = InputFilter { source, start, end, _, _, _ ->
 }
 
 internal class Editor(a: MainActivity, private val original: Profile) : Design(a) {
-    val existing = a.vault.profiles().any { it.id == original.id }
+    val existing = a.vault.contains(original.id)
     private val cached = runCatching { a.vault.load(original) }.getOrElse { Login() }
     private var privateKey = cached.privateKey
     private var model = original

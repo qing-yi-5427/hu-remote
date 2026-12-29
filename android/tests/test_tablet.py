@@ -225,7 +225,7 @@ class MediaTest(unittest.TestCase):
             app.test = Mock()
             app.run = Mock(return_value=json.dumps(dict(runNumber=2, cycle=1)))
             app.media(Mock(windows=1, processes=None, size=None), 1, full=True)
-            self.assertEqual(app.test.call_args.args[1], 47)
+            self.assertEqual(app.test.call_args.args[1], 49)
             self.assertIn("huResizeFixture", app.test.call_args.args[0])
             self.assertIn("huGuestFixture", app.test.call_args.args[0])
             self.assertIn("huStartupFixture", app.test.call_args.args[0])
