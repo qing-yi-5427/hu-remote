@@ -8,6 +8,7 @@ import android.text.SpannableString
 import android.text.Spanned
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
@@ -31,7 +32,7 @@ private val addressFilter = InputFilter { source, start, end, _, _, _ ->
     }
 }
 
-internal class Editor(a: MainActivity, private val original: Profile, initial: Login) : Design(a) {
+internal class Editor(a: MainActivity, private val original: Profile, initial: Login, forConnection: Boolean) : Design(a) {
     val existing = a.vault.contains(original.id)
     private val hadPassword = initial.password.isNotEmpty()
     private var privateKey = initial.privateKey
@@ -43,9 +44,17 @@ internal class Editor(a: MainActivity, private val original: Profile, initial: L
     private var fields = mutableMapOf<String,EditText>()
     private var passwordChanged = false
     private var keyChanged = false
-    private var focusKey: String? = null
-    private var focusOffset = -1
-    private var imeWasVisible = false
+    private lateinit var networkFields: LinearLayout
+    // Opening a saved device for editing should not summon the keyboard.
+    private var focusKey: String? = when {
+        !existing && model.host.isBlank() -> "host"
+        !forConnection && (existing || model.service.isBlank()) -> null
+        model.user.isBlank() -> "user"
+        model.auth=="account" && password.isEmpty() -> "password"
+        else -> null
+    }
+    private var focusOffset = Int.MAX_VALUE
+    private var imeWasVisible = focusKey!=null
     private var compact = false
     private var small = false
 
@@ -206,8 +215,26 @@ internal class Editor(a: MainActivity, private val original: Profile, initial: L
             val pass = input("password",password,"Mac 登录密码",secret=true)
             pass.imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_FULLSCREEN or
                 EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            pass.setOnEditorActionListener { _,action,_ ->
-                if (action == EditorInfo.IME_ACTION_GO) { submit(true); true } else false
+            pass.setOnEditorActionListener { _,action,event ->
+                if (event==null && action==EditorInfo.IME_ACTION_GO) { submit(true); true } else false
+            }
+            // An Enter that moved focus here or confirmed an IME candidate
+            // must not connect. Accept one complete, unmodified key press.
+            var enter: Long? = null
+            pass.setOnKeyListener { _, key, event ->
+                if (key!=KeyEvent.KEYCODE_ENTER && key!=KeyEvent.KEYCODE_NUMPAD_ENTER)
+                    return@setOnKeyListener false
+                if (!event.hasNoModifiers() || BaseInputConnection.getComposingSpanStart(pass.text)>=0) {
+                    enter=null
+                    return@setOnKeyListener false
+                }
+                if (event.action==KeyEvent.ACTION_DOWN && event.repeatCount==0) enter=event.downTime
+                if (event.action==KeyEvent.ACTION_UP) {
+                    val accepted=enter==event.downTime && !event.isCanceled
+                    enter=null
+                    if (accepted) submit(true)
+                }
+                true
             }
             pass.addTextChangedListener(object : android.text.TextWatcher {
                 override fun afterTextChanged(s: android.text.Editable?) { passwordChanged = true }
@@ -290,7 +317,7 @@ internal class Editor(a: MainActivity, private val original: Profile, initial: L
             updateQuality()
             second.add(quality,gap=10)
         }
-        val extra = column()
+        val extra = column().also { networkFields=it }
         second.add(item("settings",t("网络与安全"),"SSH · IPv6 · Wake-on-LAN",card) {
             expanded = !expanded
             extra.show(expanded)
@@ -413,22 +440,49 @@ internal class Editor(a: MainActivity, private val original: Profile, initial: L
         fields["phrase"]?.let { passphrase=it.text.toString() }
     }
 
+    private fun invalid(key: String, message: String) {
+        val field = fields[key] ?: return a.notice(t(message))
+        if (!field.isShown) {
+            expanded = true
+            networkFields.show(true)
+        }
+        if (!field.requestFocus()) return a.notice(t(message))
+        field.selectAll()
+        field.error = t(message)
+        field.post {
+            if (a.editor !== this || !field.hasFocus() || !a.canInteract) return@post
+            reveal(field)
+            a.getSystemService(InputMethodManager::class.java)
+                .showSoftInput(field,InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
     private fun submit(connect: Boolean) {
         splitAddress()
         snapshot()
         val p = model
-        val bad = when {
-            !validHost(p.host) || p.port !in 1..65535 -> "请检查设备地址和端口"
-            !p.ssh && p.fallback.isNotEmpty() && (!validHost(p.fallback) || p.fallbackPort !in 1..65535) -> "请检查备用地址和端口"
-            p.usesSsh && (!validHost(p.tunnelHost) || p.sshPort !in 1..65535 || !validAccountField(p.tunnelUser)) -> "请检查 SSH 设置"
-            p.wake.isNotEmpty() && runCatching { wakePacket(p.wake) }.isFailure -> "请检查网卡 MAC 地址"
-            !validAccountField(p.user) || p.user.any { it.isISOControl() } -> "请输入名字，最多 63 个字节"
-            p.auth=="account" && (connect || p.remember) && !validAccountField(password) -> "请输入密码，最多 63 个字节"
-            original.binding()!=p.binding() && hadPassword && !passwordChanged && (connect || p.remember) -> "连接目标已更改，请重新输入密码"
-            original.binding()!=p.binding() && p.usesSsh && privateKey!=null && !keyChanged -> "连接目标已更改，请重新导入私钥"
-            else -> null
+        if (!validHost(p.host)) return invalid("host","请检查设备地址和端口")
+        if (p.port !in 1..65535) return invalid("port","请检查设备地址和端口")
+        if (!validAccountField(p.user) || p.user.any { it.isISOControl() })
+            return invalid("user","请输入名字，最多 63 个字节")
+        if (!p.ssh && p.fallback.isNotEmpty()) {
+            if (!validHost(p.fallback)) return invalid("fallback","请检查备用地址和端口")
+            if (p.fallbackPort !in 1..65535) return invalid("fallbackPort","请检查备用地址和端口")
         }
-        if (bad!=null) return a.notice(t(bad))
+        if (p.usesSsh) {
+            if (!validHost(p.tunnelHost)) return invalid("sshHost","请检查 SSH 设置")
+            if (p.sshPort !in 1..65535) return invalid("sshPort","请检查 SSH 设置")
+            if (!validAccountField(p.tunnelUser)) return invalid("sshUser","请检查 SSH 设置")
+        }
+        if (p.wake.isNotEmpty() && runCatching { wakePacket(p.wake) }.isFailure)
+            return invalid("wake","请检查网卡 MAC 地址")
+        val changed = original.binding()!=p.binding()
+        if (p.auth=="account" && (connect || p.remember) && !validAccountField(password))
+            return invalid("password","请输入密码，最多 63 个字节")
+        if (changed && hadPassword && !passwordChanged && (connect || p.remember))
+            return invalid("password","连接目标已更改，请重新输入密码")
+        if (changed && p.usesSsh && privateKey!=null && !keyChanged)
+            return a.notice(t("连接目标已更改，请重新导入私钥"))
         val size = resolution.value(p.session != "share")
             ?: return a.notice(t("请输入偶数尺寸，至少 800 × 480，总像素不超过 4K"))
         val save = p.copy(resolution=size)

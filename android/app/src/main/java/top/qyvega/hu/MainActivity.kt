@@ -202,9 +202,9 @@ class MainActivity : Activity() {
 
     internal fun edit(p: Profile = Profile()) = readLogin(p) { showEditor(p,it) }
 
-    private fun showEditor(p: Profile, login: Login) {
+    private fun showEditor(p: Profile, login: Login, forConnection: Boolean = false) {
         editor?.dispose()
-        editor = Editor(this,p,login)
+        editor = Editor(this,p,login,forConnection)
         home("edit")
     }
 
@@ -215,7 +215,7 @@ class MainActivity : Activity() {
     }
 
     internal fun select(p: Profile, retry: RetryChoices? = null) = readLogin(p) { login ->
-        if (p.auth == "account" && login.password.isEmpty()) showEditor(p,login)
+        if (p.auth == "account" && login.password.isEmpty()) showEditor(p,login,forConnection=true)
         else open(p,login,fromSaved = true,retry = retry)
     }
 

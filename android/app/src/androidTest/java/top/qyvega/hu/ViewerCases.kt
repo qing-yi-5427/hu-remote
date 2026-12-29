@@ -6,8 +6,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.PixelCopy
+import android.widget.EditText
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
@@ -105,7 +108,35 @@ abstract class ViewerCases {
                 SystemClock.sleep(400)
                 scenario.capture(page).recycle()
             }
-            scenario.onActivity { it.prefs.set("language","") }
+            fun focus(label: String) = waitUntil(3000) {
+                var found=false
+                scenario.onActivity { a ->
+                    val field=a.currentFocus as? EditText ?: return@onActivity
+                    val visible=Rect()
+                    found=field.contentDescription==a.t(label) && field.getLocalVisibleRect(visible) &&
+                        visible.width()==field.width && visible.height()==field.height
+                }
+                found
+            }
+            focus("IP 地址或主机名")
+            scenario.onActivity { it.edit(host.copy(service="Nearby Mac",user="")) }
+            focus("Mac 用户名")
+            scenario.onActivity { it.select(host.copy(port=0)) }
+            focus("Mac 登录密码")
+            scenario.onActivity { a ->
+                val pass=a.currentFocus as EditText
+                fun key(action:Int) = pass.dispatchKeyEvent(KeyEvent(10,11,action,KeyEvent.KEYCODE_ENTER,0))
+                key(KeyEvent.ACTION_UP)
+                assertSame(pass,a.currentFocus)
+                key(KeyEvent.ACTION_DOWN)
+                key(KeyEvent.ACTION_UP)
+                assertNull(a.session)
+            }
+            focus("端口")
+            scenario.onActivity {
+                assertNotNull((it.currentFocus as EditText).error)
+                it.prefs.set("language","")
+            }
         }
     }
 
