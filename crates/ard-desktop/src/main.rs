@@ -92,6 +92,7 @@ enum Verification {
 struct Notice {
     text: String,
     error: bool,
+    invalid_field: Option<home::LoginField>,
 }
 
 struct App {
@@ -455,6 +456,7 @@ impl App {
         self.status = Some(Notice {
             text: t(&text).to_owned(),
             error: true,
+            invalid_field: None,
         });
     }
 
@@ -462,6 +464,7 @@ impl App {
         self.status = Some(Notice {
             text: text.into(),
             error: false,
+            invalid_field: None,
         });
     }
 
@@ -1131,10 +1134,12 @@ impl App {
                 Ok(()) => Notice {
                     text: t("唤醒请求已发送，可稍后尝试连接。").into(),
                     error: false,
+                    invalid_field: None,
                 },
                 Err(error) => Notice {
                     text: tf("无法发送唤醒请求。{}", &[&error]),
                     error: true,
+                    invalid_field: None,
                 },
             });
         }
@@ -1686,6 +1691,53 @@ mod launcher_tests {
             (&*app.profile.host, &*app.profile.port),
             ("Mini.local", "5909")
         );
+    }
+
+    #[test]
+    fn keyboard_login_repairs_the_port_then_visits_account_and_password() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        app.choose_profile(Profile::default());
+        app.profile.port.clear();
+        login_frame(&mut app, &ctx, vec![]);
+        let enter = |app: &mut App, text: &str| {
+            login_frame(app, &ctx, vec![egui::Event::Text(text.into())]);
+            let key = |pressed, repeat| egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat,
+                modifiers: egui::Modifiers::NONE,
+            };
+            login_frame(app, &ctx, vec![key(true, false)]);
+            login_frame(app, &ctx, vec![]);
+            // Holding Enter must not step through the next input.
+            login_frame(app, &ctx, vec![key(true, true)]);
+            login_frame(app, &ctx, vec![key(false, false)]);
+            login_frame(
+                app,
+                &ctx,
+                vec![egui::Event::Ime(egui::ImeEvent::Disabled), key(true, false)],
+            );
+            login_frame(app, &ctx, vec![key(false, false)]);
+            assert!(app.task.is_none() && app.studio.is_none());
+        };
+        enter(&mut app, "example.invalid");
+        assert!(app.status.as_ref().is_some_and(|n| n.error));
+        enter(&mut app, "5902");
+        assert_eq!(app.profile.port, "5902");
+        assert!(app.status.is_none());
+        enter(&mut app, "fixture");
+        assert_eq!(app.profile.username, "fixture");
+        login_frame(&mut app, &ctx, vec![egui::Event::Text("private".into())]);
+        assert_eq!(app.password.as_str(), "private");
+        assert!(!app.password_visible && app.studio.is_none() && app.task.is_none());
+
+        app.credential_source = Some(app.profile.clone());
+        app.form_focus = Some(super::home::LoginField::Account);
+        login_frame(&mut app, &ctx, vec![]);
+        enter(&mut app, "-new");
+        assert!(app.password.is_empty() && app.credential_source.is_none());
+        assert!(ctx.memory(|m| m.has_focus(super::home::password_id())));
     }
 
     #[test]

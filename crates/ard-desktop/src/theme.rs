@@ -247,6 +247,35 @@ pub fn button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     ui.add(button)
 }
 
+/// TextEdit surrenders focus even on key repeat. A held return or an IME
+/// commit must not advance through a login or start the remote session.
+pub fn login_enter(ui: &Ui, response: &Response) -> bool {
+    if !response.lost_focus() {
+        return false;
+    }
+    let (pressed, submit) = ui.input(|i| {
+        let pressed = i.key_pressed(egui::Key::Enter);
+        let submit = pressed
+            && !i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Ime(_)
+                        | egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            repeat: true,
+                            ..
+                        }
+                )
+            });
+        (pressed, submit)
+    });
+    if pressed && !submit {
+        response.request_focus();
+    }
+    submit
+}
+
 /// TextEdit keeps an unmasked undo buffer even when the field draws bullets.
 pub fn forget_password_edit(ctx: &egui::Context, id: egui::Id) {
     ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));

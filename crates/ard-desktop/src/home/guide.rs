@@ -1,9 +1,11 @@
-use super::{App, Profile, Ui, egui, field, row, t, theme, underline};
+use super::{App, LoginField, Profile, Ui, egui, field, row, t, theme, underline};
 
 /// Use the same host and port fields for saved profiles, discovery and
 /// manual entry. Normalize before the form checks the credential binding.
-pub(super) fn address(ui: &mut Ui, profile: &mut Profile, focus: bool) -> bool {
+pub(super) fn address(ui: &mut Ui, profile: &mut Profile, focus: Option<LoginField>) -> bool {
     let mut active = false;
+    let mut host_enter = false;
+    let mut port_enter = false;
     let mut finish = false;
     row(
         ui,
@@ -26,11 +28,12 @@ pub(super) fn address(ui: &mut Ui, profile: &mut Profile, focus: bool) -> bool {
                 .labelled_by(label)
                 .on_hover_text(t("可在左上角查找设备，或输入 Mac 的地址。"));
             underline(ui, &host);
-            if focus {
+            if focus == Some(LoginField::Address) {
                 host.request_focus();
                 host.scroll_to_me(Some(egui::Align::Center));
             }
             active = host.has_focus() || host.lost_focus();
+            host_enter = theme::login_enter(ui, &host);
             // Don't take the first digit of a port while it is being typed.
             finish = host.lost_focus()
                 || host.changed()
@@ -41,7 +44,12 @@ pub(super) fn address(ui: &mut Ui, profile: &mut Profile, focus: bool) -> bool {
                     });
         },
         |ui, label| {
-            field(ui, label, &mut profile.port, "5900", 5);
+            let port = field(ui, label, &mut profile.port, "5900", 5);
+            if focus == Some(LoginField::Port) {
+                port.request_focus();
+                port.scroll_to_me(Some(egui::Align::Center));
+            }
+            port_enter = theme::login_enter(ui, &port);
         },
     );
     if finish && let Some((name, port)) = crate::connection::entered_address(&profile.host) {
@@ -57,7 +65,7 @@ pub(super) fn address(ui: &mut Ui, profile: &mut Profile, focus: bool) -> bool {
             t("请只输入主机和端口，例如 vnc://Mac.local 或 Mac.local:5900"),
         );
     }
-    active
+    host_enter || port_enter
 }
 
 impl App {

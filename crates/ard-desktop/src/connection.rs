@@ -31,7 +31,7 @@ impl Endpoint {
     }
 }
 
-fn host(value: &str) -> Result<String, String> {
+pub(super) fn host(value: &str) -> Result<String, String> {
     let value = value.trim();
     let address = value
         .strip_prefix('[')
@@ -59,7 +59,7 @@ fn valid_ipv6(address: &str) -> bool {
     }
 }
 
-fn port(value: &str) -> Result<u16, String> {
+pub(super) fn port(value: &str) -> Result<u16, String> {
     value
         .trim()
         .parse()

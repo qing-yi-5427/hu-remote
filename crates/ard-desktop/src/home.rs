@@ -16,6 +16,7 @@ pub(super) fn password_id() -> egui::Id {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LoginField {
     Address,
+    Port,
     Account,
     Password,
 }
@@ -175,15 +176,41 @@ impl App {
         self.select_profile(profile);
         self.form_focus = if self.status.is_some() || self.preference_error.is_some() {
             None
-        } else if self.profile.host.trim().is_empty() {
+        } else {
+            self.next_login_field()
+        };
+    }
+
+    fn next_login_field(&self) -> Option<LoginField> {
+        if crate::connection::host(&self.profile.host).is_err() {
             Some(LoginField::Address)
+        } else if crate::connection::port(&self.profile.port).is_err() {
+            Some(LoginField::Port)
         } else if self.profile.auth == Auth::Mac && self.profile.username.trim().is_empty() {
             Some(LoginField::Account)
-        } else if self.password.is_empty() {
-            Some(LoginField::Password)
         } else {
-            None
+            self.password.is_empty().then_some(LoginField::Password)
+        }
+    }
+
+    fn required_login_field(&self, action: &FormAction) -> Option<LoginField> {
+        let original = match action {
+            FormAction::Compatibility => true,
+            FormAction::Connect => self.profile.screen == ScreenMode::Original,
+            FormAction::Studio => false,
+            _ => return None,
         };
+        let field = self.next_login_field()?;
+        if matches!(field, LoginField::Address | LoginField::Port) {
+            return Some(field);
+        }
+        // Studio can ask for credentials later. Keeping a direct session
+        // awake does need the Mac account before Studio starts.
+        let awake = matches!(action, FormAction::Connect)
+            && self.profile.keep_awake
+            && !self.profile.ssh
+            && field == LoginField::Account;
+        (original || awake).then_some(field)
     }
 
     fn manual_entry_label(&self) -> &'static str {
@@ -645,8 +672,9 @@ impl App {
         });
         ui.add_space(3.);
         let mut action = FormAction::None;
-        let mut enter_login = false;
-        let mut address_focus = false;
+        let mut password_enter = false;
+        let mut account_enter = false;
+        let mut address_enter = false;
         // Leave room for the primary and fallback failures without moving
         // Connect or Cancel below the window at the minimum launcher size.
         const MESSAGE_HEIGHT: f32 = 72.;
@@ -676,8 +704,7 @@ impl App {
                 ui.add_enabled_ui(!busy, |ui| {
                     self.mode_picker(ui);
                     ui.add_space(8.0);
-                    address_focus =
-                        guide::address(ui, &mut self.profile, focus == Some(LoginField::Address));
+                    address_enter = guide::address(ui, &mut self.profile, focus);
                     ui.add_space(5.0);
                     if self.profile.screen == ScreenMode::Original {
                         ui.horizontal(|ui| {
@@ -701,7 +728,7 @@ impl App {
                         if response.changed() {
                             self.credential_source = None;
                         }
-                        enter_login = response.lost_focus() || response.has_focus();
+                        password_enter = theme::login_enter(ui, &response);
                     };
                     if self.profile.auth == Auth::Mac {
                         let available = ui.available_width();
@@ -718,6 +745,7 @@ impl App {
                                     t("Mac 账户名称"),
                                     256,
                                 );
+                                account_enter = theme::login_enter(ui, &account);
                                 if focus == Some(LoginField::Account) {
                                     account.request_focus();
                                     account.scroll_to_me(None);
@@ -905,6 +933,11 @@ impl App {
         {
             self.status = None;
         }
+        if let Some(field) = self.status.as_ref().and_then(|notice| notice.invalid_field)
+            && self.next_login_field() != Some(field)
+        {
+            self.status = None;
+        }
         self.record_preferences(before);
         if matches!(action, FormAction::None)
             && !busy
@@ -912,19 +945,26 @@ impl App {
             && self.can_connect()
             && !self.delete_confirmation
             && !self.confirm_rebind
-            && (enter_login || address_focus)
-            && ctx.input(|input| {
-                input.key_pressed(egui::Key::Enter)
-                    && !input
-                        .events
-                        .iter()
-                        .any(|ev| matches!(ev, egui::Event::Ime(_)))
-            })
+            && (password_enter || address_enter || account_enter)
             && !egui::Popup::is_any_open(ctx)
-            && !self.password.is_empty()
         {
-            action = FormAction::Connect;
+            // Enter on the account edits the password, even if one is saved.
+            // The Connect button still allows a separate Studio login.
+            match self.next_login_field() {
+                Some(field @ (LoginField::Account | LoginField::Password))
+                    if !password_enter || self.profile.screen == ScreenMode::Dynamic =>
+                {
+                    self.form_focus = Some(field);
+                    ctx.request_repaint();
+                }
+                None if account_enter => {
+                    self.form_focus = Some(LoginField::Password);
+                    ctx.request_repaint();
+                }
+                _ => action = FormAction::Connect,
+            }
         }
+        let required = self.required_login_field(&action);
         if (!matches!(action, FormAction::None | FormAction::Cancel)
             || (self.preference_error.is_none()
                 && self.preferences_have_saved_host()
@@ -940,9 +980,7 @@ impl App {
         match action {
             FormAction::None => {}
             FormAction::Connect if self.profile.host.trim().is_empty() => {
-                self.form_focus = Some(LoginField::Address);
                 self.fail(t("请输入 Mac 地址或查找设备。"));
-                ctx.request_repaint();
             }
             FormAction::Connect => self.connect(ctx),
             FormAction::Compatibility => self.connect_native(ctx, true),
@@ -952,6 +990,18 @@ impl App {
             }
             FormAction::Wake => self.wake_mac(ctx),
             FormAction::Studio => self.launch_studio(ctx, false),
+        }
+        // A save can reject the endpoint before a connection is attempted.
+        // Keep unrelated configuration or network errors until resolved.
+        if let Some(field) = required
+            && let Some(notice) = self.status.as_mut().filter(|n| n.error)
+            && (matches!(field, LoginField::Address | LoginField::Port)
+                || self.preference_error.is_none()
+                    && crate::connection::validate(&self.profile).is_ok())
+        {
+            notice.invalid_field = Some(field);
+            self.form_focus = Some(field);
+            ctx.request_repaint();
         }
     }
 

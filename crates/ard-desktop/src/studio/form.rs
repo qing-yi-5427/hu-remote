@@ -229,10 +229,6 @@ fn dimensions(ui: &mut Ui, cfg: &mut Config, enabled: bool) {
     }
 }
 
-fn enter(ui: &Ui, response: &Response) -> bool {
-    response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
-}
-
 fn footer(ui: &mut Ui, left: (&str, Action), right: (&str, Action), ready: bool) -> Action {
     ui.add_space(10.);
     let mut action = Action::Idle;
@@ -335,7 +331,7 @@ fn settings(ui: &mut Ui, cfg: &mut Config, message: &str, codecs: &mut Capabilit
             )
             .labelled_by(label.id);
         field_line(ui, &name);
-        submit = enter(ui, &name);
+        submit = theme::login_enter(ui, &name);
     }
     ui.add_space(2.);
     let mut session = cfg.effective_session();
@@ -398,7 +394,7 @@ fn credentials(ui: &mut Ui, cfg: &mut Config, form: &mut Form, message: &str) ->
     if ask_user {
         name.request_focus();
     }
-    let to_password = (new && !ask_user) || enter(ui, &name);
+    let to_password = (new && !ask_user) || theme::login_enter(ui, &name);
     ui.add_space(2.);
     let password_label = ui.label(t("密码"));
     let mut submit = false;
@@ -416,7 +412,7 @@ fn credentials(ui: &mut Ui, cfg: &mut Config, form: &mut Form, message: &str) ->
             response.request_focus();
         }
         field_line(ui, &response);
-        submit = !to_password && enter(ui, &response);
+        submit = !to_password && theme::login_enter(ui, &response);
         if !response.has_focus() {
             theme::forget_password_edit(ui.ctx(), Form::password_id());
         }
@@ -816,6 +812,14 @@ mod tests {
             vec![Event::Text("fixture".into())],
         );
         assert_eq!(&*cfg.password, "fixture");
+        // A repeated keydown without a release is still the first Enter.
+        let mut release = key(Key::Enter, Modifiers::NONE);
+        let held = input(&ctx, &mut cfg, &mut form, vec![release.clone()]);
+        assert!(held == Action::Idle && ctx.memory(|m| m.has_focus(Form::password_id())));
+        if let Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        input(&ctx, &mut cfg, &mut form, vec![release]);
         let action = input(
             &ctx,
             &mut cfg,
