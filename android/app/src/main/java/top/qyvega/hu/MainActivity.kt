@@ -21,7 +21,20 @@ class MainActivity : Activity() {
     internal val dialogs = mutableListOf<Dialog>()
     internal val main = Handler(Looper.getMainLooper())
     internal val io = Executors.newCachedThreadPool()
-    internal val root by lazy { FrameLayout(this) }
+    internal val root: FrameLayout by lazy {
+        object : FrameLayout(this@MainActivity) {
+            // A running desktop needs its attached Surface. Expose only the
+            // cover even to services requesting otherwise unimportant views.
+            override fun addChildrenForAccessibility(outChildren: ArrayList<View>) {
+                if (!locked) super.addChildrenForAccessibility(outChildren)
+                else if (lockCover.parent === this) outChildren.add(lockCover)
+            }
+
+            override fun onRequestSendAccessibilityEvent(
+                child: View, event: android.view.accessibility.AccessibilityEvent
+            ): Boolean = (!locked || child === lockCover) && super.onRequestSendAccessibilityEvent(child,event)
+        }
+    }
     internal var session: RemoteSession? = null
     internal var nearby: List<Nearby> = emptyList()
     internal var page = "home"
@@ -368,8 +381,8 @@ class MainActivity : Activity() {
         }
     }
 
-    // Only the home container or the session frame sits below the lock.
-    // Leave its surface attached, but keep focus traversal on the unlock UI.
+    // The session frame stays below the lock. Its surface must not be
+    // destroyed by a screen lock or a cancelled authentication prompt.
     private fun blockContent(block: Boolean) {
         val content = root.getChildAt(0) as? ViewGroup ?: return
         content.importantForAccessibility = if (block) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -384,8 +397,11 @@ class MainActivity : Activity() {
         // editor, just as on rotation. Never send field text to saved state.
         editor?.snapshot()
         locked = true
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        blockContent(true)
+        // A hidden editor is rebuilt on unlock anyway. Remove its fields
+        // from the window entirely, including the current IME connection.
+        if (session == null) root.removeAllViews() else blockContent(true)
         session?.web?.inputForeground = false
         dialogs.toList().forEach { it.dismiss() }
         lockCover.removeAllViews()

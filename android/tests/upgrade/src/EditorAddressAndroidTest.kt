@@ -14,6 +14,7 @@ import android.view.ContentInfo
 import android.view.View
 import android.widget.EditText
 import android.widget.TextView
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Test
@@ -128,6 +129,34 @@ class EditorAddressAndroidTest {
                 scenario.onActivity { check(deliveries == 1 && monitor.hits == 2) }
             }
         } finally { runner.removeMonitor(monitor) }
+    }
+
+    @Test fun appLockDetachesTheDraftFromTheWindow() {
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val context = runner.targetContext
+        check(BuildConfig.DEBUG && context.packageName == "top.qyvega.hu.nativeqa.upgrade.debug")
+        check(Build.HARDWARE in listOf("ranchu","goldfish"))
+        val prefs = Preferences(context)
+        check(!prefs.flag("lock"))
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var field: EditText
+                scenario.onActivity { a ->
+                    a.edit()
+                    field = a.field("IP 地址或主机名")
+                    field.setText("desk.invalid")
+                    check(field.isAttachedToWindow)
+                    prefs.set("lock",true)
+                }
+                scenario.moveToState(Lifecycle.State.CREATED)
+                scenario.onActivity { a ->
+                    check(!a.canInteract && !field.isAttachedToWindow)
+                    val children = arrayListOf<View>()
+                    a.root.addChildrenForAccessibility(children)
+                    check(children.single() === a.root.getChildAt(0) && a.root.childCount == 1)
+                }
+            }
+        } finally { prefs.set("lock",false) }
     }
 
     @Test fun pasteCorrectRotateAndSave() {
