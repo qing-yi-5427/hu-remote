@@ -1117,3 +1117,9 @@ python -B android/tests/clock_compare.py --output android/.qa/clock-delta.json a
 ```
 
 仓库中的两份原始归档可直接传给 `clock_compare.py` 离线复算。Python 353 项回归通过，含两版计数、顺序、时钟边界、错误与混用输入的拒绝测试。四组各自完成安装清理，模拟器已关闭，无遗留映射。两个版本的原始日志、签名诊断包、两套 JNI 及 q35、q36 原件均保留。已清掉候选专用 Rust 临时构建文件 278.1 MiB。
+
+## 阶段二十三，Android 原生候选 q37
+
+从 `22f7da4` 隔离构建至 `dist/native/android-q37`，包含连接指引、标准模式回退开关、显示器选择恢复和输入修复。[交付清单](../../android/tests/results/avd-delivery-q37.json)的校验摘要为 `f0e455e711d3f55e8998e9fc6316a8a08b55719667afb76493340d3d8fd615a5`。按[预览说明](android-preview.md)复核 SDK 签名、非调试标志、入口、三 ABI、许可及解码器源码。专用 AVD 从 q36 [升级、回退、再升级](../../android/tests/results/avd-preview-q37.json)的冷启动分别为 573、457、471 ms，首页控件及保留状态通过。该时间仅到本地首页。已还原 AVD 原始 q36 状态，回退材料保留。
+
+[本轮验收失败](../../android/tests/results/avd-failed-q37.json)。API 35 x86_64 模拟器应用测试 46/46，外层重配在新应答至第一帧前拒收了一条旧视频反馈，另有三条在应答前已排队。启动和访客检查未完成。该次 1080p 单带采样 5.299 秒，60 次提交/秒，收包至提交 P50/P95/P99 为 31.868/48.311/50.008 ms，音频队列未丢弃或欠载。仅为短窗合成数据，未验证真机能耗、实际显示延迟及温机稳定性。Kotlin 283、Rust 37、Python 353 项通过，主机及 Android 目标 Clippy 通过。

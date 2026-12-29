@@ -17,8 +17,8 @@
 | 剪贴板 | 文本、图像、先写后粘贴差分和加密回环。系统隔离站创建被拒，未碰当前剪贴板 | AVD 复制与冲突检查 | Windows 独立真实会话与 Mac 双向、失焦、超限、PNG/JPEG/TIFF、只读、过期回复 |
 | 文件交换 | 加密回环 0–128 MiB，分块上行及暂存下载、压缩、摘要、取消、跨卷另存、只读、Finder 路径 | AVD 合成内容提供方和加密回环，128 MiB 双向，4096 块及保存摘要 | 实机批量拖放、Finder、重名、取消、压缩和大文件回读 |
 | 高性能启动与恢复 | 两版 6 项加密回环，含超时、同配置重试、显式 HEVC 和两种标准恢复。解码选择首轮 6/9，同构建复测 9/9 | 同一 6 项 AVD 加密回环通过，显式 HEVC 仅重试一次 | 真实 Mac 的临时屏幕、只读与显式选择边界，自动重连后人工登录 |
-| 稳定性、诊断和后台 | 8 组断连与恢复回环，Mac 4K 无保活提前结束，SSH 保活完成 30、60 和 90 分钟并回收。后两轮整分钟工作集中位数分别增加 1.70、3.99 MiB | AVD 的 q36 三轮依次为 45、44、46 项通过，共 46 项。另 4 次原时序重配均失败，1080p 温机有明显退化 | 实机断网重连、休眠、网络切换、过期回调、无凭据日志，对照更长时间的内存趋势及周期性停顿 |
-| 无浏览器依赖的交付物 | 关闭默认特性构建，第三包 [交付回归 36/36](windows-preview-03.json)，1,118 次完整进程树样本无 Web 运行时，1 个不完整样本单列 | 独立 Gradle 配置，签名 q36、三 ABI 和独立包校验，专用 AVD 验证 q35 升级、回退、再升级 | 最终包静态和运行检查、许可证与可替换音频模块、ARM 真机。Mac 不部署常驻组件 |
+| 稳定性、诊断和后台 | 8 组断连与恢复回环，Mac 4K 无保活提前结束，SSH 保活完成 30、60 和 90 分钟并回收。后两轮整分钟工作集中位数分别增加 1.70、3.99 MiB | AVD q37 应用 46/46，[重配收到一条旧代反馈](../../android/tests/results/avd-failed-q37.json)，启动与访客未完成。q36 曾出现 1080p 温机明显退化 | 实机断网重连、休眠、网络切换、过期回调、无凭据日志，对照更长时间的内存趋势及周期性停顿 |
+| 无浏览器依赖的交付物 | 关闭默认特性构建，第三包 [交付回归 36/36](windows-preview-03.json)，1,118 次完整进程树样本无 Web 运行时，1 个不完整样本单列 | 独立 Gradle 配置，签名 q37、三 ABI 和独立包校验，专用 AVD 验证 q36 升级、回退、再升级 | 最终包静态和运行检查、许可证与可替换音频模块、ARM 真机。Mac 不部署常驻组件 |
 
 ## 日用复审 · 2026-12-29
 
@@ -30,7 +30,7 @@
 
 ## 证据与复现
 
-* [窗口跟随与 22 像素微调](windows-resize-02.csv)、[整像素对照](windows-resize-03.csv)、[旧反馈发出和处理计时](windows-resize-clock-01.csv)、[静帧重挂](windows-gpu-reattach-03.csv)、[Android q36 预览](android-preview.md)
+* [窗口跟随与 22 像素微调](windows-resize-02.csv)、[整像素对照](windows-resize-03.csv)、[旧反馈发出和处理计时](windows-resize-clock-01.csv)、[静帧重挂](windows-gpu-reattach-03.csv)、[Android q37 预览](android-preview.md)
 * [Windows 构建与实机](windows.md)、[Android 构建和 AVD](android.md)、[性能记录](performance.md)
 * [HP 控制通道](hp-control.md)、[媒体通道](hp-media.md)、[H.264 硬解和回退](windows-avc.md)、[Windows 音频](windows-audio.md)
 * [启动器和原屏](windows-desktop-01.json)、[地址、重连、启动和多屏](windows-connection-01.json)、[访客与批准](windows-approval-01.json)、[解码选择首轮](windows-codecs-01.json)、[复测](windows-codecs-02.json)、[高刷与点击](windows-high-rate-01.json)、[光标判定](cursor.md)、[输入](input.md)、[Windows 文件与图片](../../qa/native/exchange_windows/README.md)、[文件边界和资源](../../qa/native/exchange_windows/files.md)、[Mac 实连 HEVC 四轮](windows-lan-hevc-01.json)、[H.264 四轮，两次欠载](windows-lan-h264-01.json)、[4K 连续性首轮](windows-soak-01.json)、[一小时](windows-soak-02.json)、[90 分钟](windows-soak-03.json)
