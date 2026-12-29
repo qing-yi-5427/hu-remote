@@ -9,6 +9,7 @@ import android.widget.FrameLayout
 import org.json.JSONArray
 import org.json.JSONObject
 import top.qyvega.hu.input.InputTarget
+import top.qyvega.hu.input.ReadOnlyTouch
 import top.qyvega.hu.input.RemoteInputView
 import top.qyvega.hu.media.DesktopSurface
 import top.qyvega.hu.media.NativePlayback
@@ -105,6 +106,10 @@ internal class Viewer(
         web.onCopy = s.exchange::beginNativeCopy
         web.setOnFocusChangeListener { _, focused -> if (focused) s.exchange.viewerReady() }
         web.setOnDragListener { _, event -> s.exchange.drag(event) }
+        web.setOnTouchListener(ReadOnlyTouch(geometry) {
+            if (current && s.ready && s.observing && !web.remoteInput && !videoHidden && !resizing &&
+                a.canInteract && web.hasWindowFocus()) epoch else 0
+        })
         web.pipe.target = this
         geometry.restore(s.displayState.crop)
         geometry.present = {
@@ -495,13 +500,19 @@ internal class Viewer(
         }
     }
 
-    fun pictureRefresh(): PictureRefresh? {
+    fun pictureControls(): PictureControls? {
         val attempt = epoch
         if (!current || !s.ready || (surface == null && playback == null)) return null
-        return PictureRefresh(playback != null) {
-            current && s.ready && epoch == attempt && !videoHidden && !resizing &&
-                SessionNative.refresh(handle, attempt)
-        }
+        fun available() = current && s.ready && epoch == attempt && !videoHidden && !resizing
+        val zoomed = geometry.zoomed
+        return PictureControls(playback != null, zoomed,
+            refresh = { available() && SessionNative.refresh(handle, attempt) },
+            toggleZoom = {
+                val valid = available() && geometry.valid && zoomed == geometry.zoomed &&
+                    (zoomed || s.observing) && !web.pipe.dragging
+                if (valid) geometry.toggleZoom()
+                valid
+            })
     }
 
     fun qualityControl(): QualityControl? {

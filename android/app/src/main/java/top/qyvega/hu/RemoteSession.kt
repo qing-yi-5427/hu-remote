@@ -25,7 +25,12 @@ internal class SessionDisplay {
     var crop: Crop? = null
 }
 
-internal class PictureRefresh(val hasAudio: Boolean, val request: () -> Boolean)
+internal class PictureControls(
+    val hasAudio: Boolean,
+    val zoomed: Boolean,
+    val refresh: () -> Boolean,
+    val toggleZoom: () -> Boolean,
+)
 
 /** A manual retry may keep local choices, never a viewer, login, key or transfer. */
 internal class RetryChoices(val observing: Boolean, val muted: Boolean,
@@ -498,7 +503,7 @@ internal class RemoteSession(
                 tool("file","文件传输") { exchange.files() }
             }
         }
-        val picture=viewer?.pictureRefresh()
+        val picture=viewer?.pictureControls()
         if (picture!=null && !picture.hasAudio) {
             tool("refresh","刷新画面") { refreshPicture(picture) }
         } else {
@@ -666,8 +671,16 @@ internal class RemoteSession(
                     }
                 }
             }
-            val picture=viewer?.pictureRefresh()
-            if (picture!=null) option("refresh",t("刷新画面")) { refreshPicture(picture) }
+            val picture=viewer?.pictureControls()
+            if (picture!=null) {
+                if (observing || picture.zoomed) {
+                    option("mac",t(if (picture.zoomed) "显示完整桌面" else "放大画面 2 倍"),
+                        if (observing) t("双指缩放，放大后可用单指拖动画面。不会控制 Mac。") else "") {
+                        if (!picture.toggleZoom()) a.notice(t("画面正在切换，请稍后重试。"))
+                    }
+                }
+                option("refresh",t("刷新画面")) { refreshPicture(picture) }
+            }
             option(if (audio.muted) "mute" else "audio",t(if(audio.muted) "恢复声音" else "静音"),
                 if (picture?.hasAudio==false) t("仅高性能模式可播放 Mac 声音。") else "") { mute() }
             option("pip",t("画中画")) { afterFocus { pip() } }
@@ -676,10 +689,10 @@ internal class RemoteSession(
         }
     }
 
-    private fun refreshPicture(picture: PictureRefresh) {
+    private fun refreshPicture(picture: PictureControls) {
         val now=SystemClock.elapsedRealtime()
         if (now<nextRefreshMs) return
-        if (picture.request()) nextRefreshMs=now+500
+        if (picture.refresh()) nextRefreshMs=now+500
         else if (ready && !ended) a.notice(t("画面正在切换，请稍后重试。"))
     }
 

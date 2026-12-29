@@ -82,6 +82,13 @@ internal class DesktopGeometry {
         } else resetZoom()
     }
 
+    val zoomed get() = zoom > 1f
+
+    fun toggleZoom() {
+        if (!valid) return
+        if (zoomed) resetZoom() else pinch(.5f, .5f, .5f, .5f, 2f)
+    }
+
     private fun resetZoom() {
         zoom = 1f
         centerX = .5f

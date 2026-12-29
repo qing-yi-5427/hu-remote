@@ -7,6 +7,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
@@ -359,7 +360,46 @@ class NativeDesktopAndroidTest {
         }
         await("zoomed desktop") { near(surface.rgb(.625f,.375f),239,76,89) }
         resizeZoomedWindow(surface)
-        input { it.pipe.zoomAtPointer(.25f) }
+        onActivity { a ->
+            val session = checkNotNull(a.session)
+            assertTrue(session.observe(true))
+            session.menu()
+            assertTrue(checkNotNull(a.option(a.t("显示完整桌面"))).performClick())
+        }
+        await("view-only fit") { near(surface.rgb(.625f,.375f),40,184,134) }
+        plane()
+        input { v ->
+            assertFalse(v.remoteInput)
+            val now = SystemClock.uptimeMillis()
+            fun touch(action: Int, center: Float, dx: Float = 0f) {
+                val count = if (dx == 0f) 1 else 2
+                val ids = Array(count) { i -> MotionEvent.PointerProperties().apply {
+                    id = i; toolType = MotionEvent.TOOL_TYPE_FINGER
+                } }
+                val pts = Array(count) { i -> MotionEvent.PointerCoords().apply {
+                    x = (center + if (i == 0) -dx else dx) * v.width
+                    y = v.height * .25f
+                } }
+                val e = MotionEvent.obtain(now,now,action,count,ids,pts,0,0,1f,1f,9999,0,
+                    InputDevice.SOURCE_TOUCHSCREEN,0)
+                try { assertTrue(v.dispatchTouchEvent(e)) } finally { e.recycle() }
+            }
+            touch(MotionEvent.ACTION_DOWN,.2f)
+            touch(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),.25f,.05f)
+            touch(MotionEvent.ACTION_MOVE,.25f,.15f)
+            touch(MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),.25f,.15f)
+            touch(MotionEvent.ACTION_UP,.1f)
+            assertTrue(v.pipe.geometry.zoomed)
+            assertFalse(v.acceptsInput)
+        }
+        await("view-only pinch") { near(surface.rgb(.625f,.375f),239,76,89) }
+        onActivity { a ->
+            val session = checkNotNull(a.session)
+            session.menu()
+            assertTrue(checkNotNull(a.option(a.t("显示完整桌面"))).performClick())
+            assertTrue(session.observing)
+            assertTrue(session.observe(false))
+        }
         await("restored fit") { near(surface.rgb(.625f,.375f),40,184,134) }
         for (hold in listOf(true,false)) onActivity { a ->
             val session = checkNotNull(a.session)

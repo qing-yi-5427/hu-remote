@@ -248,6 +248,9 @@ SSH 主机指纹已更改，连接已阻止	SSH 主機指紋已變更，已阻�
 声音	音訊	Audio	音声	오디오	Ton	Audio	Audio
 切换显示器	切換顯示器	Switch display	ディスプレイを切り替える	디스플레이 전환	Bildschirm wechseln	Changer d’écran	Cambiar de pantalla
 恢复声音	恢復音訊	Unmute	消音を解除	음소거 해제	Ton einschalten	Réactiver le son	Activar sonido
+显示完整桌面	顯示完整桌面	Fit desktop to screen	デスクトップ全体を表示	전체 데스크탑 보기	Gesamten Schreibtisch anzeigen	Afficher tout le bureau	Mostrar todo el escritorio
+放大画面 2 倍	放大畫面 2 倍	Zoom in 2×	画面を 2 倍に拡大	화면 2배 확대	Bild 2× vergrößern	Agrandir l’écran 2×	Ampliar pantalla 2×
+双指缩放，放大后可用单指拖动画面。不会控制 Mac。	雙指縮放，放大後可用單指拖動畫面。不會控制 Mac。	Pinch to zoom, then drag with one finger to pan. This won’t control the Mac.	ピンチで拡大・縮小し、拡大後は指 1 本で表示位置を移動できます。Mac は操作されません。	두 손가락으로 확대하거나 축소하고, 확대 후 한 손가락으로 화면을 이동하세요. Mac은 제어되지 않습니다.	Mit zwei Fingern zoomen und mit einem Finger den Ausschnitt verschieben. Der Mac wird dabei nicht gesteuert.	Pincez pour zoomer, puis faites glisser un doigt pour déplacer la vue sans contrôler le Mac.	Pellizca para ampliar y arrastra con un dedo para desplazarte sin controlar el Mac.
 刷新画面	重新整理畫面	Refresh screen	画面を更新	화면 새로고침	Bild aktualisieren	Actualiser l’écran	Actualizar pantalla
 仅高性能模式可播放 Mac 声音。	僅高效能模式可播放 Mac 音訊。	Mac audio is available only in high-performance mode.	Mac の音声は高性能モードでのみ再生できます。	Mac 사운드는 고성능 모드에서만 재생됩니다.	Mac-Audio ist nur im Hochleistungsmodus verfügbar.	Le son du Mac est disponible uniquement en mode haute performance.	El audio del Mac solo está disponible en el modo de alto rendimiento.
 静音	靜音	Mute	消音	음소거	Stummschalten	Couper le son	Silenciar
