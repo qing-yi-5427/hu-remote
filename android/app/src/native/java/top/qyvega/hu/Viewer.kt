@@ -295,7 +295,7 @@ internal class Viewer(
             1 -> {
                 web.nativeMagnifyAvailable = number and 2L != 0L
                 if (profile.auth == "account") status("login-confirmed")
-                if (profile.session != "share") status("virtual-display-requested")
+                status(if (profile.session == "share") "waiting-picture" else "virtual-display-requested")
                 exchange = NativeExchange(a, s, handle, epoch)
                 if (playback == null) desktop()
                 else if (!window.visible) SessionNative.videoVisible(handle, epoch, false)
@@ -329,7 +329,10 @@ internal class Viewer(
             17 -> exchange?.ambiguous()
             19 -> if (profile.auth == "account") status("authenticating")
                 else s.event("consent", JSONObject().put("value", "waiting"))
-            16 -> playback?.state(number.toInt())
+            16 -> {
+                playback?.state(number.toInt())
+                if (number == 2L && !s.ready) status("waiting-picture")
+            }
             15 -> {
                 resizing = number and 1L != 0L
                 if (resizing) {

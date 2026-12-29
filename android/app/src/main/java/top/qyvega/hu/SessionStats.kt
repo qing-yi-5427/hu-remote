@@ -7,6 +7,7 @@ internal class SessionStats(read: (String) -> Any?) {
     private val updates = count(read("standardUpdates"))
     private val codec = (read("codec") as? String)?.takeIf { it == "standard" || it == "h264" || it == "hevc" }
         ?: if (updates != null) "standard" else "unknown"
+    private val hardware = read("hardware") as? Boolean
     private val decoder = (read("decoder") as? String)?.take(80)?.trim().orEmpty()
 
     // The local decoder name, profile and arbitrary bridge fields must never appear in a report.
@@ -57,7 +58,13 @@ internal class SessionStats(read: (String) -> Any?) {
             fun metric(key: String) = report[key]?.let {
                 if (it is Double) "%.1f".format(Locale.ROOT, it) else it.toString()
             }
-            if (decoder.isNotEmpty()) add(decoder)
+            if (decoder.isNotEmpty()) {
+                val kind = hardware?.let { t(if (it) "硬件解码" else "软件解码") }
+                add(listOfNotNull(kind, decoder).joinToString("   ·   "))
+            }
+            if (codec != "unknown" && (report["adaptiveLevel"] == 1 || report["adaptiveLevel"] == 2)) {
+                add(t("自动 Retina 已请求较低分辨率，以保持画面流畅。"))
+            }
             metric("fps")?.let { add(t("画面提交") + "   $it /s") }
             val output = listOfNotNull(metric("surfaceHz")?.let { "$it Hz" },
                 metric("surfaceP95Ms")?.let { "P95 $it ms" })

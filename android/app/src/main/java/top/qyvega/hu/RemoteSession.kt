@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Rational
 import android.view.*
 import android.widget.*
@@ -36,6 +37,9 @@ internal class RemoteSession(
         private set
     private var wakeSent=false
     private var canReopenTunnel=false
+    private var waitingSince=SystemClock.elapsedRealtime()
+    private var firstPictureMs: Long?=null
+    private var recoveredMs: Long?=null
     var ready=false
         private set
     var observing=profile.observe
@@ -257,6 +261,7 @@ internal class RemoteSession(
                         runCatching { a.vault.save(profile,login) }.onFailure { a.notice(t("无法保存设备")) }
                 }
                 "virtual-display-requested" -> label.text=t("正在创建虚拟屏")
+                "waiting-picture" -> label.text=t("已连接，正在接收画面")
                 "mirraWin:ready" -> connected()
                 "mirraWin:ended" -> suspendInput()
                 "virtual-display-ended" -> end()
@@ -303,6 +308,8 @@ internal class RemoteSession(
     }
 
     private fun suspendInput() {
+        // Repeated failures before a new picture belong to the same wait.
+        if (ready) waitingSince=SystemClock.elapsedRealtime()
         ready=false
         wifi?.pause()
         updatePip()
@@ -318,6 +325,8 @@ internal class RemoteSession(
 
     private fun connected() {
         if (ready || ended) return
+        val wait=SystemClock.elapsedRealtime()-waitingSince
+        if (firstPictureMs==null) firstPictureMs=wait else recoveredMs=wait
         stats=null
         a.support.clearStats()
         showStats?.text=statsText()
@@ -591,8 +600,12 @@ internal class RemoteSession(
         }
     }
 
-    private fun statsText() = listOf(profile.title, if (route.ssh) t("使用 SSH 隧道") else t("直连"),
-        stats?.describe(::t) ?: t("等待会话统计")).filter { it.isNotEmpty() }.joinToString("\n\n")
+    private fun statsText() = listOfNotNull(
+        profile.title, if (route.ssh) t("使用 SSH 隧道") else t("直连"),
+        firstPictureMs?.let { t("首次画面") + "   $it ms" },
+        recoveredMs?.let { t("最近一次恢复") + "   $it ms" },
+        stats?.describe(::t) ?: t("等待会话统计")
+    ).filter { it.isNotEmpty() }.joinToString("\n\n")
 
     private fun diagnostics() {
         command("stats")

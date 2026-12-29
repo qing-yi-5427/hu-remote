@@ -90,6 +90,15 @@ class SessionStatsTest {
             "encrypted" to true), stats.report)
     }
 
+    @Test fun namesDecodePathAndAdaptiveRequestsOnlyForLocalDisplay() {
+        val stats = sample("codec" to "hevc", "hardware" to false, "decoder" to "FFmpeg", "adaptiveLevel" to 1)
+        assertTrue("软件解码" in stats.text() && "较低分辨率" in stats.text())
+        assertEquals(mapOf("codec" to "hevc", "adaptiveLevel" to 1), stats.report)
+        val stable = sample("codec" to "h264", "hardware" to true, "decoder" to "MediaCodec", "adaptiveLevel" to 0)
+        assertTrue("硬件解码" in stable.text() && "较低分辨率" !in stable.text())
+        assertFalse("软件解码" in sample("codec" to "h264", "decoder" to "MediaCodec").text())
+    }
+
     @Test fun unknownCodecAndLocalDecoderCannotLeakIntoReport() {
         val stats = sample("codec" to "private", "decoder" to "local decoder", "host" to "private",
             "user" to "private", "clipboard" to "private", "adaptiveLevel" to 1, "audio" to true,
