@@ -97,7 +97,7 @@ def peer(args, out, temp, clicks=None):
     class FirstClick(Session):
         def frame(self):
             super().frame()
-            clicks.data.setdefault("picture_ns", time.monotonic_ns())
+            clicks.data.setdefault("picture_ns", time.perf_counter_ns())
 
         def pointer(self, message):
             clicks.pointer(message)
@@ -138,7 +138,7 @@ def peer(args, out, temp, clicks=None):
             if len(packets) > 1:
                 super().send(channel, packets[:-1])
             last = packets[-1:]
-            self.before_ns = time.monotonic_ns()
+            self.before_ns = time.perf_counter_ns()
             return super().send(channel, last)
 
     class Measured(HighPerformance):

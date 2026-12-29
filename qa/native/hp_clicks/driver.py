@@ -29,7 +29,7 @@ class Clicks:
     def latch(self):
         with self.lock:
             marker = len(self.data["down_ns"])
-            self.data["latch_ns"].append(time.monotonic_ns())
+            self.data["latch_ns"].append(time.perf_counter_ns())
             self.data["markers"].append(marker)
         return marker
 
@@ -42,7 +42,7 @@ class Clicks:
                 self.data["errors"].append("unexpected button")
                 return
             self.mask = mask
-            self.data["down_ns" if mask else "up_ns"].append(time.monotonic_ns())
+            self.data["down_ns" if mask else "up_ns"].append(time.perf_counter_ns())
 
     def observe(self, desktop, group, pid, signals):
         if self.thread is not None:
@@ -85,7 +85,7 @@ class Clicks:
                 # Stagger relative to 60 and 120 Hz; allow down/up to coalesce
                 # in the same UI frame, as a real short click can.
                 if self.first:
-                    delay = max(0, (self.data["picture_ns"] - time.monotonic_ns()) / 1e9 + 0.12)
+                    delay = max(0, (self.data["picture_ns"] - time.perf_counter_ns()) / 1e9 + 0.12)
                 else:
                     delay = 0.078 + ((i * 7) % 17) * 0.001
                 if self.stop.wait(delay):
@@ -109,7 +109,7 @@ class Clicks:
         # moves being coalesced on the inactive desktop.
         pos = (height // 2) << 16 | (width // 2 + (i % 2))
         gui.PostMessage(target, con.WM_MOUSEMOVE, 0, pos)
-        self.data["posted_ns"].append(time.monotonic_ns())
+        self.data["posted_ns"].append(time.perf_counter_ns())
         gui.PostMessage(target, con.WM_LBUTTONDOWN, con.MK_LBUTTON, pos)
         gui.PostMessage(target, con.WM_LBUTTONUP, 0, pos)
 

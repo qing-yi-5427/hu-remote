@@ -13,14 +13,14 @@ class Clock:
     def __init__(self):
         self.now = 0.0
 
-    def monotonic(self):
+    def perf_counter(self):
         # The real sender can observe a sub-microsecond wait for a deadline.
         self.now += 1e-7
         if self.now > 4:
             raise RuntimeError("sender did not finish")
         return self.now
 
-    def monotonic_ns(self):
+    def perf_counter_ns(self):
         return round(self.now * 1e9)
 
     def sleep(self, delay):

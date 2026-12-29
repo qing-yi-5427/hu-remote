@@ -390,7 +390,9 @@ class HighPerformance(Session):
         self.started = False
         self.stop = threading.Event()
         self.worker = None
-        self.session_start = time.monotonic()
+        # Match the host's presentation clock. Windows monotonic() on older
+        # Python can advance in 15.625 ms steps, longer than an audio packet.
+        self.session_start = time.perf_counter()
         self.pause_ms = pause_ms
         self.paused_at = None
         self.stats.update(offers=0, videoPackets=0, audioPackets=0, videoBytes=0, audioFeedback=0,
@@ -400,7 +402,7 @@ class HighPerformance(Session):
                           pauseMs=pause_ms, pauseCount=0, workerStopTimeouts=0)
 
     def elapsed_ms(self):
-        return round((time.monotonic() - self.session_start) * 1000)
+        return round((time.perf_counter() - self.session_start) * 1000)
 
     def pause_step(self):
         # Pause only the sender. Keep processing all reverse traffic each
@@ -408,17 +410,17 @@ class HighPerformance(Session):
         if self.paused_at is None:
             if self.stats["pauseCount"]:
                 return 0
-            self.paused_at = time.monotonic()
+            self.paused_at = time.perf_counter()
             self.stats.update(pauseCount=1, pauseAtMs=self.elapsed_ms(), pauseAtOffer=self.stats["offers"],
                               pauseAtFrame=self.stats["frames"])
-        remaining = self.paused_at + self.pause_ms / 1000 - time.monotonic()
+        remaining = self.paused_at + self.pause_ms / 1000 - time.perf_counter()
         if remaining > 0:
             self.stop.wait(min(.01, remaining))
             return None
         return self.finish_pause(False)
 
     def finish_pause(self, interrupted):
-        elapsed = time.monotonic() - self.paused_at
+        elapsed = time.perf_counter() - self.paused_at
         self.paused_at = None
         self.stats.update(pauseElapsedMs=round(elapsed * 1000), pauseInterrupted=interrupted)
         return elapsed
@@ -426,7 +428,7 @@ class HighPerformance(Session):
     def sent_at(self, key, previous):
         # Largest interval between completed sends within a single worker.
         # Count an intentional short pause, never the gap between offers.
-        now = time.monotonic_ns()
+        now = time.perf_counter_ns()
         if previous is not None:
             self.stats[key] = max(self.stats.get(key, 0), (now - previous) // 1000)
         return now
@@ -484,7 +486,7 @@ class HighPerformance(Session):
             # step would lose time at 90/144 Hz on the 24 kHz clock.
             clock = 24000 if self.sender_reports else 90000
             rate = self.video_hz
-            origin = time.monotonic() + .12
+            origin = time.perf_counter() + .12
             a, v = 0, 0
             last_audio = last_frame = None
             # An opt-in, single-stream diagnostic only. Emit the last packet
@@ -515,7 +517,7 @@ class HighPerformance(Session):
                     if delay is None:
                         continue
                     origin += delay
-                elapsed = time.monotonic() - origin
+                elapsed = time.perf_counter() - origin
                 if elapsed >= self.seconds:
                     self.stats["phase"] = "media-complete"
                     break
@@ -570,7 +572,7 @@ class HighPerformance(Session):
                 # On Windows a timed Event.wait can turn a 60 Hz fixture into
                 # pairs of frames ~31 ms apart. Bound stop latency to one
                 # audio interval while using the same timer as the RAW peer.
-                delay = due - time.monotonic()
+                delay = due - time.perf_counter()
                 if delay > 0 and not self.stop.is_set():
                     time.sleep(min(.01, delay))
         except (OSError, EOFError, ProtocolError):

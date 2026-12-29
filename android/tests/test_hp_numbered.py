@@ -125,7 +125,7 @@ class NumberedMediaTest(unittest.TestCase):
         peer.report = Mock()
         video = Mock()
         video.packet.return_value = b""
-        with patch.object(hp.time, "monotonic", side_effect=[0] + [3] * 260):
+        with patch.object(hp.time, "perf_counter", side_effect=[0] + [3] * 260):
             peer.feed([Mock(), video], 1, 0)
         calls = video.packet.call_args_list
         self.assertEqual([call.args[3][-1] for call in calls], list(range(128)) + [0, 1])
