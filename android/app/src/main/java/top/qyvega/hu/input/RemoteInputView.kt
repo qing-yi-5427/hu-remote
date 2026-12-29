@@ -23,6 +23,17 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 
+/** Session choices only. Never carry pressed keys, an editor or a live capture between viewers. */
+internal class CaptureChoices {
+    var shortcutsSuspended = false
+    var pointer: Boolean? = null // null follows the trackpad preference
+
+    fun lostControl() {
+        // An explicit release survives a reconnect. A one-off lock must not reacquire by itself.
+        if (pointer == true) pointer = null
+    }
+}
+
 /** Connected, controllable viewer only. All public input methods run on the Android UI thread. */
 open class RemoteInputView(context: Context) : PlatformInputView(context) {
     internal val pipe = createInputPipe { gestureTest }
@@ -56,8 +67,11 @@ open class RemoteInputView(context: Context) : PlatformInputView(context) {
     private var keyboardInset = 0
     private var suppliedInset: Int? = null
     private var captureExitKey = -1
-    private var keyboardCaptureSuspended = false
-    private var manualCapture: Boolean? = null
+    internal var captureChoices = CaptureChoices()
+        set(value) {
+            check(!remoteInput && !gestureTest)
+            field = value
+        }
     private var captureRequested = false
     private var captureReleasing = false
     private var retryCapture = false
@@ -89,7 +103,8 @@ open class RemoteInputView(context: Context) : PlatformInputView(context) {
                 pointer.cancel()
                 stopCapture()
             }
-            manualCapture = null
+            captureChoices.pointer = null
+            captureChoices.shortcutsSuspended = false
             field = value
             if (value) requestFocus()
             refreshScope()
@@ -100,9 +115,7 @@ open class RemoteInputView(context: Context) : PlatformInputView(context) {
             if (field == value) return
             if (value) gestureTest = false
             field = value
-            keyboardCaptureSuspended = false
-            manualCapture = null
-            if (value) requestFocus()
+            if (value) requestFocus() else captureChoices.lostControl()
             refreshScope()
             if (!value) setKeyboard(false)
         }
@@ -120,8 +133,8 @@ open class RemoteInputView(context: Context) : PlatformInputView(context) {
             if (value == field) return
             if (active) resetDevices()
             else if (gestureTest) pointer.cancel()
-            if (field.systemShortcuts != value.systemShortcuts) keyboardCaptureSuspended = false
-            if (field.captureTrackpad != value.captureTrackpad) manualCapture = null
+            if (field.systemShortcuts != value.systemShortcuts) captureChoices.shortcutsSuspended = false
+            if (field.captureTrackpad != value.captureTrackpad) captureChoices.pointer = null
             field = value
             if (!value.autoKeyboard && keyboardAuto) setKeyboard(false)
             if (active && keyboardRequested) ime?.restartInput(this)
@@ -139,15 +152,15 @@ open class RemoteInputView(context: Context) : PlatformInputView(context) {
     internal val acceptsInput: Boolean get() = remoteInput && !gestureTest && inForeground
     internal val acceptsPointer: Boolean get() = (active && acceptsInput) || (gestureTest && inForeground)
     internal val acceptsShortcuts: Boolean get() =
-        active && !keyboardCaptureSuspended && inputOptions.systemShortcuts &&
+        active && !captureChoices.shortcutsSuspended && inputOptions.systemShortcuts &&
             acceptsInput && keyguard?.isKeyguardLocked != true
     val systemShortcutsSuspended: Boolean get() =
-        remoteInput && inputOptions.systemShortcuts && keyboardCaptureSuspended
+        remoteInput && inputOptions.systemShortcuts && captureChoices.shortcutsSuspended
 
     /** Explicit opt-in after holding Esc. Does not recapture the pointer. */
     fun resumeSystemShortcuts() {
         if (!systemShortcutsSuspended || !active || !acceptsInput) return
-        keyboardCaptureSuspended = false
+        captureChoices.shortcutsSuspended = false
         ShortcutService.refresh(this)
     }
 
@@ -295,9 +308,9 @@ open class RemoteInputView(context: Context) : PlatformInputView(context) {
         if (bareEscape && inputOptions.systemShortcuts && down &&
             event.repeatCount > 0 && (event.isLongPress || event.eventTime - event.downTime >= 500)
         ) {
-            if (!keyboardCaptureSuspended) {
-                keyboardCaptureSuspended = true
-                manualCapture = false
+            if (!captureChoices.shortcutsSuspended) {
+                captureChoices.shortcutsSuspended = true
+                captureChoices.pointer = false
                 // The window is still focused. Retain its live IME connection.
                 resetDevices(keepEditor = true)
                 stopCapture()
@@ -512,7 +525,7 @@ open class RemoteInputView(context: Context) : PlatformInputView(context) {
     fun toggleCapture() {
         if (!gestureTest && !remoteInput) return
         if (!hasFocus()) requestFocus()
-        manualCapture = !captureRequested
+        captureChoices.pointer = !captureRequested
         refreshCapture()
     }
 
@@ -524,7 +537,7 @@ open class RemoteInputView(context: Context) : PlatformInputView(context) {
         }
         if (!down || !captureRequested) return false
         captureExitKey = code
-        manualCapture = false
+        captureChoices.pointer = false
         stopCapture()
         return true
     }
@@ -546,7 +559,7 @@ open class RemoteInputView(context: Context) : PlatformInputView(context) {
             stopCapture()
             return
         }
-        val desired = manualCapture ?: (!gestureTest && inputOptions.captureTrackpad && hasPhysicalTrackpad)
+        val desired = captureChoices.pointer ?: (!gestureTest && inputOptions.captureTrackpad && hasPhysicalTrackpad)
         if (!desired) return stopCapture()
         if (captureRequested) return
         if (hasPointerCapture()) {

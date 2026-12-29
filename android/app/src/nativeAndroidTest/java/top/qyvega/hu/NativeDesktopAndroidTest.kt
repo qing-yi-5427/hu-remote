@@ -5,6 +5,8 @@ import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
@@ -300,6 +302,20 @@ class NativeDesktopAndroidTest {
             useDesktop(peer.copy(port=link.port)) { old ->
                 lateinit var original: android.view.inputmethod.InputConnection
                 input {
+                    it.inputOptions = it.inputOptions.copy(systemShortcuts = true)
+                    assertTrue(it.acceptsShortcuts)
+                    val now = SystemClock.uptimeMillis()
+                    val esc = KeyEvent(now,now,KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_ESCAPE,
+                        0,0,9999,0,0,InputDevice.SOURCE_KEYBOARD)
+                    assertTrue(it.dispatchKeyEventPreIme(esc))
+                    assertTrue(it.dispatchKeyEventPreIme(KeyEvent.changeTimeRepeat(esc,now+550,1)))
+                    assertTrue(it.dispatchKeyEventPreIme(KeyEvent.changeAction(esc,KeyEvent.ACTION_UP)))
+                    assertTrue(it.systemShortcutsSuspended)
+                    val session = checkNotNull((it.context as MainActivity).session)
+                    assertTrue(session.observe(true))
+                    it.resumeSystemShortcuts() // cannot opt in while read-only
+                    assertTrue(session.observe(false))
+                    assertFalse(it.acceptsShortcuts)
                     it.setKeyboard(true)
                     original = checkNotNull(it.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
                     assertTrue(it.shortcut("Cmd+Tab"))
@@ -315,6 +331,17 @@ class NativeDesktopAndroidTest {
                     // must never regain focus on a newly created surface.
                     assertFalse(original.commitText("stale",1))
                     assertTrue(it.shortcut("Cmd+Tab"))
+                    assertTrue(it.systemShortcutsSuspended)
+                    assertFalse(it.acceptsShortcuts)
+                }
+                onActivity { a ->
+                    a.session?.menu()
+                    assertTrue(checkNotNull(a.option(a.t("接管系统快捷键"))).performClick())
+                }
+                await("explicit shortcut capture after reconnect") {
+                    var enabled = false
+                    input { enabled = it.acceptsShortcuts && it.captureChoices.pointer == false }
+                    enabled
                 }
             }
         }

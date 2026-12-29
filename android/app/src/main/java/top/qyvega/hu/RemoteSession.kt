@@ -11,6 +11,7 @@ import android.view.*
 import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
+import top.qyvega.hu.input.CaptureChoices
 import top.qyvega.hu.input.RemoteInputView
 import java.util.UUID
 
@@ -37,6 +38,7 @@ internal class RemoteSession(
     var observing=profile.observe
         private set
     @Volatile private var ended=false
+    private val captures=CaptureChoices()
     private var captureTipShown=false
     private var authenticated=false
     private val audio=SessionAudio { command("audio",JSONObject().put("muted",it)) }
@@ -145,6 +147,7 @@ internal class RemoteSession(
                     runCatching {
                         viewer=Viewer(a,this,screen,connection,testPage)
                         web?.apply {
+                            captureChoices=captures
                             onInputReset={ clearModifiers() }
                             onToolbarConsumed={ clearModifiers() }
                             onCaptureChanged={ captured ->
