@@ -24,7 +24,8 @@ data class Profile(
     val sshPort: Int = 22,
     val reduced: Boolean = false,
     val remember: Boolean = false,
-    val sshFallback: Boolean = false
+    val sshFallback: Boolean = false,
+    val allowStandardFallback: Boolean = true,
 ) {
     val title get() = label.ifBlank { service.ifBlank { host } }
     val endpoint get() = (if (':' in host) "[$host]" else host) + if (port == 5900) "" else ":$port"
@@ -37,6 +38,7 @@ data class Profile(
         check(usesSsh && auth == "account")
         return if (ssh && !sshFallback) this else copy(ssh = true, sshFallback = false)
     }
+    val canFallbackToStandard get() = session == "highperf" && codec != "hevc" && allowStandardFallback
     val observe get() = readOnly || auth == "observe"
     val session get() = when {
         auth != "account" -> "share"
@@ -60,6 +62,7 @@ data class Profile(
         .put("fallbackPort", fallbackPort).put("wake", wake).put("ssh", ssh)
         .put("sshHost", sshHost).put("sshPort", sshPort).put("sshUser", sshUser)
         .put("sshFallback", canFallbackToSsh)
+        .put("allowStandardFallback", allowStandardFallback)
         .put("reduced", reduced).put("remember", remember)
 
     companion object {
@@ -72,6 +75,7 @@ data class Profile(
             fallbackPort = v.optInt("fallbackPort", 5900), wake = v.optString("wake"), ssh = v.optBoolean("ssh"),
             sshHost = v.optString("sshHost"), sshUser = v.optString("sshUser"), sshPort = v.optInt("sshPort", 22),
             reduced = v.optBoolean("reduced"), remember = v.optBoolean("remember"),
+            allowStandardFallback = v.optBoolean("allowStandardFallback", true),
             sshFallback = v.optBoolean("sshFallback") && !v.optBoolean("ssh") &&
                 v.optString("auth", "account") == "account"
         )

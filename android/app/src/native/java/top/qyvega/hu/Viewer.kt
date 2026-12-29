@@ -16,6 +16,7 @@ import top.qyvega.hu.media.NativeVideo
 import java.io.Closeable
 import java.util.concurrent.Semaphore
 
+internal const val supportsStandardFallback = true
 internal const val viewerCreationError = "无法载入查看器"
 internal fun viewerDiagnostics(@Suppress("UNUSED_PARAMETER") out: JSONObject) = Unit
 
@@ -184,6 +185,7 @@ internal class Viewer(
                 .put((size ushr 8).toInt() and 65535).put(size.toInt() and 255))
         }
         if (mode == "highperf") {
+            options.put("allowStandardFallback", profile.canFallbackToStandard)
             videoHidden = true
             playback = NativePlayback(a, display, handle, attempt, ::adapt, { w, h, local ->
                 if (current && attempt == epoch) {
@@ -205,7 +207,7 @@ internal class Viewer(
             }
         }
         val credentials = s.accountPassword(this)
-        val events = Listener(attempt, if (mode == "highperf") HpAttempt(profile.codec == "hevc") else null)
+        val events = Listener(attempt, if (mode == "highperf") HpAttempt(profile.codec == "hevc", profile.canFallbackToStandard) else null)
         if (attempt == 1) state("connecting")
         a.io.execute {
             val result = try {
@@ -235,7 +237,7 @@ internal class Viewer(
                         // A stale mailbox notification must never authorize an
                         // HP-to-RFB switch after the UI queue was suspended.
                         if (!SessionNative.isDesktop(handle, generation)) return@post
-                        if (playback != null) useStandard()
+                        if (playback != null && !useStandard()) return@post
                         playback?.close()
                         playback = null
                         videoHidden = false
@@ -372,10 +374,20 @@ internal class Viewer(
         readyAt = 0
     }
 
-    private fun useStandard() {
-        if (nextMode != "highperf") return
+    private fun mediaFailed() = s.fail(a.t("高性能连接失败，未切换到标准模式。请重试或在“编辑 Mac”中选择标准虚拟屏。"))
+
+    private fun decoderFailed() = s.fail(a.t(if (profile.codec != "hevc" && !profile.allowStandardFallback)
+        "本机无法解码此视频格式。请在“编辑 Mac”中更改视频格式或选择标准虚拟屏。" else "本机无法解码此视频格式"))
+
+    private fun useStandard(): Boolean {
+        if (nextMode != "highperf") return true
+        if (!profile.canFallbackToStandard) {
+            mediaFailed()
+            return false
+        }
         nextMode = "virtual"
         a.notice(a.t("高性能连接已中断。已切换到标准模式。"))
+        return true
     }
 
     private fun stopped(result: Int, hp: HpAttempt.End?) {
@@ -385,7 +397,8 @@ internal class Viewer(
             playback?.stats()?.optInt("decoderErrors", 0)?.let { it > 0 } == true
         detach()
         if (result == 4) return s.end()
-        if (result == 7 || end == HpAttempt.End.DECODER) return s.fail(a.t("本机无法解码此视频格式"))
+        if (end == HpAttempt.End.MEDIA) return mediaFailed()
+        if (result == 7 || end == HpAttempt.End.DECODER) return decoderFailed()
         if (end == HpAttempt.End.REJECTED) return s.fail(a.t("Mac 未提供可用的虚拟屏幕。请点“连接”重试。"))
         if (end == HpAttempt.End.HEVC) return s.fail(a.t("HEVC 4:4:4 连接失败。请点“连接”重试。"))
         if (result == 2) s.event("authError", JSONObject())
@@ -393,16 +406,16 @@ internal class Viewer(
         if ((result == 1 || result == 6) && profile.auth == "account" && a.prefs.flag("reconnect", true)) {
             val delay = reconnect.next(SystemClock.elapsedRealtime(), since,
                 dialFailed = result == 1, startupTimeout = end == HpAttempt.End.STARTUP,
-                hpConnected = end == HpAttempt.End.RETRY_STANDARD || end == HpAttempt.End.STANDARD_ACTIVE)
+                hpConnected = end?.hpConnected == true)
             if (delay != null) {
-                if (end == HpAttempt.End.RETRY_STANDARD || end == HpAttempt.End.STANDARD_ACTIVE) useStandard()
+                if (end?.standard == true && !useStandard()) return
                 state("reconnecting")
                 ui.postDelayed({ begin() },delay)
                 return
             }
         }
         if (end == HpAttempt.End.STARTUP) return s.fail(a.t("等待 Mac 启动高性能会话超时。请点“连接”重试。"))
-        if (decoderError) return s.fail(a.t("本机无法解码此视频格式"))
+        if (decoderError) return decoderFailed()
         state("disconnected")
     }
 

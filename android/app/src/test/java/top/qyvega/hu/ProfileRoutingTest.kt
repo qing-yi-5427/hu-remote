@@ -25,6 +25,20 @@ class ProfileRoutingTest {
         }
     }
 
+    @Test fun standardFallbackIsLocalToTheDirectHighPerformanceRoute() {
+        assertTrue(direct.allowStandardFallback && direct.canFallbackToStandard)
+        val strict = direct.copy(allowStandardFallback = false)
+        assertFalse(strict.canFallbackToStandard)
+        assertEquals(direct.binding(), strict.binding())
+        assertEquals("highperf", strict.session)
+        assertTrue(direct.copy(codec = "auto", sshFallback = true).canFallbackToStandard)
+        assertFalse(direct.copy(codec = "hevc").canFallbackToStandard)
+        assertFalse(direct.copy(ssh = true).canFallbackToStandard)
+        assertFalse(direct.copy(mode = "virtual").canFallbackToStandard)
+        assertFalse(direct.copy(auth = "control").canFallbackToStandard)
+        assertFalse(direct.copy(auth = "observe").canFallbackToStandard)
+    }
+
     @Test fun optionalTunnelStartsDirectAndDoesNotChangeSavedMode() {
         val p = direct.copy(sshFallback = true)
         assertTrue(p.usesSsh && p.canFallbackToSsh)

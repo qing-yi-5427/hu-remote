@@ -191,9 +191,18 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
                     }
                     settings.add(heading("视频格式"),gap=6)
                     val codecs = listOf("h264","auto","hevc")
+                    val fallback = if (supportsStandardFallback) column().apply {
+                        add(switch("高性能不可用时允许使用标准虚拟屏",model.allowStandardFallback) {
+                            model=model.copy(allowStandardFallback=it)
+                        })
+                        add(hint(t("切换仅对本次连接生效。标准模式不传输 Mac 声音。")).apply { pad(6,2) })
+                        show(model.codec!="hevc")
+                    } else null
                     settings.add(segments(listOf("H.264",t("自动"),"HEVC"),codecs.indexOf(model.codec)) {
                         model=model.copy(codec=codecs[it])
+                        fallback?.show(model.codec!="hevc")
                     })
+                    if (fallback!=null) settings.add(fallback,gap=5)
                 }
             }
             second.add(segments(listOf(t("高性能"),t("标准虚拟屏"),t("原屏")),modes.indexOf(model.mode)) {

@@ -8,9 +8,9 @@ import top.qyvega.hu.HpAttempt.End
 class HpAttemptTest {
     private fun decision(
         reason: Int, granted: Boolean = false, shown: Boolean = false,
-        explicit: Boolean = false, duration: Long? = null,
+        explicit: Boolean = false, duration: Long? = null, allow: Boolean = true,
     ): End {
-        val attempt = HpAttempt(explicit)
+        val attempt = HpAttempt(explicit, allow)
         if (duration != null) attempt.streaming(3_000)
         val flags = reason + (if (granted) 8 else 0) + (if (shown || granted) 16 else 0)
         attempt.disconnected(flags.toLong(), 3_000L + (duration ?: 0L))
@@ -43,6 +43,35 @@ class HpAttemptTest {
             }
             assertEquals(expected, decision(reason, granted = grant, explicit = true))
         }
+    }
+
+    @Test fun explicitHevcMayOnlyRedialAfterConfirmedStreamingTransportLoss() {
+        for (allow in listOf(false, true)) {
+            assertEquals(End.HEVC, decision(0, shown = true, explicit = true, allow = allow))
+            assertEquals(End.HEVC, decision(0, explicit = true, duration = 100, allow = allow))
+            for (granted in listOf(false, true)) {
+                assertEquals(End.NETWORK, decision(0, granted, true, true, 100, allow))
+                assertEquals(End.HEVC, decision(3, granted, true, true, 100, allow))
+                assertEquals(End.DECODER, decision(5, granted, true, true, 100, allow))
+            }
+        }
+    }
+
+    @Test fun disabledFallbackDistinguishesMediaFailureFromEarlyNetworkLoss() {
+        assertEquals(End.STARTUP, decision(1, granted = true, allow = false))
+        assertEquals(End.MEDIA, decision(2, granted = true, allow = false))
+        assertEquals(End.MEDIA, decision(3, granted = true, duration = 5, allow = false))
+        assertEquals(End.DECODER, decision(5, granted = true, allow = false))
+        assertEquals(End.REJECTED, decision(4, granted = true, allow = false))
+        assertEquals(End.REJECTED, decision(0, allow = false))
+        assertEquals(End.NETWORK, decision(0, shown = true, allow = false))
+        assertEquals(End.NETWORK, decision(0, granted = true, duration = 60_000, allow = false))
+        val early = decision(0, granted = true, allow = false)
+        assertEquals(End.RETRY_HP, early)
+        assertEquals(false, early.standard)
+        val policy = ReconnectPolicy(true)
+        assertEquals(6_000L, policy.next(1_000, 0, false, false, early.hpConnected))
+        assertNull(policy.next(17_000, 0, false, true))
     }
 
     @Test fun pendingVirtualRouteAndRejectedRouteCannotExposeTheConsole() {

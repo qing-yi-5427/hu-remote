@@ -46,6 +46,8 @@ struct Options {
     auth: String,
     mode: String,
     codec: String,
+    #[serde(default = "default_standard_fallback")]
+    allow_standard_fallback: bool,
     #[serde(default)]
     video_formats: u8,
     reduced: bool,
@@ -53,6 +55,10 @@ struct Options {
     observing: bool,
     #[serde(default)]
     virtual_size: Option<(u32, u32, u8)>,
+}
+
+fn default_standard_fallback() -> bool {
+    true
 }
 
 struct Connection {
@@ -339,9 +345,10 @@ fn pump(
         .then(|| media::Setup::new(env, listener))
         .transpose()?;
     let video = if let Some(setup) = &playback {
-        let Some(options) = setup.options(&o.codec, o.video_formats) else {
+        let Some(mut options) = setup.options(&o.codec, o.video_formats) else {
             return Ok(UNSUPPORTED_VIDEO);
         };
+        options.allow_standard_fallback = o.allow_standard_fallback;
         Some(options)
     } else {
         None
@@ -588,6 +595,18 @@ mod tests {
     }
 
     #[test]
+    fn absent_standard_fallback_allows_the_old_policy_but_false_is_explicit() {
+        let mut config = serde_json::json!({
+            "user":"fixture", "mode":"highperf", "auth":"account", "codec":"auto",
+            "readOnly":false, "observing":false, "reduced":false
+        });
+        let read = |value| serde_json::from_value::<Options>(value).unwrap();
+        assert!(read(config.clone()).allow_standard_fallback);
+        config["allowStandardFallback"] = false.into();
+        assert!(!read(config).allow_standard_fallback);
+    }
+
+    #[test]
     fn pinned_identity_failures_are_distinct_from_network_or_account_errors() {
         for cause in [
             identity::CHANGED,
@@ -648,6 +667,7 @@ mod tests {
                         auth: "account".into(),
                         mode: "share".into(),
                         codec: "h264".into(),
+                        allow_standard_fallback: true,
                         video_formats: 0,
                         read_only: false,
                         observing: false,

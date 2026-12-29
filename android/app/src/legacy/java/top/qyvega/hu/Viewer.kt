@@ -15,6 +15,7 @@ import top.qyvega.hu.media.AndroidMedia
 import java.io.ByteArrayInputStream
 import java.io.Closeable
 
+internal const val supportsStandardFallback = false
 internal const val viewerCreationError = "请更新 Android 系统 WebView"
 internal fun viewerDiagnostics(out: JSONObject) {
     out.put("webview", WebView.getCurrentWebViewPackage()?.versionName)

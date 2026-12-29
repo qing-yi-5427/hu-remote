@@ -34,6 +34,46 @@ class EditorAddressAndroidTest {
         check(performReceiveContent(ContentInfo.Builder(clip, ContentInfo.SOURCE_CLIPBOARD).build()) == null)
     }
 
+    @Test fun oldDeviceCanDisableStandardFallbackWithoutReenteringItsLogin() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        check(BuildConfig.DEBUG && context.packageName == "top.qyvega.hu.nativeqa.upgrade.debug")
+        check(Build.HARDWARE in listOf("ranchu", "goldfish"))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { a ->
+                val label = a.t("高性能不可用时允许使用标准虚拟屏")
+                fun toggle(): View? {
+                    val matches = arrayListOf<View>()
+                    a.root.findViewsWithText(matches, label, View.FIND_VIEWS_WITH_TEXT)
+                    return matches.firstOrNull { it.isShown }?.parent as? View
+                }
+                val json = Profile(host = "fixture.invalid", user = "fixture", remember = true).toJson()
+                json.remove("allowStandardFallback")
+                val old = Profile.fromJson(json)
+                a.vault.save(old, Login("fixture-only"))
+                try {
+                    a.edit(old)
+                    check(toggle()?.stateDescription == a.t("开"))
+                    check(checkNotNull(toggle()).performClick())
+                    check(a.find("HEVC", View.FIND_VIEWS_WITH_TEXT).performClick())
+                    check(toggle() == null)
+                    check(a.find("自动", View.FIND_VIEWS_WITH_TEXT).performClick())
+                    check(toggle()?.stateDescription == a.t("关"))
+                    a.save()
+                    val saved = a.vault.profiles().first { it.id == old.id }
+                    check(!saved.toJson().getBoolean("allowStandardFallback") && saved.mode == "highperf")
+                    check(a.vault.load(saved).password == "fixture-only")
+                    a.edit(saved)
+                    check(toggle()?.stateDescription == a.t("关"))
+                    for (other in listOf(saved.copy(mode = "share"), saved.copy(mode = "virtual"),
+                        saved.copy(ssh = true), saved.copy(auth = "observe"))) {
+                        a.edit(other)
+                        check(toggle() == null)
+                    }
+                } finally { a.vault.delete(old.id) }
+            }
+        }
+    }
+
     @Test fun pasteCorrectRotateAndSave() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         check(BuildConfig.DEBUG && context.packageName == "top.qyvega.hu.nativeqa.upgrade.debug")
