@@ -79,6 +79,7 @@ struct Studio {
     minimized: bool,
     state: State,
     resume_monitor: Option<MonitorChoice>,
+    resume_view: Option<crate::viewer::ViewPosition>,
     awake: Option<KeepAwake>,
     awake_status: Option<Receiver<AwakeStatus>>,
     keep_status: Option<AwakeStatus>,
@@ -200,6 +201,7 @@ impl Studio {
             minimized: false,
             state: State::Idle,
             resume_monitor: None,
+            resume_view: None,
             awake: None,
             awake_status: None,
             keep_status: None,
@@ -271,6 +273,7 @@ impl Studio {
         if self.failures == 0 {
             self.standard_retry = false;
             self.resume_monitor = None;
+            self.resume_view = None;
         }
         self.reap(ctx);
         if let Some(worker) = &self.retiring {
@@ -344,6 +347,7 @@ impl Studio {
         debug_assert!(self.viewer.is_none() || self.pending.is_none());
         if let Some(mut viewer) = self.viewer.take() {
             self.resume_monitor = viewer.control.monitor_choice();
+            self.resume_view = Some(viewer.view_position());
             // The immutable permission came from login. Keep a controller's
             // local choice distinct across loss and reconnect.
             if self.session_profile.as_ref().is_some_and(|p| !p.read_only) {
@@ -476,6 +480,9 @@ impl Studio {
                         self.hwnd,
                     );
                     viewer.studio = true;
+                    if let Some(view) = self.resume_view.take() {
+                        viewer.restore_view(view);
+                    }
                     if self.standard_retry {
                         viewer.notice_for(
                             ctx,

@@ -73,9 +73,8 @@ pub struct Viewer {
     cursor_icon: egui::CursorIcon,
     system_shape: cursor::System,
     pub(crate) input: RemoteInput,
-    zoom: Option<f32>,
+    scale: Scale,
     clipboard: Clipboard,
-    actual_size: bool,
     full_toolbar: FullscreenToolbar,
     pan: Pan,
     text_entry: bool,
@@ -124,6 +123,38 @@ impl FullscreenToolbar {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Scale {
+    #[default]
+    Fit,
+    Actual,
+    Zoom(f32),
+}
+
+/// Local view preferences for retrying this connection only. Never
+/// transfer a drag, pending input, clipboard data or remote pixels.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ViewPosition {
+    scale: Scale,
+    dimensions: [u16; 2],
+    offset_px: Vec2,
+    pinned: bool,
+}
+
+impl ViewPosition {
+    fn pan(self, dimensions: [u16; 2]) -> Pan {
+        // Screen::place also bounds the offset against the new window.
+        Pan {
+            offset_px: if self.dimensions == dimensions {
+                self.offset_px
+            } else {
+                Vec2::ZERO
+            },
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pan {
     offset_px: Vec2,
@@ -166,8 +197,7 @@ impl Viewer {
             cursor_icon: egui::CursorIcon::Default,
             system_shape: cursor::System::default(),
             input: RemoteInput::new(hwnd),
-            zoom: None,
-            actual_size: false,
+            scale: Scale::Fit,
             pan: Pan::default(),
             full_toolbar: FullscreenToolbar::default(),
             text_entry: false,
@@ -332,8 +362,11 @@ impl Viewer {
     }
 
     pub(crate) fn toggle_actual(&mut self) {
-        self.zoom = None;
-        self.actual_size = !self.actual_size;
+        self.scale = if self.scale == Scale::Actual {
+            Scale::Fit
+        } else {
+            Scale::Actual
+        };
         self.pan = Pan::default();
     }
 
@@ -344,9 +377,21 @@ impl Viewer {
             |player| player.status.lock().unwrap().has_frame(),
         )
     }
-    pub fn set_clipboard(&mut self, active: bool) {
-        self.profile.clipboard = active;
+    pub(crate) fn view_position(&self) -> ViewPosition {
+        ViewPosition {
+            scale: self.scale,
+            dimensions: [self.info.width, self.info.height],
+            offset_px: self.pan.offset_px,
+            pinned: self.full_toolbar.pinned,
+        }
     }
+
+    pub(crate) fn restore_view(&mut self, view: ViewPosition) {
+        self.scale = view.scale;
+        self.pan = view.pan([self.info.width, self.info.height]);
+        self.full_toolbar.pinned = view.pinned;
+    }
+
     pub fn clipboard_enabled(&self) -> bool {
         self.profile.clipboard
     }
@@ -682,13 +727,13 @@ impl Viewer {
                         if theme::command(
                             ui,
                             Glyph::Fit,
-                            primary(if self.actual_size {
+                            primary(if self.scale == Scale::Actual {
                                 "1∶1"
                             } else {
                                 t("适应窗口")
                             }),
                         )
-                        .on_hover_text(if self.actual_size {
+                        .on_hover_text(if self.scale == Scale::Actual {
                             if Pan::shortcut(&self.profile).ctrl {
                                 t("原始像素尺寸。按住 Ctrl+Alt 并拖动可平移。")
                             } else {
@@ -764,14 +809,14 @@ impl Viewer {
                 let pixels_per_point = ctx.pixels_per_point();
                 let place = |pan_px: &mut Vec2| {
                     let canvas = fullscreen_extent.unwrap_or(rect);
-                    let screen = if let Some(zoom) = self.zoom {
+                    let screen = if let Scale::Zoom(zoom) = self.scale {
                         Screen::place_zoomed(canvas, dimensions, pixels_per_point, zoom, pan_px)
                     } else {
                         Screen::place(
                             canvas,
                             dimensions,
                             pixels_per_point,
-                            self.actual_size,
+                            self.scale == Scale::Actual,
                             pan_px,
                         )
                     }?;
@@ -791,8 +836,8 @@ impl Viewer {
                     return;
                 };
                 let shortcut = Pan::shortcut(&self.profile);
-                let pannable = (self.actual_size || self.zoom.is_some())
-                    && screen.clip.size() != screen.image.size();
+                let pannable =
+                    self.scale != Scale::Fit && screen.clip.size() != screen.image.size();
                 let mut panning = false;
                 if pannable && !blocked {
                     panning = ctx
@@ -807,7 +852,10 @@ impl Viewer {
                 self.paint_frame(
                     ctx,
                     frame,
-                    desktop_filter(self.actual_size, scale.min_elem() * pixels_per_point),
+                    desktop_filter(
+                        self.scale == Scale::Actual,
+                        scale.min_elem() * pixels_per_point,
+                    ),
                 );
                 let painter = ui.painter().with_clip_rect(screen.clip);
                 let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
@@ -904,8 +952,7 @@ impl Viewer {
                     player.playback.pointer_with_image(sample, overlay);
                 }
                 if let Some(scale) = self.input.take_zoom() {
-                    self.zoom = Some(scale);
-                    self.actual_size = false;
+                    self.scale = Scale::Zoom(scale);
                     ctx.request_repaint();
                 }
             });
@@ -1646,6 +1693,23 @@ mod tests {
         assert_eq!(pan.offset_px, vec2(30.0, 60.0));
         assert!(!pan.dragging);
         assert!(!run_pan(&mut pan, vec![], 1.5));
+    }
+
+    #[test]
+    fn reconnect_keeps_the_crop_only_for_the_same_geometry_and_bounds_it_locally() {
+        let position = ViewPosition {
+            scale: Scale::Actual,
+            dimensions: [1920, 1080],
+            offset_px: vec2(300., -100.),
+            pinned: true,
+        };
+        let mut pan = position.pan([1920, 1080]);
+        assert_eq!(pan.offset_px, position.offset_px);
+        assert!(!pan.dragging && pan.last_pos_px.is_none());
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(1600., 1080.));
+        Screen::place(canvas, position.dimensions, 1., true, &mut pan.offset_px).unwrap();
+        assert_eq!(pan.offset_px, vec2(160., 0.));
+        assert_eq!(position.pan([1080, 1920]).offset_px, Vec2::ZERO);
     }
 
     #[test]

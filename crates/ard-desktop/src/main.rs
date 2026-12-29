@@ -125,7 +125,7 @@ struct App {
     studio_phase: Option<Receiver<&'static str>>,
     studio_progress: String,
     remember_after_login: bool,
-    session_clipboard: Option<bool>,
+    resume_view: Option<viewer::ViewPosition>,
     delete_confirmation: bool,
     wake: Option<Receiver<Result<(), String>>>,
     profile_save: Option<PendingProfileSave>,
@@ -232,7 +232,7 @@ impl App {
             studio_phase: None,
             studio_progress: String::new(),
             remember_after_login: false,
-            session_clipboard: None,
+            resume_view: None,
             delete_confirmation: false,
             wake: None,
             profile_save: None,
@@ -428,7 +428,7 @@ impl App {
                     _ => Auth::Mac,
                 };
                 self.profile.clipboard = false;
-                self.profile.reconnect = false;
+                self.profile.reconnect = std::env::var_os("MACDESK_QA_RECONNECT").is_some();
                 let studio = std::env::var_os("MACDESK_QA_STUDIO").is_some();
                 self.profile.screen = if studio {
                     ScreenMode::Dynamic
@@ -711,7 +711,7 @@ impl App {
                 }
                 plan.discovery_hint = connection::discovery_hint(&self.discovered, &plan.main);
                 self.plan = Some(plan);
-                self.session_clipboard = None;
+                self.resume_view = None;
                 self.retries = 0;
                 self.start_task(ctx);
             }
@@ -740,7 +740,7 @@ impl App {
         self.plan = None;
         self.retry_at = None;
         self.stable_since = None;
-        self.session_clipboard = None;
+        self.resume_view = None;
         self.confirm_type = None;
         if matches!(&self.verify, Some((Verification::TypePassword(_), _))) {
             self.verify = None;
@@ -1095,8 +1095,8 @@ impl App {
                         if plan.advanced.is_some() {
                             viewer.enable_exchange(self.hwnd);
                         }
-                        if let Some(sync) = self.session_clipboard {
-                            viewer.set_clipboard(sync);
+                        if let Some(view) = self.resume_view.take() {
+                            viewer.restore_view(view);
                         }
                         self.viewer = Some(viewer);
                         self.stable_since = None;
@@ -1116,11 +1116,10 @@ impl App {
                 }
                 Update::Ended { reason, end } => {
                     self.task = None;
-                    if let Some(viewer) = &self.viewer {
-                        self.session_clipboard = Some(viewer.clipboard_enabled());
-                        if let Some(ext) =
-                            self.plan.as_mut().and_then(|plan| plan.advanced.as_mut())
-                        {
+                    if let (Some(viewer), Some(plan)) = (&self.viewer, &mut self.plan) {
+                        self.resume_view = Some(viewer.view_position());
+                        plan.profile.clipboard = viewer.clipboard_enabled();
+                        if let Some(ext) = &mut plan.advanced {
                             ext.resume_monitor = viewer.control.monitor_choice();
                         }
                     }
