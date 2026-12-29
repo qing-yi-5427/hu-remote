@@ -98,6 +98,7 @@ struct Target {
     viewport: u64,
     display: u64,
     video: u64,
+    continuity: u64,
 }
 
 impl Target {
@@ -110,6 +111,10 @@ impl Target {
                 .route
                 .as_ref()
                 .map_or(0, |route| route.progress.generation.load(Ordering::Acquire)),
+            continuity: access
+                .route
+                .as_ref()
+                .map_or(0, |route| route.uninterrupted.revision()),
         }
     }
 }

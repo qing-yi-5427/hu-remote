@@ -191,6 +191,7 @@ pub(crate) struct Route {
     inner: Mutex<Ownership>,
     pending_cursor: Mutex<Option<Event>>,
     exchange: AccessFlag,
+    pub(crate) uninterrupted: AccessFlag,
     input: AtomicBool,
     pixels: AtomicBool,
 }
@@ -243,6 +244,7 @@ impl Route {
                 permitted: false,
             }),
             exchange: AccessFlag::new(false),
+            uninterrupted: AccessFlag::default(),
             input: AtomicBool::new(false),
             pixels: AtomicBool::new(false),
         })
@@ -278,6 +280,7 @@ impl Route {
         let state = self.inner.lock().unwrap();
         state.visible
             && state.permitted
+            && self.uninterrupted.get()
             && !state.held
             && state.outcome.is_none()
             && state.acknowledged == generation
@@ -657,6 +660,18 @@ impl SessionControl {
         false
     }
 
+    /// Revoke confirmations when the producer loses compressed input and
+    /// when the GPU owner retires the last in-flight presentation. Ordinary
+    /// control and file transfer grants stay independent.
+    pub fn video_interrupted(&self, generation: u64) {
+        if let Some(route) = &self.shared.advanced.route {
+            let state = route.inner.lock().unwrap();
+            if state.active.is_some_and(|s| s.generation == generation) {
+                route.uninterrupted.set(false);
+            }
+        }
+    }
+
     /// Call only after the target surface accepted the prepared picture.
     pub fn presented(&self, generation: u64) -> bool {
         let Some(route) = &self.shared.advanced.route else {
@@ -667,6 +682,7 @@ impl SessionControl {
             return false;
         }
         route.progress.commits.fetch_add(1, Ordering::Relaxed);
+        route.uninterrupted.set(true);
         if state.visible && state.acknowledged == generation && !state.held {
             return true;
         }

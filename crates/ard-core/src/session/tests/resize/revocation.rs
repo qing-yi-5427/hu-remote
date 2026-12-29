@@ -56,6 +56,25 @@ fn classic_confirmation_survives_neither_resize_roundtrip_nor_display_change() {
 }
 
 #[test]
+fn same_generation_repair_never_revives_confirmation_or_queued_confirmed_text() {
+    let (rfb, c) = writable();
+    let permit = c.typing_permit().unwrap();
+    let exchange = c.exchange_permit().unwrap();
+    c.video_interrupted(2);
+    assert!(c.presented(1) && permit.valid_for(&c));
+    c.type_text_with_permit("A", &permit).unwrap();
+    let queued = rfb.next_transfer();
+    c.video_interrupted(1);
+    assert!(c.typing_permit().is_none());
+    assert!(c.before_present(1) && c.typing_permit().is_none());
+    assert!(c.presented(1) && c.typing_permit().is_some());
+    assert!(!permit.valid_for(&c) && exchange.valid());
+    rfb.outbound.lock().unwrap().inner.clear();
+    rfb.write_input(queued);
+    assert!(rfb.outbound.lock().unwrap().inner.is_empty());
+}
+
+#[test]
 fn retained_picture_and_unacknowledged_replacement_cannot_authorize_text() {
     let (rfb, c) = writable();
     let route = rfb.shared.advanced.route.as_ref().unwrap();

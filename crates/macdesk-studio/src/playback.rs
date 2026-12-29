@@ -18,7 +18,7 @@ use backend::Backend;
 use std::{
     collections::VecDeque,
     io,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, Weak, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -121,6 +121,9 @@ struct Pending {
     position: Option<Position>,
     pictures: VecDeque<VideoPicture>,
     bytes: usize,
+    // The media sink also belongs to this session. Never keep it alive
+    // through its own input queue.
+    control: Weak<SessionControl>,
     refreshable: Option<u64>,
     overflow: Option<Overflow>,
     #[cfg(feature = "qa")]
@@ -212,7 +215,7 @@ pub struct VideoInput(Arc<Inbox>);
 /// Owns the waiting thread until credentials have been accepted. Dropping
 /// Standby on cancel or error closes the channel and releases GPU resources.
 pub struct Standby {
-    send: mpsc::SyncSender<(SessionControl, Observer)>,
+    send: mpsc::SyncSender<(Arc<SessionControl>, Observer)>,
     playback: Playback,
 }
 
@@ -225,6 +228,8 @@ impl Standby {
     }
 
     pub fn start(self, control: SessionControl, observe: Observer) -> io::Result<Playback> {
+        let control = Arc::new(control);
+        self.playback.input.0.pending.lock().unwrap().control = Arc::downgrade(&control);
         self.send
             .send((control, observe))
             .map_err(|_| io::Error::other("video worker stopped"))?;
@@ -267,6 +272,9 @@ impl VideoInput {
                 // retain the response in the same FIFO. A second overflow
                 // before recovery has no permission to ask again.
                 let generation = picture.generation;
+                if let Some(control) = pending.control.upgrade() {
+                    control.video_interrupted(generation);
+                }
                 let refresh_until = (pending.refreshable.take() == Some(generation)).then(|| {
                     picture.assembly.request_decoder_refresh();
                     Instant::now() + REFRESH_LIMIT
@@ -658,7 +666,7 @@ impl Stream {
 
 fn run(
     inbox: Arc<Inbox>,
-    control: SessionControl,
+    control: Arc<SessionControl>,
     surface: VideoSurface,
     wide: bool,
     nvdec: bool,
@@ -792,6 +800,9 @@ fn run(
                 if !active.queue.holding() {
                     let retry = active.refresh_until.take().is_some();
                     if !retry {
+                        // An older presentation could have finished after the
+                        // producer reported the gap. Invalidate that too.
+                        control.video_interrupted(generation);
                         if active.visible().is_none() || active.prepared.is_some() {
                             return Err(OVERFLOW);
                         }
