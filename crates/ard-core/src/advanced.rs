@@ -36,6 +36,8 @@ pub struct AdvancedOptions {
     /// the first wire record. Only local UI can resume permitted control.
     pub resume_as_viewer: bool,
     pub prefer_main: bool,
+    /// Only carry a local selection across retries of the same shared desktop.
+    pub resume_monitor: Option<crate::MonitorChoice>,
     /// Width and height in Mac points, followed by backing scale (1 or 2).
     pub virtual_size: Option<(u32, u32, u8)>,
     pub video: Option<crate::VideoOptions>,
@@ -112,7 +114,10 @@ impl AdvancedState {
         let enabled = options.is_some();
         let options = options.unwrap_or_default();
         let mut selection = Selection::default();
-        selection.prefer_main = options.prefer_main && display == DisplayMode::Shared;
+        if display == DisplayMode::Shared {
+            selection.prefer_main = options.prefer_main;
+            selection.resume = options.resume_monitor;
+        }
         let observe_only = options.view_only || observe;
         Self {
             enabled,

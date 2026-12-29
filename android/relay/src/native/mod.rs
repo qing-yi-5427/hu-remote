@@ -89,6 +89,7 @@ struct Route {
     target: Target,
     cancel: ConnectCancellation,
     live: Mutex<Option<Arc<Connection>>>,
+    resume_monitor: Mutex<Option<ard_core::MonitorChoice>>,
     running: AtomicBool,
 }
 
@@ -106,6 +107,7 @@ fn register(config: Config) -> Result<jlong, ()> {
             target,
             cancel: ConnectCancellation::default(),
             live: Mutex::default(),
+            resume_monitor: Mutex::default(),
             running: AtomicBool::new(false),
         }),
     );
@@ -202,6 +204,7 @@ impl Route {
             identity: self.target.identity.clone(),
         };
         let reduced = Cell::new(options.reduced);
+        let resume_monitor = *self.resume_monitor.lock().unwrap();
         let session = ard_core::connect_advanced(
             details,
             &self.cancel,
@@ -237,6 +240,7 @@ impl Route {
                 view_only: options.read_only || options.auth == "observe",
                 resume_as_viewer: options.observing,
                 prefer_main: true,
+                resume_monitor,
                 virtual_size: options.virtual_size,
                 on_login_submitted,
                 video,
@@ -332,6 +336,7 @@ fn pump(
     impl Drop for Guard<'_> {
         fn drop(&mut self) {
             if let Some(conn) = self.0.live.lock().unwrap().take() {
+                *self.0.resume_monitor.lock().unwrap() = conn.control.monitor_choice();
                 conn.control.disconnect();
             }
             self.0.running.store(false, Ordering::Release);

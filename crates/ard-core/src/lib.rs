@@ -3,7 +3,7 @@ mod auth;
 pub use advanced::{AdvancedOptions, DisplayChoice, DisplayChooser, DisplayOffer, StudioEvent};
 mod display;
 mod gestures;
-pub use display::RemoteDisplay;
+pub use display::{MonitorChoice, RemoteDisplay};
 mod events;
 mod exchange;
 pub use exchange::{DownloadReceipt, DownloadToken, PreparedClipboardImage};

@@ -149,11 +149,49 @@ pub(crate) fn select_message(id: Option<u32>) -> [u8; 8] {
     data
 }
 
+/// A local menu choice for redialing the same shared desktop. This is never
+/// a grant or a wire request. Wait for the new authenticated display list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorChoice {
+    id: Option<u32>,
+    role: Option<(bool, usize)>,
+}
+
+impl MonitorChoice {
+    fn peers(displays: &[RemoteDisplay], main: bool) -> Vec<&RemoteDisplay> {
+        let mut peers: Vec<_> = displays.iter().filter(|d| d.main == main).collect();
+        peers.sort_by_key(|d| (d.x, d.y));
+        peers
+    }
+
+    fn capture(id: Option<u32>, displays: &[RemoteDisplay]) -> Self {
+        let role = id.and_then(|id| {
+            let main = displays.iter().find(|d| d.id == id)?.main;
+            let rank = Self::peers(displays, main)
+                .iter()
+                .position(|d| d.id == id)?;
+            Some((main, rank))
+        });
+        Self { id, role }
+    }
+
+    fn resolve(self, displays: &[RemoteDisplay]) -> Option<u32> {
+        let id = self.id?;
+        if displays.iter().any(|d| d.id == id) {
+            return Some(id);
+        }
+        let (main, rank) = self.role?;
+        Self::peers(displays, main).get(rank).map(|d| d.id)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Selection {
     pub displays: Vec<RemoteDisplay>,
     pub selected: Option<u32>,
     pub prefer_main: bool,
+    pub resume: Option<MonitorChoice>,
+    explicit: bool,
     decided: bool,
     detailed: bool,
 }
@@ -179,8 +217,24 @@ impl Selection {
             return false;
         }
         self.selected = id;
+        self.resume = None;
+        self.explicit = true;
         self.decided = true;
         true
+    }
+
+    fn choice(&self) -> MonitorChoice {
+        // A legacy list has no logical roles. Exact ID is the only match.
+        let layout = if self.detailed {
+            &self.displays[..]
+        } else {
+            &[]
+        };
+        MonitorChoice::capture(self.selected, layout)
+    }
+
+    pub fn monitor_choice(&self) -> Option<MonitorChoice> {
+        self.resume.or_else(|| self.explicit.then(|| self.choice()))
     }
 
     /// Lock/unlock may renumber every display. Match the old position among
@@ -190,29 +244,20 @@ impl Selection {
             return false;
         }
         let before = self.selected;
-        if !self.detailed && before.is_some_and(|id| !displays.iter().any(|d| d.id == id)) {
-            // A legacy list carries no role information. Its row number
-            // cannot identify a secondary screen in the detailed list.
-            self.displays.clear();
+        if before.is_some_and(|id| !displays.iter().any(|d| d.id == id)) {
+            self.selected = self.choice().resolve(&displays);
+            self.decided = self.selected.is_some();
+            self.explicit &= self.decided;
         }
         self.detailed = true;
-        if let Some(id) = before
-            && !displays.iter().any(|d| d.id == id)
+        // Wait out a temporary single-display login screen. Never send a
+        // default main-screen switch before restoring the user's choice.
+        if displays.len() > 1
+            && let Some(choice) = self.resume.take()
         {
-            self.selected = self.displays.iter().find(|d| d.id == id).and_then(|old| {
-                let peers = |list: &[RemoteDisplay]| {
-                    let mut peers: Vec<_> = list
-                        .iter()
-                        .filter(|d| d.main == old.main)
-                        .map(|d| (d.x, d.y, d.id))
-                        .collect();
-                    peers.sort_by_key(|&(x, y, _)| (x, y));
-                    peers
-                };
-                let rank = peers(&self.displays).iter().position(|p| p.2 == id)?;
-                peers(&displays).get(rank).map(|p| p.2)
-            });
-            self.decided = self.selected.is_some();
+            self.selected = choice.resolve(&displays);
+            self.explicit = choice.id.is_none() || self.selected.is_some();
+            self.decided = self.explicit;
         }
         if !self.decided && displays.len() > 1 {
             self.decided = true;

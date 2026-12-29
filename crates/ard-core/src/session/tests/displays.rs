@@ -121,6 +121,48 @@ fn menu_uses_framebuffer_positions_but_lock_screen_recovery_uses_logical_roles()
 }
 
 #[test]
+fn redial_restores_only_the_explicit_choice_without_a_main_screen_detour() {
+    let (mut rfb, control, mut state) = setup();
+    detail(
+        &mut rfb,
+        &[(31, 0, 0, true), (42, 1, 1, false), (50, -1, 2, false)],
+    );
+    assert_eq!(drain(&rfb, &mut state), select_message(Some(31)));
+    assert!(control.monitor_choice().is_none());
+    control.select_display(Some(50)).unwrap();
+    assert_eq!(drain(&rfb, &mut state), select_message(Some(50)));
+    let preference = control.monitor_choice().unwrap();
+    for (screens, selected) in [
+        (
+            vec![(31, 0, 0, true), (50, 1, 1, false), (42, -1, 2, false)],
+            50,
+        ),
+        (
+            vec![(131, 0, 1, true), (142, 1, 0, false), (150, -1, 2, false)],
+            150,
+        ),
+        (vec![(231, 0, 0, true), (242, 1, 1, false)], 242),
+    ] {
+        let (mut retry, c, mut state) = setup();
+        retry.shared.advanced.selection.lock().unwrap().resume = Some(preference);
+        detail(&mut retry, &[(3, 0, 0, true)]);
+        assert!(drain(&retry, &mut state).is_empty());
+        assert_eq!(c.monitor_choice(), Some(preference));
+        detail(&mut retry, &screens);
+        assert_eq!(drain(&retry, &mut state), select_message(Some(selected)));
+    }
+
+    control.select_display(None).unwrap();
+    assert_eq!(drain(&rfb, &mut state), select_message(None));
+    let (mut retry, c, mut state) = setup();
+    retry.shared.advanced.selection.lock().unwrap().resume = control.monitor_choice();
+    detail(&mut retry, &[(31, 0, 0, true), (42, 1, 1, false)]);
+    assert_eq!(next(&retry).1, None);
+    assert!(drain(&retry, &mut state).is_empty());
+    assert_eq!(c.monitor_choice(), control.monitor_choice());
+}
+
+#[test]
 fn a_removed_display_does_not_latch_an_automatic_combined_choice() {
     let (mut rfb, control, mut state) = setup();
     detail(&mut rfb, &[(1, 0, 0, true), (2, 1, 1, false)]);

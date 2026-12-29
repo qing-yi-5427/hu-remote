@@ -29,7 +29,7 @@ use crate::{
     window,
 };
 use ard_core::{
-    AdvancedOptions, Event, RemoteDisplay, StudioEvent,
+    AdvancedOptions, Event, MonitorChoice, RemoteDisplay, StudioEvent,
     hp_control::{DisplayRequest, State},
 };
 use ard_links::appearance;
@@ -80,6 +80,7 @@ struct Studio {
     minimized: bool,
     state: State,
     monitors: Vec<RemoteDisplay>,
+    resume_monitor: Option<MonitorChoice>,
     selected: Option<u32>,
     awake: Option<KeepAwake>,
     awake_status: Option<Receiver<AwakeStatus>>,
@@ -203,6 +204,7 @@ impl Studio {
             minimized: false,
             state: State::Idle,
             monitors: vec![],
+            resume_monitor: None,
             selected: None,
             awake: None,
             awake_status: None,
@@ -274,6 +276,7 @@ impl Studio {
         self.retry_at = None;
         if self.failures == 0 {
             self.standard_retry = false;
+            self.resume_monitor = None;
         }
         self.reap(ctx);
         if let Some(worker) = &self.retiring {
@@ -299,6 +302,7 @@ impl Studio {
             view_only: plan.profile.read_only,
             resume_as_viewer: self.paused_control,
             prefer_main: true,
+            resume_monitor: self.resume_monitor,
             virtual_size: req.map(|r| (r.width, r.height, r.scale)),
             video,
             choose_display: self.selection.handler(&self.config, ctx),
@@ -345,6 +349,7 @@ impl Studio {
         }
         debug_assert!(self.viewer.is_none() || self.pending.is_none());
         if let Some(mut viewer) = self.viewer.take() {
+            self.resume_monitor = viewer.control.monitor_choice();
             // The immutable permission came from login. Keep a controller's
             // local choice distinct across loss and reconnect.
             if self.session_profile.as_ref().is_some_and(|p| !p.read_only) {

@@ -290,6 +290,17 @@ impl SessionControl {
         (id != u32::MAX).then_some(id)
     }
 
+    /// Local intent for a retry, including an explicit combined view.
+    /// Automatic defaults and a Mac's reported display are not preferences.
+    pub fn monitor_choice(&self) -> Option<crate::MonitorChoice> {
+        self.shared
+            .advanced
+            .selection
+            .lock()
+            .unwrap()
+            .monitor_choice()
+    }
+
     pub fn select_display(&self, id: Option<u32>) -> Result<(), Error> {
         let ext = &self.shared.advanced;
         if !ext.enabled || !self.shared.native || ext.display == DisplayMode::Virtual {
