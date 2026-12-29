@@ -11,74 +11,8 @@
     "localDropAfterUnits": 640,
     "testOnly": true,
     "sessions": [
-      {
-        "exeSha256": "d54903cfd7323383968d65c9188776bcc645abb61b0128b4e5521e375cd08908",
-        "errors": [],
-        "longestChangedMs": 212.464,
-        "before": [
-          26253,
-          26254,
-          26255,
-          26256
-        ],
-        "after": [
-          26289,
-          26290,
-          26291,
-          26292
-        ],
-        "audio": {
-          "starts": 1,
-          "underflows": 0,
-          "lost": 0,
-          "interrupted_samples_after_start": 0
-        },
-        "generation": 1,
-        "codec": "H264",
-        "backend": "nvdec-d3d11",
-        "commits": 1603,
-        "decoded": 6412,
-        "lostStripe": 0,
-        "lostDon": 26256,
-        "requestUs": 92284,
-        "completeUs": 159863,
-        "resumeUs": 205489,
-        "discardedBuffered": 31
-      },
-      {
-        "exeSha256": "d54903cfd7323383968d65c9188776bcc645abb61b0128b4e5521e375cd08908",
-        "errors": [],
-        "longestChangedMs": 217.546,
-        "before": [
-          12002,
-          12003,
-          12004,
-          12005
-        ],
-        "after": [
-          12028,
-          12029,
-          12030,
-          12031
-        ],
-        "audio": {
-          "starts": 1,
-          "underflows": 0,
-          "lost": 0,
-          "interrupted_samples_after_start": 0
-        },
-        "generation": 1,
-        "codec": "Hevc",
-        "backend": "nvdec-d3d11",
-        "commits": 1721,
-        "decoded": 5487,
-        "lostStripe": 1,
-        "lostDon": 12006,
-        "requestUs": 86370,
-        "completeUs": 124188,
-        "resumeUs": 205730,
-        "discardedBuffered": 20
-      }
+      {"exeSha256":"d54903cfd7323383968d65c9188776bcc645abb61b0128b4e5521e375cd08908","errors":[],"longestChangedMs":212.464,"before":[26253,26254,26255,26256],"after":[26289,26290,26291,26292],"audio":{"starts":1,"underflows":0,"lost":0,"interrupted_samples_after_start":0},"generation":1,"codec":"H264","backend":"nvdec-d3d11","commits":1603,"decoded":6412,"lostStripe":0,"lostDon":26256,"requestUs":92284,"completeUs":159863,"resumeUs":205489,"discardedBuffered":31},
+      {"exeSha256":"d54903cfd7323383968d65c9188776bcc645abb61b0128b4e5521e375cd08908","errors":[],"longestChangedMs":217.546,"before":[12002,12003,12004,12005],"after":[12028,12029,12030,12031],"audio":{"starts":1,"underflows":0,"lost":0,"interrupted_samples_after_start":0},"generation":1,"codec":"Hevc","backend":"nvdec-d3d11","commits":1721,"decoded":5487,"lostStripe":1,"lostDon":12006,"requestUs":86370,"completeUs":124188,"resumeUs":205730,"discardedBuffered":20}
     ]
   },
   "synthetic": {
@@ -88,233 +22,25 @@
     "normalCriteriaApplied": true,
     "h264": {
       "mediaSha256": "296f9b1389a8adfc014e16b90b0712c728be269b190885ae800c995a48f7cffc",
-      "reference036": {
-        "exeSha256": "fec4298246a6f5213b77147f50fe9cc1ba1a337f321850aa2e63ba958038b66d",
-        "errors": [
-          "missing or inconsistent source clocks",
-          "HP negotiation or geometry mismatch",
-          "invalid or incomplete HP feedback",
-          "incomplete or invalid media"
-        ],
-        "longestChangedMs": 492.957,
-        "before": [
-          617,
-          618,
-          619,
-          620
-        ],
-        "after": [
-          1,
-          2,
-          3,
-          4
-        ],
-        "offers": 2,
-        "frames": 656,
-        "audioPackets": 1092,
-        "acks": 2541,
-        "rejectedFeedback": 0,
-        "fir": [],
-        "dropped": 22,
-        "don": 621,
-        "refresh": null
-      },
-      "candidate": {
-        "exeSha256": "8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232",
-        "errors": [
-          "invalid or incomplete HP feedback"
-        ],
-        "longestChangedMs": 217.863,
-        "before": [
-          617,
-          618,
-          619,
-          620
-        ],
-        "after": [
-          649,
-          650,
-          651,
-          652
-        ],
-        "audio": {
-          "starts": 1,
-          "underflows": 1,
-          "lost": 0,
-          "interrupted_samples_after_start": 18720,
-          "underflowRelativeToLastInputUs": [
-            85886
-          ]
-        },
-        "offers": 1,
-        "frames": 480,
-        "audioPackets": 800,
-        "acks": 1893,
-        "rejectedFeedback": 0,
-        "fir": [
-          106.18
-        ],
-        "dropped": 22,
-        "don": 621,
-        "refresh": 115.91
-      },
-      "control": {
-        "exeSha256": "8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232",
-        "errors": [],
-        "longestChangedMs": 22.025,
-        "before": [
-          1905,
-          1906,
-          1907,
-          1908
-        ],
-        "after": [
-          1909,
-          1910,
-          1911,
-          1912
-        ],
-        "audio": {
-          "starts": 1,
-          "underflows": 1,
-          "lost": 0,
-          "interrupted_samples_after_start": 20640,
-          "underflowRelativeToLastInputUs": [
-            80257
-          ]
-        },
-        "offers": 1,
-        "frames": 480,
-        "audioPackets": 800,
-        "acks": 1920,
-        "rejectedFeedback": 0
-      }
+      "reference036": {"exeSha256":"fec4298246a6f5213b77147f50fe9cc1ba1a337f321850aa2e63ba958038b66d","errors":["missing or inconsistent source clocks","HP negotiation or geometry mismatch","invalid or incomplete HP feedback","incomplete or invalid media"],"longestChangedMs":492.957,"before":[617,618,619,620],"after":[1,2,3,4],"offers":2,"frames":656,"audioPackets":1092,"acks":2541,"rejectedFeedback":0,"fir":[],"dropped":22,"don":621,"refresh":null},
+      "candidate": {"exeSha256":"8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232","errors":["invalid or incomplete HP feedback"],"longestChangedMs":217.863,"before":[617,618,619,620],"after":[649,650,651,652],"audio":{"starts":1,"underflows":1,"lost":0,"interrupted_samples_after_start":18720,"underflowRelativeToLastInputUs":[85886]},"offers":1,"frames":480,"audioPackets":800,"acks":1893,"rejectedFeedback":0,"fir":[106.18],"dropped":22,"don":621,"refresh":115.91},
+      "control": {"exeSha256":"8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232","errors":[],"longestChangedMs":22.025,"before":[1905,1906,1907,1908],"after":[1909,1910,1911,1912],"audio":{"starts":1,"underflows":1,"lost":0,"interrupted_samples_after_start":20640,"underflowRelativeToLastInputUs":[80257]},"offers":1,"frames":480,"audioPackets":800,"acks":1920,"rejectedFeedback":0}
     },
     "hevc": {
       "mediaSha256": "c277030c919397615ed6f877beeb404b83ead67fd44db3bfcb0b22d23b16ca7b",
-      "reference036": {
-        "exeSha256": "fec4298246a6f5213b77147f50fe9cc1ba1a337f321850aa2e63ba958038b66d",
-        "errors": [
-          "missing or inconsistent source clocks",
-          "HP negotiation or geometry mismatch",
-          "invalid or incomplete HP feedback",
-          "incomplete or invalid media",
-          "no DXGI submission log"
-        ],
-        "offers": 3,
-        "frames": 656,
-        "audioPackets": 1093,
-        "acks": 2549,
-        "rejectedFeedback": 0,
-        "fir": [],
-        "dropped": 39,
-        "don": 621,
-        "refresh": null
-      },
-      "candidate": {
-        "exeSha256": "8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232",
-        "errors": [
-          "invalid or incomplete HP feedback"
-        ],
-        "longestChangedMs": 233.665,
-        "before": [
-          617,
-          618,
-          619,
-          620
-        ],
-        "after": [
-          649,
-          650,
-          651,
-          652
-        ],
-        "audio": {
-          "starts": 1,
-          "underflows": 1,
-          "lost": 0,
-          "interrupted_samples_after_start": 9120,
-          "underflowRelativeToLastInputUs": [
-            85508
-          ]
-        },
-        "offers": 1,
-        "frames": 480,
-        "audioPackets": 800,
-        "acks": 1893,
-        "rejectedFeedback": 0,
-        "fir": [
-          110.47
-        ],
-        "dropped": 39,
-        "don": 621,
-        "refresh": 110.56
-      },
-      "control": {
-        "exeSha256": "8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232",
-        "errors": [],
-        "longestChangedMs": 23.955,
-        "before": [
-          1361,
-          1362,
-          1363,
-          1364
-        ],
-        "after": [
-          1365,
-          1366,
-          1367,
-          1368
-        ],
-        "audio": {
-          "starts": 1,
-          "underflows": 1,
-          "lost": 0,
-          "interrupted_samples_after_start": 10080,
-          "underflowRelativeToLastInputUs": [
-            87748
-          ]
-        },
-        "offers": 1,
-        "frames": 480,
-        "audioPackets": 800,
-        "acks": 1920,
-        "rejectedFeedback": 0
-      }
+      "reference036": {"exeSha256":"fec4298246a6f5213b77147f50fe9cc1ba1a337f321850aa2e63ba958038b66d","errors":["missing or inconsistent source clocks","HP negotiation or geometry mismatch","invalid or incomplete HP feedback","incomplete or invalid media","no DXGI submission log"],"offers":3,"frames":656,"audioPackets":1093,"acks":2549,"rejectedFeedback":0,"fir":[],"dropped":39,"don":621,"refresh":null},
+      "candidate": {"exeSha256":"8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232","errors":["invalid or incomplete HP feedback"],"longestChangedMs":233.665,"before":[617,618,619,620],"after":[649,650,651,652],"audio":{"starts":1,"underflows":1,"lost":0,"interrupted_samples_after_start":9120,"underflowRelativeToLastInputUs":[85508]},"offers":1,"frames":480,"audioPackets":800,"acks":1893,"rejectedFeedback":0,"fir":[110.47],"dropped":39,"don":621,"refresh":110.56},
+      "control": {"exeSha256":"8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232","errors":[],"longestChangedMs":23.955,"before":[1361,1362,1363,1364],"after":[1365,1366,1367,1368],"audio":{"starts":1,"underflows":1,"lost":0,"interrupted_samples_after_start":10080,"underflowRelativeToLastInputUs":[87748]},"offers":1,"frames":480,"audioPackets":800,"acks":1920,"rejectedFeedback":0}
     }
   },
   "coarseClock": {
     "priorNative": {
       "exeSha256": "bdbf3e94505f6e7c1ab058755d240e5b9b9cf8dc83e305796102f8c54df9a153",
-      "errors": [
-        "missing or inconsistent source clocks",
-        "HP negotiation or geometry mismatch",
-        "invalid or incomplete HP feedback",
-        "incomplete or invalid media"
-      ],
+      "errors": ["missing or inconsistent source clocks","HP negotiation or geometry mismatch","invalid or incomplete HP feedback","incomplete or invalid media"],
       "longestChangedMs": 433.636,
-      "before": [
-        617,
-        618,
-        619,
-        620
-      ],
-      "after": [
-        1,
-        2,
-        3,
-        4
-      ],
-      "audio": {
-        "starts": 2,
-        "underflows": 2,
-        "lost": 0,
-        "interrupted_samples_after_start": 4800,
-        "underflowRelativeToLastInputUs": [
-          -8021621,
-          90497
-        ]
-      },
+      "before": [617,618,619,620],
+      "after": [1,2,3,4],
+      "audio": {"starts":2,"underflows":2,"lost":0,"interrupted_samples_after_start":4800,"underflowRelativeToLastInputUs":[-8021621,90497]},
       "offers": 2,
       "frames": 650,
       "audioPackets": 1081,
@@ -327,86 +53,50 @@
     },
     "firstRepairMixed": {
       "exeSha256": "c485fdce44238a3b10400ecd6c47dcb1d54f33a466cef4fc584c252926d080cc",
-      "errors": [
-        "missing or inconsistent source clocks",
-        "invalid or incomplete HP feedback"
-      ],
+      "errors": ["missing or inconsistent source clocks","invalid or incomplete HP feedback"],
       "longestChangedMs": 230.145,
-      "before": [
-        617,
-        618,
-        619,
-        620
-      ],
-      "after": [
-        621,
-        618,
-        619,
-        620
-      ],
-      "audio": {
-        "starts": 1,
-        "underflows": 1,
-        "lost": 0,
-        "interrupted_samples_after_start": 18720,
-        "underflowRelativeToLastInputUs": [
-          74442
-        ]
-      },
+      "before": [617,618,619,620],
+      "after": [621,618,619,620],
+      "audio": {"starts":1,"underflows":1,"lost":0,"interrupted_samples_after_start":18720,"underflowRelativeToLastInputUs":[74442]},
       "offers": 1,
       "frames": 480,
       "audioPackets": 799,
       "acks": 1889,
       "rejectedFeedback": 0,
-      "fir": [
-        109.0
-      ],
+      "fir": [109.0],
       "dropped": 22,
       "don": 621,
       "refresh": 125.0
     },
     "unanswered": {
       "exeSha256": "8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232",
-      "errors": [
-        "missing or inconsistent source clocks",
-        "HP negotiation or geometry mismatch",
-        "invalid or incomplete HP feedback",
-        "incomplete or invalid media"
-      ],
+      "errors": ["missing or inconsistent source clocks","HP negotiation or geometry mismatch","invalid or incomplete HP feedback","incomplete or invalid media"],
       "longestChangedMs": 388.881,
-      "before": [
-        617,
-        618,
-        619,
-        620
-      ],
-      "after": [
-        1,
-        2,
-        3,
-        4
-      ],
-      "audio": {
-        "starts": 2,
-        "underflows": 2,
-        "lost": 0,
-        "interrupted_samples_after_start": 7200,
-        "underflowRelativeToLastInputUs": [
-          -8036254,
-          79325
-        ]
-      },
+      "before": [617,618,619,620],
+      "after": [1,2,3,4],
+      "audio": {"starts":2,"underflows":2,"lost":0,"interrupted_samples_after_start":7200,"underflowRelativeToLastInputUs":[-8036254,79325]},
       "offers": 2,
       "frames": 649,
       "audioPackets": 1080,
       "acks": 2541,
       "rejectedFeedback": 0,
-      "fir": [
-        109.0
-      ],
+      "fir": [109.0],
       "dropped": 22,
       "don": 621,
       "refresh": null
     }
+  },
+  "unmodifiedMacTraffic": {
+    "codec": "h264",
+    "muted": true,
+    "resourceQuantiles": [
+      50,
+      95,
+      99
+    ],
+    "sessions": [
+      {"run":81,"exe":"944e3475a85417e87bf3aa8353803bb6a78f328d2144019c6af3d4f6bc52753e","seconds":1200,"errors":["audio continuity","media parser or assembler"],"firstSubmitMs":3124.06,"changedHz":56.162,"intervalMs":{"n":67239,"p50":17.7036,"p95":19.0884,"p99":83.9968,"max":573.8497},"lastVideo":{"backend":"nvdec-d3d11","gen":2,"catch_ups":0,"superseded":0,"mediaRecovery":{"attempts":1,"autoH264Trigger":null,"lastTrigger":"assembly-gap"}},"lastSkipped":0,"changes":[{"t_ms":1177019,"audio_lost":1},{"t_ms":1178372,"audio_lost":0}],"networkChanges":2,"audio":{"authorized_audio":119701,"starts":2,"lost":1,"underflows":1,"waits":454,"rescued":453,"expired":1,"empty":0,"over_budget":0,"max_wait_us":16777,"interrupted_samples_after_start":6720,"decoded":119701,"concealed":1,"pcm":{"cleared":0,"dropped":0,"played":57454560,"queued":2400,"underflows":1,"written":57456960},"senderClock":{"video_observations":63269,"valid_video_skews":63157,"skew_abs_us":[62100,79000,83000],"max_abs_skew_us":95928},"windows":[{"atUs":1177144549,"padding":96,"gapUs":229272,"before":1,"after":2,"phaseSpreadUs":18,"expiryUs":16778,"inputUs":144945}]},"resources":{"working_set_mib":[354.23,354.422,359.535],"cpu_cores":[0.121,0.243,0.303],"vram_mib":[782.918,782.918,822.309],"gpu_3D_pct":[9.234,12.798,13.979],"gpu_VideoDecode_pct":[14.043,14.996,15.405]},"jumps":[{"before":[298270,298271,298272,298273],"after":[61187,61188,61189,61190],"intervalMs":573.85}]},
+      {"run":84,"exe":"51a3492285c7e1e0c0e5636ff5274b8501d2f4a90d3e0f602a5b6ba36db6a74f","seconds":2700,"errors":["audio continuity","media parser or assembler","video queue"],"firstSubmitMs":3684.47,"changedHz":56.288,"intervalMs":{"n":151810,"p50":17.6763,"p95":19.1489,"p99":84.1394,"max":223.9863},"lastVideo":{"backend":"nvdec-d3d11","gen":1,"catch_ups":2,"superseded":4,"mediaRecovery":null},"lastSkipped":76,"changes":[{"t_ms":840025,"skipped":34},{"t_ms":2040754,"skipped":76,"audio_lost":1}],"networkChanges":2,"audio":{"authorized_audio":269701,"starts":1,"lost":1,"underflows":1,"waits":14,"rescued":13,"expired":1,"empty":0,"over_budget":0,"max_wait_us":16601,"interrupted_samples_after_start":1920,"decoded":269701,"concealed":1,"pcm":{"cleared":0,"dropped":0,"played":129449280,"queued":7680,"underflows":1,"written":129456960},"senderClock":{"video_observations":141997,"valid_video_skews":141936,"skew_abs_us":[118000,151000,157100],"max_abs_skew_us":170765},"windows":[{"atUs":10411667,"padding":96,"gapUs":82830,"before":1,"after":1,"phaseSpreadUs":18,"expiryUs":16601,"inputUs":16964}]},"resources":{"working_set_mib":[355.203,355.555,355.555],"cpu_cores":[0.121,0.243,0.333],"vram_mib":[822.297,822.297,822.297],"gpu_3D_pct":[8.617,12.513,13.341],"gpu_VideoDecode_pct":[13.984,15.247,15.841]},"jumps":[{"before":[242486,242487,242488,242489],"after":[242526,242527,242528,242529],"intervalMs":222.444},{"before":[512718,512719,512720,512721],"after":[512766,512767,512768,512769],"intervalMs":223.986}]}
+    ]
   }
 }
