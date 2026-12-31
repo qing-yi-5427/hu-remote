@@ -38,7 +38,7 @@ class Playback(hp.HighPerformance):
             self.client.shutdown(socket.SHUT_RDWR)
 
 
-def windows(exe, port, complete):
+def windows(exe, port, complete, start_muted):
     from process_tree import run
 
     with tempfile.TemporaryDirectory(prefix="hu-redial-") as tmp:
@@ -47,6 +47,8 @@ def windows(exe, port, complete):
         args += ["--codec", "h264", "--density", "physical", "--native-gpu", "1"]
         args += ["--view-only", "1", "--clipboard", "0", "--autostart", "1"]
         args += ["--credentials-stdin", "1"]
+        if start_muted:
+            args += ["--mute-on-connect", "1"]
         env = {
             k: v
             for k, v in os.environ.items()
@@ -67,6 +69,14 @@ def windows(exe, port, complete):
         hp.check(modules and not any(modules), "modules")
         window = json.loads(Path(tmp, "window.json").read_bytes())
         hp.check([x[1] for x in window["endings"]] == ["interrupted"], "interruption")
+        if start_muted:
+            for sample in window["samples"]:
+                audio = sample.get("audio")
+                if audio is not None:
+                    hp.check(
+                        all(audio.get(k) == 0 for k in ("received", "decoded", "device", "errors")),
+                        "opened-muted-output",
+                    )
         for after in (False, True):
             hp.check(
                 any(
@@ -75,7 +85,8 @@ def windows(exe, port, complete):
                     and not s["rfb"]
                     and s["virtual_login"]
                     and s.get("video", {}).get("commits", 0) >= 60
-                    and s.get("audio", {}).get("decoded", 0) >= 60
+                    and s.get("audio") is not None
+                    and (start_muted or s["audio"]["decoded"] >= 60)
                     and not s["audio"]["errors"]
                     for s in window["samples"]
                 ),
@@ -97,7 +108,7 @@ def run(args):
         if args.windows:
             bridge = None
             task = pool.submit(
-                windows, args.windows.resolve(strict=True), port, finished.is_set
+                windows, args.windows.resolve(strict=True), port, finished.is_set, args.start_muted
             )
         else:
             import native_resize
@@ -187,4 +198,8 @@ if __name__ == "__main__":
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--windows", type=Path)
     target.add_argument("--disposable-emulator")
-    run(parser.parse_args())
+    parser.add_argument("--start-muted", action="store_true", help="Windows only, require no device on either login")
+    options = parser.parse_args()
+    if options.start_muted and not options.windows:
+        parser.error("--start-muted requires --windows")
+    run(options)
