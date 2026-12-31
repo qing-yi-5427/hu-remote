@@ -12,6 +12,7 @@ import android.view.Surface
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -71,6 +72,7 @@ internal class VideoDecoder(
     private val thread = HandlerThread("Hu Video", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val worker = Handler(thread.looper)
     private val closed = AtomicBoolean()
+    private val released = CompletableFuture<Unit>()
     private val queued = AtomicInteger()
     private val count = AtomicInteger()
     private val inputs = ArrayDeque<Int>()
@@ -598,6 +600,20 @@ internal class VideoDecoder(
         if (closed.compareAndSet(false, true)) release()
     }
 
+    // close() may already have been requested by the presenter or a codec
+    // callback. Observe actual producer retirement, including that case.
+    fun afterRelease(ui: Handler, detach: Runnable) {
+        if (released.isDone) return detach.run()
+        // Don't pin a hidden view if a vendor codec hangs during release.
+        ui.postDelayed(detach, 1000)
+        released.thenRun {
+            ui.post {
+                ui.removeCallbacks(detach)
+                detach.run()
+            }
+        }
+    }
+
     private fun release() {
         // Do not purge the queue. quitSafely lets pending start() calls run
         // their rejection path and release any owned Surface wrappers.
@@ -626,6 +642,7 @@ internal class VideoDecoder(
                 screen.close()
             } finally {
                 MediaLifetime.avcEnds.incrementAndGet()
+                released.complete(Unit)
                 thread.quitSafely()
             }
         }

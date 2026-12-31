@@ -26,7 +26,9 @@ internal class VideoLayer(
     private val reply: (String) -> Unit,
     feed: VideoFeed? = null,
 ) : TextureView.SurfaceTextureListener, SurfaceHolder.Callback, Closeable {
+    private object Retiring
     private val frame = FrameLayout(parent.context)
+    private val native = feed != null
     // Android 14 introduced attachment-based SurfaceView lifetime. Direct
     // H.264 can stay on a compositor plane while the app is backgrounded.
     // A same-size restart can keep direct output. Don't use overlapping
@@ -36,11 +38,10 @@ internal class VideoLayer(
     private val replacing: WeakReference<VideoLayer>? = if (flags and 8 == 0 && stripes == 1 &&
         previousLayer?.canReplace(width, height) == true) WeakReference(previousLayer) else null
     private val direct = flags and 8 == 0 && Build.VERSION.SDK_INT >= 34 && stripes == 1 &&
-        (parent.childCount == 0 || replacing != null)
+        (replacing != null || (0 until parent.childCount).all { parent.getChildAt(it).tag === Retiring })
     private val texture: View = if (direct) SurfaceView(parent.context) else TextureView(parent.context)
     private val rates = if (direct) feed?.outputTiming?.rates else null
     private val nativeTexture = !direct && feed?.activeCadence == true
-    private val native = feed != null
     // A fully transparent view may not acquire a SurfaceTexture. Keep an
     // opaque cover until the encrypted virtual-display gate approves reveal.
     private val cover = View(parent.context)
@@ -292,7 +293,18 @@ internal class VideoLayer(
             if (texture is SurfaceView) texture.holder.removeCallback(this)
             else (texture as TextureView).surfaceTextureListener = null
         }
-        MediaLifetime.release { parent.removeView(frame) }
+        val ui = frame.handler
+        val detach = Runnable {
+            if (frame.parent === parent) MediaLifetime.release { parent.removeView(frame) }
+        }
+        if (native && ui != null && !lost) {
+            // Hide immediately without invalidating a surface still in use
+            // by MediaCodec or EGL. No retiring layer influences the next
+            // decoder's choice of direct output or stays eligible for reveal.
+            frame.tag = Retiring
+            frame.visibility = View.GONE
+            decoder.afterRelease(ui, detach)
+        } else detach.run()
         if (presented) MediaLifetime.release { restorePrevious() }
     }
 }

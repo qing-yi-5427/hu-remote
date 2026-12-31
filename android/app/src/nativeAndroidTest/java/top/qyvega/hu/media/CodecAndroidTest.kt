@@ -1,5 +1,6 @@
 package top.qyvega.hu.media
 
+import android.os.Build
 import android.os.SystemClock
 import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
@@ -43,6 +44,7 @@ class CodecAndroidTest {
                 }
                 lateinit var layer: VideoLayer
                 val ready = CountDownLatch(1)
+                var direct = false
                 val shown = CountDownLatch(1)
                 val commits = AtomicInteger()
                 val error = AtomicInteger()
@@ -71,7 +73,10 @@ class CodecAndroidTest {
                     val flags = (if (activity.window.isWideColorGamut) 1 else 0) or (if (name == "full") 0 else 2)
                     layer = VideoLayer(parent,1920,1080,stripes,flags,null,{ message ->
                         when (message.substringBefore(' ')) {
-                            "1" -> ready.countDown()
+                            "1" -> {
+                                direct = message.split(' ')[5] == "1"
+                                ready.countDown()
+                            }
                             "4" -> if (message.endsWith(" 1")) shown.countDown()
                             "5" -> error.set(message.substringAfter(' ').toInt())
                         }
@@ -79,6 +84,7 @@ class CodecAndroidTest {
                 }
                 try {
                     assertTrue("$name start",ready.await(5,TimeUnit.SECONDS))
+                    assertEquals("$name direct", Build.VERSION.SDK_INT >= 34 && stripes == 1, direct)
                     scenario.onActivity {
                         layer.place(1,intArrayOf(0,0,parent.width,parent.height,0,0,parent.width,parent.height))
                     }
@@ -102,7 +108,10 @@ class CodecAndroidTest {
                     results.put(JSONObject().put("mode",name).put("sampleMs",elapsed)
                         .put("submitted",submitted).put("commits",commits.get()))
                 } finally {
-                    scenario.onActivity { layer.close() }
+                    scenario.onActivity {
+                        layer.close()
+                        assertTrue("$name hidden", (0 until parent.childCount).none { parent.getChildAt(it).isShown })
+                    }
                 }
             }
             val silence = byteArrayOf(0, 0x68, 0x34, 0)
@@ -123,6 +132,7 @@ class CodecAndroidTest {
                 assertTrue(playing.await(2,TimeUnit.SECONDS))
                 assertTrue(audio.decoded >= 120)
                 assertEquals(1L,audio.silenceFrames)
+                scenario.onActivity { assertEquals("video surfaces released", 0, parent.childCount) }
                 val report = JSONObject().put("video",results).put("audio",JSONObject()
                     .put("decoded",audio.decoded).put("concealed",audio.silenceFrames))
                 instrument.targetContext.filesDir.resolve("benchmark.json").writeText(report.toString())
