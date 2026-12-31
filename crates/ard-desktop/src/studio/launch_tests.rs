@@ -45,6 +45,7 @@ fn direct_profiles_cross_both_sides_of_the_launch_contract() {
         fixed_window: dimensions,
         keep_awake: true,
         reverse_scroll: true,
+        windows_ime: true,
         reconnect: false,
         allow_standard_fallback: false,
         mute_on_connect: true,
@@ -90,6 +91,7 @@ fn direct_profiles_cross_both_sides_of_the_launch_contract() {
                     app.profile.clipboard_to_windows
                 );
                 assert!(actual.keep_awake && actual.reverse_scroll);
+                assert_eq!(actual.windows_ime, !cfg!(feature = "legacy"));
                 assert_eq!(actual.quality, Some(ard_core::FrameQuality::ReducedColor));
                 assert!(actual.virtual_display && !actual.reconnect && !actual.remember);
             }

@@ -215,6 +215,7 @@ impl Scenario {
                 layout: ModifierLayout::from_code(scene.layout.as_deref().unwrap_or("mco"))
                     .unwrap(),
                 reverse_scroll: false,
+                windows_ime: false,
                 send_modifiers: true,
                 fullscreen: true,
             },

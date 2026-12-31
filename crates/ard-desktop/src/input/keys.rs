@@ -718,7 +718,6 @@ unsafe extern "system" fn observer(
 #[derive(Default)]
 pub(super) struct SpecialKeys {
     pub capture: Capture,
-    pub composing: bool,
     // Studio counts a locally consumed Caps Lock as held for clipboard
     // eligibility, but never owes a Caps keyup to the remote host.
     consumed_caps: bool,
@@ -767,7 +766,6 @@ impl SpecialKeys {
     pub fn release(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
         self.release_held(send);
         self.capture = Capture::default();
-        self.composing = false;
     }
 }
 
@@ -852,7 +850,7 @@ impl RemoteInput {
                 }
                 continue;
             }
-            if !self.captured || self.studio.as_ref().is_none_or(|s| s.keys.composing) {
+            if !self.captured || self.studio.is_none() || self.composing {
                 continue;
             }
             if let Change::FoldedPaste(key, local, location) = change {
@@ -970,6 +968,7 @@ mod tests {
                 blocked: false,
                 layout,
                 reverse_scroll: false,
+                windows_ime: true,
                 sync_clipboard: true,
                 send_modifiers: true,
                 fullscreen: false,

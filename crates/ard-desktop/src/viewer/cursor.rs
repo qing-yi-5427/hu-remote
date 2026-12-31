@@ -1,13 +1,17 @@
-//! System shapes for relative mouse and trackpad mode. Render into a small
+//! Pointer sizing and system shapes for relative mouse and trackpad mode. Render into a small
 //! memory DIB using stock cursor resources. No screen or window DC is read.
 use super::{Cursor, CursorImage, Pos2, Rect, Vec2, egui};
 use macdesk_studio::native_video::LocalPointer;
 use std::ptr::null_mut;
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 impl CursorImage {
     pub(super) fn bounds(&self, point: Pos2, scale: Vec2) -> Option<Rect> {
         let texture = self.texture.as_ref()?;
+        // A scaled desktop can be much smaller than its source. Keep the
+        // pointer legible, using the same transform for its tip and image.
+        let scale = scale.max(Vec2::splat(self.minimum_scale));
         Some(Rect::from_min_size(
             point - self.hotspot * scale,
             texture.size_vec2() * scale,
@@ -28,9 +32,58 @@ impl CursorImage {
 #[derive(Default)]
 pub(super) struct System {
     last: Option<(egui::CursorIcon, u32, CursorImage)>,
+    arrow_points: Option<f32>,
+}
+
+// LoadCursorW returns a system-DPI resource. egui paints in logical points
+// and the presentation layer applies the current monitor DPI exactly once.
+fn system_scale() -> f32 {
+    // SAFETY: queries the effective system DPI, without changing awareness.
+    96. / unsafe { GetDpiForSystem() }.max(96) as f32
+}
+
+// Measure solid pixels, excluding the padding and shadow of a cursor atlas.
+// Ignore the empty outline around a Retina image. Do this only on shape changes.
+fn span(cursor: &Cursor) -> f32 {
+    let mut lo = [cursor.width, cursor.height];
+    let mut hi = [0, 0];
+    if cursor.width != 0 && cursor.height != 0 {
+        for (y, row) in cursor
+            .bgra
+            .chunks_exact(usize::from(cursor.width) * 4)
+            .enumerate()
+        {
+            for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+                if pixel[3] >= 128 {
+                    lo[0] = lo[0].min(x as u16);
+                    lo[1] = lo[1].min(y as u16);
+                    hi[0] = hi[0].max(x as u16 + 1);
+                    hi[1] = hi[1].max(y as u16 + 1);
+                }
+            }
+        }
+    }
+    f32::from(hi[0].saturating_sub(lo[0]).max(hi[1].saturating_sub(lo[1])))
 }
 
 impl System {
+    pub(super) fn remote(&mut self, ctx: &egui::Context, cursor: Cursor) -> CursorImage {
+        let minimum_scale = if cursor.width == 0 || cursor.height == 0 {
+            0.
+        } else {
+            let arrow = *self.arrow_points.get_or_insert_with(|| {
+                read(egui::CursorIcon::Default)
+                    .map(|c| span(&c) * system_scale())
+                    .filter(|&size| size > 0.)
+                    .unwrap_or(20.)
+            });
+            // Bound the enlargement of deliberately small dots. The atlas can
+            // have much more padding than content, even at standard density.
+            arrow / span(&cursor).max(12.)
+        };
+        super::cursor_texture(ctx, cursor, minimum_scale)
+    }
+
     pub(super) fn get(&mut self, ctx: &egui::Context, icon: egui::CursorIcon) -> &CursorImage {
         let dpi = (96. * ctx.pixels_per_point()).round() as u32;
         if self
@@ -38,8 +91,11 @@ impl System {
             .as_ref()
             .is_none_or(|(i, d, _)| *i != icon || *d != dpi)
         {
-            let cursor = read(icon).unwrap_or_else(fallback);
-            self.last = Some((icon, dpi, super::cursor_texture(ctx, cursor)));
+            let (cursor, scale) = match read(icon) {
+                Some(cursor) => (cursor, system_scale()),
+                None => (fallback(), 1.),
+            };
+            self.last = Some((icon, dpi, super::cursor_texture(ctx, cursor, scale)));
         }
         &self.last.as_ref().unwrap().2
     }
@@ -208,6 +264,55 @@ fn restore_alpha(black: &mut [u8], white: &[u8], width: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitted_desktop_preserves_local_pointer_size_and_click_tip_in_both_renderers() {
+        let ctx = egui::Context::default();
+        let mut system = System {
+            arrow_points: Some(20.),
+            ..Default::default()
+        };
+        for (density, side) in [(1u16, 32u16), (2, 64), (1, 64)] {
+            let mut bgra = vec![0; usize::from(side).pow(2) * 4];
+            for y in 6 * density..26 * density {
+                for x in 4 * density..16 * density {
+                    bgra[usize::from(y * side + x) * 4 + 3] = 255;
+                }
+            }
+            bgra[3] = 20; // faint shadow in the padding
+            let image = system.remote(
+                &ctx,
+                Cursor {
+                    width: side,
+                    height: side,
+                    bgra,
+                    hotspot_x: 4 * density,
+                    hotspot_y: 6 * density,
+                },
+            );
+            let point = egui::pos2(100., 80.);
+            for dpi in [1., 1.5, 2.] {
+                // A 4K desktop fitted into a 1920 x 1080 physical window.
+                let fit = Vec2::splat(0.5 / dpi);
+                let bounds = image.bounds(point, fit).unwrap();
+                assert_eq!(bounds.min, egui::pos2(96., 74.));
+                let extent = f32::from(side / density);
+                assert_eq!(bounds.size(), Vec2::splat(extent));
+                assert_eq!(
+                    image.overlay(point, fit, dpi),
+                    image
+                        .bitmap
+                        .as_ref()
+                        .unwrap()
+                        .place([96., 74., extent, extent].map(|v| (v * dpi) as i32))
+                );
+            }
+            let zoom = Vec2::splat(2.);
+            let bounds = image.bounds(point, zoom).unwrap();
+            assert_eq!(bounds.width(), f32::from(side) * 2.);
+            assert_eq!(bounds.min + image.hotspot * zoom, point);
+        }
+    }
 
     #[test]
     fn system_shapes_have_transparency_hotspots_and_nonempty_content() {

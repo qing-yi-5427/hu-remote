@@ -45,6 +45,7 @@ impl Default for Harness {
                 blocked: false,
                 layout: ModifierLayout::WINDOWS,
                 reverse_scroll: false,
+                windows_ime: true,
                 sync_clipboard: false,
                 send_modifiers: true,
                 fullscreen: true,
@@ -230,7 +231,9 @@ impl Harness {
         events: &[Event],
         modifiers: Modifiers,
     ) -> Vec<Output<'static>> {
-        self.state().now = time;
+        if let Some(studio) = &mut self.input.studio {
+            studio.now = time;
+        }
         let mut out = Vec::new();
         self.input.process_events(
             (events, (modifiers, Some(self.hover))),
@@ -929,56 +932,128 @@ fn ime_owns_special_keyups_and_releases_previous_shortcuts_exactly_once() {
 }
 
 #[test]
+fn mac_ime_keeps_key_edges_and_never_accepts_a_late_windows_commit() {
+    for studio in [true, false] {
+        let mut h = Harness::default();
+        if !studio {
+            h.input.studio = None;
+        }
+        h.options.windows_ime = false;
+        let typed = h.frame(
+            0.1,
+            &[
+                Event::Ime(egui::ImeEvent::Commit("旧".into())),
+                Event::Ime(egui::ImeEvent::Disabled),
+                Event::Text("旧".into()),
+                key(Key::N, true),
+                Event::Text("n".into()),
+                key(Key::N, false),
+                key(Key::I, true),
+                Event::Text("i".into()),
+                key(Key::I, false),
+                key(Key::Space, true),
+                Event::Text(" ".into()),
+                key(Key::Space, false),
+            ],
+        );
+        let expected: Vec<_> = [110, 105, 32]
+            .into_iter()
+            .flat_map(|k| [Output::Key(k, true), Output::Key(k, false)])
+            .collect();
+        assert_eq!(typed, expected);
+    }
+}
+
+#[test]
+fn windows_candidate_area_follows_the_pointer_only_during_local_composition_capture() {
+    let ctx = egui::Context::default();
+    let mut h = Harness::default();
+    let at = |h: &Harness, local, pos| {
+        let raw = egui::RawInput {
+            events: vec![Event::PointerMoved(pos)],
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| h.input.update_ime(ctx, &h.screen, local))
+            .platform_output
+            .ime
+    };
+    for studio in [true, false] {
+        if !studio {
+            h.input.studio = None;
+        }
+        h.input.captured = true;
+        assert!(at(&h, false, h.hover).is_none());
+        let expected = Rect::from_min_size(h.hover, vec2(1., 16.));
+        let ime = at(&h, true, h.hover).unwrap();
+        assert_eq!(ime.rect, expected);
+        assert_eq!(ime.cursor_rect, expected);
+        let edge = h.screen.clip.max - Vec2::splat(0.1);
+        assert!(
+            h.screen
+                .clip
+                .contains_rect(at(&h, true, edge).unwrap().rect)
+        );
+        h.input.release_with(&mut |_| true);
+        assert!(at(&h, true, h.hover).is_none());
+    }
+}
+
+#[test]
 fn ime_preedit_never_types_physical_keys_and_a_commit_is_forwarded_once() {
     use egui::ImeEvent::*;
-    let mut h = Harness::default();
-    let mut out = Vec::new();
-    let events = [
-        key(Key::N, true),
-        Event::Ime(Enabled),
-        Event::Ime(Preedit("ni".to_owned())),
-        key(Key::I, true),
-        Event::Text("i".into()),
-        key(Key::I, false),
-        key(Key::Enter, true),
-        Event::Ime(Commit("你🙂".to_owned())),
-        Event::Ime(Disabled),
-        Event::Text("你🙂".to_owned()),
-        key(Key::Enter, false),
-        // Win32 sends Preedit("", None) before the completed string,
-        // which egui-winit translates to Disabled ahead of Commit.
-        Event::Ime(Enabled),
-        Event::Ime(Preedit("ㅎ".to_owned())),
-        Event::Ime(Disabled),
-        Event::Ime(Commit("한".to_owned())),
-        Event::Text("한".to_owned()),
-    ];
-    h.input.process_events(
-        (&events, (Modifiers::NONE, Some(h.hover))),
-        clipboard_keys::Frame::default(),
-        &h.screen,
-        &h.options,
-        &mut |e| {
-            let Output::Text(text) = e else {
-                panic!("composition key escaped: {e:?}");
-            };
-            out.push(text.to_owned());
-            true
-        },
-        &mut |_| panic!("IME cannot trigger clipboard sync"),
-    );
-    assert_eq!(out, ["你🙂", "한"]);
-    assert_eq!(
-        h.frame(
-            0.2,
-            &[
-                key(Key::A, true),
-                Event::Text("a".into()),
-                key(Key::A, false)
-            ]
-        ),
-        [Output::Key(97, true), Output::Key(97, false)]
-    );
+    for studio in [true, false] {
+        let mut h = Harness::default();
+        if !studio {
+            h.input.studio = None;
+        }
+        let mut out = Vec::new();
+        let events = [
+            key(Key::N, true),
+            Event::Ime(Enabled),
+            Event::Ime(Preedit("ni".to_owned())),
+            key(Key::I, true),
+            Event::Text("i".into()),
+            key(Key::I, false),
+            key(Key::Enter, true),
+            Event::Ime(Commit("你🙂".to_owned())),
+            Event::Ime(Disabled),
+            Event::Text("你🙂".to_owned()),
+            key(Key::Enter, false),
+            // Win32 sends Preedit("", None) before the completed string,
+            // which egui-winit translates to Disabled ahead of Commit.
+            Event::Ime(Enabled),
+            Event::Ime(Preedit("ㅎ".to_owned())),
+            Event::Ime(Disabled),
+            Event::Ime(Commit("한".to_owned())),
+            Event::Text("한".to_owned()),
+        ];
+        h.input.process_events(
+            (&events, (Modifiers::NONE, Some(h.hover))),
+            clipboard_keys::Frame::default(),
+            &h.screen,
+            &h.options,
+            &mut |e| {
+                let Output::Text(text) = e else {
+                    panic!("composition key escaped: {e:?}");
+                };
+                out.push(text.to_owned());
+                true
+            },
+            &mut |_| panic!("IME cannot trigger clipboard sync"),
+        );
+        assert_eq!(out, ["你🙂", "한"]);
+        assert_eq!(
+            h.frame(
+                0.2,
+                &[
+                    key(Key::A, true),
+                    Event::Text("a".into()),
+                    key(Key::A, false)
+                ]
+            ),
+            [Output::Key(97, true), Output::Key(97, false)]
+        );
+    }
 }
 
 #[test]

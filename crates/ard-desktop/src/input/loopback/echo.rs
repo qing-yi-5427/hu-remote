@@ -137,6 +137,7 @@ impl Viewer {
                 sync_clipboard: false,
                 layout: ModifierLayout::WINDOWS,
                 reverse_scroll: false,
+                windows_ime: false,
                 send_modifiers: true,
                 fullscreen: true,
             },

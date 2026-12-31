@@ -38,18 +38,20 @@ impl App {
         }
     }
 
-    pub(super) fn save_scroll_preference(&mut self, ctx: &egui::Context) {
+    pub(super) fn save_input_preferences(&mut self, ctx: &egui::Context) {
         let Some(plan) = &self.plan else { return };
         // An automatic login save owns the original draft until it returns.
-        // The plan already carries the scroll direction through reconnects.
+        // The plan already carries both choices through reconnects.
         if self.profile_save.is_some()
             || !self.profile.matches_credential(&plan.profile)
-            || self.profile.reverse_scroll == plan.profile.reverse_scroll
+            || (self.profile.reverse_scroll == plan.profile.reverse_scroll
+                && self.profile.windows_ime == plan.profile.windows_ime)
         {
             return;
         }
         let before = self.profile.clone();
         self.profile.reverse_scroll = plan.profile.reverse_scroll;
+        self.profile.windows_ime = plan.profile.windows_ime;
         if self.preferences_have_saved_host() {
             self.record_preferences(before);
             if let Err(error) = self.flush_preferences() {
@@ -252,7 +254,7 @@ impl App {
             Ok(saved) => {
                 let warning = self.apply_profile_save(saved, current);
                 if current {
-                    self.save_scroll_preference(ctx);
+                    self.save_input_preferences(ctx);
                 }
                 warning
             }

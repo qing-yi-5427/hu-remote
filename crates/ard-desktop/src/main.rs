@@ -643,6 +643,9 @@ impl App {
         if self.profile.reverse_scroll {
             command.args(["--reverse-scroll", "1"]);
         }
+        if self.profile.windows_ime && !cfg!(feature = "legacy") {
+            command.args(["--windows-ime", "1"]);
+        }
         if !self.profile.reconnect {
             command.arg("--reconnect").arg("0");
         }
@@ -1058,10 +1061,14 @@ impl App {
             }
             Action::Studio => self.launch_studio(ctx, false),
             Action::Appearance(value) => self.choose_appearance(ctx, value),
-            Action::ReverseScroll(reverse_scroll) => {
+            Action::InputPreferences {
+                reverse_scroll,
+                windows_ime,
+            } => {
                 if let Some(plan) = &mut self.plan {
                     plan.profile.reverse_scroll = reverse_scroll;
-                    self.save_scroll_preference(ctx);
+                    plan.profile.windows_ime = windows_ime;
+                    self.save_input_preferences(ctx);
                 }
             }
         }
@@ -2031,10 +2038,16 @@ mod launcher_tests {
             result,
         });
         app.viewer_action(&ctx, super::Action::Appearance(Appearance::Dark));
-        app.viewer_action(&ctx, super::Action::ReverseScroll(true));
+        app.viewer_action(
+            &ctx,
+            super::Action::InputPreferences {
+                reverse_scroll: true,
+                windows_ime: true,
+            },
+        );
         let reconnect = &app.plan.as_ref().unwrap().profile;
         assert_eq!(super::theme::appearance(&ctx), Appearance::Dark);
-        assert!(reconnect.reverse_scroll);
+        assert!(reconnect.reverse_scroll && reconnect.windows_ime);
         assert!(app.profile == a);
         tx.send(Ok(super::SavedProfile {
             profile: a.clone(),
@@ -2048,14 +2061,20 @@ mod launcher_tests {
         assert_eq!(saved[0].legacy_theme, None);
         let preference = path.with_file_name(appearance::FILE);
         assert_eq!(appearance::load(&preference).unwrap(), Appearance::Dark);
-        assert!(saved[0].reverse_scroll);
+        assert!(saved[0].reverse_scroll && saved[0].windows_ime);
         assert!(saved[0].matches_credential(&a) && saved[1] == b);
         app.viewer_action(&ctx, super::Action::Appearance(Appearance::Light));
-        app.viewer_action(&ctx, super::Action::ReverseScroll(false));
+        app.viewer_action(
+            &ctx,
+            super::Action::InputPreferences {
+                reverse_scroll: false,
+                windows_ime: false,
+            },
+        );
         let saved = profiles::load(&path).unwrap();
         assert_eq!(saved[0].legacy_theme, None);
         assert_eq!(appearance::load(&preference).unwrap(), Appearance::Light);
-        assert!(!saved[0].reverse_scroll);
+        assert!(!saved[0].reverse_scroll && !saved[0].windows_ime);
     }
 
     #[test]

@@ -114,6 +114,7 @@ pub struct RemoteInput {
     position: Option<(u16, u16)>,
     scroll: Vec2,
     captured: bool,
+    composing: bool,
     shortcuts: clipboard_keys::Capture,
     releases: releases::Observer,
     suspended: releases::Suspended,
@@ -186,6 +187,7 @@ impl RemoteInput {
         }
         self.modifiers(send, MacModifiers::default());
         self.captured = false;
+        self.composing = false;
         self.shortcuts = clipboard_keys::Capture::default();
         self.paste_pending_release = false;
         self.pending_paste = None;
@@ -330,12 +332,13 @@ impl RemoteInput {
                 self.release(control);
                 return;
             }
-            let composing = events.iter().any(|event| {
-                matches!(
-                    event,
-                    Event::Ime(egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_))
-                )
-            });
+            let composing = options.windows_ime
+                && events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Ime(egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_))
+                    )
+                });
             let mut route = deferred::Route {
                 ctx,
                 control,
@@ -367,7 +370,30 @@ impl RemoteInput {
                 self.release(control);
             }
         }
-        self.finish_studio(ctx, screen, control);
+        self.finish_studio(ctx, control);
+        self.update_ime(ctx, screen, options.windows_ime);
+    }
+
+    fn update_ime(&self, ctx: &egui::Context, screen: &Screen, windows_ime: bool) {
+        if !self.captured || !windows_ime {
+            return;
+        }
+        let point = self
+            .ui_pointer(screen)
+            .or_else(|| ctx.input(|i| i.pointer.hover_pos()))
+            .filter(|&p| screen.contains(p))
+            .unwrap_or_else(|| screen.clip.center());
+        // egui-winit passes rect (not cursor_rect) to the Windows IME.
+        // The remote protocol provides no caret. Anchor to the pointer,
+        // keeping the candidate area inside the displayed desktop.
+        let size = egui::vec2(1., 16.).min(screen.clip.size());
+        let caret = Rect::from_min_size(point.min(screen.clip.max - size), size);
+        ctx.output_mut(|o| {
+            o.ime.get_or_insert(egui::output::IMEOutput {
+                rect: caret,
+                cursor_rect: caret,
+            });
+        });
     }
 
     // A confirmed down owns its release. When egui folded a command and
@@ -435,6 +461,7 @@ impl RemoteInput {
     ) {
         let mapped = self.studio.as_ref().map(|s| screen.studio(s.backing));
         let screen = mapped.as_ref().unwrap_or(screen);
+        self.composing &= options.windows_ime;
         let mut win = self.win_held();
         let mut native = self
             .studio
@@ -445,14 +472,15 @@ impl RemoteInput {
         let mut ignore_text = None;
         let mut pointer = None;
         if let Some(s) = self.studio.as_mut() {
-            if s.keys.composing {
-                shortcuts = Default::default();
-            } else if self.captured {
+            if !self.composing && self.captured {
                 native.recover_paste(events, &mut shortcuts);
             }
             s.tick(send);
         }
-        if !options.sync_clipboard || self.studio.as_ref().is_some_and(|s| s.keys.composing) {
+        if self.composing {
+            shortcuts = Default::default();
+        }
+        if !options.sync_clipboard || self.composing {
             self.pending_paste = None;
         }
         self.touch_tick(screen, options.reverse_scroll, send);
@@ -697,18 +725,18 @@ impl RemoteInput {
                     modifiers,
                     repeat,
                 } if self.captured => {
-                    if self.studio.as_ref().is_some_and(|s| {
-                        s.keys.composing
-                            || *pressed
-                                && matches!(
-                                    events.get(index + 1),
-                                    Some(Event::Ime(
-                                        egui::ImeEvent::Enabled
-                                            | egui::ImeEvent::Preedit(_)
-                                            | egui::ImeEvent::Commit(_)
-                                    ))
-                                )
-                    }) {
+                    if self.composing
+                        || options.windows_ime
+                            && *pressed
+                            && matches!(
+                                events.get(index + 1),
+                                Some(Event::Ime(
+                                    egui::ImeEvent::Enabled
+                                        | egui::ImeEvent::Preedit(_)
+                                        | egui::ImeEvent::Commit(_)
+                                ))
+                            )
+                    {
                         if !*pressed
                             && let Some(symbol) = self.pressed.remove(&physical_key.unwrap_or(*key))
                         {
@@ -867,49 +895,48 @@ impl RemoteInput {
                         }
                     }
                 }
-                Event::Text(text) if self.captured && ignore_text != Some(index) => {
-                    if let Some(s) = self.studio.as_ref() {
-                        if !s.keys.composing {
+                Event::Text(text)
+                    if self.captured && !self.composing && ignore_text != Some(index) =>
+                {
+                    keys::text_chunks(text, send);
+                }
+                Event::Ime(ime) if self.captured => match ime {
+                    egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_) => {
+                        if !options.windows_ime || self.composing {
+                            continue;
+                        }
+                        self.composing = true;
+                        if let Some(s) = self.studio.as_mut() {
+                            s.keys.release_held(send);
+                            s.waiting_paste_key = None;
+                        }
+                        self.pending_paste = None;
+                        self.paste_pending_release = false;
+                        shortcuts = Default::default();
+                        for symbol in std::mem::take(&mut self.pressed).into_values() {
+                            send(Output::Key(symbol, false));
+                        }
+                        self.modifiers(send, MacModifiers::default());
+                    }
+                    egui::ImeEvent::Commit(text) => {
+                        self.composing = false;
+                        if options.windows_ime {
                             keys::text_chunks(text, send);
                         }
-                    } else {
-                        send(Output::Text(text));
-                    }
-                }
-                Event::Ime(ime) if self.captured => {
-                    if let Some(s) = self.studio.as_mut() {
-                        match ime {
-                            egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_) => {
-                                s.keys.composing = true;
-                                s.keys.release_held(send);
-                                self.pending_paste = None;
-                                s.waiting_paste_key = None;
-                                self.paste_pending_release = false;
-                                shortcuts = Default::default();
-                                for symbol in std::mem::take(&mut self.pressed).into_values() {
-                                    send(Output::Key(symbol, false));
-                                }
-                                self.modifiers(send, MacModifiers::default());
-                            }
-                            egui::ImeEvent::Commit(text) => {
-                                s.keys.composing = false;
-                                keys::text_chunks(text, send);
-                                let next = index
-                                    + 1
-                                    + usize::from(matches!(
-                                        events.get(index + 1),
-                                        Some(Event::Ime(egui::ImeEvent::Disabled))
-                                    ));
-                                if matches!(events.get(next),Some(Event::Text(t)) if t==text) {
-                                    ignore_text = Some(next);
-                                }
-                            }
-                            egui::ImeEvent::Disabled => s.keys.composing = false,
+                        // Ignore a repeated Text even if the local IME was
+                        // just turned off while a commit was in flight.
+                        let next = index
+                            + 1
+                            + usize::from(matches!(
+                                events.get(index + 1),
+                                Some(Event::Ime(egui::ImeEvent::Disabled))
+                            ));
+                        if matches!(events.get(next), Some(Event::Text(t)) if t == text) {
+                            ignore_text = Some(next);
                         }
-                    } else if let egui::ImeEvent::Commit(text) = ime {
-                        send(Output::Text(text));
                     }
-                }
+                    egui::ImeEvent::Disabled => self.composing = false,
+                },
                 Event::Copy | Event::Cut | Event::Paste(_) if self.captured => {
                     let letter = match event {
                         Event::Copy => Key::C,
@@ -919,7 +946,7 @@ impl RemoteInput {
                     let observed = shortcuts.take(letter);
                     let confirmed = self.studio.is_some() && native.matched && observed.is_some();
                     let pending = self.pending_paste.take();
-                    if self.studio.as_ref().is_some_and(|s| s.keys.composing) {
+                    if self.composing {
                         continue;
                     }
                     let observed = observed
@@ -979,15 +1006,12 @@ impl RemoteInput {
         if self.captured
             && options.sync_clipboard
             && !self.paste_pending_release
-            && !self.studio.as_ref().is_some_and(|s| s.keys.composing)
+            && !self.composing
             && let Some((Key::V, mods)) = shortcuts.take(Key::V)
         {
             self.pending_paste = Some(mods);
         }
-        if self.captured
-            && options.send_modifiers
-            && !self.studio.as_ref().is_some_and(|s| s.keys.composing)
-        {
+        if self.captured && options.send_modifiers && !self.composing {
             self.modifiers(send, native.side.mapped(options.layout, current_mods, win));
         }
     }
@@ -1028,6 +1052,7 @@ pub struct InputOptions {
     pub blocked: bool,
     pub layout: ModifierLayout,
     pub reverse_scroll: bool,
+    pub windows_ime: bool,
     pub sync_clipboard: bool,
     pub send_modifiers: bool,
     pub fullscreen: bool,
@@ -1419,6 +1444,7 @@ mod keyboard_tests {
             blocked: false,
             layout: ModifierLayout::from_code(code).unwrap(),
             reverse_scroll: false,
+            windows_ime: true,
             sync_clipboard: clipboard.is_some(),
             send_modifiers: true,
             fullscreen: true,

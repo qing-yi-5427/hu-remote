@@ -53,7 +53,36 @@ pub enum Action {
     Unlock,
     Studio,
     Appearance(Appearance),
-    ReverseScroll(bool),
+    InputPreferences {
+        reverse_scroll: bool,
+        windows_ime: bool,
+    },
+}
+
+/// A viewer can change either setting without disconnecting.
+pub(crate) fn input_preferences(ui: &mut egui::Ui, profile: &mut Profile) -> bool {
+    let before = (profile.reverse_scroll, profile.windows_ime);
+    for (title, value, labels) in [
+        (
+            t("滚轮方向"),
+            &mut profile.reverse_scroll,
+            [t("Mac 习惯"), t("Windows 习惯")],
+        ),
+        (
+            t("输入法"),
+            &mut profile.windows_ime,
+            [t("Mac 输入法"), t("Windows 输入法")],
+        ),
+    ] {
+        ui.menu_button(title, |ui| {
+            for (choice, label) in [false, true].into_iter().zip(labels) {
+                if ui.radio_value(value, choice, label).clicked() {
+                    ui.close();
+                }
+            }
+        });
+    }
+    before != (profile.reverse_scroll, profile.windows_ime)
 }
 
 /// Time the user's wait through all automatic attempts, including backoff.
@@ -158,6 +187,7 @@ struct CursorImage {
     bitmap: Option<Arc<macdesk_studio::native_video::PointerImage>>,
     texture: Option<TextureHandle>,
     hotspot: Vec2,
+    minimum_scale: f32,
 }
 
 struct DesktopTexture {
@@ -374,7 +404,7 @@ impl Viewer {
                 self.update_clipboard_focus(ctx);
                 self.clipboard.supply_previous(&self.control);
             }
-            Event::Cursor(cursor) => self.cursor = Some(cursor_texture(ctx, cursor)),
+            Event::Cursor(cursor) => self.cursor = Some(self.system_shape.remote(ctx, cursor)),
             Event::SystemCursor(cursor) => {
                 self.cursor = None;
                 self.cursor_icon = standard_cursor(cursor);
@@ -821,12 +851,11 @@ impl Viewer {
         }
         ui.separator();
         self.view_only_option(ui);
-        if !self.profile.read_only
-            && ui
-                .checkbox(&mut self.profile.reverse_scroll, t("反转鼠标滚动方向"))
-                .changed()
-        {
-            *action = Some(Action::ReverseScroll(self.profile.reverse_scroll));
+        if !self.profile.read_only && input_preferences(ui, &mut self.profile) {
+            *action = Some(Action::InputPreferences {
+                reverse_scroll: self.profile.reverse_scroll,
+                windows_ime: self.profile.windows_ime,
+            });
         }
         if let Some(choice) = ui
             .menu_button(t("外观"), theme::appearance_choices)
@@ -1115,6 +1144,7 @@ impl Viewer {
                         blocked,
                         layout: self.profile.modifier_layout(),
                         reverse_scroll: self.profile.reverse_scroll,
+                        windows_ime: self.profile.windows_ime,
                         sync_clipboard: self.profile.clipboard,
                         fullscreen,
                         send_modifiers: !(pannable
@@ -1142,7 +1172,7 @@ impl Viewer {
                         Some((cursor, scale))
                     } else if synthetic.is_some() {
                         let cursor = self.system_shape.get(ctx, self.cursor_icon);
-                        Some((cursor, Vec2::splat(1. / pixels_per_point)))
+                        Some((cursor, Vec2::splat(cursor.minimum_scale)))
                     } else {
                         None
                     };
@@ -1622,7 +1652,7 @@ fn valid_damage(rect: &Damage, width: usize, height: usize) -> bool {
         && usize::from(rect.y) + usize::from(rect.height) <= height
 }
 
-fn cursor_texture(ctx: &egui::Context, cursor: Cursor) -> CursorImage {
+fn cursor_texture(ctx: &egui::Context, cursor: Cursor, minimum_scale: f32) -> CursorImage {
     let width = usize::from(cursor.width);
     let height = usize::from(cursor.height);
     let texture = if width == 0 || height == 0 || cursor.bgra.len() != width * height * 4 {
@@ -1649,6 +1679,7 @@ fn cursor_texture(ctx: &egui::Context, cursor: Cursor) -> CursorImage {
         ),
         texture,
         hotspot: vec2(f32::from(cursor.hotspot_x), f32::from(cursor.hotspot_y)),
+        minimum_scale,
     }
 }
 

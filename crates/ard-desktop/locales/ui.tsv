@@ -157,7 +157,14 @@ Mac 发出提示音	Mac played an alert sound
 ⌘ + Option + Esc    强制退出	⌘ + Option + Esc    Force quit
 ⌘ + Control + Q    锁定屏幕	⌘ + Control + Q    Lock screen
 Mac 快捷键与文字输入	Mac shortcuts and text entry
-反转鼠标滚动方向	Reverse scrolling
+滚轮方向	Wheel direction
+Mac 习惯	Mac style
+Windows 习惯	Windows style
+输入法	Input method
+Mac 输入法	Mac input method
+Windows 输入法	Windows input method
+在 Windows 选字后发送文字，候选框靠近远程指针。	Choose text in Windows before sending it. Suggestions appear near the remote pointer.
+在 Mac 上切换输入法，候选框由 Mac 显示。	Switch input methods on the Mac. The Mac displays suggestions.
 外观	Appearance
 窗口化全屏	Windowed full screen
 退出全屏后 Windows 分辨率发生变化时可开启。下次全屏时，用普通窗口铺满当前显示器。	Try this if your Windows resolution changes after leaving full screen. Next time, a normal window will fill the current display.
@@ -396,7 +403,6 @@ Windows 文件	Windows file
 单个文件最多 128 MiB。关闭面板将清除未保存的结果。	One file up to 128 MiB. Closing this panel discards unsaved results.
 参数无效	Invalid argument
 参数缺少值	A launch argument is missing its value.
-反向滚动	Reverse scrolling
 发送	Send
 发送 Windows 剪贴板图片	Send Windows clipboard image
 发送 Windows 文本	Send Windows text

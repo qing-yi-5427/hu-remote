@@ -379,6 +379,7 @@ impl Studio {
             if self.session_profile.as_ref().is_some_and(|p| !p.read_only) {
                 self.paused_control = viewer.profile.read_only;
                 self.config.profile.reverse_scroll = viewer.profile.reverse_scroll;
+                self.config.profile.windows_ime = viewer.profile.windows_ime;
                 self.config.profile.clipboard = viewer.profile.clipboard;
             }
             if let Some(retiring) = viewer.stop() {

@@ -178,6 +178,7 @@ pub struct Profile {
     #[serde(rename = "modifier_layout", alias = "mac_shortcuts")]
     pub key_layout: ModifierLayout,
     pub reverse_scroll: bool,
+    pub windows_ime: bool,
     // Retain pre-0.2.33 data for migration and downgrades. It is never
     // applied when selecting a connection or saving live preferences.
     #[serde(rename = "viewer_theme", skip_serializing_if = "Option::is_none")]
@@ -225,6 +226,7 @@ impl Default for Profile {
             reconnect: true,
             key_layout: ModifierLayout::WINDOWS,
             reverse_scroll: false,
+            windows_ime: false,
             legacy_theme: None,
             read_only: false,
             virtual_display: false,
@@ -310,6 +312,7 @@ launcher_preferences!(
     reconnect,
     key_layout,
     reverse_scroll,
+    windows_ime,
     read_only,
     virtual_display,
     quality,
@@ -641,7 +644,7 @@ mod resolution_tests {
     #[test]
     fn original_viewer_preferences_merge_independently_and_keep_legacy_defaults() {
         let before: Profile = serde_json::from_str(r#"{"name":"legacy"}"#).unwrap();
-        assert!(!before.reverse_scroll);
+        assert!(!before.reverse_scroll && !before.windows_ime);
         assert_eq!(before.legacy_theme, None);
         let mut saved = before.clone();
         let mut draft = before.clone();
@@ -651,10 +654,12 @@ mod resolution_tests {
         let mut other = before.clone();
         other.legacy_theme = Some(Appearance::Dark);
         assert!(!preferences_changed(&before, &other));
+        other.windows_ime = true;
+        assert!(preferences_changed(&before, &other));
         merge_preferences(&mut saved, &before, &other).unwrap();
         let reopened: Profile =
             serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
-        assert!(reopened.reverse_scroll);
+        assert!(reopened.reverse_scroll && reopened.windows_ime);
         assert_eq!(reopened.legacy_theme, None);
         assert!(reopened.matches_credential(&before));
         let mut form = before;

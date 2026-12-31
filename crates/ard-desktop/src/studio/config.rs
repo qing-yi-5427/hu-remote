@@ -131,6 +131,7 @@ impl Config {
             allow_standard_fallback: get("--standard-fallback") != Some("0"),
             mute_on_connect: on("--mute-on-connect"),
             reverse_scroll: on("--reverse-scroll"),
+            windows_ime: on("--windows-ime"),
             read_only: on("--view-only"),
             quality: crate::quality::parse(on("--reduced-color"), get("--standard-quality")),
             keep_awake: on("--keep-awake") && !ssh,

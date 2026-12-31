@@ -323,29 +323,11 @@ impl RemoteInput {
         }
     }
 
-    pub(super) fn finish_studio(
-        &mut self,
-        ctx: &egui::Context,
-        screen: &Screen,
-        control: &SessionControl,
-    ) {
+    pub(super) fn finish_studio(&mut self, ctx: &egui::Context, control: &SessionControl) {
         if let Some(s) = self.studio.as_mut() {
             s.finish(ctx);
             if self.captured {
                 s.keys.capture.activate(self.hwnd, control);
-                let pos = if s.virtual_active || s.locked {
-                    s.pointer(screen)
-                } else {
-                    ctx.input(|i| i.pointer.hover_pos())
-                        .filter(|&p| screen.contains(p))
-                        .unwrap_or_else(|| screen.clip.center())
-                };
-                ctx.output_mut(|o| {
-                    o.ime.get_or_insert(egui::output::IMEOutput {
-                        rect: screen.clip,
-                        cursor_rect: Rect::from_min_size(pos, egui::vec2(1.0, 16.0)),
-                    });
-                });
             }
         }
     }

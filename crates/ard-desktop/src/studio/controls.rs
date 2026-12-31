@@ -158,7 +158,9 @@ impl Controls {
                 self.lock_requested = true;
                 ui.close();
             }
-            theme::menu_check(ui, &mut viewer.profile.reverse_scroll, t("反向滚动"));
+            if crate::viewer::input_preferences(ui, &mut viewer.profile) {
+                viewer.show_notice(ui.ctx(), t("只影响本次连接，自动重连时保留。"));
+            }
         }
         let input = ui.button(t("输入与后台"));
         if input.clicked() {

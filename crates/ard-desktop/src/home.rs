@@ -1163,15 +1163,6 @@ impl App {
                         control,
                         egui::Checkbox::new(&mut self.profile.clipboard, t("同步剪贴板")),
                     );
-                    if self.profile.screen == ScreenMode::Original {
-                        ui.add_enabled(
-                            control,
-                            egui::Checkbox::new(
-                                &mut self.profile.reverse_scroll,
-                                t("反转鼠标滚动方向"),
-                            ),
-                        );
-                    }
                 });
                 ui.add_enabled_ui(!self.profile.read_only, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -1187,6 +1178,27 @@ impl App {
                         if self.profile.clipboard_to_windows {
                             ui.weak(t("只有前台远程窗口可以更新 Windows 剪贴板。"));
                         }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(t("滚轮方向"));
+                        ui.radio_value(&mut self.profile.reverse_scroll, false, t("Mac 习惯"));
+                        ui.radio_value(&mut self.profile.reverse_scroll, true, t("Windows 习惯"));
+                    });
+                    if !cfg!(feature = "legacy") || self.profile.screen == ScreenMode::Original {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(t("输入法"));
+                            ui.radio_value(&mut self.profile.windows_ime, false, t("Mac 输入法"));
+                            ui.radio_value(
+                                &mut self.profile.windows_ime,
+                                true,
+                                t("Windows 输入法"),
+                            );
+                        });
+                        ui.weak(if self.profile.windows_ime {
+                            t("在 Windows 选字后发送文字，候选框靠近远程指针。")
+                        } else {
+                            t("在 Mac 上切换输入法，候选框由 Mac 显示。")
+                        });
                     }
                     modifier_choice(ui, &mut self.profile.key_layout);
                 });
