@@ -238,7 +238,7 @@ internal class Viewer(
                     exchange?.hidden()
                     updateInput()
                 }
-            }, { if (current && attempt == epoch) s.audioInterrupted(this) },
+            }, { failed -> if (current && attempt == epoch) s.audioInterrupted(this, failed) },
                 recoverSlowVideo = a.prefs.flag("recoverSlowVideo", true),
                 recoverSlowAudio = a.prefs.flag("recoverSlowAudio", true)).also {
                 // First presentation precedes connected(). Inherit mute even across a redial gap.

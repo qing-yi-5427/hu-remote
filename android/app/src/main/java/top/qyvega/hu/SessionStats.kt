@@ -46,6 +46,7 @@ internal class SessionStats(read: (String) -> Any?) {
             for (key in listOf("drops", "lost", "packets", "backlog", "audioUnderruns", "adaptiveLevel", "mediaRejected")) {
                 count(read(key))?.let { put(key, it) }
             }
+            if (read("audioUnavailable") == true && (codec == "h264" || codec == "hevc")) put("audioUnavailable", true)
             attempts?.let { put("recoveryAttempts", it) }
             lastTrigger?.let { put("lastTrigger", it.first) }
             h264Trigger?.let { put("autoH264Trigger", it.first) }
@@ -106,7 +107,8 @@ internal class SessionStats(read: (String) -> Any?) {
                 metric("audioUnderruns")?.let { t("欠载") + " $it" })
             if (audio.isNotEmpty()) add(audio.joinToString("   ·   "))
             skippedInputs?.takeIf { it > 0 }?.let { add(t("为追上实时画面跳过的帧") + "   " + it) }
-            if (slowAudio) add(t("系统音频解码过慢，已切换到兼容解码器。"))
+            if (report["audioUnavailable"] == true) add(t("声音中断，已静音。点“恢复声音”重试。"))
+            else if (slowAudio) add(t("系统音频解码过慢，已切换到兼容解码器。"))
             metric("backlog")?.let { add(t("解码积压") + "   " + it) }
             metric("lost")?.let { add(t("丢包") + "   " + it) }
             metric("mediaRejected")?.let { add(t("媒体拒收") + "   " + it) }

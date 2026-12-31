@@ -27,7 +27,7 @@ internal class NativePlayback(
     private val adapt: (Long) -> Int,
     private val onShown: (Int, Int, Boolean) -> Unit,
     private val onHidden: () -> Unit,
-    private val interrupted: () -> Unit,
+    private val interrupted: (failed: Boolean) -> Unit,
     private val audioOutput: (() -> PcmOutput)? = null,
     private val cadence: Boolean = false,
     private val parallel: Boolean = false,
@@ -66,6 +66,7 @@ internal class NativePlayback(
         private val flags = meta[0]
         @Volatile var layer: VideoLayer? = null
         @Volatile var audio: AacPlayback? = null
+        private var audioEpoch = 0
         // Only QA's direct single-picture decoder and real AudioTrack can
         // supply both output timestamps. No extra callbacks on release builds.
         override val outputTiming = if (BuildConfig.DEBUG && stripes == 1 && audioOutput == null) {
@@ -116,16 +117,30 @@ internal class NativePlayback(
         }
 
         private fun prepareAudio() {
+            val run = ++audioEpoch
             try {
-                audio = AacPlayback(activity, ::fetch, ::audioStatus, { main { interrupted() } },
+                audio = AacPlayback(activity, ::fetch, { audioStatus(run, it) },
+                    { main { if (run == audioEpoch) interrupted(false) } },
                     audioOutput?.invoke(), outputTiming, recoverSlowAudio) { token, pcm ->
                     SessionNative.decodeEld(handle, epoch, id, token, pcm)
                 }.also { it.mute(true) }
             } catch (_: RuntimeException) {
-                // Local audio startup must not tear down a working video session.
-                audioErrors++
-                stats.put("audio",false).put("audioRunning",false)
+                audioFailed()
             }
+        }
+
+        private fun audioFailed() {
+            // A dead AudioTrack or exhausted decoder cannot be unmuted. Retire
+            // its late callbacks too. The toolbar can now start a new player.
+            audioEpoch++
+            audioErrors++
+            audio?.close()
+            audio = null
+            reply(19, 1)
+            stats.put("audio",false).put("audioRunning",false).put("audioUnavailable",true)
+            stats.remove("audioQueueMs")
+            stats.remove("audioOutput")
+            interrupted(true)
         }
 
         private fun fetch(token: Int, buffer: ByteBuffer?, completedAudio: Int = 0): Int =
@@ -198,15 +213,14 @@ internal class NativePlayback(
             }
         }
 
-        private fun audioStatus(message: String) = main {
+        private fun audioStatus(run: Int, message: String) = main {
+            if (run != audioEpoch) return@main
             val parts = message.split(' ')
             fun n(index: Int) = parts.getOrNull(index)?.toLongOrNull() ?: 0L
             when (n(0)) {
-                5L -> {
-                    audioErrors++
-                    stats.put("audio",false).put("audioRunning",false)
-                }
-                8L -> stats.put("audio",true).put("audioOutput","AudioTrack")
+                // 22 is a single corrupt packet. The decoder remains usable.
+                5L -> if (n(1) == 22L) audioErrors++ else audioFailed()
+                8L -> stats.put("audio",true).put("audioOutput","AudioTrack").put("audioUnavailable",false)
                 9L -> stats.put("audioQueueMs",n(1)).put("audioTargetMs",n(2))
                     .put("audioUnderruns",n(3)).put("audioDroppedSamples",n(4))
                     .put("audioRunning",n(5)==1L).put("audioWorkerMs",n(6))

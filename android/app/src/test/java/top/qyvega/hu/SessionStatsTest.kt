@@ -17,6 +17,15 @@ class SessionStatsTest {
         assertFalse("网线" in sample("codec" to "h264", "receivePauses" to false).text())
     }
 
+    @Test fun onlyACurrentPlaybackFailureSuggestsUnmuting() {
+        val down = sample("codec" to "h264", "audioUnavailable" to true)
+        assertTrue("恢复声音" in down.text())
+        assertEquals(true, down.report["audioUnavailable"])
+        val up = sample("codec" to "hevc", "audioUnavailable" to false, "audioErrors" to 1)
+        assertFalse("恢复声音" in up.text())
+        assertFalse("audioUnavailable" in sample("codec" to "standard", "audioUnavailable" to true).report)
+    }
+
     @Test fun longCallbackWindowsAndMediaRejectionStaySeparateFromNetworkLoss() {
         val hp = sample("codec" to "h264", "mediaRejected" to 0, "lost" to 7,
             "surfaceIntervals" to 120, "surfaceLong" to 3)

@@ -697,8 +697,10 @@ internal class RemoteSession(
         else if (ready && !ended) a.notice(t("画面正在切换，请稍后重试。"))
     }
 
-    fun audioInterrupted(source: Viewer) {
-        if (!ended && viewer===source && !audio.muted) mute()
+    fun audioInterrupted(source: Viewer, failed: Boolean = false) {
+        if (ended || viewer !== source || audio.muted) return
+        mute()
+        if (failed && outputVisible) a.notice(t("声音中断，已静音。点“恢复声音”重试。"))
     }
 
     private fun mute() {
