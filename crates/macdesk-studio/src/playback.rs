@@ -148,15 +148,7 @@ impl Pending {
             // Do not drain any response before the owner observes the loss.
             return self.overflow.take();
         }
-        self.refreshable = stream.as_ref().and_then(|s| {
-            s.visible().filter(|_| {
-                s.prepared.is_none()
-                    && s.refresh_until.is_none()
-                    && !s.queue.holding()
-                    && s.config.feedback.full_intra
-                    && matches!(s.config.answer.video.stripes, 1 | 4)
-            })
-        });
+        self.refreshable = stream.as_ref().and_then(|s| s.refreshable());
         if let Some(active) = stream
             && let Some(until) = active.refresh_until
             && self
@@ -459,6 +451,7 @@ struct Stream {
     waiting_for: Option<&'static str>,
     prepared: Option<Presented>,
     refresh_until: Option<Instant>,
+    last_damage: Option<(Instant, u64)>,
 }
 
 impl Stream {
@@ -484,12 +477,63 @@ impl Stream {
             waiting_for: None,
             prepared: None,
             refresh_until: None,
+            last_damage: None,
         })
     }
 
     fn visible(&self) -> Option<u64> {
         (self.attached && self.acknowledged && self.waiting_for.is_none())
             .then_some(self.config.generation)
+    }
+
+    fn refreshable(&self) -> Option<u64> {
+        self.visible().filter(|_| {
+            self.prepared.is_none()
+                && self.refresh_until.is_none()
+                && !self.queue.holding()
+                && self.config.feedback.full_intra
+                && matches!(self.config.answer.video.stripes, 1 | 4)
+        })
+    }
+
+    /// Only a known picture error on an established stream is repairable.
+    /// Delayed outputs, repeat faults or an incomplete refresh use normal
+    /// decoder failure handling, including the user's fallback policy.
+    fn repair_picture(&mut self, control: &SessionControl, batch: &[VideoPicture]) -> Result<bool> {
+        let Some(generation) = self.refreshable() else {
+            return Ok(false);
+        };
+        let Some(first) = batch.first() else {
+            return Ok(false);
+        };
+        if self.config.codec != VideoCodec::Hevc
+            || self.queue.backlog() != batch.len()
+            || self.last_damage.is_some_and(|(time, commits)| {
+                time.elapsed() < Duration::from_secs(5) || commits == self.queue.stats.commits
+            })
+            || !control.before_present(generation)
+        {
+            return Ok(false);
+        }
+        let Backend::Nvdec(decoder) = &mut self.gpu else {
+            return Ok(false);
+        };
+        if !decoder.restart_damaged()? {
+            return Ok(false);
+        }
+        // decode() submits all input metadata before touching NVDEC and
+        // publishes no layer on a failed batch. Retire the whole batch.
+        if !batch.iter().all(|p| self.queue.retire(p.don)) {
+            return Ok(false);
+        }
+        control.video_interrupted(generation);
+        self.cursor.reset();
+        self.gpu.pointer(None)?;
+        let now = Instant::now();
+        self.last_damage = Some((now, self.queue.stats.commits));
+        self.refresh_until = Some(now + REFRESH_LIMIT);
+        first.assembly.request_decoder_refresh();
+        Ok(true)
     }
 
     fn sample_cursor(
@@ -799,6 +843,12 @@ fn run(
                 };
                 if !active.queue.holding() {
                     let retry = active.refresh_until.take().is_some();
+                    if active
+                        .last_damage
+                        .is_some_and(|(_, commits)| commits == active.queue.stats.commits)
+                    {
+                        return Err("incomplete NVDEC picture refresh");
+                    }
                     if !retry {
                         // An older presentation could have finished after the
                         // producer reported the gap. Invalidate that too.
@@ -845,8 +895,18 @@ fn run(
             if let Some(input) = input {
                 active.queue.note_input(input);
             }
-            if !batch.is_empty() {
-                active.decode(&control, &batch)?;
+            if !batch.is_empty()
+                && let Err(detail) = active.decode(&control, &batch)
+            {
+                if !active.repair_picture(&control, &batch)? {
+                    return Err(detail);
+                }
+                observe(Notice::Failed {
+                    generation,
+                    detail,
+                    retaining_picture: true,
+                });
+                return active.publish(&control, position.as_ref(), dirty, &observe);
             }
             active.pump(&control, position.as_ref(), dirty, waiting, &observe)?;
             if active.attached {

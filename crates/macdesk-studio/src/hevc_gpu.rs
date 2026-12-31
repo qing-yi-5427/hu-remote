@@ -1110,6 +1110,7 @@ pub(super) struct Presenter {
     stride: Option<u16>,
     active: [Option<Frame>; MAX_STRIPES],
     staged: BTreeMap<i64, Frame>,
+    pub(super) damaged: bool,
     #[cfg(feature = "qa")]
     references: std::ops::Range<u64>,
     cursor: CursorReadback,
@@ -1214,6 +1215,7 @@ impl Presenter {
             stride: None,
             active: [None; MAX_STRIPES],
             staged: BTreeMap::new(),
+            damaged: false,
             #[cfg(feature = "qa")]
             references: 0..0,
             cursor: CursorReadback::default(),
@@ -1537,7 +1539,7 @@ impl Presenter {
     }
 
     fn copy_stripe(
-        &self,
+        &mut self,
         driver: &Driver,
         decoder: CUvideodecoder,
         index: c_int,
@@ -1559,6 +1561,7 @@ impl Presenter {
                 }),
                 "map native video surface",
             )?;
+            let mut damaged = false;
             let copied = (|| {
                 let mut status: CUVIDGETDECODESTATUS = std::mem::zeroed();
                 check(
@@ -1567,10 +1570,28 @@ impl Presenter {
                     }),
                     "native video decode status",
                 )?;
-                if status.decodeStatus != cuvidDecodeStatus::SUCCESS
-                    || device == 0
-                    || pitch < geometry.coded_width
-                {
+                if device == 0 || pitch < geometry.coded_width {
+                    return Err("invalid NVDEC surface");
+                }
+                // Only a QA build can discard one known-good surface. Count
+                // across decoders so that a fallback cannot reinject the fault.
+                #[cfg(feature = "qa")]
+                if status.decodeStatus == cuvidDecodeStatus::SUCCESS {
+                    use std::sync::atomic::{AtomicU32, Ordering};
+                    static REJECT: OnceLock<Option<u32>> = OnceLock::new();
+                    static COUNT: AtomicU32 = AtomicU32::new(0);
+                    if let Some(target) = REJECT
+                        .get_or_init(|| std::env::var("HU_QA_REJECT_PICTURE").ok()?.parse().ok())
+                        && COUNT.fetch_add(1, Ordering::Relaxed).checked_add(1) == Some(*target)
+                    {
+                        status.decodeStatus = cuvidDecodeStatus::ERROR_CONCEALED;
+                    }
+                }
+                if status.decodeStatus != cuvidDecodeStatus::SUCCESS {
+                    damaged = matches!(
+                        status.decodeStatus,
+                        cuvidDecodeStatus::ERROR_CONCEALED | cuvidDecodeStatus::ERROR
+                    );
                     return Err("NVDEC rejected or concealed a native video picture");
                 }
                 let api = self.api.as_ref().ok_or("missing CUDA interop")?;
@@ -1605,8 +1626,10 @@ impl Presenter {
                 })
             })();
             let unmapped = perf.time(Phase::NvdecUnmap, || (driver.unmap)(decoder, device));
-            copied?;
-            check(unmapped, "unmap native video surface")
+            // A device or mapping failure must never enter picture-only recovery.
+            check(unmapped, "unmap native video surface")?;
+            self.damaged = damaged;
+            copied
         }
     }
 

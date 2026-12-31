@@ -798,12 +798,18 @@ impl Decoder {
             }),
             context,
         };
+        this.create_parser().ok()?;
+        Some(this)
+    }
+
+    fn create_parser(&mut self) -> Report<()> {
+        let kind = self.flow.kind;
         // SAFETY: Zeroed reserved fields and nullable callback pointers in the SDK POD.
         let mut params: CUVIDPARSERPARAMS = unsafe { std::mem::zeroed() };
         params.CodecType = kind.codec();
         params.ulMaxNumDecodeSurfaces = 1;
         params.ulMaxDisplayDelay = 0;
-        params.pUserData = (&raw mut *this.flow).cast();
+        params.pUserData = (&raw mut *self.flow).cast();
         params.pfnSequenceCallback = Some(sequence);
         params.pfnDecodePicture = Some(decode);
         if kind == NativeFormat::Hevc444 {
@@ -812,12 +818,11 @@ impl Decoder {
         // SAFETY: One parser on this thread uses the stable boxed callbacks;
         // the parser is destroyed before its callbacks or context.
         check(
-            unsafe { (this.context.driver.create_parser)(&mut this.parser, &mut params) },
+            unsafe { (self.context.driver.create_parser)(&mut self.parser, &mut params) },
             "NVDEC parser creation",
-        )
-        .ok()?;
-        this.flow.cold_gpu.point("parser");
-        Some(this)
+        )?;
+        self.flow.cold_gpu.point("parser");
+        Ok(())
     }
 
     fn submit_unit(&mut self, token: i64, output: PictureOutput, data: &[u8]) -> Report<()> {

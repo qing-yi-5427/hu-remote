@@ -211,6 +211,40 @@ impl GpuDecoder {
         Ok(())
     }
 
+    /// Keep the D3D surface and current CUDA context, but never reuse a
+    /// decoder or parser after NVDEC reported a damaged reference. The
+    /// caller must wait for an independent, complete desktop before decode.
+    pub(crate) fn restart_damaged(&mut self) -> Report<bool> {
+        let flow = &mut self.decoder.flow;
+        let gpu = flow.gpu.as_mut().expect("GPU decoder");
+        if !std::mem::take(&mut gpu.damaged) {
+            return Ok(false);
+        }
+        // Earlier outputs in this batch never became Layer handles. Only
+        // release their reserved slots. The committed atlas stays visible.
+        for staged in flow.staged.drain(..) {
+            gpu.release(staged.token);
+        }
+        flow.deferred_outputs.clear();
+        flow.pending.clear();
+        flow.pictures.fill(None);
+        flow.geometry = None;
+        flow.surface_count = 0;
+        // SAFETY: Parse and all callbacks returned and the last mapping was
+        // released. Both handles belong exclusively to this playback thread.
+        let parser = std::mem::replace(&mut self.decoder.parser, std::ptr::null_mut());
+        unsafe { super::check((flow.driver.destroy_parser)(parser), "reset NVDEC parser")? };
+        let decoder = std::mem::replace(&mut flow.decoder, std::ptr::null_mut());
+        unsafe {
+            super::check(
+                (flow.driver.destroy_decoder)(decoder),
+                "reset NVDEC decoder",
+            )?
+        };
+        self.decoder.create_parser()?;
+        Ok(true)
+    }
+
     pub fn next_output(&mut self) -> Option<Output> {
         let staged = self.decoder.flow.staged.pop_front()?;
         let don = (staged.token - 1) as u64;
