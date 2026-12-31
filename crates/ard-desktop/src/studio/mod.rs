@@ -172,8 +172,6 @@ impl Studio {
         let qa = qa::Probe::new(&config);
         // Seed only once. Redials and codec changes use the live toolbar choice.
         let muted = config.profile.mute_on_connect;
-        #[cfg(feature = "qa")]
-        let muted = muted || qa.as_ref().is_some_and(|q| q.quiet);
         Self {
             #[cfg(feature = "qa")]
             qa,

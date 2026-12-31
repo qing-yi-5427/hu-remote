@@ -124,6 +124,8 @@ struct Shared {
     revision: AtomicU64,
     closing: AtomicBool,
     muted: AtomicBool,
+    // QA must exercise real decoding and device clocks without emitting sound.
+    force_silence: bool,
     volume: AtomicU32,
     wake: Signal,
 }
@@ -152,8 +154,12 @@ impl Shared {
         self.revision.fetch_add(1, Ordering::Release);
     }
 
+    fn silent(&self) -> bool {
+        self.force_silence || self.muted.load(Ordering::Acquire)
+    }
+
     fn level(&self) -> f32 {
-        if self.muted.load(Ordering::Acquire) {
+        if self.silent() {
             0.0
         } else {
             f32::from_bits(self.volume.load(Ordering::Acquire))
@@ -173,8 +179,14 @@ pub struct WindowsAudio {
 impl WindowsAudio {
     /// Decoder and mixer start only on authorized audio, never on a setting change.
     pub fn new(muted: bool, volume: f32) -> io::Result<Self> {
+        let probe = cfg!(feature = "qa") && std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some();
+        Self::open(muted, volume, probe)
+    }
+
+    fn open(muted: bool, volume: f32, force_silence: bool) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             control_timing: (cfg!(feature = "qa")
+                && force_silence
                 && std::env::var("HU_QA_AUDIO_TIMING").as_deref() == Ok("1")
                 && std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some())
             .then(ControlTiming::default),
@@ -182,6 +194,7 @@ impl WindowsAudio {
             revision: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             muted: AtomicBool::new(muted),
+            force_silence,
             volume: AtomicU32::new(gain(volume).to_bits()),
             wake: Signal::new().map_err(io::Error::other)?,
         });
@@ -220,6 +233,11 @@ impl WindowsAudio {
         if inbox.generation != Some(frame.generation) {
             self.shared.change(&mut inbox, Some(frame.generation));
         }
+        // The transport still accounts for authenticated packets. Do not wake
+        // the worker, retain audio or build a backlog to play when unmuted.
+        if self.shared.muted.load(Ordering::Acquire) {
+            return true;
+        }
         if inbox.input.len() == MAX_FRAMES {
             inbox.input.pop_front();
             inbox.dropped += 1;
@@ -244,7 +262,7 @@ impl WindowsAudio {
         }
         if inbox.generation != Some(generation) {
             self.shared.change(&mut inbox, Some(generation));
-            inbox.warm_output = early_audio;
+            inbox.warm_output = early_audio && !self.shared.muted.load(Ordering::Acquire);
             self.shared.wake.set();
         }
         inbox.shown = Some((stamp, at));
@@ -257,7 +275,17 @@ impl WindowsAudio {
     }
 
     pub fn set_muted(&self, muted: bool) {
-        self.shared.muted.store(muted, Ordering::Release);
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        let was_muted = self.shared.muted.swap(muted, Ordering::AcqRel);
+        if !muted || was_muted {
+            return;
+        }
+        // Invalidate in-flight PCM before an immediate unmute. A fresh packet
+        // resumes this generation without waiting for another video refresh.
+        let generation = inbox.generation;
+        self.shared.change(&mut inbox, generation);
+        drop(inbox);
+        self.shared.wake.set();
     }
 
     /// Disconnect, abandon a display, or hold during renegotiation. Pending
@@ -324,7 +352,7 @@ impl WindowsAudio {
             received: inbox.received,
             rejected: inbox.rejected,
             queue_drops: inbox.dropped,
-            muted: self.shared.muted.load(Ordering::Acquire),
+            muted: self.shared.silent(),
             volume: f32::from_bits(self.shared.volume.load(Ordering::Acquire)),
             ..inbox.stats
         }
@@ -474,9 +502,7 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
         last_input: Instant::now(),
     };
     #[cfg(feature = "qa")]
-    if trace.is_some()
-        && shared.muted.load(Ordering::Acquire)
-        && std::env::var("HU_QA_AUDIO_TRIM").as_deref() == Ok("1")
+    if trace.is_some() && shared.silent() && std::env::var("HU_QA_AUDIO_TRIM").as_deref() == Ok("1")
     {
         playback.pcm.trial = Some(trim::Trial::new());
     }
@@ -555,8 +581,7 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
         }
         #[cfg(feature = "qa")]
         if let Some(trial) = &mut playback.pcm.trial
-            && (!shared.muted.load(Ordering::Acquire)
-                || !trace.as_ref().is_some_and(trace::Trace::recording))
+            && (!shared.silent() || !trace.as_ref().is_some_and(trace::Trace::recording))
         {
             trial.stop();
         }

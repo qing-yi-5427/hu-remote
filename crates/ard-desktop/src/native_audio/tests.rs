@@ -103,7 +103,10 @@ fn settings_and_generation_changes_do_not_open_an_idle_device() {
     let audio = WindowsAudio::new(true, 0.4).unwrap();
     fn shareable<T: Send + Sync>(_: &T) {}
     shareable(&audio);
-    audio.shown(17, stamp(now, 3), now, false);
+    audio.shown(17, stamp(now, 3), now, true);
+    assert!(audio.submit(silent(now, 17, 3)));
+    assert_eq!(audio.stats().received, 0);
+    assert!(!audio.shared.inbox.lock().unwrap().warm_output);
     assert!(!audio.submit(silent(now, 16, 2)));
     assert_eq!(audio.stats().rejected, 1);
     audio.set_volume(0.3);
@@ -215,7 +218,7 @@ fn native_decoder_recovers_and_matches_legacy_silence() {
 #[test]
 #[ignore = "requires Windows render endpoint, uses silent media with mute enabled"]
 fn muted_wasapi_output_reset_and_clock() {
-    let audio = WindowsAudio::new(true, 1.0).unwrap();
+    let audio = WindowsAudio::open(false, 1.0, true).unwrap();
     let reveal = Instant::now();
     audio.shown(30, stamp(reveal, 0), reveal, true);
     thread::sleep(Duration::from_millis(75));
@@ -264,6 +267,23 @@ fn muted_wasapi_output_reset_and_clock() {
     assert!(second.av_skew_us.is_none());
     assert_eq!(second.silent_samples, second.rendered_samples);
     assert_eq!(second.errors, 0);
+    audio.set_muted(true);
+    assert!(audio.submit(silent(next, 31, 40)));
+    assert_eq!(audio.stats().received, second.received);
+    assert!(!audio.stats().active);
+    assert_eq!(audio.stats().queued_samples, 0);
+    // A static picture may not supply another shown() after unmute.
+    audio.set_muted(false);
+    let resume = Instant::now();
+    for i in 0..30 {
+        assert!(audio.submit(silent(resume, 31, i + 41)));
+        thread::sleep(Duration::from_millis(10));
+    }
+    let resumed = audio.stats();
+    assert!(resumed.active && resumed.played_samples > second.played_samples);
+    assert_eq!(resumed.device_starts, second.device_starts + 1);
+    assert_eq!(resumed.silent_samples, resumed.rendered_samples);
+    assert_eq!(resumed.errors, 0);
     audio.reset();
     assert!(!audio.stats().active);
     assert_eq!(audio.stats().queued_samples, 0);
@@ -271,7 +291,7 @@ fn muted_wasapi_output_reset_and_clock() {
     let reveal = Instant::now();
     audio.shown(32, stamp(reveal, 0), reveal, true);
     thread::sleep(Duration::from_millis(75));
-    assert_eq!(audio.stats().device_starts, second.device_starts);
+    assert_eq!(audio.stats().device_starts, resumed.device_starts);
     let stop = Instant::now();
     audio.shutdown();
     audio.shutdown();
@@ -369,7 +389,7 @@ fn muted_wasapi_device_invalidation_and_reopen() {
 #[test]
 #[ignore = "requires HU_QA_AUDIO_DEFER and a 10 ms Windows endpoint, always muted"]
 fn muted_wasapi_late_packet_then_expiry() {
-    let audio = WindowsAudio::new(true, 0.0).unwrap();
+    let audio = WindowsAudio::open(false, 0.0, true).unwrap();
     let time = Instant::now();
     let until = |predicate: fn(AudioDiagnostics) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -449,7 +469,7 @@ fn muted_rate_ledger() {
         assert_eq!(std::env::var(name).as_deref(), Ok("1"));
     }
     assert!(std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some());
-    let audio = WindowsAudio::new(true, 0.0).unwrap();
+    let audio = WindowsAudio::open(false, 0.0, true).unwrap();
     let start = Instant::now();
     let mut next = 0;
     // Ordinary silent AAC-ELD from the existing local fixture. At 59 s
