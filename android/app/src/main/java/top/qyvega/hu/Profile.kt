@@ -41,6 +41,7 @@ data class Profile(
     val remember: Boolean = false,
     val sshFallback: Boolean = false,
     val allowStandardFallback: Boolean = true,
+    val muteOnConnect: Boolean = false,
 ) {
     val reduced get() = standardQuality == StandardQuality.REDUCED
     val title get() = label.ifBlank { service.ifBlank { host } }
@@ -79,6 +80,7 @@ data class Profile(
         .put("sshHost", sshHost).put("sshPort", sshPort).put("sshUser", sshUser)
         .put("sshFallback", canFallbackToSsh)
         .put("allowStandardFallback", allowStandardFallback)
+        .put("muteOnConnect", muteOnConnect)
         .put("reduced", reduced).put("remember", remember)
         .putOpt("standardQuality", standardQuality.takeUnless { reduced || it == StandardQuality.AUTO }?.code)
 
@@ -94,6 +96,7 @@ data class Profile(
             standardQuality = StandardQuality.saved(v.optBoolean("reduced"), v.optString("standardQuality")),
             remember = v.optBoolean("remember"),
             allowStandardFallback = v.optBoolean("allowStandardFallback", true),
+            muteOnConnect = v.optBoolean("muteOnConnect"),
             sshFallback = v.optBoolean("sshFallback") && !v.optBoolean("ssh") &&
                 v.optString("auth", "account") == "account"
         )

@@ -7,7 +7,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Before
@@ -26,7 +25,13 @@ class NativeStartupAndroidTest {
     private fun exercise(port: Int, codec: String, minimum: Long, error: String?,
                          retry: Boolean = true, expectedStage: String = "virtual_display") {
         val profile = Profile(host = "127.0.0.1", port = port, mode = "highperf", codec = codec,
-            resolution = "1920x1080@1", user = "fixture")
+            resolution = "1920x1080@1", user = "fixture", muteOnConnect = true)
+        val json = profile.toJson()
+        assertEquals(profile, Profile.fromJson(json))
+        json.remove("muteOnConnect")
+        val old = Profile.fromJson(json)
+        assertFalse(old.muteOnConnect)
+        assertEquals(old.binding(), profile.binding())
         val prefs = Preferences(context)
         val sync = prefs.flag("sync", true)
         val reconnect = prefs.flag("reconnect", true)
@@ -40,7 +45,7 @@ class NativeStartupAndroidTest {
                     a.support.saveStats(JSONObject().put("codec", "h264").put("width", 1234))
                     a.open(profile, Login("fixture-pass"))
                     assertTrue(JSONObject(a.support.report()).getJSONObject("video").length() == 0)
-                    assertNotNull(a.session)
+                    assertTrue(checkNotNull(a.session).playbackMuted)
                 }
                 var complete = false
                 while (!complete) {

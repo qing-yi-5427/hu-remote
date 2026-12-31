@@ -4,6 +4,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SessionAudioTest {
+    @Test fun aRedialUsesTheToolbarChoiceEvenAfterExplicitUnmute() {
+        val output = mutableListOf<Boolean>()
+        val first = SessionAudio(muteOnConnect = true) { output.add(it) }
+        assertTrue(first.playbackMuted)
+        assertTrue(output.isEmpty())
+        first.sync()
+        first.muted = false
+        val next = SessionAudio(muteOnConnect = true, resumeMuted = first.muted) { output.add(it) }
+        assertFalse(next.playbackMuted)
+        next.sync()
+        assertEquals(listOf(true, false, false), output)
+    }
+
     @Test fun firstConnectionAndReconnectWhileStoppedStaySilentUntilResume() {
         val output = mutableListOf<Boolean>()
         val audio = SessionAudio { output.add(it) }

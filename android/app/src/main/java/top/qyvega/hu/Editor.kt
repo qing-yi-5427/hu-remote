@@ -295,6 +295,11 @@ internal class Editor(a: MainActivity, private val original: Profile, initial: L
                         settings.add(fallback,gap=5)
                         explainCodec()
                     }
+                    if (supportsInitialMute) {
+                        settings.add(switch("连接时静音",model.muteOnConnect) {
+                            model=model.copy(muteOnConnect=it)
+                        })
+                    }
                 }
             }
             second.add(segments(listOf(t("高性能"),t("标准虚拟屏"),t("原屏")),modes.indexOf(model.mode)) {

@@ -16,6 +16,7 @@ import java.io.ByteArrayInputStream
 import java.io.Closeable
 
 internal const val supportsStandardFallback = false
+internal const val supportsInitialMute = false
 internal const val supportsStandardQuality = false
 internal const val supportsMediaRecovery = false
 internal fun requestedPixels(@Suppress("UNUSED_PARAMETER") fixed: String): String? = null

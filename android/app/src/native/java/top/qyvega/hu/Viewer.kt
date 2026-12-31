@@ -18,6 +18,7 @@ import java.io.Closeable
 import java.util.concurrent.Semaphore
 
 internal const val supportsStandardFallback = true
+internal const val supportsInitialMute = true
 internal const val supportsStandardQuality = true
 internal const val supportsMediaRecovery = true
 /** Use the connection's own bounds and Retina rounding for fixed sizes. */

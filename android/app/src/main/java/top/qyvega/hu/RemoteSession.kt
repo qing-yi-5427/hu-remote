@@ -78,9 +78,10 @@ internal class RemoteSession(
     private val captures=retry?.captures ?: CaptureChoices()
     private var captureTipShown=false
     private var authenticated=false
-    private val audio=SessionAudio { command("audio",JSONObject().put("muted",it)) }.apply {
-        if (retry?.muted == true) muted=true
-    }
+    private val audio = SessionAudio(
+        muteOnConnect = profile.muteOnConnect && profile.session == "highperf",
+        resumeMuted = retry?.muted,
+    ) { command("audio", JSONObject().put("muted", it)) }
     internal val playbackMuted get() = audio.playbackMuted
     // Unlike focus, this survives split screen and picture-in-picture.
     internal var outputVisible = true
