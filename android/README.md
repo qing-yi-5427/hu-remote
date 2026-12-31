@@ -116,7 +116,7 @@ python -m pip install cryptography paramiko Pillow pywin32 pefile
 | `-AndroidVariant Debug` | `top.qyvega.hu.nativeqa.debug` | 同时编译 AndroidTest。测试样本只进入测试包。 |
 | `-AndroidVariant Release` | `top.qyvega.hu` | 使用独立正式密钥，输出 `android/hu-android-版本号.apk` 和 SHA-256 文件。 |
 
-两端以根目录 `Cargo.toml` 的 `workspace.package.version` 为准。Android 的 `versionCode` 等于主版本号 × 1,000,000 ＋ 次版本号 × 1,000 ＋ 修订号，v0.4.7 对应 4007。次版本和修订号各占三位。应用只接受同一渠道中版本更高、摘要及签名均匹配的更新。
+两端以根目录 `Cargo.toml` 的 `workspace.package.version` 为准。Android 的 `versionCode` 等于主版本号 × 1,000,000 ＋ 次版本号 × 1,000 ＋ 修订号，v0.4.8 对应 4008。次版本和修订号各占三位。应用只接受同一渠道中版本更高、摘要及签名均匹配的更新。
 
 在已配置的 Windows 发布账户上执行 `./build.ps1 Both -Test -AndroidVariant Release -OutputDirectory dist/signed`。脚本在仓库外读取本地密钥库，用当前 Windows 账户解开口令，并核对签名证书指纹。也可由发布环境提供 `HU_SIGN_FILE`（密钥库绝对路径）、`HU_SIGN_ALIAS`、`HU_SIGN_PASSWORD` 和可选的 `HU_KEY_PASSWORD`。未配置密钥时构建会停止。请勿将签名材料提交到仓库或附在安装包中。
 
