@@ -19,6 +19,7 @@ use super::{AUDIO_SAMPLES, device::Wake};
 
 const PERIOD: u32 = AUDIO_SAMPLES as u32;
 const MIN_SPARE: u32 = 48;
+const RECOVERED_WAIT: Duration = Duration::from_micros(7_500);
 const DEFAULT_WAIT: Duration = Duration::from_micros(16_500);
 const STABLE_WAIT: Duration = Duration::from_micros(17_500);
 
@@ -103,25 +104,47 @@ struct State {
 }
 
 impl State {
-    /// Project four observed mixer pulls onto the latest event. Use the
-    /// earliest phase, never reset the timer when a late callback catches up.
-    /// Five events must fit within a two-millisecond window in total.
-    fn phase(&mut self, now: Instant, available: u32) -> Option<(Instant, Duration)> {
+    /// Project the last five pulls onto the current event. The earliest
+    /// projection anchors the deadline even if a callback arrived late.
+    fn phase(&mut self, read: &Read, stats: &WaitStats) -> Option<(Instant, Duration)> {
+        let available = read.available;
         if available != PERIOD && !(self.pending.is_some() && available == PERIOD * 2) {
             self.events = [None; 5];
             return None;
         }
         self.events.rotate_right(1);
-        self.events[0] = Some(now);
-        let mut earliest = now;
-        let mut latest = now;
+        self.events[0] = Some(read.now);
+        let mut earliest = read.now;
+        let mut latest = read.now;
+        // Include the current pull unconditionally. Only a past callback
+        // can be the single late one, never the callback about to wait.
+        let mut without_late = read.now;
         for (n, &event) in self.events.iter().enumerate().skip(1) {
             let projected = event? + Duration::from_millis(10 * n as u64);
             earliest = earliest.min(projected);
+            without_late = without_late.max(latest.min(projected));
             latest = latest.max(projected);
         }
         let spread = latest - earliest;
-        (spread <= Duration::from_millis(2)).then_some((earliest, spread))
+        let spare =
+            read.padding >= PERIOD + 2 * MIN_SPARE && stats.empty == 0 && stats.over_budget == 0;
+        let tight = Duration::from_micros(500);
+        let budget = if spread <= tight && spare {
+            STABLE_WAIT
+        } else if spread <= Duration::from_millis(2) {
+            DEFAULT_WAIT
+        } else if self.pending.is_none()
+            && spare
+            && spread < Duration::from_millis(5)
+            && without_late - earliest <= tight
+        {
+            // The mixer caught up. Wait only inside this period, leaving
+            // 2.5 ms before the next pull instead of skipping a second one.
+            RECOVERED_WAIT
+        } else {
+            return None;
+        };
+        Some((earliest, budget))
     }
 
     fn hold(
@@ -130,6 +153,9 @@ impl State {
         stats: &mut WaitStats,
         arm: impl FnOnce(Instant) -> bool,
     ) -> bool {
+        let phase = matches!(read.wake, Wake::Render)
+            .then(|| self.phase(&read, stats))
+            .flatten();
         let Read {
             wake,
             now,
@@ -137,8 +163,6 @@ impl State {
             available,
             short,
         } = read;
-        let event = matches!(wake, Wake::Render);
-        let phase = event.then(|| self.phase(now, available)).flatten();
         if let Some((start, budget)) = self.pending {
             let waited = now.saturating_duration_since(start);
             // The first skipped write leaves at least one full mixer pull.
@@ -147,7 +171,8 @@ impl State {
             if short
                 && padding >= MIN_SPARE
                 && waited < budget
-                && (matches!(wake, Wake::Control) || (phase.is_some() && available == PERIOD * 2))
+                && (matches!(wake, Wake::Control)
+                    || (budget != RECOVERED_WAIT && phase.is_some() && available == PERIOD * 2))
             {
                 return true;
             }
@@ -164,20 +189,8 @@ impl State {
         }
         if short
             && padding >= PERIOD + MIN_SPARE
-            && let Some((origin, spread)) = phase
+            && let Some((origin, budget)) = phase
         {
-            // Use one more millisecond only on a steady endpoint with
-            // two ms of padding beyond a full pull. Keep 2.5 ms before
-            // the third event and never renew the deadline on a wake.
-            let budget = if spread <= Duration::from_micros(500)
-                && padding >= PERIOD + 2 * MIN_SPARE
-                && stats.empty == 0
-                && stats.over_budget == 0
-            {
-                STABLE_WAIT
-            } else {
-                DEFAULT_WAIT
-            };
             if !arm(origin + budget) {
                 return false;
             }
@@ -232,6 +245,44 @@ mod tests {
             &mut stats,
             |_| panic!()
         ));
+    }
+
+    #[test]
+    fn one_past_delayed_pull_only_allows_a_short_wait_on_a_recovered_device() {
+        let t = Instant::now();
+        // Projected offsets and packet arrival times from two LAN sessions.
+        for (offsets, arrival) in [([3, 5, 14, 2861], 6423), ([3396, 17, 13, 13], 3331)] {
+            let mut state = regular_state(t);
+            for (event, delay) in state.events.iter_mut().zip(offsets) {
+                *event = Some(event.unwrap() + Duration::from_micros(delay));
+            }
+            let mut stats = WaitStats::default();
+            let start = read(t, 1, Wake::Render);
+            assert!(state.hold(start, &mut stats, |end| end
+                == t + Duration::from_micros(7500)));
+            let mut packet = read(t + Duration::from_micros(arrival), 1, Wake::Control);
+            packet.short = false;
+            assert!(!state.hold(packet, &mut stats, |_| panic!()));
+            assert_eq!((stats.attempts, stats.rescued), (1, 1));
+        }
+
+        let delayed = || {
+            let mut state = regular_state(t);
+            state.events[0] = Some(t - Duration::from_millis(7));
+            state
+        };
+        let mut stats = WaitStats::default();
+        let mut two = delayed();
+        two.events[1] = Some(t - Duration::from_millis(17));
+        assert!(!two.hold(read(t, 1, Wake::Render), &mut stats, |_| panic!()));
+        let mut tight = read(t, 1, Wake::Render);
+        tight.padding = PERIOD + MIN_SPARE;
+        assert!(!delayed().hold(tight, &mut stats, |_| panic!()));
+        let mut state = delayed();
+        assert!(state.hold(read(t, 1, Wake::Render), &mut stats, |_| true));
+        let next = read(t + Duration::from_millis(10), 2, Wake::Render);
+        assert!(!state.hold(next, &mut stats, |_| panic!()));
+        assert_eq!(stats.expired, 1);
     }
 
     #[test]
