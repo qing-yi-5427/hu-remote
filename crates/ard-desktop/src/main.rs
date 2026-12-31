@@ -269,6 +269,7 @@ impl App {
         {
             theme::set_appearance(&cc.egui_ctx, value);
         }
+        app.placement.windowed_fullscreen = window::windowed_fullscreen(app.path.as_deref());
         if !locked {
             app.load_profiles(&cc.egui_ctx);
         }
@@ -293,6 +294,20 @@ impl App {
         self.path
             .as_ref()
             .map(|path| path.with_file_name(appearance::FILE))
+    }
+
+    fn choose_windowed_fullscreen(&mut self, enabled: bool) {
+        let saved = self
+            .path
+            .as_ref()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+            .and_then(|path| {
+                profiles::store(&path.with_file_name(window::FULLSCREEN_PREF), &enabled)
+            });
+        match saved {
+            Ok(()) => self.placement.windowed_fullscreen = enabled,
+            Err(error) => self.fail(tf("无法保存外观设置。{}", &[&error])),
+        }
     }
 
     fn choose_appearance(&mut self, ctx: &egui::Context, value: Appearance) {
@@ -877,8 +892,8 @@ impl App {
         self.placement
             .leave_original(self.hwnd, self.mode.mini || self.mode.fullscreen);
         let leaving_fullscreen = self.mode.fullscreen;
-        if leaving_fullscreen {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        if leaving_fullscreen && fullscreen {
+            self.placement.leave_fullscreen(ctx);
         }
         if self.mini_restore.is_some() {
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(HOME_MIN));
@@ -955,14 +970,17 @@ impl App {
             self.fullscreen_restore = Some(restore);
             self.placement.changed(ctx);
         } else {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             if self.mini_restore.is_some() {
                 self.mode.mini = true;
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
             }
             if let Some(restore) = self.fullscreen_restore.take() {
                 let min = if self.mode.mini { MINI_MIN } else { HOME_MIN };
                 self.placement.exit_fullscreen(ctx, self.hwnd, restore, min);
+            } else {
+                self.placement.leave_fullscreen(ctx);
+            }
+            if self.mini_restore.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
             }
         }
         if self.launcher_restore.is_some() {
@@ -3044,6 +3062,40 @@ mod launcher_tests {
             }],
         );
         assert!(app.plan.is_none() && app.retry_at.is_none());
+    }
+
+    #[test]
+    fn windowed_fullscreen_is_opt_in_and_changes_only_on_the_next_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profiles.json");
+        let (mut app, ctx) = launcher_at(path.clone(), Startup::default());
+        assert!(!app.placement.windowed_fullscreen);
+        let commands = |app: &mut App, enabled| {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                app.set_fullscreen(ctx, enabled)
+            });
+            out.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .clone()
+        };
+        assert!(commands(&mut app, true).contains(&ViewportCommand::Fullscreen(true)));
+        app.choose_windowed_fullscreen(true);
+        assert!(commands(&mut app, false).contains(&ViewportCommand::Fullscreen(false)));
+        let (mut app, _) = launcher_at(path.clone(), Startup::default());
+        assert!(app.placement.windowed_fullscreen);
+        // No HWND in a headless test. Fall back to ordinary maximization.
+        assert_eq!(commands(&mut app, true), [ViewportCommand::Maximized(true)]);
+        app.choose_windowed_fullscreen(false);
+        assert_eq!(
+            commands(&mut app, false),
+            [ViewportCommand::Maximized(false)]
+        );
+        assert!(
+            !launcher_at(path, Startup::default())
+                .0
+                .placement
+                .windowed_fullscreen
+        );
     }
 
     #[test]

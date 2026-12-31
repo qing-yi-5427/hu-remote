@@ -25,6 +25,14 @@ use windows_sys::Win32::UI::{
 };
 
 const SETTLE: Duration = Duration::from_millis(225);
+pub const FULLSCREEN_PREF: &str = "windowed-fullscreen.json";
+
+pub fn windowed_fullscreen(profiles: Option<&std::path::Path>) -> bool {
+    profiles
+        .and_then(|p| std::fs::read(p.with_file_name(FULLSCREEN_PREF)).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(false)
+}
 
 // A screen-sized, unframed WGL surface can get special presentation treatment
 // even without a request for exclusive fullscreen. Keep the windowed border
@@ -85,6 +93,31 @@ fn rect_xywh(rect: RECT) -> [i32; 4] {
         rect.right - rect.left,
         rect.bottom - rect.top,
     ]
+}
+
+fn monitor_bounds(hwnd: isize) -> Option<Geometry> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: query our own window before restoring a maximized window,
+    // whose normal placement can still point to a different monitor.
+    unsafe {
+        if hwnd == 0
+            || GetMonitorInfoW(
+                MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONEAREST),
+                &mut info,
+            ) == 0
+        {
+            return None;
+        }
+    }
+    let [x, y, w, h] = rect_xywh(info.rcMonitor);
+    (w > 0 && h > 0).then_some(Geometry {
+        position: Some([x, y]),
+        client: [w as u32, h as u32],
+        maximized: false,
+    })
 }
 
 unsafe extern "system" fn fullscreen_proc(
@@ -380,6 +413,10 @@ fn apply_windowed_bounds(hwnd: isize, geometry: Geometry) -> bool {
 
 #[derive(Default)]
 pub struct Placement {
+    pub windowed_fullscreen: bool,
+    // Changing the preference in a fullscreen launcher affects the next
+    // entry only. Always undo the transition we actually made.
+    windowed_entry: bool,
     after_fullscreen: Option<(Snapshot, Vec2)>,
     transition_frame: Option<u64>,
     minimum_scale: Option<f32>,
@@ -440,6 +477,21 @@ impl Placement {
     }
 
     pub fn enter_fullscreen(&mut self, ctx: &egui::Context, hwnd: isize, snapshot: &Snapshot) {
+        self.windowed_entry = self.windowed_fullscreen;
+        if self.windowed_entry {
+            if snapshot.maximized {
+                self.skip_maximize_animation(ctx, hwnd);
+            }
+            // Keep the frameless HWND's normal styles and z-order. In
+            // particular, never ask winit to mark it fullscreen. If there
+            // is no restorable placement, maximize as an ordinary window.
+            if snapshot.saved.is_none()
+                || !monitor_bounds(hwnd).is_some_and(|bounds| apply_windowed_bounds(hwnd, bounds))
+            {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+            return;
+        }
         // Winit clamps an undecorated maximized HWND to rcWork during
         // WM_NCCALCSIZE. Leave maximized before entering borderless.
         if snapshot.maximized {
@@ -447,6 +499,12 @@ impl Placement {
             snapshot.unmaximize(ctx, hwnd);
         }
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+    }
+
+    pub fn leave_fullscreen(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.windowed_entry) {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
     }
 
     pub fn snapshot(&mut self, ctx: &egui::Context, hwnd: isize, mini: bool) -> Snapshot {
@@ -565,6 +623,7 @@ impl Placement {
         if let Some(scale) = dpi
             && *self.minimum_scale.get_or_insert(scale) != scale
             && windowed
+            && !self.windowed_entry
         {
             self.minimum_scale = Some(scale);
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min));
@@ -623,6 +682,14 @@ impl Placement {
         snapshot: Snapshot,
         min: Vec2,
     ) {
+        let windowed = self.windowed_entry;
+        self.leave_fullscreen(ctx);
+        if windowed {
+            // No queued winit transition to wait for. Restore the normal
+            // rectangle *before* maximizing, so Restore Down still works.
+            self.restore(ctx, hwnd, &snapshot, min);
+            return;
+        }
         if snapshot.maximized {
             self.skip_maximize_animation(ctx, hwnd);
         }
@@ -1126,7 +1193,6 @@ mod tests {
         let ctx = egui::Context::default();
         let mut placement = Placement::default();
         let output = ctx.run(egui::RawInput::default(), |ctx| {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             placement.exit_fullscreen(
                 ctx,
                 0,

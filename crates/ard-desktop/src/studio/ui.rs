@@ -31,17 +31,22 @@ impl Studio {
                 self.mode.mini = false;
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
             }
+            self.placement.windowed_fullscreen =
+                window::windowed_fullscreen(profiles::path().ok().as_deref());
             self.placement.enter_fullscreen(ctx, self.hwnd, &saved);
             self.full = Some(saved);
         } else {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             if self.mini.is_some() {
                 self.mode.mini = true;
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
             }
             if let Some(saved) = self.full.take() {
                 self.placement
                     .exit_fullscreen(ctx, self.hwnd, saved, self.minimum(ctx));
+            } else {
+                self.placement.leave_fullscreen(ctx);
+            }
+            if self.mini.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
             }
         }
         self.placement.changed(ctx);

@@ -342,15 +342,25 @@ impl App {
                         qa.home_language_control(&_language_control, ui.clip_rect());
                     }
                     self.choose_language(ctx, language);
+                    let mut windowed = self.placement.windowed_fullscreen;
                     let appearance = theme::command_menu(
                         ui,
                         Glyph::Appearance,
                         t("外观"),
-                        theme::appearance_choices,
+                        |ui| {
+                            let choice = theme::appearance_choices(ui);
+                            ui.separator();
+                            theme::menu_check(ui, &mut windowed, t("窗口化全屏"))
+                                .on_hover_text(t("退出全屏后 Windows 分辨率发生变化时可开启。下次全屏时，用普通窗口铺满当前显示器。"));
+                            choice
+                        },
                     );
                     appearance.response.on_hover_text(t("统一设置首页、原屏和虚拟屏的外观。"));
                     if let Some(choice) = appearance.inner.flatten() {
                         self.choose_appearance(ctx, choice);
+                    }
+                    if windowed != self.placement.windowed_fullscreen {
+                        self.choose_windowed_fullscreen(windowed);
                     }
                     let caption = if self.lock_enabled {
                         t("已启用启动保护")

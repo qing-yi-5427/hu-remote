@@ -444,7 +444,7 @@ def _window_recorded(sample):
             and all(type(window.get(k)) is bool for k in ("maximized", "minimized")))
 
 
-def verdict(samples, *, cycles=1, max_gap_ms=None, native_border=False):
+def verdict(samples, *, cycles=1, max_gap_ms=None, native_border=False, windowed=False):
     """Require a distinct fullscreen entry and full restoration for each requested cycle."""
     failures = display_verdict(samples, max_gap_ms=max_gap_ms)
     if not samples or not all(_window_recorded(s) for s in samples):
@@ -497,6 +497,8 @@ def verdict(samples, *, cycles=1, max_gap_ms=None, native_border=False):
             failures.append("inconclusive: window did not settle at its original bounds for two samples")
         elif native_border and not guarded:
             failures.append("inconclusive: missing native fullscreen WS_BORDER or aligned client origin")
+        elif windowed and not guarded:
+            failures.append("inconclusive: missing normal window style or aligned client origin")
         else:
             completed += 1
 
@@ -513,7 +515,11 @@ def verdict(samples, *, cycles=1, max_gap_ms=None, native_border=False):
             # one matching sample in *each* run, without counting transitions
             # to a different style as separate fullscreen entries.
             style = sample.get("windowStyle")
-            if (type(style) is int and (style & 0xc0cf0000) == 0x00800000  # BORDER, no popup/child/frame
+            # Windowed mode keeps WS_OVERLAPPEDWINDOW. The default winit
+            # path retains only WS_BORDER. Neither should be a popup/child.
+            expected = 0x00cf0000 if windowed else 0x00800000
+            if (type(style) is int and (style & 0xc0cf0000) == expected
+                    and not (windowed and current["maximized"])
                     and sample.get("clientOrigin") == full[:2]):
                 guarded = True
             start = index + 1
@@ -549,8 +555,11 @@ def main():
     logs.add_argument("--replay", help="check an existing Windows JSONL file offline, with the original --interval-ms")
     parser.add_argument("--interval-ms", type=int, default=50, help="target sampling period")
     parser.add_argument("--cycles", type=int, default=1, help="minimum complete F11 cycles on Windows")
-    parser.add_argument("--native-border", action="store_true",
-                        help="also verify the Windows original-screen fullscreen style and client origin")
+    style = parser.add_mutually_exclusive_group()
+    style.add_argument("--native-border", action="store_true",
+                       help="also verify the default fullscreen style and client origin")
+    style.add_argument("--windowed", action="store_true",
+                       help="verify Windowed full screen keeps the normal window style and aligned origin")
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--hwnd", type=lambda value: int(value, 0), help="pin a Windows HWND, decimal or hex")
     target.add_argument("--displays-only", action="store_true", help="skip the Windows window check")
@@ -566,8 +575,8 @@ def main():
         parser.error("--hwnd and --displays-only are for Windows")
     if args.cycles != 1 and (not windows or args.displays_only):
         parser.error("--cycles requires a Windows window")
-    if args.native_border and (not windows or args.displays_only):
-        parser.error("--native-border requires a Windows window")
+    if (args.native_border or args.windowed) and (not windows or args.displays_only):
+        parser.error("fullscreen style checks require a Windows window")
     samples = []
     if args.replay is not None:
         if args.hwnd is not None:
@@ -593,7 +602,8 @@ def main():
     gap = max(50, args.interval_ms * 3)
     if windows:
         failures = (display_verdict(samples, max_gap_ms=gap) if args.displays_only else
-                    verdict(samples, cycles=args.cycles, max_gap_ms=gap, native_border=args.native_border))
+                    verdict(samples, cycles=args.cycles, max_gap_ms=gap,
+                            native_border=args.native_border, windowed=args.windowed))
         if failures:
             sys.exit("\n".join(failures))
         scope = "outputs only" if args.displays_only else "outputs and window restore"

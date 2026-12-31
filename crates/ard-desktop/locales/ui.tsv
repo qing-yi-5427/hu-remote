@@ -157,6 +157,8 @@ Mac 发出提示音	Mac played an alert sound
 Mac 快捷键与文字输入	Mac shortcuts and text entry
 反转鼠标滚动方向	Reverse scrolling
 外观	Appearance
+窗口化全屏	Windowed full screen
+退出全屏后 Windows 分辨率发生变化时可开启。下次全屏时，用普通窗口铺满当前显示器。	Try this if your Windows resolution changes after leaving full screen. Next time, a normal window will fill the current display.
 统一设置首页、原屏和虚拟屏的外观。	Apply this appearance to the home screen, original display and virtual displays.
 无法保存外观设置。{}	Could not save the appearance setting. {}
 跟随系统	Use system setting

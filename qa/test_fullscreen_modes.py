@@ -52,6 +52,18 @@ def secondary_trace():
 
 
 class FullscreenModes(unittest.TestCase):
+    def test_windowed_fullscreen_is_a_normal_window_on_every_cycle(self):
+        rows = secondary_trace()
+        for i in (1, 4):
+            rows[i].update(windowStyle=0x16cf0000, clientOrigin=[-1920, 0])
+        self.assertFalse(verdict(rows, cycles=2, windowed=True))
+        self.assertTrue(verdict(rows, cycles=2, native_border=True))
+        rows[4]["windowStyle"] = 0x16800000
+        self.assertTrue(verdict(rows, cycles=2, windowed=True))
+        rows[4]["windowStyle"] = 0x17cf0000
+        rows[4]["window"]["maximized"] = True
+        self.assertTrue(verdict(rows, cycles=2, windowed=True))
+
     def test_native_guard_uses_each_fullscreen_run_without_reclassifying_old_logs(self):
         rows = secondary_trace()
         self.assertFalse(verdict(rows, cycles=2))
