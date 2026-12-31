@@ -625,7 +625,7 @@ def main():
         samples = {s["name"]: s for s in chrome.get("samples", [])}
         if (
             not chrome.get("done")
-            or len(samples) != 11
+            or len(samples) != 12
             or not all(s["ok"] for s in samples.values())
         ):
             errors.append("incomplete window sequence")
@@ -643,6 +643,11 @@ def main():
                 errors.append("menus inaccessible")
             if not samples["mini"]["mini"] or samples["restored"]["mini"]:
                 errors.append("mini state")
+            revealed = samples["fullscreen-menu"]
+            if not revealed["full"] or revealed["pin"] or not revealed["popup"]:
+                errors.append("fullscreen toolbar lost the click")
+            if any(s["left"] or s["gestures"] or s["vertical"] for s in state["sessions"]):
+                errors.append("local toolbar input reached the Mac fixture")
             if not samples["pinned"]["full"] or not samples["pinned"]["pin"]:
                 errors.append("fullscreen toolbar pin")
             if samples["returned"]["full"] or samples["returned"]["pin"]:

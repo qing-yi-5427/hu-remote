@@ -12,6 +12,7 @@ enum Step {
     Capture(&'static str),
     Click(&'static str),
     Hover(&'static str),
+    TopEdge,
     Screens(usize, Option<u32>),
     Scroll,
     Key(Key),
@@ -69,6 +70,10 @@ const STEPS: &[Step] = &[
     Step::Click("mini"),
     Step::Capture("restored"),
     Step::Key(Key::F11),
+    Step::TopEdge,
+    Step::Click("tools"),
+    Step::Capture("fullscreen-menu"),
+    Step::Key(Key::Escape),
     Step::Key(Key::F10),
     Step::Capture("pinned"),
     Step::Key(Key::F10),
@@ -173,6 +178,14 @@ impl Chrome {
     }
 
     pub(super) fn input(&mut self, raw: &mut RawInput) {
+        // This private desktop never receives OS focus. Exercise the same
+        // local and remote input routes as a focused viewer for this gesture.
+        if self.steps[..self.step]
+            .iter()
+            .any(|s| matches!(s, Step::TopEdge))
+        {
+            raw.focused = true;
+        }
         if matches!(
             self.steps.first(),
             Some(Step::Screens(..) | Step::Click("tools"))
@@ -217,6 +230,15 @@ impl Chrome {
                 if viewer.monitors.len() != count || viewer.selected != selected {
                     return;
                 }
+            }
+            Step::TopEdge => {
+                self.targets.clear();
+                self.pending.push(Event::PointerMoved(Pos2::new(3., 1.)));
+                self.pending.push(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0., 1.),
+                    modifiers: Modifiers::NONE,
+                });
             }
             Step::Hover(name) => {
                 let Some((rect, true)) = self.targets.get(name) else {

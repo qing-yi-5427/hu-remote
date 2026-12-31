@@ -286,19 +286,14 @@ pub fn position(screen: &crate::input::Screen, scale: f32) -> Option<Position> {
 
 /// DirectComposition draws above the OpenGL surface. Exclude the exact popup
 /// areas on the same frame, including tooltips and the native text dialog.
-pub fn composite(
-    ctx: &egui::Context,
-    player: &Player,
-    mut view: Option<Position>,
-    extra: &[egui::Rect],
-) {
+pub fn composite(ctx: &egui::Context, player: &Player, mut view: Option<Position>) {
     if ctx.input(|i| i.viewport().minimized == Some(true)) {
         player.playback.position(None);
         return;
     }
     if let Some(pos) = &mut view {
         let scale = ctx.pixels_per_point();
-        let mut regions = ctx.memory(|m| {
+        let regions = ctx.memory(|m| {
             m.areas()
                 .visible_layer_ids()
                 .into_iter()
@@ -311,7 +306,6 @@ pub fn composite(
                 .filter_map(|id| m.area_rect(id.id))
                 .collect::<Vec<_>>()
         });
-        regions.extend_from_slice(extra);
         let mut list = regions
             .into_iter()
             .filter_map(|r| pixels(r.expand(1.), scale))

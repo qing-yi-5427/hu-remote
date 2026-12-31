@@ -173,7 +173,7 @@ pub struct Viewer {
     pub(crate) input: RemoteInput,
     scale: Scale,
     clipboard: Clipboard,
-    full_toolbar: FullscreenToolbar,
+    pub(crate) full_toolbar: FullscreenToolbar,
     pan: Pan,
     text_entry: bool,
     text: String,
@@ -199,27 +199,39 @@ struct DesktopTexture {
 }
 
 #[derive(Default)]
-struct FullscreenToolbar {
+pub(crate) struct FullscreenToolbar {
     pinned: bool,
     hovered: bool,
-    bounds: Option<Rect>,
+    pub(crate) bounds: Option<Rect>,
 }
 
 impl FullscreenToolbar {
-    fn visible(&mut self, ctx: &egui::Context, forced: bool) -> bool {
+    pub(crate) fn visible(&mut self, ctx: &egui::Context, forced: bool) -> bool {
         let viewport = ctx.content_rect();
-        let (pointer, buttons_in_progress) = ctx.input(|input| {
-            (
-                input.pointer.hover_pos().filter(|_| input.focused),
-                input.pointer.any_down() || input.pointer.any_released(),
-            )
-        });
         let popup = egui::Popup::is_any_open(ctx);
-        self.hovered = pointer.is_some_and(|pos| {
-            self.hovered && (popup || self.bounds.is_some_and(|bounds| bounds.contains(pos)))
-                || !buttons_in_progress && viewport.contains(pos) && pos.y < viewport.top() + 4.0
+        self.hovered = ctx.input(|input| {
+            if !input.focused {
+                return false;
+            }
+            let pointer = &input.pointer;
+            let edge = |pos: Pos2| viewport.contains(pos) && pos.y < viewport.top() + 4.0;
+            let local = |pos| edge(pos) || self.bounds.is_some_and(|r| r.contains(pos));
+            // Keep the panel for a local press even if the pointer leaves it
+            // or Windows delivers movement, press and release in one batch.
+            pointer.press_origin().is_some_and(local) && self.hovered
+                || input.raw.events.iter().any(|event| {
+                    matches!(event, egui::Event::PointerButton { pos, pressed: true, .. } if local(*pos))
+                })
+                || pointer.hover_pos().is_some_and(|pos| {
+                    self.hovered && (popup || local(pos))
+                        || !pointer.any_down() && !pointer.any_released() && edge(pos)
+                })
         });
-        self.pinned || self.hovered || forced || popup
+        let visible = self.pinned || self.hovered || forced || popup;
+        if !visible {
+            self.bounds = None;
+        }
+        visible
     }
 }
 
@@ -578,7 +590,8 @@ impl Viewer {
         }
         let frame = self.next_frame();
         let pointer = ctx.input(|input| input.pointer.hover_pos());
-        if mode.fullscreen
+        if !self.studio
+            && mode.fullscreen
             && ctx.input(|input| input.key_pressed(egui::Key::F10) && input.modifiers.is_none())
             && !modal_open
             && !self.text_entry
@@ -593,14 +606,15 @@ impl Viewer {
         {
             action = Some(Action::Fullscreen);
         }
-        let mut fullscreen_extent = None;
+        // Both title bars reserve panel space for hit testing only. Keep the
+        // desktop fitted to the whole viewport and clip the covered pixels.
+        let fullscreen_extent = mode.fullscreen.then(|| ctx.content_rect());
         if !self.studio
             && (!mode.fullscreen
                 || self
                     .full_toolbar
                     .visible(ctx, self.text_entry || modal_open))
         {
-            fullscreen_extent = mode.fullscreen.then(|| ctx.content_rect());
             self.full_toolbar.bounds = Some(self.toolbar(ctx, mode, &mut action));
         }
         let blocked =
@@ -1854,6 +1868,42 @@ mod tests {
         assert!(hover_frame(&ctx, &mut toolbar, vec![]).0.is_some());
         toolbar.pinned = false;
         assert!(hover_frame(&ctx, &mut toolbar, vec![]).0.is_none());
+    }
+
+    #[test]
+    fn fullscreen_bar_keeps_a_batched_press_but_leaves_the_mac_menu_accessible() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut toolbar = FullscreenToolbar::default();
+        let menu = pos2(400., 18.);
+        let edge = pos2(400., 1.);
+        let outside = pos2(400., 120.);
+        let moved = egui::Event::PointerMoved;
+        assert!(
+            hover_frame(&ctx, &mut toolbar, vec![moved(menu)])
+                .0
+                .is_none()
+        );
+        assert!(
+            hover_frame(
+                &ctx,
+                &mut toolbar,
+                vec![moved(edge), pointer_button(edge, true)]
+            )
+            .0
+            .is_some()
+        );
+        assert!(
+            hover_frame(&ctx, &mut toolbar, vec![moved(outside)])
+                .0
+                .is_some()
+        );
+        hover_frame(&ctx, &mut toolbar, vec![pointer_button(outside, false)]);
+        assert!(
+            hover_frame(&ctx, &mut toolbar, vec![moved(menu)])
+                .0
+                .is_none()
+        );
     }
 
     #[test]

@@ -302,7 +302,6 @@ impl Studio {
 
     pub(super) fn ui(&mut self, ctx: &egui::Context) {
         let mut action = None;
-        let mut overlays = Vec::new();
         let menu_was_open = egui::Popup::is_any_open(ctx);
         if self.viewer.is_none() && window::fullscreen_pressed(ctx) {
             action = Some(Action::Fullscreen);
@@ -322,34 +321,22 @@ impl Studio {
         {
             self.bar_pinned = !self.bar_pinned;
         }
-        if !self.mode.fullscreen || self.viewer.is_none() {
-            egui::TopBottomPanel::top("studio-title")
+        if !self.mode.fullscreen
+            || self
+                .viewer
+                .as_mut()
+                .is_none_or(|v| v.full_toolbar.visible(ctx, self.bar_pinned))
+        {
+            let bar = egui::TopBottomPanel::top("studio-title")
                 .exact_height(BAR)
                 .show_separator_line(false)
                 .frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill))
                 .show(ctx, |ui| self.bar(ui, &mut action));
-        } else if self.bar_pinned
-            || menu_was_open
-            || ctx.input(|i| {
-                !i.pointer.any_down() && i.pointer.hover_pos().is_some_and(|pos| pos.y <= BAR)
-            })
-        {
-            let r = egui::Area::new("studio-full-bar".into())
-                .fixed_pos(egui::pos2(0., 0.))
-                .order(egui::Order::Foreground)
-                .movable(false)
-                .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(ui.visuals().panel_fill)
-                        .show(ui, |ui| {
-                            ui.set_width(ctx.content_rect().width());
-                            ui.set_height(BAR);
-                            self.bar(ui, &mut action);
-                        });
-                })
-                .response
-                .rect;
-            overlays.push(r);
+            if self.mode.fullscreen
+                && let Some(v) = &mut self.viewer
+            {
+                v.full_toolbar.bounds = Some(bar.response.rect);
+            }
         }
 
         if let Some(v) = &mut self.viewer {
@@ -374,10 +361,7 @@ impl Studio {
                 || viewer.exchanging()
                 || self.display.is_some()
                 || self.diagnostics.is_some()
-                || self.controls.blocking()
-                || overlays
-                    .iter()
-                    .any(|r| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p))));
+                || self.controls.blocking();
             let pressed = viewer.ui(ctx, self.mode, blocked);
             self.input_dialogs(ctx);
             if let Some(mut panel) = self.diagnostics.take()
@@ -392,7 +376,7 @@ impl Studio {
             }
             let viewer = self.viewer.as_mut().unwrap();
             if let Some(p) = &viewer.player {
-                media::composite(ctx, p, viewer.video_position.take(), &overlays);
+                media::composite(ctx, p, viewer.video_position.take());
             }
             action = action.or(pressed);
         } else {
