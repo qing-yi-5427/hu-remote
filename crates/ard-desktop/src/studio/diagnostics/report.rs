@@ -39,7 +39,8 @@ fn network(index: usize, stats: NetworkStats) -> Value {
 fn base(info: &RemoteInfo, desktop: (u16, u16), stats: SessionStats, read_only: bool) -> Value {
     let fb = stats.framebuffer;
     json!({
-        "product": "互", "version": env!("CARGO_PKG_VERSION"), "time": utc(),
+        "product": "互", "version": crate::settings::VERSION, "time": utc(),
+        "previewNumber": crate::settings::preview_number(),
         "connected": true, "encrypted": info.encrypted, "viewOnly": read_only,
         "desktop": desktop, "quality": info.quality.map(FrameQuality::code),
         "video": "inactive", "renderer": "egui-glow",

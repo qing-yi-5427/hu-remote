@@ -248,7 +248,7 @@ python -B qa/native/windows_ab.py --build native --mode virtual --seconds 12 --c
 python -m pip install pefile==2024.8.26
 cargo fetch --locked --target x86_64-pc-windows-msvc
 python -B tools/native_licenses.py --check
-python -B tools/package_native.py --output-dir dist/native/preview-x64 --hevc
+python -B tools/package_native.py --output-dir dist/native/preview-x64 --hevc --preview-number 13
 python -B tools/package_native.py --verify dist/native/preview-x64
 ```
 

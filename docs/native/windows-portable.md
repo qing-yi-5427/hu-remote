@@ -4,7 +4,7 @@
 
 在 Mac 的系统设置中开启屏幕共享，使用允许远程连接的账户。首次连接请核对主机身份。虚拟屏幕、声音和高性能编码取决于 Mac 提供的能力。只有主动开启会话保活时才使用受信任的 SSH 连接启动系统自带的临时保活命令。无需在 Mac 上安装客户端。
 
-**验收状态**　本包用于本地评估。Windows 私有桌面和局域网测试不能替代跨显示器实际颜色、实物输入到显示、扬声器与画面同步或所有设备的兼容性验证。当前迁移矩阵和未解决的问题见同批源码包中的 `docs/native/coverage.md`、`docs/native/performance.md` 和 `docs/native/windows.md`。开发分支沿用基线版本号，以本包中的 `build-info.json` 和 SHA-256 区分构建。
+**验收状态**　本包用于本地评估。Windows 私有桌面和局域网测试不能替代跨显示器实际颜色、实物输入到显示、扬声器与画面同步或所有设备的兼容性验证。当前迁移矩阵和未解决的问题见同批源码包中的 `docs/native/coverage.md`、`docs/native/performance.md` 和 `docs/native/windows.md`。开发分支沿用基线版本号。带编号的预览包在首页版本号后显示 `#` 和包号。精确核对请查看 `build-info.json` 和 SHA-256。
 
 ## 许可与源码
 

@@ -12,6 +12,17 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // Only the public single-executable channel has an update feed.
 const PREVIEW: bool = !cfg!(feature = "legacy");
 
+// This identifies a development package. Updates compare the base version only.
+pub fn preview_number() -> Option<u32> {
+    if !PREVIEW {
+        return None;
+    }
+    option_env!("HU_NATIVE_PREVIEW_NUMBER")?
+        .parse()
+        .ok()
+        .filter(|n| (1..=999_999).contains(n))
+}
+
 #[derive(Default)]
 pub struct Settings {
     update: Update,
@@ -227,7 +238,11 @@ impl Settings {
                 "立即更新",
             )
         };
-        theme::hint(ui, tf(version, &[&VERSION]));
+        let mut label = tf(version, &[&VERSION]);
+        if let Some(n) = preview_number() {
+            label.push_str(&format!("  #{n}"));
+        }
+        theme::hint(ui, label);
         let check = t(check);
         let (description, caption, action, busy) = match &self.update {
             Update::Idle => (String::new(), check, Action::Check, false),

@@ -3182,7 +3182,11 @@ mod launcher_tests {
             ("原生预览", "检查正式版")
         };
         assert_eq!(labels.iter().filter(|label| **label == action).count(), 1);
-        assert!(labels.contains(&format!("{version} {}", crate::settings::VERSION).as_str()));
+        let mut expected = format!("{version} {}", crate::settings::VERSION);
+        if let Some(n) = crate::settings::preview_number() {
+            expected.push_str(&format!("  #{n}"));
+        }
+        assert!(labels.contains(&expected.as_str()));
         assert!(labels.iter().any(|label| label.contains("开源许可")));
         assert!(!labels.contains(&"设置"));
 

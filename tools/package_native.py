@@ -248,6 +248,9 @@ def rust_binary(args, nasm: Path) -> Path:
     target = ROOT / "target/native-x64"
     env = native.release_environment(ROOT, f"--remap-path-prefix={target}=/build")
     env["CARGO_TARGET_DIR"] = str(target)
+    env.pop("HU_NATIVE_PREVIEW_NUMBER", None)
+    if args.preview_number is not None:
+        env["HU_NATIVE_PREVIEW_NUMBER"] = str(args.preview_number)
     env = native.windows_nasm_environment(env, target / "nasm", nasm)
     native.windows_cargo_build(
         [
@@ -343,6 +346,7 @@ def build(args):
             "application": "Hu Remote",
             "channel": "native-development",
             "version": app["version"],
+            "preview_number": args.preview_number,
             "target": licenses.TARGET,
             "rustc": version.splitlines()[0],
             "profile": "release",
@@ -393,6 +397,9 @@ def source_inventory(src: zipfile.ZipFile, dll: zipfile.ZipFile, hevc: bool):
 def verify(directory: Path):
     portable = directory / "Windows-x64"
     info = json.loads((portable / "build-info.json").read_text(encoding="utf-8"))
+    number = info.get("preview_number")
+    if number is not None and (type(number) is not int or not 1 <= number <= 999_999):
+        raise ValueError("Invalid preview number")
     if (
         info["channel"] != "native-development"
         or info["target"] != licenses.TARGET
@@ -452,8 +459,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--hevc", action="store_true", help="include the optional HEVC compatibility decoder"
     )
+    parser.add_argument("--preview-number", type=int, help="show a numbered development build in the app")
     parser.add_argument("-j", "--jobs", type=int, default=4)
     options = parser.parse_args()
+    if options.preview_number is not None and not 1 <= options.preview_number <= 999_999:
+        parser.error("preview number must be in [1,999999]")
     if not 1 <= options.jobs <= 64:
         parser.error("jobs must be in [1,64]")
     if options.verify:
