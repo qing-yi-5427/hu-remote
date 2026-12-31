@@ -246,7 +246,7 @@ internal class Viewer(
             }
         }
         val credentials = s.accountPassword(this)
-        val events = Listener(attempt, if (mode == "highperf") HpAttempt(profile.codec == "hevc", profile.canFallbackToStandard) else null)
+        val events = Listener(attempt)
         if (attempt == 1) state("connecting")
         a.io.execute {
             val result = try {
@@ -256,11 +256,13 @@ internal class Viewer(
             } finally {
                 credentials.fill(0)
             }
-            ui.post { if (current && epoch == attempt) stopped(result, events.hp?.end) }
+            ui.post { if (current && epoch == attempt) stopped(result, events.hpEnd) }
         }
     }
 
-    private inner class Listener(private val generation: Int, val hp: HpAttempt?) : NativeEvents {
+    private inner class Listener(private val generation: Int) : NativeEvents {
+        var hpEnd: HpEnd? = null
+            private set
         // Keep clipboard/cursor callbacks bounded even if Android stops drawing.
         private val capacity = Semaphore(24)
         override fun media(generation: Long, kind: Int, first: Int, second: Int, third: Int, words: IntArray?) {
@@ -289,9 +291,8 @@ internal class Viewer(
         }
         override fun event(kind: Int, number: Long, text: String?, bytes: ByteArray?) {
             if (closed || generation != epoch) return
-            if (kind == 16 && number == 3L) hp?.streaming(SystemClock.elapsedRealtime())
             if (kind == 18) {
-                hp?.disconnected(number, SystemClock.elapsedRealtime())
+                hpEnd = HpEnd.fromWire(number)
                 return
             }
             capacity.acquire()
@@ -435,28 +436,28 @@ internal class Viewer(
         return true
     }
 
-    private fun stopped(result: Int, hp: HpAttempt.End?) {
+    private fun stopped(result: Int, hp: HpEnd?) {
         val since = readyAt
         val end = hp.takeIf { result == 6 }
         val decoderError = since == 0L && result == 6 &&
             playback?.stats()?.optInt("decoderErrors", 0)?.let { it > 0 } == true
         detach()
         if (result == 4) return s.end()
-        if (end == HpAttempt.End.MEDIA) return mediaFailed()
-        if (result == 7 || end == HpAttempt.End.DECODER) return decoderFailed()
-        if (end == HpAttempt.End.REJECTED) return s.fail(a.t("Mac 未提供可用的虚拟屏幕。请重试。"),
+        if (end == HpEnd.MEDIA) return mediaFailed()
+        if (result == 7 || end == HpEnd.DECODER) return decoderFailed()
+        if (end == HpEnd.REJECTED) return s.fail(a.t("Mac 未提供可用的虚拟屏幕。请重试。"),
             retry=true,at=SessionStage.VIRTUAL_DISPLAY)
-        if (end == HpAttempt.End.HEVC) return s.fail(a.t("HEVC 4:4:4 连接失败。请重试。"),
+        if (end == HpEnd.HEVC) return s.fail(a.t("HEVC 4:4:4 连接失败。请重试。"),
             retry=true,at=SessionStage.MEDIA)
         if (result == 2) s.event("authError", JSONObject())
         if (result == 3) s.event("hostError", JSONObject())
         val missingPicture = result == 8
-        if ((result == 1 || result == 6 || missingPicture) && profile.auth == "account" && a.prefs.flag("reconnect", true)) {
+        if (end != HpEnd.TIMED_OUT && (result == 1 || result == 6 || missingPicture) && profile.auth == "account" && a.prefs.flag("reconnect", true)) {
             val delay = reconnect.next(SystemClock.elapsedRealtime(), since,
-                dialFailed = result == 1, startupTimeout = missingPicture || end == HpAttempt.End.STARTUP,
+                dialFailed = result == 1, startupTimeout = missingPicture || end == HpEnd.STARTUP,
                 hpConnected = end?.hpConnected == true)
             if (delay != null) {
-                if (end?.standard == true && !useStandard()) return
+                if (end == HpEnd.RETRY_STANDARD && !useStandard()) return
                 state("reconnecting")
                 s.reconnectAfter(delay) { begin() }
                 return
@@ -464,7 +465,7 @@ internal class Viewer(
         }
         if (missingPicture) return s.fail(a.t("已连接到 Mac，但没收到完整画面。请检查网络和屏幕共享设置后重试。"),
             retry=true,at=SessionStage.FIRST_PICTURE)
-        if (end == HpAttempt.End.STARTUP) return s.fail(a.t("等待 Mac 启动高性能会话超时。请重试。"),
+        if (end == HpEnd.STARTUP || end == HpEnd.TIMED_OUT) return s.fail(a.t("等待 Mac 启动高性能会话超时。请重试。"),
             retry=true,at=SessionStage.VIRTUAL_DISPLAY)
         if (decoderError) return decoderFailed()
         state("disconnected")

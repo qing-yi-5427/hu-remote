@@ -20,7 +20,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 mod video;
-pub use video::{MediaDelivery, VideoOptions, VideoOutcome};
+pub use video::{MediaDelivery, STABLE_PLAYBACK, VideoOptions, VideoOutcome, VideoRecovery};
 mod wire;
 
 pub use events::{EventReceiver, RecvError};

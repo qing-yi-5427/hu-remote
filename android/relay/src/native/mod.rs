@@ -19,8 +19,8 @@ use crate::{
 };
 use ard_core::{
     AdvancedOptions, Authentication, ConnectCancellation, ConnectionOptions, DisplayMode, Error,
-    Event, FrameQuality, Session, SessionControl, StudioEvent, VideoOutcome, hp_control::Failure,
-    identity,
+    Event, FrameQuality, Session, SessionControl, StudioEvent, VideoOutcome, VideoRecovery,
+    hp_control::Failure, identity,
 };
 use jni::{
     JNIEnv,
@@ -294,19 +294,19 @@ fn failure(error: Error) -> jint {
     }
 }
 
-// Event 18 is advisory history, never a live permission. Match HpAttempt.kt.
-// A granted login and an HP picture confirmed on a shared login have distinct
-// implications for the next dial. Preserve the transport result independently.
-fn hp_end(outcome: Option<VideoOutcome>, granted: bool, confirmed: bool) -> i64 {
-    let reason = match outcome {
-        None => 0,
-        Some(VideoOutcome::StartupTimeout) => 1,
-        Some(VideoOutcome::Standard) => 2,
-        Some(VideoOutcome::Failed(Failure::NoVirtualDisplay)) => 4,
-        Some(VideoOutcome::Failed(Failure::Decoder | Failure::UnsupportedVideo)) => 5,
-        Some(VideoOutcome::Failed(_)) => 3,
-    };
-    reason | (i64::from(granted) << 3) | (i64::from(confirmed) << 4)
+// Event 18 mirrors HpEnd in Kotlin. Route selection belongs to the core.
+// Only this attempt's result crosses JNI, without grants or frame clocks.
+fn hp_end(recovery: VideoRecovery, startup: bool) -> i64 {
+    match recovery {
+        VideoRecovery::Same if startup => 1,
+        VideoRecovery::Same => 2,
+        VideoRecovery::Standard => 3,
+        VideoRecovery::TimedOut => 4,
+        VideoRecovery::Unconfirmed => 5,
+        VideoRecovery::RequireHevc => 6,
+        VideoRecovery::RequireHp => 7,
+        VideoRecovery::Decoder => 8,
+    }
 }
 
 // Match NativeEvents in SessionNative.kt. Only low-rate control and clipboard
@@ -425,13 +425,9 @@ fn pump(
     }
     let disconnected = |env: &mut JNIEnv<'_>| {
         if conn.media.is_some() {
-            let control = &conn.control;
-            let flags = hp_end(
-                control.video_outcome(),
-                control.virtual_login_granted(),
-                control.had_virtual_display(),
-            );
-            notify(env, listener, 18, flags, None, None)?;
+            let (outcome, recovery) = conn.control.video_recovery(o.codec == "hevc", epoch > 1);
+            let end = hp_end(recovery, outcome == Some(VideoOutcome::StartupTimeout));
+            notify(env, listener, 18, end, None, None)?;
         }
         Ok(LOST)
     };
@@ -664,23 +660,11 @@ mod tests {
     }
 
     #[test]
-    fn hp_termination_keeps_grant_picture_and_startup_decision_distinct() {
-        use VideoOutcome::*;
-        assert_eq!(hp_end(None, false, false), 0);
-        assert_eq!(hp_end(None, false, true), 16);
-        assert_eq!(hp_end(None, true, true), 24);
-        assert_eq!(hp_end(Some(StartupTimeout), false, false), 1);
-        assert_eq!(hp_end(Some(StartupTimeout), true, true), 25);
-        assert_eq!(hp_end(Some(Standard), true, true), 26);
-        assert_eq!(hp_end(Some(Failed(Failure::NoMessage1)), false, false), 3);
-        assert_eq!(
-            hp_end(Some(Failed(Failure::NoVirtualDisplay)), true, true),
-            28
-        );
-        assert_eq!(
-            hp_end(Some(Failed(Failure::UnsupportedVideo)), false, true),
-            21
-        );
+    fn startup_and_playback_redials_have_distinct_budget_signals() {
+        assert_eq!(hp_end(VideoRecovery::Same, true), 1);
+        assert_eq!(hp_end(VideoRecovery::Same, false), 2);
+        assert_eq!(hp_end(VideoRecovery::Standard, false), 3);
+        assert_eq!(hp_end(VideoRecovery::TimedOut, true), 4);
     }
 
     #[test]

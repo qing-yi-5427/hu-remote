@@ -2,6 +2,7 @@
 //! different clocks. The renderer must obtain a permit for its generation,
 //! then acknowledge a visible frame before virtual input is allowed.
 pub(crate) mod driver;
+mod recovery;
 use crate::{
     Error, Event, SessionControl, StudioEvent,
     hp_control::{
@@ -13,6 +14,7 @@ use crate::{
     protocol::Input,
     session::{AccessFlag, Shared},
 };
+pub use recovery::{STABLE_PLAYBACK, VideoRecovery};
 use std::{
     sync::{
         Arc, Mutex,
@@ -151,7 +153,7 @@ struct Ownership {
     offered: Option<u64>,
     active: Option<StreamConfig>,
     control_stats: ControlStats,
-    visible: bool,
+    first_presented: Option<Instant>,
     acknowledged: u64,
     capture: Capture,
     held: bool,
@@ -170,7 +172,7 @@ impl Ownership {
         }
         let size = self.gate.picture_size()?;
         self.held = false;
-        self.visible = true;
+        self.first_presented.get_or_insert_with(Instant::now);
         self.acknowledged = generation;
         self.capture = Capture::from(stream);
         Some(size)
@@ -237,7 +239,7 @@ impl Route {
                 offered: None,
                 active: None,
                 control_stats: ControlStats::default(),
-                visible: false,
+                first_presented: None,
                 acknowledged: 0,
                 capture: Capture::default(),
                 held: false,
@@ -278,7 +280,7 @@ impl Route {
             return generation == 0;
         }
         let state = self.inner.lock().unwrap();
-        state.visible
+        state.first_presented.is_some()
             && state.permitted
             && self.uninterrupted.get()
             && !state.held
@@ -339,7 +341,7 @@ impl Route {
 
     fn video_frozen(&self, generation: u64) -> bool {
         let state = self.inner.lock().unwrap();
-        state.visible
+        state.first_presented.is_some()
             && state.acknowledged == generation
             && !state.held
             && state.outcome.is_none()
@@ -353,14 +355,16 @@ impl Route {
     fn sync(&self, state: &Ownership) {
         let valid = !state.held;
         self.pixels.store(
-            valid && state.gate.allow_rfb_pixels() && (!self.hp() || !state.visible),
+            valid
+                && state.gate.allow_rfb_pixels()
+                && (!self.hp() || state.first_presented.is_none()),
             Ordering::Release,
         );
         self.exchange.set(valid && state.gate.allow_exchange());
         self.input
             .store(valid && state.gate.allow_input(), Ordering::Release);
         self.progress.audible.store(
-            valid && state.visible && state.gate.allow_exchange(),
+            valid && state.first_presented.is_some() && state.gate.allow_exchange(),
             Ordering::Release,
         );
     }
@@ -683,7 +687,7 @@ impl SessionControl {
         }
         route.progress.commits.fetch_add(1, Ordering::Relaxed);
         route.uninterrupted.set(true);
-        if state.visible && state.acknowledged == generation && !state.held {
+        if state.first_presented.is_some() && state.acknowledged == generation && !state.held {
             return true;
         }
         let Some((w, h)) = state.acknowledge(generation) else {
