@@ -72,22 +72,17 @@ internal class VideoLayer(
         // until the viewer authorizes a non-empty placement.
         if (replacing != null) decoder.pause(true)
         frame.setBackgroundColor(Color.BLACK)
+        // A vote on the producer alone does not reach the app window.
+        // Keep the native texture and optional direct-surface votes aligned.
+        if (Build.VERSION.SDK_INT >= 35 && (nativeTexture || rates?.panelVote == true)) {
+            texture.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
+            frame.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
+        }
         if (texture is SurfaceView && Build.VERSION.SDK_INT >= 34) {
-            if (rates?.panelVote == true && Build.VERSION.SDK_INT >= 35) {
-                texture.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
-                frame.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
-            }
             texture.setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT)
             texture.holder.setFixedSize(width, height)
             texture.holder.addCallback(this)
         } else {
-            // A texture is sampled by the app window on its frame cadence.
-            // A vote on the producer alone never reaches that window on
-            // devices assigning an idle 30 Hz cadence to its View hierarchy.
-            if (nativeTexture && Build.VERSION.SDK_INT >= 35) {
-                texture.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
-                frame.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
-            }
             (texture as TextureView).surfaceTextureListener = this
         }
         texture.pivotX = 0f
