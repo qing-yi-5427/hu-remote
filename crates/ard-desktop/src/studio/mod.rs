@@ -96,6 +96,7 @@ struct Studio {
     form: form::Form,
     codecs: codec::Capabilities,
     first_update: bool,
+    last_ui_pass: Instant,
     bar_pinned: bool,
     _appearance: Option<appearance::Watch>,
 }
@@ -128,6 +129,9 @@ pub fn run(args: impl Iterator<Item = String>) -> eframe::Result {
             .with_drag_and_drop(true)
             .with_icon(icon.clone()),
         centered: true,
+        // A blocking GL swap queues mouse events behind the monitor refresh.
+        // Remote video uses its own DirectComposition swap chain.
+        vsync: false,
         ..Default::default()
     };
     eframe::run_native(
@@ -225,6 +229,7 @@ impl Studio {
             form: form::Form::default(),
             codecs,
             first_update: true,
+            last_ui_pass: Instant::now(),
             bar_pinned: false,
             _appearance: appearance,
         }
@@ -730,6 +735,13 @@ impl eframe::App for Studio {
         self.poll(ctx);
         self.resize(ctx);
         self.ui(ctx);
+        // Forward input first. Bound redundant chrome redraws from high-rate
+        // mice without scheduling new frames or pacing the video worker.
+        const UI_INTERVAL: Duration = Duration::from_micros(1_000_000 / 240);
+        if let Some(remaining) = UI_INTERVAL.checked_sub(self.last_ui_pass.elapsed()) {
+            std::thread::sleep(remaining);
+        }
+        self.last_ui_pass = Instant::now();
         #[cfg(feature = "qa")]
         if let Some(mut qa) = self.qa.take() {
             qa.tick(self, ctx);
