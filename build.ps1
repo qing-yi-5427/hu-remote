@@ -3,7 +3,7 @@
 .SYNOPSIS
 Build Hu for Windows, Android, or both in a single checkout.
 .EXAMPLE
-./build.ps1 Both -Test -Offline
+./build.ps1 Both -Test -OutputDirectory dist/local-build
 .EXAMPLE
 ./build.ps1 Android -AndroidVariant Debug -TabletMedia
 #>
@@ -92,17 +92,33 @@ try {
         Invoke-HuTool node (@('--test','--test-concurrency=4')+$shared.FullName)
     }
     if ($forWindows) {
-        $out=Join-Path $destination 'windows-x64'
-        if ($Test) {
-            Invoke-HuTool cargo @('test','--workspace','--exclude','ard-desktop','--all-features','--locked','--','--test-threads=1')
-            Invoke-HuTool cargo @('test','-p','ard-desktop','--all-features','--locked','--','--test-threads=1')
-            Invoke-HuTool python @('-B','tools/generate_license_catalog.py','--check')
+        if ($Legacy) {
+            $out=Join-Path $destination 'windows-x64'
+            if ($Test) {
+                Invoke-HuTool cargo @('test','--workspace','--exclude','ard-desktop','--all-features','--locked','--','--test-threads=1')
+                Invoke-HuTool cargo @('test','-p','ard-desktop','--all-features','--locked','--','--test-threads=1')
+                Invoke-HuTool python @('-B','tools/generate_license_catalog.py','--check')
+            }
+            $package=@('-B','tools/package.py','--output-dir',$out)
+            if ($Archives) { $package+='--archives' }
+            $runtime=$out
+        } else {
+            if ($Test) {
+                Invoke-HuTool cargo @('test','--workspace','--no-default-features','--locked','--','--test-threads=1')
+            }
+            # The native delivery always includes the codec, corresponding
+            # sources and notices. Keep installed folders out of staging.
+            $out=Join-Path $destination 'native-windows'
+            $runtime=Join-Path $out 'Windows-x64'
+            $package=@('-B','tools/package_native.py','--stable','--output-dir',$out)
+            if ($Offline) { $package+='--offline' }
+            if ($MakePackage) { $package+=@('--make-package',$MakePackage) }
+            if ($NasmPackage) { $package+=@('--nasm-package',$NasmPackage) }
+            if ($env:CARGO_BUILD_JOBS -match '^[1-9][0-9]?$') { $package+=@('-j',$env:CARGO_BUILD_JOBS) }
         }
-        $package=@('-B','tools/package.py','--output-dir',$out)
-        if ($Archives) { $package+='--archives' }
         Invoke-HuTool python $package
         $manifest=Get-Content -LiteralPath (Join-Path $out 'update.json') -Raw | ConvertFrom-Json
-        $binary=Get-Item -LiteralPath (Join-Path $out 'hu-remote.exe')
+        $binary=Get-Item -LiteralPath (Join-Path $runtime 'hu-remote.exe')
         if ($manifest.size -ne $binary.Length -or $manifest.sha256 -ne (Get-FileHash -LiteralPath $binary.FullName -Algorithm SHA256).Hash) {
             throw 'Windows manifest mismatch.'
         }

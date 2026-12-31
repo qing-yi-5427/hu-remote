@@ -3176,7 +3176,7 @@ mod launcher_tests {
             .iter()
             .filter_map(|(_, node)| node.label().or_else(|| node.value()))
             .collect();
-        let (version, action) = if cfg!(feature = "legacy") {
+        let (version, action) = if !crate::settings::PREVIEW {
             ("当前版本", "检查更新")
         } else {
             ("原生预览", "检查正式版")

@@ -2,9 +2,7 @@
 //! the replaceable v1 decoder interface. NVDEC remains first choice.
 
 use super::*;
-use libloading::os::windows::{
-    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library,
-};
+use libloading::os::windows::Library;
 use std::{ffi::c_void, ptr::NonNull, slice};
 
 const MAX_UNIT: usize = 16 << 20;
@@ -47,21 +45,10 @@ impl Decoder {
         {
             return Err("invalid 4:4:4 stream");
         }
-        let path = std::env::current_exe()
-            .map_err(|_| "HEVC executable path")?
-            .with_file_name("hu-avcodec-aac.dll");
-        if !path.is_absolute() {
-            return Err("invalid codec library location");
-        }
-        // SAFETY: Use only the executable directory and system imports,
-        // never PATH or the working directory. Signatures mirror the v1 C
-        // exports in android/tools/hevc.c. Keep the library until close.
+        let library = crate::codec_library::load().map_err(|_| "HEVC library unavailable")?;
+        // SAFETY: Signatures mirror the v1 C exports in android/tools/hevc.c.
+        // Keep the library until close.
         unsafe {
-            let library = Library::load_with_flags(
-                path,
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-            .map_err(|_| "HEVC library unavailable")?;
             let open = *library
                 .get::<Open>(c"hu_hevc_open_v1")
                 .map_err(|_| "HEVC open entry")?;

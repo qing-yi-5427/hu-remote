@@ -10,7 +10,8 @@ use crate::{background, poll_background, update_install};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // Only the public single-executable channel has an update feed.
-const PREVIEW: bool = !cfg!(feature = "legacy");
+pub(crate) const PREVIEW: bool =
+    !cfg!(feature = "legacy") && !macdesk_studio::codec_library::BUNDLED;
 
 // This identifies a development package. Updates compare the base version only.
 pub fn preview_number() -> Option<u32> {
@@ -407,6 +408,9 @@ mod tests {
     #[test]
     #[cfg(not(feature = "legacy"))]
     fn preview_switch_requires_confirmation_and_escape_keeps_the_preview() {
+        if !PREVIEW {
+            return;
+        }
         let ctx = egui::Context::default();
         let release = updates::parse_manifest(
             include_bytes!("../../../update.json"),

@@ -40,7 +40,7 @@ def record(name, version, license, source, notice, text):
 
 def windows_crates():
     result = subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", TARGET], cwd=ROOT,
+        ["cargo", "metadata", "--features", "ard-desktop/legacy", "--locked", "--offline", "--format-version", "1", "--filter-platform", TARGET], cwd=ROOT,
     )
     metadata = json.loads(result)
     packages = {item["id"]: item for item in metadata["packages"]}

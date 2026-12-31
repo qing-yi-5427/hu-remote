@@ -5,6 +5,7 @@ pub mod avc_native;
 mod bridge;
 #[cfg(feature = "legacy")]
 mod clipboard;
+pub mod codec_library;
 mod hevc;
 #[cfg(feature = "legacy")]
 mod hevc_shared;

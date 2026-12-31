@@ -1,7 +1,7 @@
-"""Build an isolated, local x64 native preview with matching sources.
+"""Build a local x64 native preview or stable EXE with matching sources.
 
-Requires the x64 MSVC Windows host and pefile. The existing release script,
-update feed, installed builds, user configuration and Git remotes are untouched.
+Requires an x64 MSVC Windows host and pefile. The stable update manifest is
+written to a fresh delivery directory. Publishing is a separate step.
 """
 
 from __future__ import annotations
@@ -244,11 +244,20 @@ def pe_report(binary: Path, hevc: bool) -> dict:
     return {"sha256": sha(data), "bytes": len(data), "imports": imports}
 
 
-def rust_binary(args, nasm: Path) -> Path:
+def update_manifest(exe: Path, version: str) -> bytes:
+    data = {"version": version, "size": exe.stat().st_size, "sha256": digest(exe)}
+    return (json.dumps(data, indent=2) + "\n").encode()
+
+
+def rust_binary(args, nasm: Path, decoder: Path) -> Path:
     target = ROOT / "target/native-x64"
     env = native.release_environment(ROOT, f"--remap-path-prefix={target}=/build")
     env["CARGO_TARGET_DIR"] = str(target)
-    env.pop("HU_NATIVE_PREVIEW_NUMBER", None)
+    for key in ("HU_NATIVE_PREVIEW_NUMBER", "HU_BUNDLED_CODEC", "HU_CODEC_DIGEST"):
+        env.pop(key, None)
+    if args.stable:
+        env["HU_BUNDLED_CODEC"] = str(decoder)
+        env["HU_CODEC_DIGEST"] = digest(decoder)
     if args.preview_number is not None:
         env["HU_NATIVE_PREVIEW_NUMBER"] = str(args.preview_number)
     env = native.windows_nasm_environment(env, target / "nasm", nasm)
@@ -278,7 +287,7 @@ def rust_binary(args, nasm: Path) -> Path:
 def build(args):
     out = args.output_dir.resolve()
     if out.exists():
-        raise FileExistsError("Choose a new output directory for this preview")
+        raise FileExistsError("Choose a new output directory for this package")
     version = subprocess.check_output(["rustc", "-vV"], cwd=ROOT, text=True)
     if f"host: {licenses.TARGET}" not in version:
         raise RuntimeError("Use the x64 Windows MSVC toolchain")
@@ -297,7 +306,6 @@ def build(args):
         cache = ROOT / "target/native-x64/nasm"
         native.windows_nasm_environment({}, cache)
         nasm = cache / native._NASM_ZIP
-    executable = rust_binary(args, nasm)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".hu-native-", dir=out.parent) as staging:
         tmp = Path(staging).resolve()
@@ -317,6 +325,7 @@ def build(args):
                 jobs=args.jobs,
             )
         )
+        executable = rust_binary(args, nasm, tmp / DLL)
         artifacts = {EXE: executable, DLL: tmp / DLL}
         for name, path in artifacts.items():
             (portable / name).write_bytes(path.read_bytes())
@@ -326,10 +335,16 @@ def build(args):
             digest(ROOT / name) != checksum for name, checksum in original.items()
         ):
             raise ValueError("Build inputs changed. Rebuild with a stable checkout.")
-        archive(
-            package / SRC,
-            {**{name: ROOT / name for name in paths}, MANIFEST: ("\n".join(paths) + "\n").encode()},
-        )
+        entries = {name: ROOT / name for name in paths}
+        entries[MANIFEST] = ("\n".join(paths) + "\n").encode()
+        outputs = [package / BIN, package / SRC]
+        if args.stable:
+            update = package / "update.json"
+            update.write_bytes(update_manifest(portable / EXE, app["version"]))
+            entries["update.json"] = update
+            original["update.json"] = digest(update)
+            outputs.append(update)
+        archive(package / SRC, entries)
         with zipfile.ZipFile(package / SRC) as zipped:
             if any(sha(zipped.read(name)) != d for name, d in original.items()):
                 raise ValueError("Build source mismatch")
@@ -344,7 +359,7 @@ def build(args):
         )
         meta = {
             "application": "Hu Remote",
-            "channel": "native-development",
+            "channel": "native-stable" if args.stable else "native-development",
             "version": app["version"],
             "preview_number": args.preview_number,
             "target": licenses.TARGET,
@@ -368,14 +383,14 @@ def build(args):
         archive(package / BIN, {p: portable / p for p in RUNTIME})
         sums = "".join(
             f"{digest(p)}  {p.relative_to(package).as_posix()}\n"
-            for p in sorted([package / BIN, package / SRC, *[portable / x for x in RUNTIME]])
+            for p in sorted([*outputs, *[portable / x for x in RUNTIME]])
         )
         (package / "SHA256SUMS.txt").write_text(sums, encoding="utf-8", newline="\n")
         verify(package)
         if out.exists() or package.resolve().parent != tmp:
             raise FileExistsError("Cannot publish to the chosen local directory")
         package.rename(out)
-    print(f"Verified local preview in {out}")
+    print(f"Verified Windows package in {out}")
 
 
 def source_inventory(src: zipfile.ZipFile, dll: zipfile.ZipFile, hevc: bool):
@@ -401,7 +416,7 @@ def verify(directory: Path):
     if number is not None and (type(number) is not int or not 1 <= number <= 999_999):
         raise ValueError("Invalid preview number")
     if (
-        info["channel"] != "native-development"
+        info["channel"] not in {"native-development", "native-stable"}
         or info["target"] != licenses.TARGET
         or info["profile"] != "release"
         or info["cargo_features"] != []
@@ -411,6 +426,16 @@ def verify(directory: Path):
         raise ValueError("Unexpected native build profile")
     sums = (directory / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
     expected = [directory / BIN, directory / SRC, *[portable / n for n in RUNTIME]]
+    stable = info["channel"] == "native-stable"
+    if stable:
+        update = directory / "update.json"
+        if number is not None or not info["hevc_compatibility_dll"]:
+            raise ValueError("Invalid stable channel")
+        if update.read_bytes() != update_manifest(portable / EXE, info["version"]):
+            raise ValueError("Invalid single-file update")
+        if (portable / DLL).read_bytes() not in (portable / EXE).read_bytes():
+            raise ValueError("Single-file update missing its verified decoder")
+        expected.append(update)
     if sums != [f"{digest(p)}  {p.relative_to(directory).as_posix()}" for p in sorted(expected)]:
         raise ValueError("Hash inventory mismatch")
     if {p.relative_to(portable).as_posix() for p in portable.rglob("*") if p.is_file()} != RUNTIME:
@@ -431,6 +456,8 @@ def verify(directory: Path):
         if src.testzip() or dll.testzip():
             raise ValueError("Invalid source package")
         source_inventory(src, dll, info["hevc_compatibility_dll"])
+        if stable and src.read("update.json") != update.read_bytes():
+            raise ValueError("Source update manifest does not describe the packaged executable")
         if sha(src.read("Cargo.lock")) != info["sha256"]["Cargo.lock"]:
             raise ValueError("Unmatched Cargo.lock")
         for relative, name in (
@@ -451,7 +478,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist/native/windows-x64")
     parser.add_argument(
-        "--verify", type=Path, help="check an existing preview directory without building"
+        "--verify", type=Path, help="check an existing delivery without building"
     )
     parser.add_argument("--make-package", type=Path)
     parser.add_argument("--nasm-package", type=Path)
@@ -459,9 +486,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--hevc", action="store_true", help="include the optional HEVC compatibility decoder"
     )
+    parser.add_argument("--stable", action="store_true", help="bundle replaceable codecs for EXE updates")
     parser.add_argument("--preview-number", type=int, help="show a numbered development build in the app")
     parser.add_argument("-j", "--jobs", type=int, default=4)
     options = parser.parse_args()
+    if options.stable:
+        if options.preview_number is not None:
+            parser.error("--stable and --preview-number are mutually exclusive")
+        options.hevc = True
     if options.preview_number is not None and not 1 <= options.preview_number <= 999_999:
         parser.error("preview number must be in [1,999999]")
     if not 1 <= options.jobs <= 64:

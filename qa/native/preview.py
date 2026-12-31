@@ -49,7 +49,7 @@ def identity(exe: Path) -> dict:
     hevc = info["hevc_compatibility_dll"]
     if (
         exe.name != EXE
-        or info["channel"] != "native-development"
+        or info["channel"] not in {"native-development", "native-stable"}
         or info["target"] != "x86_64-pc-windows-msvc"
         or info["profile"] != "release"
         or info["cargo_features"] != []

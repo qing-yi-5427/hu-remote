@@ -133,8 +133,9 @@ def notices(crates):
         "FFmpeg, Copyright (c) Fabrice Bellard and contributors. The replaceable "
         "hu-avcodec-aac.dll decodes AAC-ELD. Some builds also enable HEVC. The complete "
         "corresponding library source, exact configuration, adapter and changes are supplied "
-        "in hu-avcodec-aac-source.zip. Exit the application and replace the DLL beside the EXE "
-        "with a compatible build to use a modified version. Reverse engineering to debug "
+        "in hu-avcodec-aac-source.zip on the corresponding GitHub release. To use a modified "
+        "version, exit the app and set HU_REMOTE_CODEC_DLL to the absolute path of a compatible "
+        "DLL (in development builds, replace the DLL beside the EXE). Reverse engineering to debug "
         "such changes is permitted."
     )
     return [bundled[name] for name in required] + legacy.cargo_entries(crates, upstream)

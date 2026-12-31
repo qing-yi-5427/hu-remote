@@ -4,13 +4,12 @@
 use std::{ffi::c_void, ptr::NonNull};
 
 use ard_core::hp_media::{AUDIO_SAMPLES, AUDIO_SPECIFIC_CONFIG};
-use libloading::os::windows::{
-    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library,
-};
+use libloading::os::windows::Library;
 
 use super::{AudioError, Stereo};
 
-pub(super) const LIBRARY_NAME: &str = "hu-avcodec-aac.dll";
+#[cfg(test)]
+pub(super) use macdesk_studio::codec_library::NAME as LIBRARY_NAME;
 
 type Open = unsafe extern "C" fn(*const u8, usize) -> *mut c_void;
 type Decode = unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut f32, usize) -> i32;
@@ -25,20 +24,7 @@ pub(super) struct Decoder {
 
 impl Decoder {
     pub(super) fn library() -> Result<Library, AudioError> {
-        let mut path = std::env::current_exe().map_err(|_| AudioError::Library)?;
-        if !path.is_absolute() || !path.pop() {
-            return Err(AudioError::Library);
-        }
-        path.push(LIBRARY_NAME);
-        // SAFETY: Trust the same directory as the executable, and system
-        // DLLs for imports. No working directory or PATH search.
-        unsafe {
-            Library::load_with_flags(
-                path.as_path(),
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-            .map_err(|_| AudioError::Library)
-        }
+        macdesk_studio::codec_library::load().map_err(|_| AudioError::Library)
     }
 
     pub fn open() -> Result<Self, AudioError> {

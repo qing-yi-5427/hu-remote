@@ -11,7 +11,7 @@ name = "hu-remote"
 path = "src/main.rs"
 
 [features]
-default = ["legacy"]
+default = []
 legacy = ["macdesk-studio/legacy"]
 qa = ["macdesk-studio/qa", "ard-core/qa"]
 

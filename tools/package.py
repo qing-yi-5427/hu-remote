@@ -134,9 +134,9 @@ def main():
     info=run("rustc","-vV",output=True).decode()
     if f"host: {TARGET}" not in info:
         raise SystemExit("This release script requires the Windows x64 MSVC host toolchain.")
-    subprocess.run(["cargo","build","-p","ard-desktop","--release","--locked"],
+    subprocess.run(["cargo","build","-p","ard-desktop","--features","legacy","--release","--locked"],
                    cwd=ROOT, env=release_environment(ROOT), check=True)
-    metadata=json.loads(run("cargo","metadata","--locked","--format-version","1","--filter-platform",TARGET,output=True))
+    metadata=json.loads(run("cargo","metadata","--features","ard-desktop/legacy","--locked","--format-version","1","--filter-platform",TARGET,output=True))
     out.mkdir(parents=True,exist_ok=True)
     public_executable = out / EXECUTABLE
     # Keep the current portable installation intact on copy failure.
