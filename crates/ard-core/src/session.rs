@@ -236,6 +236,10 @@ pub(crate) struct Shared {
     pub(crate) clipboard_id: AtomicU32,
     pub(crate) clipboard_sync: AtomicBool,
     pub(crate) clipboard_caller_requests: AtomicBool,
+    // 服务器粘贴板为惰性数据，Mac 粘贴时会按需再次拉取最近一次发送的文本
+    pub(crate) last_clipboard: Mutex<Option<Zeroizing<String>>>,
+    // 本轮文本已因服务器只回承诺列表而补交过，避免轮询触发重复补交
+    pub(crate) promise_delivery_done: AtomicBool,
     socket: TcpStream,
     closed: AtomicBool,
     viewport: AtomicU64,
@@ -776,6 +780,8 @@ fn open_session(
         clipboard_id: AtomicU32::new(0),
         clipboard_sync: AtomicBool::new(false),
         clipboard_caller_requests: AtomicBool::new(false),
+        last_clipboard: Mutex::new(None),
+        promise_delivery_done: AtomicBool::new(false),
         socket,
         closed: AtomicBool::new(false),
         viewport: AtomicU64::new(0),
@@ -866,6 +872,8 @@ mod tests {
                 clipboard_id: AtomicU32::new(0),
                 clipboard_sync: AtomicBool::new(false),
                 clipboard_caller_requests: AtomicBool::new(false),
+                last_clipboard: Mutex::new(None),
+                promise_delivery_done: AtomicBool::new(false),
                 socket,
                 closed: AtomicBool::new(false),
                 viewport: AtomicU64::new(0),
@@ -968,6 +976,54 @@ mod tests {
         assert!(matches!(read(), Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
         assert_eq!(rfb.shared.clipboard_id.load(Ordering::Acquire), 2);
         assert!(rfb.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn mac_paste_pull_resends_the_last_sent_clipboard() {
+        use flate2::read::ZlibDecoder;
+        use std::io::Read;
+
+        let mut rfb = MemoryRfb::new();
+        let pull = |status: u16, rfb: &mut MemoryRfb| {
+            let mut data = vec![0x14, 0, 0, 4, 0, 0];
+            data.extend_from_slice(&status.to_be_bytes());
+            let mut encrypted = Vec::new();
+            Tunnel::new(&[17; 16], [4; 16])
+                .write(&mut encrypted, &data)
+                .unwrap();
+            let mut inbound = Inbound {
+                inner: encrypted.as_slice(),
+                tunnel: Some(Tunnel::new(&[17; 16], [4; 16])),
+            };
+            rfb.protocol
+                .read_message(&mut inbound, &rfb.outbound, &rfb.shared)
+        };
+        // 同步未启用时不响应拉取。
+        rfb.shared.clipboard_sync.store(false, Ordering::Release);
+        pull(3, &mut rfb).unwrap();
+        let silent = rfb.outbound.lock().unwrap().inner.len();
+
+        rfb.shared.clipboard_sync.store(true, Ordering::Release);
+        rfb.shared.clipboard_id.store(5, Ordering::Release);
+        pull(3, &mut rfb).unwrap();
+        assert_eq!(rfb.outbound.lock().unwrap().inner.len(), silent);
+
+        Input::Clipboard(Zeroizing::new("发给 Mac".into()))
+            .send(&rfb.outbound, &rfb.shared, &mut PointerState::default())
+            .unwrap();
+        let sent = rfb.outbound.lock().unwrap().inner.len();
+        pull(3, &mut rfb).unwrap();
+        let outbound = rfb.outbound.lock().unwrap();
+        let reply = &outbound.inner[sent..];
+        assert!(reply.starts_with(&[0x1f, 0, 0, 0]));
+        assert_eq!(&reply[4..8], &5u32.to_be_bytes());
+        let plain = u32::from_be_bytes(reply[8..12].try_into().unwrap()) as usize;
+        let packed = u32::from_be_bytes(reply[12..16].try_into().unwrap()) as usize;
+        assert_eq!(reply.len(), 16 + packed);
+        let mut board = vec![0; plain];
+        ZlibDecoder::new(&reply[16..]).read_exact(&mut board).unwrap();
+        let board = String::from_utf8_lossy(&board);
+        assert!(board.contains("public.utf8-plain-text") && board.contains("发给 Mac"));
     }
 
     #[test]

@@ -311,12 +311,28 @@ fn native_rsa_session_requires_tunnel_then_transfers_pixels_input_and_clipboard(
                 assert_eq!(&bytes[4..], &keysym.to_be_bytes());
             }
         }
+        let text = "剪贴板\n🦀";
+        // 客户端以 Apple 0x1f 打包粘贴板写入，zlib 以 sync flush 结束
         assert_eq!(reader.u8().unwrap(), 0x1f);
-        let header = reader.array::<15>().unwrap();
-        let length = u32::from_be_bytes(header[11..15].try_into().unwrap()) as usize;
-        let mut echoed = vec![0x1f];
-        echoed.extend_from_slice(&header);
-        echoed.extend(reader.read_bytes(length, 1024).unwrap());
+        assert_eq!(reader.array::<3>().unwrap(), [0, 0, 0]);
+        assert_eq!(reader.u32().unwrap(), 0);
+        let plain = reader.u32().unwrap() as usize;
+        let packed = reader.u32().unwrap() as usize;
+        let payload = reader.read_bytes(packed, 1 << 20).unwrap();
+        assert_eq!(&payload[payload.len() - 4..], &[0, 0, 0xff, 0xff]);
+        let mut board = vec![0u8; plain];
+        flate2::read::ZlibDecoder::new(&payload[..])
+            .read_exact(&mut board)
+            .unwrap();
+        assert_eq!(board.len(), 42 + text.len());
+        assert!(board.ends_with(text.as_bytes()));
+        let mut echoed = vec![0x1f, 0, 0, 0, 0, 0, 0, 0];
+        echoed.extend_from_slice(&(board.len() as u32).to_be_bytes());
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&board).unwrap();
+        let payload = encoder.finish().unwrap();
+        echoed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        echoed.extend_from_slice(&payload);
         outbound.write(&mut socket, &echoed).unwrap();
         assert_eq!(reader.array::<8>().unwrap(), [21, 0, 0, 1, 0, 0, 0, 0]);
         outbound

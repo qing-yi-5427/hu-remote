@@ -228,10 +228,11 @@ impl Input {
             Self::Scroll { .. } => (),
             Self::Clipboard(text) => {
                 if shared.native {
-                    send(
-                        writer,
-                        &native_clipboard(shared.clipboard_id.load(Ordering::Acquire), &text)?,
-                    )?;
+                    // Apple 打包粘贴板写入；zlib 以 sync flush 结束
+                    let id = shared.clipboard_id.load(Ordering::Acquire);
+                    send(writer, &native_clipboard(id, &text, false)?)?;
+                    *shared.last_clipboard.lock().unwrap() = Some(text);
+                    shared.promise_delivery_done.store(false, Ordering::Release);
                 } else {
                     let mut data = Zeroizing::new(vec![6, 0, 0, 0]);
                     data.extend_from_slice(&(text.chars().count() as u32).to_be_bytes());
@@ -299,7 +300,7 @@ fn clipboard_sync(enabled: bool) -> [u8; 8] {
     [0x15, 0, 0, u8::from(enabled), 0, 0, 0, 0]
 }
 
-fn native_clipboard(id: u32, text: &str) -> io::Result<Zeroizing<Vec<u8>>> {
+fn native_clipboard(id: u32, text: &str, promise: bool) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut board = Zeroizing::new(Vec::with_capacity(20 + PASTEBOARD_TEXT.len() + text.len()));
     board.extend_from_slice(&1_u32.to_be_bytes());
     board.extend_from_slice(&(PASTEBOARD_TEXT.len() as u32).to_be_bytes());
@@ -307,10 +308,11 @@ fn native_clipboard(id: u32, text: &str) -> io::Result<Zeroizing<Vec<u8>>> {
     board.extend_from_slice(&[0; 8]);
     board.extend_from_slice(&(text.len() as u32).to_be_bytes());
     board.extend_from_slice(text.as_bytes());
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(&board)?;
-    let payload = Zeroizing::new(encoder.finish()?);
-    let mut message = Zeroizing::new(vec![0x1f, 0, 0, 0]);
+    // 与 Apple 原生一致：归档只做 sync flush，不写 zlib 结束块
+    let payload = Zeroizing::new(encoder.flush_finish()?);
+    let mut message = Zeroizing::new(vec![0x1f, 0, u8::from(promise), 0]);
     message.extend_from_slice(&id.to_be_bytes());
     message.extend_from_slice(&(board.len() as u32).to_be_bytes());
     message.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -335,15 +337,60 @@ fn parse_pasteboard(mut value: &[u8]) -> io::Result<Option<String>> {
             value.skip(data)?;
         }
         let length = value.u32()? as usize;
-        if name == PASTEBOARD_TEXT {
-            let text = value
-                .get(..length)
-                .ok_or_else(|| invalid("Mac 剪贴板格式无效。"))?;
-            return Ok(Some(String::from_utf8_lossy(text).into_owned()));
+        let data = value
+            .get(..length)
+            .ok_or_else(|| invalid("Mac 剪贴板格式无效。"))?;
+        let text = if name == PASTEBOARD_TEXT {
+            Some(String::from_utf8_lossy(data).into_owned())
+        } else if name == b"public.plain-text" || name == b"NSStringPboardType" {
+            Some(decode_plain_text(data))
+        } else if name == b"public.utf16-plain-text" || name == b"public.utf16-external-plain-text" {
+            Some(decode_utf16_text(data))
+        } else {
+            None
+        };
+        if let Some(text) = text {
+            return Ok(Some(text));
         }
-        value.skip(length)?;
+        value = &value[length..];
     }
     Ok(None)
+}
+
+fn decode_plain_text(data: &[u8]) -> String {
+    match std::str::from_utf8(data) {
+        Ok(text) => text.to_owned(),
+        Err(_) => data.iter().map(|&byte| char::from(byte)).collect(),
+    }
+}
+
+fn decode_utf16_text(data: &[u8]) -> String {
+    let (body, big_endian) = match data {
+        [0xfe, 0xff, rest @ ..] => (rest, true),
+        [0xff, 0xfe, rest @ ..] => (rest, false),
+        _ => {
+            let big = data
+                .chunks_exact(2)
+                .filter(|pair| pair[0] == 0 && pair[1] != 0)
+                .count();
+            let little = data
+                .chunks_exact(2)
+                .filter(|pair| pair[1] == 0 && pair[0] != 0)
+                .count();
+            (data, big >= little)
+        }
+    };
+    let units: Vec<u16> = body
+        .chunks_exact(2)
+        .map(|pair| {
+            if big_endian {
+                u16::from_be_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_le_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 pub(crate) struct Protocol {
@@ -408,7 +455,7 @@ impl Protocol {
             }
             4 | 7 if shared.native => (),
             0x14 if shared.native => self.state_change(reader, writer, shared)?,
-            0x1f if shared.native => self.receive_clipboard(reader, shared)?,
+            0x1f if shared.native => self.receive_clipboard(reader, writer, shared)?,
             0x1e | 0x20 | 0x22 if shared.native => skip_transfer(reader, kind)?,
             0x51 if shared.native => {
                 self.display_info2(reader, 0, 0, shared)?;
@@ -591,6 +638,16 @@ impl Protocol {
                     )?;
                 }
             }
+            // Mac 粘贴时服务器拉取客户端剪贴板，需补发最近发送的文本
+            3 if reader.tunnel.is_some() && shared.clipboard_sync.load(Ordering::Acquire) => {
+                let text = shared.last_clipboard.lock().unwrap().clone();
+                if let Some(text) = text {
+                    send(
+                        writer,
+                        &native_clipboard(shared.clipboard_id.load(Ordering::Acquire), &text, false)?,
+                    )?;
+                }
+            }
             4 if self.pixels.width > 0 && self.pixels.height > 0 => {
                 send(writer, &auto_update(self.pixels.width, self.pixels.height))?
             }
@@ -611,9 +668,12 @@ impl Protocol {
     fn receive_clipboard(
         &mut self,
         reader: &mut Inbound<impl Read>,
+        writer: &Mutex<Outbound<impl Write>>,
         shared: &Shared,
     ) -> io::Result<()> {
-        reader.skip(3)?;
+        reader.skip(1)?;
+        reader.skip(1)?;
+        reader.skip(1)?;
         let id = reader.u32()?;
         let plain = reader.u32()? as usize;
         let size = reader.u32()? as usize;
@@ -646,6 +706,19 @@ impl Protocol {
             }
         };
         shared.clipboard_id.store(id, Ordering::Release);
+        // 服务器返回纯承诺列表（plain=0）时补交已发送的全文数据，同一文本只补交一次
+        if plain == 0
+            && size > 0
+            && shared.clipboard_sync.load(Ordering::Acquire)
+            && !shared.promise_delivery_done.load(Ordering::Acquire)
+            && let Some(text) = shared.last_clipboard.lock().unwrap().clone()
+        {
+            shared.promise_delivery_done.store(true, Ordering::Release);
+            send(
+                writer,
+                &native_clipboard(shared.clipboard_id.load(Ordering::Acquire), &text, false)?,
+            )?;
+        }
         if matches!(reply, Event::Clipboard(_))
             || shared.clipboard_caller_requests.load(Ordering::Acquire)
         {

@@ -293,7 +293,8 @@ impl Clipboard {
             None
         };
         if self.state.update(enabled, focused, sequence) {
-            let _ = control.set_clipboard_notifications(self.state.active && self.to_windows);
+            // 服务器侧同步保持开启，失焦不再发 0；接收由客户端自行过滤。
+            let _ = control.set_clipboard_notifications(enabled && self.to_windows);
             self.next_work = Instant::now();
             self.next_remote = self.next_work;
             self.last_activity = self.next_work;
@@ -427,7 +428,8 @@ impl Clipboard {
         explicit: bool,
         automatic: bool,
     ) -> Result<(), String> {
-        if !self.to_mac || !self.state.active {
+        // 自动轮询在失焦时也跟踪发送；手动发送要求窗口激活。
+        if !self.to_mac || (!automatic && !self.state.active) {
             return Err("剪贴板发送已暂停。".into());
         }
         let (sequence, text) = windows_text().map_err(str::to_owned)?;
@@ -478,10 +480,10 @@ impl Clipboard {
 
     pub fn poll(&mut self, ctx: &egui::Context, control: &SessionControl) -> Option<&'static str> {
         let now = Instant::now();
+        // 接收侧仅在聚焦时进行；本地复制始终跟踪发送。
         if !self.state.active && !self.state.finishing_copy(now) {
             self.state.deliberate = None;
             self.state.invalidate_receive();
-            return None;
         }
         let mut notice = std::mem::take(&mut self.paste_error)
             .then_some("未能同步本地文本，已取消粘贴。请重试或暂停同步后粘贴 Mac 内容。");
@@ -489,8 +491,8 @@ impl Clipboard {
             self.next_work = now + LOCAL_POLL;
             let sequence = raw::seq_num();
             if self.state.local_changed(sequence) {
-                if !self.state.active {
-                    // Leave a newer Windows copy untouched for the next focus.
+                if !self.state.active && self.state.finishing_copy(now) {
+                    // 粘贴收尾期间的新本地复制，放弃接收等待下次聚焦。
                     self.state.deliberate = None;
                     self.state.invalidate_receive();
                     return None;
