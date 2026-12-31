@@ -328,7 +328,7 @@ fn unmatched_ctrl_v_is_not_recovered_after_blur_or_ime() {
         let mut sync = |_| panic!("paste was cancelled");
         let sent = edges(&mut h, Some(Key::V), Modifiers::CTRL, &[cancel], &mut sync);
         assert!(sent.is_empty());
-        assert!(h.input.pressed.is_empty() && h.state().pending_paste.is_none());
+        assert!(h.input.pressed.is_empty() && h.input.pending_paste.is_none());
         let sent = edges(
             &mut h,
             None,

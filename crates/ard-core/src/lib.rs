@@ -134,6 +134,9 @@ pub enum Event {
     FrameReady,
     Clipboard(String),
     ClipboardChanged,
+    /// Apple requests completion of a previous local publication. This
+    /// never grants permission to read or share new clipboard contents.
+    ClipboardDataNeeded,
     ClipboardUnavailable,
     ClipboardTooLarge,
     Cursor(Cursor),

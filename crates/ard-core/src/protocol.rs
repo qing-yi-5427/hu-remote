@@ -1162,6 +1162,14 @@ impl Protocol {
                     request_clipboard(writer, shared, grant, false, false)?;
                 }
             }
+            3 if reader.tunnel.is_some()
+                && shared.clipboard_caller_requests.load(Ordering::Acquire)
+                && grant.valid(shared) =>
+            {
+                // The publishing application owns consent, focus and the
+                // current local copy. Never cache or replay text here.
+                shared.send_event(Event::ClipboardDataNeeded);
+            }
             4 if self.pixels.width > 0 && self.pixels.height > 0 => {
                 send(writer, &auto_update(self.pixels.width, self.pixels.height))?
             }

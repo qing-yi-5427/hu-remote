@@ -1231,7 +1231,7 @@ fn image_paste_honors_cross_frame_keydown_and_cancels_on_blur_or_ime() {
             &mut send,
             &mut sync,
         );
-        assert_eq!(h.state().pending_paste, Some(Modifiers::CTRL));
+        assert_eq!(h.input.pending_paste, Some(Modifiers::CTRL));
         let events = match interrupt {
             Some("blur") => vec![Event::WindowFocused(false)],
             Some("ime") => vec![
@@ -1275,7 +1275,7 @@ fn image_paste_honors_cross_frame_keydown_and_cancels_on_blur_or_ime() {
             usize::from(matches!(interrupt, None | Some("paste"))),
             "{interrupt:?}"
         );
-        assert_eq!(h.state().pending_paste, None);
+        assert_eq!(h.input.pending_paste, None);
         assert!(
             out.iter().all(|event| matches!(event, Remote(COMMAND, _))),
             "{out:?}"

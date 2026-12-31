@@ -164,6 +164,11 @@ impl EventQueue {
             {
                 return Admission::Accepted;
             }
+            Event::ClipboardDataNeeded
+                if matches!(state.events.back(), Some(Event::ClipboardDataNeeded)) =>
+            {
+                return Admission::Accepted;
+            }
             Event::FrameReady | Event::Bell => (),
             Event::Cursor(_) | Event::SystemCursor(_) => {
                 if let Some(index) = state.events.iter().position(is_cursor) {

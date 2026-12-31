@@ -370,6 +370,10 @@ impl Viewer {
                 self.update_clipboard_focus(ctx);
                 self.clipboard.changed();
             }
+            Event::ClipboardDataNeeded => {
+                self.update_clipboard_focus(ctx);
+                self.clipboard.supply_previous(&self.control);
+            }
             Event::Cursor(cursor) => self.cursor = Some(cursor_texture(ctx, cursor)),
             Event::SystemCursor(cursor) => {
                 self.cursor = None;
@@ -1037,7 +1041,16 @@ impl Viewer {
                         .as_ref()
                         .map_or(TextureOptions::LINEAR, |tex| tex.options);
                     self.paint_frame(ctx, frame, options);
-                    self.suspend_canvas(ctx);
+                    if self.has_frame() && !ctx.input(|i| i.focused) {
+                        // Minimizing can briefly leave no drawable canvas.
+                        // Pause like Alt+Tab so a Windows copy made while
+                        // away is still new when the user returns.
+                        self.prepare_dialog();
+                        self.input.suspend_buttons(ctx);
+                        self.update_clipboard_focus(ctx);
+                    } else {
+                        self.suspend_canvas(ctx);
+                    }
                     return;
                 };
                 let shortcut = Pan::shortcut(&self.profile);

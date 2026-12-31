@@ -320,8 +320,12 @@ fn native_rsa_session_requires_tunnel_then_transfers_pixels_input_and_clipboard(
         outbound.write(&mut socket, &echoed).unwrap();
         assert_eq!(reader.array::<8>().unwrap(), [21, 0, 0, 1, 0, 0, 0, 0]);
         outbound
+            .write(&mut socket, &[0x14, 0, 0, 4, 0, 0, 0, 3])
+            .unwrap();
+        outbound
             .write(&mut socket, &[0x14, 0, 0, 4, 0, 0, 0, 2])
             .unwrap();
+        assert_eq!(reader.read_bytes(echoed.len(), 1024).unwrap(), echoed);
         assert_eq!(reader.array::<8>().unwrap(), [11, 0, 0, 0, 0, 0, 0, 0]);
         // A large pasteboard and the next screen update can share a tunnel
         // packet. None of the pasteboard's bytes are RFB message types.
@@ -363,6 +367,11 @@ fn native_rsa_session_requires_tunnel_then_transfers_pixels_input_and_clipboard(
         _ => panic!("missing clipboard event"),
     }
     session.control.set_clipboard_notifications(true).unwrap();
+    assert!(matches!(
+        session.events.recv_timeout(Duration::from_secs(4)).unwrap(),
+        Event::ClipboardDataNeeded
+    ));
+    session.control.clipboard("剪贴板\n🦀").unwrap();
     assert!(matches!(
         session.events.recv_timeout(Duration::from_secs(4)).unwrap(),
         Event::ClipboardChanged

@@ -118,6 +118,9 @@ pub struct RemoteInput {
     releases: releases::Observer,
     suspended: releases::Suspended,
     paste_pending_release: bool,
+    // egui may omit Paste. Carry only the physical modifier snapshot
+    // across frames until V is released, never the clipboard contents.
+    pending_paste: Option<Modifiers>,
     deferred: Option<deferred::Pending>,
     studio: Option<Box<studio::Studio>>,
 }
@@ -185,6 +188,7 @@ impl RemoteInput {
         self.captured = false;
         self.shortcuts = clipboard_keys::Capture::default();
         self.paste_pending_release = false;
+        self.pending_paste = None;
         self.scroll = Vec2::ZERO;
         if let Some(s) = self.studio.as_mut() {
             s.cancel(send);
@@ -253,7 +257,7 @@ impl RemoteInput {
             }
         }
         let shortcuts = self.shortcuts.drain();
-        let observed_paste = self.studio.is_some() && options.sync_clipboard && {
+        let observed_paste = options.sync_clipboard && {
             let mut probe = shortcuts;
             probe.take(Key::V).is_some()
         };
@@ -285,15 +289,14 @@ impl RemoteInput {
                                     pressed: true,
                                     ..
                                 }
-                        ) || self.studio.is_some()
-                            && matches!(
-                                event,
-                                Event::Key {
-                                    key: Key::V,
-                                    pressed: false,
-                                    ..
-                                }
-                            )
+                        ) || matches!(
+                            event,
+                            Event::Key {
+                                key: Key::V,
+                                pressed: false,
+                                ..
+                            }
+                        )
                     })
             {
                 // The application clipboard owns both sync directions. The
@@ -447,10 +450,10 @@ impl RemoteInput {
             } else if self.captured {
                 native.recover_paste(events, &mut shortcuts);
             }
-            if !options.sync_clipboard || s.keys.composing {
-                s.pending_paste = None;
-            }
             s.tick(send);
+        }
+        if !options.sync_clipboard || self.studio.as_ref().is_some_and(|s| s.keys.composing) {
+            self.pending_paste = None;
         }
         self.touch_tick(screen, options.reverse_scroll, send);
         let mut skip_before = 0;
@@ -757,7 +760,7 @@ impl RemoteInput {
                         physical_key.unwrap_or(*key)
                     };
                     let pending_paste = if *key == Key::V {
-                        self.studio.as_mut().and_then(|s| s.pending_paste.take())
+                        self.pending_paste.take()
                     } else {
                         None
                     };
@@ -776,10 +779,8 @@ impl RemoteInput {
                     {
                         self.modifiers(send, mapped(local, false));
                         if let Some(symbol) = local_symbol(original, local.shift) {
-                            let studio_paste = self.studio.is_some()
-                                && options.sync_clipboard
-                                && original == Key::V;
-                            self.press(send, sync, studio_paste, None, symbol);
+                            let paste = options.sync_clipboard && original == Key::V;
+                            self.press(send, sync, paste, None, symbol);
                         }
                         self.modifiers(send, mapped(*modifiers, win));
                         continue;
@@ -881,7 +882,7 @@ impl RemoteInput {
                             egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_) => {
                                 s.keys.composing = true;
                                 s.keys.release_held(send);
-                                s.pending_paste = None;
+                                self.pending_paste = None;
                                 s.waiting_paste_key = None;
                                 self.paste_pending_release = false;
                                 shortcuts = Default::default();
@@ -917,7 +918,7 @@ impl RemoteInput {
                     };
                     let observed = shortcuts.take(letter);
                     let confirmed = self.studio.is_some() && native.matched && observed.is_some();
-                    let pending = self.studio.as_mut().and_then(|s| s.pending_paste.take());
+                    let pending = self.pending_paste.take();
                     if self.studio.as_ref().is_some_and(|s| s.keys.composing) {
                         continue;
                     }
@@ -974,15 +975,14 @@ impl RemoteInput {
         }
         if self.captured && self.studio.is_some() {
             self.native_keys(&mut native, None, options, send, sync);
-            if self.captured
-                && options.sync_clipboard
-                && !self.paste_pending_release
-                && let Some(s) = self.studio.as_mut()
-                && !s.keys.composing
-                && let Some((Key::V, mods)) = shortcuts.take(Key::V)
-            {
-                s.pending_paste = Some(mods);
-            }
+        }
+        if self.captured
+            && options.sync_clipboard
+            && !self.paste_pending_release
+            && !self.studio.as_ref().is_some_and(|s| s.keys.composing)
+            && let Some((Key::V, mods)) = shortcuts.take(Key::V)
+        {
+            self.pending_paste = Some(mods);
         }
         if self.captured
             && options.send_modifiers
@@ -1588,28 +1588,39 @@ mod keyboard_tests {
     }
 
     #[test]
-    fn no_windows_text_still_sends_one_chord_after_fast_ctrl_release_without_sync() {
+    fn fast_ctrl_release_sends_one_chord_and_respects_sync() {
         let mut seen = clipboard_keys::Frame::default();
         seen.push(Key::V, Modifiers::CTRL);
         let release = key(Key::V, false, Modifiers::NONE);
-        let mut input = captured();
-        assert_eq!(
-            frame_with(
-                &mut input,
-                "mco",
-                Modifiers::NONE,
-                std::slice::from_ref(&release),
-                Some(true),
-                seen
-            ),
-            [
-                Down(COMMAND),
-                Down(b'v'.into()),
-                Up(b'v'.into()),
-                Up(COMMAND)
-            ]
-        );
-        assert!(frame(&mut input, "mco", Modifiers::NONE, &[release], Some(true)).is_empty());
+        for sync in [None, Some(true)] {
+            let mut input = captured();
+            let mut expected = vec![Down(COMMAND)];
+            if sync.is_some() {
+                expected.push(Paste);
+            }
+            expected.extend([Down(b'v'.into()), Up(b'v'.into()), Up(COMMAND)]);
+            assert_eq!(
+                frame_with(
+                    &mut input,
+                    "mco",
+                    Modifiers::NONE,
+                    std::slice::from_ref(&release),
+                    sync,
+                    seen
+                ),
+                expected
+            );
+            assert!(
+                frame(
+                    &mut input,
+                    "mco",
+                    Modifiers::NONE,
+                    std::slice::from_ref(&release),
+                    sync
+                )
+                .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -1703,6 +1714,46 @@ mod keyboard_tests {
                     [Down(COMMAND), Down(symbol.into()), Up(symbol.into())]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn original_screen_confirmed_ctrl_v_checks_local_text_before_the_key() {
+        // The native observer saw keydown. egui can omit Paste if the
+        // clipboard was briefly busy, leaving just the key release.
+        let mut keys = clipboard_keys::Frame::default();
+        keys.push(Key::V, Modifiers::CTRL);
+        for accepted in [false, true] {
+            let actual = frame_with(
+                &mut captured(),
+                "mco",
+                Modifiers::CTRL,
+                &[key(Key::V, false, Modifiers::CTRL)],
+                Some(accepted),
+                keys,
+            );
+            let mut expected = vec![Down(COMMAND), Paste];
+            if accepted {
+                expected.extend([Down(b'v'.into()), Up(b'v'.into())]);
+            }
+            assert_eq!(actual, expected);
+            let mut input = captured();
+            let mut split = frame_with(
+                &mut input,
+                "mco",
+                Modifiers::CTRL,
+                &[],
+                Some(accepted),
+                keys,
+            );
+            split.extend(frame(
+                &mut input,
+                "mco",
+                Modifiers::CTRL,
+                &[key(Key::V, false, Modifiers::CTRL)],
+                Some(accepted),
+            ));
+            assert_eq!(split, expected);
         }
     }
 

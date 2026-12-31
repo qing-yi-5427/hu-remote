@@ -77,6 +77,7 @@ struct State {
     copy_started: Option<Instant>,
     seen_mac: Option<Option<u64>>,
     sent_windows: Option<(Sequence, u64)>,
+    supply_until: Option<Instant>,
     requested: Option<Request>,
     deliberate: Option<(RequestKind, Instant)>,
     incoming: Option<Incoming>,
@@ -92,6 +93,7 @@ impl State {
             copy_started: None,
             seen_mac: None,
             sent_windows: None,
+            supply_until: None,
             requested: None,
             deliberate: None,
             incoming: None,
@@ -131,6 +133,9 @@ impl State {
             self.invalidate_receive();
         }
         let active = enabled && focused;
+        if !active {
+            self.supply_until = None;
+        }
         if self.active == active {
             return false;
         }
@@ -176,8 +181,22 @@ impl State {
         self.prefer_mac = None;
         self.copy_started = None;
         self.sent_windows = sent.map(|value| (sequence, value));
+        self.supply_until = sent.map(|_| Instant::now() + RETRY_WINDOW);
         self.deliberate = None;
         self.invalidate_receive();
+    }
+
+    // At most one short-lived re-supply of a copy we already sent. A
+    // server request cannot turn a new or pre-existing copy into a send.
+    fn claim_supply(&mut self, current: Sequence, now: Instant) -> Option<u64> {
+        let expires = self.supply_until.take()?;
+        let (expected, hash) = self.sent_windows?;
+        (now < expires
+            && self.active
+            && self.prefer_mac.is_none()
+            && current.is_some()
+            && expected == current)
+            .then_some(hash)
     }
 
     fn mac_copy(&mut self, sequence: Sequence, due: Instant) {
@@ -443,6 +462,11 @@ impl Clipboard {
             self.next_work = Instant::now();
             self.next_remote = self.next_work;
             self.last_activity = self.next_work;
+            if self.state.active {
+                // A static desktop may not produce another frame if the
+                // OS foreground check lags the first focus event.
+                ctx.request_repaint_after(LOCAL_POLL);
+            }
         }
     }
 
@@ -620,6 +644,23 @@ impl Clipboard {
         }
     }
 
+    pub fn supply_previous(&mut self, control: &SessionControl) {
+        if !self.send_allowed(control) || self.images.as_ref().is_some_and(ImageSync::blocked) {
+            self.state.supply_until = None;
+            return;
+        }
+        let sequence = raw::seq_num();
+        let Some(sent) = self.state.claim_supply(sequence, Instant::now()) else {
+            return;
+        };
+        if let Ok(LocalText::Text(value)) = windows_text(sequence, || self.send_allowed(control))
+            && signature(&value) == sent
+            && same_copy(sequence, raw::seq_num(), self.send_allowed(control))
+        {
+            let _ = control.clipboard(&value);
+        }
+    }
+
     pub fn send(&mut self, control: &SessionControl, explicit: bool) -> Result<(), String> {
         if !self.send_allowed(control) {
             return Err("剪贴板发送已暂停。".into());
@@ -659,6 +700,15 @@ impl Clipboard {
         }
         let text = match text {
             LocalText::Text(value) => Some(value),
+            // In the text-only viewer an image-only Windows clipboard
+            // still allows a deliberate paste of the Mac's own content.
+            LocalText::Missing
+                if !automatic
+                    && !explicit
+                    && self.images.as_ref().is_none_or(|i| !i.syncs_images()) =>
+            {
+                return Ok(true);
+            }
             LocalText::Missing => None,
             LocalText::TooLarge => {
                 self.state.local_handled(sequence, None);
@@ -667,7 +717,9 @@ impl Clipboard {
         };
         let owner = self.owner;
         let grant = self.grant.clone();
-        self.send_observed(sequence, text, explicit, |text| {
+        // A foreground paste must order text before Command-V even when
+        // an earlier automatic update was retracted on focus loss.
+        self.send_observed(sequence, text, !automatic, |text| {
             // Hashing or delayed text rendering may have taken time.
             if !same_copy(
                 sequence,
@@ -712,7 +764,11 @@ impl Clipboard {
         match send(&text) {
             Ok(()) => {
                 self.state.local_handled(sequence, Some(fingerprint));
-                self.note_activity(Instant::now());
+                let now = Instant::now();
+                self.note_activity(now);
+                // A refocus also schedules an immediate pull. Let the Mac
+                // apply the local publication before polling its old text.
+                self.next_remote = now + REMOTE_POLL;
                 Ok(())
             }
             Err(error) => {
@@ -1414,6 +1470,38 @@ mod tests {
         let prompt = clipboard.next_remote;
         clipboard.incoming_at(ClipboardReply::Missing, true, sequence, prompt);
         assert_eq!(clipboard.next_remote, prompt);
+    }
+
+    #[test]
+    fn mac_can_request_only_the_last_active_windows_publication_once() {
+        let mut s = State::new();
+        let old = NonZeroU32::new(4);
+        let seq = NonZeroU32::new(5);
+        let hash = signature("Windows → 原屏 🦀");
+        s.update(true, true, old);
+        assert!(s.claim_supply(old, Instant::now()).is_none());
+        for case in 0..7 {
+            s.local_handled(seq, Some(hash));
+            let mut now = Instant::now();
+            let mut current = seq;
+            match case {
+                0 => now += RETRY_WINDOW,
+                1 => current = NonZeroU32::new(6),
+                2 => {
+                    s.update(true, false, None);
+                    s.update(true, true, seq);
+                }
+                3 => {
+                    s.update(false, true, seq);
+                    s.update(true, true, seq);
+                }
+                4 => s.mac_copy(seq, now),
+                5 => s.local_handled(seq, None),
+                _ => {}
+            }
+            assert_eq!(s.claim_supply(current, now), (case == 6).then_some(hash));
+            assert!(s.claim_supply(seq, now).is_none());
+        }
     }
 
     #[test]
