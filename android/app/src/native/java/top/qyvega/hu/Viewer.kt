@@ -64,6 +64,12 @@ internal class Viewer(
     private val resize = Runnable {
         if (!current || !s.ready || !following || window.held || resizing || videoHidden || a.isInPictureInPictureMode ||
             web.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true) return@Runnable
+        // An incoming standard raster also retires the old pointer geometry.
+        // Wait for button-up before requesting either kind of virtual resize.
+        if (web.pipe.dragging) {
+            scheduleResize()
+            return@Runnable
+        }
         val hp = nextMode == "highperf"
         if (hp && !readRequestedDisplay()) return@Runnable
         val next = window.next(requested) { previous ->
@@ -72,12 +78,9 @@ internal class Viewer(
         if (next <= 0L) return@Runnable
         // A successful enqueue says nothing about the writer's state. Verify
         // its accepted mode again after a drag, re-offer or unchanged raster.
-        if (!hp || !web.pipe.dragging) {
-            val queued = SessionNative.resize(handle, epoch, (next ushr 24).toInt(),
-                (next ushr 8).toInt() and 65535, next.toInt() and 255)
-            if (queued && !hp) requested = next
-        }
-        if (hp) scheduleResize()
+        val queued = SessionNative.resize(handle, epoch, (next ushr 24).toInt(),
+            (next ushr 8).toInt() and 65535, next.toInt() and 255)
+        if (hp) scheduleResize() else if (queued) requested = next
     }
     private var exchange: NativeExchange? = null
     private var displays = JSONArray()

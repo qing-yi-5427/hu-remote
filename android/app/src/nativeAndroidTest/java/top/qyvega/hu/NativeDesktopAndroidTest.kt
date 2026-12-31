@@ -410,6 +410,37 @@ class NativeDesktopAndroidTest {
             assertEquals(hold, session.displayState.heldDisplay > 0L)
             assertEquals(peer.resolution, session.profile.resolution)
         }
+        // Holding the mode from the menu must still capture the full
+        // virtual desktop during a drag, then the split layout after release.
+        fun requestedMode(): Long {
+            var size = 0L
+            onActivity { a ->
+                val session = checkNotNull(a.session)
+                val hold = checkNotNull((checkNotNull(session.web).pipe.target as Viewer).windowControl())
+                assertTrue(hold(true))
+                size = session.displayState.heldDisplay
+                assertTrue(hold(false))
+            }
+            return size
+        }
+        val full = requestedMode()
+        input {
+            it.pipe.move(.5f, .5f, false)
+            it.pipe.button(1)
+            it.layoutParams = it.layoutParams.apply { width = it.width / 2 }
+        }
+        SystemClock.sleep(600)
+        input {
+            assertEquals(it.layoutParams.width, it.width)
+            assertTrue(it.pipe.dragging)
+        }
+        assertEquals(full, requestedMode())
+        // Cover another debounce interval after resuming from the menu.
+        SystemClock.sleep(350)
+        input { it.pipe.button(0) }
+        SystemClock.sleep(600)
+        assertNotEquals(full, requestedMode())
+        input { it.layoutParams = it.layoutParams.apply { width = MATCH } }
     }
 
     @Test fun readOnlyQualityIsTemporaryAndFollowsTheAutomaticReconnect() {
