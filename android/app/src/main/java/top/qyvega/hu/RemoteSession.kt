@@ -133,14 +133,20 @@ internal class RemoteSession(
         }
     }
 
-    private val shelf=HorizontalScrollView(a)
+    private val shelf=object : HorizontalScrollView(a) {
+        override fun onGenericMotionEvent(event: MotionEvent): Boolean =
+            super.onGenericMotionEvent(event) || event.isOverlayPointerAction()
+    }
     private var compactIme=false
     private var compactExpanded=false
     private val compactKeys=icon("cmd",t("快捷键"),0xc9202531.toInt(),Color.WHITE,19) {
         compactExpanded=!compactExpanded
         if (!compactExpanded) clearModifiers()
         frame.rootWindowInsets?.let(::insets)
-    }.apply { isFocusable=false }
+    }.apply {
+        isFocusable=false
+        setOnGenericMotionListener { _, event -> event.isOverlayPointerAction() }
+    }
     private var imeHeight=0
     private val held=mutableMapOf<String,TextView>()
     private val timeout=Runnable { fail(t("连接超时"), retry=true) }

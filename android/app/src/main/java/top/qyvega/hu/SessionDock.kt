@@ -13,6 +13,13 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import kotlin.math.abs
 
+// Android sends wheels and physical button changes separately from touch.
+// Unhandled events can fall through a clickable control to the desktop below.
+internal fun MotionEvent.isOverlayPointerAction() = when (actionMasked) {
+    MotionEvent.ACTION_SCROLL, MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> true
+    else -> false
+}
+
 /** Only the small grip takes touches while the remote desktop is in use. */
 internal class SessionDock(private val a: Context) : FrameLayout(a) {
     private val slop = ViewConfiguration.get(a).scaledTouchSlop
@@ -28,7 +35,13 @@ internal class SessionDock(private val a: Context) : FrameLayout(a) {
     var expanded = false
         private set
 
-    val tools = LinearLayout(a).apply {
+    val tools: LinearLayout = object : LinearLayout(a) {
+        override fun dispatchHoverEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) scheduleHide()
+            else this@SessionDock.removeCallbacks(hide)
+            return super.dispatchHoverEvent(event)
+        }
+    }.apply {
         gravity = Gravity.CENTER
         background = shaped(0xd5202531.toInt(),a.dp(28),0x4fffffff)
         pad(4,3)
@@ -39,6 +52,11 @@ internal class SessionDock(private val a: Context) : FrameLayout(a) {
     }
 
     init {
+        // Use the actual children so translation and animation keep their hit
+        // areas aligned, leaving the rest of the top strip available to macOS.
+        for (item in arrayOf(grip, tools)) {
+            item.setOnGenericMotionListener { _, event -> event.isOverlayPointerAction() }
+        }
         val top = Gravity.TOP or Gravity.CENTER_HORIZONTAL
         addView(tools, LayoutParams(WRAP, WRAP, top).apply { topMargin = a.dp(6) })
         addView(grip, LayoutParams(a.dp(64),a.dp(26),top))

@@ -1,9 +1,11 @@
 package top.qyvega.hu
 
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
@@ -11,6 +13,49 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class SessionDockAndroidTest {
+    @Test fun mouseWheelAndButtonsStayOnTheVisibleDock() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { a ->
+                val frame = FrameLayout(a)
+                a.root.addView(frame)
+                var remote = 0
+                frame.addView(View(a).apply {
+                    setOnGenericMotionListener { _, _ -> remote++; true }
+                })
+                val dock = SessionDock(a)
+                dock.tools.addView(View(a),a.dp(120),a.dp(40))
+                frame.addView(dock,FrameLayout.LayoutParams(-1,-2))
+                val w = a.dp(400)
+                val h = a.dp(300)
+                fun layout() {
+                    frame.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY))
+                    frame.layout(0,0,w,h)
+                }
+                fun send(x: Float, y: Float, action: Int) {
+                    val event = MotionEvent.obtain(0,0,action,x,y,0)
+                    event.source = InputDevice.SOURCE_MOUSE
+                    try { assertTrue(frame.dispatchGenericMotionEvent(event)) }
+                    finally { event.recycle() }
+                }
+                layout()
+                send(w/2f,a.dp(5).toFloat(),MotionEvent.ACTION_SCROLL)
+                assertEquals("grip",0,remote)
+                dock.expand()
+                dock.tools.animate().cancel()
+                dock.tools.translationY = 0f
+                layout()
+                val y = dock.tools.y + dock.tools.height/2f
+                for (action in intArrayOf(MotionEvent.ACTION_SCROLL,MotionEvent.ACTION_BUTTON_PRESS,
+                        MotionEvent.ACTION_BUTTON_RELEASE)) send(w/2f,y,action)
+                assertEquals("toolbar",0,remote)
+                send(1f,y,MotionEvent.ACTION_SCROLL)
+                assertEquals("uncovered desktop",1,remote)
+                a.root.removeView(frame)
+            }
+        }
+    }
+
     private fun MainActivity.control(name: String): View? {
         val views = arrayListOf<View>()
         root.findViewsWithText(views,t(name),View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
@@ -81,6 +126,20 @@ class SessionDockAndroidTest {
             runner.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
             await("Back dismisses only the dialog") { it.hasWindowFocus() && it.dialogs.isEmpty() && it.session?.ready==true }
             scenario.onActivity { it.session!!.showTools() }
+            await("toolbar ready") { it.control("更多")?.isLaidOut == true }
+            fun hover(action: Int) = scenario.onActivity { a ->
+                val button = requireNotNull(a.control("更多"))
+                val pos = IntArray(2)
+                button.getLocationInWindow(pos)
+                val event = MotionEvent.obtain(0, SystemClock.uptimeMillis(), action,
+                    pos[0] + button.width/2f, pos[1] + button.height/2f, 0)
+                event.source = InputDevice.SOURCE_MOUSE
+                try { a.window.decorView.dispatchGenericMotionEvent(event) }
+                finally { event.recycle() }
+            }
+            hover(MotionEvent.ACTION_HOVER_ENTER)
+            SystemClock.sleep(4300)
+            hover(MotionEvent.ACTION_HOVER_EXIT)
             await("automatic collapse") { it.control("会话工具") != null && it.control("更多") == null }
             runner.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
             await("Back expands again") { it.control("断开连接") != null && it.dialogs.isEmpty() }
