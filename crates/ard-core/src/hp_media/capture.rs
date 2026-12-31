@@ -174,6 +174,7 @@ struct Timing {
     last_ack: Option<i64>,
     last_mask: u8,
     mask_run: u8,
+    smooth_transitions: bool,
     stable: u8,
     spread_ms: f64,
     repeated: Option<Run>,
@@ -257,6 +258,16 @@ impl Timing {
             4.max((self.spread_ms + 3.0).ceil() as u64)
         } else {
             6.max((self.spread_ms + 5.0).ceil() as u64)
+        };
+        // Crossing a stripe boundary repeatedly switches between the
+        // ordinary deadline and the shorter interactive one. Hold the first
+        // four samples, then advance the probe by at most 1 ms per capture.
+        // A full picture or a newer capture can still release it immediately.
+        let input = if self.smooth_transitions && self.last_mask.count_ones() > 1 {
+            let steady = self.mask_run.saturating_sub(4);
+            input.max(16u64.saturating_sub(u64::from(steady)))
+        } else {
+            input
         };
         Wait {
             normal,
@@ -358,12 +369,19 @@ impl<T> CaptureQueue<T> {
                 last_ack: None,
                 last_mask: 0,
                 mask_run: 0,
+                smooth_transitions: false,
                 stable: 0,
                 spread_ms: 0.0,
                 repeated: None,
                 visible: false,
             },
         })
+    }
+
+    /// Ease into shorter interactive waits when the updated rows change.
+    pub fn smooth_transitions(mut self) -> Self {
+        self.timing.smooth_transitions = true;
+        self
     }
 
     pub fn submit(&mut self, picture: &VideoPicture) -> Result<(), CaptureError> {
@@ -811,7 +829,7 @@ impl<T> CaptureQueue<T> {
         let g = self.groups.remove(&source)?;
         self.decoded_count -= g.mask.count_ones() as usize;
         self.timing.mask_run = if self.timing.last_mask == g.mask {
-            (self.timing.mask_run + 1).min(3)
+            self.timing.mask_run.saturating_add(1)
         } else {
             1
         };

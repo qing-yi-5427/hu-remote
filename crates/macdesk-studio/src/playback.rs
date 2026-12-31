@@ -5,6 +5,7 @@
 mod backend;
 #[cfg(feature = "qa")]
 mod pressure;
+mod wake;
 use crate::native_video::{BATCH, GpuDecoder, Layer, LocalPointer, Output, Position, VideoSurface};
 use ard_core::{
     MediaDelivery, SessionControl, VideoOptions,
@@ -18,7 +19,7 @@ use backend::Backend;
 use std::{
     collections::VecDeque,
     io,
-    sync::{Arc, Condvar, Mutex, Weak, mpsc},
+    sync::{Arc, Mutex, Weak, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -198,7 +199,7 @@ impl Pending {
 #[derive(Default)]
 struct Inbox {
     pending: Mutex<Pending>,
-    wake: Condvar,
+    wake: wake::Wake,
 }
 
 #[derive(Clone, Default)]
@@ -462,7 +463,9 @@ impl Stream {
         nvdec: bool,
         prepared: Option<GpuDecoder>,
     ) -> Result<Self> {
-        let queue = CaptureQueue::new(config).map_err(|_| "invalid negotiated geometry")?;
+        let queue = CaptureQueue::new(config)
+            .map_err(|_| "invalid negotiated geometry")?
+            .smooth_transitions();
         let gpu = match prepared.and_then(|decoder| decoder.activate(config)) {
             Some(gpu) => Backend::Nvdec(Box::new(gpu)),
             None => Backend::open(surface, config, wide, nvdec)?,
@@ -727,7 +730,7 @@ fn run(
         batch.clear();
         let now = Instant::now();
         let mut required = 1;
-        let timeout = stream
+        let deadline = stream
             .as_ref()
             .and_then(|s| {
                 if let Some(until) = s.refresh_until {
@@ -740,22 +743,15 @@ fn run(
                     .and_then(|ms| started.checked_add(Duration::from_millis(ms)));
                 s.queue.deadline(now).into_iter().chain(sample).min()
             })
-            .map_or(Duration::from_millis(250), |at| {
-                at.saturating_duration_since(now)
-            });
+            .unwrap_or(now + Duration::from_millis(250));
         let wait = || {
-            let state = inbox.pending.lock().unwrap();
-            inbox
-                .wake
-                .wait_timeout_while(state, timeout, |s| {
-                    !s.stop
-                        && !s.dirty
-                        && !s.moved
-                        && s.pictures.len() < required
-                        && s.overflow.is_none()
-                })
-                .unwrap()
-                .0
+            inbox.wake.wait(&inbox.pending, deadline, |s| {
+                !s.stop
+                    && !s.dirty
+                    && !s.moved
+                    && s.pictures.len() < required
+                    && s.overflow.is_none()
+            })
         };
         let mut pending = match &mut stream {
             Some(s) => s.gpu.wait(wait),

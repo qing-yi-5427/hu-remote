@@ -460,6 +460,38 @@ fn stripe_sets_count_the_slowest_stripe_even_across_sparse_refreshes() {
 }
 
 #[test]
+fn desktop_sparse_deadlines_ease_in_and_reset_on_a_row_change() {
+    let mut f = Fixture::new(VideoCodec::Hevc);
+    f.queue = f.queue.smooth_transitions();
+    f.full(0, 0);
+    for n in 1..=20u16 {
+        f.now += Duration::from_millis(2);
+        f.queue.note_input(f.now);
+        for i in 0..2 {
+            let don = 2 + 2 * u64::from(n) + i;
+            f.submit(don, n, i as u8 + if n >= 19 { 2 } else { 1 });
+            f.decode(don);
+        }
+        let at = f.queue.deadline(f.now).unwrap();
+        if n >= 7 {
+            let expected = match n {
+                7..=17 => 21 - n,
+                18 | 19 => 4,
+                _ => 16,
+            };
+            assert_eq!(at - f.now, Duration::from_millis(u64::from(expected)));
+        }
+        f.now = if n == 19 {
+            f.now + Duration::from_millis(16)
+        } else {
+            at
+        };
+        f.drain();
+        assert!(f.queue.acknowledge(i64::from(n), f.now));
+    }
+}
+
+#[test]
 fn only_a_rearmed_early_probe_is_counted_as_a_guarded_wait() {
     let mut f = Fixture::new(VideoCodec::Hevc);
     for source in 0..=6 {
