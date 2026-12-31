@@ -7,6 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ard_links::appearance::{self, Appearance};
 pub use ard_links::window_size::FixedWindowSize;
 use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+};
 use windows_sys::Win32::Security::Credentials::{
     CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW,
     CredDeleteW, CredFree, CredReadW, CredWriteW,
@@ -469,11 +472,8 @@ fn write_json(path: &Path, value: &(impl Serialize + ?Sized), flags: u32) -> io:
     let directory = path.parent().expect("profile directory");
     fs::create_dir_all(directory)?;
     let temporary = directory.join(format!("profiles-{}.tmp", new_id()));
+    let mut file = fs::File::create_new(&temporary)?;
     let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
         let mut bytes = serde_json::to_vec_pretty(value)?;
         bytes.push(b'\n');
         file.write_all(&bytes)?;
@@ -481,11 +481,24 @@ fn write_json(path: &Path, value: &(impl Serialize + ?Sized), flags: u32) -> io:
         drop(file);
         let source = wide_path(&temporary);
         let destination = wide_path(path);
-        let moved = unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) };
-        if moved == 0 {
-            return Err(io::Error::last_os_error());
+        // A short-lived reader without FILE_SHARE_DELETE can make the
+        // rename fail even after a successful write. Retry just this step
+        // without deleting the old file or rerunning the credential update.
+        let mut delays = [4, 12].into_iter();
+        loop {
+            if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) } != 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if let Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) =
+                error.raw_os_error().map(|code| code as u32)
+                && let Some(delay) = delays.next()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            } else {
+                return Err(error);
+            }
         }
-        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
@@ -808,6 +821,28 @@ mod resolution_tests {
 #[cfg(test)]
 mod credential_tests {
     use super::*;
+
+    #[test]
+    fn busy_destination_preserves_the_previous_profile_and_cleans_up() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        store(&path, &["old"]).unwrap();
+        let before = fs::read(&path).unwrap();
+        let reader = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        assert!(store(&path, &["new"]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(reader);
+        store(&path, &["new"]).unwrap();
+        assert_ne!(fs::read(&path).unwrap(), before);
+    }
 
     #[test]
     fn stored_password_reads_require_the_current_binding_and_hold_the_store_lock() {
