@@ -219,6 +219,11 @@ impl FullscreenToolbar {
             // Keep the panel for a local press even if the pointer leaves it
             // or Windows delivers movement, press and release in one batch.
             pointer.press_origin().is_some_and(local) && self.hovered
+                // A stationary wheel may have a position for just this
+                // batch and no remaining hover. Keep its original target.
+                || !pointer.any_down() && input.raw.events.windows(2).any(|pair| {
+                    matches!(pair, [egui::Event::PointerMoved(pos), egui::Event::MouseWheel { .. }] if local(*pos))
+                })
                 || input.raw.events.iter().any(|event| {
                     matches!(event, egui::Event::PointerButton { pos, pressed: true, .. } if local(*pos))
                 })
@@ -1859,6 +1864,18 @@ mod tests {
                 .0
                 .is_some()
         );
+        // Win32 can supply the position for this wheel batch only.
+        let stationary = vec![
+            egui::Event::PointerMoved(exit),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0., 1.),
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerGone,
+        ];
+        assert!(hover_frame(&ctx, &mut toolbar, stationary).0.is_some());
+        hover_frame(&ctx, &mut toolbar, vec![egui::Event::PointerMoved(exit)]);
         assert!(!hover_frame(&ctx, &mut toolbar, vec![pointer_button(exit, true)]).1);
         assert!(hover_frame(&ctx, &mut toolbar, vec![pointer_button(exit, false)]).1);
         assert_eq!(
