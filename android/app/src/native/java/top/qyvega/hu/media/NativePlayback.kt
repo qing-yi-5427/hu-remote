@@ -108,12 +108,24 @@ internal class NativePlayback(
             require(width in 16..7680 && height in 16..4320 && width * height <= 8_388_608)
             require(stripes == 1 || stripes == 4)
             val mode = if (activity.window.isWideColorGamut) flags or 1 else flags
-            audio = AacPlayback(activity, ::fetch, ::audioStatus, { main { interrupted() } },
-                audioOutput?.invoke(), outputTiming, recoverSlowAudio) { token, pcm ->
-                SessionNative.decodeEld(handle, epoch, id, token, pcm)
-            }.also { it.mute(true) }
+            // Muted connections need neither a decoder nor an AudioTrack. Preserve
+            // parallel startup for audible sessions, gated until first presentation.
+            if (!muted) prepareAudio()
             layer = VideoLayer(parent,width,height,stripes,mode,previous?.layer,::status,this)
                 .also { it.background(!visible) }
+        }
+
+        private fun prepareAudio() {
+            try {
+                audio = AacPlayback(activity, ::fetch, ::audioStatus, { main { interrupted() } },
+                    audioOutput?.invoke(), outputTiming, recoverSlowAudio) { token, pcm ->
+                    SessionNative.decodeEld(handle, epoch, id, token, pcm)
+                }.also { it.mute(true) }
+            } catch (_: RuntimeException) {
+                // Local audio startup must not tear down a working video session.
+                audioErrors++
+                stats.put("audio",false).put("audioRunning",false)
+            }
         }
 
         private fun fetch(token: Int, buffer: ByteBuffer?, completedAudio: Int = 0): Int =
@@ -377,10 +389,12 @@ internal class NativePlayback(
         }
 
         fun syncAudio() {
+            if (disposed) return
             val silent = muted || !viewVisible || hidden
+            if (!silent && audio == null) prepareAudio()
             // The local fence also handles AAC packets already in flight.
             audio?.mute(silent)
-            reply(19, if (silent) 1 else 0)
+            reply(19, if (silent || audio == null) 1 else 0)
         }
 
         fun hide() {

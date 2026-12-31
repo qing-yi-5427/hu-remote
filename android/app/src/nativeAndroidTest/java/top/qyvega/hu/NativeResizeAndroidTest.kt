@@ -3,6 +3,7 @@ package top.qyvega.hu
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.View
 import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
@@ -12,6 +13,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import top.qyvega.hu.input.MagnifyPhase
 import top.qyvega.hu.input.RemoteInputView
+import top.qyvega.hu.media.MediaLifetime
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -21,7 +23,8 @@ import kotlin.concurrent.thread
 class NativeResizeAndroidTest {
     private val recovery = InstrumentationRegistry.getArguments().getString("huRecoverPlayback") == "true"
     private val profile = Profile(host = "127.0.0.1", port = 15934, user = "fixture",
-        mode = "highperf", resolution = if (recovery) "1920x1080@1" else "window", codec = "h264")
+        mode = "highperf", resolution = if (recovery) "1920x1080@1" else "window", codec = "h264",
+        muteOnConnect = recovery)
 
     // Optional UI milestones on the Android monotonic clock. No network or
     // status writes until after the interaction, including on partial failure.
@@ -187,12 +190,27 @@ class NativeResizeAndroidTest {
 
     private fun runSession(scenario: ActivityScenario<MainActivity>, link: HpLoopback.Link) {
         scenario.withMedia(link, last = !recovery) {
+            val starts = MediaLifetime.audioStarts.get()
             scenario.onActivity { it.open(profile, Login("fixture-pass")) }
             if (!recovery) {
                 scenario.exercise()
                 return@withMedia
             }
             scenario.picture(1920, 1080, 0)
+            scenario.onActivity { a ->
+                val session = checkNotNull(a.session)
+                assertTrue(session.playbackMuted)
+                assertEquals(starts, MediaLifetime.audioStarts.get())
+                session.showTools()
+                val views = arrayListOf<View>()
+                val label = a.t("恢复声音")
+                a.root.findViewsWithText(views, label, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+                assertTrue(views.single { it.contentDescription == label }.performClick())
+                assertFalse(session.playbackMuted)
+            }
+            scenario.until("unmuted before disconnect") { _, state ->
+                state.optBoolean("audioRunning") && state.optInt("audioErrors", -1) == 0
+            }
             val deadline = SystemClock.elapsedRealtime() + 7500
             var interrupted = false
             while (!interrupted && SystemClock.elapsedRealtime() < deadline) {
