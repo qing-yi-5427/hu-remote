@@ -162,7 +162,9 @@ if (nativeViewer && !observe) {
         }
         into layout.buildDirectory.dir('generated/testMedia')
     }
-    tasks.matching { it.name == (probe ? 'mergeDebugAssets' : 'mergeDebugAndroidTestAssets') }.configureEach { dependsOn testMedia }
+    // Lint and the asset merger both consume this directory. Prepare it
+    // before either reads debug inputs, without adding it to a release APK.
+    tasks.matching { it.name == 'preDebugBuild' }.configureEach { dependsOn testMedia }
 }
 tasks.named('preBuild').configure { dependsOn(nativeViewer ? commonAssets : viewer) }
 tasks.register('noticeInputs') {
