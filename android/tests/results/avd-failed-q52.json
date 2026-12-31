@@ -1,0 +1,102 @@
+{
+  "emulator": true,
+  "synthetic": true,
+  "passed": false,
+  "stage": "instrumentation",
+  "apkAndSourceSha256": {
+    "app-preview.apk": "4e01b1f054f74b5788c81fa732c116ac7584cdbc2dcbee06b8b1ad54e8e41192",
+    "hu-android-aac-source.zip": "ec38adeb86c92da1218b4be7912a480cb3bc85416c539d4a27066034ca283fac",
+    "app-debug.apk": "2be06e2ff74c90f6f09dd9289c56f43376f91978262498d0fd67dba3434442a8",
+    "app-debug-androidTest.apk": "4d0ff23e7406ee7008944fac8b54dbd470ec41dd03a6fb366aa2beaf2ec66426",
+    "hu-offline-probe-debug.apk": "c6ec9274c5dbcfdab13e49b86cbbf6aeccb092846b3ce1527eec74713cb266ef",
+    "hu-lan-observer-debug.apk": "5d379a5cb97386fde304eeecfcb06c4eba1a718efc6749bbd1aaeb1cf3488665"
+  },
+  "kotlin": {
+    "tests": 289,
+    "errors": 0,
+    "failures": 0,
+    "skipped": 0
+  },
+  "device": {
+    "api": 35,
+    "abi": "x86_64",
+    "viewport": "2160x1440",
+    "density": 260
+  },
+  "unchanged": true,
+  "trials": [
+    {
+      "trial": "warm",
+      "androidTestsPassed": 51,
+      "expected": 51,
+      "androidFailure": null,
+      "resizeComplete": true,
+      "resizePassed": false,
+      "resizeFailures": [
+        "feedback"
+      ],
+      "resize": {
+        "frames": 191,
+        "requestCount": 2,
+        "offers": 3,
+        "heldMs": 723,
+        "dragUp": 1,
+        "f8WhilePending": true,
+        "centerClick": true,
+        "queuedVideoFeedback": 1,
+        "rejectedFeedback": 1,
+        "rejectedPriorBeforeMedia": 1
+      },
+      "media": {
+        "width": 1920,
+        "height": 1080,
+        "stripes": 1,
+        "sampleMs": 5311,
+        "commitsHz": 60,
+        "packetToCommitP50Ms": 28.615,
+        "packetToCommitP95Ms": 44.205,
+        "packetToCommitP99Ms": 52.418,
+        "audioQueueDrops": 0,
+        "audioUnderruns": 0,
+        "decoderErrors": 0
+      }
+    },
+    {
+      "trial": "cold",
+      "androidTestsPassed": 50,
+      "expected": 51,
+      "androidFailure": "CodecAndroidTest.productionCodecSurfacesAndAacEldOutput / stripes start",
+      "resizeComplete": false,
+      "resizePassed": false,
+      "resizeFailures": [
+        "feedback"
+      ],
+      "resize": {
+        "frames": 212,
+        "requestCount": 2,
+        "offers": 3,
+        "heldMs": 741,
+        "dragUp": 1,
+        "f8WhilePending": true,
+        "centerClick": true,
+        "queuedVideoFeedback": 1,
+        "rejectedFeedback": 1,
+        "rejectedPriorBeforeMedia": 1
+      },
+      "media": {
+        "width": 1920,
+        "height": 1080,
+        "stripes": 1,
+        "sampleMs": 5013,
+        "commitsHz": 59.4,
+        "packetToCommitP50Ms": 44.071,
+        "packetToCommitP95Ms": 86.38,
+        "packetToCommitP99Ms": 99.209,
+        "audioQueueDrops": 0,
+        "audioUnderruns": 8,
+        "decoderErrors": 0
+      }
+    }
+  ],
+  "buildCommit": "4bff6d8e2409d2c059ecad46b263731065ed9f07"
+}
