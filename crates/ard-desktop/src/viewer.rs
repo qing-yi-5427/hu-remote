@@ -137,6 +137,7 @@ pub struct Viewer {
     pub(crate) password_enabled: bool,
     label: String,
     texture: Option<DesktopTexture>,
+    wait_cancel: Option<Rect>,
     cursor: Option<CursorImage>,
     cursor_icon: egui::CursorIcon,
     system_shape: cursor::System,
@@ -275,6 +276,7 @@ impl Viewer {
             profile,
             label,
             texture: None,
+            wait_cancel: None,
             cursor: None,
             cursor_icon: egui::CursorIcon::Default,
             system_shape: cursor::System::default(),
@@ -568,14 +570,16 @@ impl Viewer {
         }
         let blocked =
             egui::Popup::is_any_open(ctx) || self.text_entry || modal_open || self.exchanging();
-        self.canvas(
+        if self.canvas(
             ctx,
             blocked,
             pointer,
             mode.fullscreen,
             fullscreen_extent,
             frame,
-        );
+        ) {
+            action = Some(Action::Return);
+        }
         if self.text_entry {
             self.text_window(ctx);
         }
@@ -941,6 +945,51 @@ impl Viewer {
             .rect
     }
 
+    fn wait_for_picture(&mut self, ui: &mut egui::Ui, rect: Rect, blocked: bool) -> bool {
+        self.suspend_canvas(ui.ctx());
+        let text = |offset, size, color, label| {
+            ui.painter().text(
+                rect.center() + vec2(0., offset),
+                egui::Align2::CENTER_CENTER,
+                t(label),
+                egui::FontId::proportional(size),
+                color,
+            );
+        };
+        // A surface can disappear briefly on restore. Do not turn Escape
+        // into a disconnect shortcut in an already interactive session.
+        if self.clock.ready_since.is_some() || rect.height() < 125. || rect.width() < 296. {
+            text(0., 16., Color32::WHITE, "正在等待 Mac 画面…");
+            return false;
+        }
+        let title = if self.clock.first.is_some() {
+            "已重新连接到 Mac"
+        } else {
+            "已连接到 Mac"
+        };
+        let stage = if self.player.is_some() && self.control.video_config().is_none() {
+            "正在启动高性能虚拟屏…"
+        } else if self.player.is_some() {
+            "正在等待第一帧视频…"
+        } else if self.profile.virtual_display {
+            "正在等待虚拟屏画面…"
+        } else {
+            "正在等待 Mac 画面…"
+        };
+        text(-39., 18., Color32::WHITE, title);
+        text(-11., 14., Color32::from_gray(192), stage);
+        let button = Rect::from_center_size(rect.center() + vec2(0., 33.), vec2(142., 34.));
+        let response = ui
+            .put(button, egui::Button::new(t("取消连接")))
+            .on_hover_text("Esc");
+        self.wait_cancel = Some(response.rect);
+        !blocked
+            && (response.clicked()
+                || ui.input(|i| {
+                    i.focused && i.modifiers.is_none() && i.key_pressed(egui::Key::Escape)
+                }))
+    }
+
     fn canvas(
         &mut self,
         ctx: &egui::Context,
@@ -949,21 +998,16 @@ impl Viewer {
         fullscreen: bool,
         fullscreen_extent: Option<Rect>,
         frame: Option<Frame>,
-    ) {
+    ) -> bool {
+        let mut cancel = false;
+        let previous_cancel = self.wait_cancel.take();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::VIEW))
             .show(ctx, |ui| {
                 let (rect, _) =
                     ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
                 if self.player.is_none() && self.texture.is_none() && frame.is_none() {
-                    self.suspend_canvas(ctx);
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        t("正在等待 Mac 画面…"),
-                        egui::FontId::proportional(16.0),
-                        Color32::WHITE,
-                    );
+                    cancel = self.wait_for_picture(ui, rect, blocked);
                     return;
                 }
                 let dimensions = [self.info.width, self.info.height];
@@ -1023,14 +1067,7 @@ impl Viewer {
                 if let Some(player) = &self.player {
                     self.video_position = crate::studio::media::position(&screen, pixels_per_point);
                     if !self.has_frame() {
-                        self.suspend_canvas(ctx);
-                        painter.text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            t("正在等待 Mac 画面…"),
-                            egui::FontId::proportional(16.0),
-                            Color32::WHITE,
-                        );
+                        cancel = self.wait_for_picture(ui, rect, blocked);
                         return;
                     }
                     if !blocked && !self.profile.read_only && ctx.input(|i| !i.events.is_empty()) {
@@ -1047,6 +1084,11 @@ impl Viewer {
                     self.suspend_canvas(ctx);
                     return;
                 }
+                // On the first frame the last visible button can still be the
+                // target of this input batch. Never click through it to the Mac.
+                let blocked = blocked
+                    || previous_cancel
+                        .is_some_and(|area| ctx.input(|i| wait_action(&i.raw.events, area)));
                 self.update_clipboard_focus(ctx);
                 // During resize the last picture is still valid. The writer
                 // blocks stale pointer coordinates but permits ordinary typing.
@@ -1120,6 +1162,7 @@ impl Viewer {
                     ctx.request_repaint();
                 }
             });
+        cancel
     }
 
     pub(crate) fn clipboard_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, label: &str) {
@@ -1292,6 +1335,19 @@ impl Viewer {
             self.notice(ctx, t("移到顶部或按 F10 显示工具栏 · F11 退出全屏"));
         }
     }
+}
+
+fn wait_action(events: &[egui::Event], area: Rect) -> bool {
+    events.iter().any(|event| match event {
+        egui::Event::PointerButton { pos, .. } | egui::Event::Touch { pos, .. } => {
+            area.contains(*pos)
+        }
+        egui::Event::Key {
+            key: egui::Key::Escape | egui::Key::Enter | egui::Key::Space,
+            ..
+        } => true,
+        _ => false,
+    })
 }
 
 fn toolbar_panel(ctx: &egui::Context) -> egui::TopBottomPanel {
@@ -1684,6 +1740,30 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn first_picture_keeps_cancel_local_without_swallowing_other_clicks() {
+        let button = Rect::from_center_size(pos2(300., 222.), vec2(142., 34.));
+        let at = button.center();
+        assert!(wait_action(
+            &[pointer_button(at, true), pointer_button(at, false)],
+            button
+        ));
+        assert!(!wait_action(
+            &[pointer_button(pos2(20., 80.), true)],
+            button
+        ));
+        assert!(wait_action(
+            &[egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            button
+        ));
     }
 
     #[test]
