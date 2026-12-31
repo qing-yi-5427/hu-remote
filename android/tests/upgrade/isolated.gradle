@@ -11,6 +11,7 @@ gradle.beforeProject { app ->
         app.extensions.getByName('androidComponents').finalizeDsl { android ->
             app.layout.buildDirectory.set(app.layout.projectDirectory.dir('build/isolatedUpgrade'))
             android.defaultConfig.applicationId = 'top.qyvega.hu.nativeqa.upgrade'
+            android.buildTypes.debug.applicationIdSuffix = '.debug'
             android.defaultConfig.ndk.abiFilters.add('x86_64')
             android.defaultConfig.manifestPlaceholders.huDebugPackage = 'top.qyvega.hu.nativeqa.upgrade.debug'
             def jni = nativeBuild ? 'build/native/generated/nativeJni' : 'build/generated/relayJni'

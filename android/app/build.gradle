@@ -16,7 +16,7 @@ if (huCode < 1 || huCode > 2100000000L) throw new GradleException('Android versi
 
 // A separate classpath and assets directory keep the comparison build from
 // leaking its browser, loopback viewer or generated scripts into the native APK.
-def nativeViewer = providers.gradleProperty('huNative').map { it.toBoolean() }.getOrElse(false)
+def nativeViewer = providers.gradleProperty('huNative').map { it.toBoolean() }.getOrElse(true)
 // Self-instrumenting, offline diagnostics APK. It uses the same compiled JNI
 // objects as the native preview but has no launcher or application permissions.
 def probe = providers.gradleProperty('huProbe').map { it.toBoolean() }.getOrElse(false)
@@ -54,7 +54,8 @@ android {
     namespace 'top.qyvega.hu'
     compileSdk 35
     defaultConfig {
-        applicationId (probe ? 'top.qyvega.hu.nativeqa.probe' : nativeViewer ? 'top.qyvega.hu.nativeqa' : 'top.qyvega.hu')
+        // Only a release can replace a signed production install.
+        applicationId (probe ? 'top.qyvega.hu.nativeqa.probe' : 'top.qyvega.hu')
         manifestPlaceholders.huDebugPackage = nativeViewer ? 'top.qyvega.hu.nativeqa.debug' : 'top.qyvega.hu.debug'
         minSdk 30
         targetSdk 35
@@ -98,7 +99,7 @@ android {
     }
     buildTypes {
         debug {
-            applicationIdSuffix '.debug'
+            applicationIdSuffix (nativeViewer && !probe ? '.nativeqa.debug' : '.debug')
             if (nativeViewer) {
                 testProguardFile 'native-tests.pro'
                 proguardFile 'native-debug.pro'
@@ -107,7 +108,7 @@ android {
             }
         }
         preview {
-            applicationIdSuffix '.preview'
+            applicationIdSuffix (nativeViewer ? '.nativeqa.preview' : '.preview')
             signingConfig signingConfigs.debug
             debuggable false
             matchingFallbacks = ['release']
@@ -122,7 +123,7 @@ android {
                 minifyEnabled true
                 proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'native.pro'
             }
-            if (!nativeViewer && System.getenv('HU_SIGN_FILE')) {
+            if (!probe && !observe && System.getenv('HU_SIGN_FILE')) {
                 signingConfig signingConfigs.create('localRelease') {
                     storeFile file(System.getenv('HU_SIGN_FILE'))
                     storePassword System.getenv('HU_SIGN_PASSWORD')

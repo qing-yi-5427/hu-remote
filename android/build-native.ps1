@@ -8,6 +8,7 @@ param(
     [ValidateRange(1, 32)][int]$CodecJobs,
     [ValidateRange(1, 32)][int]$MaxWorkers,
     [switch]$ReuseAac,
+    [switch]$PrepareOnly,
     [switch]$IncludeTests,
     [switch]$IncludeProbe,
     [switch]$IncludeObserver
@@ -71,6 +72,8 @@ try {
         & python @buildAac
         Confirm-BuildStep 'AAC-ELD library'
     }
+    # build.ps1 owns the release identity and the lifetime of the signing credentials.
+    if ($PrepareOnly) { return }
     $gradle = @('--no-daemon', '--console=plain', '-PhuNative=true', ':app:noticeInputs', ':app:assemblePreview')
     if ($Offline) { $gradle += '--offline' }
     if ($IncludeTests) {

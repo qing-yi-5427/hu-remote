@@ -13,6 +13,10 @@ param(
     [ValidateSet('Both','Windows','Android')][string]$Platform='Both',
     [ValidateSet('Preview','Debug','Release')][string]$AndroidVariant='Preview',
     [switch]$Offline,
+    [switch]$Legacy,
+    [switch]$ReuseAac,
+    [string]$MakePackage,
+    [string]$NasmPackage,
     [switch]$Test,
     [switch]$Archives,
     [switch]$TabletMedia,
@@ -83,7 +87,7 @@ try {
             }
         }
     }
-    if ($Test) {
+    if ($Test -and $Legacy) {
         $shared = Get-ChildItem -Path 'vendor/viewer/ard/tests/test.*.js'
         Invoke-HuTool node (@('--test','--test-concurrency=4')+$shared.FullName)
     }
@@ -118,24 +122,37 @@ try {
         if ($Offline -and !(Get-ChildItem -LiteralPath (Join-Path ($env:GRADLE_USER_HOME ?? (Join-Path $HOME '.gradle')) 'wrapper/dists/gradle-8.7-bin') -Filter 'gradle.bat' -Recurse -ErrorAction SilentlyContinue)) {
             throw 'Gradle 8.7 has not been cached. Build once without -Offline.'
         }
-        & ./android/build-relay.ps1 -Offline:$Offline
+        $apkRoot='android/app/build'
+        if ($Legacy) {
+            & ./android/build-relay.ps1 -Offline:$Offline
+        } else {
+            $apkRoot+='/native'
+            $codec=@{}
+            if (!$ReuseAac) {
+                if ($MakePackage) { $codec.MakePackage=$MakePackage }
+                if ($NasmPackage) { $codec.NasmPackage=$NasmPackage }
+            }
+            & ./android/build-native.ps1 -PrepareOnly -Offline:$Offline -ReuseAac:$ReuseAac @codec
+        }
         if ($Test -or $variant -eq 'debug') {
             $fixtures=@('-B','android/tests/media-fixtures.py')
-            if ($TabletMedia) { $fixtures+='--tablet' }
+            if ($TabletMedia -or !$Legacy) { $fixtures+='--tablet' }
+            if (!$Legacy) { Invoke-HuTool python @('-B','android/tests/media-fixtures.py','--resize') }
             Invoke-HuTool python $fixtures
         }
-        if ($Test) {
+        if ($Test -and $Legacy) {
             $scripts = Get-ChildItem -Path 'android/tests/*.mjs' | Where-Object Name -ne 'hp-loopback.mjs'
             Invoke-HuTool node (@('--test')+$scripts.FullName)
             Invoke-HuTool python @('-B','-m','unittest','discover','-b','-s','android/tests','-p','test_*.py')
             Invoke-HuTool cargo @('test','--release','--manifest-path','android/relay/Cargo.toml','--locked','--','--include-ignored')
         }
         $tasks=@('-p','android','--no-daemon','--console=plain',':app:noticeInputs',":app:assemble$variantTitle")
+        $tasks+="-PhuNative=$((!$Legacy).ToString().ToLowerInvariant())"
         if ($Offline) { $tasks+='--offline' }
         if ($Test) { $tasks+=@(':app:testDebugUnitTest',":app:lint$variantTitle") }
         if ($variant -eq 'debug') { $tasks+=':app:assembleDebugAndroidTest' }
         Invoke-HuGradle $tasks
-        $apkDir="android/app/build/outputs/apk/$variant"
+        $apkDir="$apkRoot/outputs/apk/$variant"
         $metadata=Get-Content -LiteralPath "$apkDir/output-metadata.json" -Raw | ConvertFrom-Json
         $entry=$metadata.elements | Select-Object -First 1
         if ($forWindows -and $manifest.version -ne $entry.versionName) {
@@ -146,7 +163,15 @@ try {
             throw 'Android versionName and versionCode do not match.'
         }
         $source=Join-Path $apkDir $entry.outputFile
-        Invoke-HuTool python @('-B','android/tools/notices.py','--apk',$source)
+        if ($Legacy) {
+            Invoke-HuTool python @('-B','android/tools/notices.py','--apk',$source)
+        } else {
+            $companion="$apkRoot/outputs/hu-android-aac-source.zip"
+            Invoke-HuTool python @('-B','android/tools/verify_native.py',$source,$companion,'--libraries',"$apkRoot/generated/nativeJni")
+        }
+        if ($variant -eq 'release' -and $metadata.applicationId -ne 'top.qyvega.hu') {
+            throw 'Unexpected Android release package.'
+        }
         Invoke-HuTool (Join-Path $tools.FullName 'apksigner.bat') @('verify','--verbose',$source)
         if ($localSigning) {
             $expectedCert=(Get-Content -LiteralPath (Join-Path $localSigning 'certificate.sha256') -Raw).Trim()
@@ -164,6 +189,7 @@ try {
         Invoke-HuTool (Join-Path $tools.FullName 'zipalign.exe') @('-c','-P','16','4',$source)
         [IO.Directory]::CreateDirectory($out) | Out-Null
         $name=if ($variant -eq 'release') { "hu-android-$($entry.versionName).apk" } else { "hu-android-$($entry.versionName)-$variant.apk" }
+        if (!$Legacy) { Copy-Item -LiteralPath $companion -Destination $out -Force }
         $output=Join-Path $out $name
         Copy-Item -LiteralPath $source -Destination $output -Force
         $digest=(Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash.ToLowerInvariant()
