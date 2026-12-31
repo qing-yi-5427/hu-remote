@@ -49,7 +49,7 @@ Windows 和 Android 共用 Rust 会话核心。两端均使用原生界面，运
 
 在 Windows 的 PowerShell 7 中运行 `./build.ps1 Both`，生成 Windows EXE 和 Android 预览 APK。也可以单独指定 `Windows` 或 `Android`。两端共用根目录 `Cargo.toml` 的版本号。[构建环境与签名](android/README.md#从仓库根目录构建) · [离线测试](android/tests/LOOPBACK.md)
 
-首次贡献可先在 Windows 上用 PowerShell 7 和 Python 3.12+ 运行本机检查，无需连接 Mac、安装 Android SDK 或配置签名。
+首次贡献可先在 Windows 上用 PowerShell 7、Python 3.12+ 和 Node.js 24 运行本机检查，无需连接 Mac、安装 Android SDK 或配置签名。Node.js 用来对照旧版的诊断导出和多屏选择逻辑。解压正式版的源码包后也能直接运行这些检查。
 
 ```powershell
 python -m pip install cryptography paramiko Pillow pywin32 pefile

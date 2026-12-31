@@ -58,7 +58,7 @@
 <details>
 <summary>开发、回归与本地打包</summary>
 
-在 Windows x64 准备 PowerShell 7、Git for Windows、Rust MSVC、Visual Studio C++ 构建工具、Windows SDK、Python 3.12+ 和能读取 zstd 的 tar。日常使用只需下载 EXE，正式版首次需要音视频时会自动准备本地解码库。
+在 Windows x64 准备 PowerShell 7、Git for Windows、Rust MSVC、Visual Studio C++ 构建工具、Windows SDK、Python 3.12+ 和能读取 zstd 的 tar。运行 `-Test` 或 `-CheckOnly` 时还需准备 Node.js 24 和 [Python 测试依赖](README.md#从源码构建)。日常使用只需下载 EXE，正式版首次需要音视频时会自动准备本地解码库。
 
 ```powershell
 python -m pip install pefile==2024.8.26

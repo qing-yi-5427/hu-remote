@@ -69,6 +69,9 @@ try {
     $env:Path=$env:Path.Replace([string][char]34,'')
     if ($Offline) { $env:CARGO_NET_OFFLINE='true' }
     if ($Test -or $CheckOnly) {
+        if ($forWindows -and !(Get-Command node -CommandType Application -ErrorAction SilentlyContinue)) {
+            throw 'The Windows reference tests need Node.js on PATH (tested with Node 24).'
+        }
         # Each suite has its own imports. Discover separately so an empty
         # top-level discovery cannot silently skip the nested suites.
         $suites = @()

@@ -1,14 +1,18 @@
 // Exercise the v0.3.5 diagnostics panel and its export handler with synthetic
 // counters. The surrounding DOM, file picker and relay are test doubles.
 import { strict as assert } from 'node:assert';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createContext, SourceTextModule, SyntheticModule } from 'node:vm';
 
+// The source archive and shallow clones include this exact v0.3.5 module.
+// Pin its contents so a future legacy edit cannot silently move the baseline.
 const revision = '0dfb1360cb3dd5ba250bfcfbf1b7697fd36c419d';
-const source = execFileSync('git', ['show', revision + ':vendor/viewer/ard/mirra-win-ui.js'], {
-    cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8',
-});
+const source = readFileSync(new URL('../../vendor/viewer/ard/mirra-win-ui.js', import.meta.url),
+                            'utf8').replaceAll('\r\n', '\n');
+assert.equal(createHash('sha256').update(source).digest('hex'),
+             '15470d0b3ab1d6c23a911430b0410e86d0c2d53007fc2d26457655ae33883f91',
+             'Expected the v0.3.5 diagnostics panel');
 
 class Element extends EventTarget {
     constructor(tag) {

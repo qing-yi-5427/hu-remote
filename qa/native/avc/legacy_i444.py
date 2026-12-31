@@ -30,8 +30,10 @@ def compile_probe(work, sdk):
     ], check=True)
     site = work / "site"
     site.mkdir()
-    legacy = subprocess.check_output(["git", "show", f"v0.3.5:{MODULE}"], cwd=ROOT)
-    print("v0.3.5 source", hashlib.sha256(legacy).hexdigest())
+    # The pinned module also ships with the source archive, without Git history.
+    legacy = (ROOT / MODULE).read_bytes().replace(b"\r\n", b"\n")
+    if hashlib.sha256(legacy).hexdigest() != "57e15a8effb7006bf0c7d99f0cd24817fca2f8b9f2973fc7b9ad17c719389535":
+        raise ValueError("Expected the v0.3.5 HEVC presentation module")
     (site / "test.js").write_bytes(legacy + b"\n" + CS.with_suffix(".mjs").read_bytes())
     (site / "index.html").write_text(
         '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" '
