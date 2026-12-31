@@ -1192,7 +1192,7 @@ impl Viewer {
                     });
                     let shape = if let Some(cursor) = &mut self.cursor {
                         Some((cursor, scale))
-                    } else if synthetic.is_some() {
+                    } else if synthetic.is_some() || self.cursor_icon == egui::CursorIcon::Default {
                         let cursor = self.system_shape.get(ctx, self.cursor_icon);
                         let scale = Vec2::splat(cursor.minimum_scale);
                         Some((cursor, scale))

@@ -6,6 +6,8 @@ use std::ptr::null_mut;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
+mod shape;
+
 impl CursorImage {
     // Rasterize once per physical size. Keep the original for zoom and DPI
     // changes so neither renderer repeatedly interpolates the same outline.
@@ -21,7 +23,11 @@ impl CursorImage {
             return;
         }
         let mut raster = self.source.clone();
-        if (w, h) != (raster.width, raster.height) {
+        if let Some(sharp) = shape::enlarge(&raster, w, h) {
+            raster.bgra = sharp;
+            raster.width = w;
+            raster.height = h;
+        } else if (w, h) != (raster.width, raster.height) {
             // Filter premultiplied channels to keep transparent padding
             // from bleeding into light edges. BGRA order is preserved.
             for [b, g, r, a] in raster.bgra.as_chunks_mut::<4>().0 {
@@ -139,11 +145,14 @@ impl System {
             .as_ref()
             .is_none_or(|(i, d, _)| *i != icon || *d != dpi)
         {
-            let (cursor, scale) = match read(icon) {
-                Some(cursor) => (cursor, system_scale()),
-                None => (fallback(), 1.),
+            let image = if icon == egui::CursorIcon::Default {
+                self.remote(ctx, shape::arrow())
+            } else if let Some(cursor) = read(icon) {
+                super::cursor_texture(ctx, cursor, system_scale())
+            } else {
+                self.remote(ctx, shape::arrow())
             };
-            self.last = Some((icon, dpi, super::cursor_texture(ctx, cursor, scale)));
+            self.last = Some((icon, dpi, image));
         }
         &mut self.last.as_mut().unwrap().2
     }
@@ -162,28 +171,6 @@ fn stock(icon: egui::CursorIcon) -> *const u16 {
         ResizeHorizontal => IDC_SIZEWE,
         ResizeVertical => IDC_SIZENS,
         _ => IDC_ARROW,
-    }
-}
-
-fn fallback() -> Cursor {
-    let mut bgra = vec![0; 16 * 20 * 4];
-    for y in 0_usize..16 {
-        for x in 0..=y * 2 / 3 {
-            let color = if x == 0 || x == y * 2 / 3 || y == 15 {
-                255
-            } else {
-                0
-            };
-            let i = 4 * (16 * y + x);
-            bgra[i..i + 4].copy_from_slice(&[color, color, color, 255]);
-        }
-    }
-    Cursor {
-        width: 16,
-        height: 20,
-        hotspot_x: 0,
-        hotspot_y: 0,
-        bgra,
     }
 }
 
