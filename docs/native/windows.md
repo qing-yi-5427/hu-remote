@@ -248,7 +248,7 @@ python -B qa/native/windows_ab.py --build native --mode virtual --seconds 12 --c
 python -m pip install pefile==2024.8.26
 cargo fetch --locked --target x86_64-pc-windows-msvc
 python -B tools/native_licenses.py --check
-python -B tools/package_native.py --output-dir dist/native/preview-x64 --hevc --preview-number 13
+python -B tools/package_native.py --output-dir dist/native/preview-x64 --hevc --preview-number 14
 python -B tools/package_native.py --verify dist/native/preview-x64
 ```
 
@@ -659,5 +659,7 @@ Windows 在 `fd8872f` 之后等用户松开系统窗口边框再调整远端虚�
 ### 连接时静音与本机声音
 
 “高级设置 → 显示与性能”按设备保存直接高性能连接的静音偏好。旧配置默认播放，工具栏操作随本次重连保留，不改下次手动连接的偏好。静音时丢弃待播音频，释放 WASAPI 输出，取消静音后从新包开始。测量用的静音输出独立于用户开关，仍实际解码和提交无声音频。设置和诊断面板区分缺少组件、解码器、输出设备和播放线程错误，报告仅保留固定类别与累计次数。
+
+使用 `qa/native/hp_redial.py --windows <QA程序> --start-muted` 验证两次虚拟登录均接收并确认 120 幅画面和音频反馈，两次均不启动设备。另用 `qa/native/exchange_windows/loopback.py` 验证系统关闭窗口时对未保存的接收结果先询问，保存中保持窗口，保存后可直接关闭。只在当前有效会话内保留未保存文件。
 
 打包时可传 `--preview-number`，首页、会话报告和 `build-info.json` 会显示包号，正式版更新比较仍使用基础版本。

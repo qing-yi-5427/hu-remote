@@ -699,11 +699,7 @@ fn encrypted_loopback() {
             .contains(&egui::ViewportCommand::CancelClose)
     };
     // Escape and a system close both ask. Escape in either prompt keeps the file.
-    for step in 0..3 {
-        if step == 2 {
-            assert!(window_close_blocked(&mut exchange));
-            assert!(exchange.discard.is_some());
-        }
+    let escape = |exchange: &mut Exchange| {
         for pressed in [false, true] {
             let mut input = egui::RawInput::default();
             input.events.push(egui::Event::Key {
@@ -715,8 +711,16 @@ fn encrypted_loopback() {
             });
             let _ = ctx.run(input, |ctx| exchange.panel(ctx, c));
         }
-        assert_eq!(exchange.discard.is_some(), step == 0);
-    }
+    };
+    escape(&mut exchange);
+    assert!(matches!(exchange.discard, Some(Discard::Close)));
+    escape(&mut exchange);
+    assert!(exchange.discard.is_none());
+    assert!(window_close_blocked(&mut exchange));
+    assert!(matches!(exchange.discard, Some(Discard::Window)));
+    escape(&mut exchange);
+    assert!(exchange.discard.is_none());
+
     exchange.finish_work(c, Kind::Save, Err(Failure::Cancelled));
     let conflict = tmp.path().join("replaced.dat");
     let dest = files::Destination::selected(conflict.clone()).unwrap();
