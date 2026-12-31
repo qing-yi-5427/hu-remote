@@ -1,4 +1,4 @@
-"""Build the Windows portable release, with optional offline archives."""
+"""Build the legacy Windows comparison client, with optional offline archives."""
 from __future__ import annotations
 import argparse
 import hashlib
@@ -18,62 +18,6 @@ EXECUTABLE = "hu-remote.exe"
 
 def run(*args, output=False):
     return subprocess.run(args, cwd=ROOT, check=True, stdout=subprocess.PIPE if output else None).stdout
-
-
-def archive(destination, entries):
-    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        for path, member in sorted(entries, key=lambda e: str(e[1])):
-            z.write(path, str(member).replace("\\", "/"))
-
-
-def files(root):
-    excluded={"__pycache__","target",".git","node_modules"}
-    private={".pyc",".jks",".keystore",".p12",".pfx",".dpapi",".key"}
-    return (p for p in root.rglob("*") if not p.is_symlink() and p.is_file()
-            and not excluded.intersection(p.relative_to(root).parts)
-            and p.suffix.lower() not in private and p.name.lower() not in {"key.properties","local.properties"})
-
-
-def source_entries(update_manifest=ROOT / "update.json"):
-    # The archive must describe the EXE built in this run, even before the
-    # checked-in update feed has been refreshed for the next release.
-    yield update_manifest, "update.json"
-    for name in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "README.md", "WINDOWS.md", ".gitignore"]:
-        yield ROOT / name, name
-    if (ROOT / "build.ps1").is_file():
-        yield ROOT / "build.ps1", "build.ps1"
-        # Include only Android sources and the reproducible wrapper. Local SDK
-        # settings, keystores, captures and build caches are never distributed.
-        base = ROOT / "android"
-        for name in ("README.md", "build-relay.ps1", "build.gradle", "settings.gradle",
-                     "gradle.properties", "gradlew", "gradlew.bat", "gradle/wrapper/gradle-wrapper.jar",
-                     "gradle/wrapper/gradle-wrapper.properties", "app/build.gradle",
-                     "relay/Cargo.toml", "relay/Cargo.lock", "tools/notices.py"):
-            item = base / name
-            if item.is_file():
-                yield item, item.relative_to(ROOT)
-        for directory in ("relay/src", "viewer", "app/src/main", "app/src/androidTest",
-                          "app/src/test", "app/src/debug", "tests"):
-            for item in files(base / directory):
-                if (item.suffix not in (".kt", ".java", ".xml", ".png", ".js", ".css", ".rs", ".html",
-                                        ".mjs", ".tsv", ".md", ".py", ".ps1")
-                        and item.name != "notices.txt"
-                        and item.relative_to(base).as_posix() not in ("tests/hp_link.c", "tests/hp_pacer.c")):
-                    continue
-                if directory == "app/src/debug" and item.relative_to(base / directory).as_posix() not in (
-                        "AndroidManifest.xml", "java/top/qyvega/hu/HpLoopback.kt",
-                        "java/top/qyvega/hu/input/InputTestActivity.kt"):
-                    continue
-                yield item, item.relative_to(ROOT)
-    for directory in ["crates", "vendor"]:
-        for path in files(ROOT / directory):
-            yield path, path.relative_to(ROOT)
-    for name in ["tools/package.py", "tools/native_build.py", "tools/generate_license_catalog.py",
-                 "qa/native_loopback.py", "qa/keep_awake_ssh_loopback.py", "qa/update_loopback.py",
-                 "qa/fullscreen_modes.py", "qa/fullscreen_report.py", "qa/test_fullscreen_modes.py",
-                 "qa/fullscreen_modes.md",
-                 "qa/hp_input_breakdown.py", "qa/test_hp_input_breakdown.py", "qa/office-replay.mjs"]:
-        yield ROOT / name, name
 
 
 def licenses(metadata, app):
@@ -123,12 +67,14 @@ def licenses(metadata, app):
 
 def main():
     from native_build import check_paths, release_environment
+    from package_native import archive, source_entries, source_paths
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archives", action="store_true", help="Also generate offline binary and source ZIPs")
     parser.add_argument("--output-dir", type=Path, default=OUT,
                         help="Windows output directory (default: dist/platforms/windows-x64)")
     args = parser.parse_args()
+    paths = source_paths() if args.archives else []
     out = args.output_dir.resolve()
     app = out / "互-便携版"
     info=run("rustc","-vV",output=True).decode()
@@ -166,10 +112,15 @@ def main():
     included.append(readme)
     licenses(metadata,app);included.append(app/"ThirdParty.zip")
     binary=out/"互-Windows-x64.zip"
-    archive(binary,[(p,p.relative_to(app)) for p in included])
-
     source=out/"互-源码.zip"
-    archive(source,source_entries(out / "update.json"))
+    entries = source_entries(paths)
+    entries["update.json"] = out / "update.json"
+    with tempfile.TemporaryDirectory(dir=out, prefix=".archives-") as staging:
+        folder = Path(staging)
+        archive(folder / binary.name, {p.relative_to(app).as_posix(): p for p in included})
+        archive(folder / source.name, entries)
+        for package in (binary, source):
+            os.replace(folder / package.name, package)
     sums="".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in (public_executable,binary,source))
     (out/"SHA256SUMS.txt").write_text(sums,encoding="utf-8")
     print(sums,end="")

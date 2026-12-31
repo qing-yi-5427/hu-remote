@@ -5,11 +5,13 @@ General Public License, version 2.1 or any later version. There is no
 warranty. See COPYING.LGPLv2.1 for the license and LICENSE.md for FFmpeg
 component notices. Neither GPL nor nonfree FFmpeg components are enabled.
 
-The application loads this library dynamically from its executable directory.
-You may modify and replace the DLL, including for private use. Reverse
-engineering to debug such modifications is permitted. To replace it, exit
-Hu Remote, put your ABI-compatible hu-avcodec-aac.dll in that directory and
-restart. No product signature or checksum of this DLL is enforced at run time.
+You may modify and replace this dynamically loaded DLL for private use.
+Reverse engineering to debug such modifications is permitted. Exit Hu Remote,
+set HU_REMOTE_CODEC_DLL to the absolute path of your trusted ABI-compatible
+DLL and restart the stable client. Remove the variable to restore the bundled
+version. By default the stable client checks the DLL beside the executable
+against the embedded copy. Unbundled development builds load the DLL beside
+the executable, where it can be replaced directly.
 
 Rebuild on x64 Windows in this source directory with Python 3.12 or newer,
 Git for Windows, Visual Studio 2022 x64 C/C++ Build Tools and a Windows 10+

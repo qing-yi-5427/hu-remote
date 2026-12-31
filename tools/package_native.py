@@ -47,10 +47,16 @@ SOURCE_FILES = {
     "update.json",
     "build.ps1",
 }
-PRIVATE = {".pyc", ".p12", ".pfx", ".key", ".jks", ".keystore", ".dpapi", ".dmp", ".log", ".env"}
+PRIVATE = {
+    ".pyc", ".p12", ".pfx", ".key", ".pem", ".jks", ".keystore", ".dpapi", ".env",
+    ".dmp", ".log", ".db", ".bak", ".tmp", ".apk", ".dll", ".exe", ".pdb",
+}
 EXCLUDE = {
     ".git",
     ".gradle",
+    ".kotlin",
+    ".idea",
+    "build",
     ".qa",
     ".work",
     "target",
@@ -106,6 +112,7 @@ def source_paths() -> list[str]:
                 "crates",
                 "tools",
                 "vendor",
+                "android",
             ],
             cwd=ROOT,
         )
@@ -142,6 +149,13 @@ def source_names(names: list[str]) -> list[str]:
             raise ValueError("Unsafe or unexpected file in the native source set")
         seen.add(name.casefold())
     return sorted(names)
+
+
+def source_entries(paths: list[str]) -> dict[str, bytes | Path]:
+    """Ship the same explicit, rebuildable source set for either Windows client."""
+    entries: dict[str, bytes | Path] = {name: ROOT / name for name in paths}
+    entries[MANIFEST] = ("\n".join(paths) + "\n").encode()
+    return entries
 
 
 def blob(value: bytes | Path) -> bytes:
@@ -335,8 +349,7 @@ def build(args):
             digest(ROOT / name) != checksum for name, checksum in original.items()
         ):
             raise ValueError("Build inputs changed. Rebuild with a stable checkout.")
-        entries = {name: ROOT / name for name in paths}
-        entries[MANIFEST] = ("\n".join(paths) + "\n").encode()
+        entries = source_entries(paths)
         outputs = [package / BIN, package / SRC]
         if args.stable:
             update = package / "update.json"

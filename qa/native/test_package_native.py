@@ -33,6 +33,9 @@ class SourceBundle(unittest.TestCase):
     def test_uses_an_explicit_rebuild_manifest(self):
         (self.root / "local.properties").write_bytes(b"private")
         self.assertEqual(package.source_paths(), self.required)
+        entries = package.source_entries(package.source_paths())
+        self.assertEqual(set(entries), {*self.required, package.MANIFEST})
+        self.assertEqual(entries[package.MANIFEST], self.manifest.read_bytes().replace(b"\r\n", b"\n"))
         for name in [
             "tools/package_native.py",
             "tools/../README.md",
@@ -40,6 +43,10 @@ class SourceBundle(unittest.TestCase):
             "tools/secret.pfx",
             "android/local.properties",
             "android/.qa/key",
+            "android/app/build/generated/example.json",
+            "android/.kotlin/sessions/local.bin",
+            "tools/private.pem",
+            "qa/temporary.exe",
             "tools\\key",
             "C:disk",
             "extra",

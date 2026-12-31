@@ -72,10 +72,6 @@ try {
         & python @buildAac
         Confirm-BuildStep 'AAC-ELD library'
     }
-    # build.ps1 owns the release identity and the lifetime of the signing credentials.
-    if ($PrepareOnly) { return }
-    $gradle = @('--no-daemon', '--console=plain', '-PhuNative=true', ':app:noticeInputs', ':app:assemblePreview')
-    if ($Offline) { $gradle += '--offline' }
     if ($IncludeTests) {
         & python -B tests/media-fixtures.py --resize
         Confirm-BuildStep 'HP resize test stream'
@@ -95,6 +91,11 @@ try {
         & python -B tests/media-fixtures.py --hevc-p3
         Confirm-BuildStep 'HEVC lifecycle test sample'
     }
+    # Both entry points use the same fixtures. The root build owns Gradle
+    # and the release identity when only input preparation was requested.
+    if ($PrepareOnly) { return }
+    $gradle = @('--no-daemon', '--console=plain', '-PhuNative=true', ':app:noticeInputs', ':app:assemblePreview')
+    if ($Offline) { $gradle += '--offline' }
     # AGP can clean the previous :app:packageDebug output when switching
     # variant roots. Stage each optional instrument before building the app.
     if ($IncludeProbe) {

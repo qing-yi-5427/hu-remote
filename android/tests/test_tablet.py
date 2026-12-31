@@ -225,7 +225,7 @@ class MediaTest(unittest.TestCase):
             app.test = Mock()
             app.run = Mock(return_value=json.dumps(dict(runNumber=2, cycle=1)))
             app.media(Mock(windows=1, processes=None, size=None), 1, full=True)
-            self.assertEqual(app.test.call_args.args[1], 50)
+            self.assertEqual(app.test.call_args.args[1], tablet.NATIVE_TESTS)
             self.assertIn("huResizeFixture", app.test.call_args.args[0])
             self.assertIn("huGuestFixture", app.test.call_args.args[0])
             self.assertIn("huStartupFixture", app.test.call_args.args[0])
@@ -533,7 +533,7 @@ class MediaTest(unittest.TestCase):
         with patch.object(sys, "path", [str(tablet.HERE), *sys.path]):
             from hp_fixture import HighPerformance
         peer = object.__new__(HighPerformance)
-        peer.session_start = time.monotonic()
+        peer.session_start = time.perf_counter()
         peer.stats = dict(offers=1, frames=180, pauseCount=0)
         peer.pause_ms = 5000
         peer.paused_at = None
@@ -542,7 +542,7 @@ class MediaTest(unittest.TestCase):
 
     def test_send_gaps_exclude_inter_offer_time(self):
         peer = self.sender()
-        with patch.object(time, "monotonic_ns", side_effect=[0, 10_000_000, 210_000_000, 3_000_000_000, 3_010_000_000]):
+        with patch.object(time, "perf_counter_ns", side_effect=[0, 10_000_000, 210_000_000, 3_000_000_000, 3_010_000_000]):
             audio = peer.sent_at("peakAudioSendGapUs", None)
             frame = peer.sent_at("peakFrameSendGapUs", None)
             self.assertNotIn("peakFrameSendGapUs", peer.stats)
@@ -580,7 +580,7 @@ class MediaTest(unittest.TestCase):
             waits.append(timeout)
             now[0] += timeout
         peer.stop.wait = tick
-        with patch.object(time, "monotonic", side_effect=lambda: now[0]):
+        with patch.object(time, "perf_counter", side_effect=lambda: now[0]):
             for _ in range(30):
                 delay = peer.pause_step()
                 if delay is not None:

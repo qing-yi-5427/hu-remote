@@ -3,6 +3,8 @@
 .SYNOPSIS
 Build Hu for Windows, Android, or both in a single checkout.
 .EXAMPLE
+./build.ps1 -CheckOnly
+.EXAMPLE
 ./build.ps1 Both -Test -OutputDirectory dist/local-build
 .EXAMPLE
 ./build.ps1 Android -AndroidVariant Debug -TabletMedia
@@ -18,6 +20,7 @@ param(
     [string]$MakePackage,
     [string]$NasmPackage,
     [switch]$Test,
+    [switch]$CheckOnly,
     [switch]$Archives,
     [switch]$TabletMedia,
     [string]$OutputDirectory=(Join-Path $PSScriptRoot 'dist/platforms')
@@ -65,6 +68,18 @@ Push-Location $PSScriptRoot
 try {
     $env:Path=$env:Path.Replace([string][char]34,'')
     if ($Offline) { $env:CARGO_NET_OFFLINE='true' }
+    if ($Test -or $CheckOnly) {
+        # Each suite has its own imports. Discover separately so an empty
+        # top-level discovery cannot silently skip the nested suites.
+        $suites = @()
+        if ($forWindows) { $suites += 'qa','qa/native','qa/native/audio','qa/native/avc' }
+        if ($forAndroid) { $suites += 'android/tests' }
+        foreach ($suite in $suites) {
+            Write-Host "Checking $suite"
+            Invoke-HuTool python @('-B','-X','utf8','-m','unittest','discover','-b','-s',$suite,'-p','test_*.py')
+        }
+        if ($CheckOnly) { return }
+    }
     if ($forAndroid) {
         if (!$env:ANDROID_HOME) { $env:ANDROID_HOME=$env:ANDROID_SDK_ROOT }
         if (!$env:ANDROID_HOME) { $env:ANDROID_HOME=Join-Path $env:LOCALAPPDATA 'Android/Sdk' }
@@ -105,6 +120,7 @@ try {
         } else {
             if ($Test) {
                 Invoke-HuTool cargo @('test','--workspace','--no-default-features','--locked','--','--test-threads=1')
+                Invoke-HuTool python @('-B','qa/update_loopback.py')
             }
             # The native delivery always includes the codec, corresponding
             # sources and notices. Keep installed folders out of staging.
@@ -148,19 +164,20 @@ try {
                 if ($MakePackage) { $codec.MakePackage=$MakePackage }
                 if ($NasmPackage) { $codec.NasmPackage=$NasmPackage }
             }
-            & ./android/build-native.ps1 -PrepareOnly -Offline:$Offline -ReuseAac:$ReuseAac @codec
+            $testMedia = $Test -or $variant -eq 'debug'
+            & ./android/build-native.ps1 -PrepareOnly -IncludeTests:$testMedia -Offline:$Offline -ReuseAac:$ReuseAac @codec
         }
-        if ($Test -or $variant -eq 'debug') {
+        if ($Legacy -and ($Test -or $variant -eq 'debug')) {
             $fixtures=@('-B','android/tests/media-fixtures.py')
-            if ($TabletMedia -or !$Legacy) { $fixtures+='--tablet' }
-            if (!$Legacy) { Invoke-HuTool python @('-B','android/tests/media-fixtures.py','--resize') }
+            if ($TabletMedia) { $fixtures+='--tablet' }
             Invoke-HuTool python $fixtures
         }
         if ($Test -and $Legacy) {
             $scripts = Get-ChildItem -Path 'android/tests/*.mjs' | Where-Object Name -ne 'hp-loopback.mjs'
             Invoke-HuTool node (@('--test')+$scripts.FullName)
-            Invoke-HuTool python @('-B','-m','unittest','discover','-b','-s','android/tests','-p','test_*.py')
             Invoke-HuTool cargo @('test','--release','--manifest-path','android/relay/Cargo.toml','--locked','--','--include-ignored')
+        } elseif ($Test) {
+            Invoke-HuTool cargo @('test','--manifest-path','android/relay/Cargo.toml','--locked','--no-default-features')
         }
         $tasks=@('-p','android','--no-daemon','--console=plain',':app:noticeInputs',":app:assemble$variantTitle")
         $tasks+="-PhuNative=$((!$Legacy).ToString().ToLowerInvariant())"
