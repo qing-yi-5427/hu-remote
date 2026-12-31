@@ -501,6 +501,7 @@ Mac 未批准这次屏幕共享请求。	The Mac did not approve the screen shar
 遥控器方向键移动指针，长按确认键右击	Use remote arrow keys to move the pointer and hold OK to right-click
 锁定鼠标	Capture mouse
 静音	Mute
+连接时静音	Mute on connect
 音量	Volume
 音频流	Audio stream
 验证已取消。	Verification cancelled.

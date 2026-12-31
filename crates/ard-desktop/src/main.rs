@@ -592,12 +592,13 @@ impl App {
         {
             command.arg("--codec").arg(codec);
         }
-        if !cfg!(feature = "legacy")
-            && high_performance
-            && direct
-            && !self.profile.allow_standard_fallback
-        {
-            command.args(["--standard-fallback", "0"]);
+        if !cfg!(feature = "legacy") && high_performance && direct {
+            if !self.profile.allow_standard_fallback {
+                command.args(["--standard-fallback", "0"]);
+            }
+            if self.profile.mute_on_connect {
+                command.args(["--mute-on-connect", "1"]);
+            }
         }
         if high_performance && direct && self.profile.keep_awake {
             let username = self.profile.username.trim();

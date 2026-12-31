@@ -1123,6 +1123,7 @@ impl App {
                     theme::hint(ui, t("自动模式仅在确认本机支持 HEVC 4:4:4 硬件解码时优先使用该格式，否则使用 H.264。"));
                 }
                 standard_fallback(ui, &mut self.profile);
+                ui.checkbox(&mut self.profile.mute_on_connect, t("连接时静音"));
             }
             ui.checkbox(&mut self.profile.keep_awake, t("会话期间保持 Mac 唤醒"))
                 .on_hover_text(t("需要在 Mac 上启用远程登录（SSH），并允许此 Mac 账户登录。会话期间防止 Mac 因空闲熄屏或休眠，实体显示器也可能保持亮起。"));

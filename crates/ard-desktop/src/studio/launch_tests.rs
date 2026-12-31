@@ -47,6 +47,7 @@ fn direct_profiles_cross_both_sides_of_the_launch_contract() {
         reverse_scroll: true,
         reconnect: false,
         allow_standard_fallback: false,
+        mute_on_connect: true,
         quality: Some(ard_core::FrameQuality::ReducedColor),
         ..Profile::default()
     };
@@ -79,6 +80,7 @@ fn direct_profiles_cross_both_sides_of_the_launch_contract() {
                 }
                 assert_eq!(actual.video_codec, codec);
                 assert_eq!(actual.allow_standard_fallback, cfg!(feature = "legacy"));
+                assert_eq!(actual.mute_on_connect, !cfg!(feature = "legacy"));
                 assert_eq!(actual.key_layout, layout);
                 assert_eq!(actual.read_only, app.profile.read_only);
                 assert_eq!(actual.clipboard, !actual.read_only);
@@ -114,6 +116,7 @@ fn old_saved_profile_shared_and_tunneled_choices_do_not_cross_over() {
     let direct = open(&app, true);
     assert!(direct.hp() && !direct.direct_gpu);
     assert!(direct.profile.allow_standard_fallback);
+    assert!(!direct.profile.mute_on_connect);
     assert_eq!(direct.profile.video_codec, VideoCodec::Hevc);
     assert_eq!(
         direct.profile.virtual_resolution,
@@ -124,6 +127,7 @@ fn old_saved_profile_shared_and_tunneled_choices_do_not_cross_over() {
     #[cfg(not(feature = "legacy"))]
     assert!(!app.studio_command(true).unwrap().local_video);
 
+    app.profile.mute_on_connect = true;
     let mut shared = open(&app, false);
     assert_eq!(shared.session, Session::Share);
     assert_eq!(
@@ -131,7 +135,7 @@ fn old_saved_profile_shared_and_tunneled_choices_do_not_cross_over() {
         VirtualResolution::Physical
     );
     assert!(!shared.plan().unwrap().profile.virtual_display);
-    assert!(!shared.profile.keep_awake);
+    assert!(!shared.profile.keep_awake && !shared.profile.mute_on_connect);
     app.profile.ssh = true;
     app.profile.ssh_user = "relay".into();
     app.profile.ssh_port = "2222".into();
@@ -142,7 +146,7 @@ fn old_saved_profile_shared_and_tunneled_choices_do_not_cross_over() {
     assert_eq!(tunnel.profile.ssh_identity, app.profile.ssh_identity);
     assert_eq!(tunnel.profile.ssh_port, "2222");
     assert!(tunnel.profile.fallback.is_empty() && !tunnel.profile.keep_awake);
-    assert!(tunnel.awake_user.is_none() && !tunnel.hp());
+    assert!(tunnel.awake_user.is_none() && !tunnel.hp() && !tunnel.profile.mute_on_connect);
     assert_eq!(tunnel.plan().unwrap().main.label(), "[::1]:5900");
     #[cfg(not(feature = "legacy"))]
     {

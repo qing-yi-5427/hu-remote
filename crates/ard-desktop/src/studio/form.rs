@@ -263,7 +263,12 @@ fn error(ui: &mut Ui, message: &str) {
     }
 }
 
-fn video_choice(ui: &mut Ui, cfg: &mut Config, codecs: &mut Capabilities) -> bool {
+fn video_choice(
+    ui: &mut Ui,
+    cfg: &mut Config,
+    codecs: &mut Capabilities,
+    muted: &mut bool,
+) -> bool {
     use profiles::VideoCodec::*;
     ui.add_space(2.);
     choices(
@@ -274,6 +279,7 @@ fn video_choice(ui: &mut Ui, cfg: &mut Config, codecs: &mut Capabilities) -> boo
     );
     let decision = codecs.decision(ui.ctx(), cfg);
     crate::home::standard_fallback(ui, &mut cfg.profile);
+    ui.checkbox(muted, t("连接时静音"));
     match decision {
         Decision::Ready(plan) => {
             if cfg.profile.video_codec == Auto {
@@ -306,7 +312,13 @@ fn video_choice(ui: &mut Ui, cfg: &mut Config, codecs: &mut Capabilities) -> boo
     }
 }
 
-fn settings(ui: &mut Ui, cfg: &mut Config, message: &str, codecs: &mut Capabilities) -> Action {
+fn settings(
+    ui: &mut Ui,
+    cfg: &mut Config,
+    message: &str,
+    codecs: &mut Capabilities,
+    muted: &mut bool,
+) -> Action {
     choices(
         ui,
         "登录方式",
@@ -356,7 +368,7 @@ fn settings(ui: &mut Ui, cfg: &mut Config, message: &str, codecs: &mut Capabilit
             t("请填写请求者名称，最多 63 个 UTF-8 字节，不含控制字符。"),
         );
     }
-    let ready = !invalid_guest && (!cfg.hp() || video_choice(ui, cfg, codecs));
+    let ready = !invalid_guest && (!cfg.hp() || video_choice(ui, cfg, codecs, muted));
     // A failed autostart may have returned to this page. The inline status
     // follows the current selection, even after switching to another codec.
     if ![Decision::Unavailable, Decision::Inconclusive]
@@ -457,8 +469,8 @@ impl Studio {
             ui.add_space(4.);
             dimensions(ui, cfg, true);
         }
-        let supported =
-            question.session != Session::HighPerformance || video_choice(ui, cfg, &mut self.codecs);
+        let supported = question.session != Session::HighPerformance
+            || video_choice(ui, cfg, &mut self.codecs, &mut self.muted);
         let invalid = question.session != Session::Share
             && cfg.profile.virtual_resolution == VirtualResolution::FixedWindow
             && profiles::FixedWindowSize::parse(&cfg.fixed).is_none();
@@ -547,7 +559,13 @@ impl Studio {
         }
         ui.add_space(7.);
         match page {
-            Page::Settings => settings(ui, &mut self.config, &self.message, &mut self.codecs),
+            Page::Settings => settings(
+                ui,
+                &mut self.config,
+                &self.message,
+                &mut self.codecs,
+                &mut self.muted,
+            ),
             Page::Account => credentials(ui, &mut self.config, &mut self.form, &self.message),
             Page::Display => self.display_choice(ui),
             Page::Progress => unreachable!(),

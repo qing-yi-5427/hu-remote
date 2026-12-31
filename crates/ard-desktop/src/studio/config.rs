@@ -129,6 +129,7 @@ impl Config {
             clipboard_to_windows: get("--clipboard-to-windows") != Some("0"),
             reconnect: get("--reconnect") != Some("0"),
             allow_standard_fallback: get("--standard-fallback") != Some("0"),
+            mute_on_connect: on("--mute-on-connect"),
             reverse_scroll: on("--reverse-scroll"),
             read_only: on("--view-only"),
             quality: crate::quality::parse(on("--reduced-color"), get("--standard-quality")),
