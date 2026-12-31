@@ -88,8 +88,22 @@ fn cached(path: &Path, bytes: &[u8]) -> io::Result<std::fs::File> {
     temp.flush()?;
     // Close the writer before publishing. A second viewer may have won
     // the race and already locked the correct file.
-    if let Err(error) = temp.into_temp_path().persist(path) {
-        return verified(path, bytes).map_err(|_| error.error);
+    let mut pending = temp.into_temp_path();
+    // Windows may briefly deny replacement immediately after the corrupt DLL
+    // was closed. Only retry the atomic rename, never relax verification.
+    let mut delays = [5, 20, 75].into_iter();
+    while let Err(error) = pending.persist(path) {
+        if let Ok(file) = verified(path, bytes) {
+            return Ok(file);
+        }
+        let Some(ms) = delays
+            .next()
+            .filter(|_| matches!(error.error.raw_os_error(), Some(5 | 32)))
+        else {
+            return Err(error.error);
+        };
+        pending = error.path;
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     verified(path, bytes)
 }
