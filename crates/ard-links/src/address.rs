@@ -29,7 +29,7 @@ pub fn connect_local(
     let name = host.strip_suffix('.').unwrap_or(host);
     connect_local_with(
         deadline,
-        cancelled,
+        &cancelled,
         |deadline, cancelled| {
             super::discovery::lookup_host(name, deadline, cancelled)
                 .into_iter()
@@ -38,7 +38,7 @@ pub fn connect_local(
         },
         |deadline, cancelled| ard_resolve::resolve(host, port, deadline, cancelled),
         discovered.map(|ip| SocketAddr::new(ip, port)),
-        |address, timeout| TcpStream::connect_timeout(&address, timeout),
+        |addresses, end| ard_resolve::connect(addresses, end, Duration::from_secs(2), &cancelled),
     )
 }
 
@@ -48,7 +48,7 @@ fn connect_local_with<T, C: Fn() -> bool>(
     multicast: impl FnOnce(Instant, &C) -> Vec<SocketAddr>,
     mut system: impl FnMut(Instant, &C) -> io::Result<Vec<SocketAddr>>,
     discovered: Option<SocketAddr>,
-    mut dial: impl FnMut(SocketAddr, Duration) -> io::Result<T>,
+    mut dial: impl FnMut(&mut dyn Iterator<Item = SocketAddr>, Instant) -> io::Result<T>,
 ) -> io::Result<T> {
     let check = || -> io::Result<()> {
         if cancelled() {
@@ -80,28 +80,25 @@ fn connect_local_with<T, C: Fn() -> bool>(
                 }
             },
         };
-        // HP media uses IPv4. Preserve the resolver's ordering within a family.
+        check()?;
+        // Keep the existing IPv4 preference. Race only addresses from the
+        // current source. The next source can still try an unstarted target.
         addresses.sort_by_key(SocketAddr::is_ipv6);
-        for address in addresses.into_iter().take(8) {
-            check()?;
-            let remaining = end.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
+        addresses
+            .retain(|a| !tried.contains(a) && !a.ip().is_unspecified() && !a.ip().is_multicast());
+        if addresses.is_empty() || Instant::now() >= end {
+            continue;
+        }
+        let mut targets = ard_resolve::candidates(&addresses)
+            .into_iter()
+            .take(8)
+            .inspect(|a| tried.push(*a));
+        match dial(&mut targets, end) {
+            Ok(socket) => {
+                check()?;
+                return Ok(socket);
             }
-            if tried.contains(&address)
-                || address.ip().is_unspecified()
-                || address.ip().is_multicast()
-            {
-                continue;
-            }
-            tried.push(address);
-            match dial(address, remaining.min(Duration::from_secs(2))) {
-                Ok(socket) => {
-                    check()?;
-                    return Ok(socket);
-                }
-                Err(error) => last = error,
-            }
+            Err(error) => last = error,
         }
     }
     check()?;
@@ -144,7 +141,7 @@ mod tests {
             |_, _| vec![address("[2001:db8::16]:5905"), mac],
             |_, _| panic!("a system/proxy answer cannot preempt a working multicast address"),
             Some(old),
-            |target, _| Ok(target),
+            |targets, _| Ok(targets.next().unwrap()),
         )
         .unwrap();
         assert_eq!(found, mac);
@@ -161,7 +158,7 @@ mod tests {
                 |_, _| vec![current],
                 |_, _| Ok(vec![old]),
                 Some(old),
-                |target, _| Ok(target),
+                |targets, _| Ok(targets.next().unwrap()),
             )
             .unwrap();
             assert_eq!(found, current);
@@ -187,7 +184,8 @@ mod tests {
                     }
                 },
                 Some(scan),
-                |target, _| {
+                |targets, _| {
+                    let target = targets.next().unwrap();
                     tried.push(target);
                     if target == stale {
                         Err(io::ErrorKind::ConnectionRefused.into())

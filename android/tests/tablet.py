@@ -16,7 +16,14 @@ from xml.etree import ElementTree
 
 
 HERE = Path(__file__).resolve().parent
-RUNNER = "top.qyvega.hu.debug.test/androidx.test.runner.AndroidJUnitRunner"
+DEBUG_PACKAGE = "top.qyvega.hu.debug"
+NATIVE_PACKAGE = "top.qyvega.hu.nativeqa.debug"
+CLOCK_TARGETS = {
+    "baseline": "top.qyvega.hu.nativeqa.resizeclock.debug",
+    "candidate": "top.qyvega.hu.nativeqa.resizeclock.candidate.debug",
+}
+NATIVE_TESTS = 51
+RUNNER = DEBUG_PACKAGE + ".test/androidx.test.runner.AndroidJUnitRunner"
 SWITCHES = ("huMacFixture", "huSyntheticClipboard", "huSshFixture", "huUi", "huMedia",
             "huHpFixture", "huWindow", "huDiscoveryUi", "huPip")
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -38,23 +45,40 @@ GAPS = """audioReceiveGaps audioReceiveGapPeakUs audioReceiveGapsBlocked
 GAP_DELTAS = [key + "Delta" for key in GAPS if not key.endswith("PeakUs")]
 POINT = RELAY + GAPS + """elapsedPollMs hpGeneration sinkGeneration audioGeneration reofferGeneration assemblyStalls
     videoChanges audioChanges
-    submitted referenceOnly catchUps supersededOutputs processingQueueSize oldestQueuedAgeMs pendingCommits
+    submitted referenceOnly skippedBeforeDecode catchUps supersededOutputs processingQueueSize oldestQueuedAgeMs pendingCommits
     peakBatchFeedUs peakBatchFlushUs peakBatchChannel peakBatchAccepted
     audioBurstHits videoBurstHits audioQueuePeakBytes videoQueuePeakBytes
     pictures commits decoded updates videoPackets audioPackets audioFrames feedback batches rejected
     relayErrors audioErrors relaySample relayAgeMs peakBatchUs peakFlushUs receiveRetries""".split()
 MEDIA = POINT + GAP_DELTAS + [key + "Delta" for key in RELAY] + list(MINIMUM) + """cycle window elapsedMs settledMs
     initialUnderruns underrunsDelta maxPollGapMs sampleStartMs picturesHz decodedHz commitsHz updatesHz
-    submittedDelta referenceOnlyDelta catchUpsDelta supersededOutputsDelta
+    submittedDelta referenceOnlyDelta skippedBeforeDecodeDelta catchUpsDelta supersededOutputsDelta
+    modeMilliHz appMilliHz rateReads rateChanges surfaceVoteMilliHz surfaceVoteCount surfaceVoteErrors
     audioFramesHz audioUnderruns audioConcealed audioQueueMs audioWorkerMs audioDroppedSamples
+    audioBaseMs audioTargetMs audioStartFrames audioExpandedMs pcmSamples pcmExcluded
+    pcmQueueP50Ms pcmQueueP95Ms pcmQueueP99Ms pcmDeviceP50Ms pcmDeviceP95Ms pcmDeviceP99Ms
+    pcmTotalP50Ms pcmTotalP95Ms pcmTotalP99Ms
     peakPollRoundTripMs audioStartupTrimMs audioClockAdjustedMs width height stripes dropped surfaceP95Ms inputP95Ms
+    packetToCommitP50Ms packetToCommitP95Ms packetToCommitP99Ms decoderErrors audioQueueDrops
+    assemblySkipped assemblyMalformed keyPictures burstReferenceOnly peakPending decoderP95Ms assemblyP95Ms
+    lateStripes beforeKey adaptiveLevel audioRestarts audioFailure
+    audioSenderReports videoSenderReports correlatedAudio correlatedVideo renderTimes trackTimes headTimes
+    avPairs avSignedP50Ms avP50Ms avP95Ms avP99Ms avHeadPairs avHeadSignedP50Ms avHeadP50Ms avHeadP95Ms avHeadP99Ms
     submitToCommitP95Ms peakBatchPackets relayAudioPackets relayVideoPackets rendererSwitches
     invalidWindows maxRejected maxRelayErrors maxAudioErrors finalRelaySample finalRelayAfterMs""".split()
+TRACK_CONFIG = ("trackRate", "trackMode", "trackCapacityFrames", "trackBufferFrames")
+TRACK_COUNTS = TRACK_CONFIG + (
+    "trackReads", "trackChanges", "trackUnavailable", "trackThresholdFrames",
+    "headDeltaSamples", "headDeltaSkipped", "headDeltaRepeated",
+)
+TRACK_DELTAS = ("headDeltaP50Ms", "headDeltaP95Ms", "headDeltaP99Ms")
+MEDIA.extend(TRACK_COUNTS + TRACK_DELTAS)
 TUNNEL_VIDEO = "packets packetsPerSecond durationMs gapsGe25ms gapsGt50ms peakGapUs".split()
 OFFER = "atMs offer requested stripes frames videoPackets audioPackets videoFeedback audioFeedback rejectedFeedback".split()
 FIXTURE = OFFER[3:] + """session sessionElapsedMs offers width height videoBytes acks rateReports pauseMs pauseCount
     pauseAtMs pauseAtOffer pauseAtFrame pauseElapsedMs workerStopTimeouts peakAudioSendGapUs peakFrameSendGapUs
-    rejectedBeforeRestartMedia rejectedAudioFeedback rejectedVideoFeedback""".split()
+    videoBurstUs videoBurstGroups videoHz videoClockHz
+    audioSenderReports videoSenderReports rejectedBeforeRestartMedia rejectedAudioFeedback rejectedVideoFeedback""".split()
 SILENCE_MS = 3000
 
 
@@ -116,6 +140,7 @@ def fixture_counts(source):
 def android_counts(source, point=False):
     flags = ("streaming", "reoffering", "deltaValid") if point else (
         "streaming", "reoffering", "encrypted", "virtual", "nativeSrtp", "audioRunning", "audioCorrecting",
+        "hardware", "audioHardware", "lowLatency", "displayPriority", "panelVote",
         "sampleValid", "released")
     result = counters(source, POINT if point else MEDIA, flags + ("rendererConfirmed", "sampleVisible"))
     if source.get("rendererConfirmed") is True and source.get("renderer") in RENDERERS:
@@ -124,6 +149,8 @@ def android_counts(source, point=False):
         for key, label in (("decoder", "MediaCodec"), ("audioOutput", "AudioTrack")):
             if source.get(key) == label:
                 result[key] = label
+        if source.get("audioBackend") in ("MediaCodec", "FFmpeg"):
+            result["audioBackend"] = source["audioBackend"]
         if isinstance(source.get("resources"), dict):
             result["resources"] = counters(source["resources"], RESOURCES, ("portsFree",))
         # One per cycle and one per stable SurfaceFlinger window.
@@ -334,9 +361,73 @@ def window_failures(sample, limits, prefix):
     return problems
 
 
+def clock_failures(sample, fixture, require_timestamps):
+    """SR receipt alone never certifies a local output timestamp."""
+    problems = []
+    for source in ("audio", "video"):
+        field = source + "SenderReports"
+        if not 0 < sample.get(field, 0) <= fixture.get(field, 0):
+            problems.append(field)
+        key = "correlated" + source.title()
+        if sample.get(key, 0) <= 0:
+            problems.append(key)
+    if require_timestamps:
+        pairs = sample.get("avPairs", 0)
+        if (sample.get("renderer") != "SurfaceView" or not sample.get("rendererConfirmed") or
+                sample.get("stripes") != 1 or not 0 < pairs <= min(sample.get("trackTimes", 0),
+                                                                    sample.get("renderTimes", 0))):
+            problems.append("avPairs")
+        if ("avSignedP50Ms" not in sample or not
+                0 <= sample.get("avP50Ms", -1) <= sample.get("avP95Ms", -1) <= sample.get("avP99Ms", -1)):
+            problems.append("avDistribution")
+    return problems
+
+
+AUDIO_START_MS = (40, 60, 80, 100)
+
+
+def audio_start_failures(sample, fixture, requested):
+    """Only compare confirmed thresholds and fresh, time-stamped PCM output."""
+    problems = []
+    windows = sample.get("windows") or []
+    if not windows:
+        return ["missingWindows"]
+    pcm = pairs = 0
+    for index, window in enumerate(windows, 1):
+        prefix = f"window{index}/"
+        problems.extend(prefix + key for key in clock_failures(window, fixture, True))
+        if (window.get("audioBaseMs") != requested or window.get("audioStartFrames") != requested * 48 or
+                not requested <= window.get("audioTargetMs", -1) <= 130):
+            problems.append(prefix + "threshold")
+        # The PCM trace and the native clock pair are sampled by different
+        # threads. Require progress within each series, not simultaneous totals.
+        if (window.get("pcmSamples", 0) <= pcm or
+                window.get("pcmExcluded") != 0 or window.get("avPairs", 0) <= pairs):
+            problems.append(prefix + "observations")
+        pcm = window.get("pcmSamples", 0)
+        pairs = window.get("avPairs", 0)
+        for name in ("pcmQueue", "pcmDevice", "pcmTotal"):
+            p50, p95, p99 = (window.get(f"{name}P{rank}Ms", -1) for rank in (50, 95, 99))
+            if not 0 <= p50 <= p95 <= p99 <= 2000:
+                problems.append(prefix + name)
+        for key in ("audioStartupTrimMs", "audioDroppedSamples", "audioQueueDrops", "audioUnderruns",
+                    "audioErrors", "audioConcealed", "audioRestarts"):
+            if window.get(key) != 0:
+                problems.append(prefix + key)
+    return problems
+
+
 class MediaLog:
     """Pair by fixture connection order and instrumentation cycle, never by a nearest timestamp."""
-    def __init__(self, path=None, pause_ms=0, require_reoffer=False, limits=None, windows=1, fresh_cycles=0):
+    def __init__(self, path=None, pause_ms=0, require_reoffer=False, limits=None, windows=1, fresh_cycles=0,
+                 size=None, stripes=None, sender_reports=False, require_timestamps=False, video_burst_us=0,
+                 audio_start_ms=None, video_hz=60, panel_vote=False):
+        self.panel_vote = panel_vote
+        self.video_hz = video_hz
+        self.audio_start_ms = audio_start_ms
+        self.video_burst_us = video_burst_us
+        self.sender_reports, self.require_timestamps = sender_reports, require_timestamps
+        self.size, self.stripes = size, stripes
         self.path, self.pause_ms, self.require_reoffer = path, pause_ms, require_reoffer
         self.limits = limits
         self.windows, self.fresh_cycles = windows, fresh_cycles
@@ -344,6 +435,7 @@ class MediaLog:
         self.udp_total = 0
         self.fixtures = {}
         self.sessions = []
+        self.resources = []
 
     def observe(self, line):
         try:
@@ -371,6 +463,13 @@ class MediaLog:
             resumed, stable = recovery_evidence(sample, fixture)
             row = dict(index=index, android=sample, fixture=fixture, reofferedAfterPause=resumed,
                        stableAfterReoffer=stable)
+            if self.sender_reports:
+                issues = clock_failures(sample, fixture, self.require_timestamps)
+                if self.audio_start_ms is not None:
+                    issues.extend(audio_start_failures(sample, fixture, self.audio_start_ms))
+                if issues:
+                    row["clockFailures"] = issues
+                    complete = False
             if self.pause_ms >= SILENCE_MS:
                 row["reofferedAfter3sPause"] = long_pause_reoffer(fixture)
                 if self.require_reoffer and not row["reofferedAfter3sPause"]:
@@ -393,6 +492,12 @@ class MediaLog:
         # all requested connections have independently passed.
         final = complete and (not self.fresh_cycles or len(self.sessions) == self.fresh_cycles)
         report = dict(sessions=self.sessions, complete=final, passed=final and not failed)
+        if self.sender_reports:
+            report.update(senderReports=True, requireOutputTimestamps=self.require_timestamps)
+            if self.audio_start_ms is not None:
+                report["audioStartMs"] = self.audio_start_ms
+        if self.resources:
+            report["resourceRuns"] = self.resources
         if self.windows > 1:
             report["requestedWindows"] = self.windows
         if self.fresh_cycles:
@@ -438,7 +543,7 @@ def stop(process):
             process.wait(timeout=5)
 
 
-def fixture(stack, name, media=None):
+def fixture(stack, name, media=None, *, motion=None, observe=None):
     # Resolve a cached interpreter first so the child we own is the listener,
     # not a package manager that could leave an orphan on shutdown.
     python, env = sys.executable, os.environ.copy()
@@ -454,8 +559,24 @@ def fixture(stack, name, media=None):
         python = sys._base_executable
         env["PYTHONPATH"] = os.pathsep.join(sys.path)
     args = [python, "-B", str(HERE / f"{name}_fixture.py"), "--ephemeral"]
+    if motion:
+        if name != "mac" or media:
+            raise ValueError("motion requires the isolated desktop fixture")
+        args.extend(("--motion-fps", str(getattr(motion, "fps", 60)), "--report", str(motion.report)))
+        if motion.grid:
+            args.append("--motion-grid")
+    if media and media.size:
+        args.extend(("--size", media.size))
+    if media and media.stripes:
+        args.extend(("--stripes", str(media.stripes)))
     if media and media.pause_ms:
         args.extend(("--pause-ms", str(media.pause_ms)))
+    if media and getattr(media, "sender_reports", False) is True:
+        args.append("--sender-reports")
+    if media and getattr(media, "video_hz", 60) != 60:
+        args.extend(("--hz", str(media.video_hz)))
+    if media and getattr(media, "video_burst_us", 0):
+        args.extend(("--video-burst-us", str(media.video_burst_us)))
     if media and media.windows > 1:
         args.extend(("--seconds", "120"))
     proc = subprocess.Popen(args,
@@ -469,6 +590,8 @@ def fixture(stack, name, media=None):
             for line in proc.stdout:
                 if media:
                     media.observe(line)
+                if observe:
+                    observe(line)
 
     reader = threading.Thread(target=drain, daemon=True)
     reader.start()
@@ -483,8 +606,48 @@ def fixture(stack, name, media=None):
     return ready
 
 
+def feedback_clock(output):
+    """One three-generation response. Do not return any instrumentation text."""
+    rows = re.findall(r"^INSTRUMENTATION_STATUS: huFeedbackV1=([^\n]*)$", output, re.M)
+    if len(rows) != 1 or not re.fullmatch(r"[0-9]{1,19}(?:/[0-9]{1,19}){35}\r?", rows[0]):
+        raise RuntimeError("Missing or ambiguous guest feedback clock")
+    values = [int(value) for value in rows[0].split("/")]
+    if max(values) >= 2**63:
+        raise RuntimeError("Invalid feedback clock")
+    return values
+
+
+def resize_timeline(output, *, failed):
+    """Accept only monotonic relative UI times, never instrumentation text."""
+    rows = re.findall(r"^INSTRUMENTATION_STATUS: huResizeV1=([^\n]*)$", output, re.M)
+    if not rows and failed:
+        return []
+    if len(rows) != 1 or not re.fullmatch(r"0(?:/[0-9]{1,9}){0,8}\r?", rows[0]):
+        raise RuntimeError("Missing or ambiguous resize timeline")
+    offsets = [int(value) for value in rows[0].split("/")]
+    if offsets != sorted(offsets) or (not failed and len(offsets) != 9):
+        raise RuntimeError("Invalid resize timeline")
+    return offsets
+
+
 class Tablet:
-    def __init__(self, serial):
+    package = DEBUG_PACKAGE
+    runner = RUNNER
+    native = False
+    software_audio = False
+    observe_process = False
+    observe_host_decoder = False
+    observe_guest_clock = False
+    udp_readback = False
+
+    def __init__(self, serial, native=False, *, resize_clock=False):
+        self.native = native
+        if resize_clock and not native:
+            raise ValueError("Use the isolated native clock build")
+        if native:
+            slot = "baseline" if resize_clock is True else resize_clock
+            self.package = CLOCK_TARGETS[slot] if slot else NATIVE_PACKAGE
+            self.runner = self.package + ".test/androidx.test.runner.AndroidJUnitRunner"
         if not re.fullmatch(r"emulator-\d{4,5}", serial):
             raise ValueError("Specify a disposable Android emulator, e.g. emulator-5574")
         self.adb = ["adb", "-s", serial]
@@ -493,7 +656,7 @@ class Tablet:
         if (self.run("shell", "cmd", "connectivity", "airplane-mode") != "enabled" or
                 self.run("shell", "settings", "get", "global", "wifi_on") not in ("0", "3")):
             raise RuntimeError("Use airplane mode with Wi-Fi off on the disposable emulator")
-        if RUNNER not in self.run("shell", "pm", "list", "instrumentation"):
+        if self.runner not in self.run("shell", "pm", "list", "instrumentation"):
             raise RuntimeError("Install Hu Debug and its matching AndroidTest APK first")
 
     def run(self, *args, timeout=12):
@@ -532,7 +695,7 @@ class Tablet:
         # Android's one-time navigation hint takes focus from the test app.
         # Never confirm a permission, keyguard prompt or an app-owned dialog.
         windows = self.run("shell", "dumpsys window | grep -E 'mCurrentFocus=|mFocusedApp='")
-        if "ImmersiveModeConfirmation" not in windows or "top.qyvega.hu.debug/" not in windows:
+        if "ImmersiveModeConfirmation" not in windows or self.package + "/" not in windows:
             return False
         dump = self.run("exec-out", "uiautomator", "dump", "/dev/tty")
         xml = re.search(r"<hierarchy\b.*?</hierarchy>", dump, re.S)
@@ -550,14 +713,15 @@ class Tablet:
         print("Dismissed Android's first-use full-screen hint.", flush=True)
         return True
 
-    def test(self, arguments, expected, timeout=240):
-        cmd = self.adb + ["shell", "am", "instrument", "-w", "-r", *arguments, RUNNER]
+    def test(self, arguments, expected, timeout=240, *, exchange_metrics=False, key_metrics=False,
+             resize_marks=None, resize_clock=None):
+        cmd = self.adb + ["shell", "am", "instrument", "-w", "-r", *arguments, self.runner]
         with tempfile.TemporaryFile() as output:
             proc = subprocess.Popen(cmd, stdout=output, stderr=subprocess.STDOUT, creationflags=HIDDEN)
             try:
                 start = time.monotonic()
-                check_hint = self.run("shell", "settings", "get", "secure",
-                                      "immersive_mode_confirmations") != "confirmed"
+                check_hint = (resize_clock is None and self.run(
+                    "shell", "settings", "get", "secure", "immersive_mode_confirmations") != "confirmed")
                 while proc.poll() is None:
                     if check_hint and time.monotonic() - start < 20 and self.full_screen_tip():
                         check_hint = False
@@ -567,15 +731,31 @@ class Tablet:
             finally:
                 if proc.poll() is None:
                     stop(proc)
-                    self.run("shell", "am", "force-stop", "top.qyvega.hu.debug")
+                    self.run("shell", "am", "force-stop", self.package)
             output.seek(0)
             result = output.read().decode("utf-8", "replace")
         codes = [int(c) for c in re.findall(r"INSTRUMENTATION_STATUS_CODE: (-?\d+)", result)]
+        if resize_marks is not None:
+            resize_marks.extend(resize_timeline(result, failed=any(code < 0 for code in codes)))
+        if resize_clock is not None:
+            resize_clock.extend(feedback_clock(result))
         if proc.returncode or codes.count(0) != expected or any(code < 0 for code in codes):
             # Instrumentation output may contain arbitrary assertion text.
             print(f"Passed {codes.count(0)} of {expected}, non-successes {sum(c < 0 for c in codes)}", file=sys.stderr)
             raise RuntimeError("Android suite failed or skipped a case")
-        print(f"{expected} passed, no skips, {time.monotonic() - start:.1f}s", flush=True)
+        seconds = round(time.monotonic() - start, 1)
+        print(f"{expected} passed, no skips, {seconds:.1f}s", flush=True)
+        if key_metrics:
+            rows = re.findall(r"^INSTRUMENTATION_STATUS: huKeyV1=([0-9/,]{1,4096})\r?$", result, re.M)
+            if len(rows) != 1:
+                raise RuntimeError("Missing or ambiguous input measurements")
+            return rows[0]
+        if exchange_metrics:
+            rows = re.findall(r"^INSTRUMENTATION_STATUS: huExchangeV1=([0-9/]{1,224})\r?$", result, re.M)
+            if len(rows) != 1:
+                raise RuntimeError("Missing or ambiguous exchange measurements")
+            return rows[0]
+        return dict(tests=expected, failures=0, skipped=0, seconds=seconds)
 
     def vm_udp_errors(self):
         try:
@@ -587,31 +767,55 @@ class Tablet:
         # The marker is local to the app report and is never exported.
         run = time.monotonic_ns() % 2_147_483_646 + 1
         args = ["-e", "huHpRun", str(run)]
+        if log.audio_start_ms is not None:
+            args.extend(("-e", "huHpStartMs", str(log.audio_start_ms)))
+        if getattr(log, "panel_vote", False) is True:
+            if not self.native:
+                raise ValueError("The direct panel experiment requires native playback")
+            args.extend(("-e", "huHpPanelVote", "true"))
+        if self.software_audio:
+            args.extend(("-e", "huHpSoftware", "true"))
+        if log.size:
+            args.extend(("-e", "huHpSize", log.size))
         if full:
             args.extend(arg for flag in SWITCHES for arg in ("-e", flag, "true"))
+            if self.native:
+                args.extend(("-e", "huStartupFixture", "true", "-e", "huGuestFixture", "true",
+                             "-e", "huResizeFixture", "true"))
         else:
             args.extend(("-e", "huHpFixture", "true", "-e", "huHpCycles", str(cycles),
                          "-e", "huHpWindows", str(log.windows),
                          "-e", "class", "top.qyvega.hu.HpLoopbackAndroidTest"))
+        resources = nullcontext()
+        if self.observe_process:
+            if __package__:
+                from .process_metrics import ProcessSampler
+            else:
+                from process_metrics import ProcessSampler
+            resources = ProcessSampler(self.adb[-1], self.package, udp_readback=self.udp_readback,
+                                       host_decoder=self.observe_host_decoder, guest_clock=self.observe_guest_clock)
         monitor = nullcontext()
         if measure_surface:
             if __package__:
                 from .hp_surface import SurfaceSampler
             else:
                 from hp_surface import SurfaceSampler
-            monitor = SurfaceSampler(lambda command: self.run("shell", command, timeout=2))
+            monitor = SurfaceSampler(lambda command: self.run("shell", command, timeout=2), native=self.native)
         failed = True
         surface = None
         udp_delta = None
         try:
-            with monitor as surface:
+            with resources, monitor as surface:
                 before = self.vm_udp_errors() if measure_udp else None
                 try:
                     expected = 1
                     if full:
                         # RawSurfaceAndroidTest uses @SdkSuppress(minSdkVersion = 34).
-                        expected = 30 if int(self.run("shell", "getprop", "ro.build.version.sdk")) >= 34 else 26
-                    self.test(args, expected, max(240, (32 + 7 * (log.windows - 1)) * cycles + 15))
+                        if self.native:
+                            expected = NATIVE_TESTS
+                        else:
+                            expected = 30 if int(self.run("shell", "getprop", "ro.build.version.sdk")) >= 34 else 26
+                    outcome = self.test(args, expected, max(240, (32 + 7 * (log.windows - 1)) * cycles + 15))
                 finally:
                     if measure_udp:
                         after = self.vm_udp_errors()
@@ -620,25 +824,35 @@ class Tablet:
             failed = False
         finally:
             try:
-                raw = self.run("shell", "run-as", "top.qyvega.hu.debug", "cat",
+                raw = self.run("shell", "run-as", self.package, "cat",
                                "files/hp-loopback.json", "2>/dev/null || true")
                 if failed and cycles > 1 and not raw:
-                    partial = self.run("shell", "run-as", "top.qyvega.hu.debug", "cat",
+                    partial = self.run("shell", "run-as", self.package, "cat",
                                        "files/hp-loopback.json.part", "2>/dev/null || true")
                     raw = partial_report(partial, run, cycles)
                 samples = android_samples(raw, run, cycles, surface, log.windows, log.processes)
             except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
                 samples = []
             try:
+                if self.observe_process:
+                    log.resources.append(resources.report())
                 log.record(samples, cycles, failed, udp_delta)
             except Exception:
                 if not failed:
                     raise
                 print("Media diagnostics unavailable", file=sys.stderr)
+        return outcome
 
 
-def main():
+def main(argv=None, *, native_reports=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native", action="store_true", help="Run the isolated Rust + Kotlin debug APK")
+    parser.add_argument("--force-software-audio", action="store_true", help="Exercise the replaceable AAC fallback")
+    parser.add_argument("--audio-start-ms", type=int, choices=AUDIO_START_MS,
+                        help="Debug-only native AudioTrack start threshold. Requires output timestamp checks")
+    parser.add_argument("--media-size", choices=("1920x1080", "2728x1818", "3408x2272", "3840x2160"),
+                        help="Match the virtual resolution and the generated HP stream")
+    parser.add_argument("--media-stripes", type=int, choices=(1,4), help="Require one or four AVC stripes")
     parser.add_argument("--disposable-emulator", required=True,
                         help="Replaces test app preferences and the emulator's clipboard")
     group = parser.add_mutually_exclusive_group()
@@ -646,6 +860,16 @@ def main():
     group.add_argument("--media-only", action="store_true", help="Only run media sessions")
     parser.add_argument("--measure-surface", action="store_true",
                         help="Media-only. Sample the matching debug SurfaceFlinger layer for each stable window")
+    parser.add_argument("--measure-process", action="store_true",
+                        help="Also collect main-process CPU/PSS and optional host-wide CPU/GPU counters")
+    parser.add_argument("--measure-host-decoder", action="store_true",
+                        help="Include host NVIDIA video decode utilization in the existing GPU sample")
+    parser.add_argument("--measure-guest-clock", action="store_true",
+                        help="Read the emulator clock alongside each process CPU sample, recording relative intervals only")
+    parser.add_argument("--sender-reports", action="store_true",
+                        help="Native media-only. Require accepted audio and video sender clocks")
+    parser.add_argument("--require-output-timestamps", action="store_true",
+                        help="With sender reports, require MediaCodec and AudioTimestamp pairs on a direct layer")
     parser.add_argument("--measure-udp", action="store_true",
                         help="Media-only. Report one VM-wide UDP RcvbufErrors delta across all cycles if readable")
     parser.add_argument("--min-commit-hz", type=float, help="Minimum whole-picture commits/s per stable sample")
@@ -664,11 +888,27 @@ def main():
     parser.add_argument("--require-reoffer", action="store_true",
                         help="Require recovery. For pauses of 3000 ms or more, verify 3 s elapsed before the first new offer")
     parser.add_argument("--report", type=Path, help="Write only allowlisted media counters to a JSON file")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    reports = native_reports or {}
+    outcome = None
+    if args.sender_reports and not (args.native and args.media_only):
+        parser.error("--sender-reports requires --native --media-only")
+    if args.require_output_timestamps and (not args.sender_reports or args.media_stripes == 4):
+        parser.error("--require-output-timestamps requires --sender-reports and single stream")
+    if args.audio_start_ms is not None and not args.require_output_timestamps:
+        parser.error("--audio-start-ms requires --require-output-timestamps")
+    if args.force_software_audio and not (args.native and args.media_only):
+        parser.error("--force-software-audio requires --native --media-only")
     if args.media_cycles and not (args.repeat_media or args.media_only):
         parser.error("--media-cycles needs --media-only or --repeat-media")
     if (args.media_windows or args.fresh_process) and not args.media_only:
         parser.error("--media-windows and --fresh-process need --media-only")
+    if args.measure_guest_clock and not args.measure_process:
+        parser.error("--measure-guest-clock requires --measure-process")
+    if args.measure_host_decoder and not args.measure_process:
+        parser.error("--measure-host-decoder requires --measure-process")
+    if args.measure_process and not args.media_only:
+        parser.error("--measure-process requires --media-only")
     if (args.measure_surface or args.measure_udp) and not args.media_only:
         parser.error("--measure-surface and --measure-udp need --media-only")
     if args.media_pause_ms and (not args.media_only or not 50 <= args.media_pause_ms <= 5000):
@@ -695,8 +935,14 @@ def main():
         parser.error("SurfaceFlinger requirements need --measure-surface")
     cycles = args.media_cycles or 3
     log = MediaLog(args.report, args.media_pause_ms, args.require_reoffer, limits,
-                   args.media_windows or 1, cycles if args.fresh_process else 0)
-    tablet = Tablet(args.disposable_emulator)
+                   args.media_windows or 1, cycles if args.fresh_process else 0,
+                   args.media_size, args.media_stripes, args.sender_reports, args.require_output_timestamps,
+                   audio_start_ms=args.audio_start_ms)
+    tablet = Tablet(args.disposable_emulator, args.native)
+    tablet.software_audio = args.force_software_audio
+    tablet.observe_process = args.measure_process
+    tablet.observe_host_decoder = args.measure_host_decoder
+    tablet.observe_guest_clock = args.measure_guest_clock
     with ExitStack() as stack:
         services = [("hp", 15910)]
         if not args.media_only:
@@ -707,14 +953,30 @@ def main():
             if name == "hp":
                 tablet.map(stack, 15911, server["bridge"])
         if not args.media_only:
+            if args.native:
+                if __package__:
+                    from .native_batch import fixture as batch_fixture
+                    from .native_guest import fixture as guest_fixture
+                    from .native_resize import fixture as resize_fixture
+                    from .native_startup import fixture as startup_fixture
+                else:
+                    from native_batch import fixture as batch_fixture
+                    from native_guest import fixture as guest_fixture
+                    from native_resize import fixture as resize_fixture
+                    from native_startup import fixture as startup_fixture
+                stack.enter_context(batch_fixture(tablet, reports.get("batch")))
+                stack.enter_context(startup_fixture(tablet, reports.get("startup")))
+                stack.enter_context(guest_fixture(tablet, reports.get("guest")))
+                stack.enter_context(resize_fixture(tablet, reports.get("resize")))
             with tablet.software_keyboard():
-                tablet.media(log, 1, full=True)
+                outcome = tablet.media(log, 1, full=True)
         if args.fresh_process:
             for _ in range(cycles):
-                tablet.run("shell", "am", "force-stop", "top.qyvega.hu.debug")
+                tablet.run("shell", "am", "force-stop", NATIVE_PACKAGE if args.native else DEBUG_PACKAGE)
                 tablet.media(log, 1, measure_surface=args.measure_surface, measure_udp=args.measure_udp)
         elif args.repeat_media or args.media_only:
             tablet.media(log, cycles, measure_surface=args.measure_surface, measure_udp=args.measure_udp)
+    return outcome
 
 
 if __name__ == "__main__":

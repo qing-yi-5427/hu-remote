@@ -1,0 +1,23 @@
+// Used only by native_upgrade.py in two offline debug builds. Do not change
+// either application's normal coordinates, JNI input tree or output APKs.
+gradle.beforeProject { app ->
+    if (app.path != ':app') return
+    app.pluginManager.withPlugin('com.android.application') {
+        def root = new File(app.providers.gradleProperty("huUpgradeRoot").get())
+        if (!new File(root, 'src/UpgradeAndroidTest.kt').isFile()) {
+            throw new GradleException('Missing upgrade QA sources')
+        }
+        def nativeBuild = app.providers.gradleProperty('huNative').map { it.toBoolean() }.getOrElse(false)
+        app.extensions.getByName('androidComponents').finalizeDsl { android ->
+            app.layout.buildDirectory.set(app.layout.projectDirectory.dir('build/isolatedUpgrade'))
+            android.defaultConfig.applicationId = 'top.qyvega.hu.nativeqa.upgrade'
+            android.defaultConfig.ndk.abiFilters.add('x86_64')
+            android.defaultConfig.manifestPlaceholders.huDebugPackage = 'top.qyvega.hu.nativeqa.upgrade.debug'
+            def jni = nativeBuild ? 'build/native/generated/nativeJni' : 'build/generated/relayJni'
+            android.sourceSets.main.jniLibs.setSrcDirs([new File(app.projectDir, jni)])
+            android.sourceSets.androidTest.java.setSrcDirs([new File(root, 'src'), new File(root.parentFile, 'batch')])
+            android.sourceSets.androidTest.assets.setSrcDirs([])
+            android.sourceSets.androidTest.manifest.srcFile(new File(root, 'AndroidManifest.xml'))
+        }
+    }
+}

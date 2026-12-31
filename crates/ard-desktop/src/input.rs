@@ -7,6 +7,21 @@ use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2}
 
 #[path = "clipboard_keys.rs"]
 mod clipboard_keys;
+mod controls;
+mod deferred;
+#[cfg(test)]
+pub(crate) use deferred::queued_image_fixture;
+mod keys;
+#[cfg(test)]
+mod loopback;
+mod releases;
+mod studio;
+#[cfg(test)]
+mod studio_tests;
+#[cfg(test)]
+pub(crate) use studio_tests::interrupted_image_fixture;
+mod touch;
+pub use controls::StudioControls;
 
 pub const SHIFT: u32 = 0xffe1;
 pub const CONTROL: u32 = 0xffe3;
@@ -20,6 +35,8 @@ struct MacModifiers {
     control: bool,
     command: bool,
     option: bool,
+    right: u8,
+    altgr: bool,
 }
 
 impl MacModifiers {
@@ -41,15 +58,28 @@ impl MacModifiers {
     }
 
     fn command_only(self) -> bool {
-        self.command && !self.shift && !self.control && !self.option
+        self.command_held()
+            && !self.shift
+            && !self.control
+            && !self.option
+            && self.right & !4 == 0
+            && !self.altgr
+    }
+    fn command_held(self) -> bool {
+        self.command || self.right & 4 != 0
+    }
+    fn control_held(self) -> bool {
+        self.control || self.right & 2 != 0
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Output<'a> {
     Key(u32, bool),
     Pointer(u16, u16, u8),
     Scroll(u16, u16, i16, i16),
+    Pixels(u16, u16, f32, f32),
+    Magnify(u16, u16, u8, f64),
     Text(&'a str),
 }
 
@@ -59,6 +89,8 @@ impl Output<'_> {
             Self::Key(symbol, down) => control.key(symbol, down),
             Self::Pointer(x, y, buttons) => control.pointer(x, y, buttons),
             Self::Scroll(x, y, dx, dy) => control.scroll(x, y, dx, dy),
+            Self::Pixels(x, y, dx, dy) => control.scroll_pixels(x, y, dx, dy),
+            Self::Magnify(x, y, phase, ratio) => control.magnify(x, y, phase, ratio),
             Self::Text(text) => control.type_text(text),
         }
         .is_ok()
@@ -67,7 +99,9 @@ impl Output<'_> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum ClipboardAction {
-    BeforePaste,
+    BeforePaste(deferred::Origin),
+    // Queue bookkeeping only. Never requests a clipboard read.
+    ReleasePaste,
     AfterCopy,
 }
 
@@ -81,15 +115,32 @@ pub struct RemoteInput {
     scroll: Vec2,
     captured: bool,
     shortcuts: clipboard_keys::Capture,
+    releases: releases::Observer,
+    suspended: releases::Suspended,
     paste_pending_release: bool,
+    // egui may omit Paste. Carry only the physical modifier snapshot
+    // across frames until V is released, never the clipboard contents.
+    pending_paste: Option<Modifiers>,
+    deferred: Option<deferred::Pending>,
+    studio: Option<Box<studio::Studio>>,
 }
 
 impl RemoteInput {
     pub fn new(hwnd: isize) -> Self {
         Self {
             hwnd,
+            releases: releases::Observer::new(hwnd),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn reconcile_buttons(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.suspended.refresh(ctx);
+        self.releases.reconcile(ctx, input);
+    }
+
+    pub(crate) fn suspend_buttons(&mut self, ctx: &egui::Context) {
+        self.suspended.capture(ctx);
     }
 
     // egui-winit sets mac_cmd only on macOS. Query only the two Win keys,
@@ -109,10 +160,21 @@ impl RemoteInput {
     }
 
     pub fn release(&mut self, control: &SessionControl) {
-        self.release_with(&mut |event| event.send(control));
+        // The control writer releases keys and buttons on authorization
+        // loss. Clear local state without replaying those releases against
+        // a replacement session that may already be interactive.
+        let revoked = self
+            .deferred
+            .as_ref()
+            .is_some_and(|wait| wait.revoked(control));
+        self.release_with(&mut |event| !revoked && event.send(control));
+        if let Some(s) = self.studio.as_mut() {
+            s.unlock_os();
+        }
     }
 
     fn release_with(&mut self, send: &mut impl FnMut(Output<'_>) -> bool) {
+        self.forget_deferred();
         for symbol in std::mem::take(&mut self.pressed).into_values() {
             send(Output::Key(symbol, false));
         }
@@ -126,7 +188,11 @@ impl RemoteInput {
         self.captured = false;
         self.shortcuts = clipboard_keys::Capture::default();
         self.paste_pending_release = false;
+        self.pending_paste = None;
         self.scroll = Vec2::ZERO;
+        if let Some(s) = self.studio.as_mut() {
+            s.cancel(send);
+        }
     }
 
     fn modifiers(&mut self, send: &mut impl FnMut(Output<'_>) -> bool, next: MacModifiers) {
@@ -135,6 +201,11 @@ impl RemoteInput {
             (self.mods.control, next.control, CONTROL),
             (self.mods.command, next.command, COMMAND),
             (self.mods.option, next.option, OPTION),
+            (self.mods.right & 1 != 0, next.right & 1 != 0, SHIFT + 1),
+            (self.mods.right & 2 != 0, next.right & 2 != 0, CONTROL + 1),
+            (self.mods.right & 4 != 0, next.right & 4 != 0, COMMAND + 1),
+            (self.mods.right & 8 != 0, next.right & 8 != 0, OPTION + 1),
+            (self.mods.altgr, next.altgr, 0xfe03),
         ];
         for down in [false, true] {
             for (before, after, symbol) in keys {
@@ -148,13 +219,11 @@ impl RemoteInput {
 
     pub fn chord(&mut self, control: &SessionControl, modifiers: &[u32], symbol: u32) {
         self.release(control);
-        for &modifier in modifiers {
-            let _ = control.key(modifier, true);
-        }
-        tap(control, symbol);
-        for &modifier in modifiers.iter().rev() {
-            let _ = control.key(modifier, false);
-        }
+        let mut edges = Vec::with_capacity(modifiers.len() * 2 + 2);
+        edges.extend(modifiers.iter().map(|&m| m as i32));
+        edges.extend([symbol as i32, -(symbol as i32)]);
+        edges.extend(modifiers.iter().rev().map(|&m| -(m as i32)));
+        let _ = control.key_batch(&edges);
     }
 
     pub fn process(
@@ -165,42 +234,70 @@ impl RemoteInput {
         options: &InputOptions,
         clipboard: &mut Clipboard,
     ) {
-        if options.read_only || options.blocked {
+        if options.read_only
+            || options.blocked
+            || self.studio.is_some() && !control.accepts_keyboard_input()
+        {
+            clipboard.cancel_image_paste();
             self.release(control);
+            self.suspend_buttons(ctx);
             return;
         }
         let send = &mut |event: Output<'_>| event.send(control);
-        let shortcuts = self.shortcuts.drain();
-        let sync = &mut |action| match action {
-            ClipboardAction::BeforePaste => clipboard.paste(control),
-            ClipboardAction::AfterCopy => {
-                clipboard.copied_on_mac(ctx, control);
-                true
+        if self.studio.is_some()
+            && (!self.captured
+                || !options.sync_clipboard
+                || !ctx.input(|i| i.focused)
+                || !control.accepts_input())
+        {
+            clipboard.cancel_image_paste();
+            if self.deferred.is_some() {
+                self.release(control);
+                return;
             }
+        }
+        let shortcuts = self.shortcuts.drain();
+        let observed_paste = options.sync_clipboard && {
+            let mut probe = shortcuts;
+            probe.take(Key::V).is_some()
         };
         let clipboard_frame = ctx.input(|input| {
             if !input.focused {
-                self.release(control);
+                self.release_with(send);
                 return None;
             }
             // Native clipboard access and copy-triggered repaint must run outside
             // the Context lock. Leave the ordinary input burst borrowed.
+            if let Some(s) = self.studio.as_mut() {
+                s.now = input.time;
+                s.backing = !control.rfb_active();
+                s.magnify = control.supports_magnify();
+            }
             let state = (input.modifiers, input.pointer.hover_pos());
             let events = &input.raw.events;
-            if options.sync_clipboard
-                && events.iter().any(|event| {
-                    matches!(
-                        event,
-                        Event::Copy
-                            | Event::Cut
-                            | Event::Paste(_)
-                            | Event::Key {
-                                key: Key::C | Key::V | Key::X,
-                                pressed: true,
+            if self.deferred.is_some()
+                || observed_paste
+                || options.sync_clipboard
+                    && events.iter().any(|event| {
+                        matches!(
+                            event,
+                            Event::Copy
+                                | Event::Cut
+                                | Event::Paste(_)
+                                | Event::Key {
+                                    key: Key::C | Key::V | Key::X,
+                                    pressed: true,
+                                    ..
+                                }
+                        ) || matches!(
+                            event,
+                            Event::Key {
+                                key: Key::V,
+                                pressed: false,
                                 ..
                             }
-                    )
-                })
+                        )
+                    })
             {
                 // The application clipboard owns both sync directions. The
                 // text carried by egui's Paste is never typed or retained.
@@ -213,16 +310,68 @@ impl RemoteInput {
                     .collect();
                 return Some((owned, state));
             }
-            self.process_events((events, state), shortcuts, screen, options, send, sync);
+            // Every clipboard edge is handled outside this context lock.
+            self.process_events(
+                (events, state),
+                shortcuts,
+                screen,
+                options,
+                send,
+                &mut |_| false,
+            );
             None
         });
         if let Some((events, state)) = clipboard_frame {
-            self.process_events((&events, state), shortcuts, screen, options, send, sync);
+            let blur = events
+                .iter()
+                .any(|event| matches!(event, Event::WindowFocused(false)));
+            if blur && self.deferred.is_some() {
+                clipboard.cancel_image_paste();
+                self.release(control);
+                return;
+            }
+            let composing = events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Ime(egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_))
+                )
+            });
+            let mut route = deferred::Route {
+                ctx,
+                control,
+                clipboard,
+                pending: self.deferred.take(),
+                lost: false,
+            };
+            if route.poll(composing) {
+                self.promote_paste(send);
+            }
+            if !route.lost {
+                let callbacks = std::cell::RefCell::new(route);
+                self.process_events(
+                    (&events, state),
+                    shortcuts,
+                    screen,
+                    options,
+                    &mut |event| callbacks.borrow_mut().output(event),
+                    &mut |action| callbacks.borrow_mut().sync(action),
+                );
+                route = callbacks.into_inner();
+            }
+            if route.pending.is_some() && !route.lost && self.captured && composing {
+                route.poll(true);
+            }
+            self.deferred = route.pending;
+            if route.lost || self.deferred.is_some() && (!self.captured || blur) {
+                clipboard.cancel_image_paste();
+                self.release(control);
+            }
         }
+        self.finish_studio(ctx, screen, control);
     }
 
-    // An ordinary keydown owns its key until release. egui has already
-    // consumed the down event for clipboard shortcuts, so those use a tap.
+    // A confirmed down owns its release. When egui folded a command and
+    // the native input frame has no matching key, use a tap instead.
     fn press(
         &mut self,
         send: &mut impl FnMut(Output<'_>) -> bool,
@@ -231,9 +380,30 @@ impl RemoteInput {
         identity: Option<Key>,
         symbol: u32,
     ) {
-        let command = sync_clipboard && self.mods.command_only();
-        if command && symbol == u32::from(b'v') && !sync(ClipboardAction::BeforePaste) {
-            return;
+        let held = identity.and_then(|key| self.pressed.get(&key).copied().map(|old| (key, old)));
+        // Studio syncs a plain Command chord only. A second held letter or
+        // native special key is part of the remote shortcut, not a copy.
+        let command = sync_clipboard
+            && self.mods.command_only()
+            && self.studio.as_ref().is_none_or(|s| {
+                s.keys.is_empty()
+                    && s.waiting_paste_key.is_none_or(|key| identity == Some(key))
+                    && self.pressed.len() == usize::from(held.is_some())
+            });
+        if command && symbol == u32::from(b'v') {
+            let immediate = sync(ClipboardAction::BeforePaste(deferred::Origin {
+                modifiers: self.mods,
+                held,
+                physical: identity.is_some(),
+            }));
+            if held.is_none()
+                && let Some(s) = self.studio.as_mut()
+            {
+                s.waiting_paste_key = if immediate { None } else { identity };
+            }
+            if !immediate {
+                return;
+            }
         }
         if let Some(identity) = identity
             && let Some(previous) = self.pressed.insert(identity, symbol)
@@ -245,7 +415,11 @@ impl RemoteInput {
         if identity.is_none() {
             send(Output::Key(symbol, false));
         }
-        if sent && command && (symbol == u32::from(b'c') || symbol == u32::from(b'x')) {
+        if sent
+            && command
+            && (held.is_none() || self.studio.is_none())
+            && (symbol == u32::from(b'c') || symbol == u32::from(b'x'))
+        {
             sync(ClipboardAction::AfterCopy);
         }
     }
@@ -259,16 +433,58 @@ impl RemoteInput {
         send: &mut impl FnMut(Output<'_>) -> bool,
         sync: &mut impl FnMut(ClipboardAction) -> bool,
     ) {
+        let mapped = self.studio.as_ref().map(|s| screen.studio(s.backing));
+        let screen = mapped.as_ref().unwrap_or(screen);
         let mut win = self.win_held();
-        let mapped = |mut local: Modifiers, win| {
-            local.mac_cmd |= win;
-            MacModifiers::mapped(options.layout, local)
-        };
+        let mut native = self
+            .studio
+            .as_ref()
+            .map(|s| s.keys.capture.drain())
+            .unwrap_or_default();
         let mut pointer_motion = None;
         let mut ignore_text = None;
         let mut pointer = None;
+        if let Some(s) = self.studio.as_mut() {
+            if s.keys.composing {
+                shortcuts = Default::default();
+            } else if self.captured {
+                native.recover_paste(events, &mut shortcuts);
+            }
+            s.tick(send);
+        }
+        if !options.sync_clipboard || self.studio.as_ref().is_some_and(|s| s.keys.composing) {
+            self.pending_paste = None;
+        }
+        self.touch_tick(screen, options.reverse_scroll, send);
+        let mut skip_before = 0;
         // Collapse sequential motion without moving a press, release, or wheel event out of order.
         for (index, event) in events.iter().enumerate() {
+            if index < skip_before || self.suspended.consume(event) {
+                continue;
+            }
+            if let Some(s) = self.studio.as_mut()
+                && s.locked
+            {
+                match event {
+                    Event::PointerMoved(_) | Event::PointerGone => continue,
+                    Event::MouseMoved(delta) if delta.is_finite() => {
+                        pointer_motion = Some(s.offset(screen, *delta / screen.pixels_per_point));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            // Real mouse events target their physical position. A click or
+            // wheel need not be preceded by motion after keyboard/trackpad
+            // movement. Keep the separate synthetic position for next time.
+            if matches!(
+                event,
+                Event::PointerMoved(_) | Event::PointerButton { .. } | Event::MouseWheel { .. }
+            ) && let Some(s) = self.studio.as_mut()
+                && !s.locked
+            {
+                s.virtual_active = false;
+            }
             if let Event::PointerMoved(pos) = event {
                 pointer = Some(*pos);
                 if screen.contains(*pos) || self.buttons != 0 {
@@ -279,6 +495,96 @@ impl RemoteInput {
             if let Some(position) = pointer_motion.take() {
                 self.set_pointer(send, position, false);
             }
+            let mut key_win = win;
+            let mut keypad = false;
+            if self.captured && self.studio.is_some() {
+                use keys::Location;
+                let boundary = match event {
+                    // IME startup can follow in a later repaint. Drop only
+                    // the fallback event from this native Process message.
+                    Event::Key {
+                        key,
+                        physical_key: Some(physical),
+                        pressed,
+                        ..
+                    } if key == physical
+                        && native.next_location() == Some(Location::ProcessEcho) =>
+                    {
+                        Some((*pressed, Location::ProcessEcho))
+                    }
+                    Event::Copy | Event::Cut | Event::Paste(_)
+                        if native.next_location() == Some(Location::ProcessEcho) =>
+                    {
+                        Some((true, Location::ProcessEcho))
+                    }
+                    // A dead key has no logical character. Only winit's
+                    // printable physical fallback can be its Key event.
+                    Event::Key {
+                        key,
+                        physical_key: Some(physical),
+                        pressed: true,
+                        ..
+                    } if key == physical
+                        && native.next_location() == Some(Location::DeadEcho)
+                        && !matches!(events.get(index + 1), Some(Event::Text(_)))
+                        && matches!(keysym(*key, false), Some(0x20..=0x7e)) =>
+                    {
+                        Some((true, Location::DeadEcho))
+                    }
+                    Event::Key {
+                        key: Key::Num5,
+                        pressed,
+                        ..
+                    } => Some((*pressed, Location::ClearEcho)),
+                    Event::Key { pressed, .. } => Some((*pressed, Location::Main)),
+                    Event::Copy | Event::Cut | Event::Paste(_) => Some((true, Location::Main)),
+                    Event::Text(text)
+                        if ignore_text != Some(index)
+                            && text == "*"
+                            && native.next_location() == Some(Location::MultiplyEcho) =>
+                    {
+                        Some((true, Location::MultiplyEcho))
+                    }
+                    _ => None,
+                };
+                if boundary.is_some() {
+                    key_win = self
+                        .native_keys(&mut native, boundary, options, send, sync)
+                        .unwrap_or(win);
+                    if matches!(
+                        native.location,
+                        Location::ClearEcho | Location::MultiplyEcho
+                    ) {
+                        continue;
+                    }
+                    if native.location == Location::ProcessEcho {
+                        if matches!(event, Event::Key { key: Key::V, .. } | Event::Paste(_)) {
+                            // Do not infer a missing Ctrl+V on release.
+                            self.paste_pending_release = true;
+                        }
+                        // A real down preceding IME startup still owns its up.
+                        if !matches!(event, Event::Key { pressed: false, .. }) {
+                            continue;
+                        }
+                    }
+                    keypad = native.location == Location::Keypad
+                        && match event {
+                            Event::Key { key, .. } => keys::keypad_key(*key),
+                            _ => true,
+                        };
+                }
+            }
+            let side = native.side;
+            let mapped = |local, win| side.mapped(options.layout, local, win);
+            let local_symbol = |key, shift| {
+                keysym(key, shift).map(|sym| {
+                    if keypad {
+                        keys::keypad_symbol(sym).unwrap_or(sym)
+                    } else {
+                        sym
+                    }
+                })
+            };
             match event {
                 Event::PointerButton {
                     pos,
@@ -286,30 +592,46 @@ impl RemoteInput {
                     pressed,
                     modifiers,
                 } => {
+                    let position = if let Some(s) = self.studio.as_mut()
+                        && s.locked
+                    {
+                        s.pointer(screen)
+                    } else {
+                        *pos
+                    };
+                    let pos = &position;
                     pointer = Some(*pos);
                     let bit = match button {
                         PointerButton::Primary => 1,
                         PointerButton::Middle => 2,
                         PointerButton::Secondary => 4,
+                        // ARD Studio does not negotiate extended pointer
+                        // events. 0x80 would announce a seventh byte that
+                        // the fixed-size message does not carry.
+                        PointerButton::Extra1 if self.studio.is_some() => 0,
                         PointerButton::Extra1 => 128,
                         PointerButton::Extra2 => 0,
                     };
                     if *pressed && screen.contains(*pos) {
                         if !self.captured {
-                            self.captured = true;
+                            self.capture();
                             shortcuts = clipboard_keys::Frame::default();
-                            self.shortcuts = clipboard_keys::Capture::start(self.hwnd);
                             win = self.win_held();
                         }
                         self.modifiers(send, mapped(*modifiers, win));
                         self.buttons |= bit;
                         self.set_pointer(send, screen.map(*pos), true);
-                    } else if !pressed && self.buttons & bit != 0 {
+                    } else if !pressed
+                        && (self.buttons & bit != 0
+                            || bit == 0 && self.studio.is_some() && self.captured)
+                    {
                         self.modifiers(send, mapped(*modifiers, win));
                         self.buttons &= !bit;
                         self.set_pointer(send, screen.map(*pos), true);
                     } else if *pressed && !screen.contains(*pos) {
                         self.release_with(send);
+                        native = Default::default();
+                        shortcuts = Default::default();
                         win = false;
                     }
                 }
@@ -318,16 +640,53 @@ impl RemoteInput {
                     delta,
                     modifiers,
                 } => {
-                    if let Some(pos) = pointer.or(hover).filter(|&pos| screen.contains(pos)) {
+                    if let Some(pos) = self
+                        .ui_pointer(screen)
+                        .or(pointer)
+                        .or(hover)
+                        .filter(|&pos| screen.contains(pos))
+                    {
                         self.modifiers(send, mapped(*modifiers, win));
-                        let (x, y) =
-                            wheel_steps(&mut self.scroll, *unit, *delta, options.reverse_scroll);
-                        if x != 0 || y != 0 {
-                            let (px, py) = screen.map(pos);
-                            send(Output::Scroll(px, py, x, y));
+                        let (px, py) = screen.map(pos);
+                        if self.studio.is_some() {
+                            let p = studio::pixels(*unit, *delta, options.reverse_scroll);
+                            if p != Vec2::ZERO {
+                                send(Output::Pixels(px, py, p.x, p.y));
+                            }
+                        } else {
+                            let (x, y) = wheel_steps(
+                                &mut self.scroll,
+                                *unit,
+                                *delta,
+                                options.reverse_scroll,
+                            );
+                            if x != 0 || y != 0 {
+                                send(Output::Scroll(px, py, x, y));
+                            }
                         }
                         if !self.captured {
                             self.modifiers(send, MacModifiers::default());
+                        }
+                    }
+                }
+                Event::Touch { phase, pos, .. } if self.studio.is_some() => {
+                    skip_before = index + 1 + touch::echoes(&events[index + 1..], *phase, *pos);
+                    self.touch_event(event, screen, options.reverse_scroll, send);
+                }
+                Event::Zoom(ratio) if self.studio.is_some() => {
+                    if let Some(pos) = self
+                        .ui_pointer(screen)
+                        .or(pointer)
+                        .or(hover)
+                        .filter(|&pos| screen.contains(pos))
+                    {
+                        let s = self.studio.as_mut().unwrap();
+                        if s.magnify && !s.config.trackpad {
+                            s.pinch(screen.map(pos), *ratio, false, send);
+                        } else if ratio.is_finite() && *ratio > 0.0 {
+                            s.zoom = Some(
+                                (s.zoom.unwrap_or(screen.scale().x) * *ratio).clamp(0.25, 6.0),
+                            );
                         }
                     }
                 }
@@ -336,8 +695,53 @@ impl RemoteInput {
                     physical_key,
                     pressed,
                     modifiers,
-                    ..
+                    repeat,
                 } if self.captured => {
+                    if self.studio.as_ref().is_some_and(|s| {
+                        s.keys.composing
+                            || *pressed
+                                && matches!(
+                                    events.get(index + 1),
+                                    Some(Event::Ime(
+                                        egui::ImeEvent::Enabled
+                                            | egui::ImeEvent::Preedit(_)
+                                            | egui::ImeEvent::Commit(_)
+                                    ))
+                                )
+                    }) {
+                        if !*pressed
+                            && let Some(symbol) = self.pressed.remove(&physical_key.unwrap_or(*key))
+                        {
+                            send(Output::Key(symbol, false));
+                        }
+                        continue;
+                    }
+                    if !keypad
+                        && let Some(physical) = *physical_key
+                        && let Some(s) = self.studio.as_mut()
+                    {
+                        if native.location == keys::Location::DeadEcho {
+                            if !self.pressed.contains_key(&physical) {
+                                s.keys.dead.insert(physical);
+                            }
+                            continue;
+                        }
+                        // A missing release must not swallow a new down.
+                        if s.keys.dead.remove(&physical) && !*pressed {
+                            continue;
+                        }
+                    }
+                    if *pressed && *key == Key::Escape && self.pointer_locked() {
+                        self.release_with(send);
+                        native = Default::default();
+                        shortcuts = Default::default();
+                        win = false;
+                        continue;
+                    }
+                    let win = key_win;
+                    if self.keyboard_pointer(screen, *key, *pressed, *repeat, send) {
+                        continue;
+                    }
                     if *pressed
                         && (*key == Key::F11 || (*key == Key::F10 && options.fullscreen))
                         && modifiers.is_none()
@@ -345,20 +749,38 @@ impl RemoteInput {
                     {
                         continue;
                     }
-                    let identity = physical_key.unwrap_or(*key);
+                    let folded = keys::folded_identity(*key);
+                    let identity = if !pressed
+                        && folded != *key
+                        && self.studio.is_some()
+                        && self.pressed.contains_key(&folded)
+                    {
+                        folded
+                    } else {
+                        physical_key.unwrap_or(*key)
+                    };
+                    let pending_paste = if *key == Key::V {
+                        self.pending_paste.take()
+                    } else {
+                        None
+                    };
                     // egui emits no Paste at all when Windows has no text.
                     // An observed keyup still confirms this was a real chord,
-                    // even if Ctrl/Shift was released first. Never upload here.
+                    // even if Ctrl/Shift was released first. In Studio the
+                    // observed chord may intentionally paste a local image.
                     if !pressed
                         && matches!(key, Key::V | Key::Insert)
                         && !self.paste_pending_release
                         && !self.pressed.contains_key(&identity)
-                        && let Some((original, local)) = shortcuts.take(Key::V)
+                        && let Some((original, local)) = shortcuts
+                            .take(Key::V)
+                            .or_else(|| pending_paste.map(|m| (Key::V, m)))
                         && original == *key
                     {
                         self.modifiers(send, mapped(local, false));
-                        if let Some(symbol) = keysym(original, local.shift) {
-                            self.press(send, sync, false, None, symbol);
+                        if let Some(symbol) = local_symbol(original, local.shift) {
+                            let paste = options.sync_clipboard && original == Key::V;
+                            self.press(send, sync, paste, None, symbol);
                         }
                         self.modifiers(send, mapped(*modifiers, win));
                         continue;
@@ -378,7 +800,7 @@ impl RemoteInput {
                         });
                         // Win/Alt can produce a Text event even when the Mac
                         // receives a shortcut. Use its actual key, exactly once.
-                        let shortcut = if self.mods.command || self.mods.control {
+                        let shortcut = if self.mods.command_held() || self.mods.control_held() {
                             keysym(*key, modifiers.shift)
                         } else {
                             None
@@ -392,6 +814,27 @@ impl RemoteInput {
                             None => keysym(*key, modifiers.shift),
                         });
                         if let Some(symbol) = symbol {
+                            if keypad
+                                && let Some(mapped) = self
+                                    .studio
+                                    .as_mut()
+                                    .map(|s| s.keys.press_keypad(identity, symbol))
+                            {
+                                send(Output::Key(mapped, true));
+                                continue;
+                            }
+                            let symbol = if let Some(s) = self.studio.as_ref() {
+                                self.pressed.get(&identity).copied().unwrap_or_else(|| {
+                                    side.normalize(
+                                        symbol,
+                                        identity,
+                                        modifiers.shift,
+                                        s.config.caps_lock_passthrough,
+                                    )
+                                })
+                            } else {
+                                symbol
+                            };
                             if *key == Key::V {
                                 self.paste_pending_release = true;
                             }
@@ -405,22 +848,67 @@ impl RemoteInput {
                             );
                         }
                     } else {
-                        if let Some(symbol) = self.pressed.remove(&identity) {
+                        let released = if keypad {
+                            self.studio
+                                .as_mut()
+                                .and_then(|s| s.keys.release_keypad(identity))
+                        } else {
+                            self.pressed.remove(&identity)
+                        };
+                        if let Some(symbol) = released {
                             send(Output::Key(symbol, false));
                         } else if *key == Key::V && modifiers.ctrl && !self.paste_pending_release {
                             // The desktop integration omits Paste when Windows has no text.
                             self.press(send, sync, false, None, u32::from(b'v'));
                         }
                         if *key == Key::V {
+                            self.release_waiting_paste(sync);
                             self.paste_pending_release = false;
                         }
                     }
                 }
                 Event::Text(text) if self.captured && ignore_text != Some(index) => {
-                    send(Output::Text(text));
+                    if let Some(s) = self.studio.as_ref() {
+                        if !s.keys.composing {
+                            keys::text_chunks(text, send);
+                        }
+                    } else {
+                        send(Output::Text(text));
+                    }
                 }
-                Event::Ime(egui::ImeEvent::Commit(text)) if self.captured => {
-                    send(Output::Text(text));
+                Event::Ime(ime) if self.captured => {
+                    if let Some(s) = self.studio.as_mut() {
+                        match ime {
+                            egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_) => {
+                                s.keys.composing = true;
+                                s.keys.release_held(send);
+                                self.pending_paste = None;
+                                s.waiting_paste_key = None;
+                                self.paste_pending_release = false;
+                                shortcuts = Default::default();
+                                for symbol in std::mem::take(&mut self.pressed).into_values() {
+                                    send(Output::Key(symbol, false));
+                                }
+                                self.modifiers(send, MacModifiers::default());
+                            }
+                            egui::ImeEvent::Commit(text) => {
+                                s.keys.composing = false;
+                                keys::text_chunks(text, send);
+                                let next = index
+                                    + 1
+                                    + usize::from(matches!(
+                                        events.get(index + 1),
+                                        Some(Event::Ime(egui::ImeEvent::Disabled))
+                                    ));
+                                if matches!(events.get(next),Some(Event::Text(t)) if t==text) {
+                                    ignore_text = Some(next);
+                                }
+                            }
+                            egui::ImeEvent::Disabled => s.keys.composing = false,
+                        }
+                    } else if let egui::ImeEvent::Commit(text) = ime {
+                        send(Output::Text(text));
+                    }
                 }
                 Event::Copy | Event::Cut | Event::Paste(_) if self.captured => {
                     let letter = match event {
@@ -429,6 +917,13 @@ impl RemoteInput {
                         _ => Key::V,
                     };
                     let observed = shortcuts.take(letter);
+                    let confirmed = self.studio.is_some() && native.matched && observed.is_some();
+                    let pending = self.pending_paste.take();
+                    if self.studio.as_ref().is_some_and(|s| s.keys.composing) {
+                        continue;
+                    }
+                    let observed = observed
+                        .or_else(|| pending.filter(|_| letter == Key::V).map(|m| (Key::V, m)));
                     let original = observed.map_or(letter, |(key, _)| key);
                     let after = match events.get(index + 1) {
                         Some(Event::Key {
@@ -449,11 +944,17 @@ impl RemoteInput {
                         },
                         |(_, mods)| mods,
                     );
-                    self.modifiers(send, mapped(local, observed.is_none() && win));
+                    self.modifiers(send, mapped(local, observed.is_none() && key_win));
+                    if confirmed {
+                        // Keep the original key down until its own release.
+                        // Frame-end modifiers can belong to a later action.
+                        self.folded_press(send, sync, options.sync_clipboard, original, keypad);
+                        continue;
+                    }
                     if original == Key::V {
                         self.paste_pending_release = true;
                     }
-                    if let Some(symbol) = keysym(original, local.shift) {
+                    if let Some(symbol) = local_symbol(original, local.shift) {
                         let sync_chord =
                             options.sync_clipboard && (observed.is_some() || letter != Key::V);
                         self.press(send, sync, sync_chord, None, symbol);
@@ -462,6 +963,8 @@ impl RemoteInput {
                 }
                 Event::WindowFocused(false) => {
                     self.release_with(send);
+                    native = Default::default();
+                    shortcuts = Default::default();
                     win = false;
                 }
                 _ => {}
@@ -470,8 +973,22 @@ impl RemoteInput {
         if let Some(position) = pointer_motion {
             self.set_pointer(send, position, false);
         }
-        if self.captured && options.send_modifiers {
-            self.modifiers(send, mapped(current_mods, win));
+        if self.captured && self.studio.is_some() {
+            self.native_keys(&mut native, None, options, send, sync);
+        }
+        if self.captured
+            && options.sync_clipboard
+            && !self.paste_pending_release
+            && !self.studio.as_ref().is_some_and(|s| s.keys.composing)
+            && let Some((Key::V, mods)) = shortcuts.take(Key::V)
+        {
+            self.pending_paste = Some(mods);
+        }
+        if self.captured
+            && options.send_modifiers
+            && !self.studio.as_ref().is_some_and(|s| s.keys.composing)
+        {
+            self.modifiers(send, native.side.mapped(options.layout, current_mods, win));
         }
     }
 
@@ -516,6 +1033,14 @@ pub struct InputOptions {
     pub fullscreen: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PointerSpace {
+    Original,
+    Studio,
+    Backing,
+}
+
+#[derive(Clone)]
 pub struct Screen {
     pub image: Rect,
     pub clip: Rect,
@@ -523,6 +1048,12 @@ pub struct Screen {
     clip_px: Rect,
     pixels_per_point: f32,
     source: [u16; 2],
+    pointer_space: PointerSpace,
+    // Studio keeps its chosen scale and pan in fractional coordinates.
+    // Device-pixel snapping belongs to painting and original-screen input.
+    view: Rect,
+    view_clip_px: Rect,
+    view_scale: f32,
 }
 
 impl Screen {
@@ -533,6 +1064,49 @@ impl Screen {
         actual_size: bool,
         pan_px: &mut Vec2,
     ) -> Option<Self> {
+        Self::place_inner(
+            canvas,
+            [width, height],
+            pixels_per_point,
+            actual_size.then_some(1.0),
+            pan_px,
+        )
+    }
+
+    /// Trackpad zoom is an absolute CSS scale. Pan is in physical pixels.
+    pub fn place_zoomed(
+        canvas: Rect,
+        source: [u16; 2],
+        pixels_per_point: f32,
+        scale: f32,
+        pan_px: &mut Vec2,
+    ) -> Option<Self> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        Self::place_inner(
+            canvas,
+            source,
+            pixels_per_point,
+            Some(scale.clamp(0.25, 6.0) * pixels_per_point),
+            pan_px,
+        )
+    }
+
+    fn place_inner(
+        canvas: Rect,
+        [width, height]: [u16; 2],
+        pixels_per_point: f32,
+        scale_px: Option<f32>,
+        pan_px: &mut Vec2,
+    ) -> Option<Self> {
+        if !pixels_per_point.is_finite()
+            || pixels_per_point <= 0.0
+            || !canvas.is_finite()
+            || !pan_px.is_finite()
+        {
+            return None;
+        }
         // Glow rounds its clip edges to device pixels. Fit and hit-test the same area.
         let origin_px = (canvas.min.to_vec2() * pixels_per_point).round();
         let end_px = (canvas.max.to_vec2() * pixels_per_point).round();
@@ -541,14 +1115,28 @@ impl Screen {
             return None;
         }
         let source = egui::vec2(f32::from(width), f32::from(height));
-        let size_px = if actual_size {
-            source
+        let fit = (available_px.x / source.x).min(available_px.y / source.y);
+        let size_px = if let Some(scale) = scale_px {
+            (source * scale).round().max(Vec2::splat(1.0))
         } else {
-            let fit = (available_px.x / source.x).min(available_px.y / source.y);
             (source * fit).round().clamp(Vec2::splat(1.0), available_px)
         };
+        if !size_px.is_finite() || !fit.is_finite() {
+            return None;
+        }
         let excess = (size_px - available_px).max(Vec2::ZERO) * 0.5;
         *pan_px = pan_px.clamp(-excess, excess);
+        let view_scale = scale_px.unwrap_or(fit);
+        if !view_scale.is_finite() || view_scale <= 0. {
+            return None;
+        }
+        let visible = if scale_px.is_some() {
+            (canvas.size() * pixels_per_point / view_scale).min(source)
+        } else {
+            source
+        };
+        let hidden = source - visible;
+        let view_origin = (hidden * 0.5 - *pan_px / view_scale).clamp(Vec2::ZERO, hidden);
         let image_origin = origin_px + ((available_px - size_px) * 0.5 + *pan_px).round();
         let image_px = Rect::from_min_size(image_origin.to_pos2(), size_px);
         let clip_px = image_px.intersect(Rect::from_min_max(origin_px.to_pos2(), end_px.to_pos2()));
@@ -565,6 +1153,10 @@ impl Screen {
             clip_px,
             pixels_per_point,
             source: [width, height],
+            pointer_space: PointerSpace::Original,
+            view: Rect::from_min_size(view_origin.to_pos2(), visible),
+            view_clip_px: clip_px,
+            view_scale,
         })
     }
 
@@ -597,7 +1189,66 @@ impl Screen {
             && pos.y < self.clip_px.max.y
     }
 
+    fn studio(&self, backing: bool) -> Self {
+        Self {
+            pointer_space: if backing {
+                PointerSpace::Backing
+            } else {
+                PointerSpace::Studio
+            },
+            ..self.clone()
+        }
+    }
+
+    fn map_studio(&self, pos: Pos2) -> (u16, u16) {
+        // Match clientToElement + Display.absX/Y. Preserve fractional
+        // CSS coordinates until converting into framebuffer pixels.
+        // Outside an ordinary viewport noVNC clips one CSS pixel back.
+        // HP instead clamps to the last *backing* pixel of the crop.
+        // The toolbar may conceal part of an otherwise unchanged image.
+        // Keep the original projection origin so showing the toolbar
+        // cannot move an existing hit by one source pixel.
+        let mut location = (pos.to_vec2() * self.pixels_per_point).to_pos2();
+        if self.view_clip_px != self.clip_px {
+            location = location.max(self.clip_px.min);
+            if self.clip_px.max.x < self.view_clip_px.max.x {
+                location.x = location.x.min(self.clip_px.max.x - 1.);
+            }
+            if self.clip_px.max.y < self.view_clip_px.max.y {
+                location.y = location.y.min(self.clip_px.max.y - 1.);
+            }
+        }
+        let offset = location - self.view_clip_px.min;
+        let clip = |value: f32, span: f32| {
+            f64::from(
+                if self.pointer_space == PointerSpace::Studio && value >= span {
+                    (span - self.pixels_per_point).max(0.)
+                } else {
+                    value.clamp(0., span)
+                },
+            )
+        };
+        // The native surface size already includes the Retina factor.
+        let view = ard_core::hp_control::DisplayView {
+            x: f64::from(self.view.min.x),
+            y: f64::from(self.view.min.y),
+            width: f64::from(self.view.width()),
+            height: f64::from(self.view.height()),
+            fb_width: f64::from(self.source[0]),
+            fb_height: f64::from(self.source[1]),
+        };
+        view.pointer(
+            clip(offset.x, self.view.width() * self.view_scale),
+            clip(offset.y, self.view.height() * self.view_scale),
+            f64::from(self.view_scale),
+            self.source.into(),
+        )
+    }
+
     pub fn map(&self, pos: Pos2) -> (u16, u16) {
+        if self.pointer_space != PointerSpace::Original {
+            return self.map_studio(pos);
+        }
         let closest = self
             .pointer_px(pos)
             .clamp(self.clip_px.min, self.clip_px.max - Vec2::splat(1.0));
@@ -615,11 +1266,6 @@ impl Screen {
             to_remote(local_px.y, extent.y, self.source[1]),
         )
     }
-}
-
-fn tap(control: &SessionControl, symbol: u32) {
-    let _ = control.key(symbol, true);
-    let _ = control.key(symbol, false);
 }
 
 fn unicode(ch: char) -> u32 {
@@ -788,15 +1434,16 @@ mod keyboard_tests {
                     Output::Key(symbol, true) => Down(symbol),
                     Output::Key(symbol, false) => Up(symbol),
                     Output::Pointer(_, _, buttons) => Buttons(buttons),
-                    Output::Scroll(..) => Wheel,
+                    Output::Scroll(..) | Output::Pixels(..) | Output::Magnify(..) => Wheel,
                     Output::Text(_) => panic!("shortcut text leaked"),
                 });
                 true
             },
             &mut |event| {
                 output.borrow_mut().push(match event {
-                    ClipboardAction::BeforePaste => Paste,
+                    ClipboardAction::BeforePaste(_) => Paste,
                     ClipboardAction::AfterCopy => Copied,
+                    ClipboardAction::ReleasePaste => panic!("no Studio paste here"),
                 });
                 clipboard.unwrap()
             },
@@ -941,28 +1588,39 @@ mod keyboard_tests {
     }
 
     #[test]
-    fn no_windows_text_still_sends_one_chord_after_fast_ctrl_release_without_sync() {
+    fn fast_ctrl_release_sends_one_chord_and_respects_sync() {
         let mut seen = clipboard_keys::Frame::default();
         seen.push(Key::V, Modifiers::CTRL);
         let release = key(Key::V, false, Modifiers::NONE);
-        let mut input = captured();
-        assert_eq!(
-            frame_with(
-                &mut input,
-                "mco",
-                Modifiers::NONE,
-                std::slice::from_ref(&release),
-                Some(true),
-                seen
-            ),
-            [
-                Down(COMMAND),
-                Down(b'v'.into()),
-                Up(b'v'.into()),
-                Up(COMMAND)
-            ]
-        );
-        assert!(frame(&mut input, "mco", Modifiers::NONE, &[release], Some(true)).is_empty());
+        for sync in [None, Some(true)] {
+            let mut input = captured();
+            let mut expected = vec![Down(COMMAND)];
+            if sync.is_some() {
+                expected.push(Paste);
+            }
+            expected.extend([Down(b'v'.into()), Up(b'v'.into()), Up(COMMAND)]);
+            assert_eq!(
+                frame_with(
+                    &mut input,
+                    "mco",
+                    Modifiers::NONE,
+                    std::slice::from_ref(&release),
+                    sync,
+                    seen
+                ),
+                expected
+            );
+            assert!(
+                frame(
+                    &mut input,
+                    "mco",
+                    Modifiers::NONE,
+                    std::slice::from_ref(&release),
+                    sync
+                )
+                .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -1056,6 +1714,46 @@ mod keyboard_tests {
                     [Down(COMMAND), Down(symbol.into()), Up(symbol.into())]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn original_screen_confirmed_ctrl_v_checks_local_text_before_the_key() {
+        // The native observer saw keydown. egui can omit Paste if the
+        // clipboard was briefly busy, leaving just the key release.
+        let mut keys = clipboard_keys::Frame::default();
+        keys.push(Key::V, Modifiers::CTRL);
+        for accepted in [false, true] {
+            let actual = frame_with(
+                &mut captured(),
+                "mco",
+                Modifiers::CTRL,
+                &[key(Key::V, false, Modifiers::CTRL)],
+                Some(accepted),
+                keys,
+            );
+            let mut expected = vec![Down(COMMAND), Paste];
+            if accepted {
+                expected.extend([Down(b'v'.into()), Up(b'v'.into())]);
+            }
+            assert_eq!(actual, expected);
+            let mut input = captured();
+            let mut split = frame_with(
+                &mut input,
+                "mco",
+                Modifiers::CTRL,
+                &[],
+                Some(accepted),
+                keys,
+            );
+            split.extend(frame(
+                &mut input,
+                "mco",
+                Modifiers::CTRL,
+                &[key(Key::V, false, Modifiers::CTRL)],
+                Some(accepted),
+            ));
+            assert_eq!(split, expected);
         }
     }
 

@@ -9,8 +9,28 @@ import android.graphics.drawable.StateListDrawable
 import android.text.InputType
 import android.text.TextUtils
 import android.view.*
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.*
 import androidx.core.graphics.PathParser
+
+// The controls draw their own chrome but keep Android's native roles. Read
+// the live view state so services see toggles even without a page rebuild.
+private class ControlRole(
+    private val type: Class<*>, private val checked: ((View) -> Boolean)? = null
+) : View.AccessibilityDelegate() {
+    override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(host, info)
+        info.className = type.name
+        checked?.let {
+            info.isCheckable = true
+            info.isChecked = it(host)
+        }
+    }
+}
+private val switchRole = ControlRole(Switch::class.java) { it.isActivated }
+private val radioRole = ControlRole(RadioButton::class.java) { it.isSelected }
+private val buttonRole = ControlRole(Button::class.java)
+private val iconRole = ControlRole(ImageButton::class.java)
 
 internal const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 internal const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -109,7 +129,10 @@ internal open class Design(val a: MainActivity) {
         if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
     }
     fun hint(s: CharSequence) = text(s, 13, secondary)
-    fun heading(key: String) = text(t(key), 13, secondary, true).apply { pad(6, 5) }
+    fun heading(key: String) = text(t(key), 13, secondary, true).apply {
+        pad(6, 5)
+        isAccessibilityHeading = true
+    }
 
     fun target(fill: Int = 0, radius: Int = 18, primary: Boolean = false): StateListDrawable {
         val r = d(radius)
@@ -131,6 +154,7 @@ internal open class Design(val a: MainActivity) {
 
     fun icon(symbol: String, title: String, fill: Int = card, tint: Int = ink, size: Int = 21, click: () -> Unit) =
         Glyph(a, symbol, tint, size).apply {
+            accessibilityDelegate = iconRole
             contentDescription = title
             tooltipText = title
             background = target(fill, 32)
@@ -140,6 +164,7 @@ internal open class Design(val a: MainActivity) {
 
     fun button(title: String, primary: Boolean = false, danger: Boolean = false, click: () -> Unit) =
         text(title, 15, if (primary) Color.WHITE else if (danger) red else accent, true).apply {
+            accessibilityDelegate = buttonRole
             gravity = Gravity.CENTER
             minimumHeight = d(46)
             pad(17,10)
@@ -149,6 +174,7 @@ internal open class Design(val a: MainActivity) {
     fun item(symbol: String, title: String, detail: CharSequence = "", fill: Int = 0, tint: Int = ink, click: () -> Unit): LinearLayout =
         row().apply {
             pad(12, 9)
+            isScreenReaderFocusable = true
             minimumHeight = d(49)
             background = target(fill, 16)
             add(Glyph(a, symbol, if (tint == ink) accent else tint, 21), d(26),d(30))
@@ -182,17 +208,20 @@ internal open class Design(val a: MainActivity) {
         }
 
     fun switch(key: String, initial: Boolean, change: (Boolean) -> Unit): LinearLayout {
-        var checked = initial
         val knob = View(a)
         val track = FrameLayout(a).apply { addView(knob, FrameLayout.LayoutParams(d(23),d(23))) }
         val line = row().apply {
             minimumHeight = d(48)
             pad(10, 6)
             background = target()
-            add(text(t(key)),0,WRAP,1f)
+            accessibilityDelegate = switchRole
+            isActivated = initial
+            contentDescription = t(key)
+            add(text(t(key)).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },0,WRAP,1f)
             add(track,d(47),d(27),gap=8)
         }
         fun update() {
+            val checked = line.isActivated
             line.stateDescription = t(if (checked) "开" else "关")
             track.background = shaped(if (checked) color("27B963") else alpha(secondary,85),d(20))
             knob.background = shaped(Color.WHITE,d(18))
@@ -201,7 +230,17 @@ internal open class Design(val a: MainActivity) {
                 if (checked) Gravity.END else Gravity.START).apply { setMargins(d(2),0,d(2),0) }
         }
         update()
-        return line.action { checked = !checked; update(); change(checked) }
+        return line.action {
+            line.isActivated = !line.isActivated
+            update()
+            change(line.isActivated)
+        }
+    }
+
+    fun View.radio(selected: Boolean) {
+        isSelected = selected
+        isScreenReaderFocusable = true
+        accessibilityDelegate = radioRole
     }
 
     fun segments(names: List<String>, selected: Int, change: (Int) -> Unit): LinearLayout {
@@ -218,6 +257,7 @@ internal open class Design(val a: MainActivity) {
         }
         names.forEachIndexed { index, label ->
             line.add(text(label,14,ink,true).apply {
+                accessibilityDelegate = radioRole
                 minimumHeight = d(39)
                 gravity = Gravity.CENTER
                 pad(4,6)
@@ -231,6 +271,12 @@ internal open class Design(val a: MainActivity) {
         fun close() = dialog.dismiss()
         fun option(symbol: String, label: String, detail: CharSequence = "", danger: Boolean = false, click: () -> Unit) {
             body.add(item(symbol, label, detail, tint=if(danger) red else ink) { close(); click() })
+        }
+        fun choice(symbol: String, label: String, selected: Boolean, detail: CharSequence = "", click: () -> Unit) {
+            body.add(item(if (selected) "check" else symbol,label,detail) {
+                close()
+                click()
+            }.apply { radio(selected) })
         }
         fun done(label: String, click: () -> Unit) {
             actions.add(button(label,true,click=click),0,WRAP,1f,gap=if(actions.childCount>0) 10 else 0)

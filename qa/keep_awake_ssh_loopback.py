@@ -1,4 +1,6 @@
 """Run locally with uv run --with paramiko python qa/keep_awake_ssh_loopback.py."""
+import argparse
+import hashlib
 from pathlib import Path
 import os,socket,threading,subprocess,tempfile,logging,json
 import paramiko
@@ -43,14 +45,18 @@ def serve(listener,key,case,events,errors):
             ch.send_exit_status(0)
             ch.close()
     except BaseException as e: errors.append(repr(e))
-def fixture_binary():
+def fixture_binary(native):
     build = subprocess.check_output(
-        ['cargo','test','--locked','--offline','-p','macdesk-studio','--lib','--no-run','--message-format=json'],
+        ['cargo','test','--locked','--offline','-p','macdesk-studio','--lib',*(['--no-default-features'] if native else []),'--no-run','--message-format=json'],
         text=True, cwd=Path(__file__).resolve().parents[1],
     )
     return next(item['executable'] for item in map(json.loads,build.splitlines()) if item.get('executable'))
 
-binary = fixture_binary()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--peer', action='store_true',
+                    help='Exercise native transport routing under the original Mac host identity')
+peer = parser.parse_args().peer
+binary = fixture_binary(peer)
 with tempfile.TemporaryDirectory() as profile, socket.socket() as sock:
     sock.bind(('127.0.0.1',0));sock.listen();sock.settimeout(20)
     first,other=paramiko.ECDSAKey.generate(),paramiko.ECDSAKey.generate()
@@ -62,6 +68,9 @@ with tempfile.TemporaryDirectory() as profile, socket.socket() as sock:
         sock.settimeout(50 if case=='recover' else 20)
         thread=threading.Thread(target=run_server);thread.start()
         env=dict(os.environ,LOCALAPPDATA=profile,PERCH_AWAKE_TEST_PORT=str(sock.getsockname()[1]),PERCH_AWAKE_TEST_OUTCOME=case)
+        env.pop('PERCH_AWAKE_TEST_PEER', None)
+        if peer:
+            env['PERCH_AWAKE_TEST_PEER'] = '1'
         p=subprocess.run([binary,'keep_awake::tests::loopback_ssh_fixture','--exact','--ignored','--nocapture'],env=env,timeout=70)
         thread.join(22)
         print(case,events,errors,flush=True)
@@ -70,3 +79,8 @@ with tempfile.TemporaryDirectory() as profile, socket.socket() as sock:
         if case=='recover': assert events==['auth','renew','EOF','auth','renew','renew','EOF']
         if case=='authentication': assert events==['auth']
         if case=='host-key': assert not events
+        name = 'configured.invalid' if peer else '127.0.0.1'
+        storage = Path(profile) / 'PerchDesk/trusted-ssh-hosts'
+        identity = hashlib.sha256(f'{name}\n{sock.getsockname()[1]}'.encode()).hexdigest()
+        assert list(storage.iterdir()) == [storage / identity]
+        assert (storage / identity).read_bytes() == hashlib.sha256(first.asbytes()).digest()

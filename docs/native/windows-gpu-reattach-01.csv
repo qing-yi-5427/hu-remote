@@ -1,0 +1,13 @@
+commit,adapter,decoder,codec,size,stripes,presented,pixels,recovery_pixels,rebuilds,handoffs,reveals,initial_count,after_hide,after_cover,max_drop_ms
+83b3c3b,AMD,mf-d3d11,H264,1366x768,1,6,6,8,3,1,2,,,,20.747
+83b3c3b,AMD,mf-d3d11,H264,1920x1080,1,6,6,8,3,1,2,,,,29.832
+83b3c3b,AMD,mf-d3d11,H264,3840x2160,4,6,24,32,3,1,2,,,,53.882
+83b3c3b,NVIDIA,mf-d3d11,H264,1366x768,1,6,6,8,3,1,2,,,,29.3487
+83b3c3b,NVIDIA,mf-d3d11,H264,1920x1080,1,6,6,8,3,1,2,,,,30.294
+83b3c3b,NVIDIA,mf-d3d11,H264,3840x2160,4,6,24,32,3,1,2,,,,32.2048
+83b3c3b,NVIDIA,openh264-d3d11,H264,1366x768,1,6,6,8,3,1,2,,,,13.3329
+83b3c3b,NVIDIA,openh264-d3d11,H264,1920x1080,1,6,6,8,3,1,2,,,,20.345
+83b3c3b,NVIDIA,openh264-d3d11,H264,3840x2160,4,6,24,32,3,1,2,,,,23.4922
+83b3c3b,NVIDIA,nvdec,H264,3840x2160,4,6,24,32,3,1,2,,,,37.0018
+83b3c3b,NVIDIA,nvdec,Hevc,3840x2160,4,6,24,32,3,1,2,,,,47.1457
+83b3c3b,AMD,ffmpeg-hevc444-d3d11,Hevc,3840x2160,4,6,24,32,3,1,2,,,,37.0796

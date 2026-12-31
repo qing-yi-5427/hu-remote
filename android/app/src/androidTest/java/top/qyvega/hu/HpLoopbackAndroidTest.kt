@@ -16,6 +16,18 @@ class HpLoopbackAndroidTest {
     fun encryptedVirtualScreenWithSrtpVideoAndSound() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("huHpFixture") == "true")
+        val software = args.getString("huHpSoftware") == "true"
+        configureTestPlayback(software, args.getString("huHpStartMs", "100").toInt(),
+            panelVote = args.getString("huHpPanelVote") == "true")
+        try {
+            run(software)
+        } finally {
+            configureTestPlayback(false)
+        }
+    }
+
+    private fun run(software: Boolean) {
+        val args = InstrumentationRegistry.getArguments()
         val cycles = args.getString("huHpCycles", "1").toInt()
         val windows = args.getString("huHpWindows", "1").toInt()
         val runNumber = args.getString("huHpRun", "0").toInt()
@@ -23,7 +35,7 @@ class HpLoopbackAndroidTest {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val report = app.filesDir.resolve(HpLoopback.REPORT)
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            scenario.onActivity { HpLoopback.startCycles(it, cycles, runNumber, windows) }
+            scenario.onActivity { HpLoopback.startCycles(it, cycles, runNumber, windows, args.getString("huHpSize", "1920x1080")) }
             val deadline = SystemClock.elapsedRealtime() + (32_000L + (windows - 1) * 7_000L) * cycles
             while (!report.isFile && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
             assertTrue("HP loopback did not produce a report", report.isFile)
@@ -79,6 +91,7 @@ class HpLoopbackAndroidTest {
                     assertFalse(window.getBoolean("reoffering"))
                     assertEquals("MediaCodec", window.getString("decoder"))
                     assertEquals("AudioTrack", window.getString("audioOutput"))
+                    if (software) assertEquals("FFmpeg", window.getString("audioBackend"))
                 }
             }
         }

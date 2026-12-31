@@ -3,6 +3,21 @@ package top.qyvega.hu
 import org.json.JSONObject
 import java.util.UUID
 
+/** Stable desktop preset names also used by the Rust client. */
+enum class StandardQuality(val code: String, val label: String) {
+    AUTO("auto", "自动"),
+    FULL("millions", "全彩"),
+    ADAPTIVE("adaptive", "自适应"),
+    REDUCED("thousands", "数千色"),
+    GRAY("gray", "16 阶灰度"),
+    HALFTONE("halftone", "半色调");
+
+    companion object {
+        fun preset(code: String?) = entries.firstOrNull { it != AUTO && it.code == code }
+        fun saved(reduced: Boolean, code: String?) = if (reduced) REDUCED else preset(code) ?: AUTO
+    }
+}
+
 data class Profile(
     val id: String = UUID.randomUUID().toString(),
     val label: String = "",
@@ -22,10 +37,13 @@ data class Profile(
     val sshHost: String = "",
     val sshUser: String = "",
     val sshPort: Int = 22,
-    val reduced: Boolean = false,
+    val standardQuality: StandardQuality = StandardQuality.AUTO,
     val remember: Boolean = false,
-    val sshFallback: Boolean = false
+    val sshFallback: Boolean = false,
+    val allowStandardFallback: Boolean = true,
+    val muteOnConnect: Boolean = false,
 ) {
+    val reduced get() = standardQuality == StandardQuality.REDUCED
     val title get() = label.ifBlank { service.ifBlank { host } }
     val endpoint get() = (if (':' in host) "[$host]" else host) + if (port == 5900) "" else ":$port"
     val tunnelHost get() = sshHost.ifEmpty { host }
@@ -37,6 +55,7 @@ data class Profile(
         check(usesSsh && auth == "account")
         return if (ssh && !sshFallback) this else copy(ssh = true, sshFallback = false)
     }
+    val canFallbackToStandard get() = session == "highperf" && codec != "hevc" && allowStandardFallback
     val observe get() = readOnly || auth == "observe"
     val session get() = when {
         auth != "account" -> "share"
@@ -60,7 +79,10 @@ data class Profile(
         .put("fallbackPort", fallbackPort).put("wake", wake).put("ssh", ssh)
         .put("sshHost", sshHost).put("sshPort", sshPort).put("sshUser", sshUser)
         .put("sshFallback", canFallbackToSsh)
+        .put("allowStandardFallback", allowStandardFallback)
+        .put("muteOnConnect", muteOnConnect)
         .put("reduced", reduced).put("remember", remember)
+        .putOpt("standardQuality", standardQuality.takeUnless { reduced || it == StandardQuality.AUTO }?.code)
 
     companion object {
         fun fromJson(v: JSONObject) = Profile(
@@ -71,7 +93,10 @@ data class Profile(
             readOnly = v.optBoolean("readOnly"), fallback = v.optString("fallback"),
             fallbackPort = v.optInt("fallbackPort", 5900), wake = v.optString("wake"), ssh = v.optBoolean("ssh"),
             sshHost = v.optString("sshHost"), sshUser = v.optString("sshUser"), sshPort = v.optInt("sshPort", 22),
-            reduced = v.optBoolean("reduced"), remember = v.optBoolean("remember"),
+            standardQuality = StandardQuality.saved(v.optBoolean("reduced"), v.optString("standardQuality")),
+            remember = v.optBoolean("remember"),
+            allowStandardFallback = v.optBoolean("allowStandardFallback", true),
+            muteOnConnect = v.optBoolean("muteOnConnect"),
             sshFallback = v.optBoolean("sshFallback") && !v.optBoolean("ssh") &&
                 v.optString("auth", "account") == "account"
         )
@@ -100,6 +125,24 @@ internal fun hostText(value: String): String {
         if (validIpv6(inside)) return inside
     }
     return text
+}
+
+// Only the primary editor accepts a Screen Sharing address. A missing port keeps the current field.
+internal fun screenSharingAddress(value: String): Pair<String,Int?>? {
+    val text = addressText(value)
+    val uri = text.startsWith("vnc://",ignoreCase=true)
+    val address = if (uri) text.substring(6).removeSuffix("/") else text
+    // Split after ']' or at the first colon, never at the end of a bare IPv6 literal.
+    val end = if (address.startsWith('[')) address.indexOf(']') + 1
+        else address.indexOf(':').let { if (it < 0) address.length else it }
+    val literal = address.substring(0,end)
+    if (!validHost(literal)) return null
+    if (end == address.length) return if (uri) hostText(literal) to null else null
+    if (address[end] != ':') return null
+    val digits = address.substring(end+1)
+    if (digits.length !in 1..5 || digits.any { it !in '0'..'9' }) return null
+    val port = digits.toInt()
+    return if (port in 1..65535) hostText(literal) to port else null
 }
 
 private fun validIpv4(value: String): Boolean {

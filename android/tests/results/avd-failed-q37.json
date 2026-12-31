@@ -1,0 +1,224 @@
+{
+  "emulator": true,
+  "synthetic": true,
+  "passed": false,
+  "stage": "instrumentation",
+  "apkAndSourceSha256": {
+    "app-preview.apk": "a0794e6fdcf5361b71bb31b28000da56fb60741e746e39c381612b1eb797d2d1",
+    "hu-android-aac-source.zip": "ec38adeb86c92da1218b4be7912a480cb3bc85416c539d4a27066034ca283fac",
+    "app-debug.apk": "89a87b6a6e47812bb759ee409878dac39191dce59653854d3313ec19364390b9",
+    "app-debug-androidTest.apk": "c4dbad36691508d395e20973735b2dd11e1888ac5b96d565a6bd74a23a97add7",
+    "hu-offline-probe-debug.apk": "089189c6e4d0ef38a530ed0cca66eb14abb54236f3613873a6564e091085617a",
+    "hu-lan-observer-debug.apk": "f0f4b8c365a7df6c0237e9a0982c50a12121eaa21709f93ca6a973a283ea51ba"
+  },
+  "kotlin": {
+    "tests": 283,
+    "errors": 0,
+    "failures": 0,
+    "skipped": 0
+  },
+  "device": {
+    "api": 35,
+    "abi": "x86_64",
+    "viewport": "2160x1440",
+    "density": 260
+  },
+  "unchanged": true,
+  "observedAndroidTests": {
+    "passed": 46,
+    "expected": 46,
+    "nonSuccesses": 0,
+    "seconds": 166.5
+  },
+  "independentMedia": {
+    "tests": 46,
+    "failures": 0,
+    "skipped": 0,
+    "seconds": 166.5,
+    "source": {
+      "peakFrameSendGapUs": 17736,
+      "peakAudioSendGapUs": 10567,
+      "requestedStripes": [
+        1
+      ]
+    },
+    "windows": [
+      {
+        "width": 1920,
+        "height": 1080,
+        "stripes": 1,
+        "sampleMs": 5299,
+        "commitsHz": 60,
+        "decodedHz": 60,
+        "updatesHz": 60.3,
+        "submittedDelta": 317,
+        "referenceOnlyDelta": 0,
+        "audioFramesHz": 100.7,
+        "audioQueueDrops": 0,
+        "audioUnderruns": 0,
+        "underrunsDelta": 0,
+        "packetToCommitP50Ms": 31.868,
+        "packetToCommitP95Ms": 48.311,
+        "packetToCommitP99Ms": 50.008,
+        "decoderErrors": 0,
+        "audioErrors": 0
+      }
+    ]
+  },
+  "reviewedOffline": {
+    "onlyRun": true,
+    "readOnlyAvd": true,
+    "restoredQ36Verified": true,
+    "build": {
+      "startUtc": "2026-12-29T00:42:26.1138394Z",
+      "endUtc": "2026-12-29T00:46:51.8337512Z",
+      "elapsedSeconds": 265.72
+    },
+    "suite": {
+      "startUtc": "2026-12-29T00:48:28.7068336Z",
+      "endUtc": "2026-12-29T00:51:19.5176889Z",
+      "elapsedSeconds": 170.811
+    },
+    "hostRustTests": 37,
+    "pythonTests": 353,
+    "clippyWarningsAsErrors": [
+      "host",
+      "x86_64-linux-android"
+    ],
+    "sameCertificateApks": 5
+  },
+  "fixtureState": {
+    "resize": {
+      "complete": true,
+      "passed": false
+    },
+    "startup": {
+      "complete": false,
+      "passed": false
+    },
+    "guest": {
+      "complete": false,
+      "passed": false
+    }
+  },
+  "observedResize": {
+    "authenticated": true,
+    "encrypted": true,
+    "virtualRequest": true,
+    "offers": 3,
+    "closed": true,
+    "workerStopped": true,
+    "workerStopTimeouts": 0,
+    "videoFeedback": 197,
+    "audioFeedback": 2,
+    "rejectedFeedback": 1,
+    "frames": 156,
+    "rejectedBeforeRestartMedia": 1,
+    "rejectedAudioFeedback": 0,
+    "rejectedVideoFeedback": 1,
+    "rejectedPriorFeedback": 1,
+    "rejectedPriorBeforeMedia": 1,
+    "drainBeforeAnswer": true,
+    "queuedAudioFeedback": 0,
+    "queuedVideoFeedback": 3,
+    "rejectedBeforeAnswer": 0,
+    "keyDown": 1,
+    "keyUp": 1,
+    "held": 0,
+    "otherKeys": 0,
+    "pendingPointers": 0,
+    "gestures": 0,
+    "outOfBounds": 0,
+    "dragDown": 1,
+    "dragUp": 1,
+    "heldMs": 715,
+    "clickDown": 1,
+    "clickUp": 1,
+    "buttons": 0,
+    "otherButtons": 0,
+    "requireDrag": true,
+    "requireClick": true,
+    "centerClick": true,
+    "requestCount": 2,
+    "f8WhilePending": true,
+    "retryAnswered": true,
+    "initialFrames": 67,
+    "unchangedFrames": 32,
+    "finalFrames": 57,
+    "clipboardToMac": 0,
+    "clipboardFromMac": 0,
+    "failed": false,
+    "viewportWidth": 2160,
+    "viewportHeight": 1440
+  },
+  "fixtureFailures": {
+    "resize": [
+      "feedback"
+    ],
+    "startup": [],
+    "guest": []
+  },
+  "displaySelections": [
+    31,
+    50,
+    150,
+    142,
+    231,
+    null
+  ],
+  "confirmedEdges": 112,
+  "observedStartupMs": {
+    "hevc-timeout": [
+      {
+        "durationMs": 10007,
+        "redialGapMs": null,
+        "switchMs": null
+      },
+      {
+        "durationMs": 10020,
+        "redialGapMs": 6005,
+        "switchMs": null
+      }
+    ],
+    "auto-pending": [
+      {
+        "durationMs": 10012,
+        "redialGapMs": null,
+        "switchMs": null
+      }
+    ],
+    "h264-denied": [
+      {
+        "durationMs": 5011,
+        "redialGapMs": null,
+        "switchMs": null
+      }
+    ],
+    "hevc-denied": [
+      {
+        "durationMs": 5006,
+        "redialGapMs": null,
+        "switchMs": null
+      }
+    ],
+    "auto-in-place": [
+      {
+        "durationMs": 5193,
+        "redialGapMs": null,
+        "switchMs": 5023
+      }
+    ],
+    "h264-reconnect": [
+      {
+        "durationMs": 500,
+        "redialGapMs": null,
+        "switchMs": null
+      },
+      {
+        "durationMs": 151,
+        "redialGapMs": 6007,
+        "switchMs": null
+      }
+    ]
+  }
+}

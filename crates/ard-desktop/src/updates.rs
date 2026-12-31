@@ -131,7 +131,7 @@ pub fn download(
     Ok(staged)
 }
 
-fn parse_manifest(bytes: &[u8], installed: &Version) -> Result<Option<Release>, String> {
+pub(super) fn parse_manifest(bytes: &[u8], installed: &Version) -> Result<Option<Release>, String> {
     let manifest: Manifest = serde_json::from_slice(bytes)
         .map_err(|_| "The official update manifest is invalid.".to_owned())?;
     let version = Version::parse(&manifest.version)

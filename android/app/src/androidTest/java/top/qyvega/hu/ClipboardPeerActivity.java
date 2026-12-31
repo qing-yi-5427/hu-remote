@@ -17,7 +17,8 @@ public final class ClipboardPeerActivity extends Activity {
         String caller = getCallingPackage();
         if (!("ranchu".equals(Build.HARDWARE) || "goldfish".equals(Build.HARDWARE) ||
                 Build.PRODUCT.startsWith("sdk_gphone")) ||
-                !"top.qyvega.hu.debug".equals(caller) ||
+                (!"top.qyvega.hu.debug".equals(caller) && !"top.qyvega.hu.nativeqa.debug".equals(caller)) ||
+                !getPackageName().equals(caller + ".test") ||
                 getPackageManager().checkSignatures(caller, getPackageName()) != PackageManager.SIGNATURE_MATCH) {
             finish();
         }

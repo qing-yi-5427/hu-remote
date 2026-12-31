@@ -31,6 +31,29 @@ class ProfileAddressTest {
         assertEquals("主机.école.台北.",hostText("主机。école．台北｡"))
     }
 
+    @Test fun screenSharingAddressesReuseHostRulesAndDistinguishOmittedPorts() {
+        assertEquals("Mac.local" to null,screenSharingAddress("VnC://Mac.local"))
+        assertEquals("主机.local" to 5900,screenSharingAddress("ｖｎｃ：／／主机。local：０５９００／"))
+        assertEquals("192.0.2.1" to 1,screenSharingAddress("192.0.2.1:1"))
+        assertEquals("fe80::1%wlan0" to 22,screenSharingAddress("vnc://[fe80::1%wlan0]:00022/"))
+        assertEquals("::1" to null,screenSharingAddress("vnc://[::1]/"))
+        assertEquals("::1" to 65535,screenSharingAddress("[::1]:65535"))
+        for (host in listOf("Mac.local","[::1]","2001:db8::1:5900")) {
+            assertTrue(validHost(host))
+            assertEquals(null,screenSharingAddress(host))
+        }
+    }
+
+    @Test fun malformedOrCredentialedAddressesStayInvalidWithoutPartialImport() {
+        for (raw in listOf("vnc://","vnc://:5900","vnc://user@mac","vnc://user:pass@mac:5900",
+            "vnc://mac//","vnc://mac:5900/path","vnc://mac?x","vnc://mac/#top","vnc://mac\n",
+            " mac:1","vnc://mac:\t1","vnc://::1","vnc://[mac]","[::1]x:5","ssh://mac:5",
+            "mac:1/","mac:","mac:0","mac:65536","mac:+1","mac:000001","mac:5:6")) {
+            assertEquals(raw,null,screenSharingAddress(raw))
+            assertFalse(raw,validHost(raw))
+        }
+    }
+
     @Test fun numericAddressesMustBeUnambiguousDottedQuads() {
         for (ip in listOf("127。0。0。1","0.0.0.0","10.0.0.21","192.168.100.250","255.255.255.255")) {
             assertTrue(ip,validHost(ip))

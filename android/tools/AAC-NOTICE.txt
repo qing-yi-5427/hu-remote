@@ -1,0 +1,38 @@
+Hu Remote for Android can use FFmpeg 9.0 (https://ffmpeg.org/) to decode
+AAC-ELD and 8-bit 4:4:4 HEVC when compatible platform decoding is unavailable.
+Copyright (c) Fabrice Bellard and the FFmpeg contributors.
+
+libhuaac.so contains the AAC and HEVC decoders and two C adapters. It is separate
+from the app and loaded dynamically. The adapters and FFmpeg use the GNU
+Lesser General Public License, version 2.1 or later, without warranty.
+See COPYING.LGPLv2.1 and LICENSE.md in the matching FFmpeg source package.
+Neither GPL nor nonfree components are enabled. The upstream FFmpeg source
+is unmodified. The complete library sources and build instructions are in
+hu-android-aac-source.zip accompanying the APK and the Hu Remote repository
+at https://github.com/qing-yi-5427/hu-remote.
+
+You may modify and replace this library, including for private use.
+Reverse engineering to debug such modifications is permitted. The app
+does not pin a signature or checksum for this library at runtime. To supply
+a replacement, build a compatible library implementing the hu_aac_*_v1 and
+hu_hevc_*_v1 entry points in decoder.c and hevc.c. Install the replacement
+under the same ABI and name before building the application with Gradle.
+Use a locally signed test
+APK on a separate device or emulator. Keep application signing keys private.
+
+To rebuild from the source package, set ANDROID_NDK_HOME to NDK r28 or later
+and run python -B build_aac.py --output jni --abi arm64-v8a. Select
+armeabi-v7a or x86_64 for the other architectures. Use Python 3.12 or later,
+GNU Make and a POSIX shell. For x86_64, install NASM for the HEVC SIMD routines.
+On Windows, install Git for Windows, MSVC x64
+Build Tools and the Windows 10+ SDK for the host C11 header checks. Supply
+the pinned MSYS Make package with --make-package and, when building x86_64,
+the portable nasm-3.02-win64.zip with --nasm-package or allow the build tool
+to fetch them. The tool checks the package and source archive hashes. When
+building a modified FFmpeg archive, pass its path explicitly with --source.
+
+To build from the Hu Remote repository, run the same command with
+android/tools/build_aac.py and use android/app/build/native/generated/nativeJni
+as the output directory. To package your replacement instead of invoking
+the wrapper build, run the Gradle task :app:assembleDebug with -PhuNative=true
+after building the other application dependencies. See docs/native/android.md.

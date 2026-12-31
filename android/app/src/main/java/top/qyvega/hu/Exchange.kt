@@ -7,7 +7,6 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.*
-import android.webkit.WebResourceResponse
 import android.widget.*
 import androidx.core.content.FileProvider
 import org.json.JSONArray
@@ -31,8 +30,11 @@ internal class Download(context: Context, name: String, type: String) : Closeabl
         catch (e: Exception) { resolver.delete(uri,null,null); throw e }
     private var saved = false
 
-    fun commit() {
+    fun commit(allowed: () -> Boolean = { true }) {
         output.close()
+        // Closing a provider stream may block. Recheck just before the
+        // MediaStore update that makes these bytes visible to other apps.
+        check(allowed())
         check(resolver.update(uri,ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING,0) },null,null)==1)
         saved = true
     }
@@ -72,7 +74,8 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     private var remaining = 0
     private var imageFormat = ""
     private var manual = false
-    @Volatile private var expected = ArrayDeque<String>()
+    private var transfer: FileBatch? = null
+    private var writing: FileBatch? = null
     private var progress: Panel? = null
     private var status: TextView? = null
     private var dragPermission: DragAndDropPermissions? = null
@@ -80,6 +83,14 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     private val marker = UUID.randomUUID().toString()
     private val pendingCopy = PendingTextCopy()
     private var lastCopyId = 0L
+    // Native input explicitly completes or cancels every queued copy.
+    // Its ordering fence is independent of the deadline for *reading*
+    // remote content. Only the sequence number survives that deadline.
+    private var queuedNativeCopy = 0L
+    internal val localCopyPending get() = queuedNativeCopy != 0L ||
+        waitingForViewer || a.main.hasCallbacks(retryCopy)
+    private fun waitingForKey() = queuedNativeCopy != 0L ||
+        pendingCopy.awaitingDispatch(SystemClock.elapsedRealtime())
     private var waitingForViewer = false
     private var retries = 0
     private val retryCopy = Runnable {
@@ -91,15 +102,20 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         viewerReady()
     }
     private var clipSequence = 0L
+    var focusVersion = 0L
+        private set
     @Volatile private var active = true
     private val listener = ClipboardManager.OnPrimaryClipChangedListener { syncLocal(false) }
     var syncing = a.prefs.flag("sync",true)
         private set
-    private fun trusted() = active && s.ready && !s.observing && a.session===s
+    private val access = ContentAccess()
+    internal val permitted get() = active && access.snapshot()!=null
+    private fun trusted() = s.ready && !s.observing && a.session===s && permitted
     private fun focused() = trusted() && a.canInteract && a.hasWindowFocus()
     private val dataClass get() = clip.primaryClipDescription
 
     fun start() {
+        queuedNativeCopy = 0L
         waitingForViewer = false
         pendingCopy.cancel()
         a.main.removeCallbacks(retryCopy)
@@ -110,7 +126,17 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
             clip.addPrimaryClipChangedListener(listener)
         }
     }
+    fun setContentPermit(allowed: (() -> Boolean)?) {
+        if (!active) return
+        access.replace(allowed)
+        if (allowed==null) complete(null)
+        resetContent()
+    }
     fun controlChanged() {
+        access.rotate()
+        resetContent()
+    }
+    private fun resetContent() {
         clipSequence++
         incoming.clear()
         writes.execute { discard() }
@@ -122,19 +148,21 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         else syncLocal(false)
     }
     fun onFocusLost() {
+        focusVersion++
         a.main.removeCallbacks(retryCopy)
         pendingCopy.focusLost(a.lockedByDefault)
     }
 
     fun viewerReady() {
-        if (!waitingForViewer || !focused() || s.web?.hasFocus() != true ||
-            pendingCopy.awaitingDispatch(SystemClock.elapsedRealtime())) return
+        if (!waitingForViewer || !focused() || s.web?.hasFocus() != true || waitingForKey()) return
         waitingForViewer = false
         // Let the renderer finish its own focus change. Recheck the current
         // clipboard on the activity thread instead of retaining a payload.
         retries = 0
         retrySync()
     }
+
+    internal fun beginNativeCopy() = beginCopy().also { if (it > 0L) queuedNativeCopy = it }
 
     fun beginCopy(): Long {
         if (!syncing || !focused()) return 0L
@@ -191,8 +219,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
             // Window focus can precede both WebView focus and the original
             // key batch. If a newer local send overtakes that key, Cmd+C would
             // replace the user's newer text on the Mac.
-            waitingForViewer = !force && (s.web?.hasFocus() != true ||
-                pendingCopy.awaitingDispatch(SystemClock.elapsedRealtime()))
+            waitingForViewer = !force && (s.web?.hasFocus() != true || waitingForKey())
             if (waitingForViewer) return
             val data = clip.primaryClip
             if (data == null || data.description.timestamp != desc.timestamp) {
@@ -222,6 +249,18 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         }
     }
 
+    // A newly written local clip is visible to ClipboardManager before
+    // Android queues our listener. An earlier Mac auto reply can already
+    // be on the UI thread. Never publish over that unprocessed local clip.
+    internal fun automaticWriteAllowed(): Boolean {
+        if (!focused() || !syncing || localCopyPending) return false
+        return runCatching {
+            val current = dataClass
+            if (current == null) !clip.hasPrimaryClip()
+            else current.label?.toString() == marker || current.timestamp == stamp
+        }.getOrDefault(false)
+    }
+
     private fun publish(data: ClipData, explicit: Boolean) {
         if (!focused() || (!explicit && !syncing)) return
         runCatching {
@@ -232,37 +271,41 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     }
 
     fun clipboard() {
+        val grant=access.snapshot() ?: return
         panel(t("剪贴板")) {
             body.add(switch("自动同步剪贴板",syncing) {
                 syncing=it
+                queuedNativeCopy=0L
                 pendingCopy.cancel()
                 a.prefs.set("sync",it)
                 s.command("sync")
                 s.afterFocus { start() }
             })
-            option("send",t("发送本机剪贴板")) { s.afterFocus { syncLocal(true) } }
-            option("down",t("读取 Mac 剪贴板")) { s.afterFocus { s.command("remote") } }
+            option("send",t("发送本机剪贴板")) { s.afterFocus { if (access.valid(grant)) syncLocal(true) } }
+            option("down",t("读取 Mac 剪贴板")) { s.afterFocus { if (access.valid(grant)) s.command("remote") } }
             body.add(hint(t("同步会话中的文字、PNG 和 JPEG 图片，单张不超过 8 MiB。")).apply { pad(9) })
         }
     }
 
-    fun openInbox(token: String): WebResourceResponse? {
+    fun openInbox(token: String): InputStream? {
         val (uri,limit) = incoming.remove(token) ?: return null
-        if (!active) return null
+        val grant = access.snapshot() ?: return null
         val input = resolver.openInputStream(uri) ?: return null
-        return WebResourceResponse("application/octet-stream",null,Limited(input,limit)).apply {
-            responseHeaders=mapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
-                "Content-Disposition" to "attachment")
+        if (!access.valid(grant)) {
+            input.close()
+            return null
         }
+        return Limited(input,limit)
     }
 
     fun files() {
         if (progress!=null) return
+        val grant=access.snapshot() ?: return
         panel(t("文件传输")) {
-            option("send",t("发送文件"),t("也可以拖放文件到远程桌面")) { upload() }
+            option("send",t("发送文件"),t("也可以拖放文件到远程桌面")) { if (access.valid(grant)) upload() }
             option("down",t("接收 Finder 选中项")) {
                 s.afterFocus {
-                    if (!trusted() || progress!=null) return@afterFocus
+                    if (!access.valid(grant) || !trusted() || progress!=null) return@afterFocus
                     begin()
                     s.command("transfer",JSONObject().put("finder",true))
                 }
@@ -274,7 +317,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                     done(t("接收")) {
                         val path=field.text.toString()
                         if (!path.startsWith("/") || !safeFileName(path.substringAfterLast('/'))) a.notice(t("请检查文件路径"))
-                        else { close(); receive(listOf(path)) }
+                        else { close(); if (access.valid(grant)) receive(listOf(path)) }
                     }
                 }
             }
@@ -288,7 +331,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
             DragEvent.ACTION_DRAG_STARTED -> e.clipDescription!=null
             DragEvent.ACTION_DROP -> {
                 val items=e.clipData
-                val uris=(0 until minOf(32,items.itemCount)).mapNotNull { items.getItemAt(it).uri }
+                val uris=(0 until minOf(MAX_PICKED_FILES,items.itemCount)).mapNotNull { items.getItemAt(it).uri }
                     .filter { it.scheme=="content" && it.authority!=a.packageName+".share" }
                 if (uris.isEmpty()) false else {
                     dragPermission = a.requestDragAndDropPermissions(e)
@@ -301,6 +344,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
     }
 
     private fun upload(dropped: List<Uri>? = null) {
+        val grant=access.snapshot() ?: return releaseDrag()
         val user = s.profile.user
         val base = if (s.profile.auth=="account" && user.matches(Regex("[a-zA-Z0-9_-][a-zA-Z0-9._-]*"))) "/Users/$user" else "/Users/"
         var sent=false
@@ -320,7 +364,8 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                 }
                 sent=true
                 close()
-                if (dropped==null) a.pick(true) { uris -> send(uris,path) }
+                if (!access.valid(grant)) return@done releaseDrag()
+                if (dropped==null) a.pick(true) { uris -> if (access.valid(grant)) send(uris,path) }
                 else send(dropped,path)
             }
         }
@@ -334,39 +379,46 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
 
     internal fun send(uris: List<Uri>,folder: String) {
         if (!trusted() || uris.isEmpty() || transferring) { if (!transferring) releaseDrag(); return }
-        begin()
-        val ticket=progress
+        val ticket=begin()
         a.io.execute {
+            // Do not publish partially queried or already cancelled URIs
+            // into the inbox used by the active session.
+            val prepared=mutableMapOf<String,Pair<Uri,Int>>()
             val items=runCatching {
                 val files=JSONArray()
                 for (uri in uris) {
+                    check(ticket.active)
                     resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE),null,null,null)?.use {
                         require(it.moveToFirst())
                         val name=it.getString(0)
                         val size=if (it.isNull(1)) -1L else it.getLong(1)
                         require(size in -1..MAX_FILE.toLong() && safeFileName(name))
                         val token=UUID.randomUUID().toString()
-                        incoming[token]=uri to MAX_FILE
+                        prepared[token]=uri to MAX_FILE
                         files.put(JSONObject().put("name",name).put("size",size).put("token",token))
                     } ?: error("file")
                 }
                 files
             }.getOrNull()
             a.runOnUiThread {
-                if (ticket!==progress || !trusted()) return@runOnUiThread
+                if (ticket!==transfer || !trusted()) return@runOnUiThread
                 if (items==null) complete(t("无法打开文件"))
-                else s.command("transfer",JSONObject().put("files",items).put("folder",folder))
+                else {
+                    incoming.putAll(prepared)
+                    s.command("transfer",JSONObject().put("files",items).put("folder",folder))
+                }
             }
         }
     }
 
     internal fun receive(paths: List<String>) {
-        if (!trusted() || transferring || paths.isEmpty() || paths.size>16) return
-        expected=ArrayDeque(paths.map { it.substringAfterLast('/') })
-        begin()
+        if (!trusted() || transferring || paths.isEmpty() || paths.size>MAX_RECEIVED_FILES) return
+        begin(paths)
         s.command("transfer",JSONObject().put("paths",JSONArray(paths)))
     }
-    private fun begin() {
+    private fun begin(paths: List<String> = emptyList()): FileBatch {
+        val ticket = FileBatch(paths)
+        transfer = ticket
         progress=panel(t("文件传输")) {
             status=text(t("正在准备")).apply { pad(8) }
             body.add(status!!)
@@ -377,8 +429,10 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                 if (progress===panel) cancel()
             }
         }
+        return ticket
     }
     private fun cancel() {
+        transfer?.cancel()
         s.command("cancel")
         complete(null)
     }
@@ -387,7 +441,8 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         dragPermission=null
     }
     private fun complete(message: String?) {
-        expected=ArrayDeque()
+        transfer?.cancel()
+        transfer=null
         val old=progress
         progress=null
         old?.close()
@@ -400,16 +455,29 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         runCatching { output?.close() }
         target?.close()
         image?.delete()
-        output=null; remaining=0; target=null; image=null
+        output=null; remaining=0; target=null; image=null; writing=null
     }
-    private fun ack(id: Int, writer: () -> Unit) {
-        if (!active) return
+    private fun ack(id: Int, writer: (ContentAccess.Grant) -> Unit) {
+        val grant=access.snapshot() ?: return
         writes.execute {
-            val ok=runCatching { check(active); writer() }.isSuccess
+            val ok=runCatching {
+                check(access.valid(grant))
+                writer(grant)
+            }.isSuccess
             if (!ok) discard()
             a.runOnUiThread {
-                if (active) s.command("ack",JSONObject().put("id",id).put("ok",ok))
+                if (access.valid(grant)) s.command("ack",JSONObject().put("id",id).put("ok",ok))
             }
+        }
+    }
+
+    /** Write directly from native storage on the serialized content worker.
+     * The same destination checks, final byte count and publication apply. */
+    fun writeNative(id: Int, size: Int, write: (OutputStream) -> Boolean) {
+        if (!trusted()) return
+        ack(id) {
+            require(size == remaining && write(checkNotNull(output)))
+            remaining = 0
         }
     }
 
@@ -427,12 +495,14 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         if (!trusted()) return
         val id=data.optInt("id")
         when(kind) {
-            "copyStarted" -> if (syncing && (!a.lockedByDefault || focused())) {
-                pendingCopy.confirm(data.optLong("id"), SystemClock.elapsedRealtime())
-                viewerReady()
-            }
-            "copyCanceled" -> {
-                pendingCopy.cancel(data.optLong("id"))
+            "copyStarted", "copyCanceled" -> {
+                val ticket = data.optLong("id")
+                if (ticket == queuedNativeCopy) queuedNativeCopy = 0L
+                if (kind == "copyCanceled") {
+                    pendingCopy.cancel(ticket)
+                } else if (syncing && (!a.lockedByDefault || focused())) {
+                    pendingCopy.confirm(ticket, SystemClock.elapsedRealtime())
+                }
                 viewerReady()
             }
             "clipRead" -> syncLocal(true)
@@ -450,7 +520,8 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                     // An earlier automatic reply may already be queued on the
                     // bridge when the user presses Copy. It cannot supersede it.
                     val explicit=data.optBoolean("manual")
-                    if (!explicit && pendingCopy.active(SystemClock.elapsedRealtime())) return
+                    if (!explicit && (pendingCopy.active(SystemClock.elapsedRealtime()) ||
+                            !automaticWriteAllowed())) return
                     pendingCopy.cancel()
                     publish(ClipData.newPlainText(marker,txt),explicit)
                 }
@@ -459,12 +530,14 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                 val size=data.optInt("size",-1)
                 val name=data.optString("name")
                 val seq=clipSequence
-                val permitted=if(kind=="file") progress!=null else focused()
+                val batch = transfer
+                val permitted=if(kind=="file") batch!=null else focused()
                 ack(id) {
                     require(permitted && output==null)
                     if (kind=="file") {
                         require(size in 0..MAX_FILE && safeFileName(name) &&
-                            java.text.Normalizer.normalize(expected.removeFirst(),java.text.Normalizer.Form.NFC)==java.text.Normalizer.normalize(name,java.text.Normalizer.Form.NFC))
+                            batch?.accept(name)==true)
+                        writing=batch
                         target=Download(a,name,"application/octet-stream")
                         output=target!!.output
                     } else {
@@ -482,7 +555,7 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                     remaining=size
                 }
             }
-            "finish" -> ack(id) {
+            "finish" -> ack(id) { grant ->
                 check(remaining==0 && output!=null)
                 output!!.close()
                 val file=image
@@ -491,13 +564,14 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                     val explicit=manual
                     val seq=imageSequence
                     a.runOnUiThread {
-                        if (seq==clipSequence && focused()) publish(ClipData.newUri(resolver,marker,uri),explicit)
-                        else file.delete()
+                        if (seq==clipSequence && access.valid(grant) && focused() && (explicit || automaticWriteAllowed())) {
+                            publish(ClipData.newUri(resolver,marker,uri),explicit)
+                        } else file.delete()
                     }
                     image=null
                 } else {
-                    check(active)
-                    target!!.commit()
+                    val owner = checkNotNull(writing)
+                    target!!.commit { active && owner.active && access.valid(grant) }
                 }
                 discard()
             }
@@ -505,9 +579,10 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
             "selection" -> {
                 if (progress==null) return
                 complete(null)
+                val grant=access.snapshot() ?: return
                 val items=data.getJSONArray("paths")
-                val paths=(0 until minOf(16,items.length())).map { items.getString(it) }
-                ask(t("接收文件"),paths.joinToString("\n"),t("接收")) { receive(paths) }
+                val paths=(0 until minOf(MAX_RECEIVED_FILES,items.length())).map { items.getString(it) }
+                ask(t("接收文件"),paths.joinToString("\n"),t("接收")) { if (access.valid(grant)) receive(paths) }
             }
             "progress" -> {
                 val percent=(data.optLong("n")*100 / data.optLong("total").coerceAtLeast(1)).coerceIn(0,100)
@@ -523,6 +598,8 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
 
     override fun close() {
         active=false
+        access.replace(null)
+        queuedNativeCopy=0L
         waitingForViewer=false
         pendingCopy.cancel()
         a.main.removeCallbacks(retryCopy)

@@ -9,6 +9,23 @@ class SessionStatsTest {
     private fun sample(vararg fields: Pair<String, Any?>) = SessionStats(mapOf(*fields)::get)
     private fun SessionStats.text() = describe { it }
 
+    @Test fun receivePauseHintIsLocalAndOnlyForHighPerformanceVideo() {
+        val hp = sample("codec" to "hevc", "receivePauses" to true)
+        assertTrue("网线" in hp.text())
+        assertEquals(mapOf("codec" to "hevc"), hp.report)
+        assertFalse("网线" in sample("codec" to "standard", "receivePauses" to true).text())
+        assertFalse("网线" in sample("codec" to "h264", "receivePauses" to false).text())
+    }
+
+    @Test fun onlyACurrentPlaybackFailureSuggestsUnmuting() {
+        val down = sample("codec" to "h264", "audioUnavailable" to true)
+        assertTrue("恢复声音" in down.text())
+        assertEquals(true, down.report["audioUnavailable"])
+        val up = sample("codec" to "hevc", "audioUnavailable" to false, "audioErrors" to 1)
+        assertFalse("恢复声音" in up.text())
+        assertFalse("audioUnavailable" in sample("codec" to "standard", "audioUnavailable" to true).report)
+    }
+
     @Test fun longCallbackWindowsAndMediaRejectionStaySeparateFromNetworkLoss() {
         val hp = sample("codec" to "h264", "mediaRejected" to 0, "lost" to 7,
             "surfaceIntervals" to 120, "surfaceLong" to 3)
@@ -23,6 +40,16 @@ class SessionStatsTest {
         val classic = sample("codec" to "standard", "mediaRejected" to 9,
             "surfaceLong" to 2, "surfaceIntervals" to 9)
         assertEquals(mapOf("codec" to "standard"), classic.report)
+    }
+
+    @Test fun onlyConcreteStandardQualityPresetsReachDiagnostics() {
+        val gray = sample("codec" to "standard", "quality" to "gray")
+        assertTrue("16 阶灰度" in gray.text())
+        assertEquals("gray", gray.report["quality"])
+        for (value in listOf("private", "auto", "highperf")) {
+            assertFalse("quality" in sample("codec" to "standard", "quality" to value).report)
+        }
+        assertFalse("quality" in sample("codec" to "hevc", "quality" to "gray").report)
     }
 
     @Test fun standardCountsIncludeIdleSecondsAndExcludeLegacyVideoPlaceholders() {
@@ -78,6 +105,33 @@ class SessionStatsTest {
         assertEquals("H264\n\n视频输出回调   30 Hz\n\n欠载 1\n\n加密会话   开", stats.text())
         assertEquals(mapOf("codec" to "h264", "surfaceHz" to 30, "audioUnderruns" to 1,
             "encrypted" to true), stats.report)
+    }
+
+    @Test fun namesDecodePathAndAdaptiveRequestsOnlyForLocalDisplay() {
+        val stats = sample("codec" to "hevc", "hardware" to false, "decoder" to "FFmpeg", "adaptiveLevel" to 1)
+        assertTrue("软件解码" in stats.text() && "较低分辨率" in stats.text())
+        assertEquals(mapOf("codec" to "hevc", "adaptiveLevel" to 1), stats.report)
+        val stable = sample("codec" to "h264", "hardware" to true, "decoder" to "MediaCodec", "adaptiveLevel" to 0)
+        assertTrue("硬件解码" in stable.text() && "较低分辨率" !in stable.text())
+        val recovered = sample("codec" to "h264", "audioSlowFallback" to true, "skippedBeforeDecode" to 14)
+        assertTrue("兼容解码器" in recovered.text() && "兼容解码器" !in stable.text())
+        assertTrue("为追上实时画面跳过的帧   14" in recovered.text() && "为追上实时画面跳过的帧" !in stable.text())
+        assertEquals(mapOf("codec" to "h264"), recovered.report)
+        assertFalse("软件解码" in sample("codec" to "h264", "decoder" to "MediaCodec").text())
+    }
+
+    @Test fun recoveryReasonsAreBoundedAndOnlyExplainMatchingStreams() {
+        val recovered = sample("codec" to "h264", "recoveryAttempts" to 2, "lastTrigger" to 1, "autoH264Trigger" to 5)
+        assertTrue("自动改用 H.264   ·   视频解码失败" in recovered.text())
+        assertTrue("尝试恢复画面   2 次   ·   最近原因   画面数据不完整" in recovered.text())
+        assertEquals(mapOf("codec" to "h264", "recoveryAttempts" to 2, "lastTrigger" to "assembly-gap",
+            "autoH264Trigger" to "decoder"), recovered.report)
+        for (mode in listOf("standard", "hevc", "h264")) {
+            val ignored = sample("codec" to mode, "recoveryAttempts" to 0, "lastTrigger" to "private",
+                "autoH264Trigger" to if (mode == "h264") 999 else 5)
+            assertEquals(sample("codec" to mode).text(), ignored.text())
+            assertEquals(mapOf("codec" to mode), ignored.report)
+        }
     }
 
     @Test fun unknownCodecAndLocalDecoderCannotLeakIntoReport() {

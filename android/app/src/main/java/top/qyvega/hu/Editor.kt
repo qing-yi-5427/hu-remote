@@ -8,11 +8,14 @@ import android.text.SpannableString
 import android.text.Spanned
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
+import androidx.core.view.OneShotPreDrawListener
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 
@@ -30,21 +33,30 @@ private val addressFilter = InputFilter { source, start, end, _, _, _ ->
     }
 }
 
-internal class Editor(a: MainActivity, private val original: Profile) : Design(a) {
-    val existing = a.vault.profiles().any { it.id == original.id }
-    private val cached = runCatching { a.vault.load(original) }.getOrElse { Login() }
-    private var privateKey = cached.privateKey
+internal class Editor(a: MainActivity, private val original: Profile, initial: Login, forConnection: Boolean) : Design(a) {
+    val existing = a.vault.contains(original.id)
+    private val hadPassword = initial.password.isNotEmpty()
+    private var privateKey = initial.privateKey
     private var model = original
-    private var password = cached.password
-    private var passphrase = cached.passphrase
+    private var password = initial.password
+    private var passphrase = initial.passphrase
     private var expanded = original.usesSsh || original.wake.isNotEmpty() || original.fallback.isNotEmpty()
-    private var custom = model.resolution.substringBefore('@').takeIf { 'x' in it } ?: "2560x1440"
+    private val resolution = ResolutionDraft(original.resolution)
     private var fields = mutableMapOf<String,EditText>()
     private var passwordChanged = false
     private var keyChanged = false
-    private var focusKey: String? = null
-    private var focusOffset = -1
-    private var imeWasVisible = false
+    private lateinit var networkFields: LinearLayout
+    private var formPane: ScrollView? = null
+    // Opening a saved device for editing should not summon the keyboard.
+    private var focusKey: String? = when {
+        !existing && model.host.isBlank() -> "host"
+        !forConnection && (existing || model.service.isBlank()) -> null
+        model.user.isBlank() -> "user"
+        model.auth=="account" && password.isEmpty() -> "password"
+        else -> null
+    }
+    private var focusOffset = Int.MAX_VALUE
+    private var imeWasVisible = focusKey!=null
     private var compact = false
     private var small = false
 
@@ -76,13 +88,99 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
                 else a.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(windowToken,0)
                 true
             }
-            setOnFocusChangeListener { _, focused -> if (focused) post { reveal(this) } }
+            setOnFocusChangeListener { _, focused ->
+                if (focused) post { reveal(this) }
+                else if (this === fields["host"]) splitAddress()
+            }
+            // Accept a whole paste immediately. Let typing and composing finish on blur or save.
+            if (key == "host") addTextChangedListener(object : android.text.TextWatcher {
+                private var whole = false
+                override fun beforeTextChanged(s: CharSequence,start:Int,count:Int,after:Int) {
+                    whole = start == 0 && count == s.length && after > 1
+                }
+                override fun onTextChanged(s: CharSequence,start:Int,before:Int,count:Int) = Unit
+                override fun afterTextChanged(s: android.text.Editable) {
+                    if (whole && BaseInputConnection.getComposingSpanStart(s) < 0) splitAddress()
+                }
+            })
         }
+    }
+
+    private fun splitAddress() {
+        val field = fields["host"] ?: return
+        val (host,port) = screenSharingAddress(field.text.toString()) ?: return
+        field.text.replace(0,field.length(),host)
+        if (port != null) fields["port"]?.setText(port.toString())
     }
 
     private fun reveal(field: EditText) {
         if (!field.hasFocus() || !field.isShown || !field.isAttachedToWindow) return
         field.requestRectangleOnScreen(Rect(0,-d(4),field.width,field.height+d(4)),true)
+    }
+
+    private fun resolutionControls(settings: LinearLayout, hp: Boolean) {
+        settings.add(heading("分辨率"),gap=5)
+        val labels = listOf("自动 Retina","更多空间","固定 4K","自定义尺寸").map(::t).toMutableList()
+        val choices = mutableListOf("window@auto","window","3840x2160@1","custom")
+        val selected = resolution.selected
+        val preset = original.resolution
+        if (preset.startsWith("window", true) && preset !in choices) {
+            // Older window presets still have their own logical scale.
+            choices += preset
+            labels += t("跟随窗口") + when (preset.substringAfter('@')) {
+                "2" -> " · Retina 2×"
+                "1" -> " · 1×"
+                else -> " · " + t("自动")
+            }
+        }
+        val chosen = choices.indexOf(selected).takeIf { it >= 0 } ?: 3
+        settings.add(item("mac",labels[chosen],fill=card) {
+            panel(t("分辨率")) {
+                labels.forEachIndexed { i, label ->
+                    choice("mac",label,i==chosen) {
+                        snapshot()
+                        resolution.selected=choices[i]
+                        a.home()
+                    }
+                }
+            }
+        })
+        if (chosen == 0 && hp) {
+            settings.add(hint(t("网络或解码跟不上时，自动降低分辨率，稳定后恢复。选择其他分辨率可关闭。")).apply { pad(6,5) })
+        }
+        if (chosen != 3) return
+        val widthField = input("x",resolution.size.substringBefore('x'),"宽度",number=true)
+        val heightField = input("y",resolution.size.substringAfter('x'),"高度",number=true)
+        val preview = hint("").apply { pad(6,4) }
+        fun refresh() {
+            resolution.size = "${widthField.text}x${heightField.text}"
+            val size = resolution.value(true)
+            val pixels = size?.let(::requestedPixels)
+            preview.text = when {
+                size == null -> t("请输入偶数尺寸，至少 800 × 480，总像素不超过 4K")
+                pixels != null -> t("请求画面") + "  " + pixels
+                else -> ""
+            }
+            preview.show(preview.text.isNotEmpty())
+        }
+        val listener = object : android.text.TextWatcher {
+            override fun afterTextChanged(s: android.text.Editable?) { refresh() }
+            override fun beforeTextChanged(s: CharSequence?,start:Int,count:Int,after:Int) = Unit
+            override fun onTextChanged(s: CharSequence?,start:Int,before:Int,count:Int) = Unit
+        }
+        widthField.addTextChangedListener(listener)
+        heightField.addTextChangedListener(listener)
+        settings.add(row().apply {
+            add(widthField,0,WRAP,1f)
+            add(text(" × "),WRAP)
+            add(heightField,0,WRAP,1f)
+        },gap=8)
+        settings.add(segments(listOf("1×","Retina 2×"), if (resolution.retina) 1 else 0) {
+            resolution.retina = it == 1
+            refresh()
+        },gap=6)
+        settings.add(preview)
+        refresh()
     }
 
     fun build(host: LinearLayout, title: View) {
@@ -119,14 +217,35 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
             val pass = input("password",password,"Mac 登录密码",secret=true)
             pass.imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_FULLSCREEN or
                 EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            pass.setOnEditorActionListener { _,action,_ ->
-                if (action == EditorInfo.IME_ACTION_GO) { submit(true); true } else false
+            pass.setOnEditorActionListener { _,action,event ->
+                if (event==null && action==EditorInfo.IME_ACTION_GO) { submit(true); true } else false
+            }
+            // An Enter that moved focus here or confirmed an IME candidate
+            // must not connect. Accept one complete, unmodified key press.
+            var enter: Long? = null
+            pass.setOnKeyListener { _, key, event ->
+                if (key!=KeyEvent.KEYCODE_ENTER && key!=KeyEvent.KEYCODE_NUMPAD_ENTER)
+                    return@setOnKeyListener false
+                if (!event.hasNoModifiers() || BaseInputConnection.getComposingSpanStart(pass.text)>=0) {
+                    enter=null
+                    return@setOnKeyListener false
+                }
+                if (event.action==KeyEvent.ACTION_DOWN && event.repeatCount==0) enter=event.downTime
+                if (event.action==KeyEvent.ACTION_UP) {
+                    val accepted=enter==event.downTime && !event.isCanceled
+                    enter=null
+                    if (accepted) submit(true)
+                }
+                true
             }
             pass.addTextChangedListener(object : android.text.TextWatcher {
                 override fun afterTextChanged(s: android.text.Editable?) { passwordChanged = true }
                 override fun beforeTextChanged(s: CharSequence?,start:Int,count:Int,after:Int) = Unit
                 override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int) = Unit
             })
+            if (original.remember && !hadPassword && !passwordChanged) {
+                first.add(hint(t("无法读取已保存的登录信息，请重新输入。")),gap=9)
+            }
             first.add(pass,gap=9)
             first.add(switch("记住密码和密钥",model.remember) { model=model.copy(remember=it) },gap=4)
             first.add(switch("仅观看",model.readOnly) { model=model.copy(readOnly=it) })
@@ -137,41 +256,50 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
             val settings = column()
             fun modeOptions() {
                 settings.removeAllViews()
+                fields.remove("x")
+                fields.remove("y")
                 val hp = model.mode=="highperf" && !model.ssh
                 settings.add(hint(t(when {
                     model.mode=="share" -> "操作 Mac 显示器上的桌面。"
                     model.ssh -> "SSH 隧道使用标准模式，不传输声音。"
-                    hp -> "随窗口调整分辨率，最高 60 帧，支持 Mac 声音。"
+                    hp -> "最高 60 帧，支持 Mac 声音。"
                     else -> "请求独立桌面，实际分辨率由 Mac 决定。"
                 })).apply { pad(6,7) })
+                if (model.session != "share") resolutionControls(settings, hp)
                 if (hp) {
-                    settings.add(heading("分辨率"),gap=5)
-                    val labels = listOf("自动 Retina","更多空间","固定 4K","自定义尺寸")
-                    val choices = listOf("window@auto","window","3840x2160@1","custom")
-                    val chosen = choices.indexOf(model.resolution).takeIf { it >= 0 } ?: 3
-                    settings.add(item("mac",t(labels[chosen]),fill=card) {
-                        panel(t("分辨率")) {
-                            labels.forEachIndexed { i, s ->
-                                option(if (i==chosen) "check" else "mac",t(s)) {
-                                    snapshot()
-                                    model=model.copy(resolution=choices[i])
-                                    a.home()
-                                }
-                            }
-                        }
-                    })
-                    if (chosen==3) {
-                        val xy = row()
-                        xy.add(input("x",custom.substringBefore("x"),"宽度",number=true),0,WRAP,1f)
-                        xy.add(text(" × "),WRAP)
-                        xy.add(input("y",custom.substringAfter("x"),"高度",number=true),0,WRAP,1f)
-                        settings.add(xy,gap=8)
-                    }
                     settings.add(heading("视频格式"),gap=6)
                     val codecs = listOf("h264","auto","hevc")
+                    val fallback = if (supportsStandardFallback) column().apply {
+                        add(switch("高性能不可用时允许使用标准虚拟屏",model.allowStandardFallback) {
+                            model=model.copy(allowStandardFallback=it)
+                        })
+                        add(hint(t("切换仅对本次连接生效。标准模式不传输 Mac 声音。")).apply { pad(6,2) })
+                    } else null
+                    val advice = hint("").apply { pad(6,5) }
+                    fun explainCodec() {
+                        if (fallback == null) return
+                        fallback.show(model.codec != "hevc")
+                        advice.text = when (model.codec) {
+                            "auto" -> t("按画面尺寸优先选用硬件解码。两种格式都支持硬解时，优先使用 H.264。")
+                            "hevc" -> t("固定使用 HEVC 4:4:4。软件解码可能增加耗电和发热。")
+                            else -> ""
+                        }
+                        advice.show(advice.text.isNotEmpty())
+                    }
                     settings.add(segments(listOf("H.264",t("自动"),"HEVC"),codecs.indexOf(model.codec)) {
                         model=model.copy(codec=codecs[it])
+                        explainCodec()
                     })
+                    if (fallback!=null) {
+                        settings.add(advice)
+                        settings.add(fallback,gap=5)
+                        explainCodec()
+                    }
+                    if (supportsInitialMute) {
+                        settings.add(switch("连接时静音",model.muteOnConnect) {
+                            model=model.copy(muteOnConnect=it)
+                        })
+                    }
                 }
             }
             second.add(segments(listOf(t("高性能"),t("标准虚拟屏"),t("原屏")),modes.indexOf(model.mode)) {
@@ -182,7 +310,21 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
             second.add(settings,gap=4)
             modeOptions()
         }
-        val extra = column()
+        if (supportsStandardQuality) {
+            val quality = column()
+            fun updateQuality() {
+                quality.removeAllViews()
+                quality.add(item("mac",t("标准画质"),t(model.standardQuality.label),card) {
+                    qualityPicker(model.standardQuality, live=false) {
+                        model=model.copy(standardQuality=it)
+                        updateQuality()
+                    }
+                })
+            }
+            updateQuality()
+            second.add(quality,gap=10)
+        }
+        val extra = column().also { networkFields=it }
         second.add(item("settings",t("网络与安全"),"SSH · IPv6 · Wake-on-LAN",card) {
             expanded = !expanded
             extra.show(expanded)
@@ -209,7 +351,9 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
             fallback.add(input("fallback",model.fallback,"域名、IPv4 或 IPv6"),0,WRAP,1f)
             fallback.add(input("fallbackPort",model.fallbackPort.toString(),"端口",number=true),d(83),gap=8)
             extra.add(fallback)
-            extra.add(switch("标准模式始终省流量",model.reduced) { model=model.copy(reduced=it) })
+            if (!supportsStandardQuality) extra.add(switch("标准模式始终省流量",model.reduced) {
+                model=model.copy(standardQuality=StandardQuality.saved(it,null))
+            })
         }
         if (model.usesSsh) {
             extra.add(heading("使用 SSH 隧道"))
@@ -249,6 +393,10 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
             body.add(second,gap=12)
         }
         val form = scroll(body)
+        // A resolution or route change rebuilds the form, possibly with fewer rows.
+        val y = formPane?.scrollY ?: 0
+        formPane = form
+        if (y > 0) OneShotPreDrawListener.add(form) { form.scrollTo(0,y) }
         host.add(form,MATCH,0,1f,if (compact) 4 else 12)
         val actions = row()
         actions.add(button(t("保存")) { submit(false) },0,WRAP,1f)
@@ -284,7 +432,11 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
     }
 
     fun snapshot() {
-        val focused = fields.entries.firstOrNull { it.value.hasFocus() }
+        // A touch user can scroll far past an EditText without moving focus.
+        // Don't pull the page back to that field when a picker closes.
+        val focused = fields.entries.firstOrNull { (_,field) ->
+            field.hasFocus() && (!field.isInTouchMode || !field.isLaidOut || field.getLocalVisibleRect(Rect()))
+        }
         focusKey = focused?.key
         focusOffset = focused?.value?.selectionStart ?: -1
         imeWasVisible = focused?.value?.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
@@ -301,32 +453,54 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
             sshPort=port("sshPort",model.sshPort),sshUser=v("sshUser",model.sshUser))
         fields["password"]?.let { password=it.text.toString() }
         fields["phrase"]?.let { passphrase=it.text.toString() }
-        if (fields["x"]!=null) custom = v("x","") + "x" + v("y","")
+    }
+
+    private fun invalid(key: String, message: String) {
+        val field = fields[key] ?: return a.notice(t(message))
+        if (!field.isShown) {
+            expanded = true
+            networkFields.show(true)
+        }
+        if (!field.requestFocus()) return a.notice(t(message))
+        field.selectAll()
+        field.error = t(message)
+        field.post {
+            if (a.editor !== this || !field.hasFocus() || !a.canInteract) return@post
+            reveal(field)
+            a.getSystemService(InputMethodManager::class.java)
+                .showSoftInput(field,InputMethodManager.SHOW_IMPLICIT)
+        }
     }
 
     private fun submit(connect: Boolean) {
+        splitAddress()
         snapshot()
         val p = model
-        val bad = when {
-            !validHost(p.host) || p.port !in 1..65535 -> "请检查设备地址和端口"
-            !p.ssh && p.fallback.isNotEmpty() && (!validHost(p.fallback) || p.fallbackPort !in 1..65535) -> "请检查备用地址和端口"
-            p.usesSsh && (!validHost(p.tunnelHost) || p.sshPort !in 1..65535 || !validAccountField(p.tunnelUser)) -> "请检查 SSH 设置"
-            p.wake.isNotEmpty() && runCatching { wakePacket(p.wake) }.isFailure -> "请检查网卡 MAC 地址"
-            !validAccountField(p.user) || p.user.any { it.isISOControl() } -> "请输入名字，最多 63 个字节"
-            p.auth=="account" && (connect || p.remember) && !validAccountField(password) -> "请输入密码，最多 63 个字节"
-            original.binding()!=p.binding() && cached.password.isNotEmpty() && !passwordChanged && (connect || p.remember) -> "连接目标已更改，请重新输入密码"
-            original.binding()!=p.binding() && p.usesSsh && privateKey!=null && !keyChanged -> "连接目标已更改，请重新导入私钥"
-            else -> null
+        if (!validHost(p.host)) return invalid("host","请检查设备地址和端口")
+        if (p.port !in 1..65535) return invalid("port","请检查设备地址和端口")
+        if (!validAccountField(p.user) || p.user.any { it.isISOControl() })
+            return invalid("user","请输入名字，最多 63 个字节")
+        if (!p.ssh && p.fallback.isNotEmpty()) {
+            if (!validHost(p.fallback)) return invalid("fallback","请检查备用地址和端口")
+            if (p.fallbackPort !in 1..65535) return invalid("fallbackPort","请检查备用地址和端口")
         }
-        if (bad!=null) return a.notice(t(bad))
-        var save = p
-        if (p.resolution=="custom" || 'x' in p.resolution && p.resolution!="3840x2160@1") {
-            val w = custom.substringBefore("x").toIntOrNull() ?: 0
-            val h = custom.substringAfter("x").toIntOrNull() ?: 0
-            if (w !in 800..7680 || h !in 480..4320 || w*h>8294400 || w%2!=0 || h%2!=0)
-                return a.notice(t("请输入偶数尺寸，至少 800 × 480，总像素不超过 4K"))
-            save=p.copy(resolution="${w}x${h}@1")
+        if (p.usesSsh) {
+            if (!validHost(p.tunnelHost)) return invalid("sshHost","请检查 SSH 设置")
+            if (p.sshPort !in 1..65535) return invalid("sshPort","请检查 SSH 设置")
+            if (!validAccountField(p.tunnelUser)) return invalid("sshUser","请检查 SSH 设置")
         }
+        if (p.wake.isNotEmpty() && runCatching { wakePacket(p.wake) }.isFailure)
+            return invalid("wake","请检查网卡 MAC 地址")
+        val changed = original.binding()!=p.binding()
+        if (p.auth=="account" && (connect || p.remember) && !validAccountField(password))
+            return invalid("password","请输入密码，最多 63 个字节")
+        if (changed && hadPassword && !passwordChanged && (connect || p.remember))
+            return invalid("password","连接目标已更改，请重新输入密码")
+        if (changed && p.usesSsh && privateKey!=null && !keyChanged)
+            return a.notice(t("连接目标已更改，请重新导入私钥"))
+        val size = resolution.value(p.session != "share")
+            ?: return a.notice(t("请输入偶数尺寸，至少 800 × 480，总像素不超过 4K"))
+        val save = p.copy(resolution=size)
         val login = Login(password, if(save.usesSsh) privateKey?.clone() else null, if(save.usesSsh) passphrase else "")
         a.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(a.root.windowToken,0)
         if (connect) a.open(save,login)
@@ -372,9 +546,9 @@ internal class Editor(a: MainActivity, private val original: Profile) : Design(a
     fun dispose() {
         if (fields.values.any { it.hasFocus() }) a.getSystemService(InputMethodManager::class.java)
             .hideSoftInputFromWindow(a.root.windowToken,0)
-        cached.erase()
         privateKey?.fill(0)
         fields.clear()
+        formPane = null
         password = ""
         passphrase = ""
     }

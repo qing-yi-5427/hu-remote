@@ -14,7 +14,7 @@ import kotlin.math.hypot
 
 /** Mouse buttons are sent as standard RFB masks. ard-patch remaps them for Apple exactly once. */
 internal class RemotePointer(
-    private val view: RemoteWebView,
+    private val view: RemoteInputView,
     private val pipe: InputPipe,
 ) : TouchTarget {
     private val density get() = view.resources.displayMetrics.density

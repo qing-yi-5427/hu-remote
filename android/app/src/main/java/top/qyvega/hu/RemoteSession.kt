@@ -1,54 +1,103 @@
 package top.qyvega.hu
 
+import android.app.AlarmManager
 import android.app.PictureInPictureParams
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Rational
 import android.view.*
 import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
-import top.qyvega.hu.input.RemoteWebView
+import top.qyvega.hu.input.CaptureChoices
+import top.qyvega.hu.input.RemoteInputView
 import java.util.UUID
+
+/** Same-Mac retries only. No Surface, cursor, stream handle or input permission. */
+internal class SessionDisplay {
+    data class Crop(val width: Int, val height: Int, val zoom: Float, val centerX: Float, val centerY: Float)
+    var heldDisplay = 0L
+    var monitor: JSONArray? = null
+    var crop: Crop? = null
+}
+
+internal class PictureControls(
+    val hasAudio: Boolean,
+    val zoomed: Boolean,
+    val refresh: () -> Boolean,
+    val toggleZoom: () -> Boolean,
+)
+
+/** A manual retry may keep local choices, never a viewer, login, key or transfer. */
+internal class RetryChoices(val observing: Boolean, val muted: Boolean,
+                           val quality: StandardQuality, val captures: CaptureChoices,
+                           val display: SessionDisplay)
+
+// Held only by the current Activity while it waits to become interactive.
+// No Login, Session, Activity, or callback survives through this notice.
+internal class SessionNotice(val profile: Profile, val message: String,
+                             val retry: RetryChoices?, val backgroundTimeout: Boolean)
 
 internal class RemoteSession(
     a: MainActivity,
     val profile: Profile,
     private val login: Login,
-    private val resolved: String?
+    private val resolved: String?,
+    private var saved: Boolean,
+    retry: RetryChoices?,
 ) : Design(a) {
     val id = UUID.randomUUID().toString()
     private var relay: Relay?=null
     private var ssh: Tunnel?=null
     private var viewer: Viewer?=null
     private val handler=Handler(Looper.getMainLooper())
-    val web: RemoteWebView? get()=viewer?.web
+    val web: RemoteInputView? get()=viewer?.web
     var exchange=Exchange(a,this)
         private set
+    val qualityControl get()=viewer?.qualityControl()
+    private var nextRefreshMs=0L
+    var standardQuality=retry?.quality ?: profile.standardQuality
+        private set
+    val displayState = retry?.display ?: SessionDisplay()
     var route=profile
         private set
     private var wakeSent=false
     private var canReopenTunnel=false
+    private var waitingSince=SystemClock.elapsedRealtime()
+    private var firstPictureMs: Long?=null
+    private var recoveredMs: Long?=null
     var ready=false
         private set
-    var observing=profile.observe
+    var observing=profile.observe || retry?.observing == true
         private set
     @Volatile private var ended=false
+    private val captures=retry?.captures ?: CaptureChoices()
     private var captureTipShown=false
     private var authenticated=false
-    private var muted=false
+    private val audio = SessionAudio(
+        muteOnConnect = profile.muteOnConnect && profile.session == "highperf",
+        resumeMuted = retry?.muted,
+    ) { command("audio", JSONObject().put("muted", it)) }
+    internal val playbackMuted get() = audio.playbackMuted
+    // Unlike focus, this survives split screen and picture-in-picture.
+    internal var outputVisible = true
+        private set
     private var displays=JSONArray()
+    private var selectedDisplay: Long?=null
     private var authFailed=false
     private var hostError=false
+    private var stage=SessionStage.CONNECT
     private var stats: SessionStats?=null
     private var showStats: TextView?=null
     private val frame=FrameLayout(a).apply { setBackgroundColor(Color.BLACK) }
     private val screen=FrameLayout(a)
     private val wifi=if (a.prefs.lowLatencyWifi) SessionWifi.forContext(a) else null
-    private var miniRequested=false
+    internal var miniRequested=false
+        private set
     private fun syncWifi() = wifi?.sync(
         connected=ready && !ended && a.session===this,
         interactive=!miniRequested && a.canInteract && screen.hasWindowFocus(),
@@ -64,8 +113,16 @@ internal class RemoteSession(
             exchange.onFocus()
         }
     }
-    private val loading=column().apply { gravity=Gravity.CENTER; glass(dark,26,.91f); pad(24) }
+    private val loadingCard=column().apply { gravity=Gravity.CENTER; glass(dark,26,.91f); pad(24) }
+    private val loading=scroll(loadingCard)
     private val label=text(t("正在连接"),17,ink,true).apply { gravity=Gravity.CENTER }
+    private val waitReason=hint(t("等待上一次虚拟屏幕会话结束")).apply { gravity=Gravity.CENTER; show(false) }
+    private val retryNow=button(t("立即重连"),true) {
+        if (route.session=="share" && a.canInteract && a.hasWindowFocus()) startRetry()
+    }.apply { pad(8,10); show(false) }
+    private var retryAt=0L
+    private var pendingRetry: (() -> Unit)?=null
+    private val retryTick=Runnable { refreshRetry() }
     private val dock=SessionDock(a).apply { onCollapsed = { restoreFullscreen() } }
     private val hideSystemBars=Runnable { restoreFullscreen() }
 
@@ -86,26 +143,51 @@ internal class RemoteSession(
     }.apply { isFocusable=false }
     private var imeHeight=0
     private val held=mutableMapOf<String,TextView>()
-    private val timeout=Runnable { fail(t("连接超时")) }
-    private val backgroundEnd=Runnable { end() }
+    private val timeout=Runnable { fail(t("连接超时"), retry=true) }
+    private var disconnectAt: Long? = null
+    private val backgroundEnd = AlarmManager.OnAlarmListener { expireBackground() }
+    private val timeoutFallback = Runnable { expireBackground() }
+
+    private fun clearBackgroundLimit() {
+        if (disconnectAt == null) return
+        disconnectAt = null
+        handler.removeCallbacks(timeoutFallback)
+        runCatching { a.getSystemService(AlarmManager::class.java).cancel(backgroundEnd) }
+    }
+
+    // A wake or a retry may reach the main thread before the alarm. Always
+    // check the current deadline, including after a rapid stop/start/stop.
+    internal fun expireBackground(): Boolean {
+        val limit = disconnectAt ?: return false
+        if (SystemClock.elapsedRealtime() < limit) return false
+        finishWithNotice(t("已达到后台超时时间，连接已断开。"), retry=true, backgroundTimeout=true)
+        return true
+    }
+
     private val diagnostics=object : Runnable {
         override fun run() {
-            if (ended) return
-            if (ready && a.foreground) command("stats")
+            if (ended || !ready || !a.foreground) return
+            command("stats")
             handler.postDelayed(this,1000)
         }
     }
 
     fun start(testPage: String?) {
+        // A new attempt may fail before the first picture or the first sample.
+        a.support.clearStats()
         a.root.removeAllViews()
         a.root.setBackgroundColor(Color.BLACK)
         a.root.addView(frame,MATCH,MATCH)
         frame.addView(screen,MATCH,MATCH)
         screen.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
-        loading.add(ImageView(a).apply { setImageResource(R.drawable.hu) },d(54),d(54))
-        loading.add(label,gap=12)
-        loading.add(hint(profile.title).apply { gravity=Gravity.CENTER; maxLines=2 },gap=6)
-        loading.add(button(t("取消")) { end() },gap=19)
+        loadingCard.add(ImageView(a).apply { setImageResource(R.drawable.hu) },d(54),d(54))
+        loadingCard.add(label,gap=12)
+        loadingCard.add(hint(profile.title).apply { gravity=Gravity.CENTER; maxLines=2 },gap=6)
+        loadingCard.add(waitReason,gap=6)
+        loadingCard.add(row().apply {
+            add(button(t("取消")) { end() },0,WRAP,1f)
+            add(retryNow,0,WRAP,1f,10)
+        },gap=19)
         frame.addView(loading, FrameLayout.LayoutParams(minOf(d(342),a.windowManager.currentWindowMetrics.bounds.width()-d(30)),WRAP,Gravity.CENTER))
         frame.addView(dock,FrameLayout.LayoutParams(MATCH,WRAP,Gravity.TOP))
         frame.addView(shelf,FrameLayout.LayoutParams(WRAP,WRAP,Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM))
@@ -117,12 +199,65 @@ internal class RemoteSession(
         dial(testPage)
     }
 
+    // The viewer owns the attempt budget. One pending action can be consumed
+    // by its deadline or the user, never by both. Virtual sessions must wait.
+    fun reconnectAfter(ms: Long, action: () -> Unit) {
+        if (ended || ready || a.session !== this) return
+        pendingRetry=action
+        retryAt=SystemClock.elapsedRealtime()+ms
+        waitReason.show(route.session!="share")
+        retryNow.show(route.session=="share" && ms>=1000L)
+        refreshRetry()
+    }
+
+    private fun refreshRetry() {
+        if (pendingRetry==null) return
+        handler.removeCallbacks(retryTick)
+        val left=retryAt-SystemClock.elapsedRealtime()
+        if (left<=0L) return startRetry()
+        val visible=outputVisible && a.canInteract
+        if (visible) label.text=t("%d 秒后自动重连").replace("%d",((left+999)/1000).toString())
+        // No countdown wakeups while hidden. Resume accounts for deep sleep.
+        handler.postDelayed(retryTick,if (visible) (left-1)%1000+1 else left)
+    }
+
+    private fun cancelRetry() {
+        pendingRetry=null
+        handler.removeCallbacks(retryTick)
+        retryNow.show(false)
+        waitReason.show(false)
+    }
+
+    private fun startRetry() {
+        val action=pendingRetry ?: return
+        cancelRetry()
+        if (ended || ready || a.session !== this || expireBackground()) return
+        label.text=t("正在重连")
+        action()
+    }
+
+    private fun timeoutAfter(ms: Long) {
+        handler.removeCallbacks(timeout)
+        handler.postDelayed(timeout,ms)
+    }
+
+    // Native login can itself take most of the dial or consent timeout.
+    // RFB then permits up to 60 s of real progress on a large first rectangle.
+    // Allow room for virtual display setup, but leave stall detection to Rust.
+    fun preparingPicture(virtual: Boolean) {
+        if (ended || ready) return
+        timeoutAfter(75_000)
+        stage=if (virtual) SessionStage.VIRTUAL_DISPLAY else SessionStage.FIRST_PICTURE
+        label.text=t(if (virtual) "正在创建虚拟屏" else "已连接，正在接收画面")
+    }
+
     private fun dial(testPage: String?) {
+        if (ended || expireBackground()) return
         val target=route
+        stage=if (target.ssh) SessionStage.SSH else SessionStage.CONNECT
         val wakeAddress=target.wake.takeUnless { wakeSent }.orEmpty()
         wakeSent=true
-        handler.removeCallbacks(timeout)
-        handler.postDelayed(timeout,if (profile.auth=="account") 55000 else 135000)
+        timeoutAfter(if (profile.auth=="account") 55_000 else 135_000)
         a.io.execute {
             var tunnel: Tunnel?=null
             try {
@@ -137,12 +272,14 @@ internal class RemoteSession(
                 val connection=Relay.start(a,target.host,target.port,target.fallback.ifEmpty { null },
                     target.fallbackPort,tunnel?.port,resolved,allowSshFallback=target.canFallbackToSsh)
                 a.runOnUiThread {
-                    if (ended) { connection.close(); tunnel?.close(); return@runOnUiThread }
+                    if (ended || expireBackground()) { connection.close(); tunnel?.close(); return@runOnUiThread }
                     relay=connection
                     ssh=tunnel
+                    stage=SessionStage.CONNECT
                     runCatching {
-                        viewer=Viewer(a,this,screen,connection.baseUrl,testPage)
+                        viewer=Viewer(a,this,screen,connection,testPage)
                         web?.apply {
+                            captureChoices=captures
                             onInputReset={ clearModifiers() }
                             onToolbarConsumed={ clearModifiers() }
                             onCaptureChanged={ captured ->
@@ -156,7 +293,7 @@ internal class RemoteSession(
                         if (testPage!=null) handler.removeCallbacks(timeout)
                     }.onFailure {
                         if (BuildConfig.DEBUG) android.util.Log.w("HuViewer","Viewer creation "+it.javaClass.simpleName)
-                        fail(t("请更新 Android 系统 WebView"))
+                        fail(t(viewerCreationError))
                     }
                 }
             } catch (e: Throwable) {
@@ -178,11 +315,18 @@ internal class RemoteSession(
                             }.dialog.setOnCancelListener { end() }
                         }
                         is ChangedKey -> fail(t("SSH 主机指纹已更改，连接已阻止"))
-                        else -> fail(t(if (target.ssh) "无法建立 SSH 隧道" else "无法建立连接"))
+                        else -> fail(t(if (target.ssh) "无法建立 SSH 隧道" else "无法建立连接"), retry=!target.ssh)
                     }
                 }
             }
         }
+    }
+
+    /** Only the currently attached session may obtain a transient credential.
+     * Explicitly clear the UTF-8 staging buffer after native consumption. */
+    internal fun accountPassword(owner: Viewer): ByteArray {
+        check(!ended && viewer === owner && a.session === this)
+        return if (profile.auth == "account") login.password.toByteArray() else ByteArray(0)
     }
 
     fun command(name: String, data: JSONObject = JSONObject()) { viewer?.command(name,data) }
@@ -195,7 +339,9 @@ internal class RemoteSession(
         val fallback=route.canFallbackToSsh && !authenticated && relay?.claimSshFallback()==true
         val reopen=route.ssh && canReopenTunnel && ssh?.isConnected==false && a.prefs.flag("reconnect",true)
         if (!fallback && !reopen) return false
+        cancelRetry()
         canReopenTunnel=false
+        if (reopen) viewer?.rememberView()
         suspendInput()
         authenticated=false
         handler.removeCallbacks(diagnostics)
@@ -210,9 +356,15 @@ internal class RemoteSession(
         ssh=null
         a.io.execute { previousRelay?.close(); previousTunnel?.close() }
         displays=JSONArray()
+        selectedDisplay=null
         route=profile.forTunnel()
         label.text=t(if (fallback) "正在通过 SSH 连接" else "正在重连")
-        dial(null)
+        // Rebuilding a failed tunnel bypasses the viewer's reconnect timer.
+        // A fresh target can dial immediately. An old virtual desktop must
+        // be allowed to retire before another desktop can be requested.
+        if (reopen && route.session != "share") {
+            reconnectAfter(6000L) { dial(null) }
+        } else dial(null)
         return true
     }
 
@@ -222,31 +374,38 @@ internal class RemoteSession(
         when (kind) {
             "loaded" -> label.text=t("正在连接")
             "status" -> when(data.optString("event")) {
+                "authenticating" -> { stage=SessionStage.LOGIN; label.text=t("正在验证账户") }
                 "signin" -> if (profile.auth=="account" && !authFailed) {
+                    stage=SessionStage.LOGIN
                     label.text=t("正在验证账户")
                     command("login",JSONObject().put("user",profile.user).put("password",login.password))
                 }
                 "login-confirmed" -> {
                     authenticated=true
-                    if (profile.remember || a.vault.profiles().any { it.id==profile.id })
-                        runCatching { a.vault.save(profile,login) }.onFailure { a.notice(t("无法保存设备")) }
+                    if (!saved && (profile.remember || a.vault.contains(profile.id))) {
+                        saved=runCatching { a.vault.save(profile,login) }
+                            .onFailure { a.notice(t("无法保存设备")) }.isSuccess
+                    }
                 }
-                "virtual-display-requested" -> label.text=t("正在创建虚拟屏")
+                "virtual-display-requested" -> { stage=SessionStage.VIRTUAL_DISPLAY; label.text=t("正在创建虚拟屏") }
+                "waiting-picture" -> { stage=SessionStage.FIRST_PICTURE; label.text=t("已连接，正在接收画面") }
                 "mirraWin:ready" -> connected()
                 "mirraWin:ended" -> suspendInput()
                 "virtual-display-ended" -> end()
             }
-            "authError" -> authFailed=true
-            "hostError" -> hostError=true
+            "authError" -> { authFailed=true; stage=SessionStage.LOGIN }
+            "hostError" -> { hostError=true; stage=SessionStage.IDENTITY }
             "state" -> when (value) {
                 "connecting" -> label.text=t("正在连接")
                 "reconnecting","disconnected" -> {
                     val source=viewer
                     if (value=="reconnecting") {
+                        stage=SessionStage.RECONNECT
                         suspendInput()
+                        displays=JSONArray()
+                        selectedDisplay=null
                         label.text=t("正在重连")
-                        handler.removeCallbacks(timeout)
-                        handler.postDelayed(timeout,65000)
+                        timeoutAfter(65_000)
                     } else wifi?.pause()
                     handler.post {
                         if (ended || source!==viewer || retryTunnel()) return@post
@@ -254,14 +413,20 @@ internal class RemoteSession(
                             hostError -> "设备身份校验失败，请核对地址和密钥"
                             authFailed -> "登录失败，请检查账户、密码或共享权限"
                             else -> "连接已断开，请检查网络和屏幕共享设置"
-                        }))
+                        }), retry=true)
                     }
                 }
             }
-            "consent" -> if (value=="waiting") label.text=t("等待 Mac 允许")
+            "consent" -> if (value=="waiting") {
+                stage=SessionStage.APPROVAL
+                label.text=t("等待 Mac 允许")
+            }
             "trackpad" -> web?.nativeMagnifyAvailable=data.optBoolean("magnify")
             "keyboard" -> if (ready && !observing) web?.setKeyboard(data.optBoolean("show"),true)
-            "displays" -> displays=data.optJSONArray("items") ?: JSONArray()
+            "displays" -> {
+                displays=data.optJSONArray("items") ?: JSONArray()
+                selectedDisplay=if (data.has("selectedId")) data.getLong("selectedId") else null
+            }
             "stats" -> if (ready) {
                 stats=a.support.saveStats(data)
                 syncWifi()
@@ -273,6 +438,8 @@ internal class RemoteSession(
     }
 
     private fun suspendInput() {
+        // Repeated failures before a new picture belong to the same wait.
+        if (ready) waitingSince=SystemClock.elapsedRealtime()
         ready=false
         wifi?.pause()
         updatePip()
@@ -288,24 +455,29 @@ internal class RemoteSession(
 
     private fun connected() {
         if (ready || ended) return
+        val wait=SystemClock.elapsedRealtime()-waitingSince
+        if (firstPictureMs==null) firstPictureMs=wait else recoveredMs=wait
         stats=null
         a.support.clearStats()
         showStats?.text=statsText()
         canReopenTunnel=route.ssh
         handler.removeCallbacks(timeout)
+        cancelRetry()
         ready=true
+        stage=SessionStage.STREAMING
         updatePip()
+        if (miniRequested) command("mini",JSONObject().put("active",true))
         loading.show(false)
         web?.inputForeground=a.canInteract
-        web?.remoteInput=!observing
+        viewer?.updateInput()
         web?.requestFocus()
         exchange.start()
         buildDock()
         buildShelf()
         frame.requestApplyInsets()
-        command("audio",JSONObject().put("muted",muted))
+        audio.sync()
         handler.removeCallbacks(diagnostics)
-        handler.post(diagnostics)
+        if (a.foreground) handler.post(diagnostics)
         runCatching { SessionService.start(a,this) }.onFailure { a.notice(t("后台连接不可用")) }
         if (a.foreground && !BuildConfig.DEBUG) a.notifyPermission()
     }
@@ -332,7 +504,12 @@ internal class RemoteSession(
                 tool("file","文件传输") { exchange.files() }
             }
         }
-        tool(if (muted) "mute" else "audio",if (muted) "恢复声音" else "静音") { mute() }
+        val picture=viewer?.pictureControls()
+        if (picture!=null && !picture.hasAudio) {
+            tool("refresh","刷新画面") { refreshPicture(picture) }
+        } else {
+            tool(if (audio.muted) "mute" else "audio",if (audio.muted) "恢复声音" else "静音") { mute() }
+        }
         tool("more","更多") { menu() }
         tool("power","断开连接",color("FF958D")) { end() }
     }
@@ -446,7 +623,7 @@ internal class RemoteSession(
         observing=enabled
         exchange.controlChanged()
         command("observe",JSONObject().put("enabled",enabled))
-        if (!enabled) web?.remoteInput=true
+        if (!enabled) viewer?.updateInput()
         dock.collapse(false)
         buildDock()
         frame.requestApplyInsets()
@@ -480,20 +657,54 @@ internal class RemoteSession(
                 })
             }
             if (displays.length()>1) option("mac",t("切换显示器")) { displays() }
-            option(if (muted) "mute" else "audio",t(if(muted) "恢复声音" else "静音")) { mute() }
+            viewer?.windowControl()?.let { change ->
+                body.add(switch("暂停自动调整分辨率",displayState.heldDisplay!=0L) { hold ->
+                    close()
+                    if (!change(hold)) a.notice(t("画面正在切换，请稍后重试。"))
+                })
+                body.add(hint(t("仅本次会话有效。开启后，旋转或分屏只缩放本地画面。")).apply { pad(10,2) })
+            }
+            qualityControl?.let { control ->
+                option("mac",t("标准画质"),t(control.active.label)) {
+                    qualityPicker(standardQuality,live=true) { choice ->
+                        if (ready && control.select(choice)) standardQuality=choice
+                        else a.notice(t("此连接暂时无法切换画质。"))
+                    }
+                }
+            }
+            val picture=viewer?.pictureControls()
+            if (picture!=null) {
+                if (observing || picture.zoomed) {
+                    option("mac",t(if (picture.zoomed) "显示完整桌面" else "放大画面 2 倍"),
+                        if (observing) t("双指缩放，放大后可用单指拖动画面。不会控制 Mac。") else "") {
+                        if (!picture.toggleZoom()) a.notice(t("画面正在切换，请稍后重试。"))
+                    }
+                }
+                option("refresh",t("刷新画面")) { refreshPicture(picture) }
+            }
+            option(if (audio.muted) "mute" else "audio",t(if(audio.muted) "恢复声音" else "静音"),
+                if (picture?.hasAudio==false) t("仅高性能模式可播放 Mac 声音。") else "") { mute() }
             option("pip",t("画中画")) { afterFocus { pip() } }
             option("chart",t("会话诊断")) { diagnostics() }
             option("power",t("断开连接"),danger=true) { end() }
         }
     }
 
-    fun audioInterrupted(source: Viewer) {
-        if (!ended && viewer===source && !muted) mute()
+    private fun refreshPicture(picture: PictureControls) {
+        val now=SystemClock.elapsedRealtime()
+        if (now<nextRefreshMs) return
+        if (picture.refresh()) nextRefreshMs=now+500
+        else if (ready && !ended) a.notice(t("画面正在切换，请稍后重试。"))
+    }
+
+    fun audioInterrupted(source: Viewer, failed: Boolean = false) {
+        if (ended || viewer !== source || audio.muted) return
+        mute()
+        if (failed && outputVisible) a.notice(t("声音中断，已静音。点“恢复声音”重试。"))
     }
 
     private fun mute() {
-        muted=!muted
-        command("audio",JSONObject().put("muted",muted))
+        audio.muted=!audio.muted
         buildDock()
     }
 
@@ -510,10 +721,15 @@ internal class RemoteSession(
                 body.add(line,gap=7)
             }
             if (authenticated && profile.auth=="account") option("lock",t("解锁 Mac")) {
+                val owner=viewer
+                fun unavailable() = a.notice(t("无法确认当前输入目标，请重新验证。"))
+                val send=owner?.confirmTyping()
+                if (send==null) return@option unavailable()
                 ask(t("解锁 Mac"),t("请确认焦点在 Mac 密码框。验证后将输入登录密码。"),t("验证")) {
                     a.verify(t("解锁 Mac")) {
                         afterFocus {
-                            if (a.session===this@RemoteSession && ready && !observing) web?.typeText(login.password)
+                            if (a.session===this@RemoteSession && ready && !observing &&
+                                (viewer!==owner || !send(login.password))) unavailable()
                         }
                     }
                 }
@@ -523,17 +739,42 @@ internal class RemoteSession(
     }
 
     private fun displays() {
+        val owner=viewer
+        val offered=displays
+        fun select(index: Int) {
+            if (!ready || viewer !== owner) return
+            val item=offered.optJSONObject(maxOf(0,index)) ?: return
+            val request=JSONObject().put("index",index)
+            if (item.has("epoch")) request.put("epoch",item.getInt("epoch"))
+            if (index >= 0 && item.has("id")) request.put("id",item.getLong("id"))
+            command("display",request)
+        }
         panel(t("切换显示器")) {
-            option("mac",t("全部显示器")) { command("display",JSONObject().put("index",-1)) }
-            for (i in 0 until displays.length()) {
-                val v=displays.getJSONObject(i)
-                option("mac","${i+1}   ·   ${v.optInt("w")} × ${v.optInt("h")}") { command("display",JSONObject().put("index",i)) }
+            fun screen(index: Int, label: String, selected: Boolean, detail: String = "") {
+                choice("mac",label,selected,detail) { select(index) }
+            }
+            screen(-1,t("全部显示器"),selectedDisplay == -1L)
+            for (i in 0 until offered.length()) {
+                val v=offered.getJSONObject(i)
+                val detail = if (v.optBoolean("main")) t("主显示器") else when (v.optString("side")) {
+                    "left" -> t("主显示器左侧")
+                    "right" -> t("主显示器右侧")
+                    "above" -> t("主显示器上方")
+                    "below" -> t("主显示器下方")
+                    else -> ""
+                }
+                screen(i,"${i+1}   ·   ${v.optInt("w")} × ${v.optInt("h")}",
+                    selectedDisplay == v.optLong("id",-2L), detail)
             }
         }
     }
 
-    private fun statsText() = listOf(profile.title, if (route.ssh) t("使用 SSH 隧道") else t("直连"),
-        stats?.describe(::t) ?: t("等待会话统计")).filter { it.isNotEmpty() }.joinToString("\n\n")
+    private fun statsText() = listOfNotNull(
+        profile.title, if (route.ssh) t("使用 SSH 隧道") else t("直连"),
+        firstPictureMs?.let { t("首次画面") + "   $it ms" },
+        recoveredMs?.let { t("最近一次恢复") + "   $it ms" },
+        stats?.describe(::t) ?: t("等待会话统计")
+    ).filter { it.isNotEmpty() }.joinToString("\n\n")
 
     private fun diagnostics() {
         command("stats")
@@ -558,7 +799,7 @@ internal class RemoteSession(
             runCatching { a.setPictureInPictureParams(pipParams()) }
     }
     fun pip() {
-        if (!ready || a.isInPictureInPictureMode) return
+        if (!ready || miniRequested || a.isInPictureInPictureMode) return
         if (!a.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
             a.notice(t("系统不支持此操作"))
             return
@@ -588,18 +829,33 @@ internal class RemoteSession(
         if (ready) { dock.collapse(false); buildDock(); frame.requestApplyInsets(); frame.post { if (!ended) updatePip() } }
     }
 
+    fun showOutput() {
+        if (ended || outputVisible || expireBackground()) return
+        clearBackgroundLimit()
+        outputVisible=true
+        viewer?.visibility(true)
+        audio.resume(ready)
+    }
+
     fun resume() {
-        handler.removeCallbacks(backgroundEnd)
+        showOutput() // Also handles a successful unlock after onStart.
+        if (ended) return
+        // Android can abort entry after accepting the PiP request. A resumed
+        // full-size activity must release the miniature layout/input hold.
+        if (miniRequested != a.isInPictureInPictureMode) mini(a.isInPictureInPictureMode)
+        refreshRetry()
         syncWifi()
         web?.inputForeground=a.canInteract
         if (ready) {
+            handler.removeCallbacks(diagnostics)
+            handler.post(diagnostics)
             web?.requestFocus()
-            command("audio",JSONObject().put("muted",muted))
             exchange.onFocus()
         }
     }
 
     fun pause() {
+        handler.removeCallbacks(diagnostics)
         exchange.onFocusLost()
         dock.collapse(false)
         wifi?.pause()
@@ -607,12 +863,24 @@ internal class RemoteSession(
     }
 
     fun background() {
+        if (ended || !outputVisible) return
         wifi?.pause()
-        if (a.isInPictureInPictureMode) return
+        // onStop ends visibility even if the last reported mode was PiP.
+        outputVisible=false
+        viewer?.visibility(false)
         val minutes=a.prefs.value("timeout","10").toIntOrNull() ?: 10
         if (minutes<0) { end(); return }
-        if (minutes>0) handler.postDelayed(backgroundEnd,minutes*60000L)
-        if (!a.prefs.flag("backgroundAudio",true)) command("audio",JSONObject().put("muted",true))
+        if (minutes>0) {
+            // Handler time excludes deep sleep. Count it without waking the tablet.
+            val delay = minutes*60_000L
+            val limit = SystemClock.elapsedRealtime()+delay
+            disconnectAt = limit
+            runCatching {
+                a.getSystemService(AlarmManager::class.java).setExact(
+                    AlarmManager.ELAPSED_REALTIME,limit,"Hu background timeout",backgroundEnd,handler)
+            }.onFailure { handler.postDelayed(timeoutFallback,delay) }
+        }
+        audio.background(a.prefs.flag("backgroundAudio",true))
     }
 
     fun back() {
@@ -622,15 +890,23 @@ internal class RemoteSession(
         else showTools()
     }
 
-    fun fail(message: String) {
+    fun fail(message: String, retry: Boolean = false, at: SessionStage = stage) {
+        stage=at
+        finishWithNotice(message, retry, backgroundTimeout=false)
+    }
+
+    private fun finishWithNotice(message: String, retry: Boolean, backgroundTimeout: Boolean) {
         if (ended) return
+        a.support.recordFailure(if (backgroundTimeout) SessionStage.BACKGROUND_TIMEOUT else stage,firstPictureMs)
+        val mayRetry = retry && saved && profile.auth=="account" && profile.remember && !authFailed && !hostError
+        if (mayRetry) viewer?.rememberView()
         end()
-        if (!a.foreground || a.isFinishing || a.isDestroyed) return
-        panel(t("连接失败")) {
-            body.add(text(message).apply { pad(5,9) })
-            option("edit",t("编辑 Mac")) { a.edit(profile) }
-            option("chart",t("诊断与反馈")) { a.support.feedback() }
-        }
+        if (a.isFinishing || a.isDestroyed) return
+        val choices = if (mayRetry) {
+            captures.lostControl()
+            RetryChoices(observing,audio.muted,standardQuality,captures,displayState)
+        } else null
+        a.sessionEnded(SessionNotice(profile, message, choices, backgroundTimeout))
     }
 
     fun end(returnHome: Boolean = true) {
@@ -640,6 +916,8 @@ internal class RemoteSession(
         wifi?.close()
         ready=false
         updatePip()
+        clearBackgroundLimit()
+        cancelRetry()
         handler.removeCallbacksAndMessages(null)
         screen.viewTreeObserver.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener)
         a.dialogs.toList().forEach { it.dismiss() }

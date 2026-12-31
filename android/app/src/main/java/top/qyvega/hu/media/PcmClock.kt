@@ -8,7 +8,8 @@ import kotlin.math.abs
  * All state belongs to the audio thread. The common path returns the exact
  * original array. No device playback-rate or floating point support is needed.
  */
-internal class PcmClock {
+internal class PcmClock(val baseMs: Int = BASE_MS) {
+    init { require(baseMs in 40..BASE_MS && baseMs % 20 == 0) }
     private val warm = ArrayDeque<ByteArray>()
     private var firstAt = 0L
     var started = false
@@ -19,7 +20,7 @@ internal class PcmClock {
         private set
     var lengthened = 0L
         private set
-    var targetMs = BASE_MS
+    var targetMs = baseMs
         private set
     val correcting get() = direction != 0
     var bytes = BYTES
@@ -42,7 +43,10 @@ internal class PcmClock {
         if (warm.isEmpty()) firstAt = now
         val count = ((startFrames + SAMPLES - 1) / SAMPLES).coerceIn(1, 10)
         warm.addLast(packet)
-        while (warm.size > count) {
+        // An earlier test start may lower the threshold, never the amount
+        // retained across an initial focus request or a burst of decoder output.
+        val keep = if (baseMs == BASE_MS) count else BASE_MS / 10
+        while (warm.size > keep) {
             warm.removeFirst()
             trimmed += SAMPLES
         }
@@ -68,7 +72,7 @@ internal class PcmClock {
                 protectedUntil = maxOf(protectedUntil, now + 20000)
             }
         }
-        if (targetMs > BASE_MS && now >= protectedUntil) {
+        if (targetMs > baseMs && now >= protectedUntil) {
             targetMs -= 10
             protectedUntil = now + 10000
         }
@@ -126,7 +130,7 @@ internal class PcmClock {
         warm.clear()
         started = false
         prior = null
-        targetMs = BASE_MS
+        targetMs = baseMs
         lastArrival = -1L
         protectedUntil = 0L
         resetCorrection()

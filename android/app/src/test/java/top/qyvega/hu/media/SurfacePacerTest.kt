@@ -425,5 +425,42 @@ class SurfacePacerTest {
         }
     }
 
+    @Test fun staleDecodeClusterOnlyGetsOneBoundedCompositorHint() {
+        for (hz in listOf(60f, 90f, 120f, 144f, 240f)) {
+            queue.clear()
+            queue.displayRate(hz)
+            queue.released(100 * MS)
+            for (n in 1..9) {
+                val now = (100L + n) * MS
+                enqueue(n, n.toLong(), 100L + n)
+                check(queue.waitNs(now) == 0L)
+                val slot = queue.take()
+                check(queue.presentationHint(slot, now, false) <= now)
+                val hint = queue.presentationHint(slot, now, true)
+                check(hint - now in 1..minOf(8_333_333L, (1e9 / hz + .5).toLong()))
+                queue.released(hint)
+            }
+            check(queue.spreadMaxUs in 1..8333)
+        }
+    }
+
+    @Test fun noStaleHintAcrossRefreshIdleHandlerDelayOrRecovery() {
+        queue.released(105 * MS)
+        check(queue.refresh(106 * MS))
+        enqueue(1, 8, 106)
+        check(queue.presentationHint(queue.take(), 106 * MS, true) <= 106 * MS)
+        queue.released(300 * MS)
+        enqueue(2, 80, 300)
+        check(queue.presentationHint(queue.take(), 301 * MS, true) <= 301 * MS)
+        queue.released(320 * MS)
+        enqueue(3, 220, 301)
+        check(queue.presentationHint(queue.take(), 321 * MS, true) <= 321 * MS)
+        afterInterruption(100, 5)
+        queue.released(181 * MS)
+        enqueue(4, 121, 182)
+        check(queue.presentationHint(queue.take(), 182 * MS, true) == 0L)
+        check(queue.spreadCount == 0)
+    }
+
     companion object { private const val MS = 1_000_000L }
 }

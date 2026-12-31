@@ -73,7 +73,7 @@ class MarkerTest(unittest.TestCase):
         session.send = send
         ticks = [0, 0, .001, .025, .026, .05, .051, .07]
         with patch.object(peer.time, "perf_counter", side_effect=ticks), \
-                patch.object(peer, "numbered_motion", side_effect=lambda n: n), self.assertRaises(EOFError):
+                patch.object(peer, "numbered_motion", side_effect=lambda n, fmt: n), self.assertRaises(EOFError):
             session.motion(60, echo_keys=True)
         self.assertEqual(displayed, [0, 0, 1, 1])
         self.assertTrue(session.stats["motionKeyEcho"])
@@ -108,7 +108,7 @@ class MarkerTest(unittest.TestCase):
         timing = {}
         with patch.object(peer.time, "perf_counter", side_effect=ticks), \
                 patch.object(peer.time, "perf_counter_ns", side_effect=[2000100000, 2040100000, 2060100000]), \
-                patch.object(peer, "numbered_motion", side_effect=lambda n: n), self.assertRaises(EOFError):
+                patch.object(peer, "numbered_motion", side_effect=lambda n, fmt: n), self.assertRaises(EOFError):
             session.motion(59, True, timing)
         self.assertEqual(timing, {"fps": 59, "startNs": 2000000000,
                                   "tape": [(0, 2000100000, 2001000000), (2, 2040100000, 2041000000)]})
@@ -118,7 +118,7 @@ class MarkerTest(unittest.TestCase):
         session.send = Mock(side_effect=[None, None, EOFError])
         ticks = [0, 0, .001, 127.1 / 60, 127.2 / 60, 128.1 / 60]
         with patch.object(peer.time, "perf_counter", side_effect=ticks), \
-                patch.object(peer, "numbered_motion", side_effect=lambda n: n), self.assertRaises(EOFError):
+                patch.object(peer, "numbered_motion", side_effect=lambda n, fmt: n), self.assertRaises(EOFError):
             session.motion(60, True)
         self.assertEqual([c.args[0] for c in session.send.call_args_list], [0, 127, 0])
         self.assertEqual((session.stats["motionSent"], session.stats["motionSlots"]), (2, 128))

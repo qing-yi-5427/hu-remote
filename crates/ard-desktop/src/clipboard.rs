@@ -2,8 +2,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::{NonZeroIsize, NonZeroU32};
 use std::time::{Duration, Instant};
 
-use ard_core::{Error, SessionControl};
-use clipboard_win::{Clipboard as WindowsClipboard, Getter, formats::Unicode, raw};
+use crate::studio::exchange::{COPY_DELAY, COPY_WINDOW, ImageSync, Read as ImageRead};
+use ard_core::{Error, ExchangePermit, SessionControl};
+use clipboard_win::{Clipboard as WindowsClipboard, formats::Unicode, raw};
 use eframe::egui;
 use zeroize::Zeroizing;
 
@@ -17,6 +18,13 @@ const RETRY_WINDOW: Duration = Duration::from_secs(2);
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 type Sequence = Option<NonZeroU32>;
+
+pub(crate) enum PasteState {
+    Waiting,
+    Ready,
+    Failed,
+    Inactive,
+}
 
 pub enum ClipboardReply {
     Text(Zeroizing<String>),
@@ -66,8 +74,10 @@ struct State {
     active: bool,
     seen_windows: Sequence,
     prefer_mac: Sequence,
+    copy_started: Option<Instant>,
     seen_mac: Option<Option<u64>>,
     sent_windows: Option<(Sequence, u64)>,
+    supply_until: Option<Instant>,
     requested: Option<Request>,
     deliberate: Option<(RequestKind, Instant)>,
     incoming: Option<Incoming>,
@@ -80,8 +90,10 @@ impl State {
             active: false,
             seen_windows: None,
             prefer_mac: None,
+            copy_started: None,
             seen_mac: None,
             sent_windows: None,
+            supply_until: None,
             requested: None,
             deliberate: None,
             incoming: None,
@@ -100,13 +112,13 @@ impl State {
     fn finishing_copy(&self, now: Instant) -> bool {
         self.enabled
             && self.prefer_mac.is_some()
-            && (matches!(self.deliberate, Some((RequestKind::Copy, due)) if now < due + REQUEST_TIMEOUT)
-                || self.requested.as_ref().is_some_and(|request| {
-                    request.kind == RequestKind::Copy && !request.stale && now < request.deadline
-                })
-                || self.incoming.as_ref().is_some_and(|candidate| {
-                    candidate.kind == RequestKind::Copy && now < candidate.deadline
-                }))
+            && (self.deliberate.is_some_and(|(kind, due)| {
+                kind == RequestKind::Copy && now < self.deadline(kind, due + REQUEST_TIMEOUT)
+            }) || self.requested.as_ref().is_some_and(|request| {
+                request.kind == RequestKind::Copy && !request.stale && now < request.deadline
+            }) || self.incoming.as_ref().is_some_and(|candidate| {
+                candidate.kind == RequestKind::Copy && now < candidate.deadline
+            }))
     }
 
     fn update(&mut self, enabled: bool, focused: bool, sequence: Sequence) -> bool {
@@ -114,12 +126,16 @@ impl State {
         if !enabled {
             self.seen_windows = None;
             self.prefer_mac = None;
+            self.copy_started = None;
             self.seen_mac = None;
             self.sent_windows = None;
             self.deliberate = None;
             self.invalidate_receive();
         }
         let active = enabled && focused;
+        if !active {
+            self.supply_until = None;
+        }
         if self.active == active {
             return false;
         }
@@ -141,11 +157,21 @@ impl State {
         sequence.is_some() && self.seen_windows.is_some() && sequence != self.seen_windows
     }
 
+    fn deadline(&self, kind: RequestKind, fallback: Instant) -> Instant {
+        if kind == RequestKind::Copy
+            && let Some(start) = self.copy_started
+        {
+            start + COPY_WINDOW
+        } else {
+            fallback
+        }
+    }
+
     fn begin_request(&mut self, kind: RequestKind, sequence: Sequence, now: Instant) {
         self.requested = Some(Request {
             kind,
             sequence,
-            deadline: now + REQUEST_TIMEOUT,
+            deadline: self.deadline(kind, now + REQUEST_TIMEOUT),
             stale: false,
         });
     }
@@ -153,9 +179,24 @@ impl State {
     fn local_handled(&mut self, sequence: Sequence, sent: Option<u64>) {
         self.seen_windows = sequence;
         self.prefer_mac = None;
+        self.copy_started = None;
         self.sent_windows = sent.map(|value| (sequence, value));
+        self.supply_until = sent.map(|_| Instant::now() + RETRY_WINDOW);
         self.deliberate = None;
         self.invalidate_receive();
+    }
+
+    // At most one short-lived re-supply of a copy we already sent. A
+    // server request cannot turn a new or pre-existing copy into a send.
+    fn claim_supply(&mut self, current: Sequence, now: Instant) -> Option<u64> {
+        let expires = self.supply_until.take()?;
+        let (expected, hash) = self.sent_windows?;
+        (now < expires
+            && self.active
+            && self.prefer_mac.is_none()
+            && current.is_some()
+            && expected == current)
+            .then_some(hash)
     }
 
     fn mac_copy(&mut self, sequence: Sequence, due: Instant) {
@@ -163,10 +204,23 @@ impl State {
             return;
         }
         self.prefer_mac = sequence;
+        self.copy_started = None;
         self.seen_windows = sequence;
         self.sent_windows = None;
         self.invalidate_receive();
         self.deliberate = Some((RequestKind::Copy, due));
+    }
+
+    fn studio_copy(&mut self, sequence: Sequence, started: Instant, now: Instant) -> bool {
+        if !self.active || now >= started + COPY_WINDOW {
+            return false;
+        }
+        self.mac_copy(sequence, now + COPY_DELAY);
+        self.copy_started = Some(started);
+        // The Studio broker owns the old wire slot even when the sender
+        // is superseded. Do not hold a fresh Copy behind an older poll.
+        self.requested = None;
+        true
     }
 
     fn accept(
@@ -241,7 +295,7 @@ impl State {
         self.incoming = Some(Incoming {
             text,
             sequence: expected,
-            deadline: now + RETRY_WINDOW,
+            deadline: self.deadline(kind, now + RETRY_WINDOW),
             kind,
             previous,
         });
@@ -249,7 +303,17 @@ impl State {
     }
 }
 
+// Plain RFB has a text-only path. Studio requests attach the original
+// exchange grant so a brief revocation cannot revive an in-flight copy.
+fn allowed(control: &SessionControl, grant: Option<&ExchangePermit>) -> bool {
+    grant.map_or_else(
+        || control.accepts_keyboard_input(),
+        |permit| permit.valid_for(control),
+    )
+}
+
 pub struct Clipboard {
+    grant: Option<ExchangePermit>,
     owner: Option<NonZeroIsize>,
     state: State,
     next_work: Instant,
@@ -258,6 +322,7 @@ pub struct Clipboard {
     paste_error: bool,
     to_mac: bool,
     to_windows: bool,
+    images: Option<ImageSync>,
 }
 
 impl Clipboard {
@@ -266,12 +331,73 @@ impl Clipboard {
         Self {
             owner: NonZeroIsize::new(hwnd),
             state: State::new(),
+            grant: None,
             next_work: now,
             next_remote: now,
             last_activity: now,
             paste_error: false,
             to_mac: true,
             to_windows: true,
+            images: None,
+        }
+    }
+
+    pub(crate) fn bind_images(&mut self, images: ImageSync) {
+        self.images = Some(images);
+    }
+
+    pub(crate) fn cancel_image_paste(&self) {
+        if let Some(images) = &self.images {
+            images.cancel_paste();
+        }
+    }
+
+    pub(crate) fn accepts_local_keys(&self, control: &SessionControl) -> bool {
+        self.state.active && allowed(control, self.grant.as_ref()) && foreground(self.owner)
+    }
+
+    pub(crate) fn image_grant(&self, control: &SessionControl) -> Option<ExchangePermit> {
+        self.grant
+            .as_ref()
+            .filter(|p| p.valid_for(control))
+            .cloned()
+    }
+
+    pub(crate) fn image_guard(&self, sequence: u32) -> Option<crate::studio::exchange::PasteGuard> {
+        self.images.as_ref().map(|images| images.guard(sequence))
+    }
+
+    pub(crate) fn image_authorized(&self, control: &SessionControl, sequence: u32) -> bool {
+        self.send_allowed(control) && raw::seq_num().map(NonZeroU32::get) == Some(sequence)
+    }
+
+    pub(crate) fn image_pending(&self, control: &SessionControl) -> Option<u32> {
+        let sequence = self.images.as_ref()?.pending_paste()?;
+        self.image_authorized(control, sequence).then_some(sequence)
+    }
+
+    pub(crate) fn image_paste_state(&self, control: &SessionControl, sequence: u32) -> PasteState {
+        let Some(images) = &self.images else {
+            return PasteState::Inactive;
+        };
+        if !self.send_allowed(control) {
+            return PasteState::Inactive;
+        }
+        if raw::seq_num().map(NonZeroU32::get) != Some(sequence) {
+            return PasteState::Failed;
+        }
+        if images.take_paste() == Some(sequence) {
+            PasteState::Ready
+        } else if images.pending_paste() == Some(sequence) {
+            PasteState::Waiting
+        } else {
+            PasteState::Failed
+        }
+    }
+
+    pub(crate) fn image_paste_timeout(&self) {
+        if let Some(images) = &self.images {
+            images.paste_timeout();
         }
     }
 
@@ -282,7 +408,27 @@ impl Clipboard {
     }
 
     pub fn update_focus(&mut self, ctx: &egui::Context, control: &SessionControl, enabled: bool) {
-        let enabled = enabled && (self.to_mac || self.to_windows);
+        let studio = self.images.is_some() && control.supports_clipboard_requests();
+        if self.grant.as_ref().is_some_and(|p| !p.valid_for(control)) {
+            self.grant = None;
+            // Reset pending requests even if control was restored between polls.
+            if self.state.update(false, false, None) {
+                let _ = control.set_clipboard_notifications(false);
+            }
+            if let Some(images) = &self.images {
+                // ImageSync keeps the stale wire slot for both text and
+                // images, so this old request needn't delay a fresh poll.
+                self.state.requested = None;
+                images.revoke();
+            }
+        }
+        if studio && enabled && self.grant.is_none() {
+            self.grant = control.exchange_permit();
+        }
+        let enabled = enabled
+            && (self.to_mac || self.to_windows)
+            && (!studio || self.grant.is_some())
+            && allowed(control, self.grant.as_ref());
         let focused = ctx.input(|input| input.focused);
         if self.state.enabled == enabled && self.state.active == (enabled && focused) {
             return;
@@ -292,11 +438,35 @@ impl Clipboard {
         } else {
             None
         };
+        if !enabled
+            && self.state.enabled
+            && let Some(images) = &self.images
+        {
+            // Turning sync off must also reset a blurred viewer.
+            self.state.requested = None;
+            images.revoke();
+        }
         if self.state.update(enabled, focused, sequence) {
+            if self.state.active
+                && let Some(images) = &self.images
+            {
+                images.start(sequence.map(NonZeroU32::get));
+            }
+            if enabled
+                && !self.state.active
+                && let Some(images) = &self.images
+            {
+                images.pause();
+            }
             let _ = control.set_clipboard_notifications(self.state.active && self.to_windows);
             self.next_work = Instant::now();
             self.next_remote = self.next_work;
             self.last_activity = self.next_work;
+            if self.state.active {
+                // A static desktop may not produce another frame if the
+                // OS foreground check lags the first focus event.
+                ctx.request_repaint_after(LOCAL_POLL);
+            }
         }
     }
 
@@ -318,6 +488,11 @@ impl Clipboard {
         control: &SessionControl,
         reply: ClipboardReply,
     ) -> Option<&'static str> {
+        let reply = if let Some(images) = &self.images {
+            images.text(reply)?
+        } else {
+            reply
+        };
         let sequence = if self.state.active || self.state.finishing_copy(Instant::now()) {
             raw::seq_num()
         } else {
@@ -372,15 +547,49 @@ impl Clipboard {
     }
 
     pub fn copied_on_mac(&mut self, ctx: &egui::Context, control: &SessionControl) {
-        if !self.to_windows || !self.state.active {
-            return;
+        if self.to_windows && self.accepts_local_keys(control) {
+            self.record_copy(ctx, control, raw::seq_num(), Instant::now());
         }
-        let delay = Duration::from_millis(160);
+    }
+
+    /// A Copy queued behind a Paste may be forwarded only into its original
+    /// session. Do not let a delayed reply claim a newer Windows copy.
+    pub(crate) fn copied_if_current(
+        &mut self,
+        ctx: &egui::Context,
+        control: &SessionControl,
+        sequence: u32,
+        started: Instant,
+    ) {
+        let expected = NonZeroU32::new(sequence);
+        if self.to_windows
+            && self.accepts_local_keys(control)
+            && expected.is_some()
+            && raw::seq_num() == expected
+        {
+            self.record_copy(ctx, control, expected, started);
+        }
+    }
+
+    fn record_copy(
+        &mut self,
+        ctx: &egui::Context,
+        control: &SessionControl,
+        sequence: Sequence,
+        started: Instant,
+    ) {
         let now = Instant::now();
+        if let Some(images) = &self.images {
+            if !self.state.studio_copy(sequence, started, now) {
+                return;
+            }
+            images.reserve_copy();
+        } else {
+            self.state.mac_copy(sequence, now + COPY_DELAY);
+        }
         self.note_activity(now);
-        self.state.mac_copy(raw::seq_num(), now + delay);
         if control.supports_clipboard_requests() {
-            ctx.request_repaint_after(delay);
+            ctx.request_repaint_after(COPY_DELAY);
         } else {
             self.state.deliberate = Some((RequestKind::Copy, now + RETRY_WINDOW));
         }
@@ -405,39 +614,130 @@ impl Clipboard {
         Ok(())
     }
 
+    fn send_allowed(&self, control: &SessionControl) -> bool {
+        self.to_mac
+            && self.state.active
+            && allowed(control, self.grant.as_ref())
+            && foreground(self.owner)
+    }
+
     pub fn paste(&mut self, control: &SessionControl) -> bool {
         if !self.to_mac {
-            return true;
-        } // Forward Command-V using the Mac pasteboard.
+            return true; // Forward Command-V using the Mac pasteboard.
+        }
+        if !self.send_allowed(control) {
+            return false;
+        }
         let sequence = raw::seq_num();
-        let ok = self.state.active
-            && sequence.is_some()
-            && (sequence == self.state.prefer_mac || self.send(control, false).is_ok());
-        self.paste_error = !ok;
-        ok
+        if self.state.prefer_mac == sequence && sequence.is_some() {
+            return true;
+        }
+        match self.send_text(control, false, false, sequence) {
+            Ok(ready) => {
+                self.paste_error = false;
+                ready
+            }
+            Err(_) => {
+                self.paste_error = true;
+                false
+            }
+        }
+    }
+
+    pub fn supply_previous(&mut self, control: &SessionControl) {
+        if !self.send_allowed(control) || self.images.as_ref().is_some_and(ImageSync::blocked) {
+            self.state.supply_until = None;
+            return;
+        }
+        let sequence = raw::seq_num();
+        let Some(sent) = self.state.claim_supply(sequence, Instant::now()) else {
+            return;
+        };
+        if let Ok(LocalText::Text(value)) = windows_text(sequence, || self.send_allowed(control))
+            && signature(&value) == sent
+            && same_copy(sequence, raw::seq_num(), self.send_allowed(control))
+        {
+            let _ = control.clipboard(&value);
+        }
     }
 
     pub fn send(&mut self, control: &SessionControl, explicit: bool) -> Result<(), String> {
-        self.send_text(control, explicit, false)
+        if !self.send_allowed(control) {
+            return Err("剪贴板发送已暂停。".into());
+        }
+        self.send_text(control, explicit, false, raw::seq_num())
+            .map(|_| ())
     }
 
+    /// A false success means an explicit image paste is queued. Text wins
+    /// when valid. As in Studio, an oversized text flavor does not hide a
+    /// valid image from the same Windows copy.
     fn send_text(
         &mut self,
         control: &SessionControl,
         explicit: bool,
         automatic: bool,
-    ) -> Result<(), String> {
-        if !self.to_mac || !self.state.active {
-            return Err("剪贴板发送已暂停。".into());
+        sequence: Sequence,
+    ) -> Result<bool, String> {
+        let text = windows_text(sequence, || self.send_allowed(control)).map_err(str::to_owned)?;
+        if let Some(images) = &self.images
+            && images.syncs_images()
+        {
+            if let Some(seq) = text.image(explicit, sequence, macdesk_studio::image_sequence) {
+                if !same_copy(sequence, raw::seq_num(), self.send_allowed(control)) {
+                    return Err(LOCAL_CHANGED.to_owned());
+                }
+                self.state.local_handled(sequence, None);
+                if automatic {
+                    images.local_image(seq.get());
+                    return Ok(true);
+                }
+                return Ok(images.paste(seq.get()));
+            }
+            if matches!(text, LocalText::Text(_)) {
+                images.new_text();
+            }
         }
-        let (sequence, text) = windows_text().map_err(str::to_owned)?;
-        self.send_observed(sequence, text, explicit, |text| {
+        let text = match text {
+            LocalText::Text(value) => Some(value),
+            // In the text-only viewer an image-only Windows clipboard
+            // still allows a deliberate paste of the Mac's own content.
+            LocalText::Missing
+                if !automatic
+                    && !explicit
+                    && self.images.as_ref().is_none_or(|i| !i.syncs_images()) =>
+            {
+                return Ok(true);
+            }
+            LocalText::Missing => None,
+            LocalText::TooLarge => {
+                self.state.local_handled(sequence, None);
+                return Err("剪贴板文本超过 1 MiB。".into());
+            }
+        };
+        let owner = self.owner;
+        let grant = self.grant.clone();
+        // A foreground paste must order text before Command-V even when
+        // an earlier automatic update was retracted on focus loss.
+        self.send_observed(sequence, text, !automatic, |text| {
+            // Hashing or delayed text rendering may have taken time.
+            if !same_copy(
+                sequence,
+                raw::seq_num(),
+                allowed(control, grant.as_ref()) && foreground(owner),
+            ) {
+                return Err(Error::Input(LOCAL_CHANGED));
+            }
             if automatic {
                 control.sync_clipboard_text(text)
             } else {
                 control.clipboard(text)
             }
-        })
+        })?;
+        if !same_copy(sequence, raw::seq_num(), self.send_allowed(control)) {
+            return Err(LOCAL_CHANGED.into());
+        }
+        Ok(true)
     }
 
     fn send_observed(
@@ -464,7 +764,11 @@ impl Clipboard {
         match send(&text) {
             Ok(()) => {
                 self.state.local_handled(sequence, Some(fingerprint));
-                self.note_activity(Instant::now());
+                let now = Instant::now();
+                self.note_activity(now);
+                // A refocus also schedules an immediate pull. Let the Mac
+                // apply the local publication before polling its old text.
+                self.next_remote = now + REMOTE_POLL;
                 Ok(())
             }
             Err(error) => {
@@ -478,13 +782,36 @@ impl Clipboard {
 
     pub fn poll(&mut self, ctx: &egui::Context, control: &SessionControl) -> Option<&'static str> {
         let now = Instant::now();
-        if !self.state.active && !self.state.finishing_copy(now) {
+        if !allowed(control, self.grant.as_ref())
+            || (!(self.state.active && foreground(self.owner)) && !self.state.finishing_copy(now))
+        {
             self.state.deliberate = None;
             self.state.invalidate_receive();
             return None;
         }
+        let mut image_notice = None;
+        if let Some(images) = &self.images {
+            if images.completed() {
+                self.state.requested = None;
+                self.state.seen_mac = Some(None);
+            }
+            if let Some(published) = images.published().and_then(NonZeroU32::new)
+                && raw::seq_num() == Some(published)
+            {
+                self.state.local_handled(Some(published), None);
+                self.state.prefer_mac = Some(published);
+            }
+            image_notice = images.notice();
+        }
         let mut notice = std::mem::take(&mut self.paste_error)
-            .then_some("未能同步本地文本，已取消粘贴。请重试或暂停同步后粘贴 Mac 内容。");
+            .then_some("未能同步本地文本，已取消粘贴。请重试或暂停同步后粘贴 Mac 内容。")
+            .or(image_notice);
+        let finishing = !self.state.active && self.state.finishing_copy(now);
+        if !finishing && self.images.as_ref().is_some_and(ImageSync::blocked) {
+            self.state.invalidate_receive();
+            self.next_work = now;
+            return notice;
+        }
         if now >= self.next_work {
             self.next_work = now + LOCAL_POLL;
             let sequence = raw::seq_num();
@@ -505,14 +832,14 @@ impl Clipboard {
                 }
                 self.state.invalidate_receive();
                 if self.to_mac {
-                    let _ = self.send_text(control, false, true);
+                    let _ = self.send_text(control, false, true, sequence);
                 } else {
                     self.state.local_handled(sequence, None);
                 }
             } else if self.state.seen_windows.is_none() {
                 self.state.seen_windows = sequence;
             }
-            notice = self.apply_incoming(now).or(notice);
+            notice = self.apply_incoming(now, control).or(notice);
         }
         if self
             .state
@@ -525,9 +852,24 @@ impl Clipboard {
                 notice = Some("Mac 未返回剪贴板文本。");
             }
         }
+        if matches!(self.state.deliberate, Some((RequestKind::Copy, _)))
+            && self
+                .state
+                .copy_started
+                .is_some_and(|start| now >= start + COPY_WINDOW)
+        {
+            self.state.deliberate = None;
+        }
         if self.to_windows
             && control.supports_clipboard_requests()
             && self.state.requested.is_none()
+            && self.images.as_ref().is_none_or(|images| {
+                if finishing {
+                    images.accepts_read()
+                } else {
+                    images.allows_automatic()
+                }
+            })
         {
             let kind = if let Some((kind, due)) = self.state.deliberate {
                 (now >= due).then_some(kind)
@@ -550,6 +892,22 @@ impl Clipboard {
                 };
                 if control.request_clipboard().is_ok() {
                     self.state.begin_request(kind, expected, now);
+                    if let Some(images) = &self.images {
+                        let request = match kind {
+                            RequestKind::Baseline => ImageRead::Baseline,
+                            RequestKind::Automatic | RequestKind::Notification => {
+                                ImageRead::Automatic
+                            }
+                            RequestKind::Copy => ImageRead::Copy,
+                            RequestKind::Manual => ImageRead::Text,
+                        };
+                        let started = if kind == RequestKind::Copy {
+                            self.state.copy_started.unwrap_or(now)
+                        } else {
+                            now
+                        };
+                        images.request(request, expected.map_or(0, NonZeroU32::get), started);
+                    }
                 }
             }
         } else if !control.supports_clipboard_requests()
@@ -563,7 +921,24 @@ impl Clipboard {
         let mut next = self.next_work;
         if let Some(request) = &self.state.requested {
             next = next.min(request.deadline);
-        } else if let Some((_, due)) = self.state.deliberate {
+            if let Some(images) = &self.images
+                && !request.stale
+                && self.to_windows
+                && let Some(delay) = images.retry_text(now, |kind, seq| {
+                    seq != 0
+                        && request.sequence == NonZeroU32::new(seq)
+                        && raw::seq_num() == request.sequence
+                        && (self.state.active && foreground(self.owner)
+                            || kind == ImageRead::Copy && self.state.finishing_copy(now))
+                        && allowed(control, self.grant.as_ref())
+                        && control.request_clipboard().is_ok()
+                })
+            {
+                next = next.min(now + delay);
+            }
+        } else if let Some((_, due)) = self.state.deliberate
+            && self.images.as_ref().is_none_or(ImageSync::allows_automatic)
+        {
             next = next.min(due);
         }
         ctx.request_repaint_after(next.saturating_duration_since(now));
@@ -583,10 +958,13 @@ impl Clipboard {
         }
     }
 
-    fn apply_incoming(&mut self, now: Instant) -> Option<&'static str> {
+    fn apply_incoming(&mut self, now: Instant, control: &SessionControl) -> Option<&'static str> {
         let owner = self.owner;
+        let grant = self.grant.clone();
         self.apply_candidate(now, raw::seq_num(), |candidate| {
-            write_windows(owner.ok_or(())?, candidate)
+            write_windows(owner.ok_or(())?, candidate, || {
+                allowed(control, grant.as_ref())
+            })
         })
     }
 
@@ -623,38 +1001,185 @@ impl Clipboard {
     }
 }
 
-fn windows_text() -> Result<(Sequence, Option<Zeroizing<String>>), &'static str> {
-    let _clipboard = WindowsClipboard::new().map_err(|_| "Windows 剪贴板暂不可用。")?;
-    let mut text = Zeroizing::new(String::new());
-    let contains_text = raw::is_format_avail((&Unicode).into());
-    if contains_text {
-        Unicode
-            .read_clipboard(&mut *text)
-            .map_err(|_| "无法读取 Windows 剪贴板文本。")?;
-    }
-    Ok((raw::seq_num(), contains_text.then_some(text)))
+const LOCAL_CHANGED: &str = "Windows 剪贴板已更新，保留了新内容。";
+
+fn foreground(owner: Option<NonZeroIsize>) -> bool {
+    owner.is_some_and(|hwnd| {
+        // SAFETY: read the current foreground identity only. Never focus a window.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize
+                == hwnd.get()
+        }
+    })
 }
 
-fn write_windows(owner: NonZeroIsize, candidate: &Incoming) -> Result<Option<Sequence>, ()> {
-    // EmptyClipboard makes this window the owner before SetClipboardData.
+enum LocalText {
+    Missing,
+    TooLarge,
+    Text(Zeroizing<String>),
+}
+
+impl LocalText {
+    fn image(
+        &self,
+        explicit_text: bool,
+        sequence: Sequence,
+        available: impl FnOnce() -> Option<u32>,
+    ) -> Sequence {
+        if explicit_text || matches!(self, Self::Text(_)) {
+            return None;
+        }
+        sequence.filter(|seq| available() == Some(seq.get()))
+    }
+}
+
+fn decode_local_text(raw: &[u8]) -> LocalText {
+    let units = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .take_while(|&unit| unit != 0);
+    let mut value = Zeroizing::new(String::with_capacity((raw.len() / 2).min(MAX_TEXT_BYTES)));
+    for ch in char::decode_utf16(units) {
+        let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if value.len() + ch.len_utf8() > MAX_TEXT_BYTES {
+            return LocalText::TooLarge;
+        }
+        value.push(ch);
+    }
+    LocalText::Text(value)
+}
+
+/// Must be called with the clipboard open. Even an allocation with a vast
+/// unused tail cannot require more than MAX_TEXT_BYTES UTF-16 units plus
+/// one terminator for a valid local text payload.
+fn read_locked() -> Result<LocalText, &'static str> {
+    let format = (&Unicode).into();
+    if !raw::is_format_avail(format) {
+        return Ok(LocalText::Missing);
+    }
+    let err = "无法读取 Windows 剪贴板文本。";
+    let size = raw::size(format).ok_or(err)?.get();
+    let mut bytes = Zeroizing::new(vec![0; size.min(2 * (MAX_TEXT_BYTES + 1))]);
+    let copied = raw::get(format, &mut bytes).map_err(|_| err)?;
+    if copied < 2 || copied != bytes.len() {
+        return Err(err);
+    }
+    Ok(decode_local_text(&bytes))
+}
+
+fn same_copy(expected: Sequence, current: Sequence, allowed: bool) -> bool {
+    allowed && expected.is_some() && current == expected
+}
+
+fn windows_text(expected: Sequence, allowed: impl Fn() -> bool) -> Result<LocalText, &'static str> {
+    if !allowed() {
+        return Err("请先激活查看窗口。");
+    }
+    let _clipboard = WindowsClipboard::new().map_err(|_| "Windows 剪贴板暂不可用。")?;
+    let live = || same_copy(expected, raw::seq_num(), allowed());
+    if !live() {
+        return Err(LOCAL_CHANGED);
+    }
+    let text = read_locked()?;
+    if !live() {
+        return Err(LOCAL_CHANGED);
+    }
+    Ok(text)
+}
+
+fn may_apply(
+    candidate: &Incoming,
+    current: Sequence,
+    active: bool,
+    writable: bool,
+    now: Instant,
+) -> bool {
+    same_copy(candidate.sequence, current, writable)
+        && now < candidate.deadline
+        && (active || candidate.kind == RequestKind::Copy)
+}
+
+fn write_windows(
+    owner: NonZeroIsize,
+    candidate: &Incoming,
+    writable: impl Fn() -> bool,
+) -> Result<Option<Sequence>, ()> {
+    // Delayed rendering may block while this lock is held. Revalidate the
+    // session, foreground and copy sequence again immediately before replacing.
     let _clipboard = WindowsClipboard::new_for(owner.get() as _).map_err(|_| ())?;
-    if raw::seq_num() != candidate.sequence {
+    let live = || {
+        may_apply(
+            candidate,
+            raw::seq_num(),
+            foreground(Some(owner)),
+            writable(),
+            Instant::now(),
+        )
+    };
+    if !live() {
         return Ok(None);
     }
-    let mut current = Zeroizing::new(String::new());
-    let equal = if raw::is_format_avail((&Unicode).into()) {
-        Unicode.read_clipboard(&mut *current).map_err(|_| ())?;
-        signature(&current) == signature(&candidate.text)
-    } else {
-        false
-    };
-    if raw::seq_num() != candidate.sequence {
+    let equal = matches!(read_locked().map_err(|_| ())?, LocalText::Text(current)
+        if signature(&current) == signature(&candidate.text));
+    if !live() {
         return Ok(None);
     }
     if !equal {
         raw::set_string(&candidate.text).map_err(|_| ())?;
     }
     Ok(Some(raw::seq_num()))
+}
+
+pub(crate) fn read_selected_text(
+    hwnd: isize,
+    permit: Option<&ExchangePermit>,
+) -> Result<Zeroizing<String>, &'static str> {
+    let active = || foreground(NonZeroIsize::new(hwnd)) && permit.is_some_and(|p| p.valid());
+    if !active() {
+        return Err("请先激活查看窗口。");
+    }
+    let expected = raw::seq_num();
+    let value = windows_text(expected, active)?;
+    if !same_copy(expected, raw::seq_num(), active()) {
+        return Err(LOCAL_CHANGED);
+    }
+    match value {
+        LocalText::Text(text) => Ok(text),
+        LocalText::TooLarge => Err("剪贴板文本超过 1 MiB。"),
+        LocalText::Missing => Err("Windows 剪贴板暂无可发送的文本。"),
+    }
+}
+
+/// A manual read may only replace the foreground viewer's pinned copy.
+pub(crate) fn write_received_text(
+    hwnd: isize,
+    permit: Option<&ExchangePermit>,
+    expected: u32,
+    text: &str,
+) -> Result<Option<u32>, ()> {
+    let owner = NonZeroIsize::new(hwnd).ok_or(())?;
+    let permit = permit.ok_or(())?;
+    if !foreground(Some(owner))
+        || !permit.valid()
+        || expected == 0
+        || text.len() > MAX_TEXT_BYTES
+        || text.contains('\0')
+    {
+        return Err(());
+    }
+    let candidate = Incoming {
+        text: Zeroizing::new(text.to_owned()),
+        sequence: NonZeroU32::new(expected),
+        deadline: Instant::now() + RETRY_WINDOW,
+        kind: RequestKind::Manual,
+        previous: None,
+    };
+    Ok(write_windows(owner, &candidate, || permit.valid())?
+        .flatten()
+        .map(NonZeroU32::get))
 }
 
 fn signature(text: &str) -> u64 {
@@ -674,6 +1199,98 @@ mod tests {
 
     fn text(value: &str) -> ClipboardReply {
         ClipboardReply::from_text(value.to_owned())
+    }
+
+    #[test]
+    fn delayed_rendering_must_not_override_a_new_copy_focus_or_permission() {
+        let now = Instant::now();
+        let seq = NonZeroU32::new(331);
+        for kind in [
+            RequestKind::Automatic,
+            RequestKind::Manual,
+            RequestKind::Notification,
+            RequestKind::Copy,
+        ] {
+            let candidate = Incoming {
+                text: Zeroizing::new("fixture".into()),
+                sequence: seq,
+                deadline: now + Duration::from_secs(2),
+                kind,
+                previous: None,
+            };
+            assert!(may_apply(&candidate, seq, true, true, now));
+            assert!(!may_apply(
+                &candidate,
+                NonZeroU32::new(332),
+                true,
+                true,
+                now
+            ));
+            assert!(!may_apply(&candidate, None, true, true, now));
+            assert!(!may_apply(&candidate, seq, true, false, now));
+            assert!(!may_apply(&candidate, seq, false, false, now));
+            assert_eq!(
+                may_apply(&candidate, seq, false, true, now),
+                kind == RequestKind::Copy
+            );
+            assert!(!may_apply(&candidate, seq, true, true, candidate.deadline));
+        }
+        assert!(!same_copy(None, None, true));
+    }
+
+    #[test]
+    fn mixed_format_copy_prioritizes_valid_text_and_never_follows_an_image_change() {
+        let seq = NonZeroU32::new(44);
+        for value in ["", "text and image", "123\r\n"] {
+            let text = LocalText::Text(Zeroizing::new(value.into()));
+            assert!(
+                text.image(false, seq, || panic!("unneeded image read"))
+                    .is_none()
+            );
+        }
+        for other in [LocalText::Missing, LocalText::TooLarge] {
+            assert_eq!(other.image(false, seq, || Some(44)), seq);
+            assert!(other.image(false, seq, || Some(45)).is_none());
+            assert!(
+                other
+                    .image(true, seq, || panic!("manual text only"))
+                    .is_none()
+            );
+            assert!(
+                other
+                    .image(false, None, || panic!("missing generation"))
+                    .is_none()
+            );
+        }
+        assert!(matches!(decode_local_text(&[b'x', 0, 3]), LocalText::Text(t) if *t == "x"));
+    }
+
+    #[test]
+    fn local_utf16_is_bounded_by_utf8_bytes_and_ignores_the_allocation_tail() {
+        let wide = |text: &str| {
+            text.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        for sample in ["", "Hello\r\n", "互 🧪", "e\u{301}"] {
+            let bytes = wide(&format!("{sample}\0unrelated allocation padding"));
+            assert!(
+                matches!(decode_local_text(&bytes), LocalText::Text(value) if *value == sample)
+            );
+        }
+        let full = "🧪".repeat(MAX_TEXT_BYTES / 4);
+        assert!(
+            matches!(decode_local_text(&wide(&full)), LocalText::Text(value) if value.len()==MAX_TEXT_BYTES)
+        );
+        assert!(matches!(
+            decode_local_text(&wide(&(full + "!"))),
+            LocalText::TooLarge
+        ));
+        let mut one_extra = vec![0; (MAX_TEXT_BYTES + 1) * 2];
+        one_extra.iter_mut().step_by(2).for_each(|b| *b = b'x');
+        assert!(matches!(decode_local_text(&one_extra), LocalText::TooLarge));
+        one_extra[2] = 0;
+        assert!(matches!(decode_local_text(&one_extra), LocalText::Text(value) if *value == "x"));
     }
 
     #[test]
@@ -856,6 +1473,38 @@ mod tests {
     }
 
     #[test]
+    fn mac_can_request_only_the_last_active_windows_publication_once() {
+        let mut s = State::new();
+        let old = NonZeroU32::new(4);
+        let seq = NonZeroU32::new(5);
+        let hash = signature("Windows → 原屏 🦀");
+        s.update(true, true, old);
+        assert!(s.claim_supply(old, Instant::now()).is_none());
+        for case in 0..7 {
+            s.local_handled(seq, Some(hash));
+            let mut now = Instant::now();
+            let mut current = seq;
+            match case {
+                0 => now += RETRY_WINDOW,
+                1 => current = NonZeroU32::new(6),
+                2 => {
+                    s.update(true, false, None);
+                    s.update(true, true, seq);
+                }
+                3 => {
+                    s.update(false, true, seq);
+                    s.update(true, true, seq);
+                }
+                4 => s.mac_copy(seq, now),
+                5 => s.local_handled(seq, None),
+                _ => {}
+            }
+            assert_eq!(s.claim_supply(current, now), (case == 6).then_some(hash));
+            assert!(s.claim_supply(seq, now).is_none());
+        }
+    }
+
+    #[test]
     fn startup_and_focus_loss_leave_both_existing_clipboards_alone() {
         let mut state = State::new();
         let now = Instant::now();
@@ -895,6 +1544,49 @@ mod tests {
         state.begin_request(RequestKind::Copy, clipboard, now);
         state.accept(text("new Mac copy"), true, clipboard, now);
         assert_eq!(&**state.incoming.unwrap().text, "new Mac copy");
+    }
+
+    #[test]
+    fn studio_copy_keeps_the_original_deadline_across_delayed_paste_and_blur() {
+        let start = Instant::now();
+        let seq = NonZeroU32::new(41);
+        let until = start + COPY_WINDOW;
+        let one = Duration::from_millis(1);
+        for delay in [Duration::ZERO, Duration::from_millis(1100)] {
+            let mut state = State::new();
+            state.update(true, true, seq);
+            state.begin_request(RequestKind::Automatic, seq, start);
+            assert!(state.studio_copy(seq, start, start + delay));
+            assert!(state.requested.is_none());
+            state.update(true, false, None);
+            assert!(state.finishing_copy(until - one));
+            assert!(!state.finishing_copy(until));
+            state.deliberate = None;
+            state.begin_request(RequestKind::Copy, seq, start + delay + COPY_DELAY);
+            assert_eq!(state.requested.as_ref().unwrap().deadline, until);
+            state.accept(text("current"), true, seq, until - one);
+            let candidate = state.incoming.as_ref().unwrap();
+            assert_eq!(candidate.deadline, until);
+            assert!(may_apply(candidate, seq, false, true, until - one));
+            assert!(!may_apply(candidate, seq, false, true, until));
+            assert!(!may_apply(candidate, seq, false, false, until - one));
+            assert!(!may_apply(
+                candidate,
+                NonZeroU32::new(42),
+                false,
+                true,
+                until - one
+            ));
+        }
+        let mut state = State::new();
+        state.update(true, true, seq);
+        assert!(!state.studio_copy(seq, start, until));
+        assert!(state.deliberate.is_none());
+        assert!(state.studio_copy(seq, start, start));
+        state.deliberate = None;
+        state.begin_request(RequestKind::Copy, seq, start + COPY_DELAY);
+        state.accept(text("late"), true, seq, until);
+        assert!(state.incoming.is_none());
     }
 
     #[test]

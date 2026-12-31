@@ -1,10 +1,25 @@
 use eframe::egui::{self, Align, Layout, Sense, Stroke, Ui, Vec2, vec2};
-use zeroize::Zeroize;
 
 use crate::i18n::{self, Language, t, tf};
 use crate::profiles::{Auth, ModifierLayout, Profile, ScreenMode, VideoCodec, VirtualResolution};
 use crate::theme::{self, Glyph, palette};
 use crate::{App, Notice, Verification};
+
+mod discovery;
+mod guide;
+pub(crate) use discovery::DiscoveryScan;
+
+pub(super) fn password_id() -> egui::Id {
+    egui::Id::new("launcher-password")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoginField {
+    Address,
+    Port,
+    Account,
+    Password,
+}
 
 #[derive(Default)]
 enum FormAction {
@@ -17,7 +32,7 @@ enum FormAction {
     Studio,
 }
 
-const VIRTUAL_DISPLAY_OPTIONS: [(VirtualResolution, &str, &str); 6] = [
+pub(crate) const VIRTUAL_DISPLAY_OPTIONS: [(VirtualResolution, &str, &str); 6] = [
     (
         VirtualResolution::Auto,
         "清晰优先（自动）",
@@ -155,9 +170,79 @@ fn display_mode_heading(ui: &mut Ui, screen: ScreenMode, selected: &mut VirtualR
 }
 
 impl App {
+    /// Only an explicit selection should move the caret. Background saves
+    /// and the automatic selection of a single saved Mac use select_profile.
+    pub(super) fn choose_profile(&mut self, profile: Profile) {
+        self.select_profile(profile);
+        self.form_focus = if self.status.is_some() || self.preference_error.is_some() {
+            None
+        } else {
+            self.next_login_field()
+        };
+    }
+
+    // Clicking the already selected draft is not a request to start over.
+    // Keep its endpoint and login together. New Connection still resets both.
+    fn resume_draft(&mut self) {
+        self.password_visible = false;
+        self.form_focus = self.next_login_field();
+    }
+
+    fn next_login_field(&self) -> Option<LoginField> {
+        if crate::connection::host(&self.profile.host).is_err() {
+            Some(LoginField::Address)
+        } else if crate::connection::port(&self.profile.port).is_err() {
+            Some(LoginField::Port)
+        } else if self.profile.auth == Auth::Mac && self.profile.username.trim().is_empty() {
+            Some(LoginField::Account)
+        } else {
+            self.password.is_empty().then_some(LoginField::Password)
+        }
+    }
+
+    fn required_login_field(&self, action: &FormAction) -> Option<LoginField> {
+        let original = match action {
+            FormAction::Compatibility => true,
+            FormAction::Connect => self.profile.screen == ScreenMode::Original,
+            FormAction::Studio => false,
+            _ => return None,
+        };
+        let field = self.next_login_field()?;
+        if matches!(field, LoginField::Address | LoginField::Port) {
+            return Some(field);
+        }
+        // Studio can ask for credentials later. Keeping a direct session
+        // awake does need the Mac account before Studio starts.
+        let awake = matches!(action, FormAction::Connect)
+            && self.profile.keep_awake
+            && !self.profile.ssh
+            && field == LoginField::Account;
+        (original || awake).then_some(field)
+    }
+
+    fn manual_entry_label(&self) -> &'static str {
+        t(if self.profile.id.is_empty() {
+            "手动输入"
+        } else {
+            "手动添加"
+        })
+    }
+
+    fn manual_entry(&mut self) {
+        if self.profile.id.is_empty() {
+            // Resume a draft without losing its port, login or display settings.
+            self.form_focus = Some(LoginField::Address);
+        } else {
+            // A single saved Mac may have been selected automatically on startup.
+            self.choose_profile(Profile::default());
+        }
+    }
+
     pub fn home(&mut self, ctx: &egui::Context) {
         let connecting = self.task.is_some() || self.retry_at.is_some();
-        let busy = self.delete_confirmation
+        let busy = self.discovery_choice.is_some()
+            || self.connection_guide
+            || self.delete_confirmation
             || self.confirm_rebind
             || connecting
             || self.verify.is_some()
@@ -165,6 +250,11 @@ impl App {
             || !self.settings.can_leave();
         self.home_commands(ctx, busy);
         self.sidebar(ctx, busy);
+        // A profile change can happen before the next event reaches the editor.
+        if std::mem::take(&mut self.reset_password_editor) || busy || !ctx.input(|i| i.focused) {
+            self.password_visible = false;
+            theme::forget_password_edit(ctx, password_id());
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -172,6 +262,11 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(23, 10)),
             )
             .show(ctx, |ui| self.connection_form(ui, ctx, busy, connecting));
+        self.settings.confirm_update(ctx);
+        self.show_discovery_choice(ctx);
+        if self.connection_guide {
+            self.show_connection_guide(ctx);
+        }
         if self.confirm_rebind {
             let result = egui::Modal::new(egui::Id::new("confirm-rebind")).show(ctx, |ui| {
                 ui.set_width(360.);
@@ -285,7 +380,7 @@ impl App {
                                 if theme::command(ui, Glyph::Add, t(if compact { "新建" } else { "新建连接" }))
                                     .on_hover_text(t("新建连接"))
                                     .clicked() {
-                                    self.select_profile(Profile::default());
+                                    self.choose_profile(Profile::default());
                                 }
                                 if ui
                                     .add_enabled_ui(self.scanning.is_none(), |ui| {
@@ -294,7 +389,6 @@ impl App {
                                     .inner
                                     .clicked()
                                 {
-                                    self.filter.clear();
                                     self.scan(ctx);
                                 }
                                 if ui.add_enabled_ui(self.profile_save.is_none(), |ui| {
@@ -398,23 +492,19 @@ impl App {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let known_device = self.discovered.iter().any(|device| {
-                            self.profile.host.eq_ignore_ascii_case(&device.host)
-                                || self
-                                    .profile
-                                    .host
-                                    .eq_ignore_ascii_case(device.hostname.trim_end_matches('.'))
-                        });
-                        if device_row(
-                            ui,
-                            t("手动连接"),
-                            "",
-                            self.profile.id.is_empty() && !known_device,
-                            !busy,
-                        )
-                        .clicked()
+                        let known_device = self
+                            .discovered
+                            .iter()
+                            .any(|device| device.matches(&self.profile.host, &self.profile.port));
+                        let manual_selected = self.profile.id.is_empty() && !known_device;
+                        if device_row(ui, "manual", t("手动连接"), "", manual_selected, !busy)
+                            .clicked()
                         {
-                            self.select_profile(Profile::default());
+                            if manual_selected {
+                                self.resume_draft();
+                            } else {
+                                self.choose_profile(Profile::default());
+                            }
                         }
                         ui.add_space(17.0);
                         if self.discovery_started || !self.discovered.is_empty() {
@@ -427,26 +517,42 @@ impl App {
                             } else if !self.discovery_message.is_empty() {
                                 theme::hint(ui, &self.discovery_message);
                             } else if self.discovered.is_empty() {
+                                theme::hint(ui, t("未发现设备"));
+                            }
+                            if self.scanning.is_none() && self.discovered.is_empty() {
                                 theme::hint(
                                     ui,
-                                    if self.discovery_started {
-                                        t("未发现设备")
-                                    } else {
-                                        t("选择「查找设备」开始")
-                                    },
+                                    t("请确认两台设备在同一网络，且 Mac 已开启屏幕共享。"),
                                 );
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if theme::button(ui, t("重试"), false).clicked() {
+                                            self.scan(ctx);
+                                        }
+                                        if theme::button(ui, self.manual_entry_label(), false)
+                                            .clicked()
+                                        {
+                                            self.manual_entry();
+                                        }
+                                    });
+                                });
                             }
                             let mut discovered_selected = None;
                             for (index, device) in self.discovered.iter().enumerate() {
-                                if !matches(&device.name, &device.host) {
+                                if !matches(&device.name, &device.host)
+                                    && !device.hostname.to_lowercase().contains(&query)
+                                {
                                     continue;
                                 }
                                 let selected = self.profile.id.is_empty()
-                                    && (self.profile.host.eq_ignore_ascii_case(&device.host)
-                                        || self.profile.host.eq_ignore_ascii_case(
-                                            device.hostname.trim_end_matches('.'),
-                                        ));
-                                if device_row(ui, &device.name, &device.host, selected, !busy)
+                                    && device.matches(&self.profile.host, &self.profile.port);
+                                let id = ("lan", &device.name, &device.hostname, device.port);
+                                let host = if device.port == 5900 {
+                                    device.host.clone()
+                                } else {
+                                    format!("{} · {}", device.host, device.port)
+                                };
+                                if device_row(ui, id, &device.name, &host, selected, !busy)
                                     .clicked()
                                 {
                                     discovered_selected = Some(index);
@@ -474,6 +580,7 @@ impl App {
                         for profile in rows {
                             let response = device_row(
                                 ui,
+                                ("saved", &profile.id),
                                 profile.title(),
                                 &if profile.port == "5900" {
                                     profile.host.clone()
@@ -490,7 +597,7 @@ impl App {
                         }
                         if let Some((profile, double)) = profile_selected {
                             let selected = profile.id.clone();
-                            self.select_profile(profile);
+                            self.choose_profile(profile);
                             if double
                                 && self.profile.id == selected
                                 && self.preference_error.is_none()
@@ -502,7 +609,12 @@ impl App {
                         ui.add_space(17.0);
                         if !self.discovery_started && self.discovered.is_empty() {
                             section(ui, t("局域网"));
-                            theme::hint(ui, t("选择「查找设备」开始"));
+                            ui.add_enabled_ui(!busy, |ui| {
+                                if theme::button(ui, t("查找局域网中的 Mac"), false).clicked()
+                                {
+                                    self.scan(ctx);
+                                }
+                            });
                         }
                     });
             });
@@ -541,33 +653,49 @@ impl App {
             self.profile.title()
         };
         ui.horizontal(|ui| {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(heading)
-                        .size(25.)
-                        .strong()
-                        .color(palette(ui).text),
-                )
-                .truncate(),
-            )
-            .on_hover_text(heading);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled_ui(!busy, |ui| theme::command(ui, Glyph::Info, t("连接指南")))
+                    .inner
+                    .clicked()
+                {
+                    self.connection_guide = true;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(heading)
+                                .size(25.)
+                                .strong()
+                                .color(palette(ui).text),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(heading);
+                });
+            });
         });
         ui.add_space(3.);
         let mut action = FormAction::None;
-        let mut enter_login = false;
-        let mut address_focus = false;
-        let footer_space = if self.preference_error.is_some() || self.status.is_some() {
-            115.
-        } else {
-            62.
-        };
+        let mut password_enter = false;
+        let mut account_enter = false;
+        let mut address_enter = false;
+        // Leave room for the primary and fallback failures without moving
+        // Connect or Cancel below the window at the minimum launcher size.
+        const MESSAGE_HEIGHT: f32 = 72.;
+        let has_notice = self.preference_error.is_some() || self.status.is_some();
+        let footer_space = 62. + if has_notice { MESSAGE_HEIGHT + 5. } else { 0. };
         let max_height = (ui.available_height() - footer_space).max(100.);
         let scroll_id = egui::Id::new(("fields", &self.profile.id));
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(scroll_id)
             .max_height(max_height)
             .auto_shrink([false, true]);
-        if self.focus_address {
+        let focus = self
+            .form_focus
+            .take()
+            .filter(|_| !busy && ctx.input(|i| i.focused));
+        if focus.is_some() {
             scroll = scroll.vertical_scroll_offset(0.);
         }
         scroll.show(ui, |ui| {
@@ -581,26 +709,7 @@ impl App {
                 ui.add_enabled_ui(!busy, |ui| {
                     self.mode_picker(ui);
                     ui.add_space(8.0);
-                    let label = ui.label(egui::RichText::new(t("Mac 地址")).size(13.).strong());
-                    let host = ui
-                        .add_sized(
-                            [ui.available_width(), 34.],
-                            egui::TextEdit::singleline(&mut self.profile.host)
-                                .id_salt("host")
-                                .char_limit(255)
-                                .hint_text(t("IP 地址或主机名"))
-                                .margin(egui::Margin::symmetric(10, 6)),
-                        )
-                        .labelled_by(label.id);
-                    underline(ui, &host);
-                    if std::mem::take(&mut self.focus_address) {
-                        host.request_focus();
-                        host.scroll_to_me(Some(Align::Center));
-                    }
-                    address_focus = host.has_focus() || host.lost_focus();
-                    if self.profile.host.trim().is_empty() && host.has_focus() {
-                        theme::hint(ui, t("可在左上角查找设备，或输入 Mac 的地址。"));
-                    }
+                    address_enter = guide::address(ui, &mut self.profile, focus);
                     ui.add_space(5.0);
                     if self.profile.screen == ScreenMode::Original {
                         ui.horizontal(|ui| {
@@ -610,6 +719,22 @@ impl App {
                         });
                         ui.add_space(5.0);
                     }
+                    let mut password = |ui: &mut Ui, label| {
+                        let response = password_field(
+                            ui,
+                            label,
+                            &mut self.password,
+                            &mut self.password_visible,
+                        );
+                        if focus == Some(LoginField::Password) {
+                            response.request_focus();
+                            response.scroll_to_me(None);
+                        }
+                        if response.changed() {
+                            self.credential_source = None;
+                        }
+                        password_enter = theme::login_enter(ui, &response);
+                    };
                     if self.profile.auth == Auth::Mac {
                         let available = ui.available_width();
                         row(
@@ -618,35 +743,25 @@ impl App {
                             t("密码"),
                             ((available - 12.0) * 0.51).max(154.0),
                             |ui, label| {
-                                field(
+                                let account = field(
                                     ui,
                                     label,
                                     &mut self.profile.username,
                                     t("Mac 账户名称"),
                                     256,
                                 );
-                            },
-                            |ui, label| {
-                                if password_field(
-                                    ui,
-                                    label,
-                                    &mut self.password,
-                                    &mut self.password_visible,
-                                ) {
-                                    self.credential_source = None;
+                                account_enter = theme::login_enter(ui, &account);
+                                if focus == Some(LoginField::Account) {
+                                    account.request_focus();
+                                    account.scroll_to_me(None);
                                 }
                             },
+                            password,
                         );
-                    } else if password_field_labeled(
-                        ui,
-                        &mut self.password,
-                        &mut self.password_visible,
-                    ) {
-                        self.credential_source = None;
+                    } else {
+                        let label = field_label(ui, t("VNC 密码"));
+                        password(ui, label);
                     }
-                    enter_login = ctx
-                        .data_mut(|m| m.remove_temp::<bool>(egui::Id::new("login-enter")))
-                        .unwrap_or_default();
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut self.profile.remember, t("记住密码"))
                             .on_hover_text(t("自动记密需登录成功。手动保存配置会立即更新。"));
@@ -690,8 +805,8 @@ impl App {
         });
         let mut discarded = false;
         ui.add_space(3.);
-        if self.preference_error.is_some() || self.status.is_some() {
-            ui.horizontal(|ui| {
+        if has_notice {
+            ui.horizontal_top(|ui| {
                 if self.preference_error.is_some() {
                     if ui.button(t("放弃更改")).clicked() {
                         self.discard_preferences();
@@ -705,15 +820,21 @@ impl App {
                     }
                 }
                 if let Some(status) = &self.status {
-                    let text = egui::RichText::new(&status.text)
-                        .color(if status.error {
-                            palette(ui).danger
-                        } else {
-                            palette(ui).good
-                        })
-                        .size(13.);
-                    ui.add(egui::Label::new(text).truncate())
-                        .on_hover_text(&status.text);
+                    let color = if status.error {
+                        palette(ui).danger
+                    } else if self.retry_at.is_some() {
+                        palette(ui).muted
+                    } else {
+                        palette(ui).good
+                    };
+                    egui::ScrollArea::vertical()
+                        .id_salt(("connection-notice", &status.text))
+                        .max_height(MESSAGE_HEIGHT)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let text = egui::RichText::new(&status.text).size(13.).color(color);
+                            ui.add(egui::Label::new(text).wrap().selectable(true));
+                        });
                 }
             });
         }
@@ -725,7 +846,6 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     if connecting {
-                        ui.spinner();
                         let text = if let Some(when) = self.retry_at {
                             ctx.request_repaint_after(std::time::Duration::from_millis(250));
                             let seconds = when
@@ -739,20 +859,15 @@ impl App {
                         } else {
                             tf("正在连接 {}", &[&self.label])
                         };
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(text).color(palette(ui).muted))
-                                .truncate(),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::button(ui, t("取消"), false).clicked() {
-                                action = FormAction::Cancel;
-                            }
-                        });
+                        if connection_progress(ui, &text, true) {
+                            action = FormAction::Cancel;
+                        }
                     } else if self.studio.is_some() {
-                        ui.spinner();
-                        theme::hint(ui, &self.studio_progress);
-                        if let Some(cancel) = &self.studio_cancel
-                            && theme::button(ui, t("取消"), false).clicked()
+                        if connection_progress(
+                            ui,
+                            &self.studio_progress,
+                            self.studio_cancel.is_some(),
+                        ) && let Some(cancel) = &self.studio_cancel
                         {
                             cancel.store(true, std::sync::atomic::Ordering::Release);
                             self.remember_after_login = false;
@@ -809,9 +924,8 @@ impl App {
                 .as_ref()
                 .is_some_and(|source| !self.profile.matches_credential(source))
         {
-            self.password.zeroize();
-            self.password_visible = false;
-            self.credential_source = None;
+            self.clear_login_password();
+            theme::forget_password_edit(ctx, password_id());
             self.inform(t("连接地址或验证方式已更改，请重新输入密码。"));
         }
         if self.profile.virtual_resolution == VirtualResolution::FixedWindow
@@ -824,6 +938,11 @@ impl App {
         {
             self.status = None;
         }
+        if let Some(field) = self.status.as_ref().and_then(|notice| notice.invalid_field)
+            && self.next_login_field() != Some(field)
+        {
+            self.status = None;
+        }
         self.record_preferences(before);
         if matches!(action, FormAction::None)
             && !busy
@@ -831,19 +950,26 @@ impl App {
             && self.can_connect()
             && !self.delete_confirmation
             && !self.confirm_rebind
-            && (enter_login || address_focus)
-            && ctx.input(|input| {
-                input.key_pressed(egui::Key::Enter)
-                    && !input
-                        .events
-                        .iter()
-                        .any(|ev| matches!(ev, egui::Event::Ime(_)))
-            })
+            && (password_enter || address_enter || account_enter)
             && !egui::Popup::is_any_open(ctx)
-            && !self.password.is_empty()
         {
-            action = FormAction::Connect;
+            // Enter on the account edits the password, even if one is saved.
+            // The Connect button still allows a separate Studio login.
+            match self.next_login_field() {
+                Some(field @ (LoginField::Account | LoginField::Password))
+                    if !password_enter || self.profile.screen == ScreenMode::Dynamic =>
+                {
+                    self.form_focus = Some(field);
+                    ctx.request_repaint();
+                }
+                None if account_enter => {
+                    self.form_focus = Some(LoginField::Password);
+                    ctx.request_repaint();
+                }
+                _ => action = FormAction::Connect,
+            }
         }
+        let required = self.required_login_field(&action);
         if (!matches!(action, FormAction::None | FormAction::Cancel)
             || (self.preference_error.is_none()
                 && self.preferences_have_saved_host()
@@ -859,9 +985,7 @@ impl App {
         match action {
             FormAction::None => {}
             FormAction::Connect if self.profile.host.trim().is_empty() => {
-                self.focus_address = true;
                 self.fail(t("请输入 Mac 地址或查找设备。"));
-                ctx.request_repaint();
             }
             FormAction::Connect => self.connect(ctx),
             FormAction::Compatibility => self.connect_native(ctx, true),
@@ -871,6 +995,18 @@ impl App {
             }
             FormAction::Wake => self.wake_mac(ctx),
             FormAction::Studio => self.launch_studio(ctx, false),
+        }
+        // A save can reject the endpoint before a connection is attempted.
+        // Keep unrelated configuration or network errors until resolved.
+        if let Some(field) = required
+            && let Some(notice) = self.status.as_mut().filter(|n| n.error)
+            && (matches!(field, LoginField::Address | LoginField::Port)
+                || self.preference_error.is_none()
+                    && crate::connection::validate(&self.profile).is_ok())
+        {
+            notice.invalid_field = Some(field);
+            self.form_focus = Some(field);
+            ctx.request_repaint();
         }
     }
 
@@ -965,18 +1101,8 @@ impl App {
 
     fn advanced_fields(&mut self, ui: &mut Ui, action: &mut FormAction) {
         ui.add_space(5.0);
-        row(
-            ui,
-            t("连接名称"),
-            t("端口"),
-            100.0,
-            |ui, label| {
-                field(ui, label, &mut self.profile.name, t("可选"), 80);
-            },
-            |ui, label| {
-                field(ui, label, &mut self.profile.port, "5900", 5);
-            },
-        );
+        let name = field_label(ui, t("连接名称"));
+        field(ui, name, &mut self.profile.name, t("可选"), 80);
         theme::hint(ui, t("高级选项自动保存。更改已记密设备的连接路径需确认。"));
         egui::CollapsingHeader::new(t("显示与性能")).default_open(true).show(ui,|ui|{
         if self.profile.screen == ScreenMode::Dynamic && !self.profile.ssh {
@@ -992,12 +1118,17 @@ impl App {
                         ui.selectable_value(&mut self.profile.video_codec, codec, label(codec));
                     }
                 });
+            if !cfg!(feature = "legacy") {
+                if self.profile.video_codec == VideoCodec::Auto {
+                    theme::hint(ui, t("自动模式仅在确认本机支持 HEVC 4:4:4 硬件解码时优先使用该格式，否则使用 H.264。"));
+                }
+                standard_fallback(ui, &mut self.profile);
+                ui.checkbox(&mut self.profile.mute_on_connect, t("连接时静音"));
+            }
             ui.checkbox(&mut self.profile.keep_awake, t("会话期间保持 Mac 唤醒"))
                 .on_hover_text(t("需要在 Mac 上启用远程登录（SSH），并允许此 Mac 账户登录。会话期间防止 Mac 因空闲熄屏或休眠，实体显示器也可能保持亮起。"));
         }
-        ui.add_enabled_ui(self.profile.auth==Auth::Mac && !self.profile.ssh, |ui|{
-            ui.checkbox(&mut self.profile.reduced_color,t("降低色彩带宽"));
-        });
+        crate::quality::preference(ui, &mut self.profile);
         if self.profile.screen == ScreenMode::Dynamic {
             ui.horizontal_wrapped(|ui| {
                 if theme::button(ui, t("兼容连接"), false)
@@ -1210,28 +1341,19 @@ impl App {
     }
 
     pub fn unlock_dialog(&mut self, ctx: &egui::Context) {
-        if !self.confirm_type {
+        let (Some(permit), Some(viewer)) = (self.confirm_type.take(), self.viewer.as_mut()) else {
+            return;
+        };
+        viewer.prepare_dialog();
+        if !viewer.can_type() || !permit.valid_for(&viewer.control) {
+            viewer.show_notice(ctx, t("会话已改变，未输入密码。"));
             return;
         }
-        if let Some(viewer) = &mut self.viewer {
-            viewer.prepare_dialog();
-        }
-        let dialog = egui::Modal::new(egui::Id::new("verified-type")).show(ctx, |ui| {
-            ui.set_width(350.0);
-            theme::heading(ui, t("在 Mac 上输入密码"), 20.0);
-            theme::hint(ui, t("先在 Mac 画面中选中密码输入框。通过 Windows Hello 后，互会把本次连接使用的 Mac 账户密码输入到当前焦点位置。"));
-            ui.add_space(10.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let confirm = theme::button(ui, t("验证并输入"), true).clicked();
-                let cancel = theme::button(ui, t("取消"), false).clicked();
-                (confirm, cancel)
-            }).inner
-        });
-        if dialog.inner.0 {
-            self.verify(ctx, Verification::TypePassword);
-        }
-        if dialog.inner.0 || dialog.inner.1 || dialog.should_close() {
-            self.confirm_type = false;
+        let (confirm, close) = crate::viewer::confirm_password(ctx);
+        if confirm {
+            self.verify(ctx, Verification::TypePassword(permit));
+        } else if !close {
+            self.confirm_type = Some(permit);
         }
     }
 }
@@ -1304,8 +1426,28 @@ fn mode_tile(
     response
 }
 
+pub(crate) fn standard_fallback(ui: &mut Ui, profile: &mut Profile) {
+    if profile.video_codec == VideoCodec::Hevc {
+        theme::hint(ui, t("已指定 HEVC 4:4:4，不会自动改用其他格式或标准模式。"));
+        return;
+    }
+    ui.checkbox(
+        &mut profile.allow_standard_fallback,
+        t("高性能模式不可用时允许切换到标准虚拟屏"),
+    );
+    theme::hint(
+        ui,
+        t(if profile.allow_standard_fallback {
+            "标准模式没有远程声音。下次手动连接会重新尝试高性能模式。"
+        } else {
+            "高性能模式不可用时会提示原因。网络中断仍按自动重连设置处理。"
+        }),
+    );
+}
+
 fn device_row(
     ui: &mut Ui,
+    identity: impl std::hash::Hash,
     name: &str,
     address: &str,
     selected: bool,
@@ -1313,8 +1455,11 @@ fn device_row(
 ) -> egui::Response {
     let colors = palette(ui);
     let height = if address.is_empty() { 38.0 } else { 48.0 };
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), height),
+    // New services may be inserted above a row between mouse down and up.
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(identity),
         if enabled {
             Sense::click()
         } else {
@@ -1416,7 +1561,13 @@ fn field_label(ui: &mut Ui, name: &str) -> egui::Id {
     .id
 }
 
-fn field(ui: &mut Ui, label: egui::Id, value: &mut String, hint: &str, max: usize) {
+fn field(
+    ui: &mut Ui,
+    label: egui::Id,
+    value: &mut String,
+    hint: &str,
+    max: usize,
+) -> egui::Response {
     let response = ui
         .add_sized(
             [ui.available_width(), 34.0],
@@ -1427,6 +1578,7 @@ fn field(ui: &mut Ui, label: egui::Id, value: &mut String, hint: &str, max: usiz
         )
         .labelled_by(label);
     underline(ui, &response);
+    response
 }
 
 fn underline(ui: &Ui, response: &egui::Response) {
@@ -1440,18 +1592,19 @@ fn underline(ui: &Ui, response: &egui::Response) {
         .line_segment([line.left_bottom(), line.right_bottom()], stroke);
 }
 
-fn password_field_labeled(ui: &mut Ui, password: &mut String, visible: &mut bool) -> bool {
-    let label = field_label(ui, t("VNC 密码"));
-    password_field(ui, label, password, visible)
-}
-
-fn password_field(ui: &mut Ui, label: egui::Id, password: &mut String, visible: &mut bool) -> bool {
+fn password_field(
+    ui: &mut Ui,
+    label: egui::Id,
+    password: &mut String,
+    visible: &mut bool,
+) -> egui::Response {
     ui.horizontal(|ui| {
         let width = (ui.available_width() - 46.0).max(80.0);
         let response = ui
             .add_sized(
                 [width, 34.0],
                 egui::TextEdit::singleline(password)
+                    .id(password_id())
                     .hint_text(egui::RichText::new(t("输入密码")).color(palette(ui).muted))
                     .margin(egui::Margin::symmetric(10, 6))
                     .password(!*visible)
@@ -1459,9 +1612,8 @@ fn password_field(ui: &mut Ui, label: egui::Id, password: &mut String, visible: 
             )
             .labelled_by(label);
         underline(ui, &response);
-        if response.lost_focus() || response.has_focus() {
-            ui.ctx()
-                .data_mut(|m| m.insert_temp(egui::Id::new("login-enter"), true));
+        if !response.has_focus() {
+            theme::forget_password_edit(ui.ctx(), password_id());
         }
         let glyph = if *visible { Glyph::EyeOff } else { Glyph::Eye };
         if theme::command(ui, glyph, "")
@@ -1474,7 +1626,7 @@ fn password_field(ui: &mut Ui, label: egui::Id, password: &mut String, visible: 
         {
             *visible = !*visible;
         }
-        response.changed()
+        response
     })
     .inner
 }
@@ -1505,6 +1657,21 @@ fn row(
             },
         );
     });
+}
+
+/// Reserve the action before measuring a potentially long host name.
+fn connection_progress(ui: &mut Ui, message: &str, can_cancel: bool) -> bool {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let cancel = can_cancel && theme::button(ui, t("取消"), false).clicked();
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.spinner();
+            let text = egui::RichText::new(message).color(palette(ui).muted);
+            ui.add(egui::Label::new(text).truncate())
+                .on_hover_text(message);
+        });
+        cancel
+    })
+    .inner
 }
 
 fn show_notice(ui: &mut Ui, notice: &Notice) {

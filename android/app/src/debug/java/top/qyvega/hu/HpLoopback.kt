@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger
 object HpLoopback {
     const val REPORT = "hp-loopback.json"
     private const val SETTLE_MS = 2200L
-    private val sinkCounters = listOf("submitted", "referenceOnly", "catchUps", "supersededOutputs",
+    private val sinkCounters = listOf("submitted", "referenceOnly", "skippedBeforeDecode", "catchUps", "supersededOutputs",
         "audioDeliveryGaps", "videoDeliveryGaps", "submitGaps")
     private val relayCounters = listOf("audioRejected", "videoRejected", "rejectedOtherPort",
         "configurations", "relayCommits", "audioBatches", "videoBatches", "singleVideoBatches",
@@ -36,7 +36,9 @@ object HpLoopback {
 
     @JvmStatic
     @JvmOverloads
-    fun startCycles(activity: MainActivity, count: Int, runNumber: Int = 0, windows: Int = 1) {
+    fun startCycles(activity: MainActivity, count: Int, runNumber: Int = 0, windows: Int = 1,
+                    size: String = "1920x1080") {
+        require(size in listOf("1920x1080", "2728x1818", "3408x2272", "3840x2160"))
         require(count in 1..20 && windows in 1..12)
         require(runNumber >= 0)
         val result = activity.filesDir.resolve(REPORT)
@@ -45,7 +47,7 @@ object HpLoopback {
         check(!tmp.exists() || tmp.delete())
         val completed = JSONArray()
         fun advance() {
-            runOne(activity, windows) { sample ->
+            runOne(activity, windows, size) { sample ->
                 sample.put("cycle", completed.length() + 1)
                 completed.put(sample)
                 if (!sample.has("error") && completed.length() < count) {
@@ -162,7 +164,7 @@ object HpLoopback {
         }
     }
 
-    private fun lifetime() = with(MediaLifetime) {
+    internal fun lifetime() = with(MediaLifetime) {
         mapOf("avcStarts" to avcStarts.get(), "avcEnds" to avcEnds.get(),
             "audioStarts" to audioStarts.get(), "audioEnds" to audioEnds.get(),
             "finalUnderruns" to finalUnderruns.get(), "releaseErrors" to releaseErrors.get(),
@@ -172,9 +174,9 @@ object HpLoopback {
 
     // Run off the UI thread after teardown. Never export thread names, file
     // paths, socket addresses or a process-wide error from a previous cycle.
-    private fun audit(before: Map<String, Int>, link: Link): JSONObject {
+    internal fun audit(before: Map<String, Int>, link: Link): JSONObject {
         val tasks = File("/proc/self/task").listFiles()
-        val media = setOf("Hu AVC", "Hu audio", "hu-relay", "hu-udp")
+        val media = setOf("Hu AVC", "Hu Video", "Hu AAC", "Hu audio", "hu-relay", "hu-udp", "hu-present", "hu-media", "hu-hevc")
         val names = tasks?.mapNotNull { runCatching { it.resolve("comm").readText().trim() }.getOrNull() }
         val portsFree = runCatching {
             val local = InetAddress.getByName("127.0.0.1")
@@ -190,11 +192,11 @@ object HpLoopback {
         return result
     }
 
-    private fun runOne(activity: MainActivity, windows: Int, complete: (JSONObject) -> Unit) {
+    private fun runOne(activity: MainActivity, windows: Int, size: String, complete: (JSONObject) -> Unit) {
         val before = lifetime()
         val samples = JSONArray()
         val profile = Profile(host="127.0.0.1", port=15910, user="fixture",
-            mode="highperf", resolution="1920x1080@1", codec="h264")
+            mode="highperf", resolution="$size@1", codec="h264")
         val link = Link()
         var testSession: RemoteSession? = null
         val finished = AtomicBoolean()
@@ -216,7 +218,7 @@ object HpLoopback {
             last.put("tunnelVideo", link.videoSummary())
             if (peakPollRoundTripMs >= 0) last.put("peakPollRoundTripMs", peakPollRoundTripMs)
             if (error != null) last.put("error", error)
-            // Let Chromium return from evaluateJavascript before detaching
+            // Let the profile callback return before detaching
             // the WebView. Also catch delayed renderer/process teardown faults
             // by waiting after end() before reporting or opening a new session.
             activity.main.post {
@@ -268,27 +270,27 @@ object HpLoopback {
                     val sentAt = if (s.ready) SystemClock.elapsedRealtime() else null
                     val (submittedNs, sampleVideo) = link.videoSnapshot()
                     val tail = samples.length() == windows
-                    s.web?.evaluateJavascript(if (tail) "window.huHpRead?.(true)" else INSTALL) { value ->
-                        if (finished.get()) return@evaluateJavascript
-                        // Includes WebView queue, JS and return to the main
+                    readHpStats(s, tail) { value ->
+                        if (finished.get()) return@readHpStats
+                        // Includes the viewer callback and return to the main
                         // thread. Excludes polling cadence and JSON parsing.
                         val returnedAt = SystemClock.elapsedRealtime()
                         if (sentAt != null) peakPollRoundTripMs = maxOf(peakPollRoundTripMs, returnedAt - sentAt)
                         val observed = runCatching { JSONObject(value) }.getOrElse {
-                            JSONObject().put("stage","javascript").put("ready",s.ready)
+                            JSONObject().put("stage","viewer").put("ready",s.ready)
                         }
                         observed.put("elapsedPollMs", returnedAt - started)
                         // Keep the last picture window fixed while its trailing POST completes.
                         // Multiple JS evaluations may already be in flight on a busy WebView.
                         if (samples.length() == windows) {
                             if (observed.optString("stage") == "stats-failed")
-                                return@evaluateJavascript finish("media-stats")
+                                return@readHpStats finish("media-stats")
                             val serial = observed.optLong("relaySample")
-                            if (serial <= last.getLong("relaySample")) return@evaluateJavascript
+                            if (serial <= last.getLong("relaySample")) return@readHpStats
                             progress.verifyTail(last, observed)
                             samples.put(windows - 1, JSONObject(last.toString()))
                             val valid = last.getJSONArray("failed").length() == 0
-                            return@evaluateJavascript finish(if (valid) null else "media-verification")
+                            return@readHpStats finish(if (valid) null else "media-verification")
                         }
                         last = observed
                         if (!progress.observe(last) && baseline != null) {
@@ -297,12 +299,12 @@ object HpLoopback {
                             progress.invalidate()
                             baseline = null
                         }
-                        if (progress.overflow) return@evaluateJavascript finish("observation-limit")
-                        if (last.optString("stage")=="import-failed") return@evaluateJavascript finish("import")
-                        if (last.optString("stage")=="stats-failed") return@evaluateJavascript finish("media-stats")
+                        if (progress.overflow) return@readHpStats finish("observation-limit")
+                        if (last.optString("stage")=="import-failed") return@readHpStats finish("import")
+                        if (last.optString("stage")=="stats-failed") return@readHpStats finish("media-stats")
                         if (!s.ready || !last.optBoolean("streaming") || !last.optBoolean("sampleVisible") ||
                             last.optBoolean("reoffering") ||
-                            !last.has("rejected") || !last.has("relayErrors")) return@evaluateJavascript
+                            !last.has("rejected") || !last.has("relayErrors")) return@readHpStats
                         val initial = baseline
                         if (initial == null) {
                             if (SystemClock.elapsedRealtime() - readyAt > 1700 && last.optInt("commits") > 0) {
@@ -310,10 +312,10 @@ object HpLoopback {
                                 baseline = last
                                 sampleStartNs = link.beginVideoWindow()
                             }
-                            return@evaluateJavascript
+                            return@readHpStats
                         }
                         val elapsed = last.optLong("at") - initial.optLong("at")
-                        if (elapsed < 5000) return@evaluateJavascript
+                        if (elapsed < 5000) return@readHpStats
                         last.put("sampleMs", elapsed).put("sampleStartMs", initial.getLong("elapsedPollMs"))
                         // Device-monotonic inner bounds for SurfaceFlinger. Kept
                         // only in the debug file, never in exported tablet reports.
@@ -406,7 +408,7 @@ object HpLoopback {
     // Arrival means a complete TCP datagram read, before forwarding to UDP.
     // Only intervals with both endpoints inside the window count. The whole
     // cycle includes intentional silence and reoffers from its first packet.
-    private data class VideoGaps(
+    internal data class VideoGaps(
         var startNs: Long = 0L, var previousNs: Long = 0L, var packets: Int = 0,
         var peakNs: Long = 0L, var gapsGe25ms: Int = 0, var gapsGt50ms: Int = 0
     ) {
@@ -433,7 +435,7 @@ object HpLoopback {
         }
     }
 
-    private class Link : Closeable {
+    internal class Link : Closeable {
         val workers = AtomicInteger()
         private val local = InetAddress.getByName("127.0.0.1")
         private val socket = Socket()
@@ -460,8 +462,9 @@ object HpLoopback {
 
         @Synchronized fun videoSummary() = video.report(System.nanoTime())
 
-        fun connect() {
-            socket.connect(InetSocketAddress(local, 15911), 4000)
+        fun connect(port: Int = 15911) {
+            require(port == 15911 || port == 15935)
+            socket.connect(InetSocketAddress(local, port), 4000)
             socket.soTimeout = 8000
             socket.tcpNoDelay = true
             stream = DataInputStream(socket.getInputStream().buffered(65536))
@@ -525,161 +528,4 @@ object HpLoopback {
             runCatching { socket.close() }
         }
     }
-
-    private const val INSTALL = """
-        (() => {
-        if (window.huHpRead) return window.huHpRead();
-        if (!location.href.startsWith('http://127.0.0.1:')) return {stage:'document'};
-        window.huHpRead = () => ({stage:'importing'});
-        const moduleUrl = new URL('noVNC/app/ui.js', location.href).href;
-        import(moduleUrl).then(({default:UI}) => {
-            let latest, pending = false, statsFailed = false, relaySample = 0, relayAt;
-            let peer, sink, audio, hpGeneration = 0, sinkGeneration = 0, audioGeneration = 0;
-            let previousDecoder, previousTrack, videoChanges = 0, audioChanges = 0;
-            const optional = ['peakBatchFeedUs','peakBatchFlushUs','peakBatchChannel','peakBatchAccepted',
-                              'audioBurstHits','videoBurstHits',
-                              'audioRejected','videoRejected','rejectedOtherPort','configurations',
-                              'audioBatches','videoBatches','singleVideoBatches',
-                              'audioReceiveGaps','videoReceiveGaps','audioReceiveGapPeakUs','videoReceiveGapPeakUs',
-                              'audioReceiveGapsBlocked','videoReceiveGapsBlocked',
-                              'audioQueuePeakBytes','videoQueuePeakBytes'];
-            // Debug observers only. Measure each native channel at delivery and
-            // each complete access unit on entry to the Android decoder bridge.
-            const probes = new WeakMap();
-            function probe(owner, method) {
-                if (!owner || probes.has(owner)) return probes.get(owner);
-                const original = owner[method];
-                if (typeof original !== 'function') return;
-                const submit = method === 'submit';
-                const lanes = Array.from({length:submit ? 1 : 2}, () => ({count:0, peak:0}));
-                function timed() {
-                    try {
-                        const hp = UI.rfb?._ardHp;
-                        const index = submit ? 0 : arguments[0];
-                        if (this === owner && (index === 0 || index === 1) &&
-                            hp?._ws?.protocol === 'ard-media-native-v2' &&
-                            owner === (submit ? hp._sink?._decoder : hp)) {
-                            // Compare integer microseconds so e.g. 128.3 - 78.3
-                            // cannot turn exactly 50 ms into a long interval.
-                            const lane = lanes[index], now = Math.round(performance.now() * 1000);
-                            const source = !submit && index === 0 ? hp._audio : hp._sink;
-                            if (lane.peer === hp && lane.socket === hp._ws &&
-                                lane.source === source && lane.offer === hp._reofferGen) {
-                                const gap = now - lane.at;
-                                if (gap > 50000) lane.count++;
-                                if (gap > lane.peak) lane.peak = gap;
-                            } else {
-                                lane.peer = hp;
-                                lane.socket = hp._ws;
-                                lane.source = source;
-                                lane.offer = hp._reofferGen;
-                            }
-                            lane.at = now;
-                        }
-                    } catch { /* Diagnostics must never prevent delivery. */ }
-                    return Reflect.apply(original, this, arguments);
-                }
-                if (!Reflect.set(owner, method, timed)) return;
-                probes.set(owner, lanes);
-                return lanes;
-            }
-            window.huHpRead = (tail = false) => {
-                if (statsFailed) return {stage:'stats-failed'};
-                // A slow request cannot certify multiple windows with the
-                // same response. Continue observing decoder changes meanwhile.
-                const network = latest ?? {};
-                latest = undefined;
-                if (!tail && !pending) {
-                    pending = true;
-                    // Read after the synchronous picture snapshot. The last poll
-                    // waits for this response without launching yet another POST.
-                    void Promise.resolve().then(async () => {
-                        const requested = performance.now();
-                        const r = await fetch('media-stats', {method:'POST'});
-                        if (!r.ok) throw new Error();
-                        latest = await r.json(); relayAt = requested; relaySample++;
-                    }).catch(() => { statsFailed = true; }).finally(() => pending = false);
-                }
-                const r = UI.rfb, h = r?._ardHp, p = h?._sink?.stats, a = h?._audio;
-                const decoder = h?._sink?._decoder;
-                if (h && h !== peer) { hpGeneration++; peer = h; }
-                if (h?._sink && h._sink !== sink) { sinkGeneration++; sink = h._sink; }
-                if (a && a !== audio) { audioGeneration++; audio = a; }
-                if (decoder && previousDecoder && previousDecoder !== decoder) videoChanges++;
-                if (a?._sink && previousTrack && previousTrack !== a._sink) audioChanges++;
-                if (decoder) previousDecoder = decoder;
-                if (a?._sink) previousTrack = a._sink;
-                const observation = {
-                    hpGeneration, sinkGeneration, audioGeneration, videoChanges, audioChanges,
-                    assemblyStalls:h?.stats?.assemblyStalls ?? 0,
-                    reofferGeneration:h?._reofferGen, reoffering:!!h?.reoffering?.(),
-                    relaySample, relayAgeMs:relaySample ? Math.round(performance.now()-relayAt) : undefined,
-                    relayRequestedAt:relaySample ? Math.round(relayAt) : undefined,
-                    relayVideoPackets:network.videoPackets, relayAudioPackets:network.audioPackets,
-                    batches:network.batches, feedback:network.feedbackReports, rejected:network.rejected,
-                    relayErrors:network.errors, receiveRetries:network.receiveRetries,
-                    peakBatchPackets:network.peakBatchPackets, peakBatchUs:network.peakBatchUs,
-                    peakFlushUs:network.peakFlushUs,
-                };
-                if (Number.isFinite(network.commits)) observation.relayCommits = network.commits;
-                for (const key of optional) if (Number.isFinite(network[key])) observation[key] = network[key];
-                if (h?._ws?.protocol === 'ard-media-native-v2') {
-                    const delivery = probe(h, '_onNativePacket');
-                    const submit = p?.decoder === 'MediaCodec' && probe(decoder, 'submit');
-                    if (delivery) {
-                        observation.audioDeliveryGaps = delivery[0].count;
-                        observation.videoDeliveryGaps = delivery[1].count;
-                        observation.audioDeliveryGapPeakUs = delivery[0].peak;
-                        observation.videoDeliveryGapPeakUs = delivery[1].peak;
-                    }
-                    if (submit) {
-                        observation.submitGaps = submit[0].count;
-                        observation.submitGapPeakUs = submit[0].peak;
-                    }
-                }
-                if (!h || !p) return {...observation, stage:'waiting', hasRfb:!!r, hasMedia:!!h};
-                // VideoSink seeds renderer with TextureView. Only the native
-                // startup reply (op 1) also sets hardware, including false.
-                const rendererConfirmed = typeof p.hardware === 'boolean' &&
-                    ['SurfaceView','TextureView','OpenGL ES · TextureView'].includes(p.renderer);
-                const sampleVisible = h._sink._fullShown === true && (!p.nativeLayout ||
-                    (rendererConfirmed && !!p.nativeLayout.firstVisibleAcknowledgement && p.surfaceUpdates > 0));
-                return {
-                    ...observation,
-                    stage:'measuring',
-                    at:Math.round(performance.now()), streaming:h.state==='streaming',
-                    encrypted:!!r._ardEncryptionEnabled, virtual:r._ardReportedVirtual===true,
-                    nativeSrtp:h._ws?.protocol==='ard-media-native-v2',
-                    width:h.video?.width, height:h.video?.height, stripes:h.video?.stripes,
-                    decoder:p.decoder, audioOutput:a?._sink?.playbackStats?.output,
-                    rendererConfirmed, sampleVisible, renderer:rendererConfirmed ? p.renderer : undefined,
-                    decoded:p.decoded, commits:p.commits,
-                    submitted:p.submitted, referenceOnly:p.referenceOnly ?? 0, catchUps:p.catchUps ?? 0,
-                    supersededOutputs:p.supersededOutputs ?? 0, processingQueueSize:decoder?.processingQueueSize,
-                    oldestQueuedAgeMs:decoder?.transportStats?.oldestQueuedAgeMs,
-                    pendingCommits:Number.isFinite(decoder?.sent) && Number.isFinite(decoder?.acked)
-                        ? decoder.sent - decoder.acked : undefined,
-                    dropped:p.dropped, updates:p.nativeLayout ? p.surfaceUpdates : p.paintedRefreshes,
-                    surfaceP95Ms:p.surfaceP95Ms, pictures:h.stats.pictures,
-                    inputP95Ms:p.inputP95Ms, submitToCommitP95Ms:p.submitToCommitP95Ms,
-                    audioQueueMs:a?._sink?.playbackStats?.queuedMs,
-                    audioWorkerMs:a?._sink?.playbackStats?.workerMs,
-                    audioStartupTrimMs:a?._sink?.playbackStats?.startupTrimMs,
-                    audioClockAdjustedMs:a?._sink?.playbackStats?.clockAdjustedMs,
-                    audioCorrecting:a?._sink?.playbackStats?.correcting,
-                    audioUnderruns:a?._sink?.playbackStats?.underruns,
-                    audioDroppedSamples:a?._sink?.playbackStats?.droppedSamples,
-                    videoPackets:h.stats.videoPackets, audioPackets:h.stats.audioPackets,
-                    audioFrames:a?.stats.frames, audioConcealed:a?.stats.concealed,
-                    audioRunning:!!a?._sink?.running,
-                    // Include unexpected pipeline and native sink failures even
-                    // if the replacement output is already producing sound.
-                    audioErrors:Number.isFinite(a?._decoder?.stats?.errors) ?
-                        a._decoder.stats.errors + (a.stats?.errors ?? 0) + (a._sink?.outputFailures ?? 0) : undefined,
-                };
-            };
-        }).catch(() => { window.huHpRead = () => ({stage:'import-failed'}); });
-        return {stage:'requested'};
-        })()
-    """
 }

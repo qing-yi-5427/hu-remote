@@ -1,17 +1,34 @@
+mod advanced;
 mod auth;
+pub use advanced::{AdvancedOptions, DisplayChoice, DisplayChooser, DisplayOffer, StudioEvent};
+mod display;
+mod gestures;
+pub use display::{MonitorChoice, MonitorSide, RemoteDisplay};
 mod events;
+mod exchange;
+pub use exchange::{DownloadReceipt, DownloadToken, PreparedClipboardImage};
 mod frame;
+mod legacy_pixels;
+mod metadata;
+pub use metadata::{InputSource, RemoteInfo};
+pub mod hp_control;
+pub mod hp_cursor;
+pub mod hp_media;
 pub mod identity;
 mod protocol;
+pub mod reconnect;
 mod session;
 #[cfg(test)]
 mod tests;
+mod video;
+pub use video::{MediaDelivery, STABLE_PLAYBACK, VideoOptions, VideoOutcome, VideoRecovery};
 mod wire;
 
 pub use events::{EventReceiver, RecvError};
 pub use frame::{Cursor, Frame, Rect};
 pub use session::{
-    ConnectCancellation, Session, SessionControl, connect, connect_to_display, connect_with_cancel,
+    ConnectCancellation, ExchangePermit, Session, SessionControl, TypingPermit, connect,
+    connect_advanced, connect_advanced_direct, connect_to_display, connect_with_cancel,
     connect_with_dialer_by_peer, connect_with_quality, connect_with_quality_by_peer,
 };
 
@@ -27,6 +44,7 @@ pub struct ConnectionOptions {
 
 pub enum Authentication {
     MacAccount { username: String, password: String },
+    Consent { name: String, observe: bool },
     VncPassword(String),
 }
 
@@ -34,6 +52,7 @@ impl Drop for Authentication {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         match self {
+            Self::Consent { .. } => (),
             Self::MacAccount { password, .. } | Self::VncPassword(password) => password.zeroize(),
         }
     }
@@ -51,6 +70,35 @@ pub enum FrameQuality {
     #[default]
     FullColor,
     ReducedColor,
+    Adaptive,
+    Gray16,
+    Halftone,
+}
+
+impl FrameQuality {
+    /// Stable names from the original desktop presets. An automatic choice
+    /// belongs to the connection policy and has no encoding of its own.
+    pub const PRESETS: [Self; 5] = [
+        Self::FullColor,
+        Self::Adaptive,
+        Self::ReducedColor,
+        Self::Gray16,
+        Self::Halftone,
+    ];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::FullColor => "millions",
+            Self::ReducedColor => "thousands",
+            Self::Adaptive => "adaptive",
+            Self::Gray16 => "gray",
+            Self::Halftone => "halftone",
+        }
+    }
+
+    pub fn from_code(value: &str) -> Option<Self> {
+        Self::PRESETS.into_iter().find(|q| q.code() == value)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,14 +130,20 @@ pub struct DesktopInfo {
 }
 
 pub enum Event {
+    Studio(StudioEvent),
     FrameReady,
     Clipboard(String),
     ClipboardChanged,
+    /// Apple requests completion of a previous local publication. This
+    /// never grants permission to read or share new clipboard contents.
+    ClipboardDataNeeded,
     ClipboardUnavailable,
     ClipboardTooLarge,
     Cursor(Cursor),
     SystemCursor(u8),
     Bell,
+    /// Authenticated, but no complete standard framebuffer after a refresh.
+    FirstPictureTimeout,
     RemoteEnded,
     Disconnected(String),
 }

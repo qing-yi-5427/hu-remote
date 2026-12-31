@@ -6,19 +6,16 @@ import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * One origin per viewer. The capability in baseUrl is private to this WebView.
- * The relay never receives a password and dials only when /wire is opened.
- */
-class Relay private constructor(val baseUrl: String) : Closeable {
+/** A single session route, created off the UI thread, bound to the original Mac identity. */
+class Relay private constructor(internal val handle: RelayHandle) : Closeable {
     private val closed = AtomicBoolean()
 
-    /** One-shot decision from the native dialer. Never infer it from a WebView
+    /** One-shot decision from the native dialer. Never infer it from a viewer
      * error, a timeout callback, a closed socket or an authentication result. */
-    fun claimSshFallback(): Boolean = !closed.get() && RelayNative.claimSshFallback(baseUrl)
+    fun claimSshFallback(): Boolean = !closed.get() && RelayNative.claimSshFallback(handle)
 
     override fun close() {
-        if (closed.compareAndSet(false, true)) RelayNative.close(baseUrl)
+        if (closed.compareAndSet(false, true)) RelayNative.close(handle)
     }
 
     companion object {
@@ -58,15 +55,4 @@ class Relay private constructor(val baseUrl: String) : Closeable {
             RelayNative.forget(identityDir(context), host.trim(), port)
         }
     }
-}
-
-private object RelayNative {
-    init {
-        System.loadLibrary("hurelay")
-    }
-
-    external fun start(config: String): String
-    external fun claimSshFallback(baseUrl: String): Boolean
-    external fun close(baseUrl: String)
-    external fun forget(directory: String, host: String, port: Int)
 }

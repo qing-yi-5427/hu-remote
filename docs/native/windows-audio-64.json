@@ -1,0 +1,142 @@
+{
+  "generation": 1,
+  "latest_video_sample_ms": 3600043,
+  "latest_network_sample_ms": 3600043,
+  "sources": [
+    {
+      "source": "audio",
+      "reports": 3595,
+      "first_report_seen_ms": 6793,
+      "units": {
+        "total": 359583,
+        "mapped": 359483,
+        "fraction": 0.9997219000898263
+      },
+      "unmapped_after_first_observation": 0
+    },
+    {
+      "source": "video_0",
+      "reports": 3595,
+      "first_report_seen_ms": 6793,
+      "units": {
+        "total": 28483,
+        "mapped": 28447,
+        "fraction": 0.9987360881929572
+      },
+      "unmapped_after_first_observation": 0
+    },
+    {
+      "source": "video_1",
+      "reports": 0,
+      "first_report_seen_ms": null,
+      "units": {
+        "total": 28036,
+        "mapped": 0,
+        "fraction": 0.0
+      },
+      "unmapped_after_first_observation": null
+    },
+    {
+      "source": "video_2",
+      "reports": 0,
+      "first_report_seen_ms": null,
+      "units": {
+        "total": 215749,
+        "mapped": 0,
+        "fraction": 0.0
+      },
+      "unmapped_after_first_observation": null
+    },
+    {
+      "source": "video_3",
+      "reports": 0,
+      "first_report_seen_ms": null,
+      "units": {
+        "total": 215041,
+        "mapped": 0,
+        "fraction": 0.0
+      },
+      "unmapped_after_first_observation": null
+    }
+  ],
+  "first_stripe_in_group": {
+    "total": 216294,
+    "mapped": 28452,
+    "fraction": 0.13154317734195123
+  },
+  "committed_stripe": {
+    "total": 216294,
+    "mapped": 28452,
+    "fraction": 0.13154317734195123
+  },
+  "audio_worker": {
+    "validation": "aggregate_and_prefix_counts",
+    "audio": {
+      "total": 359625,
+      "mapped": 359531,
+      "fraction": 0.999738616614529
+    },
+    "video": {
+      "total": 202410,
+      "mapped": 26912,
+      "fraction": 0.13295785781334915
+    },
+    "valid_skew": {
+      "total": 202410,
+      "mapped": 26912,
+      "fraction": 0.13295785781334915
+    }
+  },
+  "session": {
+    "rows": 922454,
+    "prefix_rows": 16384,
+    "device_events": 359614,
+    "authorized_audio": 359625,
+    "starts": 1,
+    "played": 172614240,
+    "rendered": 172614720,
+    "underflows": 0,
+    "lost": 0,
+    "interrupted_samples_after_start": 0,
+    "zero_padding_events": 0,
+    "waits": 799,
+    "rescued": 799,
+    "expired": 0,
+    "empty": 0,
+    "over_budget": 0,
+    "max_wait_us": 12413,
+    "triggers": 0,
+    "omitted_triggers": 0,
+    "final_queue_pairs": 5760,
+    "csv_covers_full_session": false
+  },
+  "aggregate": {
+    "input_ppm": -3.7880129226155734,
+    "endpoint_ppm": -21.03057532931501,
+    "queue_ppm": 17.111266159734964,
+    "skew_ppm": -17.088283086624884,
+    "skew_histogram_step_us": 100,
+    "skew_outside_histogram": 0,
+    "max_abs_skew_us": 154525,
+    "skew_abs_us": [
+      112700,
+      143600,
+      147100
+    ],
+    "skew_signed_us": [
+      -112700,
+      -84700,
+      -52200
+    ]
+  },
+  "independent_snapshot_fit": {
+    "active_samples": 2478,
+    "elapsed_s": 3595.762,
+    "mute_offset_samples": 480,
+    "valid_skews": 304,
+    "decoded_vs_wall_ppm": -3.684317875891432,
+    "submitted_vs_wall_ppm": -20.983707684635363,
+    "queue_ppm": 17.299389808744674,
+    "skew_ppm": -17.07054501654413
+  }
+}

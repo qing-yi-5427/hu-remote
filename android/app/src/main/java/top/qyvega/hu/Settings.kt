@@ -80,7 +80,7 @@ internal class Settings(a: MainActivity) : Design(a) {
         mouse.add(item("mouse",t("指针速度"),"${opts.speed}×") {
             panel(t("指针速度")) {
                 listOf(.5f,.75f,1f,1.25f,1.5f,2f,3f).forEach { v ->
-                    option(if (opts.speed==v) "check" else "mouse","${v}×") { prefs.set("speed",v.toString()); a.home() }
+                    choice("mouse","${v}×",opts.speed==v) { prefs.set("speed",v.toString()); a.home() }
                 }
             }
         })
@@ -117,7 +117,7 @@ internal class Settings(a: MainActivity) : Design(a) {
                 body.add(row().apply {
                     pad(10,10)
                     background = target(if (active) alpha(accent,22) else 0,16)
-                    isSelected = active
+                    radio(active)
                     add(column().apply {
                         add(text(zoomName(mode),15,if (active) accent else ink,true))
                         add(hint(zoomHint(mode)),gap=3)
@@ -148,7 +148,7 @@ internal class Settings(a: MainActivity) : Design(a) {
                     minimumHeight = d(49)
                     pad(10,8)
                     background = target(if (active) alpha(accent,22) else 0,16)
-                    isSelected = active
+                    radio(active)
                     add(text(modifiers.summary(layout),15,if (active) accent else ink,true),0,WRAP,1f)
                     if (active) add(Glyph(a,"check",accent,20),d(20),d(24),gap=4)
                 }.action {
@@ -209,7 +209,7 @@ internal class Settings(a: MainActivity) : Design(a) {
     }
 
     private fun service() {
-        ask(t("辅助功能快捷键服务"),t("仅在控制 Mac 时转发外接键盘快捷键，不读取屏幕内容，不记录按键。你可以随时在系统设置中关闭。"),t("打开设置")) {
+        ask(a.getString(R.string.hu_shortcut_service),t("仅在控制 Mac 时转发外接键盘快捷键，不读取屏幕内容，不记录按键。你可以随时在系统设置中关闭。"),t("打开设置")) {
             runCatching { a.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
                 .onFailure { a.notice(t("系统不支持此操作")) }
         }
@@ -225,7 +225,7 @@ internal class Settings(a: MainActivity) : Design(a) {
         look.add(item("settings",t("语言"), prefs.languages[prefs.locale].orEmpty()) {
             panel(t("语言")) {
                 (mapOf("" to t("跟随系统")) + prefs.languages).forEach { (lang,label) ->
-                    option(if (prefs.value("language")==lang) "check" else "next", label) {
+                    choice("next",label,prefs.value("language")==lang) {
                         prefs.set("language",lang)
                         a.home()
                     }
@@ -242,6 +242,14 @@ internal class Settings(a: MainActivity) : Design(a) {
         connection.add(hint(t("仅在前台高性能会话中启用，可能增加耗电或降低吞吐量。")).apply { pad(10,5) })
         connection.add(switch("自动同步剪贴板",prefs.flag("sync",true)) { prefs.set("sync",it) })
         connection.add(switch("返回桌面时进入画中画",prefs.flag("pip")) { prefs.set("pip",it) })
+        if (supportsMediaRecovery) {
+            connection.add(switch("画面延迟过大时跳过积压帧",prefs.flag("recoverSlowVideo",true)) {
+                prefs.set("recoverSlowVideo",it)
+            })
+            connection.add(switch("声音持续卡顿时切换解码器",prefs.flag("recoverSlowAudio",true)) {
+                prefs.set("recoverSlowAudio",it)
+            })
+        }
         connection.add(switch("后台继续播放声音",prefs.flag("backgroundAudio",true)) { prefs.set("backgroundAudio",it) })
         val timeout = prefs.value("timeout","10").toIntOrNull() ?: 10
         fun duration(minutes: Int) = when (minutes) {
@@ -252,7 +260,7 @@ internal class Settings(a: MainActivity) : Design(a) {
         connection.add(item("power",t("后台超时"),duration(timeout)) {
             panel(t("后台超时")) {
                 listOf(-1,1,5,10,30,60,0).forEach { minutes ->
-                    option(if (minutes==timeout) "check" else "power",duration(minutes)) {
+                    choice("power",duration(minutes),minutes==timeout) {
                         prefs.set("timeout",minutes.toString()); a.home()
                     }
                 }
@@ -264,7 +272,11 @@ internal class Settings(a: MainActivity) : Design(a) {
         })
         privacy.add(hint(t("开启后，返回应用需要指纹、面容或锁屏密码，并停用自动画中画。")).apply { pad(10,5) })
         val more = section(app,"关于")
-        more.add(item("refresh",t("检查更新"),"Hu · Android  ${BuildConfig.VERSION_NAME}") { a.support.checkUpdate() })
+        val preview = BuildConfig.NATIVE_PREVIEW
+        val edition = if (preview) t("原生预览版") else "Hu · Android"
+        more.add(item("refresh",t(if (preview) "版本与更新" else "检查更新"),"$edition  ${BuildConfig.VERSION_NAME}") {
+            a.support.checkUpdate()
+        })
         more.add(item("chart",t("诊断与反馈")) { a.support.feedback() })
         more.add(item("help",t("开源许可")) { a.support.licenses() })
     }

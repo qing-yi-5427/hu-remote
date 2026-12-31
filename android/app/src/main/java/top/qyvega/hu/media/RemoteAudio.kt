@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
@@ -17,12 +18,26 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 
+/** Decoder output boundary. A codec-only test can consume PCM in memory
+ * without constructing an AudioTrack or requesting audio focus. */
+internal interface PcmOutput : Closeable {
+    fun pcm(packet: ByteArray)
+    fun mute(value: Boolean)
+    fun flush()
+}
+
 /** 48 kHz stereo, one ten-millisecond AAC-ELD frame per binary message. */
 internal class RemoteAudio(
     context: Context,
     private val reply: (String) -> Unit,
     private val interrupted: () -> Unit,
-) : Closeable {
+    private val timing: OutputTiming?,
+    startMs: Int = PcmClock.BASE_MS,
+) : PcmOutput {
+    constructor(context: Context, reply: (String) -> Unit, interrupted: () -> Unit) :
+        this(context, reply, interrupted, null)
+
+    private val timestamp = if (timing != null) AudioTimestamp() else null
     private val manager = context.getSystemService(AudioManager::class.java)
     private val closed = AtomicBoolean()
     private val queue = AtomicInteger()
@@ -42,7 +57,7 @@ internal class RemoteAudio(
     private var nextReopen = 0L
     private var startFrames = 0
     private var reportedPlaying = false
-    private val clock = PcmClock()
+    private val clock = PcmClock(startMs)
     private var primeEpoch = 0
     private val prime = Runnable { guarded { startBuffered() } }
     private val attributes = AudioAttributes.Builder()
@@ -124,7 +139,12 @@ internal class RemoteAudio(
     private fun configureReserve(output: AudioTrack) {
         val frames = output.setBufferSizeInFrames(reserve)
         startFrames = minOf(if (frames > 0) frames else output.bufferSizeInFrames, reserve).coerceAtLeast(1)
-        if (Build.VERSION.SDK_INT >= 31) startFrames = output.setStartThresholdInFrames(startFrames)
+        // Keep the full device reserve. Only instrumentation requests an
+        // earlier start. Read back the accepted threshold instead of assuming
+        // an OEM device honored it.
+        if (Build.VERSION.SDK_INT >= 31) {
+            startFrames = output.setStartThresholdInFrames(minOf(startFrames, clock.baseMs * 48))
+        }
     }
 
     private fun guarded(action: () -> Unit) {
@@ -140,7 +160,7 @@ internal class RemoteAudio(
         if (!closed.get()) worker.post { guarded(action) }
     }
 
-    fun pcm(packet: ByteArray) {
+    override fun pcm(packet: ByteArray) {
         if (closed.get()) return
         val epoch = generation.current
         val focusId = generation.focusId
@@ -200,6 +220,7 @@ internal class RemoteAudio(
         underruns = previousUnderruns
         track = null
         MediaLifetime.release { output.release() }
+        timing?.reset()
         accepted = 0
         samples = 0
         deviceMs = 0
@@ -210,6 +231,7 @@ internal class RemoteAudio(
 
     private fun playPacket(packet: ByteArray, bytes: Int, pending: Int, epoch: Int) {
         var output = track ?: return
+        val firstFrame = accepted
         var priming = output.playState != AudioTrack.PLAYSTATE_PLAYING
         PcmWriter.drain(bytes, { cancelled(epoch) }, SystemClock::uptimeMillis, SystemClock::sleep,
             recover = { error ->
@@ -232,13 +254,33 @@ internal class RemoteAudio(
             output.write(packet, PcmClock.HEADER + offset, size, AudioTrack.WRITE_NON_BLOCKING)
         }
         if (cancelled(epoch)) return
+        if (accepted - firstFrame == PcmClock.SAMPLES.toLong()) {
+            timing?.accepted(packet, bytes, firstFrame)
+        }
         val playing = output.playState == AudioTrack.PLAYSTATE_PLAYING
         val notify = ++samples % 25 == 0 || samples == 1 || playing != reportedPlaying
         if (notify || samples % 5 == 0) {
             val current = max(underruns, previousUnderruns + output.underrunCount)
             if (current > underruns) clock.underrun(SystemClock.elapsedRealtime())
             underruns = current
-            val deviceFrames = (accepted - output.playbackHeadPosition.toLong()) and 0xffff_ffffL
+            val head = output.playbackHeadPosition.toLong()
+            if (playing && timing?.enabled == true && timestamp != null) {
+                val at = System.nanoTime()
+                timing.audio(head, at, accepted, at, estimate = true)
+                if (runCatching { output.getTimestamp(timestamp) }.getOrDefault(false)) {
+                    val now = System.nanoTime()
+                    timing.audio(timestamp.framePosition, timestamp.nanoTime, accepted, now, estimate = false)
+                    timing.track.observe(head, at, timestamp.framePosition, timestamp.nanoTime, accepted, now)
+                }
+                if (notify) {
+                    timing.track.configured(runCatching {
+                        TrackTiming.Settings(output.sampleRate, output.performanceMode, output.bufferCapacityInFrames,
+                            output.bufferSizeInFrames,
+                            if (Build.VERSION.SDK_INT >= 31) output.startThresholdInFrames else null)
+                    }.getOrNull())
+                }
+            }
+            val deviceFrames = (accepted - head) and 0xffff_ffffL
             deviceMs = (deviceFrames.coerceAtMost(output.bufferSizeInFrames.toLong()) / 48).toInt()
             if (notify) report(playing, pending, deviceMs)
         }
@@ -253,8 +295,10 @@ internal class RemoteAudio(
         reportedPlaying = playing
         dropped += overflow.getAndSet(0) * PcmClock.SAMPLES.toLong()
         val queuedMs = pending * 10 + deviceMs
+        val details = if (timing == null) "" else
+            " ${clock.baseMs} $startFrames ${clock.lengthened}"
         reply("9 $queuedMs ${clock.targetMs} $underruns $dropped ${if (playing) 1 else 0} ${pending * 10} " +
-            "${if (clock.correcting) 1 else 0} ${clock.trimmed} ${clock.shortened}")
+            "${if (clock.correcting) 1 else 0} ${clock.trimmed} ${clock.shortened}$details")
     }
 
     private fun reset() {
@@ -265,6 +309,7 @@ internal class RemoteAudio(
             output.flush()
             configureReserve(output)
         }
+        timing?.reset()
         accepted = 0
         deviceMs = 0
         samples = 0
@@ -278,7 +323,7 @@ internal class RemoteAudio(
         if (request != null) manager.abandonAudioFocusRequest(request)
     }
 
-    fun mute(value: Boolean) {
+    override fun mute(value: Boolean) {
         generation.invalidate(abandonFocus = value)
         run {
             if (muted == value) return@run
@@ -290,7 +335,7 @@ internal class RemoteAudio(
         }
     }
 
-    fun flush() {
+    override fun flush() {
         generation.invalidate()
         run { reset() }
     }

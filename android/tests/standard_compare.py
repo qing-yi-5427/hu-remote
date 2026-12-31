@@ -26,6 +26,7 @@ else:
 DEBUG = "top.qyvega.hu.debug"
 PACKAGES = (DEBUG, "top.qyvega.hu.preview", "top.qyvega.hu")
 RUNNER = DEBUG + ".test/androidx.test.runner.AndroidJUnitRunner"
+RATES = (60, 90, 120, 144)
 COUNTERS = ("motionSent", "motionSlots", "motionSeconds", "motionGe25ms", "motionOver50ms",
             "motionSlowSends", "keys", "pointers", "gestures", "frames")
 
@@ -35,7 +36,7 @@ def schedule(seed, pairs=4):
     return (first + first.translate(str.maketrans("AB", "BA")))[:pairs*2]
 
 
-def snapshot(path):
+def snapshot(path, fps=60):
     data = json.loads(path.read_text(encoding="utf-8"))
     if data.get("loopbackOnly") is not True or data.get("size") != [960, 600] or not data.get("sessions"):
         raise ValueError("expected a running loopback fixture")
@@ -43,17 +44,22 @@ def snapshot(path):
     if not (s.get("authenticated") and s.get("encrypted") and s.get("motionId") and
             type(s.get("motionNumbered")) is bool and type(s.get("motionGrid", False)) is bool and
             not s.get("motionKeyEcho") and not (s["motionNumbered"] and s.get("motionGrid")) and
-            s.get("motionRate") == 60 and s.get("virtual") is False and not s.get("closed") and
+            fps in RATES and s.get("motionRate") == fps and s.get("virtual") is False and not s.get("closed") and
+            (fps == 60 or "motionGe1_5T" in s) and
             not s.get("error") and s.get("phase") == "streaming" and all(k in s for k in COUNTERS)):
-        raise ValueError("expected an encrypted shared 60 Hz motion fixture")
+        raise ValueError(f"expected an encrypted shared {fps} Hz motion fixture")
     return s
 
 
-def assess(a, b, sf, load, ceiling, pre):
-    if (a["motionId"] != b["motionId"] or a["motionNumbered"] != b["motionNumbered"] or
+def assess(a, b, sf, load, ceiling, pre, fps=60):
+    if (fps not in RATES or a.get("motionRate") != fps or b.get("motionRate") != fps or
+            a["motionId"] != b["motionId"] or a["motionNumbered"] != b["motionNumbered"] or
             a.get("motionGrid", False) != b.get("motionGrid", False)):
         raise ValueError("fixture changed during measurement")
-    delta = {k: b[k] - a[k] for k in COUNTERS}
+    counters = COUNTERS if fps == 60 else COUNTERS + ("motionGe1_5T",)
+    if any(key not in a or key not in b for key in counters):
+        raise ValueError("missing source timing")
+    delta = {k: b[k] - a[k] for k in counters}
     sent, elapsed = delta["motionSent"], delta["motionSeconds"]
     if (any(not math.isfinite(v) or v < 0 for v in delta.values()) or
             not elapsed or not sent or delta["motionSlots"] < sent):
@@ -62,11 +68,12 @@ def assess(a, b, sf, load, ceiling, pre):
     flags = []
     if abs(elapsed - sf["seconds"]) > 1.2:  # fixture publishes once per second
         flags.append("source-window")
-    if abs(sent / elapsed - 60) > .25 or delta["skipped"]:
+    if abs(sent / elapsed - fps) > .25 or delta["skipped"]:
         flags.append("source-slots")
-    if delta["motionGe25ms"] or delta["motionOver50ms"] or delta["motionSlowSends"]:
+    if (delta["motionGe25ms"] or delta["motionOver50ms"] or delta["motionSlowSends"] or
+            delta.get("motionGe1_5T")):
         flags.append("source-jitter")
-    if not sf["refreshHz"] or abs(sf["refreshHz"] - 60) > .6:
+    if not sf["refreshHz"] or abs(sf["refreshHz"] - fps) > .6:
         flags.append("refresh")
     if any(delta[k] for k in ("keys", "pointers", "gestures", "frames")) or any(
             s["held"] or s["buttons"] for s in (a, b)):
@@ -130,7 +137,8 @@ def cpu_samples(stop, load, limit=None):
 
 
 def sample(args, layer, session, pre):
-    start = snapshot(args.report)
+    fps = getattr(args, "fps", 60)
+    start = snapshot(args.report, fps)
     if start["motionId"] != session:
         raise ValueError("fixture changed during warmup")
     stop, load = threading.Event(), []
@@ -138,11 +146,11 @@ def sample(args, layer, session, pre):
         monitor = pool.submit(cpu_samples, stop, load)
         try:
             sf = surface_rate.measure(args.serial, layer, args.seconds, buckets=True)
-            end = snapshot(args.report)
+            end = snapshot(args.report, fps)
         finally:
             stop.set()
         monitor.result()
-    return assess(start, end, sf, load, args.ceiling, pre)
+    return assess(start, end, sf, load, args.ceiling, pre, fps)
 
 
 def active_layer(listing, package):
@@ -180,13 +188,13 @@ class Emulator:
         return subprocess.check_output(self.adb + ["shell", shlex.join(args)], encoding="utf-8",
                                        stderr=subprocess.DEVNULL, timeout=timeout).strip()
 
-    def environment(self):
+    def environment(self, port=15900):
         sh = self.shell
         if (sh("getprop", "ro.kernel.qemu") != "1" or sh("cmd", "connectivity", "airplane-mode") != "enabled"
                 or sh("settings", "get", "global", "wifi_on") not in ("0", "3")):
             raise RuntimeError("use a disposable offline emulator with airplane mode on and Wi-Fi off")
         mappings = subprocess.check_output(self.adb + ["reverse", "--list"], encoding="utf-8", timeout=8)
-        if not any(row.split()[-2:] == ["tcp:15900", "tcp:15900"] for row in mappings.splitlines()):
+        if not any(row.split()[-2:] == ["tcp:15900", f"tcp:{port}"] for row in mappings.splitlines()):
             raise RuntimeError("expected the loopback fixture reverse mapping on port 15900")
         version = re.search(r"Current WebView package.*?,\s*([\d.]+)", sh("dumpsys", "webviewupdate"))
         abi = sh("getprop", "ro.product.cpu.abi")
@@ -205,12 +213,12 @@ class Emulator:
             raise ValueError("APK hash unavailable")
         return digest
 
-    def instrument(self, variant, seconds):
+    def instrument(self, variant, seconds, runner=RUNNER):
         output = self.shell("am", "instrument", "-w", "-e", "class",
                             "top.qyvega.hu.ViewerAndroidTest#encryptedDesktop",
                             "-e", "huMacFixture", "true", "-e", "huStandardProfile", variant,
                             "-e", "huStandardSeconds", str(seconds), "-e", "huStandardAuto", "true",
-                            RUNNER, timeout=seconds + 60)
+                            runner, timeout=seconds + 60)
         if "OK (1 test)" not in output:
             # Keep the fixture's private URL and all instrumentation logs local.
             for reason in ("WebView profile modules unavailable", "Expected encrypted standard WebView fixture"):
@@ -218,8 +226,8 @@ class Emulator:
                     raise RuntimeError(reason)
             raise RuntimeError("profile instrumentation failed")
 
-    def profile(self):
-        return json.loads(self.shell("run-as", DEBUG, "cat", "files/standard-profile.json"))
+    def profile(self, package=DEBUG):
+        return json.loads(self.shell("run-as", package, "cat", "files/standard-profile.json"))
 
 
 def stages(raw, variant):

@@ -288,8 +288,14 @@ impl Run {
         if let Some(viewer) = viewer {
             let frames = viewer.qa_frames();
             self.metrics.frame_batches_applied = frames.applied;
-            self.metrics.first_frame_applied_ms = frames.first.map(milliseconds);
-            self.metrics.last_frame_applied_ms = frames.last.map(milliseconds);
+            // Reconnection replaces the Viewer. Keep the first wait and
+            // the last applied frame while the new route is still empty.
+            if let Some(first) = frames.first {
+                self.metrics
+                    .first_frame_applied_ms
+                    .get_or_insert_with(|| milliseconds(first));
+                self.metrics.last_frame_applied_ms = frames.last.map(milliseconds);
+            }
             self.metrics.framebuffer_pixels = [frames.width, frames.height];
         }
         let screenshot = ctx.input(|input| {

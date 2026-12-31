@@ -3,11 +3,18 @@ name = "ard-core"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+qa = ["feedback-clock"]
+feedback-clock = []
+
 [dependencies]
 ard-resolve = { path = "../ard-resolve" }
 aes = { version = "0.8", features = ["zeroize"] }
 des = "0.8"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+hmac = "0.12"
+mio = { version = "1", features = ["net", "os-poll"] }
+unicode-normalization = "0.1"
 md-5 = "0.10"
 num-bigint = "0.4"
 rand = "0.8"
@@ -15,9 +22,12 @@ rsa = "0.9"
 sha1 = "0.10"
 sha2 = "0.10"
 tempfile = "3"
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 subtle = "2"
 zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_IO"] }
 
 [dev-dependencies]
 miniz_oxide = "0.9"

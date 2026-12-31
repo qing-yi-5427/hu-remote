@@ -6,8 +6,11 @@ mod home;
 mod i18n;
 mod input;
 mod licenses;
+mod native_audio;
 mod profile_save;
 mod profiles;
+mod quality;
+mod studio;
 mod studio_launch;
 use profile_save::PendingProfileSave;
 #[cfg(test)]
@@ -78,17 +81,18 @@ impl Startup {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Verification {
     UnlockApp,
     EnableAppLock,
     DisableAppLock,
-    TypePassword,
+    TypePassword(ard_core::TypingPermit),
 }
 
 struct Notice {
     text: String,
     error: bool,
+    invalid_field: Option<home::LoginField>,
 }
 
 struct App {
@@ -99,13 +103,15 @@ struct App {
     path: Option<PathBuf>,
     profiles: Vec<Profile>,
     discovered: Vec<Discovered>,
-    scanning: Option<Receiver<Result<Vec<Discovered>, String>>>,
+    scanning: Option<home::DiscoveryScan>,
+    discovery_choice: Option<Discovered>,
     discovery_started: bool,
     discovery_message: String,
     profile: Profile,
     fixed_window_input: String,
     password: Zeroizing<String>,
     password_visible: bool,
+    reset_password_editor: bool,
     credential_source: Option<Profile>,
     preference_base: Option<Profile>,
     advanced: bool,
@@ -113,14 +119,15 @@ struct App {
     filter: String,
     preference_error: Option<String>,
     confirm_rebind: bool,
-    focus_address: bool,
-    stable_since: Option<Instant>,
+    connection_guide: bool,
+    form_focus: Option<home::LoginField>,
+    pending_clock: viewer::SessionClock,
     studio_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     studio_login: Option<Receiver<bool>>,
     studio_phase: Option<Receiver<&'static str>>,
     studio_progress: String,
     remember_after_login: bool,
-    session_clipboard: Option<bool>,
+    resume_view: Option<viewer::ViewPosition>,
     delete_confirmation: bool,
     wake: Option<Receiver<Result<(), String>>>,
     profile_save: Option<PendingProfileSave>,
@@ -145,7 +152,7 @@ struct App {
     lock_enabled: bool,
     locked: bool,
     verify: Option<(Verification, Receiver<Result<(), String>>)>,
-    confirm_type: bool,
+    confirm_type: Option<ard_core::TypingPermit>,
     #[cfg(feature = "qa")]
     qa: Option<qa::Run>,
 }
@@ -205,12 +212,14 @@ impl App {
             profiles: Vec::new(),
             discovered: Vec::new(),
             scanning: None,
+            discovery_choice: None,
             discovery_started: false,
             discovery_message: String::new(),
             profile: Profile::default(),
             fixed_window_input: FixedWindowSize::default().to_string(),
             password: Zeroizing::new(String::new()),
             password_visible: false,
+            reset_password_editor: false,
             credential_source: None,
             preference_base: None,
             advanced: false,
@@ -218,14 +227,15 @@ impl App {
             filter: String::new(),
             preference_error: None,
             confirm_rebind: false,
-            focus_address: false,
-            stable_since: None,
+            connection_guide: false,
+            form_focus: None,
+            pending_clock: viewer::SessionClock::begin(),
             studio_cancel: None,
             studio_login: None,
             studio_phase: None,
             studio_progress: String::new(),
             remember_after_login: false,
-            session_clipboard: None,
+            resume_view: None,
             delete_confirmation: false,
             wake: None,
             profile_save: None,
@@ -250,7 +260,7 @@ impl App {
             lock_enabled: locked,
             locked,
             verify: None,
-            confirm_type: false,
+            confirm_type: None,
             #[cfg(feature = "qa")]
             qa: qa::Run::from_args(),
         };
@@ -328,7 +338,15 @@ impl App {
         }
     }
 
+    fn clear_login_password(&mut self) {
+        self.password.zeroize();
+        self.password_visible = false;
+        self.credential_source = None;
+        self.reset_password_editor = true;
+    }
+
     fn select_profile(&mut self, profile: Profile) {
+        self.form_focus = None;
         let refresh = self.preference_base.is_some() && profile.id == self.profile.id;
         let result = self.flush_preferences();
         if let Err(error) = &result
@@ -349,9 +367,7 @@ impl App {
         };
         self.fixed_window_input = profile.fixed_window.to_string();
         self.profile = profile;
-        self.password.zeroize();
-        self.password_visible = false;
-        self.credential_source = None;
+        self.clear_login_password();
         self.preference_error = None;
         self.advanced = self.profile.advanced_open;
         self.scroll_advanced = false;
@@ -384,28 +400,6 @@ impl App {
         }
     }
 
-    fn select_discovered(&mut self, index: usize) {
-        let found = &self.discovered[index];
-        let hostname = found.hostname.trim_end_matches('.');
-        let preferred_host = if hostname.is_empty() {
-            &found.host
-        } else {
-            hostname
-        };
-        let existing = self.profiles.iter().find(|profile| {
-            (profile.host.eq_ignore_ascii_case(&found.host)
-                || profile.host.eq_ignore_ascii_case(preferred_host))
-                && profile.port == found.port.to_string()
-        });
-        let profile = existing.cloned().unwrap_or_else(|| Profile {
-            name: found.name.clone(),
-            host: preferred_host.to_owned(),
-            port: found.port.to_string(),
-            ..Profile::default()
-        });
-        self.select_profile(profile);
-    }
-
     fn apply_startup(&mut self, ctx: &egui::Context) {
         let Some(startup) = self.launch.take() else {
             return;
@@ -418,7 +412,7 @@ impl App {
             let by_id = self.profiles.iter().find(|p| p.id == key);
             let by_name = || self.profiles.iter().find(|p| p.title() == key);
             if let Some(profile) = by_id.or_else(by_name).cloned() {
-                self.select_profile(profile);
+                self.choose_profile(profile);
                 if !self.password.is_empty() {
                     self.connect(ctx);
                 }
@@ -438,14 +432,15 @@ impl App {
                     _ => Auth::Mac,
                 };
                 self.profile.clipboard = false;
-                self.profile.reconnect = false;
+                self.profile.reconnect = std::env::var_os("MACDESK_QA_RECONNECT").is_some();
                 let studio = std::env::var_os("MACDESK_QA_STUDIO").is_some();
                 self.profile.screen = if studio {
                     ScreenMode::Dynamic
                 } else {
                     ScreenMode::Original
                 };
-                self.profile.reduced_color = std::env::var_os("MACDESK_QA_REDUCED_COLOR").is_some();
+                self.profile.quality = std::env::var_os("MACDESK_QA_REDUCED_COLOR")
+                    .map(|_| ard_core::FrameQuality::ReducedColor);
                 self.password =
                     Zeroizing::new(std::env::var("MACDESK_QA_PASSWORD").unwrap_or_default());
                 if !studio {
@@ -461,6 +456,7 @@ impl App {
         self.status = Some(Notice {
             text: t(&text).to_owned(),
             error: true,
+            invalid_field: None,
         });
     }
 
@@ -468,18 +464,8 @@ impl App {
         self.status = Some(Notice {
             text: text.into(),
             error: false,
+            invalid_field: None,
         });
-    }
-
-    fn scan(&mut self, ctx: &egui::Context) {
-        if self.scanning.is_some() {
-            return;
-        }
-        self.discovery_message.clear();
-        self.discovery_started = true;
-        self.scanning = Some(background(ctx, || {
-            ard_links::discover(Duration::from_secs(3)).map_err(|error| error.to_string())
-        }));
     }
 
     fn wake_mac(&mut self, ctx: &egui::Context) {
@@ -606,6 +592,14 @@ impl App {
         {
             command.arg("--codec").arg(codec);
         }
+        if !cfg!(feature = "legacy") && high_performance && direct {
+            if !self.profile.allow_standard_fallback {
+                command.args(["--standard-fallback", "0"]);
+            }
+            if self.profile.mute_on_connect {
+                command.args(["--mute-on-connect", "1"]);
+            }
+        }
         if high_performance && direct && self.profile.keep_awake {
             let username = self.profile.username.trim();
             if username.is_empty() {
@@ -631,11 +625,18 @@ impl App {
             command.args(["--clipboard-to-windows", "0"]);
         }
         command.args(["--modifier-layout", self.profile.modifier_layout().as_str()]);
+        if self.profile.reverse_scroll {
+            command.args(["--reverse-scroll", "1"]);
+        }
         if !self.profile.reconnect {
             command.arg("--reconnect").arg("0");
         }
-        if self.profile.reduced_color {
-            command.arg("--reduced-color").arg("1");
+        if let Some(choice) = self.profile.quality {
+            if choice == ard_core::FrameQuality::ReducedColor {
+                command.arg("--reduced-color").arg("1");
+            } else if !cfg!(feature = "legacy") {
+                command.args(["--standard-quality", choice.code()]);
+            }
         }
         if let Some(ssh) = ssh {
             command
@@ -681,7 +682,11 @@ impl App {
             command,
             host: destination.host,
             credentials,
-            local_video: high_performance && direct,
+            local_video: high_performance
+                && direct
+                && (cfg!(feature = "legacy")
+                    || (self.native_gpu != Some(false)
+                        && std::env::var_os("HU_REMOTE_DISABLE_NVDEC").is_none())),
         })
     }
 
@@ -707,14 +712,132 @@ impl App {
             Ok(mut plan) => {
                 if !compatibility {
                     plan.profile.virtual_display = false;
+                    if !cfg!(feature = "legacy") && self.profile.auth == Auth::Mac {
+                        // Keep the original viewer's combined desktop, full
+                        // color and window controls on the existing socket.
+                        plan.advanced = Some(ard_core::AdvancedOptions {
+                            view_only: plan.profile.read_only,
+                            ..Default::default()
+                        });
+                    }
                 }
                 plan.discovery_hint = connection::discovery_hint(&self.discovered, &plan.main);
                 self.plan = Some(plan);
-                self.session_clipboard = None;
+                self.resume_view = None;
                 self.retries = 0;
+                self.pending_clock = viewer::SessionClock::begin();
                 self.start_task(ctx);
             }
             Err(error) => self.fail(error),
+        }
+    }
+
+    fn original_ended(&mut self, ctx: &egui::Context, reason: String, end: connection::End) {
+        self.task = None;
+        if let (Some(mut viewer), Some(plan)) = (self.viewer.take(), &mut self.plan) {
+            let now = Instant::now();
+            if viewer
+                .clock
+                .ready_since
+                .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(10))
+            {
+                self.retries = 0;
+            }
+            self.pending_clock = viewer.clock.interrupted(now);
+            self.resume_view = Some(viewer.view_position());
+            plan.profile.clipboard = viewer.clipboard_enabled();
+            plan.profile.quality = viewer.profile.quality;
+            if let Some(ext) = &mut plan.advanced {
+                ext.resume_monitor = viewer.control.monitor_choice();
+                // Keep the login grant immutable. A temporary pause must
+                // already be effective when the next socket requests control.
+                ext.resume_as_viewer = !ext.view_only && viewer.profile.read_only;
+            }
+            let _ = viewer.stop();
+        }
+        self.confirm_type = None;
+        if matches!(&self.verify, Some((Verification::TypePassword(_), _))) {
+            self.verify = None;
+        }
+        let reconnect = self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.profile.reconnect);
+        if let Some(wait) = retry_delay(
+            reconnect,
+            end.retryable(self.retries.into()),
+            end.established(),
+            self.retries,
+        ) {
+            self.retries += 1;
+            self.retry_at = Some(Instant::now() + wait);
+            self.inform(tf(
+                "重连尝试 {}/{} · {}",
+                &[&self.retries, &MAX_RETRIES, &reason],
+            ));
+            ctx.request_repaint_after(wait);
+        } else {
+            self.stop(ctx);
+            self.fail(reason);
+        }
+    }
+
+    /// Keep the original viewport throughout an automatic retry. The old
+    /// viewer, its inputs and the remote pixels are already gone.
+    fn reconnecting(&mut self, ctx: &egui::Context) {
+        let title = if let Some(at) = self.retry_at {
+            let remaining = at.saturating_duration_since(Instant::now());
+            let seconds = remaining.as_secs_f32().ceil() as u64;
+            ctx.request_repaint_after(
+                remaining.saturating_sub(Duration::from_secs(seconds.saturating_sub(1))),
+            );
+            tf("{} 秒后重新连接", &[&seconds])
+        } else {
+            t("正在重新连接…").to_owned()
+        };
+        let retry_now = self.retry_at.is_some()
+            && self.task.is_none()
+            && self
+                .plan
+                .as_ref()
+                .is_some_and(|p| !p.profile.virtual_display);
+        let mut cancel = ctx.input(|i| i.focused && i.key_pressed(egui::Key::Escape));
+        let mut resume = false;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space((ui.available_height() - 126.).max(0.) / 2.);
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Image::new(&self.brand_icon).fit_to_exact_size(vec2(30., 30.)));
+                theme::heading(ui, &title, 18.);
+                if let Some(reason) = &self.status {
+                    let message = egui::RichText::new(&reason.text).color(theme::palette(ui).muted);
+                    ui.add(egui::Label::new(message).truncate())
+                        .on_hover_text(&reason.text);
+                }
+                ui.add_space(10.);
+                if retry_now {
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+                        ui.allocate_ui_with_layout(
+                            vec2(width, 34.),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| cancel |= theme::button(ui, t("取消重连"), false).clicked(),
+                        );
+                        resume = theme::button(ui, t("立即重连"), true).clicked();
+                    });
+                } else {
+                    cancel |= theme::button(ui, t("取消重连"), false).clicked();
+                }
+            });
+        });
+        if cancel {
+            self.stop(ctx);
+            self.inform(t("连接已取消。"));
+            ctx.request_repaint();
+        } else if resume {
+            // Expedite the existing attempt. Keep the retry count, session choices
+            // and the usual single dial path in poll().
+            self.retry_at = Some(Instant::now());
+            ctx.request_repaint();
         }
     }
 
@@ -725,23 +848,22 @@ impl App {
         match connection::start(plan, ctx) {
             Ok(task) => self.task = Some(task),
             Err(error) => {
+                self.stop(ctx);
                 self.fail(tf("无法启动连接。{}", &[&error]));
-                self.plan = None;
             }
         }
     }
 
     fn stop(&mut self, ctx: &egui::Context) {
         if let Some(mut viewer) = self.viewer.take() {
-            viewer.stop();
+            let _ = viewer.stop();
         }
         self.task = None;
         self.plan = None;
         self.retry_at = None;
-        self.stable_since = None;
-        self.session_clipboard = None;
-        self.confirm_type = false;
-        if matches!(&self.verify, Some((Verification::TypePassword, _))) {
+        self.resume_view = None;
+        self.confirm_type = None;
+        if matches!(&self.verify, Some((Verification::TypePassword(_), _))) {
             self.verify = None;
         }
         self.reset_mode(ctx);
@@ -783,6 +905,12 @@ impl App {
     }
 
     fn mark_original_window(&mut self, ctx: &egui::Context) {
+        if self.launcher_restore.is_some() {
+            if self.status.as_ref().is_some_and(|n| !n.error) {
+                self.status = None;
+            }
+            return;
+        }
         let normal = self
             .fullscreen_restore
             .clone()
@@ -837,8 +965,10 @@ impl App {
                 self.placement.exit_fullscreen(ctx, self.hwnd, restore, min);
             }
         }
-        if let Some(viewer) = &mut self.viewer {
+        if self.launcher_restore.is_some() {
             window::set_resize_border(self.hwnd, !enable);
+        }
+        if let Some(viewer) = &mut self.viewer {
             viewer.fullscreen_changed(ctx, enable);
         }
     }
@@ -903,9 +1033,9 @@ impl App {
                     .plan
                     .as_ref()
                     .is_some_and(|plan| plan.profile.auth == Auth::Mac)
-                    && self.viewer.as_ref().is_some_and(Viewer::can_type)
+                    && let Some(viewer) = self.viewer.as_ref().filter(|v| v.can_type())
                 {
-                    self.confirm_type = true;
+                    self.confirm_type = viewer.control.typing_permit();
                 }
             }
             Action::Studio => self.launch_studio(ctx, false),
@@ -924,7 +1054,7 @@ impl App {
             return;
         }
         let message = match action {
-            Verification::TypePassword => t("验证身份以在 Mac 中输入密码"),
+            Verification::TypePassword(_) => t("验证身份以在 Mac 中输入密码"),
             Verification::UnlockApp => t("验证身份以解锁互"),
             _ => t("验证身份以更改互的启动保护"),
         };
@@ -998,28 +1128,24 @@ impl App {
                 }
             }
         }
-        if let Some(result) = self.scanning.as_ref().and_then(poll_background) {
-            self.scanning = None;
-            match result {
-                Ok(devices) => self.discovered = devices,
-                Err(error) => self.discovery_message = tf("局域网查找失败。{}", &[&error]),
-            }
-        }
+        self.poll_discovery();
         if let Some(result) = self.wake.as_ref().and_then(poll_background) {
             self.wake = None;
             self.wake_status = Some(match result {
                 Ok(()) => Notice {
                     text: t("唤醒请求已发送，可稍后尝试连接。").into(),
                     error: false,
+                    invalid_field: None,
                 },
                 Err(error) => Notice {
                     text: tf("无法发送唤醒请求。{}", &[&error]),
                     error: true,
+                    invalid_field: None,
                 },
             });
         }
         if let Some((action, result)) = self.verify.as_ref().and_then(|(action, receiver)| {
-            poll_background(receiver).map(|result| (*action, result))
+            poll_background(receiver).map(|result| (action.clone(), result))
         }) {
             self.verify = None;
             match (action, result) {
@@ -1036,12 +1162,13 @@ impl App {
                     Ok(()) => self.inform(t("已关闭启动保护。")),
                     Err(error) => self.fail(error),
                 },
-                (Verification::TypePassword, Ok(())) => {
+                (Verification::TypePassword(permit), Ok(())) => {
                     if let (Some(viewer), Some(plan)) = (&mut self.viewer, &self.plan)
-                        && viewer.can_type()
-                        && plan.profile.auth == Auth::Mac
+                        && (!viewer.can_type()
+                            || plan.profile.auth != Auth::Mac
+                            || !viewer.type_verified_password(&plan.password, &permit))
                     {
-                        viewer.type_verified_password(&plan.password);
+                        viewer.show_notice(ctx, t("会话已改变，未输入密码。"));
                     }
                 }
                 (_, Err(error)) => {
@@ -1054,11 +1181,7 @@ impl App {
             }
         }
         for handled in 1..=connection::UPDATE_CAPACITY {
-            let Some(update) = self
-                .task
-                .as_ref()
-                .and_then(|task| task.updates.try_recv().ok())
-            else {
+            let Some(update) = self.task.as_ref().and_then(connection::Task::next_update) else {
                 break;
             };
             if handled == connection::UPDATE_CAPACITY {
@@ -1096,11 +1219,15 @@ impl App {
                         if self.mode.fullscreen {
                             viewer.fullscreen_changed(ctx, true);
                         }
-                        if let Some(sync) = self.session_clipboard {
-                            viewer.set_clipboard(sync);
+                        if let Some(ext) = &plan.advanced {
+                            viewer.enable_exchange(self.hwnd);
+                            viewer.profile.read_only |= ext.resume_as_viewer;
                         }
+                        if let Some(view) = self.resume_view.take() {
+                            viewer.restore_view(view);
+                        }
+                        viewer.clock = self.pending_clock;
                         self.viewer = Some(viewer);
-                        self.stable_since = None;
                         self.note_recent();
                     }
                     self.password_visible = false;
@@ -1115,50 +1242,8 @@ impl App {
                         viewer.receive_clipboard(ctx, reply);
                     }
                 }
-                Update::Ended {
-                    reason,
-                    established,
-                    retryable,
-                } => {
-                    self.task = None;
-                    if let Some(viewer) = &self.viewer {
-                        self.session_clipboard = Some(viewer.clipboard_enabled());
-                    }
-                    if self
-                        .stable_since
-                        .take()
-                        .is_some_and(|start| start.elapsed() >= Duration::from_secs(10))
-                    {
-                        self.retries = 0;
-                    }
-                    self.viewer = None;
-                    self.confirm_type = false;
-                    if matches!(&self.verify, Some((Verification::TypePassword, _))) {
-                        self.verify = None;
-                    }
-                    self.reset_mode(ctx);
-                    let reconnect = self
-                        .plan
-                        .as_ref()
-                        .is_some_and(|plan| plan.profile.reconnect);
-                    if let Some(wait) = retry_delay(reconnect, retryable, established, self.retries)
-                    {
-                        self.retries += 1;
-                        self.retry_at = Some(Instant::now() + wait);
-                        self.inform(tf(
-                            "连接中断（{}/{}）· {}",
-                            &[&self.retries, &MAX_RETRIES, &reason],
-                        ));
-                        ctx.request_repaint_after(wait);
-                    } else {
-                        self.plan = None;
-                        self.fail(reason);
-                    }
-                }
+                Update::Ended { reason, end } => self.original_ended(ctx, reason, end),
             }
-        }
-        if self.viewer.as_ref().is_some_and(Viewer::has_frame) {
-            self.stable_since.get_or_insert_with(Instant::now);
         }
         if let Some(when) = self.retry_at {
             let now = Instant::now();
@@ -1275,6 +1360,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(viewer) = &mut self.viewer {
+            viewer.input.reconcile_buttons(ctx, input);
+        }
+    }
+
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
@@ -1325,7 +1416,7 @@ impl eframe::App for App {
             self.apply_startup(ctx);
         }
         // Ctrl +/- and Ctrl+0 in the viewer belong to Mac, not egui's local UI zoom.
-        ctx.options_mut(|options| options.zoom_with_keyboard = self.viewer.is_none());
+        ctx.options_mut(|options| options.zoom_with_keyboard = self.launcher_restore.is_none());
         if self.viewer.is_none() && window::fullscreen_pressed(ctx) {
             self.set_fullscreen(ctx, !self.mode.fullscreen);
         }
@@ -1335,11 +1426,14 @@ impl eframe::App for App {
         if self.locked {
             self.locked_ui(ctx);
         } else if let Some(viewer) = &mut self.viewer {
-            let modal = self.confirm_type || self.verify.is_some();
-            if let Some(action) = viewer.ui(ctx, self.mode, modal) {
+            let modal = self.confirm_type.is_some() || self.verify.is_some();
+            viewer.tick_exchange(ctx, modal);
+            if let Some(action) = viewer.ui(ctx, self.mode, modal || viewer.exchanging()) {
                 self.viewer_action(ctx, action);
             }
             self.unlock_dialog(ctx);
+        } else if self.launcher_restore.is_some() {
+            self.reconnecting(ctx);
         } else if let Some(licenses) = &mut self.licenses {
             let state = licenses.show(ctx);
             if state.back_clicked {
@@ -1365,7 +1459,7 @@ impl Drop for App {
         self.placement
             .leave_original(self.hwnd, self.mode.mini || self.mode.fullscreen);
         if let Some(viewer) = &mut self.viewer {
-            viewer.stop();
+            let _ = viewer.stop();
         }
         if let Some(save) = self.profile_save.take() {
             // Also keep the credential and configuration writes together if the windowing host exits early.
@@ -1406,8 +1500,19 @@ fn poll_background<T>(receiver: &Receiver<Result<T, String>>) -> Option<Result<T
 
 fn main() -> eframe::Result {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--studio") {
+    let first = args.next();
+    if first.as_deref() == Some("--hu-probe-hevc") {
+        studio::probe_hevc(args.next().as_deref() == Some("--software"));
+    }
+    if first.as_deref() == Some("--native-studio") {
+        return studio::run(args);
+    }
+    if first.as_deref() == Some("--studio") {
+        #[cfg(feature = "legacy")]
         macdesk_studio::run_cli(args);
+        #[cfg(not(feature = "legacy"))]
+        return studio::run(args);
+        #[cfg(feature = "legacy")]
         return Ok(());
     }
     let initial_size = vec2(1000.0, 650.0);
@@ -1422,7 +1527,7 @@ fn main() -> eframe::Result {
             .with_inner_size(initial_size)
             .with_min_inner_size(min_size)
             .with_decorations(false)
-            .with_drag_and_drop(false)
+            .with_drag_and_drop(!cfg!(feature = "legacy"))
             .with_icon(icon.clone()),
         centered: true,
         ..Default::default()
@@ -1486,7 +1591,7 @@ mod launcher_tests {
         launcher_at(path, startup)
     }
 
-    fn launcher_at(path: std::path::PathBuf, startup: Startup) -> (App, egui::Context) {
+    pub(super) fn launcher_at(path: std::path::PathBuf, startup: Startup) -> (App, egui::Context) {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let icon = egui::IconData {
@@ -1515,6 +1620,303 @@ mod launcher_tests {
         let mut args = launch.command.get_args();
         args.find(|arg| *arg == setting)?;
         args.next().map(|arg| arg.to_string_lossy().into_owned())
+    }
+
+    fn login_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, super::HOME_MIN)),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.home(ctx),
+        );
+    }
+
+    #[test]
+    fn explicit_selection_focuses_the_missing_login_without_connecting() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let mut choose = |p: Profile, user: &str, password: &str| {
+            app.choose_profile(p);
+            login_frame(&mut app, &ctx, vec![]);
+            login_frame(&mut app, &ctx, vec![egui::Event::Text("typed".into())]);
+            assert!(app.task.is_none() && app.studio.is_none());
+            assert!(!app.password_visible);
+            assert_eq!(app.profile.username, user);
+            assert_eq!(app.password.as_str(), password);
+        };
+        let mut p = profile("test", "Desk", "desk.local");
+        choose(p.clone(), "fixture-user", "typed");
+        p.username.clear();
+        choose(p.clone(), "typed", "");
+        p.auth = super::Auth::Vnc;
+        p.screen = ScreenMode::Original;
+        choose(p, "", "typed");
+    }
+
+    #[test]
+    fn address_edits_keep_the_port_visible_and_clear_a_previous_login() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        app.choose_profile(Profile::default());
+        app.profile.port = "5902".into();
+        login_frame(&mut app, &ctx, vec![]);
+        let link = "vnc://Mini.local:5905/";
+        login_frame(&mut app, &ctx, vec![egui::Event::Paste(link.into())]);
+        assert_eq!(
+            (&*app.profile.host, &*app.profile.port),
+            ("Mini.local", "5905")
+        );
+        assert!(app.task.is_none() && app.studio.is_none());
+        app.password.push_str("synthetic");
+        app.credential_source = Some(app.profile.clone());
+        login_frame(&mut app, &ctx, vec![egui::Event::Text(":5".into())]);
+        assert_eq!(
+            (&*app.profile.host, &*app.profile.port),
+            ("Mini.local:5", "5905")
+        );
+        assert!(app.password.is_empty() && app.credential_source.is_none());
+        login_frame(&mut app, &ctx, vec![egui::Event::Text("909".into())]);
+        login_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        login_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            (&*app.profile.host, &*app.profile.port),
+            ("Mini.local", "5909")
+        );
+    }
+
+    #[test]
+    fn keyboard_login_repairs_the_port_then_visits_account_and_password() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        app.choose_profile(Profile::default());
+        app.profile.port.clear();
+        login_frame(&mut app, &ctx, vec![]);
+        let enter = |app: &mut App, text: &str| {
+            login_frame(app, &ctx, vec![egui::Event::Text(text.into())]);
+            let key = |pressed, repeat| egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat,
+                modifiers: egui::Modifiers::NONE,
+            };
+            login_frame(app, &ctx, vec![key(true, false)]);
+            login_frame(app, &ctx, vec![]);
+            // Holding Enter must not step through the next input.
+            login_frame(app, &ctx, vec![key(true, true)]);
+            login_frame(app, &ctx, vec![key(false, false)]);
+            login_frame(
+                app,
+                &ctx,
+                vec![egui::Event::Ime(egui::ImeEvent::Disabled), key(true, false)],
+            );
+            login_frame(app, &ctx, vec![key(false, false)]);
+            assert!(app.task.is_none() && app.studio.is_none());
+        };
+        enter(&mut app, "example.invalid");
+        assert!(app.status.as_ref().is_some_and(|n| n.error));
+        enter(&mut app, "5902");
+        assert_eq!(app.profile.port, "5902");
+        assert!(app.status.is_none());
+        enter(&mut app, "fixture");
+        assert_eq!(app.profile.username, "fixture");
+        login_frame(&mut app, &ctx, vec![egui::Event::Text("private".into())]);
+        assert_eq!(app.password.as_str(), "private");
+        assert!(!app.password_visible && app.studio.is_none() && app.task.is_none());
+
+        app.credential_source = Some(app.profile.clone());
+        app.form_focus = Some(super::home::LoginField::Account);
+        login_frame(&mut app, &ctx, vec![]);
+        enter(&mut app, "-new");
+        assert!(app.password.is_empty() && app.credential_source.is_none());
+        assert!(ctx.memory(|m| m.has_focus(super::home::password_id())));
+    }
+
+    #[test]
+    fn password_editor_is_private_to_the_current_focused_login() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        first_screen(&mut app, &ctx);
+        let id = super::home::password_id();
+        let edit = |app: &mut App| {
+            ctx.memory_mut(|m| m.request_focus(id));
+            app.password_visible = true;
+            app.password.push_str("fixture");
+            first_screen(app, &ctx);
+            assert!(egui::TextEdit::load_state(&ctx, id).is_some());
+        };
+        edit(&mut app);
+        app.select_profile(Profile::default());
+        first_screen(&mut app, &ctx);
+        assert!(app.password.is_empty() && !app.password_visible);
+        assert!(egui::TextEdit::load_state(&ctx, id).is_none());
+        edit(&mut app);
+        let _ = ctx.run(
+            egui::RawInput {
+                focused: false,
+                ..Default::default()
+            },
+            |ctx| app.home(ctx),
+        );
+        assert_eq!(&*app.password, "fixture");
+        assert!(!app.password_visible);
+        assert!(egui::TextEdit::load_state(&ctx, id).is_none());
+    }
+
+    fn click_launcher(app: &mut App, ctx: &egui::Context, button: egui::accesskit::Rect) {
+        let pos = egui::pos2(
+            ((button.x0 + button.x1) / 2.0) as f32,
+            ((button.y0 + button.y1) / 2.0) as f32,
+        );
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, super::HOME_MIN)),
+                    events: click_at(pos, pressed),
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &mut eframe::Frame::_new_kittest()),
+            );
+        }
+    }
+
+    fn click_label(app: &mut App, ctx: &egui::Context, label: &str) {
+        first_screen(app, ctx);
+        let screen = first_screen(app, ctx);
+        let rect = screen
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == Role::Button && n.label().is_some_and(|s| s.starts_with(label))
+            })
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("missing action {label}"));
+        click_launcher(app, ctx, rect);
+    }
+
+    #[test]
+    fn reselecting_the_current_manual_or_lan_draft_keeps_the_login() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        app.profile.host = "Mini.local".into();
+        app.profile.username = "typed".into();
+        app.password.push_str("fixture");
+        app.password_visible = true;
+        click_label(&mut app, &ctx, super::t("手动连接"));
+        assert_eq!(app.profile.host, "Mini.local");
+        assert!(!app.password_visible);
+        assert_eq!(app.profile.username, "typed");
+        assert!(!app.password.is_empty());
+
+        app.discovered.push(Discovered {
+            name: "Nearby Mac".into(),
+            hostname: "Mini.local.".into(),
+            host: "192.0.2.14".into(),
+            port: 5900,
+        });
+        click_label(&mut app, &ctx, "Nearby Mac");
+        assert_eq!(app.profile.username, "typed");
+        assert!(!app.password.is_empty());
+        assert!(app.studio.is_none() && app.task.is_none());
+        app.discovered[0].port = 5901;
+        click_label(&mut app, &ctx, "Nearby Mac");
+        assert_eq!(app.profile.port, "5901");
+        assert!(app.profile.username.is_empty() && app.password.is_empty());
+        app.password.push_str("fixture");
+        click_label(&mut app, &ctx, super::t("新建"));
+        assert!(app.profile.host.is_empty() && app.password.is_empty());
+    }
+
+    #[test]
+    fn manual_entry_after_an_empty_scan_separates_the_saved_mac_from_a_draft() {
+        let saved = profile("home", "Home", "old.local");
+        let (mut app, ctx) = launcher(std::slice::from_ref(&saved), Startup::default(), false);
+        assert_eq!(app.profile.id, saved.id);
+        app.discovery_started = true;
+        app.password.push_str("fixture");
+        app.credential_source = Some(app.profile.clone());
+        click_label(&mut app, &ctx, super::t("手动添加"));
+        assert!(app.profile.id.is_empty() && app.profile.username.is_empty());
+        assert!(app.password.is_empty() && app.credential_source.is_none());
+        login_frame(&mut app, &ctx, vec![egui::Event::Text("new.local".into())]);
+        assert_eq!(app.profile.host, "new.local");
+        app.profile.port = "5903".into();
+        app.discovery_started = false;
+        app.connection_guide = true;
+        click_label(&mut app, &ctx, super::t("手动输入"));
+        assert!(!app.connection_guide && app.task.is_none() && app.studio.is_none());
+        assert_eq!(
+            (&*app.profile.host, &*app.profile.port),
+            ("new.local", "5903")
+        );
+        assert_eq!(app.profiles[0].host, "old.local");
+    }
+
+    #[test]
+    fn a_lan_service_with_two_logins_waits_for_an_explicit_choice() {
+        let one = profile("first", "Home", "mini.local");
+        let mut two = profile("second", "Office", "192.0.2.14");
+        two.username = "work".into();
+        let (mut app, ctx) = launcher(&[one, two], Startup::default(), false);
+        app.discovered.push(Discovered {
+            name: "Nearby Mac".into(),
+            hostname: "Mini.local.".into(),
+            host: "192.0.2.14".into(),
+            port: 5900,
+        });
+        click_label(&mut app, &ctx, "Nearby Mac");
+        assert!(app.discovery_choice.is_some() && app.profile.id.is_empty());
+        app.discovered.clear();
+        click_label(&mut app, &ctx, "Office\nwork");
+        assert!(app.discovery_choice.is_none());
+        assert_eq!(
+            (&*app.profile.id, &*app.profile.username),
+            ("second", "work")
+        );
+        assert!(app.studio.is_none() && app.task.is_none());
+    }
+
+    #[test]
+    fn minimum_launcher_keeps_both_routes_and_cancel_inside_the_window() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let message = "Primary address: Connection refused. Check the port and Screen Sharing on your Mac. (10061)\nFallback address: Mac not found. Check the hostname or use the IP address. (11001)";
+        app.fail(message);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.studio = Some(receiver);
+        app.studio_progress = "long-host.".repeat(24);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.studio_cancel = Some(cancel.clone());
+        first_screen(&mut app, &ctx);
+        let tree = first_screen(&mut app, &ctx);
+        let bounds = |label: &str| {
+            let rect = tree
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.value() == Some(label) || node.label() == Some(label))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            assert!(
+                rect.x1 <= f64::from(super::HOME_MIN.x) && rect.y1 <= f64::from(super::HOME_MIN.y),
+                "{rect:?}"
+            );
+            rect
+        };
+        let note = bounds(message);
+        let button = bounds(super::t("取消"));
+        assert!(note.y1 <= button.y0 && button.x0 > note.x0);
+        click_launcher(&mut app, &ctx, button);
+        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+        drop(sender);
     }
 
     #[test]
@@ -2543,6 +2945,108 @@ mod launcher_tests {
     }
 
     #[test]
+    fn automatic_retry_keeps_the_viewer_window_and_hides_the_connection_form() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let mut host = profile("id", "Private device", "private.local");
+        host.reconnect = true;
+        app.launch = None;
+        app.plan = Some(super::Plan::new(&host, "fixture").unwrap());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.mark_original_window(ctx);
+            app.set_mini(ctx, true);
+            app.mode.pin = true;
+            app.set_fullscreen(ctx, true);
+            app.original_ended(ctx, "offline".into(), super::connection::End::Interrupted);
+        });
+        assert!(app.retry_at.is_some() && app.mode.fullscreen && app.mode.pin);
+        assert!(app.mini_restore.is_some() && app.launcher_restore.is_some());
+        app.retry_at = Some(super::Instant::now() + super::Duration::from_secs(5));
+        let screen = first_screen(&mut app, &ctx);
+        assert!(
+            screen
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some(super::t("取消重连")))
+        );
+        assert!(
+            !screen
+                .nodes
+                .iter()
+                .any(|(_, n)| matches!(n.role(), Role::TextInput | Role::PasswordInput))
+        );
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.retry_at = None;
+            app.mark_original_window(ctx);
+            assert!(app.status.is_none());
+            app.original_ended(ctx, "bye".into(), super::connection::End::RemoteEnded);
+        });
+        assert!(!app.mode.fullscreen && !app.mode.mini && !app.mode.pin);
+        assert!(app.launcher_restore.is_none() && app.plan.is_none() && app.retry_at.is_none());
+    }
+
+    #[test]
+    fn early_retry_spends_the_pending_attempt_and_escape_cancels_it() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        let mut source = profile("id", "Private device", "fixture.invalid");
+        source.read_only = true;
+        app.plan = Some(super::Plan::new(&source, "fixture").unwrap());
+        app.retries = 3;
+        app.retry_at = Some(super::Instant::now() + super::Duration::from_secs(8));
+        ctx.enable_accesskit();
+        // Exercise the real compact layout without polling a live connection.
+        let render = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, super::MINI_MIN)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.reconnecting(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        let tree = render(&mut app, vec![]);
+        let rect = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(super::t("立即重连")))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap();
+        assert!(rect.x1 <= f64::from(super::MINI_MIN.x) && rect.y1 <= f64::from(super::MINI_MIN.y));
+        let pos = egui::pos2(
+            ((rect.x0 + rect.x1) / 2.) as f32,
+            ((rect.y0 + rect.y1) / 2.) as f32,
+        );
+        for press in [true, false] {
+            render(&mut app, click_at(pos, press));
+        }
+        assert!(app.retry_at.unwrap() <= super::Instant::now());
+        assert!(app.plan.as_ref().unwrap().profile.read_only && app.retries == 3);
+        assert!(app.task.is_none());
+        app.plan.as_mut().unwrap().profile.virtual_display = true;
+        let tree = render(&mut app, vec![]);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some(super::t("立即重连")))
+        );
+        render(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.plan.is_none() && app.retry_at.is_none());
+    }
+
+    #[test]
     fn fullscreen_exit_precedes_all_direct_mini_window_commands() {
         let (mut app, ctx) = launcher(&[], Startup::default(), false);
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -2672,11 +3176,17 @@ mod launcher_tests {
             .iter()
             .filter_map(|(_, node)| node.label().or_else(|| node.value()))
             .collect();
-        assert_eq!(
-            labels.iter().filter(|label| **label == "检查更新").count(),
-            1
-        );
-        assert!(labels.contains(&format!("当前版本 {}", crate::settings::VERSION).as_str()));
+        let (version, action) = if cfg!(feature = "legacy") {
+            ("当前版本", "检查更新")
+        } else {
+            ("原生预览", "检查正式版")
+        };
+        assert_eq!(labels.iter().filter(|label| **label == action).count(), 1);
+        let mut expected = format!("{version} {}", crate::settings::VERSION);
+        if let Some(n) = crate::settings::preview_number() {
+            expected.push_str(&format!("  #{n}"));
+        }
+        assert!(labels.contains(&expected.as_str()));
         assert!(labels.iter().any(|label| label.contains("开源许可")));
         assert!(!labels.contains(&"设置"));
 
@@ -2699,7 +3209,7 @@ mod launcher_tests {
             screen
                 .nodes
                 .iter()
-                .any(|(_, node)| node.label() == Some("检查更新"))
+                .any(|(_, node)| node.label() == Some(action))
         );
     }
 
@@ -2933,7 +3443,9 @@ mod studio_launch_tests {
         assert_eq!(runs[0].args, args);
         assert!(!runs[0].nvdec_disabled);
         if count == 2 {
-            args.extend(["--codec", "h264", "--native-gpu", "0"]);
+            #[cfg(feature = "legacy")]
+            args.extend(["--codec", "h264"]);
+            args.extend(["--native-gpu", "0"]);
             assert_eq!(runs[1].args, args);
             assert_ne!(runs[0].pid, runs[1].pid);
             assert!(runs[1].nvdec_disabled);
@@ -2979,7 +3491,7 @@ mod studio_launch_tests {
     }
 
     #[test]
-    fn restarts_one_early_av_with_h264_and_the_same_credentials() {
+    fn restarts_one_early_av_without_nvdec_and_with_the_same_credentials() {
         exercise("recover", 2, true);
     }
 

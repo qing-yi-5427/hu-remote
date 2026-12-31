@@ -1,0 +1,401 @@
+{
+  "sessions": [
+    {
+      "sha256": "a8076fa7b92385fc20af69c1640852344ac9aa5b233524db963aa84019448002",
+      "requested_s": 1800,
+      "changed_submissions": {
+        "observations": 108079,
+        "interval_ms": {
+          "n": 108078,
+          "min": 0.0256,
+          "max": 210.6004,
+          "p50": 16.498,
+          "p95": 24.6051,
+          "p99": 65.2848
+        },
+        "threshold_ms": 50,
+        "long_gaps": 2539,
+        "long_gap_ms": {
+          "n": 2539,
+          "min": 50.0113,
+          "max": 210.6004,
+          "p50": 62.8452,
+          "p95": 76.9256,
+          "p99": 85.5153
+        },
+        "followed_within_5ms": 1979,
+        "end_time_fit": {
+          "observations": 2539,
+          "seed_ms": 524.1833,
+          "period_ms": 524.291382,
+          "abs_residual_ms": {
+            "n": 2539,
+            "min": 0.00808,
+            "max": 162.35843,
+            "p50": 2.24581,
+            "p95": 18.80131,
+            "p99": 33.07077
+          },
+          "one_cycle": 1767,
+          "two_cycles": 682,
+          "other": 89
+        }
+      },
+      "resource_interval_ms": {
+        "n": 3491,
+        "min": 506.3218,
+        "max": 594.9474,
+        "p50": 515.0737,
+        "p95": 520.4956,
+        "p99": 529.7827
+      },
+      "submit_gap_end_minus_nearest_resource_sample": {
+        "signed_ms": {
+          "n": 2539,
+          "min": -262.8269,
+          "max": 258.2274,
+          "p50": -1.6671,
+          "p95": 232.2133,
+          "p99": 252.5392
+        },
+        "absolute_ms": {
+          "n": 2539,
+          "min": 0.1583,
+          "max": 262.8269,
+          "p50": 129.3781,
+          "p95": 244.7133,
+          "p99": 254.7536
+        },
+        "within_one_60hz_interval": 150
+      },
+      "audio_worker_prefix": {
+        "rows": 16384,
+        "span_s": 63.76682,
+        "audio_arrival": {
+          "observations": 6377,
+          "interval_ms": {
+            "n": 6376,
+            "min": 0.001,
+            "max": 79.776,
+            "p50": 9.93,
+            "p95": 10.897,
+            "p99": 74.701
+          },
+          "threshold_ms": 35,
+          "long_gaps": 122,
+          "long_gap_ms": {
+            "n": 122,
+            "min": 43.318,
+            "max": 79.776,
+            "p50": 74.883,
+            "p95": 79.08,
+            "p99": 79.504
+          },
+          "followed_within_5ms": 122,
+          "end_time_fit": {
+            "observations": 122,
+            "seed_ms": 524.315,
+            "period_ms": 524.290004,
+            "abs_residual_ms": {
+              "n": 122,
+              "min": 0.00295,
+              "max": 3.3611,
+              "p50": 0.15114,
+              "p95": 0.85926,
+              "p99": 3.11298
+            },
+            "one_cycle": 121,
+            "two_cycles": 0,
+            "other": 0
+          }
+        },
+        "video_observation": {
+          "observations": 3523,
+          "interval_ms": {
+            "n": 3522,
+            "min": 1.771,
+            "max": 92.295,
+            "p50": 16.662,
+            "p95": 26.941,
+            "p99": 79.265
+          },
+          "threshold_ms": 50,
+          "long_gaps": 86,
+          "long_gap_ms": {
+            "n": 86,
+            "min": 50.284,
+            "max": 92.295,
+            "p50": 77.229,
+            "p95": 88.398,
+            "p99": 92.295
+          },
+          "followed_within_5ms": 22,
+          "end_time_fit": {
+            "observations": 86,
+            "seed_ms": 522.084,
+            "period_ms": 524.290447,
+            "abs_residual_ms": {
+              "n": 86,
+              "min": 0.04445,
+              "max": 35.53405,
+              "p50": 2.50573,
+              "p95": 29.64873,
+              "p99": 35.53405
+            },
+            "one_cycle": 55,
+            "two_cycles": 24,
+            "other": 6
+          }
+        },
+        "device_render": {
+          "observations": 6372,
+          "interval_ms": {
+            "n": 6371,
+            "min": 9.7,
+            "max": 12.908,
+            "p50": 10.0,
+            "p95": 10.029,
+            "p99": 10.06
+          },
+          "threshold_ms": 20,
+          "long_gaps": 0,
+          "long_gap_ms": null,
+          "followed_within_5ms": 0,
+          "end_time_fit": null
+        },
+        "video_minus_nearest_audio_gap_end": {
+          "signed_ms": {
+            "n": 86,
+            "min": -31.011,
+            "max": 13.138,
+            "p50": 5.73,
+            "p95": 12.444,
+            "p99": 13.138
+          },
+          "absolute_ms": {
+            "n": 86,
+            "min": 0.747,
+            "max": 31.011,
+            "p50": 6.293,
+            "p95": 26.547,
+            "p99": 31.011
+          },
+          "within_one_60hz_interval": 79
+        }
+      }
+    },
+    {
+      "sha256": "211472004571154815880fc73b0b81d48755700e503df3b999329a9a44fe5648",
+      "requested_s": 3600,
+      "changed_submissions": {
+        "observations": 216294,
+        "interval_ms": {
+          "n": 216293,
+          "min": 0.033,
+          "max": 89.1393,
+          "p50": 16.5015,
+          "p95": 23.5461,
+          "p99": 64.4957
+        },
+        "threshold_ms": 50,
+        "long_gaps": 4932,
+        "long_gap_ms": {
+          "n": 4932,
+          "min": 50.0017,
+          "max": 89.1393,
+          "p50": 62.6988,
+          "p95": 74.9309,
+          "p99": 79.5201
+        },
+        "followed_within_5ms": 4463,
+        "end_time_fit": {
+          "observations": 4932,
+          "seed_ms": 524.183,
+          "period_ms": 524.290798,
+          "abs_residual_ms": {
+            "n": 4932,
+            "min": 0.00443,
+            "max": 38.80015,
+            "p50": 1.91966,
+            "p95": 4.62399,
+            "p99": 31.83332
+          },
+          "one_cycle": 3347,
+          "two_cycles": 1368,
+          "other": 216
+        }
+      },
+      "resource_interval_ms": {
+        "n": 6976,
+        "min": 505.1973,
+        "max": 523.9427,
+        "p50": 515.9256,
+        "p95": 520.1647,
+        "p99": 521.5184
+      },
+      "submit_gap_end_minus_nearest_resource_sample": {
+        "signed_ms": {
+          "n": 4932,
+          "min": -260.539,
+          "max": 258.6986,
+          "p50": -1.0564,
+          "p95": 233.1948,
+          "p99": 252.2984
+        },
+        "absolute_ms": {
+          "n": 4932,
+          "min": 0.0003,
+          "max": 260.539,
+          "p50": 130.3265,
+          "p95": 245.1175,
+          "p99": 255.1355
+        },
+        "within_one_60hz_interval": 320
+      },
+      "audio_worker_prefix": {
+        "rows": 16384,
+        "span_s": 63.443738,
+        "audio_arrival": {
+          "observations": 6345,
+          "interval_ms": {
+            "n": 6344,
+            "min": 0.001,
+            "max": 79.772,
+            "p50": 9.951,
+            "p95": 10.828,
+            "p99": 74.656
+          },
+          "threshold_ms": 35,
+          "long_gaps": 121,
+          "long_gap_ms": {
+            "n": 121,
+            "min": 50.199,
+            "max": 79.772,
+            "p50": 74.831,
+            "p95": 79.147,
+            "p99": 79.433
+          },
+          "followed_within_5ms": 121,
+          "end_time_fit": {
+            "observations": 121,
+            "seed_ms": 524.268,
+            "period_ms": 524.288454,
+            "abs_residual_ms": {
+              "n": 121,
+              "min": 0.00941,
+              "max": 3.18251,
+              "p50": 0.26102,
+              "p95": 0.77986,
+              "p99": 2.2695
+            },
+            "one_cycle": 120,
+            "two_cycles": 0,
+            "other": 0
+          }
+        },
+        "video_observation": {
+          "observations": 3574,
+          "interval_ms": {
+            "n": 3573,
+            "min": 0.083,
+            "max": 92.942,
+            "p50": 16.549,
+            "p95": 26.164,
+            "p99": 77.913
+          },
+          "threshold_ms": 50,
+          "long_gaps": 88,
+          "long_gap_ms": {
+            "n": 88,
+            "min": 50.052,
+            "max": 92.942,
+            "p50": 76.244,
+            "p95": 87.285,
+            "p99": 92.942
+          },
+          "followed_within_5ms": 22,
+          "end_time_fit": {
+            "observations": 88,
+            "seed_ms": 523.146,
+            "period_ms": 524.275957,
+            "abs_residual_ms": {
+              "n": 88,
+              "min": 0.02276,
+              "max": 38.26993,
+              "p50": 2.72825,
+              "p95": 31.06911,
+              "p99": 38.26993
+            },
+            "one_cycle": 60,
+            "two_cycles": 22,
+            "other": 5
+          }
+        },
+        "device_render": {
+          "observations": 6340,
+          "interval_ms": {
+            "n": 6339,
+            "min": 9.652,
+            "max": 12.954,
+            "p50": 10.0,
+            "p95": 10.023,
+            "p99": 10.05
+          },
+          "threshold_ms": 20,
+          "long_gaps": 0,
+          "long_gap_ms": null,
+          "followed_within_5ms": 0,
+          "end_time_fit": null
+        },
+        "video_minus_nearest_audio_gap_end": {
+          "signed_ms": {
+            "n": 88,
+            "min": -34.097,
+            "max": 14.496,
+            "p50": 6.657,
+            "p95": 11.869,
+            "p99": 14.496
+          },
+          "absolute_ms": {
+            "n": 88,
+            "min": 0.56,
+            "max": 34.097,
+            "p50": 6.926,
+            "p95": 26.404,
+            "p99": 34.097
+          },
+          "within_one_60hz_interval": 81
+        }
+      }
+    }
+  ],
+  "independent_echo": {
+    "sent": 1085,
+    "failed": 9,
+    "rtt_ms": {
+      "n": 1076,
+      "min": 2,
+      "max": 308,
+      "p50": 2,
+      "p95": 50,
+      "p99": 107
+    },
+    "over_35_ms": 69,
+    "end_time_fit": {
+      "observations": 69,
+      "seed_ms": 524.1132,
+      "period_ms": 523.798638,
+      "abs_residual_ms": {
+        "n": 69,
+        "min": 0.34787,
+        "max": 188.75858,
+        "p50": 20.64673,
+        "p95": 87.561,
+        "p99": 188.75858
+      },
+      "one_cycle": 61,
+      "two_cycles": 4,
+      "other": 3
+    }
+  }
+}

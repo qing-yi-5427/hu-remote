@@ -14,7 +14,95 @@ use std::{
 use windows_sys::{Win32::NetworkManagement::Dns::*, core::w};
 
 type Devices = BTreeMap<String, Discovered>;
-static BROWSES: LazyLock<Mutex<BTreeMap<usize, Devices>>> = LazyLock::new(Mutex::default);
+struct Browse {
+    devices: Devices,
+    addresses: BTreeMap<String, Vec<IpAddr>>,
+    changed: SyncSender<()>,
+}
+
+impl Browse {
+    // DNS-SD can report a service and its addresses in separate callbacks.
+    // Keep them together only for this browse. A subsequent scan starts empty.
+    fn merge(
+        &mut self,
+        targets: Vec<(String, String, u16, u32)>,
+        addresses: Vec<(String, IpAddr, u32)>,
+    ) -> bool {
+        let mut changed = false;
+        let mut address_changed = false;
+        for (owner, ip, ttl) in addresses {
+            if owner.is_empty() || matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()) {
+                continue;
+            }
+            let key = owner.to_lowercase();
+            if ttl == 0 {
+                if let Some(ips) = self.addresses.get_mut(&key) {
+                    let n = ips.len();
+                    ips.retain(|old| *old != ip);
+                    address_changed |= ips.len() != n;
+                    if ips.is_empty() {
+                        self.addresses.remove(&key);
+                    }
+                }
+            } else {
+                let ips = self.addresses.entry(key).or_default();
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                    address_changed = true;
+                }
+            }
+        }
+
+        for (owner, hostname, port, ttl) in targets {
+            const SUFFIX: &str = "._rfb._tcp.local";
+            let key = owner.to_lowercase();
+            let Some(display) = key.strip_suffix(SUFFIX) else {
+                continue;
+            };
+            if ttl == 0 {
+                changed |= self.devices.remove(&key).is_some();
+                continue;
+            }
+            if hostname.is_empty() || display.is_empty() || port == 0 {
+                continue;
+            }
+            let title = owner.get(..owner.len() - SUFFIX.len()).unwrap_or(&owner);
+            if self.devices.get(&key).is_some_and(|old| {
+                old.name == title && old.hostname == hostname && old.port == port
+            }) {
+                continue;
+            }
+            self.devices.insert(
+                key,
+                Discovered {
+                    name: title.to_owned(),
+                    host: hostname.clone(),
+                    hostname,
+                    port,
+                },
+            );
+            changed = true;
+        }
+
+        if changed || address_changed {
+            for service in self.devices.values_mut() {
+                let host = self
+                    .addresses
+                    .get(&service.hostname.to_lowercase())
+                    .and_then(|ips| ips.iter().find(|ip| ip.is_ipv4()).or_else(|| ips.first()))
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| service.hostname.clone());
+                if service.host != host {
+                    service.host = host;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+static BROWSES: LazyLock<Mutex<BTreeMap<usize, Browse>>> = LazyLock::new(Mutex::default);
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 type HostQueries = BTreeMap<usize, (String, SyncSender<IpAddr>)>;
 static HOST_QUERIES: LazyLock<Mutex<HostQueries>> = LazyLock::new(Mutex::default);
@@ -48,7 +136,7 @@ unsafe extern "system" fn found(status: u32, context: *const c_void, head: *cons
         return;
     }
     let mut targets = Vec::new();
-    let mut addresses: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
+    let mut addresses = Vec::new();
     let mut record = head;
     while let Some(rr) = unsafe { record.as_ref() } {
         let owner = unsafe { name(rr.pName) };
@@ -58,18 +146,16 @@ unsafe extern "system" fn found(status: u32, context: *const c_void, head: *cons
                 let srv = unsafe { rr.Data.SRV };
                 targets.push((owner, unsafe { name(srv.pNameTarget) }, srv.wPort, rr.dwTtl));
             }
-            DNS_TYPE_A => addresses
-                .entry(owner.to_lowercase())
-                .or_default()
-                .push(IpAddr::V4(Ipv4Addr::from(
-                    unsafe { rr.Data.A.IpAddress }.to_ne_bytes(),
-                ))),
-            DNS_TYPE_AAAA => addresses
-                .entry(owner.to_lowercase())
-                .or_default()
-                .push(IpAddr::V6(Ipv6Addr::from(unsafe {
-                    rr.Data.AAAA.Ip6Address.IP6Byte
-                }))),
+            DNS_TYPE_A => addresses.push((
+                owner,
+                IpAddr::V4(Ipv4Addr::from(unsafe { rr.Data.A.IpAddress }.to_ne_bytes())),
+                rr.dwTtl,
+            )),
+            DNS_TYPE_AAAA => addresses.push((
+                owner,
+                IpAddr::V6(Ipv6Addr::from(unsafe { rr.Data.AAAA.Ip6Address.IP6Byte })),
+                rr.dwTtl,
+            )),
             _ => {}
         }
         record = rr.pNext;
@@ -77,52 +163,38 @@ unsafe extern "system" fn found(status: u32, context: *const c_void, head: *cons
     let Ok(mut browses) = BROWSES.lock() else {
         return;
     };
-    let Some(devices) = browses.get_mut(&(context as usize)) else {
+    let Some(browse) = browses.get_mut(&(context as usize)) else {
         return;
     };
-    for (owner, hostname, port, ttl) in targets {
-        let key = owner.to_lowercase();
-        let Some(display) = key.strip_suffix("._rfb._tcp.local") else {
-            continue;
-        };
-        if ttl == 0 {
-            devices.remove(&key);
-            continue;
-        }
-        if hostname.is_empty() || display.is_empty() || port == 0 {
-            continue;
-        }
-        let host = addresses
-            .get(&hostname.to_lowercase())
-            .and_then(|ips| {
-                ips.iter().find(|addr| addr.is_ipv4()).or_else(|| {
-                    ips.iter()
-                        .find(|addr| !matches!(addr, IpAddr::V6(v6) if v6.is_unicast_link_local()))
-                })
-            })
-            .map(ToString::to_string)
-            .unwrap_or_else(|| hostname.clone());
-        let title = owner
-            .get(..owner.len() - "._rfb._tcp.local".len())
-            .unwrap_or(&owner);
-        devices.insert(
-            key,
-            Discovered {
-                name: title.to_owned(),
-                hostname,
-                host,
-                port,
-            },
-        );
+    if browse.merge(targets, addresses) {
+        // Do not wait for the UI or call application code from DNSAPI.
+        let _ = browse.changed.try_send(());
     }
 }
 
 pub fn discover(duration: Duration) -> io::Result<Vec<Discovered>> {
+    discover_with_updates(duration, |_| {})
+}
+
+/// Report full snapshots from the caller's thread as services change.
+/// The final return includes any last additions and goodbyes during cancellation.
+pub fn discover_with_updates(
+    duration: Duration,
+    mut publish: impl FnMut(Vec<Discovered>),
+) -> io::Result<Vec<Discovered>> {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (changed, updates) = mpsc::sync_channel(1);
     BROWSES
         .lock()
         .map_err(|_| io::Error::other("设备发现不可用"))?
-        .insert(id, Devices::new());
+        .insert(
+            id,
+            Browse {
+                devices: Devices::new(),
+                addresses: BTreeMap::new(),
+                changed,
+            },
+        );
     let request = DNS_SERVICE_BROWSE_REQUEST {
         Version: 1,
         InterfaceIndex: 0,
@@ -137,13 +209,25 @@ pub fn discover(duration: Duration) -> io::Result<Vec<Discovered>> {
     // A numeric context also makes late callbacks after cancellation harmless.
     let status = unsafe { DnsServiceBrowse(&request, &mut cancel) };
     if status == windows_sys::Win32::Foundation::DNS_REQUEST_PENDING {
-        std::thread::sleep(duration);
+        let start = Instant::now();
+        while let Some(left) = duration.checked_sub(start.elapsed()) {
+            if updates.recv_timeout(left).is_err() {
+                break;
+            }
+            let snapshot = BROWSES.lock().ok().and_then(|b| {
+                b.get(&id)
+                    .map(|browse| browse.devices.values().cloned().collect())
+            });
+            let Some(snapshot) = snapshot else { break };
+            publish(snapshot);
+        }
         unsafe { DnsServiceBrowseCancel(&cancel) };
     }
     let devices = BROWSES
         .lock()
         .map_err(|_| io::Error::other("设备发现不可用"))?
         .remove(&id)
+        .map(|browse| browse.devices)
         .unwrap_or_default();
     if status != windows_sys::Win32::Foundation::DNS_REQUEST_PENDING {
         return Err(io::Error::from_raw_os_error(status));
@@ -308,10 +392,54 @@ mod tests {
     }
 
     #[test]
+    fn split_browse_records_converge_and_goodbyes_retire_only_their_owner() {
+        let mut scan = Browse {
+            devices: Devices::new(),
+            addresses: BTreeMap::new(),
+            changed: mpsc::sync_channel(1).0,
+        };
+        let service = || ("Desk._rfb._tcp.local".into(), "Mac.local".into(), 5900, 120);
+        let v4: IpAddr = "192.0.2.5".parse().unwrap();
+        let v6: IpAddr = "2001:db8::5".parse().unwrap();
+        let addr = |ip, ttl| ("mac.LOCAL".into(), ip, ttl);
+        let row = |b: &Browse| b.devices.values().next().unwrap().host.clone();
+
+        assert!(scan.merge(vec![service()], vec![]));
+        assert_eq!(row(&scan), "Mac.local");
+        assert!(!scan.merge(vec![], vec![("other.local".into(), v4, 120)]));
+        assert!(scan.merge(vec![], vec![addr(v6, 120)]));
+        assert_eq!(row(&scan), v6.to_string());
+        assert!(scan.merge(vec![], vec![addr(v4, 120)]));
+        assert_eq!(row(&scan), v4.to_string());
+        assert!(!scan.merge(vec![service()], vec![addr(v4, 120)]));
+        assert!(scan.merge(vec![], vec![addr(v4, 0)]));
+        assert_eq!(row(&scan), v6.to_string());
+        let mut goodbye = service();
+        goodbye.3 = 0;
+        assert!(scan.merge(vec![goodbye], vec![]));
+        assert!(scan.devices.is_empty());
+        assert!(scan.merge(vec![service()], vec![]));
+        assert_eq!(row(&scan), v6.to_string());
+        assert!(scan.merge(vec![], vec![addr(v6, 0)]));
+        assert_eq!(row(&scan), "Mac.local");
+    }
+
+    #[test]
     #[ignore = "requires an authorized Mac advertising _rfb._tcp on this LAN"]
     fn supplied_service_is_returned_by_windows() {
         let expected = std::env::var("PERCHDESK_TEST_HOST").expect("set expected test address");
-        let devices = discover(Duration::from_secs(3)).expect("Windows DNS-SD request");
-        assert!(devices.iter().any(|d| d.host == expected && d.port > 0));
+        let contains =
+            |devices: &[Discovered]| devices.iter().any(|d| d.host == expected && d.port > 0);
+        let start = Instant::now();
+        let mut first = None;
+        let devices = discover_with_updates(Duration::from_secs(3), |snapshot| {
+            if first.is_none() && contains(&snapshot) {
+                first = Some(start.elapsed());
+            }
+        })
+        .expect("Windows DNS-SD request");
+        let first = first.expect("expected an incremental service update");
+        assert!(contains(&devices));
+        eprintln!("known service first {first:?}, final {:?}", start.elapsed());
     }
 }

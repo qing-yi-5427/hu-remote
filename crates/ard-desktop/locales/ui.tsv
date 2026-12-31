@@ -83,6 +83,9 @@ HEVC 4:4:4（实验）	HEVC 4:4:4 (experimental)
 复制 {}+C，粘贴 {}+V。	Copy with {}+C, paste with {}+V.
 部分 Win 组合键可能由 Windows 先处理。	Windows may handle some Win shortcuts first.
 仅查看	View only
+恢复键鼠控制	Resume keyboard and mouse control
+恢复控制后，剪贴板将按原设置同步。	Clipboard sync will resume with your previous settings.
+暂停键鼠控制和剪贴板同步。取消勾选即可恢复。	Pause keyboard, mouse and clipboard sync. Clear this option to resume.
 兼容连接使用独立会话	Separate session in compatibility mode
 以标准协议请求 Mac 提供独立的登录会话。	Request a separate Mac login session over the standard protocol.
 降低色彩带宽	Reduce color bandwidth
@@ -130,6 +133,12 @@ Mac 发出提示音	Mac played an alert sound
 剪贴板	Clipboard
 按键	Keys
 打开文件发送与接收工具	Open file transfer tools
+已连接到 Mac	Connected to the Mac
+已重新连接到 Mac	Reconnected to the Mac
+正在启动高性能虚拟屏…	Starting the high performance display…
+正在等待第一帧视频…	Waiting for the first video frame…
+正在等待虚拟屏画面…	Waiting for the virtual display…
+取消连接	Cancel connection
 正在等待 Mac 画面…	Waiting for the Mac display…
 同步文本	Sync text
 文本剪贴板同步已开启	Text clipboard sync enabled
@@ -255,10 +264,12 @@ Mac 用户名和密码各需 1 到 63 个 UTF-8 字节，且不能包含空字�
 完整许可	Full licenses
 返回许可摘要	Back to license summary
 屏幕共享协议与 RTP 组帧	Screen sharing protocols and RTP assembly
+屏幕共享协议与 RTP 组帧的 Rust 移植来源	Rust port of the screen sharing protocols and RTP assembly
 公开代码仅用于 H.264 RTP 组帧与参数集处理	Public code used only for H.264 RTP assembly and parameter sets
 剪贴板与文件传输协议参考	Clipboard and file transfer protocol reference
 H.264 视频备用解码	Fallback H.264 video decoding
 AAC-ELD 音频解码	AAC-ELD audio decoding
+AAC-ELD 音频解码及可选的 HEVC 视频解码	AAC-ELD audio and optional HEVC video decoding
 Windows 原生界面	Native Windows interface
 当前版本 {}	Current version {}
 检查更新	Check for updates
@@ -300,7 +311,7 @@ Mac RSA 登录应答无效。	The Mac sent an invalid RSA login response.
 无法移交更新文件。	Could not pass the downloaded file to the updater.
 请输入有效的网卡 MAC 地址。	Enter a valid MAC address.
 验证方式或连接路径已改变。请保存配置以确认，或放弃更改。	Sign-in or routing changed. Save to confirm, or discard your changes.
-连接中断（{}/{}）· {}	Disconnected ({}/{}) · {}
+重连尝试 {}/{} · {}	Attempt {} of {} · {}
 正在连接 Mac…	Connecting to Mac…
 正在验证账户…	Verifying account…
 Mac 正在准备虚拟屏…	Your Mac is preparing the virtual display…
@@ -331,8 +342,431 @@ SSH 标准虚拟会话	Standard session over SSH
 更多操作	More actions
 锁定	Lock
 原屏	Original display
-最近 10 秒画面更新不足	Too few updates in the last 10 s
+最近多次超过 50 毫秒没收到音视频数据。若画面卡顿，可让 Mac 接网线试试。	Audio and video data repeatedly paused for over 50 ms. If the picture stutters, try connecting the Mac via Ethernet.
+等待更多画面更新以统计间隔	Waiting for more frames to measure intervals
 10 秒更新间隔	Update interval (10 s)
 次更新	updates
 次合并	coalesced
 平均解码 / 快照	Avg. decode / snapshot
+Mac 剪贴板中没有支持的图片。	No supported image on the Mac clipboard.
+Mac 文件传输消息格式无效。	The Mac sent an invalid file transfer message.
+Mac 文件（完整路径）	Mac file (full path)
+Mac 未返回剪贴板内容。	The Mac did not return the clipboard contents.
+Mac 目标文件夹（完整路径）	Mac destination folder (full path)
+Windows 剪贴板中没有 PNG 或 JPEG 图片。	The Windows clipboard contains no PNG or JPEG.
+Windows 剪贴板暂无可发送的文本。	Windows clipboard text is unavailable.
+Windows 图片剪贴板不可用	The Windows image clipboard is unavailable
+Windows 文件	Windows file
+三指上滑	Three-finger swipe up
+三指下滑	Three-finger swipe down
+三指右滑	Three-finger swipe right
+三指左滑	Three-finger swipe left
+三指轻点	Three-finger tap
+下载	Downloads
+专用虚拟屏幕	Dedicated virtual screen
+丢弃	Discarded
+主显示器	Main
+主显示器左侧	Left of main
+主显示器右侧	Right of main
+主显示器上方	Above main
+主显示器下方	Below main
+互	互
+互 · 高级共享	互 · Advanced Sharing
+从 Mac 接收文件	Receive a file from Mac
+从不	Never
+会话	Session
+会话已在后台自动断开。	Disconnected after the background timeout.
+会话已改变，未输入密码。	The session changed. The password was not entered.
+会话设置	Session settings
+会话诊断	Session diagnostics
+保存失败，请重新选择位置。	Could not save the file. Choose another location.
+保持 Mac 唤醒	Keep Mac awake
+共享 Mac 当前屏幕	Share the current Mac screen
+关闭窗口	Close window
+分区	stripes
+分钟	min
+切换全屏 (F11)	Toggle full screen (F11)
+切换输入源	Switch input source
+剪贴板已更新或会话不再处于前台，已取消操作。	Cancelled because the clipboard changed or the session lost focus.
+单个文件最多 128 MiB。	The maximum file size is 128 MiB.
+单个文件最多 128 MiB。关闭面板将清除未保存的结果。	One file up to 128 MiB. Closing this panel discards unsaved results.
+参数无效	Invalid argument
+参数缺少值	A launch argument is missing its value.
+反向滚动	Reverse scrolling
+发送	Send
+发送 Windows 剪贴板图片	Send Windows clipboard image
+发送 Windows 文本	Send Windows text
+发送到 Mac	Send to Mac
+发送文件	Send file
+发送文件到 Mac	Send a file to Mac
+另存到 Windows…	Save to Windows…
+另存图片…	Save image…
+另存文本…	Save text…
+可多选并依次发送，每个文件最多 128 MiB。	Select one or more files. Each file can be up to 128 MiB.
+后台自动断开	Disconnect automatically in the background
+向对方显示的姓名	Name to display on the Mac
+固定窗口尺寸	Custom picture size
+图片剪贴板	Image clipboard
+图片和文本剪贴板	Images and text
+图片太大，不能复制；可另存原图。	Image too large to copy; save the original instead.
+图片超过 8 MiB。	The image exceeds 8 MiB.
+复制到 Windows	Copy to Windows
+将 Caps Lock 直接发送到 Mac	Send Caps Lock directly to the Mac
+工具	Tools
+已保存到 Mac：	Saved on Mac: 
+已保存到 Windows。	Saved to Windows.
+已发送 Windows 剪贴板文本。	Sent Windows clipboard text.
+已发送到 Mac 剪贴板。	Sent to the Mac clipboard.
+已取消保存，仍可重新选择位置。	Save cancelled. You can choose another location.
+已启用	On
+已填入所选路径，请点击接收。	Path filled in. Select Receive to continue.
+已复制到 Windows 剪贴板。	Copied to the Windows clipboard.
+已接收。请选择保存位置。	Received. Choose where to save it.
+已接收图片。	Image received.
+已接收至 Windows。	Received into Windows.
+已读取到面板。	Loaded into the panel.
+当前窗口无法锁定鼠标。	This window could not capture the mouse.
+快捷菜单 · 每行一个，按显示顺序	Quick menu · One shortcut per line, in display order
+恢复默认	Restore defaults
+所有显示器	All Displays
+拒绝	Rejected
+按 Esc 解除锁定	Press Esc to release the pointer
+接收	Receive
+接收文件	Receive file
+接收至 Windows	Receive to Windows
+提交	Submitted
+操作失败。	The operation failed.
+文件已更改，请重新选择。	The file changed. Select it again.
+文本剪贴板	Text clipboard
+文稿	Documents
+断开连接	Disconnect
+无法保存输入设置。	Could not save input settings.
+无法写入 Windows 剪贴板。	Could not write to the Windows clipboard.
+无法发送快捷键。	Could not send the shortcut.
+无法启动文件传输任务。	Could not start the transfer.
+无法打开屏幕键盘。	Could not open the on-screen keyboard.
+无法读取所选文件。	Could not read the selected file.
+无法读取账户信息	Could not read the account information.
+显示与音频设置	Display and audio settings
+显示器	Displays
+最大化或还原	Maximize or restore
+未能保持 Mac 唤醒	Could not keep the Mac awake
+未能同步本地图片，已取消粘贴。	Paste cancelled because the local image could not be synchronized.
+本地光标	Local cursor
+桌面	Desktop
+欠载	Underruns
+正在保存到 Windows…	Saving to Windows…
+正在等待 Mac…	Waiting for the Mac…
+正在读取 Windows 剪贴板…	Reading the Windows clipboard…
+正在读取 Windows 文件…	Reading Windows file…
+正在重新连接…	Reconnecting…
+立即重连	Retry now
+为避免虚拟屏幕冲突，重连前会短暂等待。	Allowing time for the Mac to release the previous virtual display.
+没有收到 Finder 的文件路径。请先在 Mac 的 Finder 中选中文件。	No paths were received. Select files in Finder on the Mac first.
+清除接收结果	Discard received file
+等待 Mac 确认…	Waiting for the Mac…
+置顶小窗	Always-on-top mini window
+虚拟屏尺寸	Virtual screen size
+虚拟屏幕尺寸无效。	Invalid virtual display size.
+解码	Decoded
+触控板模式（关闭即直接触控）	Trackpad mode (off for direct touch)
+该文件名无法安全地在 Windows 和 Mac 之间传输。	This file name cannot be safely transferred between Windows and Mac.
+请从互的连接页面打开高级共享。	Open Advanced Sharing from the 互 connection page.
+请先选择一个文件。	Choose a file first.
+请对方允许控制	Ask to control
+请对方允许观看	Ask to observe
+已启用仅查看。即使对方允许控制，本次连接也只能观看。	View only is on. Even with approval, you can only watch this session.
+等待 Mac 前的人点按允许…	Waiting for the person at the Mac to approve…
+请填写请求者名称，最多 63 个 UTF-8 字节，不含控制字符。	Enter a name of up to 63 UTF-8 bytes with no control characters.
+Mac 不接受此次屏幕共享请求。	This Mac does not accept this screen sharing request.
+Mac 未批准这次屏幕共享请求。	The Mac did not approve the screen sharing request.
+共享请求需要原屏和有效的请求者名称。	Screen sharing requests need the current display and a valid requester name.
+请等当前操作完成。	Wait for the current operation to finish.
+请输入 1 至 63 字节的姓名	Enter a name of 1 to 63 bytes.
+请输入 640 × 480 至 16384 × 16384 像素的内容区尺寸。	Enter a content size from 640 × 480 to 16384 × 16384 pixels.
+请输入有效的 Mac 绝对路径。	Enter a valid absolute path on the Mac.
+请输入有效的组合键，例如 Cmd+Shift+4。三指动作也可使用 Keyboard。	Enter a valid shortcut such as Cmd+Shift+4. For three-finger gestures, Keyboard is also supported.
+请选择普通文件。	Select a regular file.
+读取 Finder 中选中的文件	Read files selected in Finder
+读取 Mac 剪贴板图片	Get Mac clipboard image
+读取到面板	Read into panel
+账户信息过长	The account information is too long.
+跳过	Skipped
+输入与后台	Input and background
+输入要发送的文字	Text to send
+显示原始像素 (1∶1)	Show actual pixels (1∶1)
+选择 Windows 文件…	Choose Windows files…
+选择图片发送	Send a chosen image
+选择要接收的路径，再点击接收。	Choose a path, then click Receive.
+遥控器方向键移动指针，长按确认键右击	Use remote arrow keys to move the pointer and hold OK to right-click
+锁定鼠标	Capture mouse
+静音	Mute
+连接时静音	Mute on connect
+音量	Volume
+音频流	Audio stream
+声音组件缺失或版本不匹配。请重新解压完整的 Windows 版本后再打开。	An audio component is missing or incompatible. Extract the complete Windows package again and reopen the app.
+Windows 无法播放声音。请检查扬声器、耳机和默认输出设备。	Windows can't play audio. Check your speakers, headphones and default output device.
+音频解码器未能启动。请重新连接。	The audio decoder couldn't start. Reconnect to try again.
+本机音频播放已中断。请重新连接。	Local audio playback stopped. Reconnect to resume.
+验证已取消。	Verification cancelled.
+高性能虚拟屏幕与声音	High Performance virtual screen with sound
+上次会话的视频设备仍在关闭，请稍后重试。	The previous video session is still closing. Try again shortly.
+连接进程意外结束。	The connection process ended unexpectedly.
+{} 正在使用这台 Mac 的显示器。	{} is using this Mac's display.
+已登录为 {}	Signed in as {}
+继续	Continue
+自动选择	Automatic
+视频编码	Video codec
+连接时选择	Choose when connecting
+内容区宽 × 高	Content width × height
+返回	Back
+选择会话	Choose a session
+应用	Apply
+预计 Mac 画面	Estimated Mac picture
+未能防止 Mac 休眠。请核实 Mac 的身份，再到高级设置中重置防休眠 SSH 主机密钥。	Could not keep the Mac awake. Verify the Mac’s identity before resetting its keep-awake SSH host key in Advanced settings.
+未能防止 Mac 休眠。请检查 Mac 账户、密码或 SSH 密钥，并确认该账户获准远程登录。	Could not keep the Mac awake. Check the Mac username, password or SSH key and allow Remote Login for that account.
+未能防止 Mac 休眠。请检查 SSH 用户是否可以在 Mac 上运行 caffeinate。	Could not keep the Mac awake. Check that the SSH account can run caffeinate on the Mac.
+未能防止 Mac 休眠。请确认 Mac 已开启“远程登录”，并检查 SSH 地址和网络。	Could not keep the Mac awake. Turn on Remote Login on the Mac and check the SSH address and network.
+虚拟屏已启用防休眠。	Keep awake is active for this virtual display.
+16 阶灰度	16 shades of gray
+全彩	Full color
+共享控制	Shared control
+半色调	Halftone
+失败	Failed
+已关闭	Closed
+数千色	Thousands of colors
+替换	Superseded
+正在传输	Streaming
+正在协商	Negotiating
+正在等待画面	Waiting for video
+登录界面	Login window
+等待连接	Waiting to connect
+自适应	Adaptive
+解码错误	Decode errors
+设备版本	Device version
+输入源	Input source
+迟到	Late
+正在等待确认虚拟屏画面。	Waiting for the virtual display to be confirmed.
+将使用 HEVC 4:4:4 软件解码，CPU 占用可能较高。	HEVC 4:4:4 will use software decoding, which may increase CPU usage.
+无法确认本机的 HEVC 解码能力。请重试或选择 H.264。	Could not verify HEVC decoding support. Try again or select H.264.
+本机没有可用的 HEVC 4:4:4 解码器。请改用“自动选择”或 H.264。	No HEVC 4:4:4 decoder is available on this PC. Select Automatic or H.264.
+正在检查 HEVC 解码支持…	Checking HEVC decoding support…
+重新检查	Check again
+剪贴板文本超过 1 MiB。	Clipboard text exceeds 1 MiB.
+HEVC 4:4:4 连接失败（{}）。	HEVC 4:4:4 connection failed ({}).
+画面更新中断	video updates stopped
+画面数据不完整	a video frame was incomplete
+视频处理队列已满	the video queue filled up
+自动模式已改用 H.264（{}）。仅对本次连接生效。	Auto switched to H.264 for this connection ({}).
+尝试恢复了 {} 次。最近一次是因为{}。	Recovery attempts · {}. Most recently, {}.
+Mac 发送了不受支持的视频格式	the Mac sent an unsupported video format
+已切换到标准虚拟屏幕。该模式没有远程声音。	Switched to a standard virtual screen. Remote audio is unavailable in this mode.
+Mac 未提供可用的虚拟屏幕	the Mac did not provide a usable virtual screen
+Mac 未提供可用的虚拟屏幕。请点“连接”重试。	The Mac did not provide a usable virtual screen. Select Connect to try again.
+Mac 未提供高性能模式	the Mac did not offer High Performance
+Mac 没有响应高性能请求	the Mac did not respond to the High Performance request
+媒体通道已关闭	the media channel closed
+无法显示视频画面	the video could not be displayed
+未收到画面	no picture arrived
+未能及时启用连接加密	the connection was not encrypted in time
+本机处理速度不足	this computer cannot keep up with the video
+等待 Mac 启动高性能会话超时。请点“连接”重试。	Timed out waiting for the Mac to start High Performance. Select Connect to try again.
+等待高性能会话超时。将按原设置重试一次。	High Performance timed out. Retrying once with the same settings.
+视频无法解码	the video could not be decoded
+高性能连接失败（{}）。	High Performance connection failed ({}).
+高性能连接已中断	the High Performance connection was lost
+高性能连接失败（{}）。将申请标准虚拟屏幕。	High Performance failed ({}). Requesting a standard virtual screen.
+高性能模式不可用。标准虚拟屏没有远程声音。下次手动连接会重试高性能模式。	High Performance is unavailable. Standard virtual screens have no remote audio. Reconnect manually to try High Performance again.
+未能恢复与 Mac 的连接。请点“连接”重试。	Could not reconnect to the Mac. Select Connect to try again.
+导出会话诊断	Export session diagnostics
+导出 JSON	Export JSON
+已导出会话诊断。	Session diagnostics exported.
+JSON 预览	JSON preview
+导出文件只包含连接状态和运行统计。	The export contains only session status and performance statistics.
+防休眠已启用	Keep awake is on
+防休眠未生效	Keep awake failed
+正在启用防休眠…	Starting keep awake…
+防休眠未启用	Keep awake is off
+最近	Last
+输入后提前提交	Expedited after input
+自适应提交	Adaptive commits
+延长等待	Extended waits
+10 秒提交间隔	Commit intervals over 10 s
+收包	Packets
+组装	Assembled
+网络 · 最近一次报告	Network · Latest report
+组装停顿	assembly stalls
+丢包	Lost
+抖动	Jitter
+音频队列	Audio queue
+正值表示画面较晚，负值表示声音较晚。	Positive values mean video lags. Negative values mean audio lags.
+暂无可对齐的音画时间戳。	No matching audio and video timestamps yet.
+已接收	Received
+单分区	1 stripe
+视频分区 {}	Stripe {}
+音量 {}%（已静音）	Volume {}% (muted)
+控制权限已改变，请重新确认。	Control permissions changed. Confirm again to continue.
+控制权限已改变，请重新发起传输。	Control permissions changed. Start the transfer again.
+传输已取消。	Transfer cancelled.
+连接指南	Connection guide
+在 Mac 上开启屏幕共享	Turn on Screen Sharing on your Mac
+在“系统设置 → 通用 → 共享”里打开“屏幕共享”。点旁边的信息按钮，允许你的 Mac 账户访问。	Go to System Settings → General → Sharing. Turn on Screen Sharing, then click the info button to allow access for your Mac account.
+找到这台 Mac	Find your Mac
+在同一局域网内点“查找设备”，或输入 IP 地址、Mac 的本地主机名。也可以粘贴 vnc:// 地址。	On the same network, choose Find devices. You can also enter the local hostname shown in Sharing, use an IP address, or paste a vnc:// link.
+选择显示方式	Choose a display mode
+查看 Mac 当前桌面时，选“使用 Mac 原屏”。虚拟屏可随窗口调整，使用同一账户时 Mac 本机可能熄屏。	Choose Use the Mac display to see its current desktop. A virtual display can resize with this window. The Mac screen may go dark if you use the same account.
+手动输入	Enter manually
+手动添加	Add manually
+IP、主机名或 vnc:// 地址	IP address, hostname, or vnc:// address
+请只输入主机和端口，例如 vnc://Mac.local 或 Mac.local:5900	Enter only the host and optional port, such as vnc://Mac.local or Mac.local:5900
+找不到这台 Mac。请检查主机名，或改用 IP 地址。	Mac not found. Check the hostname or use the IP address.
+连接被拒绝。请检查端口和 Mac 的屏幕共享设置。	Connection refused. Check the port and Screen Sharing on your Mac.
+连接超时。请确认 Mac 已唤醒并且网络可用。	Connection timed out. Check that your Mac is awake and online.
+无法到达这台 Mac。请检查网络和连接地址。	Mac unreachable. Check your network and the address.
+放弃接收的文件？	Discard the received file?
+文件尚未保存到 Windows。放弃后需要重新接收。	This file hasn't been saved to Windows. If you discard it, you'll need to receive it again.
+放弃	Discard
+放弃文件并关闭窗口？	Discard file and close window?
+正在保存文件。请在保存完成后关闭窗口。	Saving the file. Please wait for the save to finish before closing this window.
+原生预览 {}	Native preview {}
+检查正式版	Check stable release
+暂无更新的正式版。	No newer stable release.
+正式版 {} 可用	Stable {} is available
+切换到正式版…	Switch to stable…
+切换到正式版 {}？	Switch to stable {}?
+正式版会替换此文件夹中的预览程序并重新启动。已保存的连接会保留。	The stable release will replace the preview in this folder and restart the app. Your saved connections will be kept.
+如需保留两个版本，请取消并将正式版下载到其他文件夹。	To keep both versions, cancel and download the stable release to a different folder.
+切换版本	Switch
+请确认两台设备在同一网络，且 Mac 已开启屏幕共享。	Check that both devices are on the same network and Screen Sharing is on for your Mac.
+查找局域网中的 Mac	Find a Mac on this network
+选择连接配置	Choose a connection
+这台 Mac 有多个已保存的连接。{}	Multiple connections saved for this Mac · {}
+高性能连接失败（{}）。已按设置停用标准模式切换。	High performance failed ({}). Automatic switching to standard mode is off.
+已指定 HEVC 4:4:4，不会自动改用其他格式或标准模式。	HEVC 4:4:4 is required. This connection won’t switch formats or use standard mode.
+高性能模式不可用时允许切换到标准虚拟屏	Allow a standard virtual display if high performance is unavailable
+标准模式没有远程声音。下次手动连接会重新尝试高性能模式。	Standard mode has no remote audio. The next manual connection will try high performance again.
+高性能模式不可用时会提示原因。网络中断仍按自动重连设置处理。	You’ll see why high performance failed. Your reconnect setting still applies to network interruptions.
+本机支持 HEVC 4:4:4 硬件解码，将优先尝试 HEVC。	HEVC 4:4:4 hardware decoding is available. HEVC will be tried first.
+未确认本机支持 HEVC 4:4:4 硬件解码，将使用 H.264。	HEVC 4:4:4 hardware decoding could not be confirmed. This connection will use H.264.
+单独打开文件会话	Open a separate file session
+恢复声音	Unmute
+音量为 0。可在“显示与音频设置”中调整。	Volume is at zero. Adjust it in Display and audio settings.
+保持当前分辨率	Keep current resolution
+本次连接只缩放本地画面，避免 Mac 窗口重新排列和声音短暂中断。	Resize the local picture without rearranging Mac windows or interrupting audio. This applies only to this connection.
+已保持 Mac 分辨率，调整窗口只缩放画面。	Mac resolution locked. Resizing the window scales the picture.
+Mac 分辨率将继续跟随窗口。	Mac resolution will follow the window again.
+已保持当前分辨率。更改虚拟屏尺寸或在“工具”中取消保持即可恢复调整。	Resolution is locked. Change the virtual screen size or clear “Keep current resolution” in Tools.
+标准画质	Standard picture quality
+标准画质 · {}	Quality · {}
+自动选择会在 SSH 或公网连接时降低色彩带宽。高性能视频不受影响。	Auto uses fewer colors over SSH or public addresses. High Performance video is unaffected.
+标准画面保留全彩，可能需要更多带宽。	Standard sessions use full color, which may need more bandwidth.
+允许 Mac 按画面内容压缩色彩，减少带宽占用。	Let the Mac compress colors based on screen content to save bandwidth.
+仅降低标准画面的色彩带宽，不影响高性能视频。	Use fewer colors in standard sessions. High Performance video is unaffected.
+只影响本次连接，自动重连时保留。	Kept during automatic retries for this session only.
+已请求标准画质 · {}	Requested standard quality · {}
+当前会话不支持切换标准画质。	Standard quality is unavailable in this session.
+{} 秒后重新连接	Reconnecting in {} s
+取消重连	Cancel reconnect
+已连接到 Mac，但没收到完整画面。请检查网络和屏幕共享设置后重试。	Connected to the Mac but no complete picture arrived. Check your network and Screen Sharing settings, then try again.
+首次画面	Time to first picture
+最近一次恢复	Last recovery
+关于	About
+只读会话不能向 Mac 发送内容。	You can’t send content to the Mac in view-only mode.
+Mac 账户名或密码过长。	The Mac username or password is too long.
+Mac 账户登录参数不受支持。	This Mac uses unsupported sign-in settings.
+Mac 账户登录参数无效。	The Mac returned invalid sign-in settings.
+无法加密 Mac 账户登录信息。	Couldn’t encrypt the Mac sign-in details.
+VNC 专用密码模式下，剪贴板仅支持 Latin-1 字符。	When using a VNC password, the clipboard only supports Latin-1 characters.
+VNC 模式会在远端发送文本时自动接收。	In VNC mode, text from the remote clipboard is received automatically.
+一次最多可键入 4096 个字符。	Type up to 4,096 characters at a time.
+按下的按键过多。	Too many keys are held down.
+按键序列无效。	Invalid key sequence.
+无效或不支持的捏合手势。	Invalid or unsupported pinch gesture.
+无效或不支持的滚动手势。	Invalid or unsupported scroll gesture.
+此会话不允许切换控制权限。	Control permissions can’t be changed in this session.
+请先完成或取消文件传输。	Finish or cancel the file transfer first.
+请等当前文件传输完成。	Wait for the current file transfer to finish.
+该会话不支持图片或文件传输。	This session doesn’t support image or file transfers.
+这台 Mac 未提供所选的原生文件传输能力。	This Mac doesn’t support the selected file transfer method.
+仅支持一次传输一个不超过 128 MiB 的普通文件。	Transfer one regular file at a time, up to 128 MiB.
+压缩后的图片超过 7 MiB。	The compressed image exceeds 7 MiB.
+发送图片支持 PNG 和 JPEG。	Use PNG or JPEG to send an image.
+剪贴板标签过多。	Too many clipboard tags.
+剪贴板格式错误。	Invalid clipboard format.
+剪贴板项目过多。	Too many clipboard items.
+文件接收内存不足。	There isn’t enough memory to receive the file.
+临时存储未能及时写入，已取消接收。	Download canceled because temporary storage was too slow.
+无法写入临时文件，已取消接收。	Download canceled because the temporary file couldn’t be written.
+Mac 发送了多余的文件数据。	The Mac sent more file data than expected.
+Mac 在文件信息之前发送了数据。	The Mac sent file data before the file details.
+Mac 提前结束了上传。	The Mac ended the upload before it finished.
+Mac 未确认文件传输，操作超时。	Timed out waiting for the Mac to confirm the file transfer.
+Mac 没有保存文件。	The Mac didn’t save the file.
+Mac 没有完整发送所选文件。	The Mac sent only part of the selected file.
+Mac 返回的文件与所选路径不符。	The file from the Mac doesn’t match the selected path.
+显示选择需要 Mac 账户。	Sign in with a Mac account to choose a display.
+该会话不支持切换显示器。	This session doesn’t support switching displays.
+此显示器已断开。	This display has been disconnected.
+未建立虚拟屏。	No virtual display is active.
+Mac 显示器信息不完整。	The Mac sent incomplete display information.
+此会话未请求虚拟屏。	This session didn’t request a virtual display.
+虚拟屏幕名称无效。	Invalid virtual display name.
+虚拟显示需要使用 Mac 账户登录。	Sign in with a Mac account to use a virtual display.
+Mac 未批准虚拟屏幕。	The Mac didn’t approve the virtual display.
+Mac 未确认虚拟显示画面。	The Mac didn’t confirm the virtual display image.
+高性能会话需要虚拟屏。	High Performance requires a virtual display.
+高性能协商需要加密连接。	High Performance requires an encrypted connection.
+请输入有效的 Mac 地址和端口。	Enter a valid Mac address and port.
+找不到 Mac 地址	Mac address not found
+此连接取消令牌正在使用。	Another connection is already using this cancellation token.
+未分派视频控制消息。	A video control message wasn’t delivered.
+无法生成媒体会话的随机数。	Couldn’t generate a random value for the media session.
+无法生成媒体协商请求。	Couldn’t create the media negotiation request.
+Mac 媒体协商应答无效。	The Mac returned an invalid response during media setup.
+Mac 媒体协商属性列表无效。	The Mac sent an invalid property list during media setup.
+Mac 媒体参数编码无效。	The Mac sent incorrectly encoded media settings.
+Mac 加密会话的数据校验失败。	Data verification failed for the encrypted Mac session.
+Mac 加密数据包长度无效。	The Mac sent an encrypted packet with an invalid length.
+远端消息超过允许的大小。	The remote message is too large.
+Mac 会话加密缺少登录密钥。	The sign-in key needed for session encryption is missing.
+Mac 传输消息超过允许的大小。	The transfer message from the Mac is too large.
+Mac 文件传输消息超过允许的大小。	The file transfer message from the Mac is too large.
+Mac 请求的会话加密方式不受支持。	The session encryption method requested by the Mac isn’t supported.
+Mac 重复协商会话加密。	The Mac tried to negotiate session encryption again.
+Mac 剪贴板格式无效。	The Mac sent an invalid clipboard format.
+Mac 用户信息超过允许的大小。	The Mac sent more user information than allowed.
+Mac 输入源描述已截断。	The Mac sent an incomplete input source description.
+远端屏幕尺寸不受支持。	The remote screen dimensions aren’t supported.
+远端光标尺寸不受支持。	The remote cursor dimensions aren’t supported.
+Mac 光标解压长度不匹配。	The decompressed Mac cursor has an unexpected size.
+单帧包含过多更新区域。	This frame contains too many update regions.
+单帧更新过大。	This frame update is too large.
+Hextile 子区域超出边界。	A Hextile region is out of bounds.
+Mac 发送了不完整的压缩数据。	The Mac sent incomplete compressed data.
+Mac 发送的数据解压后超出允许的大小。	The decompressed data from the Mac is too large.
+RRE 图块包含过多子区域。	The RRE tile contains too many subregions.
+RRE 子区域超出边界。	An RRE region is out of bounds.
+ZRLE 原始图块的像素数据不完整。	The raw ZRLE tile has incomplete pixel data.
+ZRLE 游程超出边界。	A ZRLE run is out of bounds.
+ZRLE 颜色索引无效。	Invalid ZRLE color index.
+压缩图像大小不受支持。	Unsupported compressed image size.
+压缩数据包含多余字节。	The compressed data contains extra bytes.
+彩色图块的像素数据不完整。	The color tile has incomplete pixel data.
+收到超出屏幕边界的图像。	An incoming image extends beyond the screen.
+无效的 Hextile 图块。	Invalid Hextile tile.
+无效的 ZRLE 调色板。	Invalid ZRLE palette.
+无法解压 Mac 发送的数据。	Couldn’t decompress the data from the Mac.
+解压后的图像包含多余数据。	The decompressed image contains extra data.
+MVS Rice 系数超出范围。	An MVS Rice coefficient is out of range.
+MVS 位流提前结束。	The MVS bitstream ended early.
+MVS 位流结束标记错误。	Invalid MVS end marker.
+MVS 色度系数的 Huffman 编码无效。	Invalid Huffman code for an MVS chroma coefficient.
+MVS 量化表长度错误。	Invalid MVS quantization table length.
+ARD 图像超出屏幕边界。	The ARD image extends beyond the screen.
+ARD 灰度数据解压长度错误。	The decompressed ARD grayscale data has an unexpected size.
+不支持的 ARD 图像编码。	Unsupported ARD image encoding.
+MVS 主体偏移量无效。	Invalid MVS payload offset.
+MVS 增量块缺少完整基准。	The MVS delta block has no complete reference.
+MVS 更新头部无效。	Invalid MVS update header.
+MVS 重复块缺少前一个 DCT 块。	The MVS repeat block has no preceding DCT block.
+自动模式仅在确认本机支持 HEVC 4:4:4 硬件解码时优先使用该格式，否则使用 H.264。	Auto prefers HEVC 4:4:4 only when hardware decoding is confirmed on this PC. Otherwise it uses H.264.

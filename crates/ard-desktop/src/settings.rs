@@ -9,6 +9,19 @@ use crate::updates::{self, DownloadCancellation, Release};
 use crate::{background, poll_background, update_install};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+// Only the public single-executable channel has an update feed.
+const PREVIEW: bool = !cfg!(feature = "legacy");
+
+// This identifies a development package. Updates compare the base version only.
+pub fn preview_number() -> Option<u32> {
+    if !PREVIEW {
+        return None;
+    }
+    option_env!("HU_NATIVE_PREVIEW_NUMBER")?
+        .parse()
+        .ok()
+        .filter(|n| (1..=999_999).contains(n))
+}
 
 #[derive(Default)]
 pub struct Settings {
@@ -35,6 +48,7 @@ enum Update {
     Checking(Receiver<CheckResult>),
     Current,
     Available(Release),
+    ConfirmStable(Release),
     CheckFailed(String),
     Interrupted,
     Downloading {
@@ -159,6 +173,26 @@ impl Settings {
             Update::Available(release) | Update::InstallFailed(release, _) => release,
             _ => unreachable!(),
         };
+        if PREVIEW {
+            self.update = Update::ConfirmStable(release);
+        } else {
+            self.download(ctx, release);
+        }
+    }
+
+    pub fn confirm_update(&mut self, ctx: &egui::Context) {
+        let Update::ConfirmStable(release) = &self.update else {
+            return;
+        };
+        let dialog = stable_dialog(ctx, &release.version);
+        if dialog.should_close() || dialog.inner[0].clicked() {
+            self.update = Update::Available(release.clone());
+        } else if dialog.inner[1].clicked() {
+            self.download(ctx, release.clone());
+        }
+    }
+
+    fn download(&mut self, ctx: &egui::Context, release: Release) {
         let version = release.version.clone();
         let cancellation = Arc::new(DownloadCancellation::default());
         let worker_cancellation = cancellation.clone();
@@ -178,7 +212,8 @@ impl Settings {
     pub fn can_leave(&self) -> bool {
         !matches!(
             self.update,
-            Update::Downloading { .. }
+            Update::ConfirmStable(_)
+                | Update::Downloading { .. }
                 | Update::HandingOff { .. }
                 | Update::Restarting
                 | Update::Closing
@@ -186,31 +221,43 @@ impl Settings {
     }
 
     pub fn show(&self, ui: &mut Ui, can_start: bool) -> View {
-        theme::hint(ui, tf("当前版本 {}", &[&VERSION]));
+        let (version, check, current, available, install) = if PREVIEW {
+            (
+                "原生预览 {}",
+                "检查正式版",
+                "暂无更新的正式版。",
+                "正式版 {} 可用",
+                "切换到正式版…",
+            )
+        } else {
+            (
+                "当前版本 {}",
+                "检查更新",
+                "已是最新版本。",
+                "发现新版本 {}",
+                "立即更新",
+            )
+        };
+        let mut label = tf(version, &[&VERSION]);
+        if let Some(n) = preview_number() {
+            label.push_str(&format!("  #{n}"));
+        }
+        theme::hint(ui, label);
+        let check = t(check);
         let (description, caption, action, busy) = match &self.update {
-            Update::Idle => (String::new(), t("检查更新"), Action::Check, false),
-            Update::Checking(_) => (
-                t("正在检查更新…").into(),
-                t("检查更新"),
-                Action::Check,
-                true,
-            ),
-            Update::Current => (
-                t("已是最新版本。").into(),
-                t("检查更新"),
-                Action::Check,
-                false,
-            ),
-            Update::Available(release) => (
-                tf("发现新版本 {}", &[&release.version]),
-                t("立即更新"),
+            Update::Idle => (String::new(), check, Action::Check, false),
+            Update::Checking(_) => (t("正在检查更新…").into(), check, Action::Check, true),
+            Update::Current => (t(current).into(), check, Action::Check, false),
+            Update::Available(release) | Update::ConfirmStable(release) => (
+                tf(available, &[&release.version]),
+                t(install),
                 Action::Install,
                 false,
             ),
             Update::CheckFailed(_) => (t("检查更新失败。").into(), t("重试"), Action::Check, false),
             Update::Interrupted => (
                 t("更新未完成，当前版本可以继续使用。").into(),
-                t("检查更新"),
+                check,
                 Action::Check,
                 false,
             ),
@@ -291,6 +338,7 @@ impl Settings {
             Update::Checking(_) => ("checking", None),
             Update::Current => ("current", None),
             Update::Available(release) => ("available", Some(&release.version)),
+            Update::ConfirmStable(release) => ("confirm_stable", Some(&release.version)),
             Update::Downloading { version, .. } => ("downloading", Some(version)),
             Update::HandingOff { version, .. } => ("installing", Some(version)),
             Update::CheckFailed(_) => ("check_failed", None),
@@ -300,6 +348,25 @@ impl Settings {
             Update::Closing => ("closing", None),
         }
     }
+}
+
+fn stable_dialog(ctx: &egui::Context, version: &str) -> egui::ModalResponse<[egui::Response; 2]> {
+    egui::Modal::new(egui::Id::new("switch-to-stable")).show(ctx, |ui| {
+        let title = tf("切换到正式版 {}？", &[&version]);
+        theme::modal_body(ui, 420., &title, |ui| {
+            ui.label(t(
+                "正式版会替换此文件夹中的预览程序并重新启动。已保存的连接会保留。",
+            ));
+            ui.add_space(6.);
+            ui.label(t("如需保留两个版本，请取消并将正式版下载到其他文件夹。"));
+        });
+        theme::modal_actions(ui, |ui| {
+            [
+                theme::button(ui, t("取消"), false),
+                theme::button(ui, t("切换版本"), false),
+            ]
+        })
+    })
 }
 
 fn update_detail(error: &str) -> Option<&'static str> {
@@ -336,6 +403,42 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    #[cfg(not(feature = "legacy"))]
+    fn preview_switch_requires_confirmation_and_escape_keeps_the_preview() {
+        let ctx = egui::Context::default();
+        let release = updates::parse_manifest(
+            include_bytes!("../../../update.json"),
+            &semver::Version::new(0, 0, 0),
+        )
+        .unwrap()
+        .unwrap();
+        let mut settings = Settings {
+            update: Update::Available(release),
+            ..Default::default()
+        };
+        settings.install(&ctx);
+        assert!(matches!(settings.update, Update::ConfirmStable(_)));
+        assert!(!settings.can_leave());
+        for pressed in [false, true] {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(input, |ctx| settings.confirm_update(ctx));
+        }
+        assert!(matches!(settings.update, Update::Available(_)));
+        assert!(settings.can_leave());
+        theme::modal_tests::check([true, true], |ctx| {
+            let dialog = stable_dialog(ctx, "1.2.3");
+            (dialog.response.rect, dialog.inner)
+        });
+    }
 
     #[test]
     fn an_in_flight_check_cannot_start_again() {

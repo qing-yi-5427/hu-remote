@@ -1,0 +1,188 @@
+{
+  "emulator": true,
+  "synthetic": true,
+  "runs": [
+    {
+      "isolatedGradleCache": false,
+      "batch": {
+        "passed": true,
+        "emulator": true,
+        "synthetic": true,
+        "complete": true,
+        "seed": 1226,
+        "order": "BAAB",
+        "trials": [
+          {
+            "variant": "B",
+            "passed": true,
+            "count": 32,
+            "bytes": 131568,
+            "ordered": true,
+            "exact": true,
+            "sessionOk": true,
+            "batchUs": 499302
+          },
+          {
+            "variant": "A",
+            "passed": true,
+            "count": 32,
+            "bytes": 131568,
+            "ordered": true,
+            "exact": true,
+            "sessionOk": true,
+            "batchUs": 524855
+          },
+          {
+            "variant": "A",
+            "passed": true,
+            "count": 32,
+            "bytes": 131568,
+            "ordered": true,
+            "exact": true,
+            "sessionOk": true,
+            "batchUs": 454209
+          },
+          {
+            "variant": "B",
+            "passed": true,
+            "count": 32,
+            "bytes": 131568,
+            "ordered": true,
+            "exact": true,
+            "sessionOk": true,
+            "batchUs": 498872
+          }
+        ],
+        "digests": [
+          {
+            "top.qyvega.hu.nativeqa.upgrade.debug": "a1b4c959e4adc014debd7cd5347a1c329f3a25a8c0df7efdd215a5c43c4044a9",
+            "top.qyvega.hu.nativeqa.upgrade.debug.test": "0c5cd352604c67834439e5e6dbf5fe9337402aef538659635d9d60ae7fc2c327"
+          },
+          {
+            "top.qyvega.hu.nativeqa.upgrade.debug": "973c18af608ffbe12ece103e8023734194306fa9fc0bfb052d2abaae5ed12714",
+            "top.qyvega.hu.nativeqa.upgrade.debug.test": "e7d0e5e358c030b65c66c4c964d568c36049b59c150035d649dfc52c898cde58"
+          }
+        ],
+        "removed": true,
+        "unmapped": true,
+        "bMinusAUs": [
+          -25553,
+          44663
+        ]
+      },
+      "upgrade": {
+        "reference": "0dfb136",
+        "passed": true,
+        "stage": "done",
+        "sessions": [
+          "ready",
+          "identity",
+          "ready"
+        ],
+        "digests": [
+          {
+            "top.qyvega.hu.nativeqa.upgrade.debug": "a1b4c959e4adc014debd7cd5347a1c329f3a25a8c0df7efdd215a5c43c4044a9",
+            "top.qyvega.hu.nativeqa.upgrade.debug.test": "0c5cd352604c67834439e5e6dbf5fe9337402aef538659635d9d60ae7fc2c327"
+          },
+          {
+            "top.qyvega.hu.nativeqa.upgrade.debug": "973c18af608ffbe12ece103e8023734194306fa9fc0bfb052d2abaae5ed12714",
+            "top.qyvega.hu.nativeqa.upgrade.debug.test": "e7d0e5e358c030b65c66c4c964d568c36049b59c150035d649dfc52c898cde58"
+          }
+        ],
+        "removed": true,
+        "unmapped": true
+      }
+    },
+    {
+      "isolatedGradleCache": true,
+      "batch": {
+        "passed": true,
+        "emulator": true,
+        "synthetic": true,
+        "complete": true,
+        "seed": 1226,
+        "order": "BAAB",
+        "trials": [
+          {
+            "variant": "B",
+            "passed": true,
+            "count": 32,
+            "bytes": 131568,
+            "ordered": true,
+            "exact": true,
+            "sessionOk": true,
+            "batchUs": 534060
+          },
+          {
+            "variant": "A",
+            "passed": true,
+            "count": 32,
+            "bytes": 131568,
+            "ordered": true,
+            "exact": true,
+            "sessionOk": true,
+            "batchUs": 547419
+          },
+          {
+            "variant": "A",
+            "passed": true,
+            "count": 32,
+            "bytes": 131568,
+            "ordered": true,
+            "exact": true,
+            "sessionOk": true,
+            "batchUs": 493754
+          },
+          {
+            "variant": "B",
+            "passed": true,
+            "count": 32,
+            "bytes": 131568,
+            "ordered": true,
+            "exact": true,
+            "sessionOk": true,
+            "batchUs": 544195
+          }
+        ],
+        "digests": [
+          {
+            "top.qyvega.hu.nativeqa.upgrade.debug": "a1b4c959e4adc014debd7cd5347a1c329f3a25a8c0df7efdd215a5c43c4044a9",
+            "top.qyvega.hu.nativeqa.upgrade.debug.test": "dadc4534a9332db09284189398bfc6f951b251b078abb7c8fed4915b2d273ddc"
+          },
+          {
+            "top.qyvega.hu.nativeqa.upgrade.debug": "973c18af608ffbe12ece103e8023734194306fa9fc0bfb052d2abaae5ed12714",
+            "top.qyvega.hu.nativeqa.upgrade.debug.test": "e7d0e5e358c030b65c66c4c964d568c36049b59c150035d649dfc52c898cde58"
+          }
+        ],
+        "removed": true,
+        "unmapped": true,
+        "bMinusAUs": [
+          -13359,
+          50441
+        ]
+      },
+      "upgrade": {
+        "reference": "0dfb136",
+        "passed": true,
+        "stage": "done",
+        "sessions": [
+          "ready",
+          "identity",
+          "ready"
+        ],
+        "digests": [
+          {
+            "top.qyvega.hu.nativeqa.upgrade.debug": "a1b4c959e4adc014debd7cd5347a1c329f3a25a8c0df7efdd215a5c43c4044a9",
+            "top.qyvega.hu.nativeqa.upgrade.debug.test": "dadc4534a9332db09284189398bfc6f951b251b078abb7c8fed4915b2d273ddc"
+          },
+          {
+            "top.qyvega.hu.nativeqa.upgrade.debug": "973c18af608ffbe12ece103e8023734194306fa9fc0bfb052d2abaae5ed12714",
+            "top.qyvega.hu.nativeqa.upgrade.debug.test": "e7d0e5e358c030b65c66c4c964d568c36049b59c150035d649dfc52c898cde58"
+          }
+        ],
+        "removed": true,
+        "unmapped": true
+      }
+    }
+  ]
+}

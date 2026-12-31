@@ -13,6 +13,7 @@ struct Output {
     path: PathBuf,
     start: Instant,
     events: Vec<(&'static str, f64)>,
+    hot: u8,
 }
 
 impl ColdTrace {
@@ -26,7 +27,8 @@ impl ColdTrace {
                 .map(|path| Output {
                     path: path.into(),
                     start: Instant::now(),
-                    events: Vec::new(),
+                    events: Vec::with_capacity(40),
+                    hot: 0,
                 }),
         }
     }
@@ -34,9 +36,26 @@ impl ColdTrace {
     pub(crate) fn point(&mut self, phase: &'static str) {
         let _ = phase;
         #[cfg(feature = "qa")]
-        if let Some(output) = &mut self.output
-            && !output.events.iter().any(|&(prior, _)| prior == phase)
-        {
+        if let Some(output) = &mut self.output {
+            // Repeated parser and display callbacks must not rescan every
+            // cold driver milestone. Preserve insertion order and the
+            // existing [label, elapsed_ms] file format on both builds.
+            let bit = match phase {
+                "first-submit" => 1,
+                "first-sequence" => 2,
+                "decoder-surfaces" => 4,
+                "first-decode" => 8,
+                "first-display" => 16,
+                "first-stage" => 32,
+                "first-reply" => 64,
+                _ => 0,
+            };
+            if output.hot & bit != 0
+                || (bit == 0 && output.events.iter().any(|&(prior, _)| prior == phase))
+            {
+                return;
+            }
+            output.hot |= bit;
             output
                 .events
                 .push((phase, output.start.elapsed().as_secs_f64() * 1000.0));
@@ -91,8 +110,12 @@ impl PerfTrace {
                     start: Instant::now(),
                     phases: std::array::from_fn(|_| Samples::default()),
                     decode_batch_sizes: [0; 4],
+                    display_modes: Vec::new(),
+                    color_replays: 0,
                     next_dxgi_ms: 0.0,
                     dxgi_presentation: Vec::new(),
+                    full: std::env::var_os("HU_QA_ALL_GPU_CALLS").is_some(),
+                    slow: Vec::new(),
                 }),
         }
     }
@@ -107,7 +130,7 @@ impl PerfTrace {
                 samples.calls += 1;
                 // Rotate the sampled slot across blocks. Always taking the
                 // sixteenth call would favor one of four interleaved stripes.
-                (matches!(phase, Phase::DisplayColorRefresh) || choose_sample(index))
+                (output.full || matches!(phase, Phase::DisplayColorRefresh) || choose_sample(index))
                     .then(|| (phase, Instant::now()))
             }),
         }
@@ -119,7 +142,15 @@ impl PerfTrace {
         if let Some((phase, start)) = sample.started
             && let Some(output) = &mut self.output
         {
-            output.phases[phase as usize].record(start.elapsed().as_secs_f64() * 1000.0);
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            output.phases[phase as usize].record(ms);
+            if output.full && ms >= 32.0 && output.slow.len() < 512 {
+                output.slow.push((
+                    PHASE_NAMES[phase as usize],
+                    start.duration_since(output.start).as_secs_f64() * 1000.,
+                    ms,
+                ));
+            }
         }
     }
 
@@ -135,6 +166,18 @@ impl PerfTrace {
         #[cfg(feature = "qa")]
         if let Some(output) = &mut self.output {
             output.decode_batch_sizes[size - 1] += 1;
+        }
+    }
+
+    pub(crate) fn color_output(&mut self, white: Option<f32>, replay: bool) {
+        let _ = (white, replay);
+        #[cfg(feature = "qa")]
+        if let Some(output) = &mut self.output {
+            output.color_replays += u64::from(replay);
+            if output.display_modes.len() < 64 {
+                let ms = output.start.elapsed().as_secs_f64() * 1000.0;
+                output.display_modes.push((ms, white));
+            }
         }
     }
 
@@ -168,10 +211,13 @@ impl Drop for PerfTrace {
                 output.path,
                 &serde_json::json!({
                     "kind": "hevc-active",
-                    "sampleEvery": SAMPLE_EVERY,
+                    "sampleEvery": if output.full { 1 } else { SAMPLE_EVERY },
+                    "slowCalls": output.slow,
                     "allCalls": ["displayColorRefresh"],
                     "workerLifetimeMs": output.start.elapsed().as_secs_f64() * 1000.0,
                     "decodeAheadBatchCountsForSizes1To4": output.decode_batch_sizes,
+                    "displayModes": output.display_modes,
+                    "colorReplays": output.color_replays,
                     "dxgiPresentationSamples": output.dxgi_presentation,
                     "parserSubmitIncludesCallbacks": true,
                     "phases": phases,
@@ -212,8 +258,12 @@ struct PerfOutput {
     start: Instant,
     phases: [Samples; PHASE_NAMES.len()],
     decode_batch_sizes: [u64; 4],
+    display_modes: Vec<(f64, Option<f32>)>,
+    color_replays: u64,
     next_dxgi_ms: f64,
     dxgi_presentation: Vec<(f64, Option<(u32, i32)>)>,
+    full: bool,
+    slow: Vec<(&'static str, f64, f64)>,
 }
 
 #[cfg(feature = "qa")]
@@ -264,6 +314,7 @@ impl Samples {
             "estimatedTotalMs": (self.count != 0).then(|| self.total * self.calls as f64 / self.count as f64),
             "p50Ms": quantile(50),
             "p95Ms": quantile(95),
+            "p99Ms": quantile(99),
             "maxMs": (self.count != 0).then_some(self.max),
         })
     }
@@ -285,6 +336,38 @@ fn append_line(path: PathBuf, value: &impl serde::Serialize) {
 #[cfg(all(test, feature = "qa"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_trace_records_each_milestone_only_on_its_first_occurrence() {
+        let mut trace = ColdTrace {
+            output: Some(Output {
+                path: PathBuf::new(),
+                start: Instant::now(),
+                events: Vec::new(),
+                hot: 0,
+            }),
+        };
+        let phases = [
+            "socket-worker",
+            "cuda-first-context",
+            "parser",
+            "first-submit",
+            "first-sequence",
+            "decoder-surfaces",
+            "first-decode",
+            "first-display",
+            "first-stage",
+            "first-reply",
+        ];
+        for _ in 0..32 {
+            for phase in phases {
+                trace.point(phase);
+            }
+        }
+        let events = trace.output.take().unwrap().events;
+        assert_eq!(events.iter().map(|v| v.0).collect::<Vec<_>>(), phases);
+        assert!(events.windows(2).all(|p| p[0].1 <= p[1].1));
+    }
 
     #[test]
     fn samples_one_call_per_block_and_covers_all_stripe_offsets() {
@@ -324,3 +407,5 @@ impl Drop for ColdTrace {
         self.finish();
     }
 }
+
+include!("present_trace.rs");

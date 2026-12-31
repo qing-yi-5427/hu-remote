@@ -31,6 +31,7 @@ BANNER = b"RFB 003.889\n"
 SIZE = (960, 600)
 COLORS = ((239, 76, 89), (40, 184, 134), (64, 130, 234), (249, 192, 63))
 PIXEL_FORMAT = struct.pack(">BBBB3H3B3x", 32, 24, 0, 1, 255, 255, 255, 0, 8, 16)
+BGRX = struct.pack(">BBBB3H3B3x", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
 TEXT = "Hu·回环 📋".encode()
 EXPECTED_TEXT = "Hu→Mac".encode()
 COPY_SEED = "Hu·copy-seed".encode()
@@ -102,11 +103,13 @@ def update(*rectangles):
     return struct.pack(">BBH", 0, 0, len(rectangles)) + b"".join(rectangles)
 
 
-def raw(x, y, w, h, rgb):
+def raw(x, y, w, h, rgb, fmt=PIXEL_FORMAT):
+    if fmt == BGRX:
+        rgb = rgb[::-1]
     return struct.pack(">HHHHi", x, y, w, h, 0) + (bytes(rgb) + b"\xff") * (w * h)
 
 
-def motion_tile(slot, grid):
+def motion_tile(slot, grid, fmt=PIXEL_FORMAT):
     """Single RAW tile. Nine disjoint regions also exercise the lazy backfill limit."""
     cell = slot % 9 if grid else 4
     x, y = 32 + (cell % 3) * 320, 4 + (cell // 3) * 200
@@ -115,10 +118,10 @@ def motion_tile(slot, grid):
     half, third = cycle // 2, cycle // 3
     return update(raw(x, y, 256, 192, (
         80 + abs(half - slot) * 2, 60 + abs(half - ((slot + third) % cycle)) * 3,
-        60 + abs(half - ((slot + 2 * third) % cycle)) * 3)))
+        60 + abs(half - ((slot + 2 * third) % cycle)) * 3), fmt))
 
 
-def numbered_motion(index):
+def numbered_motion(index, fmt=PIXEL_FORMAT):
     """One 256x192 RAW rectangle. The lower band inverts all 16 cells."""
     bits = [1, 0] + [(index >> i) & 1 for i in range(7)] + [1, 0, 1, 0, 1, 0, 1]
     rows = []
@@ -129,15 +132,19 @@ def numbered_motion(index):
         else:
             row = b"".join(bytes(((23*x+t) % 220 + 20, (55*y+t) % 200 + 40,
                                   (23*x+3*y+t) % 190 + 50, 255)) * 16 for x in range(16))
+        if fmt == BGRX:
+            swapped = bytearray(row)
+            swapped[0::4], swapped[2::4] = row[2::4], row[0::4]
+            row = bytes(swapped)
         rows.append(row * 16)
     return update(struct.pack(">HHHHi", 352, 204, 256, 192, 0) + b"".join(rows))
 
 
-def picture():
-    w, h = (v // 2 for v in SIZE)
-    display = (struct.pack(">HHHHi4HIHHI", 0, 0, 0, 0, 1101, *SIZE, 1, 0, 1, *SIZE, 0)
-               + PIXEL_FORMAT)
-    return update(display, *(raw(i % 2 * w, i // 2 * h, w, h, color)
+def picture(fmt=PIXEL_FORMAT, size=SIZE):
+    w, h = (v // 2 for v in size)
+    display = (struct.pack(">HHHHi4HIHHI", 0, 0, 0, 0, 1101, *size, 1, 0, 1, *size, 0)
+               + fmt)
+    return update(display, *(raw(i % 2 * w, i // 2 * h, w, h, color, fmt)
                              for i, color in enumerate(COLORS)))
 
 
@@ -147,6 +154,13 @@ def state(code):
 
 def file_message(command, job, body=b""):
     return struct.pack(">BBIHHI", 34, 0, 8 + len(body), 1, command, job) + body
+
+
+def picked_item(index, name, data):
+    """The dedicated ordered batch has deterministic synthetic names and bytes."""
+    return (0 <= index < 32 and len(data) == 4096 + index
+            and name == f"part-{index}.dat".encode("ascii")
+            and data == (bytes(range(256)) * 17)[index:4096 + 2 * index])
 
 
 def download(job, name, data):
@@ -225,6 +239,7 @@ class Session:
         self.data = bytearray()
         self.last_input = time.monotonic()
         self.last_picture = 0
+        self.pixel_format = PIXEL_FORMAT
 
     def receive(self, size):
         out = bytearray()
@@ -232,7 +247,8 @@ class Session:
             try:
                 part = self.client.recv(size - len(out))
             except TimeoutError:
-                if self.encoder is None or time.monotonic() - self.last_input > 180:
+                if (self.encoder is None or self.stats["phase"] == "encrypted-virtual-request"
+                        or time.monotonic() - self.last_input > 180):
                     raise
                 self.send(state(4))
                 continue
@@ -292,6 +308,10 @@ class Session:
             self.client.sendall(bytes(4) + u32(1))
             raise ProtocolError("wrong-test-account")
         self.client.sendall(bytes(8))
+        self.begin_session(auth)
+
+    def begin_session(self, auth):
+        """Continue after the synthetic account or guest was approved."""
         self.stats.update(authenticated=True, phase="session-select")
         self.report()
         check(self.receive(1) == b"\xc1", "client-init")
@@ -335,13 +355,18 @@ class Session:
                 offered = 1103 in encodings or (self.preselected and requested and hp_encodings)
                 check(not (self.preselected and requested) or offered, "encryption-not-offered")
             elif tag == 29:
+                self.virtual_request(message)
                 self.stats["virtualRequest"] = True
                 if self.preselected:
                     self.stats["virtual"] = True
             elif tag == 10:
-                self.stats["control"] = message[3]
+                self.control_mode(message[3])
             elif tag == 0:
-                check(message[4:] == PIXEL_FORMAT, "pixel-format")
+                # Only the two supported 32-bit little-endian true-color formats.
+                # Preserve the logical colors, including numbered motion markers.
+                check(message[4:] in (PIXEL_FORMAT, BGRX), "pixel-format")
+                self.pixel_format = message[4:]
+                self.stats["pixelOrder"] = "BGRX" if self.pixel_format == BGRX else "RGBX"
         check(offered, "encryption-not-offered")
         key, iv = os.urandom(16), os.urandom(16)
         rekey = auth.encryptor().update(key + iv)
@@ -352,14 +377,35 @@ class Session:
                 check(message == b"\x12\0\0\x02\0\x01\0\0", "acknowledgement")
                 break
             check(message[0] in (3, 9, 10, 21), "unexpected-before-ack")
+            if message[0] == 10:
+                self.control_mode(message[3])
         stream = Cipher(algorithms.AES(key), modes.CBC(iv))
         self.encoder, self.decoder = stream.encryptor(), stream.decryptor()
         self.client.settimeout(3)
         self.stats.update(encrypted=True, phase="streaming")
+        if self.preselected and self.high_performance and not self.stats.get("virtualRequest"):
+            # A console login does not authorize an ordinary desktop. New
+            # clients defer the display request until after the tunnel ACK.
+            self.stats["phase"] = "encrypted-virtual-request"
+            self.encrypted_virtual_request()
+            self.stats["phase"] = "streaming"
         self.report()
 
+    def control_mode(self, mode):
+        self.stats["control"] = mode
+
+    def virtual_request(self, message):
+        """Optional observation of the initial 0x1d on either login path."""
+
+    def encrypted_virtual_request(self):
+        message = client_message(self.read)
+        check(message[0] == 29 and len(message) >= 12 and message[4:6] == b"\0\1",
+              "missing-encrypted-virtual-request")
+        self.virtual_request(message)
+        self.stats.update(virtualRequest=True, virtual=True, encryptedVirtual=1)
+
     def frame(self):
-        self.send(picture())
+        self.send(picture(self.pixel_format, self.size))
         self.last_picture = time.monotonic()
         self.stats["frames"] += 1
 
@@ -411,7 +457,7 @@ class Session:
             if changed & (1 << bit):
                 self.stats[name] += 1
         if changed and not self.high_performance:
-            self.send(update(raw(min(x, SIZE[0]-10), min(y, SIZE[1]-10), 10, 10, (244, 244, 244))))
+            self.send(update(raw(min(x, self.size[0]-10), min(y, self.size[1]-10), 10, 10, (244, 244, 244), self.pixel_format)))
             self.stats["frames"] += 1
 
     def transfer(self, message):
@@ -429,6 +475,8 @@ class Session:
                 self.send(packet)
             self.stats["downloads"].append({"bytes": len(data), "echoed": echoed})
         elif cmd == 2:
+            if not self.stats["uploads"]:
+                self.picked_start = time.perf_counter_ns()
             self.upload = dict(job=job, data=bytearray())
         elif cmd == 5:
             self.upload = None
@@ -454,7 +502,13 @@ class Session:
                 self.last_file = self.upload["name"], data
                 self.upload = None
                 self.send(file_message(200, job, bytes(4)))
-                self.stats["uploads"].append({"bytes": len(data), "matchesFixture": data == FILE})
+                uploads = self.stats["uploads"]
+                item = {"bytes": len(data), "matchesFixture": data == FILE}
+                if picked_item(len(uploads), self.last_file[0], data):
+                    item["matchesBatch"] = True
+                uploads.append(item)
+                if len(uploads) == 32 and all(row.get("matchesBatch") for row in uploads):
+                    self.stats["batchUs"] = (time.perf_counter_ns() - self.picked_start) // 1000
             else:
                 raise ProtocolError("unknown-file-operation")
 
@@ -507,7 +561,7 @@ class Session:
         elif tag == 5:
             self.pointer(message)
         elif tag == 10:
-            self.stats["control"] = message[3]
+            self.control_mode(message[3])
         elif tag == 11:
             self.send(pasteboard(self.text, self.image))
             self.stats["clipboardFromMac"] += 1
@@ -552,14 +606,14 @@ class Session:
                           motionGrid=grid, motionKeyEcho=echo_keys)
         # Keep the regular four-quadrant image visible as a reference behind it.
         if numbered or echo_keys:
-            frames = [numbered_motion(n) for n in range(128)]
+            frames = [numbered_motion(n, self.pixel_format) for n in range(128)]
         else:
-            frames = [motion_tile(n, grid) for n in range(126 if grid else 120)]
+            frames = [motion_tile(n, grid, self.pixel_format) for n in range(126 if grid else 120)]
         start = time.perf_counter()
         if timing is not None:
             timing.update(fps=fps, startNs=round(start * 1e9), tape=[])
         count, slot, published = 0, 0, -1
-        previous, over25, over50, slow = None, 0, 0, 0
+        previous, over25, over50, slow, late = None, 0, 0, 0, 0
         while True:
             elapsed = time.perf_counter() - start
             if elapsed * fps >= slot:
@@ -580,13 +634,15 @@ class Session:
                 if measure:
                     timing["tape"].append((slot - 1, before_ns, round(sent * 1e9)))
                 if previous is not None:
+                    late += (sent - previous) * fps >= 1.5
                     over25 += sent - previous >= .025
                     over50 += sent - previous > .050
                 previous = sent
                 count += 1
                 if int(elapsed) != published:
                     self.stats.update(motionSent=count, motionSlots=slot, motionSeconds=round(elapsed, 4),
-                                      motionGe25ms=over25, motionOver50ms=over50, motionSlowSends=slow)
+                                      motionGe25ms=over25, motionOver50ms=over50, motionSlowSends=slow,
+                                      motionGe1_5T=late)
                     self.report()
                     published = int(elapsed)
             elif self.data or select.select([self.client], [], [], 0 if os.name == "nt" else slot / fps - elapsed)[0]:
@@ -668,7 +724,7 @@ def main():
     parser.add_argument("--ephemeral", action="store_true", help="Choose a free loopback port for self-tests.")
     parser.add_argument("--native-pinch", action="store_true",
                         help="Advertise Apple gesture events and validate incoming magnification.")
-    parser.add_argument("--motion-fps", type=int, choices=(0, 30, 59, 60), default=0,
+    parser.add_argument("--motion-fps", type=int, choices=(0, 30, 59, 60, 90, 120, 144), default=0,
                         help="Continuously update a 256x192 region of the standard desktop.")
     parser.add_argument("--motion-numbered", action="store_true",
                         help="Encode the scheduled slot modulo 128 in complementary bands.")
@@ -684,7 +740,7 @@ def main():
     if args.motion_grid and (args.motion_numbered or not args.motion_fps):
         parser.error("--motion-grid needs --motion-fps and cannot be combined with --motion-numbered")
     if args.motion_numbered and not args.motion_fps:
-        parser.error("--motion-numbered needs --motion-fps 30, 59 or 60")
+        parser.error("--motion-numbered needs a positive --motion-fps")
     if args.motion_timing:
         if not args.once or not args.motion_numbered:
             parser.error("--motion-timing requires --once and --motion-numbered")

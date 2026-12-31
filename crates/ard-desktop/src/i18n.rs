@@ -50,7 +50,24 @@ static CATALOG: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(||
         .collect()
 });
 
+#[cfg(test)]
+thread_local! {
+    // Layout tests run alongside tests that rely on the process language.
+    static TEST_LANGUAGE: std::cell::Cell<Option<Language>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_language(language: Language, run: impl FnOnce()) {
+    let previous = TEST_LANGUAGE.replace(Some(language));
+    run();
+    TEST_LANGUAGE.set(previous);
+}
+
 pub fn current() -> Language {
+    #[cfg(test)]
+    if let Some(language) = TEST_LANGUAGE.get() {
+        return language;
+    }
     Language::ALL[usize::from(CURRENT.load(Ordering::Relaxed))]
 }
 
@@ -63,8 +80,12 @@ pub fn load(profile_path: Option<&Path>) {
     CURRENT.store(language as u8, Ordering::Relaxed);
 }
 
-pub fn select(profile_path: Option<&Path>, language: Language) -> io::Result<()> {
+pub(crate) fn apply(language: Language) {
     CURRENT.store(language as u8, Ordering::Relaxed);
+}
+
+pub fn select(profile_path: Option<&Path>, language: Language) -> io::Result<()> {
+    apply(language);
     let profile_path = profile_path.ok_or(io::ErrorKind::NotFound)?;
     crate::profiles::store(
         &profile_path.with_file_name("language.json"),
@@ -95,9 +116,32 @@ pub fn tf(source: &str, values: &[&dyn Display]) -> String {
     format_text(t(source), values)
 }
 
+/// Only classify errors raised while opening the destination. A refused
+/// TCP connection and a denied Mac login require different remedies.
+fn address_error(cause: &io::Error) -> String {
+    use io::ErrorKind::*;
+    use windows_sys::Win32::Networking::WinSock::{WSAHOST_NOT_FOUND, WSANO_DATA};
+
+    let advice = match (cause.kind(), cause.raw_os_error()) {
+        (NotFound, _) | (_, Some(WSAHOST_NOT_FOUND | WSANO_DATA)) => {
+            "找不到这台 Mac。请检查主机名，或改用 IP 地址。"
+        }
+        (ConnectionRefused, _) => "连接被拒绝。请检查端口和 Mac 的屏幕共享设置。",
+        (TimedOut, _) => "连接超时。请确认 Mac 已唤醒并且网络可用。",
+        (NetworkUnreachable | HostUnreachable | NetworkDown, _) => {
+            "无法到达这台 Mac。请检查网络和连接地址。"
+        }
+        _ => return tf("无法连接到 Mac（{}）。", &[cause]),
+    };
+    match cause.raw_os_error() {
+        Some(code) => format!("{} ({code})", t(advice)),
+        None => t(advice).to_owned(),
+    }
+}
+
 pub fn connection_error(error: &ard_core::Error) -> String {
     match error {
-        ard_core::Error::Address(cause) => tf("无法连接到 Mac（{}）。", &[cause]),
+        ard_core::Error::Address(cause) => address_error(cause),
         _ => t(&error.to_string()).to_owned(),
     }
 }
@@ -131,6 +175,26 @@ mod tests {
             assert_eq!(Language::from_tag(tag), Some(Language::English));
         }
     }
+    #[test]
+    fn address_advice_keeps_system_codes_and_does_not_mask_login_errors() {
+        use windows_sys::Win32::Networking::WinSock::{WSAECONNREFUSED, WSAHOST_NOT_FOUND};
+        for (code, expected) in [
+            (
+                WSAECONNREFUSED,
+                "连接被拒绝。请检查端口和 Mac 的屏幕共享设置。",
+            ),
+            (
+                WSAHOST_NOT_FOUND,
+                "找不到这台 Mac。请检查主机名，或改用 IP 地址。",
+            ),
+        ] {
+            let err = ard_core::Error::Address(io::Error::from_raw_os_error(code));
+            assert_eq!(connection_error(&err), format!("{} ({code})", t(expected)));
+        }
+        let login = ard_core::Error::Authentication("Mac 拒绝了屏幕共享会话。");
+        assert_eq!(connection_error(&login), t("Mac 拒绝了屏幕共享会话。"));
+    }
+
     #[test]
     fn template_arguments_remain_unchanged() {
         assert_eq!(

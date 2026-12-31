@@ -1,0 +1,160 @@
+{
+  "session_sha256": "b67481b9801dbe26ac58dedcc12869149c68c729f60b70b642c7cc74ae40a109",
+  "requested_s": 5400,
+  "method": "Independent five-second CoreGraphics samples. No persistent identifiers. Relative times are approximate file completion times from client launch.",
+  "samples": [
+    {
+      "phase": "pre",
+      "approx_end_s": -18,
+      "observations": {
+        "samples": 51,
+        "span_ms": 4998.58,
+        "max_gap_ms": 108.86,
+        "inactive_samples": 51,
+        "unknown_refresh": true,
+        "modes": [
+          {
+            "at_ms": 9.63,
+            "online": 1,
+            "displays": {}
+          }
+        ]
+      }
+    },
+    {
+      "phase": "live1",
+      "approx_end_s": 29,
+      "observations": {
+        "samples": 51,
+        "span_ms": 4984.37,
+        "max_gap_ms": 109.78,
+        "inactive_samples": 0,
+        "unknown_refresh": false,
+        "modes": [
+          {
+            "at_ms": 18.16,
+            "online": 1,
+            "displays": {
+              "0": {
+                "Width": 3840,
+                "Height": 2160,
+                "PixelWidth": 3840,
+                "PixelHeight": 2160,
+                "RefreshRate": 60.0
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "phase": "live2",
+      "approx_end_s": 2705,
+      "observations": {
+        "samples": 51,
+        "span_ms": 4994.19,
+        "max_gap_ms": 112.35,
+        "inactive_samples": 0,
+        "unknown_refresh": false,
+        "modes": [
+          {
+            "at_ms": 18.11,
+            "online": 1,
+            "displays": {
+              "0": {
+                "Width": 3840,
+                "Height": 2160,
+                "PixelWidth": 3840,
+                "PixelHeight": 2160,
+                "RefreshRate": 60.0
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "phase": "live3",
+      "approx_end_s": 5144,
+      "observations": {
+        "samples": 51,
+        "span_ms": 4995.32,
+        "max_gap_ms": 106.01,
+        "inactive_samples": 0,
+        "unknown_refresh": false,
+        "modes": [
+          {
+            "at_ms": 10.3,
+            "online": 1,
+            "displays": {
+              "0": {
+                "Width": 3840,
+                "Height": 2160,
+                "PixelWidth": 3840,
+                "PixelHeight": 2160,
+                "RefreshRate": 60.0
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "phase": "post",
+      "error": "ValueError",
+      "observations": null
+    },
+    {
+      "phase": "post2",
+      "approx_end_s": 5418,
+      "observations": {
+        "samples": 51,
+        "span_ms": 4987.42,
+        "max_gap_ms": 106.95,
+        "inactive_samples": 0,
+        "unknown_refresh": false,
+        "modes": [
+          {
+            "at_ms": 17.85,
+            "online": 1,
+            "displays": {
+              "0": {
+                "Width": 1920,
+                "Height": 1080,
+                "PixelWidth": 3840,
+                "PixelHeight": 2160,
+                "RefreshRate": 120.0
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "phase": "post3",
+      "approx_end_s": 5478,
+      "observations": {
+        "samples": 51,
+        "span_ms": 4992.13,
+        "max_gap_ms": 107.2,
+        "inactive_samples": 0,
+        "unknown_refresh": false,
+        "modes": [
+          {
+            "at_ms": 14.59,
+            "online": 1,
+            "displays": {
+              "0": {
+                "Width": 1920,
+                "Height": 1080,
+                "PixelWidth": 3840,
+                "PixelHeight": 2160,
+                "RefreshRate": 120.0
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

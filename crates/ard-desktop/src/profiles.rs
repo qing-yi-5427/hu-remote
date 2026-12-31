@@ -7,6 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ard_links::appearance::{self, Appearance};
 pub use ard_links::window_size::FixedWindowSize;
 use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+};
 use windows_sys::Win32::Security::Credentials::{
     CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW,
     CredDeleteW, CredFree, CredReadW, CredWriteW,
@@ -92,6 +95,10 @@ pub enum VirtualResolution {
 }
 
 impl VirtualResolution {
+    pub fn follows_window(self) -> bool {
+        !matches!(self, Self::Fixed4k | Self::FixedWindow)
+    }
+
     pub fn studio_argument(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -159,6 +166,8 @@ pub struct Profile {
     #[serde(skip_serializing_if = "FixedWindowSize::is_default")]
     pub fixed_window: FixedWindowSize,
     pub video_codec: VideoCodec,
+    pub allow_standard_fallback: bool,
+    pub mute_on_connect: bool,
     pub keep_awake: bool,
     pub remember: bool,
     pub credential_revision: u64,
@@ -175,7 +184,8 @@ pub struct Profile {
     pub legacy_theme: Option<Appearance>,
     pub read_only: bool,
     pub virtual_display: bool,
-    pub reduced_color: bool,
+    #[serde(flatten, with = "crate::quality")]
+    pub quality: Option<ard_core::FrameQuality>,
     pub ssh: bool,
     pub ssh_host: String,
     pub ssh_port: String,
@@ -204,6 +214,8 @@ impl Default for Profile {
             virtual_resolution: VirtualResolution::Auto,
             fixed_window: FixedWindowSize::default(),
             video_codec: VideoCodec::Auto,
+            allow_standard_fallback: true,
+            mute_on_connect: false,
             keep_awake: false,
             remember: false,
             credential_revision: 0,
@@ -216,7 +228,7 @@ impl Default for Profile {
             legacy_theme: None,
             read_only: false,
             virtual_display: false,
-            reduced_color: false,
+            quality: None,
             ssh: false,
             ssh_host: String::new(),
             ssh_port: "22".into(),
@@ -289,6 +301,8 @@ launcher_preferences!(
     virtual_resolution,
     fixed_window,
     video_codec,
+    allow_standard_fallback,
+    mute_on_connect,
     keep_awake,
     clipboard,
     clipboard_to_mac,
@@ -298,7 +312,7 @@ launcher_preferences!(
     reverse_scroll,
     read_only,
     virtual_display,
-    reduced_color,
+    quality,
     ssh,
     ssh_host,
     ssh_port,
@@ -461,11 +475,8 @@ fn write_json(path: &Path, value: &(impl Serialize + ?Sized), flags: u32) -> io:
     let directory = path.parent().expect("profile directory");
     fs::create_dir_all(directory)?;
     let temporary = directory.join(format!("profiles-{}.tmp", new_id()));
+    let mut file = fs::File::create_new(&temporary)?;
     let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
         let mut bytes = serde_json::to_vec_pretty(value)?;
         bytes.push(b'\n');
         file.write_all(&bytes)?;
@@ -473,11 +484,24 @@ fn write_json(path: &Path, value: &(impl Serialize + ?Sized), flags: u32) -> io:
         drop(file);
         let source = wide_path(&temporary);
         let destination = wide_path(path);
-        let moved = unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) };
-        if moved == 0 {
-            return Err(io::Error::last_os_error());
+        // A short-lived reader without FILE_SHARE_DELETE can make the
+        // rename fail even after a successful write. Retry just this step
+        // without deleting the old file or rerunning the credential update.
+        let mut delays = [4, 12].into_iter();
+        loop {
+            if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) } != 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if let Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) =
+                error.raw_os_error().map(|code| code as u32)
+                && let Some(delay) = delays.next()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            } else {
+                return Err(error);
+            }
         }
-        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
@@ -782,18 +806,17 @@ mod resolution_tests {
     fn video_codec_round_trips_and_old_profiles_keep_auto() {
         let old: Profile = serde_json::from_str("{}").unwrap();
         assert_eq!(old.video_codec, VideoCodec::Auto);
+        assert!(old.allow_standard_fallback);
         for codec in [VideoCodec::Auto, VideoCodec::H264, VideoCodec::Hevc] {
             let profile = Profile {
                 video_codec: codec,
+                allow_standard_fallback: false,
                 ..Default::default()
             };
             let stored = serde_json::to_string(&profile).unwrap();
-            assert_eq!(
-                serde_json::from_str::<Profile>(&stored)
-                    .unwrap()
-                    .video_codec,
-                codec
-            );
+            let loaded = serde_json::from_str::<Profile>(&stored).unwrap();
+            assert_eq!(loaded.video_codec, codec);
+            assert!(!loaded.allow_standard_fallback);
         }
     }
 }
@@ -801,6 +824,28 @@ mod resolution_tests {
 #[cfg(test)]
 mod credential_tests {
     use super::*;
+
+    #[test]
+    fn busy_destination_preserves_the_previous_profile_and_cleans_up() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        store(&path, &["old"]).unwrap();
+        let before = fs::read(&path).unwrap();
+        let reader = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        assert!(store(&path, &["new"]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(reader);
+        store(&path, &["new"]).unwrap();
+        assert_ne!(fs::read(&path).unwrap(), before);
+    }
 
     #[test]
     fn stored_password_reads_require_the_current_binding_and_hold_the_store_lock() {

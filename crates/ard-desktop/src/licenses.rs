@@ -23,15 +23,20 @@ struct Component {
     text: String,
 }
 
-static CATALOG: LazyLock<Result<Vec<Component>, serde_json::Error>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../../vendor/viewer/licenses/catalog.json"))
-});
+#[cfg(feature = "legacy")]
+const NOTICES: &str = include_str!("../../../vendor/viewer/licenses/catalog.json");
+#[cfg(not(feature = "legacy"))]
+const NOTICES: &str = include_str!("../licenses/catalog.json");
+#[cfg(feature = "legacy")]
+const SUMMARY: &str = include_str!("../../../vendor/viewer/licenses/overview.json");
+#[cfg(not(feature = "legacy"))]
+const SUMMARY: &str = include_str!("../licenses/overview.json");
 
-static OVERVIEW: LazyLock<Result<Vec<Summary>, serde_json::Error>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(
-        "../../../vendor/viewer/licenses/overview.json"
-    ))
-});
+static CATALOG: LazyLock<Result<Vec<Component>, serde_json::Error>> =
+    LazyLock::new(|| serde_json::from_str(NOTICES));
+
+static OVERVIEW: LazyLock<Result<Vec<Summary>, serde_json::Error>> =
+    LazyLock::new(|| serde_json::from_str(SUMMARY));
 
 pub struct Page {
     complete: Option<Complete>,
@@ -379,6 +384,47 @@ mod tests {
             assert!(!entry.license.trim().is_empty(), "{}", entry.name);
             assert!(!entry.text.trim().is_empty(), "{}", entry.name);
         }
+    }
+
+    #[cfg(not(feature = "legacy"))]
+    #[test]
+    fn native_notices_credit_the_ports_and_replaceable_decoder() {
+        let entries = CATALOG.as_ref().unwrap();
+        for required in [
+            "noVNC-ARD",
+            "Mirra H.264 RTP adaptation",
+            "Independent JPEG Group IDCT",
+            "OpenScreens",
+            "Cisco OpenH264",
+            "rootshell-vnc",
+        ] {
+            assert!(entries.iter().any(|e| e.name == required), "{required}");
+        }
+        let ffmpeg = entries
+            .iter()
+            .find(|e| e.name.starts_with("FFmpeg"))
+            .unwrap();
+        assert_eq!(ffmpeg.license, "LGPL-2.1-or-later");
+        assert!(ffmpeg.notice.contains("hu-avcodec-aac-source.zip"));
+        assert!(ffmpeg.notice.contains("hu-avcodec-aac.dll"));
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.name.contains("WebView2") || e.name.contains("libav.js"))
+        );
+        assert!(!SUMMARY.contains("libav.js"));
+        let overview = OVERVIEW.as_ref().unwrap();
+        assert!(
+            overview
+                .iter()
+                .any(|row| { row.name.contains("noVNC-ARD") && row.usage.contains("Rust") })
+        );
+        let decoder = overview
+            .iter()
+            .find(|row| row.name.contains("hu-avcodec-aac.dll"))
+            .unwrap();
+        assert_eq!(decoder.license, ffmpeg.license);
+        assert!(decoder.usage.contains("AAC-ELD") && decoder.usage.contains("HEVC"));
     }
 
     #[test]

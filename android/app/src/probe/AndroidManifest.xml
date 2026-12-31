@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- Self-instrumentation can be invoked by adb without any Activity.
+         Keep even transitive permissions and initializers out of this APK. -->
+    <uses-permission tools:node="removeAll" />
+    <permission tools:node="removeAll" />
+    <application android:allowBackup="false" android:label="Hu offline QA">
+        <activity tools:node="removeAll" />
+        <activity-alias tools:node="removeAll" />
+        <service tools:node="removeAll" />
+        <provider tools:node="removeAll" />
+        <receiver tools:node="removeAll" />
+    </application>
+</manifest>

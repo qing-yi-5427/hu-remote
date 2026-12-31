@@ -1,40 +1,54 @@
-//! JNI binding for one private loopback origin per viewer. Only a route and
-//! the app's trust directory leave Kotlin. ARD credentials stay in the viewer.
+//! Shared private endpoint validation and JNI failure handling. Compile either
+//! the comparison WebSocket relay or a direct Rust session, never both.
 
+#[cfg(feature = "legacy")]
 mod media;
+#[cfg(not(feature = "legacy"))]
+mod native;
 mod route;
+#[cfg(feature = "legacy")]
 mod server;
 
 // Keep the authenticated media framing and test vectors identical to Windows.
-#[path = "../../../crates/macdesk-studio/src/srtp.rs"]
-mod srtp;
+#[cfg(feature = "legacy")]
+use ard_core::hp_media::srtp;
 
 use ard_core::identity::HostIdentity;
+#[cfg(feature = "legacy")]
+use jni::sys::{jboolean, jstring};
 use jni::{
     JNIEnv,
     objects::{JObject, JString},
-    sys::{jboolean, jint, jstring},
+    sys::jint,
 };
+#[cfg(feature = "legacy")]
 use route::{Config, SshFallback};
+#[cfg(feature = "legacy")]
 use std::{
     collections::HashMap,
     io,
-    panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
     sync::{Arc, LazyLock, Mutex},
 };
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+};
+#[cfg(feature = "legacy")]
 use tokio::runtime::{Builder, Runtime};
 
 // Store handles rather than native pointers. A late or repeated Java close
 // cannot access freed memory or stop a newly opened viewer.
+#[cfg(feature = "legacy")]
 struct RunningRelay {
     runtime: Runtime,
     ssh_fallback: Arc<SshFallback>,
 }
 
+#[cfg(feature = "legacy")]
 static RELAYS: LazyLock<Mutex<HashMap<String, RunningRelay>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[cfg(feature = "legacy")]
 fn start(config: Config) -> io::Result<String> {
     let runtime = Builder::new_multi_thread()
         .worker_threads(2)
@@ -53,6 +67,7 @@ fn start(config: Config) -> io::Result<String> {
     Ok(url)
 }
 
+#[cfg(feature = "legacy")]
 fn claim_ssh_fallback(url: &str) -> bool {
     RELAYS
         .lock()
@@ -61,6 +76,7 @@ fn claim_ssh_fallback(url: &str) -> bool {
         .is_some_and(|entry| entry.ssh_fallback.claim())
 }
 
+#[cfg(feature = "legacy")]
 fn close(url: &str) {
     let relay = RELAYS.lock().unwrap().remove(url);
     if let Some(relay) = relay {
@@ -90,6 +106,7 @@ fn jni_result<T: Default>(
     T::default()
 }
 
+#[cfg(feature = "legacy")]
 #[unsafe(no_mangle)]
 extern "system" fn Java_top_qyvega_hu_RelayNative_start(
     env: JNIEnv,
@@ -105,6 +122,7 @@ extern "system" fn Java_top_qyvega_hu_RelayNative_start(
     })
 }
 
+#[cfg(feature = "legacy")]
 #[unsafe(no_mangle)]
 extern "system" fn Java_top_qyvega_hu_RelayNative_claimSshFallback(
     env: JNIEnv,
@@ -116,6 +134,7 @@ extern "system" fn Java_top_qyvega_hu_RelayNative_claimSshFallback(
     })
 }
 
+#[cfg(feature = "legacy")]
 #[unsafe(no_mangle)]
 extern "system" fn Java_top_qyvega_hu_RelayNative_close(
     env: JNIEnv,
@@ -149,5 +168,5 @@ extern "system" fn Java_top_qyvega_hu_RelayNative_forget(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy"))]
 mod tests;

@@ -1,3 +1,4 @@
+mod cursor;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +16,35 @@ use crate::profiles::Profile;
 use crate::theme::{self, Glyph};
 use ard_links::appearance::Appearance;
 
+fn password_modal(ctx: &egui::Context) -> egui::ModalResponse<(egui::Response, egui::Response)> {
+    egui::Modal::new(egui::Id::new("verified-type")).show(ctx, |ui| {
+        theme::modal_body(ui, 350., t("在 Mac 上输入密码"), |ui| {
+            theme::hint(ui, t("先在 Mac 画面中选中密码输入框。通过 Windows Hello 后，互会把本次连接使用的 Mac 账户密码输入到当前焦点位置。"));
+        });
+        theme::modal_actions(ui, |ui| {
+            let confirm = theme::button(ui, t("验证并输入"), true);
+            let cancel = theme::button(ui, t("取消"), false);
+            (confirm, cancel)
+        })
+    })
+}
+
+pub(crate) fn confirm_password(ctx: &egui::Context) -> (bool, bool) {
+    let dialog = password_modal(ctx);
+    (
+        dialog.inner.0.clicked(),
+        dialog.inner.1.clicked() || dialog.should_close(),
+    )
+}
+
+#[test]
+fn modal_password_actions_stay_distinct_after_dpi_changes() {
+    theme::modal_tests::check([true, true], |ctx| {
+        let panel = password_modal(ctx);
+        (panel.response.rect, [panel.inner.0, panel.inner.1])
+    });
+}
+
 pub enum Action {
     Return,
     Fullscreen,
@@ -26,17 +56,94 @@ pub enum Action {
     ReverseScroll(bool),
 }
 
+/// Time the user's wait through all automatic attempts, including backoff.
+/// Login, a partial framebuffer and a new media offer are not pictures.
+#[derive(Clone, Copy)]
+pub(crate) struct SessionClock {
+    started: Instant,
+    pub ready_since: Option<Instant>,
+    first: Option<Duration>,
+    restored: Option<Duration>,
+}
+
+impl SessionClock {
+    pub fn begin() -> Self {
+        Self {
+            started: Instant::now(),
+            ready_since: None,
+            first: None,
+            restored: None,
+        }
+    }
+
+    pub fn presented(&mut self, now: Instant) {
+        if self.ready_since.is_some() {
+            return;
+        }
+        self.ready_since = Some(now);
+        let wait = now.saturating_duration_since(self.started);
+        if self.first.is_some() {
+            self.restored = Some(wait);
+        } else {
+            self.first = Some(wait);
+        }
+    }
+
+    pub fn interrupted(mut self, now: Instant) -> Self {
+        if self.ready_since.take().is_some() {
+            self.started = now;
+        }
+        self
+    }
+
+    pub fn diagnostics(&self, ui: &mut egui::Ui) {
+        for (key, elapsed) in [("首次画面", self.first), ("最近一次恢复", self.restored)]
+        {
+            if let Some(d) = elapsed {
+                ui.label(format!("{} · {} ms", t(key), d.as_millis()));
+            }
+        }
+    }
+}
+
+#[test]
+fn waits_include_failed_attempts_and_ignore_subsequent_frames() {
+    let mut timer = SessionClock::begin();
+    let now = timer.started;
+    let at = |ms| now + Duration::from_millis(ms);
+    timer = timer.interrupted(at(900));
+    timer.presented(at(2000));
+    timer.presented(at(2500));
+    assert_eq!(timer.ready_since, Some(at(2000)));
+    timer = timer.interrupted(at(3000)).interrupted(at(4200));
+    assert!(timer.ready_since.is_none());
+    timer.presented(at(6100));
+    assert_eq!(timer.first, Some(Duration::from_secs(2)));
+    assert_eq!(timer.restored, Some(Duration::from_millis(3100)));
+    assert_eq!(timer.ready_since, Some(at(6100)));
+}
+
 pub struct Viewer {
+    pub(crate) clock: SessionClock,
     pub control: SessionControl,
+    pub(crate) player: Option<crate::studio::media::Player>,
+    pub(crate) studio: bool,
+    pub(crate) exchange: Option<Box<crate::studio::exchange::Exchange>>,
+    pub(crate) monitors: Vec<ard_core::RemoteDisplay>,
+    pub(crate) selected: Option<u32>,
+    pub(crate) video_position: Option<macdesk_studio::native_video::Position>,
     info: DesktopInfo,
-    profile: Profile,
+    pub(crate) profile: Profile,
+    pub(crate) password_enabled: bool,
     label: String,
     texture: Option<DesktopTexture>,
+    wait_cancel: Option<Rect>,
     cursor: Option<CursorImage>,
     cursor_icon: egui::CursorIcon,
-    input: RemoteInput,
+    system_shape: cursor::System,
+    pub(crate) input: RemoteInput,
+    scale: Scale,
     clipboard: Clipboard,
-    actual_size: bool,
     full_toolbar: FullscreenToolbar,
     pan: Pan,
     text_entry: bool,
@@ -48,6 +155,7 @@ pub struct Viewer {
 }
 
 struct CursorImage {
+    bitmap: Option<Arc<macdesk_studio::native_video::PointerImage>>,
     texture: Option<TextureHandle>,
     hotspot: Vec2,
 }
@@ -84,6 +192,51 @@ impl FullscreenToolbar {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Scale {
+    #[default]
+    Fit,
+    Actual,
+    Zoom(f32),
+}
+
+impl Scale {
+    // A pinch is neither Fit nor Actual, even at 100% logical scale on a HiDPI screen.
+    fn menu_actions(self) -> &'static [(Self, &'static str)] {
+        const FIT: (Scale, &str) = (Scale::Fit, "适应窗口");
+        const ACTUAL: (Scale, &str) = (Scale::Actual, "显示原始像素 (1∶1)");
+        match self {
+            Self::Fit => &[ACTUAL],
+            Self::Actual => &[FIT],
+            Self::Zoom(_) => &[FIT, ACTUAL],
+        }
+    }
+}
+
+/// Local view preferences for retrying this connection only. Never
+/// transfer a drag, pending input, clipboard data or remote pixels.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ViewPosition {
+    scale: Scale,
+    dimensions: [u16; 2],
+    offset_px: Vec2,
+    pinned: bool,
+}
+
+impl ViewPosition {
+    fn pan(self, dimensions: [u16; 2]) -> Pan {
+        // Screen::place also bounds the offset against the new window.
+        Pan {
+            offset_px: if self.dimensions == dimensions {
+                self.offset_px
+            } else {
+                Vec2::ZERO
+            },
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pan {
     offset_px: Vec2,
@@ -108,17 +261,27 @@ impl Viewer {
             title.to_owned()
         };
         Self {
+            clock: SessionClock::begin(),
             info,
             control,
+            player: None,
+            studio: false,
+            exchange: None,
+            monitors: Vec::new(),
+            selected: None,
+            video_position: None,
             clipboard: Clipboard::new(hwnd)
                 .directions(profile.clipboard_to_mac, profile.clipboard_to_windows),
+            password_enabled: profile.auth == crate::profiles::Auth::Mac,
             profile,
             label,
             texture: None,
+            wait_cancel: None,
             cursor: None,
             cursor_icon: egui::CursorIcon::Default,
+            system_shape: cursor::System::default(),
             input: RemoteInput::new(hwnd),
-            actual_size: false,
+            scale: Scale::Fit,
             pan: Pan::default(),
             full_toolbar: FullscreenToolbar::default(),
             text_entry: false,
@@ -130,13 +293,59 @@ impl Viewer {
         }
     }
 
-    pub fn stop(&mut self) {
-        self.input.release(&self.control);
+    pub(crate) fn bind_exchange(&mut self, exchange: &crate::studio::exchange::Exchange) {
+        self.clipboard.bind_images(exchange.images());
+    }
+
+    pub(crate) fn enable_exchange(&mut self, hwnd: isize) {
+        if self.profile.read_only {
+            return;
+        }
+        let exchange = Box::new(crate::studio::exchange::Exchange::new(hwnd));
+        // The main original-screen viewer has always synced text only.
+        // Offer image transfers explicitly, without opting users into sync.
+        if !self.studio {
+            exchange.images().manual_images_only();
+        }
+        self.bind_exchange(&exchange);
+        self.exchange = Some(exchange);
+    }
+
+    pub(crate) fn exchanging(&self) -> bool {
+        self.exchange.as_ref().is_some_and(|e| e.blocking())
+    }
+
+    pub(crate) fn tick_exchange(&mut self, ctx: &egui::Context, blocked: bool) {
+        if self.exchange.is_none() {
+            return;
+        }
+        let blocked =
+            blocked || !self.has_frame() || self.editing_text() || egui::Popup::is_any_open(ctx);
+        if let Some(exchange) = &mut self.exchange {
+            exchange.tick(ctx, &self.control, &self.profile, blocked);
+        }
+    }
+
+    pub(crate) fn editing_text(&self) -> bool {
+        self.text_entry
+    }
+
+    pub fn stop(&mut self) -> Option<crate::studio::media::Retiring> {
+        self.prepare_dialog();
         self.control.disconnect();
+        self.player.take().map(|player| player.retire())
     }
 
     fn notice(&mut self, ctx: &egui::Context, message: impl Into<String>) {
-        let duration = Duration::from_secs(3);
+        self.notice_for(ctx, message, Duration::from_secs(3));
+    }
+
+    pub(crate) fn notice_for(
+        &mut self,
+        ctx: &egui::Context,
+        message: impl Into<String>,
+        duration: Duration,
+    ) {
         let message = message.into();
         self.notice = Some((t(&message).to_owned(), Instant::now() + duration));
         ctx.request_repaint_after(duration);
@@ -148,9 +357,22 @@ impl Viewer {
 
     pub fn event(&mut self, ctx: &egui::Context, event: Event) {
         match event {
+            Event::Studio(ard_core::StudioEvent::Displays { displays, selected }) => {
+                self.monitors = displays;
+                self.selected = selected;
+            }
+            Event::Studio(other) => {
+                if let Some(exchange) = &mut self.exchange {
+                    exchange.event(ctx, &self.control, other);
+                }
+            }
             Event::ClipboardChanged => {
                 self.update_clipboard_focus(ctx);
                 self.clipboard.changed();
+            }
+            Event::ClipboardDataNeeded => {
+                self.update_clipboard_focus(ctx);
+                self.clipboard.supply_previous(&self.control);
             }
             Event::Cursor(cursor) => self.cursor = Some(cursor_texture(ctx, cursor)),
             Event::SystemCursor(cursor) => {
@@ -170,11 +392,8 @@ impl Viewer {
     }
 
     fn update_clipboard_focus(&mut self, ctx: &egui::Context) {
-        self.clipboard.update_focus(
-            ctx,
-            &self.control,
-            self.profile.clipboard && !self.profile.read_only,
-        );
+        let active = self.profile.clipboard && self.can_type();
+        self.clipboard.update_focus(ctx, &self.control, active);
     }
 
     fn next_frame(&mut self) -> Option<Frame> {
@@ -230,23 +449,61 @@ impl Viewer {
         self.control.recycle_frame(frame);
     }
 
-    pub(crate) fn toggle_actual(&mut self) {
-        self.actual_size = !self.actual_size;
+    fn select_scale(&mut self, scale: Scale) {
+        self.scale = scale;
         self.pan = Pan::default();
     }
 
+    pub(crate) fn toggle_actual(&mut self) {
+        self.select_scale(if self.scale == Scale::Actual {
+            Scale::Fit
+        } else {
+            Scale::Actual
+        });
+    }
+
+    pub(crate) fn scale_menu(&mut self, ui: &mut egui::Ui) {
+        for &(target, label) in self.scale.menu_actions() {
+            let mut item = ui.button(t(label));
+            if target == Scale::Actual {
+                item = item.on_hover_text(Pan::hint(&self.profile));
+            }
+            if item.clicked() {
+                self.select_scale(target);
+                ui.close();
+                break;
+            }
+        }
+    }
+
     pub fn has_frame(&self) -> bool {
-        self.texture.is_some()
+        // An older RFB texture cannot stand in for a failed HP presentation.
+        self.player.as_ref().map_or_else(
+            || self.texture.is_some() && self.control.rfb_active(),
+            |player| player.status.lock().unwrap().has_frame(),
+        )
     }
-    pub fn set_clipboard(&mut self, active: bool) {
-        self.profile.clipboard = active;
+    pub(crate) fn view_position(&self) -> ViewPosition {
+        ViewPosition {
+            scale: self.scale,
+            dimensions: [self.info.width, self.info.height],
+            offset_px: self.pan.offset_px,
+            pinned: self.full_toolbar.pinned,
+        }
     }
+
+    pub(crate) fn restore_view(&mut self, view: ViewPosition) {
+        self.scale = view.scale;
+        self.pan = view.pan([self.info.width, self.info.height]);
+        self.full_toolbar.pinned = view.pinned;
+    }
+
     pub fn clipboard_enabled(&self) -> bool {
         self.profile.clipboard
     }
 
     pub fn can_type(&self) -> bool {
-        !self.profile.read_only && self.texture.is_some()
+        !self.profile.read_only && self.has_frame() && self.control.accepts_keyboard_input()
     }
 
     #[cfg(feature = "qa")]
@@ -255,16 +512,39 @@ impl Viewer {
     }
 
     pub fn prepare_dialog(&mut self) {
+        self.pan.cancel_drag();
+        self.clipboard.cancel_image_paste();
         self.input.release(&self.control);
     }
 
-    pub fn type_verified_password(&mut self, value: &str) {
+    fn suspend_canvas(&mut self, ctx: &egui::Context) {
+        // These paths do not reach RemoteInput::process. A pending paste or
+        // held button must not be replayed against a replacement picture.
         self.prepare_dialog();
-        let _ = self.control.type_text(value);
+        self.input.suspend_buttons(ctx);
+        self.clipboard.update_focus(ctx, &self.control, false);
+    }
+
+    pub fn type_verified_password(&mut self, value: &str, permit: &ard_core::TypingPermit) -> bool {
+        self.prepare_dialog();
+        self.control.type_text_with_permit(value, permit).is_ok()
     }
 
     pub fn ui(&mut self, ctx: &egui::Context, mode: Mode, modal_open: bool) -> Option<Action> {
+        // Drawing the toolbar can close a popup. The dismissing press
+        // still belongs to the local window for this entire input batch.
+        let modal_open = modal_open || egui::Popup::is_any_open(ctx);
         let mut action = None;
+        self.video_position = None;
+        if self.player.is_some()
+            && let Some(c) = self.control.video_config()
+        {
+            let v = c.answer.video;
+            if (self.info.width, self.info.height) != (v.width, v.height) {
+                (self.info.width, self.info.height) = (v.width, v.height);
+                self.pan = Pan::default();
+            }
+        }
         let frame = self.next_frame();
         let pointer = ctx.input(|input| input.pointer.hover_pos());
         if mode.fullscreen
@@ -283,26 +563,32 @@ impl Viewer {
             action = Some(Action::Fullscreen);
         }
         let mut fullscreen_extent = None;
-        if !mode.fullscreen
-            || self
-                .full_toolbar
-                .visible(ctx, self.text_entry || modal_open)
+        if !self.studio
+            && (!mode.fullscreen
+                || self
+                    .full_toolbar
+                    .visible(ctx, self.text_entry || modal_open))
         {
             fullscreen_extent = mode.fullscreen.then(|| ctx.content_rect());
             self.full_toolbar.bounds = Some(self.toolbar(ctx, mode, &mut action));
         }
-        let blocked = egui::Popup::is_any_open(ctx) || self.text_entry || modal_open;
-        self.update_clipboard_focus(ctx);
-        self.canvas(
+        let blocked =
+            egui::Popup::is_any_open(ctx) || self.text_entry || modal_open || self.exchanging();
+        if self.canvas(
             ctx,
             blocked,
             pointer,
             mode.fullscreen,
             fullscreen_extent,
             frame,
-        );
+        ) {
+            action = Some(Action::Return);
+        }
         if self.text_entry {
             self.text_window(ctx);
+        }
+        if let Some(exchange) = &mut self.exchange {
+            exchange.panel(ctx, &self.control);
         }
         if let Some(notice) = self.clipboard.poll(ctx, &self.control) {
             self.notice(ctx, notice);
@@ -318,7 +604,10 @@ impl Viewer {
                             .corner_radius(8)
                             .inner_margin(10)
                             .show(ui, |ui| {
-                                ui.label(message);
+                                ui.set_max_width(
+                                    (ctx.content_rect().width() - 46.).clamp(110., 500.),
+                                );
+                                ui.add(egui::Label::new(message).wrap());
                             });
                     });
             } else {
@@ -328,7 +617,11 @@ impl Viewer {
         action
     }
 
-    fn diagnostics(&self, ui: &mut egui::Ui) {
+    pub(crate) fn server_name(&self) -> &str {
+        &self.info.name
+    }
+
+    pub(crate) fn diagnostics(&self, ui: &mut egui::Ui) {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         let stats = self.control.stats();
         let now = Instant::now();
@@ -348,12 +641,17 @@ impl Viewer {
         ui.separator();
         ui.strong(format!(
             "{} · {} × {}",
-            t("原屏"),
+            if self.studio && self.profile.virtual_display {
+                t("专用虚拟屏幕")
+            } else {
+                t("原屏")
+            },
             self.info.width,
             self.info.height
         ));
+        self.clock.diagnostics(ui);
         if gaps.is_empty() {
-            ui.label(t("最近 10 秒画面更新不足"));
+            ui.label(t("等待更多画面更新以统计间隔"));
         } else {
             let p95 = gaps[(gaps.len() * 95).div_ceil(100) - 1];
             ui.label(format!(
@@ -377,6 +675,167 @@ impl Viewer {
             stats.framebuffer.decode_micros / n,
             stats.snapshot_micros / n
         ));
+    }
+
+    pub(crate) fn monitor_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        toolbar: bool,
+        mut target: impl FnMut(&'static str, &egui::Response),
+    ) {
+        if self.monitors.len() <= 1 {
+            return;
+        }
+        let contents = |ui: &mut egui::Ui| {
+            let all = ui.selectable_label(self.selected.is_none(), t("所有显示器"));
+            target("monitor-all", &all);
+            if all.clicked() {
+                ui.close();
+                return Some(None);
+            }
+            for (i, (monitor, side)) in ard_core::RemoteDisplay::menu(&self.monitors).enumerate() {
+                use ard_core::MonitorSide::*;
+                let position = match side {
+                    Some(Left) => Some(t("主显示器左侧")),
+                    Some(Right) => Some(t("主显示器右侧")),
+                    Some(Above) => Some(t("主显示器上方")),
+                    Some(Below) => Some(t("主显示器下方")),
+                    None if monitor.main => Some(t("主显示器")),
+                    None => None,
+                };
+                let name = format!(
+                    "{} {} · {} × {}{}",
+                    t("显示器"),
+                    i + 1,
+                    monitor.width,
+                    monitor.height,
+                    position.map(|p| format!(" · {p}")).unwrap_or_default()
+                );
+                // A hot-plug can replace a row between pointer down and
+                // pointer up. Keep the widget bound to its display ID.
+                let row = ui
+                    .push_id(("monitor", monitor.id), |ui| {
+                        ui.selectable_label(self.selected == Some(monitor.id), name)
+                    })
+                    .inner;
+                if let Some(name) = ["monitor-left", "monitor-main", "monitor-right"].get(i) {
+                    target(name, &row);
+                }
+                if row.clicked() {
+                    ui.close();
+                    return Some(Some(monitor.id));
+                }
+            }
+            None
+        };
+        let menu = if toolbar {
+            theme::command_menu(ui, Glyph::Monitor, t("显示器"), contents)
+        } else {
+            ui.menu_button(t("显示器"), contents)
+        };
+        target("monitors", &menu.response);
+        if let Some(id) = menu.inner.flatten()
+            && let Err(error) = self.control.select_display(id)
+        {
+            self.notice(ui.ctx(), error.to_string());
+        }
+    }
+
+    pub(crate) fn view_only_option(&mut self, ui: &mut egui::Ui) {
+        if !self.control.can_toggle_view_only() {
+            return;
+        }
+        let mut view = self.profile.read_only;
+        if theme::menu_check(ui, &mut view, t("仅查看"))
+            .on_hover_text(t("暂停键鼠控制和剪贴板同步。取消勾选即可恢复。"))
+            .changed()
+        {
+            self.change_view_only(ui, view);
+        }
+    }
+
+    // Only a temporary pause is actionable. A second, explicit click
+    // inside the popup keeps a stray toolbar click from granting input.
+    pub(crate) fn view_only_status(&mut self, ui: &mut egui::Ui) {
+        if self.control.can_toggle_view_only() {
+            ui.menu_button(t("仅查看"), |ui| {
+                if self.profile.clipboard
+                    && (self.profile.clipboard_to_mac || self.profile.clipboard_to_windows)
+                {
+                    theme::hint(ui, t("恢复控制后，剪贴板将按原设置同步。"));
+                }
+                if ui.button(t("恢复键鼠控制")).clicked() {
+                    self.change_view_only(ui, false);
+                }
+            });
+        } else {
+            theme::hint(ui, t("仅查看"));
+        }
+    }
+
+    fn change_view_only(&mut self, ui: &mut egui::Ui, view: bool) {
+        self.suspend_canvas(ui.ctx());
+        match self.control.set_view_only(view) {
+            Ok(()) => self.profile.read_only = view,
+            Err(error) => self.show_notice(ui.ctx(), error.to_string()),
+        }
+        ui.close();
+    }
+
+    fn window_options(
+        &mut self,
+        ui: &mut egui::Ui,
+        mode: Mode,
+        quick_monitors: bool,
+        action: &mut Option<Action>,
+    ) {
+        if ui
+            .button(if mode.mini {
+                t("恢复窗口")
+            } else {
+                t("小窗模式")
+            })
+            .clicked()
+        {
+            *action = Some(Action::Mini);
+            ui.close();
+        }
+        if ui
+            .button(if mode.pin {
+                t("取消置顶")
+            } else {
+                t("窗口置顶")
+            })
+            .clicked()
+        {
+            *action = Some(Action::Pin);
+            ui.close();
+        }
+        if !quick_monitors {
+            self.monitor_menu(ui, false, |_, _| {});
+        }
+        self.quality_menu(ui);
+        if ui.button(t("刷新画面")).clicked() {
+            let _ = self.control.refresh();
+            ui.close();
+        }
+        ui.separator();
+        self.view_only_option(ui);
+        if !self.profile.read_only
+            && ui
+                .checkbox(&mut self.profile.reverse_scroll, t("反转鼠标滚动方向"))
+                .changed()
+        {
+            *action = Some(Action::ReverseScroll(self.profile.reverse_scroll));
+        }
+        if let Some(choice) = ui
+            .menu_button(t("外观"), theme::appearance_choices)
+            .inner
+            .flatten()
+        {
+            *action = Some(Action::Appearance(choice));
+        }
+        self.diagnostics(ui);
     }
 
     fn toolbar(&mut self, ctx: &egui::Context, mode: Mode, action: &mut Option<Action>) -> Rect {
@@ -416,74 +875,39 @@ impl Viewer {
                             theme::hint(ui, format!("{} × {}", self.info.width, self.info.height));
                         }
                     }
+                    // Reserve space after the device name and resolution,
+                    // including the longer English labels and fullscreen exit.
+                    let quick_monitors = !icon_only
+                        && ui.available_width() >= if mode.fullscreen { 735.0 } else { 605.0 };
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if mode.fullscreen && fullscreen_exit(ui, icon_only).clicked() {
                             *action = Some(Action::Fullscreen);
                         }
                         theme::command_menu(ui, Glyph::Window, label_for(t("窗口")), |ui| {
-                            if ui
-                                .button(if mode.mini {
-                                    t("恢复窗口")
-                                } else {
-                                    t("小窗模式")
-                                })
-                                .clicked()
-                            {
-                                *action = Some(Action::Mini);
-                                ui.close();
-                            }
-                            if ui
-                                .button(if mode.pin {
-                                    t("取消置顶")
-                                } else {
-                                    t("窗口置顶")
-                                })
-                                .clicked()
-                            {
-                                *action = Some(Action::Pin);
-                                ui.close();
-                            }
-                            if ui.button(t("刷新画面")).clicked() {
-                                let _ = self.control.refresh();
-                                ui.close();
-                            }
-                            ui.separator();
-                            if !self.profile.read_only
-                                && ui
-                                    .checkbox(
-                                        &mut self.profile.reverse_scroll,
-                                        t("反转鼠标滚动方向"),
-                                    )
-                                    .changed()
-                            {
-                                *action = Some(Action::ReverseScroll(self.profile.reverse_scroll));
-                            }
-                            if let Some(choice) = ui
-                                .menu_button(t("外观"), theme::appearance_choices)
-                                .inner
-                                .flatten()
-                            {
-                                *action = Some(Action::Appearance(choice));
-                            }
-                            self.diagnostics(ui);
+                            let bounds = ui.ctx().content_rect().size();
+                            ui.set_width((bounds.x - 30.).clamp(135., 266.));
+                            theme::menu_scroll(ui);
+                            egui::ScrollArea::vertical()
+                                .id_salt("window-menu")
+                                .max_height((bounds.y - 98.).max(60.))
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    self.window_options(ui, mode, quick_monitors, action)
+                                });
                         })
                         .response
                         .on_hover_text(t("窗口选项"));
                         if theme::command(
                             ui,
                             Glyph::Fit,
-                            primary(if self.actual_size {
+                            primary(if self.scale == Scale::Actual {
                                 "1∶1"
                             } else {
                                 t("适应窗口")
                             }),
                         )
-                        .on_hover_text(if self.actual_size {
-                            if Pan::shortcut(&self.profile).ctrl {
-                                t("原始像素尺寸。按住 Ctrl+Alt 并拖动可平移。")
-                            } else {
-                                t("原始像素尺寸。按住 Alt 并拖动可平移。")
-                            }
+                        .on_hover_text(if self.scale == Scale::Actual {
+                            Pan::hint(&self.profile)
                         } else {
                             t("单击切换为原始像素尺寸。")
                         })
@@ -492,22 +916,82 @@ impl Viewer {
                             self.toggle_actual();
                         }
                         if self.profile.read_only {
-                            theme::hint(ui, t("仅查看"));
+                            self.view_only_status(ui);
                         } else {
                             self.clipboard_menu(ui, ctx, label_for(t("剪贴板")));
                             self.keys_menu(ui, action, label_for(t("按键")));
-                            if theme::command(ui, Glyph::Folder, label_for(t("文件工具")))
+                            let files = label_for(t("文件工具"));
+                            if let Some(exchange) = &mut self.exchange {
+                                theme::command_menu(ui, Glyph::Folder, files, |ui| {
+                                    exchange.menu(ui, &self.control, &self.profile);
+                                    ui.separator();
+                                    if ui.button(t("单独打开文件会话")).clicked() {
+                                        *action = Some(Action::Studio);
+                                        ui.close();
+                                    }
+                                })
+                                .response
+                                .on_hover_text(t("打开文件发送与接收工具"));
+                            } else if theme::command(ui, Glyph::Folder, files)
                                 .on_hover_text(t("打开文件发送与接收工具"))
                                 .clicked()
                             {
                                 *action = Some(Action::Studio);
                             }
                         }
+                        if quick_monitors {
+                            self.monitor_menu(ui, true, |_, _| {});
+                        }
                     });
                 });
             })
             .response
             .rect
+    }
+
+    fn wait_for_picture(&mut self, ui: &mut egui::Ui, rect: Rect, blocked: bool) -> bool {
+        self.suspend_canvas(ui.ctx());
+        let text = |offset, size, color, label| {
+            ui.painter().text(
+                rect.center() + vec2(0., offset),
+                egui::Align2::CENTER_CENTER,
+                t(label),
+                egui::FontId::proportional(size),
+                color,
+            );
+        };
+        // A surface can disappear briefly on restore. Do not turn Escape
+        // into a disconnect shortcut in an already interactive session.
+        if self.clock.ready_since.is_some() || rect.height() < 125. || rect.width() < 296. {
+            text(0., 16., Color32::WHITE, "正在等待 Mac 画面…");
+            return false;
+        }
+        let title = if self.clock.first.is_some() {
+            "已重新连接到 Mac"
+        } else {
+            "已连接到 Mac"
+        };
+        let stage = if self.player.is_some() && self.control.video_config().is_none() {
+            "正在启动高性能虚拟屏…"
+        } else if self.player.is_some() {
+            "正在等待第一帧视频…"
+        } else if self.profile.virtual_display {
+            "正在等待虚拟屏画面…"
+        } else {
+            "正在等待 Mac 画面…"
+        };
+        text(-39., 18., Color32::WHITE, title);
+        text(-11., 14., Color32::from_gray(192), stage);
+        let button = Rect::from_center_size(rect.center() + vec2(0., 33.), vec2(142., 34.));
+        let response = ui
+            .put(button, egui::Button::new(t("取消连接")))
+            .on_hover_text("Esc");
+        self.wait_cancel = Some(response.rect);
+        !blocked
+            && (response.clicked()
+                || ui.input(|i| {
+                    i.focused && i.modifiers.is_none() && i.key_pressed(egui::Key::Escape)
+                }))
     }
 
     fn canvas(
@@ -518,32 +1002,33 @@ impl Viewer {
         fullscreen: bool,
         fullscreen_extent: Option<Rect>,
         frame: Option<Frame>,
-    ) {
+    ) -> bool {
+        let mut cancel = false;
+        let previous_cancel = self.wait_cancel.take();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::VIEW))
             .show(ctx, |ui| {
                 let (rect, _) =
                     ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-                if self.texture.is_none() && frame.is_none() {
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        t("正在等待 Mac 画面…"),
-                        egui::FontId::proportional(16.0),
-                        Color32::WHITE,
-                    );
+                if self.player.is_none() && self.texture.is_none() && frame.is_none() {
+                    cancel = self.wait_for_picture(ui, rect, blocked);
                     return;
                 }
                 let dimensions = [self.info.width, self.info.height];
                 let pixels_per_point = ctx.pixels_per_point();
                 let place = |pan_px: &mut Vec2| {
-                    let screen = Screen::place(
-                        fullscreen_extent.unwrap_or(rect),
-                        dimensions,
-                        pixels_per_point,
-                        self.actual_size,
-                        pan_px,
-                    )?;
+                    let canvas = fullscreen_extent.unwrap_or(rect);
+                    let screen = if let Scale::Zoom(zoom) = self.scale {
+                        Screen::place_zoomed(canvas, dimensions, pixels_per_point, zoom, pan_px)
+                    } else {
+                        Screen::place(
+                            canvas,
+                            dimensions,
+                            pixels_per_point,
+                            self.scale == Scale::Actual,
+                            pan_px,
+                        )
+                    }?;
                     if fullscreen_extent.is_some() {
                         screen.clipped_to(rect)
                     } else {
@@ -556,12 +1041,21 @@ impl Viewer {
                         .as_ref()
                         .map_or(TextureOptions::LINEAR, |tex| tex.options);
                     self.paint_frame(ctx, frame, options);
-                    self.pan.cancel_drag();
-                    self.input.release(&self.control);
+                    if self.has_frame() && !ctx.input(|i| i.focused) {
+                        // Minimizing can briefly leave no drawable canvas.
+                        // Pause like Alt+Tab so a Windows copy made while
+                        // away is still new when the user returns.
+                        self.prepare_dialog();
+                        self.input.suspend_buttons(ctx);
+                        self.update_clipboard_focus(ctx);
+                    } else {
+                        self.suspend_canvas(ctx);
+                    }
                     return;
                 };
                 let shortcut = Pan::shortcut(&self.profile);
-                let pannable = self.actual_size && screen.clip.size() != screen.image.size();
+                let pannable =
+                    self.scale != Scale::Fit && screen.clip.size() != screen.image.size();
                 let mut panning = false;
                 if pannable && !blocked {
                     panning = ctx
@@ -576,29 +1070,42 @@ impl Viewer {
                 self.paint_frame(
                     ctx,
                     frame,
-                    desktop_filter(self.actual_size, scale.min_elem() * pixels_per_point),
+                    desktop_filter(
+                        self.scale == Scale::Actual,
+                        scale.min_elem() * pixels_per_point,
+                    ),
                 );
-                let Some(texture) = &self.texture else { return };
-                let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
                 let painter = ui.painter().with_clip_rect(screen.clip);
-                painter.image(texture.handle.id(), screen.image, uv, Color32::WHITE);
-                let blocked = blocked || panning;
-                if let Some(pos) = pointer
-                    .filter(|&pos| !blocked && !self.profile.read_only && screen.contains(pos))
-                {
-                    if let Some(cursor) = &self.cursor {
-                        ctx.set_cursor_icon(egui::CursorIcon::None);
-                        if let Some(texture) = &cursor.texture {
-                            let cursor_rect = Rect::from_min_size(
-                                pos - cursor.hotspot * scale,
-                                texture.size_vec2() * scale,
-                            );
-                            painter.image(texture.id(), cursor_rect, uv, Color32::WHITE);
-                        }
-                    } else {
-                        ctx.set_cursor_icon(self.cursor_icon);
+                let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+                if let Some(player) = &self.player {
+                    self.video_position = crate::studio::media::position(&screen, pixels_per_point);
+                    if !self.has_frame() {
+                        cancel = self.wait_for_picture(ui, rect, blocked);
+                        return;
                     }
+                    if !blocked && !self.profile.read_only && ctx.input(|i| !i.events.is_empty()) {
+                        player.playback.note_input();
+                    }
+                } else if let Some(texture) = &self.texture
+                    && self.control.rfb_active()
+                {
+                    painter.image(texture.handle.id(), screen.image, uv, Color32::WHITE);
+                    if self.clock.ready_since.is_none() {
+                        self.clock.presented(Instant::now());
+                    }
+                } else {
+                    self.suspend_canvas(ctx);
+                    return;
                 }
+                // On the first frame the last visible button can still be the
+                // target of this input batch. Never click through it to the Mac.
+                let blocked = blocked
+                    || previous_cancel
+                        .is_some_and(|area| ctx.input(|i| wait_action(&i.raw.events, area)));
+                self.update_clipboard_focus(ctx);
+                // During resize the last picture is still valid. The writer
+                // blocks stale pointer coordinates but permits ordinary typing.
+                let blocked = blocked || panning || !self.control.accepts_keyboard_input();
                 self.input.process(
                     ctx,
                     &self.control,
@@ -615,15 +1122,65 @@ impl Viewer {
                     },
                     &mut self.clipboard,
                 );
+                // Position the cursor after consuming this input batch. In
+                // relative and trackpad modes the OS pointer is elsewhere.
+                let focused = ctx.input(|i| i.focused);
+                let synthetic = self.input.ui_pointer(&screen).filter(|_| focused);
+                let hovered = synthetic
+                    .or(pointer)
+                    .filter(|&pos| !blocked && !self.profile.read_only && screen.contains(pos));
+                let server_visible = self.cursor.as_ref().is_none_or(|c| c.texture.is_some());
+                let mut overlay = None;
+                if let Some(pos) = hovered {
+                    let hidden = self.player.as_ref().is_some_and(|player| {
+                        let detected = player.status.lock().unwrap().cursor_hidden;
+                        self.control
+                            .cursor_capture()
+                            .hide_local(server_visible, detected)
+                    });
+                    let shape = if let Some(cursor) = &self.cursor {
+                        Some((cursor, scale))
+                    } else if synthetic.is_some() {
+                        let cursor = self.system_shape.get(ctx, self.cursor_icon);
+                        Some((cursor, Vec2::splat(1. / pixels_per_point)))
+                    } else {
+                        None
+                    };
+                    if hidden || !server_visible {
+                        ctx.set_cursor_icon(egui::CursorIcon::None);
+                    } else if let Some((cursor, scale)) = shape {
+                        ctx.set_cursor_icon(egui::CursorIcon::None);
+                        if self.player.is_some() {
+                            overlay = cursor.overlay(pos, scale, pixels_per_point);
+                        } else if let (Some(texture), Some(bounds)) =
+                            (cursor.texture.as_ref(), cursor.bounds(pos, scale))
+                        {
+                            painter.image(texture.id(), bounds, uv, Color32::WHITE);
+                        }
+                    } else {
+                        ctx.set_cursor_icon(self.cursor_icon);
+                    }
+                }
+                if let Some(player) = &self.player {
+                    let readable = server_visible && hovered.is_some() && focused;
+                    let sample = if readable {
+                        self.input.local_pointer()
+                    } else {
+                        None
+                    };
+                    player.playback.pointer_with_image(sample, overlay);
+                }
+                if let Some(scale) = self.input.take_zoom() {
+                    self.scale = Scale::Zoom(scale);
+                    ctx.request_repaint();
+                }
             });
+        cancel
     }
 
-    fn clipboard_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, label: &str) {
+    pub(crate) fn clipboard_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, label: &str) {
         theme::command_menu(ui, Glyph::Clipboard, label, |ui| {
-            if ui
-                .checkbox(&mut self.profile.clipboard, t("同步文本"))
-                .changed()
-            {
+            if theme::menu_check(ui, &mut self.profile.clipboard, t("同步文本")).changed() {
                 self.update_clipboard_focus(ctx);
                 self.notice(
                     ctx,
@@ -634,7 +1191,7 @@ impl Viewer {
                     },
                 );
             }
-            let available = self.profile.clipboard;
+            let available = self.profile.clipboard && self.can_type();
             if ui
                 .add_enabled(
                     available && self.profile.clipboard_to_mac,
@@ -670,41 +1227,74 @@ impl Viewer {
         .on_hover_text(t("剪贴板"));
     }
 
-    fn keys_menu(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>, label: &str) {
+    pub(crate) fn keys_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        action: &mut Option<Action>,
+        label: &str,
+    ) {
         theme::command_menu(ui, Glyph::Keyboard, label, |ui| {
-            if ui.button(t("输入文字…")).clicked() {
-                self.text_entry = true;
-                ui.close();
+            if !self.can_type() {
+                ui.disable();
             }
-            if self.profile.auth == crate::profiles::Auth::Mac
-                && ui
-                    .add_enabled(self.can_type(), egui::Button::new(t("输入 Mac 密码…")))
-                    .clicked()
-            {
-                *action = Some(Action::Unlock);
-                ui.close();
-            }
-            ui.separator();
-            for (label, modifiers, symbol) in [
-                (t("⌘ + 空格    Spotlight"), &[input::COMMAND][..], 0x20),
-                (t("⌘ + Tab    切换应用"), &[input::COMMAND][..], 0xff09),
-                (t("⌘ + 反引号    切换窗口"), &[input::COMMAND][..], 0x60),
-                (
-                    t("⌘ + Option + Esc    强制退出"),
-                    &[input::COMMAND, input::OPTION][..],
-                    0xff1b,
-                ),
-                (
-                    t("⌘ + Control + Q    锁定屏幕"),
-                    &[input::COMMAND, input::CONTROL][..],
-                    u32::from(b'q'),
-                ),
-            ] {
-                if ui.button(label).clicked() {
-                    self.input.chord(&self.control, modifiers, symbol);
-                    ui.close();
-                }
-            }
+            let bounds = ui.ctx().content_rect().size();
+            ui.set_width((bounds.x - 30.).clamp(135., 280.));
+            theme::menu_scroll(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("keys-menu")
+                .max_height((bounds.y - 70.).clamp(70., 590.))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if ui.button(t("输入文字…")).clicked() {
+                        self.text_entry = true;
+                        ui.close();
+                    }
+                    if self.password_enabled
+                        && ui
+                            .add_enabled(self.can_type(), egui::Button::new(t("输入 Mac 密码…")))
+                            .clicked()
+                    {
+                        *action = Some(Action::Unlock);
+                        ui.close();
+                    }
+                    if let Some(pref) = self.input.studio() {
+                        let labels = pref.shortcuts.clone();
+                        if ui.button(t("切换输入源")).clicked() {
+                            self.input.switch_input_source(&self.control);
+                            ui.close();
+                        }
+                        ui.separator();
+                        for label in labels {
+                            if ui.button(&label).clicked() {
+                                if !self.input.shortcut(&self.control, &label) {
+                                    self.notice(ui.ctx(), t("无法发送快捷键。"));
+                                }
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                    }
+                    for (label, modifiers, symbol) in [
+                        (t("⌘ + 空格    Spotlight"), &[input::COMMAND][..], 0x20),
+                        (t("⌘ + Tab    切换应用"), &[input::COMMAND][..], 0xff09),
+                        (t("⌘ + 反引号    切换窗口"), &[input::COMMAND][..], 0x60),
+                        (
+                            t("⌘ + Option + Esc    强制退出"),
+                            &[input::COMMAND, input::OPTION][..],
+                            0xff1b,
+                        ),
+                        (
+                            t("⌘ + Control + Q    锁定屏幕"),
+                            &[input::COMMAND, input::CONTROL][..],
+                            u32::from(b'q'),
+                        ),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.input.chord(&self.control, modifiers, symbol);
+                            ui.close();
+                        }
+                    }
+                });
         })
         .response
         .on_hover_text(t("Mac 快捷键与文字输入"));
@@ -732,13 +1322,15 @@ impl Viewer {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     send = ui
-                        .add_enabled_ui(!self.text.is_empty(), |ui| {
+                        .add_enabled_ui(!self.text.is_empty() && self.can_type(), |ui| {
                             theme::button(ui, t("输入到 Mac"), true)
                         })
                         .inner
                         .clicked();
                 });
             });
+        // Keep the draft open if the picture disappeared after the click.
+        let send = send && self.can_type();
         if send {
             self.prepare_dialog();
             if let Err(error) = self.control.type_text(&self.text) {
@@ -758,6 +1350,19 @@ impl Viewer {
     }
 }
 
+fn wait_action(events: &[egui::Event], area: Rect) -> bool {
+    events.iter().any(|event| match event {
+        egui::Event::PointerButton { pos, .. } | egui::Event::Touch { pos, .. } => {
+            area.contains(*pos)
+        }
+        egui::Event::Key {
+            key: egui::Key::Escape | egui::Key::Enter | egui::Key::Space,
+            ..
+        } => true,
+        _ => false,
+    })
+}
+
 fn toolbar_panel(ctx: &egui::Context) -> egui::TopBottomPanel {
     egui::TopBottomPanel::top("viewer-toolbar")
         .show_separator_line(false)
@@ -775,6 +1380,14 @@ fn fullscreen_exit(ui: &mut egui::Ui, icon_only: bool) -> egui::Response {
 }
 
 impl Pan {
+    fn hint(profile: &Profile) -> &'static str {
+        if Self::shortcut(profile).ctrl {
+            t("原始像素尺寸。按住 Ctrl+Alt 并拖动可平移。")
+        } else {
+            t("原始像素尺寸。按住 Alt 并拖动可平移。")
+        }
+    }
+
     fn shortcut(profile: &Profile) -> egui::Modifiers {
         // Alt-click must reach the Mac when it means Command or Control.
         if profile.read_only || profile.modifier_layout().as_str().ends_with('o') {
@@ -1029,6 +1642,11 @@ fn cursor_texture(ctx: &egui::Context, cursor: Cursor) -> CursorImage {
         ))
     };
     CursorImage {
+        bitmap: macdesk_studio::native_video::PointerImage::from_bgra(
+            cursor.width,
+            cursor.height,
+            cursor.bgra,
+        ),
         texture,
         hotspot: vec2(f32::from(cursor.hotspot_x), f32::from(cursor.hotspot_y)),
     }
@@ -1135,6 +1753,30 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn first_picture_keeps_cancel_local_without_swallowing_other_clicks() {
+        let button = Rect::from_center_size(pos2(300., 222.), vec2(142., 34.));
+        let at = button.center();
+        assert!(wait_action(
+            &[pointer_button(at, true), pointer_button(at, false)],
+            button
+        ));
+        assert!(!wait_action(
+            &[pointer_button(pos2(20., 80.), true)],
+            button
+        ));
+        assert!(wait_action(
+            &[egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            button
+        ));
     }
 
     #[test]
@@ -1258,6 +1900,18 @@ mod tests {
     }
 
     #[test]
+    fn pinched_view_can_fit_or_show_physical_pixels_in_one_step() {
+        for scale in [Scale::Zoom(0.75), Scale::Zoom(1.0), Scale::Zoom(1.25)] {
+            let choices = scale.menu_actions();
+            assert!(
+                choices.len() == 2 && choices[0].0 == Scale::Fit && choices[1].0 == Scale::Actual
+            );
+        }
+        assert!(matches!(Scale::Fit.menu_actions(), [(Scale::Actual, _)]));
+        assert!(matches!(Scale::Actual.menu_actions(), [(Scale::Fit, _)]));
+    }
+
+    #[test]
     fn pan_reserves_alt_click_only_for_option_or_view_only() {
         use egui::Modifiers;
         for key_layout in crate::profiles::ModifierLayout::MAPPINGS {
@@ -1316,6 +1970,23 @@ mod tests {
         assert_eq!(pan.offset_px, vec2(30.0, 60.0));
         assert!(!pan.dragging);
         assert!(!run_pan(&mut pan, vec![], 1.5));
+    }
+
+    #[test]
+    fn reconnect_keeps_the_crop_only_for_the_same_geometry_and_bounds_it_locally() {
+        let position = ViewPosition {
+            scale: Scale::Actual,
+            dimensions: [1920, 1080],
+            offset_px: vec2(300., -100.),
+            pinned: true,
+        };
+        let mut pan = position.pan([1920, 1080]);
+        assert_eq!(pan.offset_px, position.offset_px);
+        assert!(!pan.dragging && pan.last_pos_px.is_none());
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(1600., 1080.));
+        Screen::place(canvas, position.dimensions, 1., true, &mut pan.offset_px).unwrap();
+        assert_eq!(pan.offset_px, vec2(160., 0.));
+        assert_eq!(position.pan([1080, 1920]).offset_px, Vec2::ZERO);
     }
 
     #[test]

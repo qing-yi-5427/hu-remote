@@ -1,0 +1,363 @@
+{
+  "source": "Synthetic private Windows desktop. Same QA executable and two native decoder DLLs. No physical display measurements.",
+  "exe_sha256": "83c192df8c1260f3c2b83fadf463361feefa2d1e90a9d6753825ececd5922046",
+  "dll_sha256": {
+    "aac": "f771d56d13ed1d0df7ac55ae8d5e2a008c9aa429001206075e483c435de94966",
+    "compat": "6022a365bd65b7dbe7ad2f35e289a855a893c8295deffdd121019f4148327d79"
+  },
+  "runs": {
+    "unavailable": {
+      "checks": [
+        "Software"
+      ],
+      "contacted": false,
+      "errors": []
+    },
+    "avc": {
+      "initial_codec": "h264",
+      "requested_codec": "h264",
+      "interactive": false,
+      "checks": [],
+      "backends": [
+        "nvdec-d3d11"
+      ],
+      "errors": [],
+      "size": [
+        3840,
+        2160
+      ],
+      "stripes": 4,
+      "video_hz": 60,
+      "sender_reports": false,
+      "media_sha256": "296f9b1389a8adfc014e16b90b0712c728be269b190885ae800c995a48f7cffc",
+      "phase": "media-complete",
+      "frames": 300,
+      "acks": 1200,
+      "offers": 1,
+      "audioPackets": 500,
+      "peakFrameSendGapUs": 24102,
+      "peakAudioSendGapUs": 14666,
+      "sent": 300,
+      "unique": 300,
+      "missing": 0,
+      "repeated": 1,
+      "invalid": 0,
+      "reversed": 0,
+      "missing_pct": 0.0,
+      "source_gaps_over_two_periods": 0,
+      "launch_to_submit_ms": 599.7137,
+      "sent_to_submit_ms": {
+        "n": 300,
+        "min": 0.9635,
+        "max": 19.2899,
+        "p50": 1.6541,
+        "p95": 1.9133,
+        "p99": 2.0722
+      }
+    },
+    "explicit": {
+      "initial_codec": "hevc",
+      "requested_codec": "hevc",
+      "interactive": false,
+      "checks": [
+        "Hardware"
+      ],
+      "backends": [
+        "nvdec-d3d11"
+      ],
+      "errors": [],
+      "size": [
+        3840,
+        2160
+      ],
+      "stripes": 4,
+      "video_hz": 60,
+      "sender_reports": false,
+      "media_sha256": "c277030c919397615ed6f877beeb404b83ead67fd44db3bfcb0b22d23b16ca7b",
+      "phase": "media-complete",
+      "frames": 300,
+      "acks": 1200,
+      "offers": 1,
+      "audioPackets": 500,
+      "peakFrameSendGapUs": 23420,
+      "peakAudioSendGapUs": 15292,
+      "sent": 300,
+      "unique": 300,
+      "missing": 0,
+      "repeated": 1,
+      "invalid": 0,
+      "reversed": 0,
+      "missing_pct": 0.0,
+      "source_gaps_over_two_periods": 0,
+      "launch_to_submit_ms": 787.8314,
+      "sent_to_submit_ms": {
+        "n": 300,
+        "min": 1.9274,
+        "max": 21.6016,
+        "p50": 2.6708,
+        "p95": 3.1555,
+        "p99": 3.3164
+      }
+    },
+    "software": {
+      "initial_codec": "hevc",
+      "requested_codec": "hevc",
+      "interactive": false,
+      "checks": [
+        "Software"
+      ],
+      "backends": [
+        "ffmpeg-hevc444-d3d11"
+      ],
+      "errors": [],
+      "size": [
+        3840,
+        2160
+      ],
+      "stripes": 4,
+      "video_hz": 60,
+      "sender_reports": false,
+      "media_sha256": "c277030c919397615ed6f877beeb404b83ead67fd44db3bfcb0b22d23b16ca7b",
+      "phase": "media-complete",
+      "frames": 300,
+      "acks": 1200,
+      "offers": 1,
+      "audioPackets": 500,
+      "peakFrameSendGapUs": 21474,
+      "peakAudioSendGapUs": 14163,
+      "sent": 300,
+      "unique": 300,
+      "missing": 0,
+      "repeated": 1,
+      "invalid": 0,
+      "reversed": 0,
+      "missing_pct": 0.0,
+      "source_gaps_over_two_periods": 0,
+      "launch_to_submit_ms": 637.46,
+      "sent_to_submit_ms": {
+        "n": 300,
+        "min": 5.484,
+        "max": 29.1091,
+        "p50": 6.6325,
+        "p95": 7.5771,
+        "p99": 11.2758
+      }
+    },
+    "auto": {
+      "initial_codec": "auto",
+      "requested_codec": "auto",
+      "interactive": false,
+      "checks": [
+        "Hardware"
+      ],
+      "backends": [
+        "nvdec-d3d11"
+      ],
+      "errors": [],
+      "size": [
+        3840,
+        2160
+      ],
+      "stripes": 4,
+      "video_hz": 60,
+      "sender_reports": false,
+      "media_sha256": "c277030c919397615ed6f877beeb404b83ead67fd44db3bfcb0b22d23b16ca7b",
+      "phase": "media-complete",
+      "frames": 300,
+      "acks": 1200,
+      "offers": 1,
+      "audioPackets": 500,
+      "peakFrameSendGapUs": 20877,
+      "peakAudioSendGapUs": 14887,
+      "sent": 300,
+      "unique": 300,
+      "missing": 0,
+      "repeated": 1,
+      "invalid": 0,
+      "reversed": 0,
+      "missing_pct": 0.0,
+      "source_gaps_over_two_periods": 0,
+      "launch_to_submit_ms": 751.5499,
+      "sent_to_submit_ms": {
+        "n": 300,
+        "min": 1.7719,
+        "max": 22.6974,
+        "p50": 2.9049,
+        "p95": 3.1531,
+        "p99": 3.2717
+      }
+    },
+    "auto-disabled": {
+      "initial_codec": "auto",
+      "requested_codec": "auto",
+      "interactive": false,
+      "checks": [],
+      "backends": [
+        "mf-d3d11"
+      ],
+      "errors": [],
+      "size": [
+        3840,
+        2160
+      ],
+      "stripes": 4,
+      "video_hz": 60,
+      "sender_reports": false,
+      "media_sha256": "296f9b1389a8adfc014e16b90b0712c728be269b190885ae800c995a48f7cffc",
+      "phase": "media-complete",
+      "frames": 300,
+      "acks": 1200,
+      "offers": 1,
+      "audioPackets": 500,
+      "peakFrameSendGapUs": 23880,
+      "peakAudioSendGapUs": 15026,
+      "sent": 300,
+      "unique": 300,
+      "missing": 0,
+      "repeated": 1,
+      "invalid": 0,
+      "reversed": 0,
+      "missing_pct": 0.0,
+      "source_gaps_over_two_periods": 0,
+      "launch_to_submit_ms": 489.6493,
+      "sent_to_submit_ms": {
+        "n": 300,
+        "min": 0.1961,
+        "max": 73.0852,
+        "p50": 0.2557,
+        "p95": 0.3492,
+        "p99": 32.7221
+      }
+    },
+    "avc-to-auto": {
+      "initial_codec": "h264",
+      "requested_codec": "auto",
+      "interactive": true,
+      "checks": [
+        "Hardware"
+      ],
+      "backends": [
+        "nvdec-d3d11"
+      ],
+      "errors": [],
+      "size": [
+        3840,
+        2160
+      ],
+      "stripes": 4,
+      "video_hz": 60,
+      "sender_reports": false,
+      "media_sha256": "c277030c919397615ed6f877beeb404b83ead67fd44db3bfcb0b22d23b16ca7b",
+      "phase": "media-complete",
+      "frames": 300,
+      "acks": 1200,
+      "offers": 1,
+      "audioPackets": 500,
+      "peakFrameSendGapUs": 24171,
+      "peakAudioSendGapUs": 14861,
+      "sent": 300,
+      "unique": 300,
+      "missing": 0,
+      "repeated": 1,
+      "invalid": 0,
+      "reversed": 0,
+      "missing_pct": 0.0,
+      "source_gaps_over_two_periods": 0,
+      "launch_to_submit_ms": 763.2299,
+      "sent_to_submit_ms": {
+        "n": 300,
+        "min": 1.9511,
+        "max": 20.3243,
+        "p50": 2.9146,
+        "p95": 3.1256,
+        "p99": 3.2934
+      }
+    },
+    "hevc-to-avc": {
+      "initial_codec": "hevc",
+      "requested_codec": "h264",
+      "interactive": true,
+      "checks": [],
+      "backends": [
+        "nvdec-d3d11"
+      ],
+      "errors": [],
+      "size": [
+        3840,
+        2160
+      ],
+      "stripes": 4,
+      "video_hz": 60,
+      "sender_reports": false,
+      "media_sha256": "296f9b1389a8adfc014e16b90b0712c728be269b190885ae800c995a48f7cffc",
+      "phase": "media-complete",
+      "frames": 300,
+      "acks": 1200,
+      "offers": 1,
+      "audioPackets": 500,
+      "peakFrameSendGapUs": 22575,
+      "peakAudioSendGapUs": 15248,
+      "sent": 300,
+      "unique": 300,
+      "missing": 0,
+      "repeated": 1,
+      "invalid": 0,
+      "reversed": 0,
+      "missing_pct": 0.0,
+      "source_gaps_over_two_periods": 0,
+      "launch_to_submit_ms": 574.594,
+      "sent_to_submit_ms": {
+        "n": 300,
+        "min": 1.015,
+        "max": 17.5927,
+        "p50": 1.6472,
+        "p95": 1.8335,
+        "p99": 1.9122
+      }
+    },
+    "avc-to-hevc-disabled": {
+      "initial_codec": "h264",
+      "requested_codec": "hevc",
+      "interactive": true,
+      "checks": [
+        "Software"
+      ],
+      "backends": [
+        "ffmpeg-hevc444-d3d11"
+      ],
+      "errors": [],
+      "size": [
+        3840,
+        2160
+      ],
+      "stripes": 4,
+      "video_hz": 60,
+      "sender_reports": false,
+      "media_sha256": "c277030c919397615ed6f877beeb404b83ead67fd44db3bfcb0b22d23b16ca7b",
+      "phase": "media-complete",
+      "frames": 300,
+      "acks": 1200,
+      "offers": 1,
+      "audioPackets": 500,
+      "peakFrameSendGapUs": 22184,
+      "peakAudioSendGapUs": 15308,
+      "sent": 300,
+      "unique": 300,
+      "missing": 0,
+      "repeated": 1,
+      "invalid": 0,
+      "reversed": 0,
+      "missing_pct": 0.0,
+      "source_gaps_over_two_periods": 0,
+      "launch_to_submit_ms": 611.1789,
+      "sent_to_submit_ms": {
+        "n": 300,
+        "min": 5.3576,
+        "max": 16.1302,
+        "p50": 6.4475,
+        "p95": 7.2949,
+        "p99": 8.9674
+      }
+    }
+  }
+}

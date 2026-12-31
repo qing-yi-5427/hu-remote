@@ -11,16 +11,22 @@ name = "hu-remote"
 path = "src/main.rs"
 
 [features]
-qa = ["dep:image", "macdesk-studio/qa"]
+default = ["legacy"]
+legacy = ["macdesk-studio/legacy"]
+qa = ["macdesk-studio/qa", "ard-core/qa"]
 
 [dependencies]
+libloading = "0.9"
+windows-core = "0.62"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_System_Com", "Win32_System_Performance", "Win32_System_Threading", "Win32_Security", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
 ard-core = { path = "../ard-core" }
 ard-links = { path = "../ard-links" }
 clipboard-win = "5.4"
 eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
-macdesk-studio = { path = "../macdesk-studio" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+macdesk-studio = { path = "../macdesk-studio", default-features = false }
 raw-window-handle = "0.6"
+rfd = "0.15"
 semver = "1"
 sha2 = "0.10"
 tempfile = "3"
@@ -30,13 +36,21 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinSock",
     "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
 zeroize = "1"
+
+[dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+] }

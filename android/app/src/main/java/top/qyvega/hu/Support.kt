@@ -8,7 +8,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.webkit.WebView
 import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
@@ -16,6 +15,12 @@ import java.io.File
 import java.net.URL
 import java.security.MessageDigest
 import javax.net.ssl.HttpsURLConnection
+
+// Failure reports carry a local milestone, never a peer-supplied error or profile.
+internal enum class SessionStage {
+    CONNECT, SSH, IDENTITY, LOGIN, APPROVAL, VIRTUAL_DISPLAY, FIRST_PICTURE,
+    DECODER, MEDIA, STREAMING, RECONNECT, BACKGROUND_TIMEOUT
+}
 
 internal class Support(a: MainActivity) : Design(a) {
     private val repo = "qing-yi-5427/hu-remote"
@@ -40,7 +45,16 @@ internal class Support(a: MainActivity) : Design(a) {
                 ?.forEach { it.delete() }
         }
     }
-    fun clearStats() { stats = JSONObject() }
+    private var failure: JSONObject? = null
+
+    fun clearStats() {
+        stats = JSONObject()
+        failure = null
+    }
+
+    fun recordFailure(stage: SessionStage, firstPictureMs: Long?) {
+        failure = JSONObject().put("stage", stage.name.lowercase()).put("firstPictureMs",firstPictureMs)
+    }
 
     fun saveStats(json: JSONObject): SessionStats {
         val sample = SessionStats(json::opt)
@@ -48,8 +62,8 @@ internal class Support(a: MainActivity) : Design(a) {
         return sample
     }
     internal fun report() = JSONObject().put("app", BuildConfig.VERSION_NAME)
-        .put("android",Build.VERSION.SDK_INT).put("webview",WebView.getCurrentWebViewPackage()?.versionName)
-        .put("abi",Build.SUPPORTED_ABIS.firstOrNull()).put("lastExit", lastExit).put("video",stats)
+        .put("android",Build.VERSION.SDK_INT).apply { viewerDiagnostics(this) }
+        .put("abi",Build.SUPPORTED_ABIS.firstOrNull()).put("lastExit", lastExit).put("video",stats).put("failure",failure)
         .put("id",java.util.UUID.randomUUID().toString()).toString(2)
 
     fun feedback() {
@@ -160,7 +174,20 @@ internal class Support(a: MainActivity) : Design(a) {
     }
 
     private var busy=false
+    private fun previewInfo() {
+        val installed = a.packageManager.getPackageInfo(a.packageName,0).lastUpdateTime
+        val whenInstalled = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(installed))
+        val message = t("预览版与正式版分别保存设备和设置。更新时请直接安装同一来源、签名相同的原生预览版 APK。请勿先卸载，否则会清空预览版数据。") +
+            "\n\n${t("上次安装")}  $whenInstalled\n${a.packageName}"
+        ask("${t("原生预览版")}  ${BuildConfig.VERSION_NAME}",message,t("应用信息")) {
+            runCatching { a.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+a.packageName))) }
+                .onFailure { a.notice(t("系统不支持此操作")) }
+        }
+    }
+
     fun checkUpdate() {
+        // Native previews are installed side by side. Published preview APKs have another package ID.
+        if (BuildConfig.NATIVE_PREVIEW) return previewInfo()
         if (busy) return
         if (pending.isFile && verified(pending)) return installUpdate()
         busy=true

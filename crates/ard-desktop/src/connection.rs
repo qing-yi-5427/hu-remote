@@ -31,7 +31,7 @@ impl Endpoint {
     }
 }
 
-fn host(value: &str) -> Result<String, String> {
+pub(super) fn host(value: &str) -> Result<String, String> {
     let value = value.trim();
     let address = value
         .strip_prefix('[')
@@ -59,7 +59,7 @@ fn valid_ipv6(address: &str) -> bool {
     }
 }
 
-fn port(value: &str) -> Result<u16, String> {
+pub(super) fn port(value: &str) -> Result<u16, String> {
     value
         .trim()
         .parse()
@@ -89,9 +89,8 @@ pub fn discovery_hint(known: &[Discovered], endpoint: &Endpoint) -> Option<IpAdd
         .find_map(|device| device.host.parse().ok())
 }
 
-fn parse_fallback(address: &str, default_port: u16) -> Result<Endpoint, String> {
-    let address = address.trim();
-    let with_port = if address.starts_with('[') {
+fn with_port(address: &str) -> Option<(&str, &str)> {
+    if address.starts_with('[') {
         address
             .split_once("]:")
             .map(|(host, port)| (&host[1..], port))
@@ -99,8 +98,66 @@ fn parse_fallback(address: &str, default_port: u16) -> Result<Endpoint, String> 
         address.split_once(':')
     } else {
         None
+    }
+}
+
+/// Import only a complete screen-sharing address from the editor. A bare
+/// IPv6 address is never split, even if its final segment looks like a port.
+/// A link without an explicit port preserves the editor's current setting.
+pub(crate) fn entered_address(value: &str) -> Option<(String, Option<u16>)> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
+    let value = value.trim();
+    let link = value
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("vnc://"));
+    let address = if link {
+        let rest = &value[6..];
+        rest.strip_suffix('/').unwrap_or(rest)
+    } else {
+        value
     };
-    match with_port {
+    if address.contains(char::is_whitespace) || address.contains(['@', '/', '\\', '?', '#']) {
+        return None;
+    }
+    let (name, number) = match with_port(address) {
+        Some((name, digits))
+            if (1..=5).contains(&digits.len()) && digits.bytes().all(|d| d.is_ascii_digit()) =>
+        {
+            (name, Some(port(digits).ok()?))
+        }
+        None if link => (address, None),
+        _ => return None,
+    };
+    let name = host(name).ok()?;
+    if address.starts_with('[') {
+        if !valid_ipv6(&name) {
+            return None;
+        }
+    } else if name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        name.parse::<std::net::Ipv4Addr>().ok()?;
+    } else if !name
+        .strip_suffix('.')
+        .unwrap_or(&name)
+        .split('.')
+        .all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        })
+    {
+        return None;
+    }
+    Some((name, number))
+}
+
+fn parse_fallback(address: &str, default_port: u16) -> Result<Endpoint, String> {
+    let address = address.trim();
+    match with_port(address) {
         Some((address, number)) => Ok(Endpoint {
             host: host(address)?,
             port: port(number)?,
@@ -175,15 +232,43 @@ pub struct Plan {
     fallback: Option<Endpoint>,
     pub password: Zeroizing<String>,
     pub discovery_hint: Option<IpAddr>,
+    pub advanced: Option<ard_core::AdvancedOptions>,
+    // Selecting display tools must not implicitly change color fidelity.
+    pub color: FrameQuality,
+    consent: Option<(String, bool)>,
+}
+
+pub(crate) fn guest_name(name: &str) -> Result<&str, &'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 63 || name.chars().any(|c| c.is_ascii_control()) {
+        return Err(t("请填写请求者名称，最多 63 个 UTF-8 字节，不含控制字符。"));
+    }
+    Ok(trimmed)
 }
 
 impl Plan {
     pub fn new(profile: &Profile, password: &str) -> Result<Self, String> {
+        Self::prepare(profile, password, None)
+    }
+
+    pub fn ask(profile: &Profile, name: &str, observe: bool) -> Result<Self, String> {
+        let name = guest_name(name)?;
+        if profile.virtual_display {
+            return Err(t("共享请求需要原屏和有效的请求者名称。").to_owned());
+        }
+        Self::prepare(profile, "", Some((name.to_owned(), observe)))
+    }
+
+    fn prepare(
+        profile: &Profile,
+        password: &str,
+        consent: Option<(String, bool)>,
+    ) -> Result<Self, String> {
         let Route { main, fallback, .. } = validate(profile)?;
-        if profile.auth == Auth::Mac && profile.username.trim().is_empty() {
+        if consent.is_none() && profile.auth == Auth::Mac && profile.username.trim().is_empty() {
             return Err(t("请输入 Mac 账户名称。").into());
         }
-        if password.is_empty() {
+        if consent.is_none() && password.is_empty() {
             return Err(t("请输入连接密码。").into());
         }
         Ok(Self {
@@ -192,10 +277,19 @@ impl Plan {
             fallback,
             password: Zeroizing::new(password.to_owned()),
             discovery_hint: None,
+            advanced: None,
+            color: FrameQuality::FullColor,
+            consent,
         })
     }
 
     fn authentication(&self) -> Authentication {
+        if let Some((name, observe)) = &self.consent {
+            return Authentication::Consent {
+                name: name.clone(),
+                observe: *observe,
+            };
+        }
         match self.profile.auth {
             Auth::Mac => Authentication::MacAccount {
                 username: self.profile.username.trim().to_owned(),
@@ -206,23 +300,59 @@ impl Plan {
     }
 }
 
+/// A failed dial can spend an existing retry budget. Only a lost open
+/// connection may start a new one. Remote termination is always final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    BeforeLogin { retryable: bool },
+    Interrupted,
+    FirstPictureTimeout,
+    RemoteEnded,
+    VirtualEnded,
+}
+
+impl End {
+    pub fn established(self) -> bool {
+        !matches!(self, Self::BeforeLogin { .. })
+    }
+
+    pub fn retryable(self, attempts: usize) -> bool {
+        if self == Self::FirstPictureTimeout {
+            return attempts == 0;
+        }
+        matches!(
+            self,
+            Self::Interrupted | Self::BeforeLogin { retryable: true }
+        )
+    }
+}
+
 pub enum Update {
     Attempting(String),
     Connected(DesktopInfo, SessionControl),
     Event(Event),
     Clipboard(ClipboardReply),
-    Ended {
-        reason: String,
-        established: bool,
-        retryable: bool,
-    },
+    Ended { reason: String, end: End },
 }
 
 pub const UPDATE_CAPACITY: usize = 16;
 
 pub struct Task {
     cancel: ConnectCancellation,
-    pub updates: Receiver<Update>,
+    updates: Receiver<Update>,
+}
+
+impl Task {
+    pub fn next_update(&self) -> Option<Update> {
+        match self.updates.try_recv() {
+            Ok(update) => Some(update),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Update::Ended {
+                reason: t("连接进程意外结束。").into(),
+                end: End::BeforeLogin { retryable: false },
+            }),
+        }
+    }
 }
 
 impl Drop for Task {
@@ -248,6 +378,9 @@ pub fn start(plan: &Plan, ctx: &egui::Context) -> std::io::Result<Task> {
         fallback: plan.fallback.clone(),
         password: plan.password.clone(),
         discovery_hint: plan.discovery_hint,
+        advanced: plan.advanced.clone(),
+        color: plan.color,
+        consent: plan.consent.clone(),
     };
     let context = ctx.clone();
     std::thread::Builder::new()
@@ -338,8 +471,9 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
         Err(error) => {
             publish(Update::Ended {
                 reason: error.message,
-                established: false,
-                retryable: error.fallback,
+                end: End::BeforeLogin {
+                    retryable: error.fallback,
+                },
             });
             return;
         }
@@ -354,19 +488,29 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
     }
     loop {
         match session.recv_event(Duration::from_millis(250)) {
+            Ok(Event::FirstPictureTimeout) => {
+                publish(Update::Ended {
+                    reason: t("已连接到 Mac，但没收到完整画面。请检查网络和屏幕共享设置后重试。")
+                        .into(),
+                    end: End::FirstPictureTimeout,
+                });
+                return;
+            }
             Ok(Event::RemoteEnded) => {
                 publish(Update::Ended {
-                    reason: ard_core::Error::RemoteEnded.to_string(),
-                    established: true,
-                    retryable: false,
+                    reason: connection_error(&ard_core::Error::RemoteEnded),
+                    end: if session.control.had_virtual_display() {
+                        End::VirtualEnded
+                    } else {
+                        End::RemoteEnded
+                    },
                 });
                 return;
             }
             Ok(Event::Disconnected(reason)) => {
                 publish(Update::Ended {
-                    reason,
-                    established: true,
-                    retryable: true,
+                    reason: t(&reason).to_owned(),
+                    end: End::Interrupted,
                 });
                 return;
             }
@@ -392,8 +536,7 @@ fn run(plan: Plan, cancel: ConnectCancellation, tx: SyncSender<Update>, ctx: egu
             Err(RecvError::Closed) => {
                 publish(Update::Ended {
                     reason: t("连接已关闭。").into(),
-                    established: true,
-                    retryable: true,
+                    end: End::Interrupted,
                 });
                 return;
             }
@@ -453,28 +596,51 @@ fn open(
     } else {
         DisplayMode::Shared
     };
-    let force_reduced = plan.profile.reduced_color || tunnel.is_some();
+    // Keep the underlying network recommendation available when a user
+    // clears an override in an advanced session. Basic sessions have no menu.
+    let mut advanced = plan.advanced.clone();
+    let mut setting = plan.profile.quality;
+    if let Some(ext) = &mut advanced {
+        ext.standard_quality = setting.take();
+    }
     let quality = |peer| {
-        if apple_mode && (force_reduced || ard_links::prefers_reduced_color(peer)) {
-            FrameQuality::ReducedColor
+        if apple_mode {
+            crate::quality::resolve(setting, peer, tunnel.is_some(), plan.color)
         } else {
-            FrameQuality::FullColor
+            plan.color
         }
     };
-    let session = if local_name {
-        ard_core::connect_with_dialer_by_peer(
-            options,
-            cancel,
-            display,
-            quality,
-            |host, port, end, cancel| {
-                ard_links::connect_local(host, port, discovered, end, || cancel.is_cancelled())
-                    .map_err(ard_core::Error::Address)
-            },
-        )
-    } else {
-        ard_core::connect_with_quality_by_peer(options, cancel, display, quality)
+    let local = |host: &str, port, end, cancel: &ConnectCancellation| {
+        ard_links::connect_local(host, port, discovered, end, || cancel.is_cancelled())
+            .map_err(ard_core::Error::Address)
     };
+    // Use the same endpoint policy, SSH ownership, cancellation and saved
+    // host pin for the main viewer and the independent Studio process.
+    let session = match (local_name, advanced) {
+        (true, Some(ext)) => {
+            ard_core::connect_advanced(options, cancel, display, quality, local, ext)
+        }
+        (false, Some(ext)) => {
+            ard_core::connect_advanced_direct(options, cancel, display, quality, ext)
+        }
+        (true, None) => {
+            ard_core::connect_with_dialer_by_peer(options, cancel, display, quality, local)
+        }
+        (false, None) => ard_core::connect_with_quality_by_peer(options, cancel, display, quality),
+    };
+    #[cfg(feature = "qa")]
+    if let Err(error) = &session
+        && std::env::var_os("HU_QA_NATIVE_OUTPUT").is_some()
+    {
+        // Log only fixed protocol strings or the I/O category. Addresses,
+        // accounts, remote text and platform error details stay out of QA logs.
+        use ard_core::Error::*;
+        match error {
+            Protocol(text) | Input(text) | Authentication(text) => eprintln!("HU:CONNECT:{text}"),
+            Address(io) | Io(io) => eprintln!("HU:CONNECT:{:?}", io.kind()),
+            _ => eprintln!("HU:CONNECT:terminated"),
+        }
+    }
     session
         .map(|session| (session, tunnel))
         .map_err(|error| ConnectError {
@@ -486,6 +652,52 @@ fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_screen_sharing_links_without_guessing_an_address_or_extracting_an_account() {
+        for (input, name, port) in [
+            ("VNC://Mini.local/", "Mini.local", None),
+            ("vnc://192.0.2.6:05901", "192.0.2.6", Some(5901)),
+            ("vnc://[2001:db8::1]", "2001:db8::1", None),
+            ("[fe80::1%3]:5900", "fe80::1%3", Some(5900)),
+            ("mini.local:65535", "mini.local", Some(65535)),
+        ] {
+            assert_eq!(entered_address(input), Some((name.into(), port)));
+        }
+        for input in [
+            "2001:db8::1:5900",
+            "vnc://::1",
+            "vnc://127.1",
+            "vnc://[mini]",
+            "https://mini",
+            "vnc://account@mini",
+            "mini:0",
+            "mini:65536",
+            "mini:+5",
+            "vnc://mini/path",
+            "vnc://mini?x",
+            "vnc://mini#x",
+            "vnc://mini\n",
+            "vnc://mini:",
+        ] {
+            assert_eq!(entered_address(input), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn guest_label_checks_the_original_input_before_trimming() {
+        let profile = Profile {
+            host: "127.0.0.1".into(),
+            ..Default::default()
+        };
+        for bad in ["", " ", "\rGuest", "Guest\n", "名\t字", "Guest\0", "\u{7f}"] {
+            assert!(Plan::ask(&profile, bad, true).is_err());
+        }
+        assert!(Plan::ask(&profile, &"界".repeat(22), false).is_err());
+        let good = Plan::ask(&profile, &format!("  {} ", "界".repeat(21)), true).unwrap();
+        assert_eq!(good.consent, Some(("界".repeat(21), true)));
+        assert!(good.password.is_empty());
+    }
 
     #[test]
     fn older_saved_profile_keeps_its_dns_name_and_requires_exact_discovery_endpoint() {

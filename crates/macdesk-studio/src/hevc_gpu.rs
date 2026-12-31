@@ -27,8 +27,16 @@ use windows_core::{Interface, s};
 
 use super::*;
 
+#[path = "avc_native/presenter.rs"]
+pub(crate) mod avc;
+
 #[path = "hevc_gpu_color.rs"]
 mod display_color;
+#[path = "pointer_gpu.rs"]
+mod pointer;
+#[path = "gpu_still.rs"]
+mod still;
+pub(crate) use still::Still;
 
 #[path = "hevc_gpu_trace.rs"]
 mod trace;
@@ -60,6 +68,7 @@ impl Interop {
     fn open(
         driver: &Driver,
         device: CUdevice,
+        trace: &mut ColdTrace,
     ) -> Report<(Self, ID3D11Device, ID3D11DeviceContext)> {
         let cuda = &driver._cuda;
         // SAFETY: These are SDK Driver API exports in the existing trusted
@@ -87,7 +96,9 @@ impl Interop {
                     b"cuD3D11GetDevice",
                 )
                 .map_err(|_| "CUDA adapter match unavailable")?;
+            trace.point("interop-exports");
             let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|_| "DXGI factory")?;
+            trace.point("dxgi-factory");
             for index in 0..32 {
                 let Ok(adapter) = factory.EnumAdapters1(index) else {
                     break;
@@ -98,8 +109,9 @@ impl Interop {
                 {
                     continue;
                 }
+                trace.point("dxgi-adapter-match");
                 let (mut graphics, mut context) = (None, None);
-                D3D11CreateDevice(
+                let created = D3D11CreateDevice(
                     &adapter,
                     D3D_DRIVER_TYPE_UNKNOWN,
                     Default::default(),
@@ -109,8 +121,9 @@ impl Interop {
                     Some(&mut graphics),
                     None,
                     Some(&mut context),
-                )
-                .map_err(|_| "D3D11 device")?;
+                );
+                trace.point("d3d11-create-device");
+                created.map_err(|_| "D3D11 device")?;
                 return Ok((
                     api,
                     graphics.ok_or("missing D3D11 device")?,
@@ -348,14 +361,25 @@ impl WindowState {
 
 pub(crate) struct WindowSurface {
     hwnd: isize,
+    native: bool,
     state: Mutex<Option<WindowState>>,
     media: Mutex<Weak<Mutex<bool>>>,
 }
 
 impl WindowSurface {
+    #[cfg(any(feature = "legacy", test))]
     pub(crate) fn new(hwnd: isize) -> Arc<Self> {
+        Self::create(hwnd, false)
+    }
+
+    pub(crate) fn for_native(hwnd: isize) -> Arc<Self> {
+        Self::create(hwnd, true)
+    }
+
+    fn create(hwnd: isize, native: bool) -> Arc<Self> {
         Arc::new(Self {
             hwnd,
+            native,
             state: Mutex::new(None),
             media: Mutex::new(Weak::new()),
         })
@@ -629,6 +653,7 @@ impl Placement {
     }
 }
 
+#[derive(Clone)]
 struct Visuals {
     device: IDCompositionDevice,
     root: IDCompositionVisual,
@@ -697,11 +722,12 @@ impl Visuals {
     }
 }
 
+type Registration = (Resource, unsafe extern "C" fn(Resource) -> CUresult);
+
 struct Atlas {
     texture: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
-    resource: Resource,
-    unregister: unsafe extern "C" fn(Resource) -> CUresult,
+    registration: Option<Registration>,
     rows: usize,
     layers: usize,
 }
@@ -723,12 +749,17 @@ fn initial_layers(limit: usize, stripes: usize) -> Report<usize> {
 impl Atlas {
     fn new(
         device: &ID3D11Device,
-        api: &Interop,
+        api: Option<&Interop>,
         width: usize,
         rows: usize,
         layers: usize,
         kind: NativeFormat,
     ) -> Report<Self> {
+        let width = if kind == NativeFormat::Avc420 {
+            width.next_multiple_of(2)
+        } else {
+            width
+        };
         if layers < 2 || layers > atlas_limit(width, rows) {
             return Err("native video surface pool too small");
         }
@@ -743,10 +774,15 @@ impl Atlas {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32
+                | if api.is_none() {
+                    D3D11_BIND_RENDER_TARGET.0 as u32
+                } else {
+                    0
+                },
             ..Default::default()
         };
-        // SAFETY: D3D and the active CUDA context are on the same adapter.
+        // SAFETY: When registered, D3D and CUDA are on the same adapter.
         // The texture stays alive until the registration is removed.
         unsafe {
             let mut texture = None;
@@ -759,16 +795,20 @@ impl Atlas {
                 .CreateShaderResourceView(&texture, None, Some(&mut view))
                 .map_err(|_| "native video atlas view")?;
             let view = view.ok_or("missing native video atlas view")?;
-            let mut resource = ptr::null_mut();
-            check(
-                (api.register)(&mut resource, texture.as_raw(), 0),
-                "CUDA register native video texture",
-            )?;
+            let registration = if let Some(api) = api {
+                let mut resource = ptr::null_mut();
+                check(
+                    (api.register)(&mut resource, texture.as_raw(), 0),
+                    "CUDA register native video texture",
+                )?;
+                Some((resource, api.unregister))
+            } else {
+                None
+            };
             Ok(Self {
                 texture,
                 view,
-                resource,
-                unregister: api.unregister,
+                registration,
                 rows,
                 layers,
             })
@@ -785,7 +825,7 @@ impl Atlas {
         // SAFETY: The decoder thread holds the owning CUDA context and the
         // registered texture. Every successful map is always released here.
         unsafe {
-            let mut resource = self.resource;
+            let (mut resource, _) = self.registration.ok_or("CUDA registration required")?;
             check(
                 perf.time(Phase::CudaTextureMap, || {
                     (api.map)(1, &mut resource, ptr::null_mut())
@@ -844,7 +884,9 @@ impl Drop for Atlas {
     fn drop(&mut self) {
         // SAFETY: Decoder::drop destroys the presenter before its current
         // CUDA context, and every per-frame mapping has been returned.
-        unsafe { (self.unregister)(self.resource) };
+        if let Some((resource, unregister)) = self.registration.take() {
+            unsafe { unregister(resource) };
+        }
     }
 }
 
@@ -1049,16 +1091,17 @@ pub(super) struct Presenter {
     window: Arc<WindowSurface>,
     generation: u64,
     peer: PresentationPeer,
-    api: Interop,
+    api: Option<Interop>,
     context: ID3D11DeviceContext,
     visuals: Visuals,
     chain: IDXGISwapChain1,
-    target: ID3D11RenderTargetView,
+    target: Option<ID3D11RenderTargetView>,
     constants: ID3D11Buffer,
     atlas: Atlas,
     placement: Option<Placement>,
     regions_visible: bool,
     color: Option<[u8; 4]>,
+    color_policy: display_color::Policy,
     wide_white: Option<f32>,
     check_color_at: Instant,
     width: u16,
@@ -1067,7 +1110,11 @@ pub(super) struct Presenter {
     stride: Option<u16>,
     active: [Option<Frame>; MAX_STRIPES],
     staged: BTreeMap<i64, Frame>,
+    pub(super) damaged: bool,
+    #[cfg(feature = "qa")]
+    references: std::ops::Range<u64>,
     cursor: CursorReadback,
+    pointer: pointer::Overlay,
 }
 
 impl Presenter {
@@ -1076,6 +1123,22 @@ impl Presenter {
         ordinal: CUdevice,
         target: GpuTarget,
         trace: &mut ColdTrace,
+    ) -> Report<Self> {
+        Self::with_device(target, trace, Some(driver), |trace| {
+            let (api, device, context) = Interop::open(driver, ordinal, trace)?;
+            Ok((Some(api), device, context))
+        })
+    }
+
+    // The composition tree, atlas, clipping, color conversion, sparse row
+    // commits and cursor readback are identical for all native decoders.
+    fn with_device(
+        target: GpuTarget,
+        trace: &mut ColdTrace,
+        driver: Option<&Driver>,
+        open: impl FnOnce(
+            &mut ColdTrace,
+        ) -> Report<(Option<Interop>, ID3D11Device, ID3D11DeviceContext)>,
     ) -> Report<Self> {
         let GpuTarget {
             kind,
@@ -1095,29 +1158,39 @@ impl Presenter {
         {
             return Err("invalid native video dimensions");
         }
-        let wide_white = if wide {
-            Some(
-                display_color::display_white(HWND(window.hwnd as *mut c_void))
-                    .ok_or("Windows Advanced Color is inactive on the video display")?,
-            )
-        } else {
-            None
-        };
+        let color_policy = display_color::Policy::new(window.native, wide);
+        let wide_white = color_policy.read(window.hwnd)?;
         trace.point("display-color");
         let (generation, visuals) = window.reserve()?;
         trace.point("dcomp-target");
-        let (api, device, context) = Interop::open(driver, ordinal)?;
+        let (api, device, context) = open(trace)?;
         trace.point("d3d-device");
-        let (chain, target, constants) = init_graphics(&device, &context, width, height, wide)?;
+        let (chain, target, constants) = init_graphics(
+            &device,
+            &context,
+            width,
+            height,
+            wide_white.is_some(),
+            trace,
+        )?;
         trace.point("swap-chain-shader");
         // Allocate encoder-aligned rows from the negotiated extent before
         // advertising ready. A short edge stripe can still arrive first.
         let capacity = usize::from(height).div_ceil(stripes).next_multiple_of(64);
         let layers = initial_layers(atlas_limit(usize::from(width), capacity), stripes)?;
-        let atlas = Atlas::new(&device, &api, usize::from(width), capacity, layers, kind)?;
+        let atlas = Atlas::new(
+            &device,
+            api.as_ref(),
+            usize::from(width),
+            capacity,
+            layers,
+            kind,
+        )?;
         trace.point("atlas-register");
-        atlas.warm(driver, &api)?;
-        trace.point("interop-warm");
+        if let (Some(driver), Some(interop)) = (driver, api.as_ref()) {
+            atlas.warm(driver, interop)?;
+            trace.point("interop-warm");
+        }
         Ok(Self {
             kind,
             window,
@@ -1127,12 +1200,13 @@ impl Presenter {
             context,
             visuals,
             chain,
-            target,
+            target: Some(target),
             constants,
             atlas,
             placement: None,
             regions_visible: false,
             color: None,
+            color_policy,
             wide_white,
             check_color_at: Instant::now() + Duration::from_secs(1),
             width,
@@ -1141,7 +1215,11 @@ impl Presenter {
             stride: None,
             active: [None; MAX_STRIPES],
             staged: BTreeMap::new(),
+            damaged: false,
+            #[cfg(feature = "qa")]
+            references: 0..0,
             cursor: CursorReadback::default(),
+            pointer: pointer::Overlay::default(),
         })
     }
 
@@ -1150,7 +1228,9 @@ impl Presenter {
         placement: Option<Placement>,
         perf: &mut PerfTrace,
     ) -> Report<bool> {
-        self.check_output_mode(perf)?;
+        if placement.is_some() || self.color_policy == display_color::Policy::LegacyWide {
+            self.check_output_mode(perf)?;
+        }
         let window = self.window.clone();
         window.update(|state| {
             if self.generation < state.root.active {
@@ -1187,16 +1267,69 @@ impl Presenter {
         Ok(())
     }
 
-    fn check_output_mode(&mut self, perf: &mut PerfTrace) -> Report<()> {
+    pub(super) fn check_output_mode(&mut self, perf: &mut PerfTrace) -> Report<()> {
+        self.refresh_mode(perf, true)
+    }
+
+    fn refresh_mode(&mut self, perf: &mut PerfTrace, replay_visible: bool) -> Report<()> {
+        if self.color_policy == display_color::Policy::Sdr {
+            return Ok(());
+        }
         let now = Instant::now();
-        if self.wide_white.is_some() && now >= self.check_color_at {
-            self.check_color_at = now + Duration::from_secs(1);
-            self.wide_white = Some(
-                perf.time(Phase::DisplayColorRefresh, || {
-                    display_color::display_white(HWND(self.window.hwnd as *mut c_void))
-                })
-                .ok_or("Windows Advanced Color is inactive on the video display")?,
-            );
+        if now < self.check_color_at {
+            return Ok(());
+        }
+        self.check_color_at = now + Duration::from_secs(1);
+        let next = perf.time(Phase::DisplayColorRefresh, || {
+            self.color_policy.read(self.window.hwnd)
+        })?;
+        if self.color_policy == display_color::Policy::LegacyWide {
+            // Preserve the legacy bridge's fixed scRGB negotiation.
+            self.wide_white = next;
+            return Ok(());
+        }
+        self.apply_display(next, perf, replay_visible)
+    }
+
+    fn apply_display(
+        &mut self,
+        next: Option<f32>,
+        perf: &mut PerfTrace,
+        replay_visible: bool,
+    ) -> Report<()> {
+        if self.wide_white == next {
+            return Ok(());
+        }
+        if next.is_some() != self.wide_white.is_some() {
+            // The flip chain is shared by every clip. Keep that identity,
+            // the separate cursor, decoder surfaces, staging tokens, YUV
+            // atlas, shader, viewport and reference frames.
+            // SAFETY: The only back-buffer reference we own is the RTV.
+            // Unbind any indirect context reference, then release that RTV
+            // before resizing. Composition chains require explicit extents.
+            unsafe {
+                let device = self.context.GetDevice().map_err(|_| "display D3D device")?;
+                self.context.OMSetRenderTargets(None, None);
+                self.target = None;
+                self.chain
+                    .ResizeBuffers(
+                        0,
+                        self.width.into(),
+                        self.height.into(),
+                        output_format(next.is_some()),
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )
+                    .map_err(|_| "resize video color buffers")?;
+                self.target = Some(output_view(&device, &self.chain, next.is_some())?);
+            }
+        }
+        self.wide_white = next;
+        let replay = replay_visible && self.stride.is_some() && self.regions_visible;
+        if replay {
+            self.replay_after_attachment(perf)?;
+        }
+        if self.stride.is_some() {
+            perf.color_output(next, replay);
         }
         Ok(())
     }
@@ -1214,23 +1347,73 @@ impl Presenter {
         color: [u8; 4],
         perf: &mut PerfTrace,
     ) -> Report<()> {
-        let [primaries, transfer, matrix, range] = color;
-        if !matches!(primaries, 1 | 12)
-            || !matches!(transfer, 1 | 13)
-            || !matches!(matrix, 1 | 6 | 9)
-            || range > 1
-            || self.color.is_some_and(|previous| previous != color)
+        let frame = self.reserve_layer(info.timestamp, geometry.width, geometry.height, color)?;
+        self.copy_stripe(
+            driver,
+            decoder,
+            info.picture_index,
+            geometry,
+            frame.layer,
+            perf,
+        )?;
+        self.color = Some(color);
+        self.staged.insert(info.timestamp, frame);
+        Ok(())
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn mark_references(&mut self, range: std::ops::Range<u64>) -> bool {
+        if !self.window.native
+            || !self.regions_visible
+            || self.color.is_none()
+            || self.stride.is_none()
+            || self.active[..self.stripes].iter().any(Option::is_none)
+            || range.is_empty()
+            || range.start < self.references.end
+            || range.end >= i64::MAX as u64
         {
-            return Err("unsupported native video CICP");
+            return false;
         }
-        let rows = usize::from(geometry.height);
-        if geometry.width < self.width || rows == 0 || self.staged.contains_key(&info.timestamp) {
+        self.references = range;
+        true
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn reference_only(&self, token: i64) -> bool {
+        token > 0 && self.references.contains(&(token as u64 - 1))
+    }
+
+    pub(super) fn validate_layer(
+        &self,
+        token: i64,
+        width: u16,
+        height: u16,
+        color: [u8; 4],
+    ) -> Report<usize> {
+        display_color::presentation_tags(
+            color,
+            self.color,
+            self.window.native && self.kind == NativeFormat::Hevc444,
+        )?;
+        let rows = usize::from(height);
+        if width < self.width || rows == 0 || self.staged.contains_key(&token) {
             return Err("invalid native video stripe");
         }
-        let atlas = &self.atlas;
-        if rows > atlas.rows {
+        if rows > self.atlas.rows {
             return Err("invalid native video surface layout");
         }
+        Ok(rows)
+    }
+
+    fn reserve_layer(
+        &mut self,
+        token: i64,
+        width: u16,
+        height: u16,
+        color: [u8; 4],
+    ) -> Report<Frame> {
+        let rows = self.validate_layer(token, width, height, color)?;
+        let atlas = &self.atlas;
         let used = self
             .staged
             .values()
@@ -1240,17 +1423,7 @@ impl Presenter {
         if layer >= atlas.layers {
             self.grow_atlas()?;
         }
-        self.copy_stripe(driver, decoder, info.picture_index, geometry, layer, perf)?;
-        self.color = Some(color);
-        self.staged.insert(
-            info.timestamp,
-            Frame {
-                token: info.timestamp,
-                layer,
-                rows,
-            },
-        );
-        Ok(())
+        Ok(Frame { token, layer, rows })
     }
 
     pub(super) fn commit(
@@ -1259,7 +1432,8 @@ impl Presenter {
         stripes: &[(u8, i64)],
         perf: &mut PerfTrace,
     ) -> Report<()> {
-        self.check_output_mode(perf)?;
+        // The fresh picture below replaces any need to replay the old one.
+        self.refresh_mode(perf, false)?;
         let stride = usize::from(stripe_rows);
         if self.stride.is_some_and(|old| old != stripe_rows) {
             return Err("changed native video stripe stride");
@@ -1273,6 +1447,9 @@ impl Presenter {
             stripes,
         )?;
         self.render(stride, &next, perf)?;
+        if self.stride.is_none() {
+            perf.color_output(self.wide_white, false);
+        }
         self.active = next;
         // Active layers are pinned by self.active. A successful commit
         // consumes the staging tokens in the same FIFO command, so there
@@ -1336,7 +1513,14 @@ impl Presenter {
                 .context
                 .GetDevice()
                 .map_err(|_| "native video device")?;
-            let next = Atlas::new(&device, &self.api, width, old.rows, limit, self.kind)?;
+            let next = Atlas::new(
+                &device,
+                self.api.as_ref(),
+                width,
+                old.rows,
+                limit,
+                self.kind,
+            )?;
             for index in 0..old.layers as u32 {
                 self.context.CopySubresourceRegion(
                     &next.texture,
@@ -1355,7 +1539,7 @@ impl Presenter {
     }
 
     fn copy_stripe(
-        &self,
+        &mut self,
         driver: &Driver,
         decoder: CUvideodecoder,
         index: c_int,
@@ -1377,6 +1561,7 @@ impl Presenter {
                 }),
                 "map native video surface",
             )?;
+            let mut damaged = false;
             let copied = (|| {
                 let mut status: CUVIDGETDECODESTATUS = std::mem::zeroed();
                 check(
@@ -1385,13 +1570,32 @@ impl Presenter {
                     }),
                     "native video decode status",
                 )?;
-                if status.decodeStatus != cuvidDecodeStatus::SUCCESS
-                    || device == 0
-                    || pitch < geometry.coded_width
-                {
+                if device == 0 || pitch < geometry.coded_width {
+                    return Err("invalid NVDEC surface");
+                }
+                // Only a QA build can discard one known-good surface. Count
+                // across decoders so that a fallback cannot reinject the fault.
+                #[cfg(feature = "qa")]
+                if status.decodeStatus == cuvidDecodeStatus::SUCCESS {
+                    use std::sync::atomic::{AtomicU32, Ordering};
+                    static REJECT: OnceLock<Option<u32>> = OnceLock::new();
+                    static COUNT: AtomicU32 = AtomicU32::new(0);
+                    if let Some(target) = REJECT
+                        .get_or_init(|| std::env::var("HU_QA_REJECT_PICTURE").ok()?.parse().ok())
+                        && COUNT.fetch_add(1, Ordering::Relaxed).checked_add(1) == Some(*target)
+                    {
+                        status.decodeStatus = cuvidDecodeStatus::ERROR_CONCEALED;
+                    }
+                }
+                if status.decodeStatus != cuvidDecodeStatus::SUCCESS {
+                    damaged = matches!(
+                        status.decodeStatus,
+                        cuvidDecodeStatus::ERROR_CONCEALED | cuvidDecodeStatus::ERROR
+                    );
                     return Err("NVDEC rejected or concealed a native video picture");
                 }
-                atlas.with_array(&self.api, layer, perf, |array, perf| {
+                let api = self.api.as_ref().ok_or("missing CUDA interop")?;
+                atlas.with_array(api, layer, perf, |array, perf| {
                     // A cropped NV12 picture has a half-height interleaved UV
                     // plane. A full coded raster needs just one device copy.
                     for (src_y, dst_y, count) in surface_regions(self.kind, geometry) {
@@ -1422,8 +1626,10 @@ impl Presenter {
                 })
             })();
             let unmapped = perf.time(Phase::NvdecUnmap, || (driver.unmap)(decoder, device));
-            copied?;
-            check(unmapped, "unmap native video surface")
+            // A device or mapping failure must never enter picture-only recovery.
+            check(unmapped, "unmap native video surface")?;
+            self.damaged = damaged;
+            copied
         }
     }
 
@@ -1434,7 +1640,11 @@ impl Presenter {
         perf: &mut PerfTrace,
     ) -> Report<()> {
         let atlas = &self.atlas;
-        let color = self.color.ok_or("missing native video color")?;
+        let color = display_color::presentation_tags(
+            self.color.ok_or("missing native video color")?,
+            None,
+            self.window.native && self.kind == NativeFormat::Hevc444,
+        )?;
         let mut constants = [0_u32; 16];
         constants[..7].copy_from_slice(&[
             stride as u32,
@@ -1446,7 +1656,7 @@ impl Presenter {
             self.wide_white.unwrap_or(1.0).to_bits(),
         ]);
         if self.kind == NativeFormat::Avc420 {
-            constants[7] = self.width.into();
+            constants[7] = u32::from(self.width).next_multiple_of(2);
         }
         for (index, frame) in active.iter().enumerate() {
             if let Some(frame) = frame {
@@ -1454,13 +1664,14 @@ impl Presenter {
                 constants[12 + index] = frame.rows as u32;
             }
         }
+        let target = self.target.as_ref().ok_or("missing native video target")?;
         perf.time(Phase::D3dDraw, || {
             draw_picture(
                 &self.context,
                 &self.constants,
                 &constants,
                 &atlas.view,
-                &self.target,
+                target,
             )
         });
         // SAFETY: The worker owns its chain and submitted the final draw.
@@ -1469,6 +1680,8 @@ impl Presenter {
         })
         .ok()
         .map_err(|_| "native video present")?;
+        #[cfg(feature = "qa")]
+        perf.submitted(active.map(|entry| entry.map_or(0, |frame| frame.token)));
         #[cfg(feature = "qa")]
         perf.dxgi_presentation(|| {
             let media = self.chain.cast::<IDXGISwapChainMedia>().ok()?;
@@ -1510,6 +1723,7 @@ fn init_graphics(
     width: u16,
     height: u16,
     wide: bool,
+    trace: &mut ColdTrace,
 ) -> Report<(IDXGISwapChain1, ID3D11RenderTargetView, ID3D11Buffer)> {
     // SAFETY: The swap chain is attached only as a DirectComposition
     // bitmap, with one render context and fixed media dimensions.
@@ -1519,17 +1733,14 @@ fn init_graphics(
         let factory: IDXGIFactory2 = adapter
             .GetParent()
             .map_err(|_| "DXGI native video factory")?;
+        trace.point("swap-factory");
         let chain = factory
             .CreateSwapChainForComposition(
                 device,
                 &DXGI_SWAP_CHAIN_DESC1 {
                     Width: u32::from(width),
                     Height: u32::from(height),
-                    Format: if wide {
-                        DXGI_FORMAT_R16G16B16A16_FLOAT
-                    } else {
-                        DXGI_FORMAT_R8G8B8A8_UNORM
-                    },
+                    Format: output_format(wide),
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
                         Quality: 0,
@@ -1546,6 +1757,32 @@ fn init_graphics(
                 None::<&IDXGIOutput>,
             )
             .map_err(|_| "DXGI native video swap chain")?;
+        trace.point("swap-chain");
+        let target = output_view(device, &chain, wide)?;
+        trace.point("swap-output");
+        Ok((
+            chain,
+            target,
+            install_shader(device, context, width, height, trace)?,
+        ))
+    }
+}
+
+fn output_format(wide: bool) -> DXGI_FORMAT {
+    if wide {
+        DXGI_FORMAT_R16G16B16A16_FLOAT
+    } else {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+    }
+}
+
+fn output_view(
+    device: &ID3D11Device,
+    chain: &IDXGISwapChain1,
+    wide: bool,
+) -> Report<ID3D11RenderTargetView> {
+    // SAFETY: The chain and its buffer are on the worker's D3D device.
+    unsafe {
         let space = if wide {
             DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
         } else {
@@ -1568,11 +1805,7 @@ fn init_graphics(
         device
             .CreateRenderTargetView(&frame, None, Some(&mut target))
             .map_err(|_| "native video render target")?;
-        Ok((
-            chain,
-            target.ok_or("missing native video render target")?,
-            install_shader(device, context, width, height)?,
-        ))
+        target.ok_or("missing native video render target")
     }
 }
 
@@ -1581,6 +1814,7 @@ fn install_shader(
     context: &ID3D11DeviceContext,
     width: u16,
     height: u16,
+    trace: &mut ColdTrace,
 ) -> Report<ID3D11Buffer> {
     let (mut constants, mut vertex, mut pixel) = (None, None, None);
     // SAFETY: The owned context and initialized descriptors have the same D3D device.
@@ -1597,8 +1831,11 @@ fn install_shader(
                 Some(&mut constants),
             )
             .map_err(|_| "native video shader constants")?;
+        trace.point("shader-buffer");
         let vs = compile(s!("vertex"), s!("vs_5_0"))?;
+        trace.point("shader-vertex");
         let ps = compile(s!("color"), s!("ps_5_0"))?;
+        trace.point("shader-pixel");
         device
             .CreateVertexShader(blob_bytes(&vs), None, Some(&mut vertex))
             .map_err(|_| "native video vertex shader")?;
@@ -1639,8 +1876,23 @@ fn draw_picture(
 }
 
 #[cfg(test)]
+#[path = "avc_native/display_test.rs"]
+mod display_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn half(value: u16) -> f32 {
+        let sign = if value & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let exponent = i32::from((value >> 10) & 31);
+        let fraction = f32::from(value & 1023) / 1024.0;
+        assert_ne!(exponent, 31, "non-finite shader output");
+        if exponent == 0 {
+            return sign * fraction * 2_f32.powi(-14);
+        }
+        sign * (1.0 + fraction) * 2_f32.powi(exponent - 15)
+    }
 
     #[test]
     #[ignore = "requires a local Direct3D hardware device"]
@@ -2060,17 +2312,6 @@ mod tests {
     fn shader_bounds_sdr_source_p3_before_retaining_wide_scrgb_in_real_fp16_texture() {
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 
-        fn half(value: u16) -> f32 {
-            let sign = if value & 0x8000 != 0 { -1.0 } else { 1.0 };
-            let exponent = i32::from((value >> 10) & 31);
-            let fraction = f32::from(value & 1023) / 1024.0;
-            assert_ne!(exponent, 31, "non-finite shader output");
-            if exponent == 0 {
-                return sign * fraction * 2_f32.powi(-14);
-            }
-            sign * (1.0 + fraction) * 2_f32.powi(exponent - 15)
-        }
-
         // SAFETY: This isolated test owns its hardware device and all
         // tiny initialized synthetic textures, with no window or source.
         unsafe {
@@ -2143,7 +2384,8 @@ mod tests {
                     Some(&mut staging),
                 )
                 .unwrap();
-            let buffer = install_shader(&device, &context, 4, 1).unwrap();
+            let buffer =
+                install_shader(&device, &context, 4, 1, &mut ColdTrace::new(false)).unwrap();
             let constants = [
                 1,
                 1,

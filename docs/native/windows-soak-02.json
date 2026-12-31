@@ -1,0 +1,1810 @@
+[
+  {
+    "sha256": "211472004571154815880fc73b0b81d48755700e503df3b999329a9a44fe5648",
+    "codec": "hevc",
+    "density": "4k",
+    "requested_s": 3600,
+    "process_events": [
+      [
+        "WINDOW",
+        0.7151
+      ],
+      [
+        "LOGIN",
+        0.7151
+      ],
+      [
+        "DISPLAY",
+        1.7423
+      ],
+      [
+        "AUTHENTICATED",
+        1.7423
+      ]
+    ],
+    "first_ready_ms": 3783,
+    "presentation": {
+      "launch_to_submit_ms": 4003.1518,
+      "submissions": 216295,
+      "same_as_previous": 1,
+      "all_intervals_ms": {
+        "n": 216294,
+        "min": 0.033,
+        "max": 89.1393,
+        "p50": 16.5014,
+        "p95": 23.5461,
+        "p99": 64.4957
+      },
+      "updated_intervals_ms": {
+        "n": 216293,
+        "min": 0.033,
+        "max": 89.1393,
+        "p50": 16.5015,
+        "p95": 23.5461,
+        "p99": 64.4957
+      },
+      "steps_over_50_ms": 4932,
+      "updated_hz": 60.14385437958065,
+      "span_s": 3596.261,
+      "last_submit_s": 3600.2642
+    },
+    "session_samples": 2481,
+    "last": {
+      "audio": {
+        "concealed": 0,
+        "decode_errors": 0,
+        "decoded": 359625,
+        "device": 1,
+        "dropped": 0,
+        "errors": 0,
+        "queue": 5760,
+        "queue_drops": 0,
+        "received": 359625,
+        "rejected": 0,
+        "reserve": 2880,
+        "silent": 172614720,
+        "skew_us": null,
+        "unavailable": 0,
+        "underflows": 0
+      },
+      "awake": "active",
+      "frame": true,
+      "minimized": false,
+      "monitors": 0,
+      "network": {
+        "assembly_malformed": 0,
+        "audio_duplicates": 0,
+        "audio_late": 0,
+        "audio_lost": 0,
+        "bytes": [
+          1438332,
+          474069990
+        ],
+        "correlated_units": [
+          359483,
+          28447,
+          0,
+          0,
+          0
+        ],
+        "discarded": 0,
+        "duplicates": 0,
+        "feedback": 562469,
+        "malformed": 0,
+        "media_units": [
+          359583,
+          28483,
+          28036,
+          215749,
+          215041
+        ],
+        "packets": [
+          359583,
+          590036
+        ],
+        "pictures": 487309,
+        "rejected": [
+          0,
+          0
+        ],
+        "retries": 0,
+        "rtcp": 7190,
+        "sender_reports": [
+          3595,
+          3595,
+          0,
+          0,
+          0
+        ],
+        "skipped": 0
+      },
+      "resizing": false,
+      "rfb": false,
+      "size": [
+        3840,
+        2160
+      ],
+      "state": "Streaming",
+      "t": 3600043,
+      "updates": 0,
+      "video": {
+        "backend": "nvdec-d3d11",
+        "catch_ups": 0,
+        "codec": "Hevc",
+        "commits": 216294,
+        "correlated_commits": 28452,
+        "decoded": 487371,
+        "first_correlated_commits": 28452,
+        "gen": 1,
+        "late": 0,
+        "pixels": [
+          3840,
+          2160
+        ],
+        "presented": 216294,
+        "quantiles_ms": [
+          16.507399999999997,
+          22.1465,
+          72.0101
+        ],
+        "retired": 0,
+        "stripes": 4,
+        "submitted": 487371,
+        "superseded": 0
+      },
+      "waiting": null,
+      "wire_bytes": 63919
+    },
+    "keep_awake": true,
+    "lease_samples": {
+      "off": 3,
+      "active": 2478
+    },
+    "audio_changes": [
+      {
+        "t_ms": 4281,
+        "device": 1
+      }
+    ],
+    "video_changes": [],
+    "network_changes": [],
+    "av_clock_ms": {
+      "n": 304,
+      "min": -147.361,
+      "max": -37.786,
+      "p50": -110.212,
+      "p95": -85.149,
+      "p99": -62.543,
+      "mean": -111.71665
+    },
+    "audio_windows": [
+      {
+        "start_s": 0,
+        "end_s": 180,
+        "audio_samples": 122,
+        "queue_ms": {
+          "n": 122,
+          "min": 0.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 53.11475
+        },
+        "reserve_ms": {
+          "n": 122,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 25,
+          "min": -92.571,
+          "max": -76.912,
+          "p50": -89.942,
+          "p95": -82.207,
+          "p99": -76.912,
+          "mean": -88.85424
+        }
+      },
+      {
+        "start_s": 180,
+        "end_s": 360,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 0.0,
+          "max": 70.0,
+          "p50": 60.0,
+          "p95": 70.0,
+          "p99": 70.0,
+          "mean": 57.41935
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 21,
+          "min": -97.184,
+          "max": -62.203,
+          "p50": -89.598,
+          "p95": -68.494,
+          "p99": -62.203,
+          "mean": -87.76724
+        }
+      },
+      {
+        "start_s": 360,
+        "end_s": 540,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 20.0,
+          "max": 70.0,
+          "p50": 60.0,
+          "p95": 70.0,
+          "p99": 70.0,
+          "mean": 62.25806
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 19,
+          "min": -97.255,
+          "max": -37.786,
+          "p50": -92.573,
+          "p95": -37.786,
+          "p99": -37.786,
+          "mean": -88.86353
+        }
+      },
+      {
+        "start_s": 540,
+        "end_s": 720,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 30.0,
+          "max": 70.0,
+          "p50": 70.0,
+          "p95": 70.0,
+          "p99": 70.0,
+          "mean": 65.56452
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 17,
+          "min": -97.838,
+          "max": -62.543,
+          "p50": -94.41,
+          "p95": -62.543,
+          "p99": -62.543,
+          "mean": -92.51047
+        }
+      },
+      {
+        "start_s": 720,
+        "end_s": 900,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 30.0,
+          "max": 80.0,
+          "p50": 70.0,
+          "p95": 80.0,
+          "p99": 80.0,
+          "mean": 68.46774
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 14,
+          "min": -100.161,
+          "max": -73.629,
+          "p50": -99.281,
+          "p95": -73.629,
+          "p99": -73.629,
+          "mean": -96.10693
+        }
+      },
+      {
+        "start_s": 900,
+        "end_s": 1080,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 10.0,
+          "max": 80.0,
+          "p50": 70.0,
+          "p95": 80.0,
+          "p99": 80.0,
+          "mean": 68.87097
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 16,
+          "min": -107.633,
+          "max": -95.361,
+          "p50": -101.601,
+          "p95": -95.361,
+          "p99": -95.361,
+          "mean": -101.9585
+        }
+      },
+      {
+        "start_s": 1080,
+        "end_s": 1260,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 20.0,
+          "max": 80.0,
+          "p50": 80.0,
+          "p95": 80.0,
+          "p99": 80.0,
+          "mean": 72.82258
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 15,
+          "min": -107.363,
+          "max": -49.357,
+          "p50": -105.014,
+          "p95": -49.357,
+          "p99": -49.357,
+          "mean": -99.7822
+        }
+      },
+      {
+        "start_s": 1260,
+        "end_s": 1440,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 10.0,
+          "max": 90.0,
+          "p50": 80.0,
+          "p95": 90.0,
+          "p99": 90.0,
+          "mean": 77.58065
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 15,
+          "min": -110.918,
+          "max": -78.34,
+          "p50": -107.333,
+          "p95": -78.34,
+          "p99": -78.34,
+          "mean": -106.259
+        }
+      },
+      {
+        "start_s": 1440,
+        "end_s": 1620,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 10.0,
+          "max": 90.0,
+          "p50": 80.0,
+          "p95": 90.0,
+          "p99": 90.0,
+          "mean": 77.01613
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 14,
+          "min": -114.406,
+          "max": -84.405,
+          "p50": -111.379,
+          "p95": -84.405,
+          "p99": -84.405,
+          "mean": -109.43007
+        }
+      },
+      {
+        "start_s": 1620,
+        "end_s": 1800,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 20.0,
+          "max": 90.0,
+          "p50": 90.0,
+          "p95": 90.0,
+          "p99": 90.0,
+          "mean": 81.29032
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 15,
+          "min": -116.293,
+          "max": -107.966,
+          "p50": -115.213,
+          "p95": -107.966,
+          "p99": -107.966,
+          "mean": -114.08207
+        }
+      },
+      {
+        "start_s": 1800,
+        "end_s": 1980,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 30.0,
+          "max": 100.0,
+          "p50": 90.0,
+          "p95": 90.0,
+          "p99": 100.0,
+          "mean": 84.43548
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 9,
+          "min": -120.185,
+          "max": -106.753,
+          "p50": -117.251,
+          "p95": -106.753,
+          "p99": -106.753,
+          "mean": -116.23333
+        }
+      },
+      {
+        "start_s": 1980,
+        "end_s": 2160,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 40.0,
+          "max": 100.0,
+          "p50": 90.0,
+          "p95": 100.0,
+          "p99": 100.0,
+          "mean": 89.67742
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 12,
+          "min": -124.666,
+          "max": -73.452,
+          "p50": -121.436,
+          "p95": -73.452,
+          "p99": -73.452,
+          "mean": -113.8095
+        }
+      },
+      {
+        "start_s": 2160,
+        "end_s": 2340,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 50.0,
+          "max": 100.0,
+          "p50": 100.0,
+          "p95": 100.0,
+          "p99": 100.0,
+          "mean": 92.25806
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 15,
+          "min": -129.806,
+          "max": -84.236,
+          "p50": -124.112,
+          "p95": -84.236,
+          "p99": -84.236,
+          "mean": -119.8064
+        }
+      },
+      {
+        "start_s": 2340,
+        "end_s": 2520,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 30.0,
+          "max": 110.0,
+          "p50": 100.0,
+          "p95": 100.0,
+          "p99": 110.0,
+          "mean": 96.53226
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 11,
+          "min": -133.953,
+          "max": -125.54,
+          "p50": -128.275,
+          "p95": -125.54,
+          "p99": -125.54,
+          "mean": -128.35055
+        }
+      },
+      {
+        "start_s": 2520,
+        "end_s": 2700,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 30.0,
+          "max": 110.0,
+          "p50": 100.0,
+          "p95": 110.0,
+          "p99": 110.0,
+          "mean": 95.8871
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 13,
+          "min": -136.591,
+          "max": -124.61,
+          "p50": -130.528,
+          "p95": -124.61,
+          "p99": -124.61,
+          "mean": -130.10777
+        }
+      },
+      {
+        "start_s": 2700,
+        "end_s": 2880,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 40.0,
+          "max": 110.0,
+          "p50": 100.0,
+          "p95": 110.0,
+          "p99": 110.0,
+          "mean": 100.64516
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 20,
+          "min": -137.669,
+          "max": -128.069,
+          "p50": -133.713,
+          "p95": -131.641,
+          "p99": -128.069,
+          "mean": -133.5892
+        }
+      },
+      {
+        "start_s": 2880,
+        "end_s": 3060,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 120.0,
+          "p50": 110.0,
+          "p95": 110.0,
+          "p99": 110.0,
+          "mean": 104.83871
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 12,
+          "min": -140.772,
+          "max": -84.858,
+          "p50": -136.584,
+          "p95": -84.858,
+          "p99": -84.858,
+          "mean": -132.72642
+        }
+      },
+      {
+        "start_s": 3060,
+        "end_s": 3240,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 50.0,
+          "max": 120.0,
+          "p50": 110.0,
+          "p95": 120.0,
+          "p99": 120.0,
+          "mean": 108.06452
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 16,
+          "min": -146.743,
+          "max": -94.628,
+          "p50": -140.228,
+          "p95": -94.628,
+          "p99": -94.628,
+          "mean": -137.7105
+        }
+      },
+      {
+        "start_s": 3240,
+        "end_s": 3420,
+        "audio_samples": 123,
+        "queue_ms": {
+          "n": 123,
+          "min": 50.0,
+          "max": 120.0,
+          "p50": 110.0,
+          "p95": 120.0,
+          "p99": 120.0,
+          "mean": 111.78862
+        },
+        "reserve_ms": {
+          "n": 123,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 12,
+          "min": -143.346,
+          "max": -111.964,
+          "p50": -142.028,
+          "p95": -111.964,
+          "p99": -111.964,
+          "mean": -138.33908
+        }
+      },
+      {
+        "start_s": 3420,
+        "end_s": 3600,
+        "audio_samples": 124,
+        "queue_ms": {
+          "n": 124,
+          "min": 40.0,
+          "max": 120.0,
+          "p50": 120.0,
+          "p95": 120.0,
+          "p99": 120.0,
+          "mean": 113.22581
+        },
+        "reserve_ms": {
+          "n": 124,
+          "min": 60.0,
+          "max": 60.0,
+          "p50": 60.0,
+          "p95": 60.0,
+          "p99": 60.0,
+          "mean": 60.0
+        },
+        "av_clock_ms": {
+          "n": 13,
+          "min": -147.361,
+          "max": -142.732,
+          "p50": -145.049,
+          "p95": -142.732,
+          "p99": -142.732,
+          "mean": -145.03854
+        }
+      }
+    ],
+    "resources": {
+      "samples": 6968,
+      "metrics": {
+        "working_set_mib": {
+          "n": 6968,
+          "min": 359.39453125,
+          "max": 364.5703125,
+          "p50": 364.3046875,
+          "p95": 364.5703125,
+          "p99": 364.5703125,
+          "mean": 364.2119
+        },
+        "private_mib": {
+          "n": 6968,
+          "min": 1049.7734375,
+          "max": 1054.98828125,
+          "p50": 1054.08984375,
+          "p95": 1054.98828125,
+          "p99": 1054.98828125,
+          "mean": 1054.1847
+        },
+        "vram_mib": {
+          "n": 6968,
+          "min": 981.546875,
+          "max": 981.546875,
+          "p50": 981.546875,
+          "p95": 981.546875,
+          "p99": 981.546875,
+          "mean": 981.54688
+        },
+        "shared_mib": {
+          "n": 6968,
+          "min": 117.73046875,
+          "max": 117.87109375,
+          "p50": 117.85546875,
+          "p95": 117.87109375,
+          "p99": 117.87109375,
+          "mean": 117.81226
+        },
+        "handles": {
+          "n": 6968,
+          "min": 952,
+          "max": 1074,
+          "p50": 1043,
+          "p95": 1057,
+          "p99": 1066,
+          "mean": 1007.24756
+        },
+        "gdi_objects": {
+          "n": 6968,
+          "min": 69,
+          "max": 70,
+          "p50": 69,
+          "p95": 69,
+          "p99": 69,
+          "mean": 69.00014
+        },
+        "user_objects": {
+          "n": 6968,
+          "min": 69,
+          "max": 73,
+          "p50": 69,
+          "p95": 70,
+          "p99": 72,
+          "mean": 69.21828
+        },
+        "cpu_cores": {
+          "n": 6968,
+          "min": 0.0,
+          "max": 0.423708705351249,
+          "p50": 0.0606828755652914,
+          "p95": 0.18112805976006524,
+          "p99": 0.2406837575233778,
+          "mean": 0.07191
+        },
+        "gpu_3D_pct": {
+          "n": 6968,
+          "min": 2.2978976635286084,
+          "max": 100.0,
+          "p50": 9.983886556429487,
+          "p95": 14.80876863410378,
+          "p99": 16.377367043384137,
+          "mean": 11.43445
+        },
+        "gpu_VideoDecode_pct": {
+          "n": 6968,
+          "min": 8.081452909107908,
+          "max": 22.75156900348582,
+          "p50": 13.466778037859731,
+          "p95": 15.710893677372233,
+          "p99": 18.528412491723042,
+          "mean": 13.38634
+        },
+        "gpu_Copy_pct": {
+          "n": 6968,
+          "min": 0,
+          "max": 100.0,
+          "p50": 0.026456332053094587,
+          "p95": 0.037630202240099254,
+          "p99": 0.06967084269475304,
+          "mean": 0.04166
+        },
+        "host_cpu_pct": {
+          "n": 6968,
+          "min": 9.73726557729293,
+          "max": 44.51759570190477,
+          "p50": 15.612935253943117,
+          "p95": 27.362283068253568,
+          "p99": 33.419718388874564,
+          "mean": 17.34575
+        },
+        "background_gpu_3D_pct": {
+          "n": 6968,
+          "min": 0,
+          "max": 1.6117850346717018,
+          "p50": 0.17790842031153237,
+          "p95": 0.48811643212188716,
+          "p99": 0.7169868529032731,
+          "mean": 0.18418
+        },
+        "host_vram_mib": {
+          "n": 6968,
+          "min": 4259.7421875,
+          "max": 4259.83984375,
+          "p50": 4259.74609375,
+          "p95": 4259.74609375,
+          "p99": 4259.83984375,
+          "mean": 4259.74998
+        }
+      },
+      "minutes": [
+        {
+          "at_s": 0,
+          "span_s": 60.0,
+          "n": 115,
+          "medians": {
+            "working_set_mib": 361.5508,
+            "private_mib": 1051.7695,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8555,
+            "handles": 1066,
+            "gdi_objects": 69,
+            "user_objects": 72
+          }
+        },
+        {
+          "at_s": 60,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 362.8672,
+            "private_mib": 1052.9805,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8555,
+            "handles": 1056,
+            "gdi_objects": 69,
+            "user_objects": 72
+          }
+        },
+        {
+          "at_s": 120,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 362.9922,
+            "private_mib": 1053.5898,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8555,
+            "handles": 1044.0,
+            "gdi_objects": 69.0,
+            "user_objects": 70.0
+          }
+        },
+        {
+          "at_s": 180,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 362.9961,
+            "private_mib": 1053.5898,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7305,
+            "handles": 1044.0,
+            "gdi_objects": 69.0,
+            "user_objects": 70.0
+          }
+        },
+        {
+          "at_s": 240,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 363.2461,
+            "private_mib": 1053.7344,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7305,
+            "handles": 1044,
+            "gdi_objects": 69,
+            "user_objects": 70
+          }
+        },
+        {
+          "at_s": 300,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 363.75,
+            "private_mib": 1053.8398,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7305,
+            "handles": 1045.0,
+            "gdi_objects": 69.0,
+            "user_objects": 70.0
+          }
+        },
+        {
+          "at_s": 360,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 363.8008,
+            "private_mib": 1053.9961,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7305,
+            "handles": 1045.0,
+            "gdi_objects": 69.0,
+            "user_objects": 70.0
+          }
+        },
+        {
+          "at_s": 420,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.0273,
+            "private_mib": 1054.375,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7305,
+            "handles": 1059.0,
+            "gdi_objects": 69.0,
+            "user_objects": 70.0
+          }
+        },
+        {
+          "at_s": 480,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.0742,
+            "private_mib": 1054.4531,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1059,
+            "gdi_objects": 69,
+            "user_objects": 70
+          }
+        },
+        {
+          "at_s": 540,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.0898,
+            "private_mib": 1054.3242,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 600,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.1406,
+            "private_mib": 1054.4219,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1045.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 660,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.1484,
+            "private_mib": 1054.582,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        },
+        {
+          "at_s": 720,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.1484,
+            "private_mib": 1054.5156,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 780,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.1484,
+            "private_mib": 1054.5156,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 840,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.2891,
+            "private_mib": 1054.7383,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 900,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.2891,
+            "private_mib": 1054.7383,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        },
+        {
+          "at_s": 960,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.2891,
+            "private_mib": 1054.7383,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 1020,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.3125,
+            "private_mib": 1054.832,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1045.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 1080,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.3125,
+            "private_mib": 1054.832,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1045.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 1140,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.2969,
+            "private_mib": 1054.8008,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        },
+        {
+          "at_s": 1200,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.3047,
+            "private_mib": 1054.8633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 1260,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.3047,
+            "private_mib": 1054.8633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 1320,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.3047,
+            "private_mib": 1054.8633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        },
+        {
+          "at_s": 1380,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.3047,
+            "private_mib": 1054.8633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 1440,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.3047,
+            "private_mib": 1054.8633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 1500,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.3047,
+            "private_mib": 1054.8633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        },
+        {
+          "at_s": 1560,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.3047,
+            "private_mib": 1054.8633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 1620,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.3047,
+            "private_mib": 1054.8633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 1680,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.3047,
+            "private_mib": 1054.8633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        },
+        {
+          "at_s": 1740,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.3047,
+            "private_mib": 1054.8633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.7461,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 1800,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.4609,
+            "private_mib": 1054.9883,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 1043,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        },
+        {
+          "at_s": 1860,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.4609,
+            "private_mib": 1054.9883,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 1920,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.4609,
+            "private_mib": 1054.9883,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 1980,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.4609,
+            "private_mib": 1054.9883,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 2040,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.4609,
+            "private_mib": 1054.9883,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 1043.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 2100,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.25,
+            "private_mib": 1053.3008,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        },
+        {
+          "at_s": 2160,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.25,
+            "private_mib": 1053.3008,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 2220,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.25,
+            "private_mib": 1053.3008,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 2280,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.2578,
+            "private_mib": 1053.3633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 2340,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.2578,
+            "private_mib": 1053.3633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 2400,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.2578,
+            "private_mib": 1053.3633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 2460,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.2578,
+            "private_mib": 1053.3633,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        },
+        {
+          "at_s": 2520,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.3281,
+            "private_mib": 1053.4883,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 2580,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.3281,
+            "private_mib": 1053.4883,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 2640,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.3281,
+            "private_mib": 1053.4883,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        },
+        {
+          "at_s": 2700,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.5547,
+            "private_mib": 1053.9648,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 2760,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.5547,
+            "private_mib": 1053.9648,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 2820,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.5625,
+            "private_mib": 1054.0273,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 2880,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.5625,
+            "private_mib": 1054.0273,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 2940,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.5625,
+            "private_mib": 1054.0273,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 3000,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.5625,
+            "private_mib": 1054.0273,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        },
+        {
+          "at_s": 3060,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.5703,
+            "private_mib": 1054.0898,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 3120,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.5703,
+            "private_mib": 1054.0898,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 3180,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.5703,
+            "private_mib": 1054.0898,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        },
+        {
+          "at_s": 3240,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.5703,
+            "private_mib": 1054.0898,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 3300,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.5703,
+            "private_mib": 1054.0898,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 3360,
+          "span_s": 60.0,
+          "n": 117,
+          "medians": {
+            "working_set_mib": 364.5703,
+            "private_mib": 1054.0898,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        },
+        {
+          "at_s": 3420,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.5703,
+            "private_mib": 1054.0898,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 3480,
+          "span_s": 60.0,
+          "n": 116,
+          "medians": {
+            "working_set_mib": 364.5703,
+            "private_mib": 1054.0898,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954.0,
+            "gdi_objects": 69.0,
+            "user_objects": 69.0
+          }
+        },
+        {
+          "at_s": 3540,
+          "span_s": 56.261,
+          "n": 109,
+          "medians": {
+            "working_set_mib": 364.5703,
+            "private_mib": 1054.0898,
+            "vram_mib": 981.5469,
+            "shared_mib": 117.8711,
+            "handles": 954,
+            "gdi_objects": 69,
+            "user_objects": 69
+          }
+        }
+      ],
+      "change_full_minutes": {
+        "working_set_mib": 1.7031,
+        "private_mib": 1.1093,
+        "vram_mib": 0.0,
+        "shared_mib": 0.0156,
+        "handles": -102.0,
+        "gdi_objects": 0.0,
+        "user_objects": -3.0
+      },
+      "change_start_s": [
+        60,
+        3480
+      ]
+    },
+    "errors": []
+  }
+]

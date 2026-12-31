@@ -1,0 +1,535 @@
+{
+  "source_commit": "83b3c3b64e70b42a90c4c64b5f589d3817452f6c",
+  "archives": {
+    "Hu-Remote-native-source.zip": "00b9aff34ddcaa9a6fdd8fe3dd69e63bc33003cb0437a8b8efe4caae72d0db54",
+    "Hu-Remote-native-Windows-x64.zip": "df81767a394712723fceba0dc4277f0892d1e531566b5ae76f95e427b27e0fd0"
+  },
+  "validation": {
+    "package": {
+      "hevc_compatibility_dll": true,
+      "hu-remote.exe": "58198732a2b031f03db93bebd5a443a72c65f36bb2ae1b9d41c8c604dbc5a53d",
+      "hu-avcodec-aac.dll": "6022a365bd65b7dbe7ad2f35e289a855a893c8295deffdd121019f4148327d79"
+    },
+    "verified_before": true,
+    "verified_after": true,
+    "expected": 36,
+    "expect_nvdec": true,
+    "scope": "Loopback protocol, module snapshots and shutdown. No presentation trace.",
+    "suites": [
+      {
+        "suite": "routes",
+        "cases": [
+          {
+            "case": "direct-v6",
+            "runtime": {
+              "samples": 14,
+              "complete": 14,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "alternate-v6",
+            "runtime": {
+              "samples": 28,
+              "complete": 28,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "alternate-v4",
+            "runtime": {
+              "samples": 28,
+              "complete": 28,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "primary-identity",
+            "runtime": {
+              "samples": 14,
+              "complete": 14,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "alternate-identity",
+            "runtime": {
+              "samples": 27,
+              "complete": 27,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "login-refused",
+            "runtime": {
+              "samples": 14,
+              "complete": 14,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "cancel-greeting",
+            "runtime": {
+              "samples": 11,
+              "complete": 11,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          }
+        ],
+        "errors": []
+      },
+      {
+        "suite": "consent",
+        "cases": [
+          {
+            "case": "observe",
+            "runtime": {
+              "samples": 18,
+              "complete": 18,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "control",
+            "runtime": {
+              "samples": 19,
+              "complete": 19,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "control-readonly",
+            "runtime": {
+              "samples": 19,
+              "complete": 19,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "control-disconnect",
+            "runtime": {
+              "samples": 26,
+              "complete": 26,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "observe-denied",
+            "runtime": {
+              "samples": 16,
+              "complete": 16,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "control-unsupported",
+            "runtime": {
+              "samples": 12,
+              "complete": 12,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "observe-cancel",
+            "runtime": {
+              "samples": 12,
+              "complete": 12,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          }
+        ],
+        "errors": []
+      },
+      {
+        "suite": "lifecycle",
+        "cases": [
+          {
+            "case": "drop",
+            "runtime": {
+              "samples": 20,
+              "complete": 20,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "virtual-drop",
+            "runtime": {
+              "samples": 46,
+              "complete": 46,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "disabled",
+            "runtime": {
+              "samples": 23,
+              "complete": 23,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "loop",
+            "runtime": {
+              "samples": 27,
+              "complete": 27,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "changed-identity",
+            "runtime": {
+              "samples": 26,
+              "complete": 26,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "virtual-end",
+            "runtime": {
+              "samples": 7,
+              "complete": 6,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "virtual-sleep",
+            "runtime": {
+              "samples": 9,
+              "complete": 9,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          },
+          {
+            "case": "virtual-wake",
+            "runtime": {
+              "samples": 19,
+              "complete": 19,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": []
+          }
+        ],
+        "errors": []
+      },
+      {
+        "suite": "hp_lifecycle",
+        "cases": [
+          {
+            "case": "hevc-timeout",
+            "runtime": {
+              "samples": 201,
+              "complete": 201,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 201
+            },
+            "errors": []
+          },
+          {
+            "case": "auto-pending",
+            "runtime": {
+              "samples": 106,
+              "complete": 106,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 105
+            },
+            "errors": []
+          },
+          {
+            "case": "h264-denied",
+            "runtime": {
+              "samples": 74,
+              "complete": 74,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 73
+            },
+            "errors": []
+          },
+          {
+            "case": "hevc-denied",
+            "runtime": {
+              "samples": 76,
+              "complete": 76,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 75
+            },
+            "errors": []
+          },
+          {
+            "case": "auto-in-place",
+            "runtime": {
+              "samples": 46,
+              "complete": 46,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 45
+            },
+            "errors": []
+          },
+          {
+            "case": "h264-reconnect",
+            "runtime": {
+              "samples": 53,
+              "complete": 53,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 52
+            },
+            "errors": []
+          }
+        ],
+        "errors": []
+      },
+      {
+        "suite": "monitors",
+        "cases": [
+          {
+            "case": "monitors",
+            "runtime": {
+              "samples": 17,
+              "complete": 17,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": [],
+            "frames_sent": 5
+          }
+        ],
+        "errors": []
+      },
+      {
+        "suite": "virtual",
+        "cases": [
+          {
+            "case": "virtual",
+            "runtime": {
+              "samples": 17,
+              "complete": 17,
+              "web_runtime": 0,
+              "native_aac": 0,
+              "nvdec": 0
+            },
+            "errors": [],
+            "frames_sent": 1
+          }
+        ],
+        "errors": []
+      },
+      {
+        "suite": "avc-1080p",
+        "cases": [
+          {
+            "case": "avc-1080p",
+            "runtime": {
+              "samples": 16,
+              "complete": 16,
+              "web_runtime": 0,
+              "native_aac": 16,
+              "nvdec": 0
+            },
+            "errors": [
+              "expected NVDEC module not observed"
+            ],
+            "frames_sent": 480,
+            "stripes": 1,
+            "acks": 480,
+            "audio_packets": 800,
+            "source_sha256": "89b6efd937fa499d29168ba83d4137655730505ed9b8429f5c87853c50d9040a"
+          }
+        ],
+        "errors": []
+      },
+      {
+        "suite": "avc-4k",
+        "cases": [
+          {
+            "case": "avc-4k",
+            "runtime": {
+              "samples": 16,
+              "complete": 16,
+              "web_runtime": 0,
+              "native_aac": 16,
+              "nvdec": 16
+            },
+            "errors": [],
+            "frames_sent": 480,
+            "stripes": 4,
+            "acks": 1920,
+            "audio_packets": 800,
+            "source_sha256": "296f9b1389a8adfc014e16b90b0712c728be269b190885ae800c995a48f7cffc"
+          }
+        ],
+        "errors": []
+      },
+      {
+        "suite": "avc-4k-driver-off",
+        "cases": [
+          {
+            "case": "avc-4k-driver-off",
+            "runtime": {
+              "samples": 16,
+              "complete": 16,
+              "web_runtime": 0,
+              "native_aac": 16,
+              "nvdec": 0
+            },
+            "errors": [],
+            "frames_sent": 480,
+            "stripes": 4,
+            "acks": 1920,
+            "audio_packets": 800,
+            "source_sha256": "296f9b1389a8adfc014e16b90b0712c728be269b190885ae800c995a48f7cffc"
+          }
+        ],
+        "errors": []
+      },
+      {
+        "suite": "avc-4k-virtual",
+        "cases": [],
+        "errors": [
+          "FileNotFoundError"
+        ]
+      },
+      {
+        "suite": "hevc-4k",
+        "cases": [
+          {
+            "case": "hevc-4k",
+            "runtime": {
+              "samples": 17,
+              "complete": 17,
+              "web_runtime": 0,
+              "native_aac": 17,
+              "nvdec": 17
+            },
+            "errors": [],
+            "frames_sent": 480,
+            "stripes": 4,
+            "acks": 1920,
+            "audio_packets": 800,
+            "source_sha256": "ed0cbe01803fa69d6d9f5559cc0390a98b7b493d828e91e2100a0603bc93d859"
+          }
+        ],
+        "errors": []
+      },
+      {
+        "suite": "hevc-4k-driver-off",
+        "cases": [
+          {
+            "case": "hevc-4k-driver-off",
+            "runtime": {
+              "samples": 17,
+              "complete": 17,
+              "web_runtime": 0,
+              "native_aac": 17,
+              "nvdec": 0
+            },
+            "errors": [],
+            "frames_sent": 480,
+            "stripes": 4,
+            "acks": 1920,
+            "audio_packets": 800,
+            "source_sha256": "ed0cbe01803fa69d6d9f5559cc0390a98b7b493d828e91e2100a0603bc93d859"
+          }
+        ],
+        "errors": []
+      }
+    ],
+    "passed": 34,
+    "ok": false
+  },
+  "individual_retest": {
+    "comment": "After correcting the package argument check. Counted separately.",
+    "suite": "avc-4k-virtual",
+    "runtime": {
+      "samples": 17,
+      "complete": 17,
+      "web_runtime": 0,
+      "native_aac": 16,
+      "nvdec": 17
+    },
+    "peer": {
+      "frames": 480,
+      "audioPackets": 800,
+      "acks": 1920,
+      "encryptedVirtual": 1,
+      "heldForDisplay": true,
+      "rejectedFeedback": 0
+    }
+  },
+  "single_stripe_counter": {
+    "processes": 1,
+    "samples": 16,
+    "active": 16,
+    "video_decode_mean_pct": 3.3693
+  }
+}

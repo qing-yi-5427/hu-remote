@@ -38,7 +38,7 @@ impl HostIdentity {
     }
 
     pub fn verify_ssh_key(&self, fingerprint: &[u8; 32]) -> io::Result<()> {
-        self.check_or_record(fingerprint)
+        self.check_or_record(fingerprint).map_err(io::Error::other)
     }
 
     /// Use a platform-provided private directory, e.g. Android's noBackupFilesDir.
@@ -58,30 +58,30 @@ impl HostIdentity {
         let key = RsaPublicKey::from_pkcs1_der(der)
             .or_else(|_| RsaPublicKey::from_public_key_der(der))
             .map_err(|_| io::Error::other(INVALID))?;
-        self.verify(&key)
+        self.verify(&key).map_err(io::Error::other)
     }
 
-    pub(crate) fn verify(&self, key: &RsaPublicKey) -> io::Result<()> {
+    pub(crate) fn verify(&self, key: &RsaPublicKey) -> Result<(), &'static str> {
         if !(1024..=4096).contains(&key.n().bits()) {
-            return Err(io::Error::other(INVALID));
+            return Err(INVALID);
         }
-        let canonical = key.to_pkcs1_der().map_err(|_| io::Error::other(INVALID))?;
+        let canonical = key.to_pkcs1_der().map_err(|_| INVALID)?;
         let fingerprint = Sha256::digest(canonical.as_bytes());
         self.check_or_record(fingerprint.as_ref())
     }
 
-    fn check_or_record(&self, fingerprint: &[u8; 32]) -> io::Result<()> {
+    fn check_or_record(&self, fingerprint: &[u8; 32]) -> Result<(), &'static str> {
         let compare = |saved: &[u8]| {
             if saved == fingerprint {
                 Ok(())
             } else {
-                Err(io::Error::other(CHANGED))
+                Err(CHANGED)
             }
         };
         match fs::read(&self.0) {
             Ok(saved) => return compare(&saved),
             Err(err) if err.kind() == io::ErrorKind::NotFound => (),
-            Err(_) => return Err(io::Error::other(UNAVAILABLE)),
+            Err(_) => return Err(UNAVAILABLE),
         }
         let parent = self.0.parent().expect("endpoint file");
         let record = || -> io::Result<()> {
@@ -94,10 +94,10 @@ impl HostIdentity {
         };
         match record() {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                compare(&fs::read(&self.0).map_err(|_| io::Error::other(UNAVAILABLE))?)
+                compare(&fs::read(&self.0).map_err(|_| UNAVAILABLE)?)
             }
-            Err(_) => Err(io::Error::other(UNAVAILABLE)),
-            ok => ok,
+            Err(_) => Err(UNAVAILABLE),
+            Ok(()) => Ok(()),
         }
     }
 

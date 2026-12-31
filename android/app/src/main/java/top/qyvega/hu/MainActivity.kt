@@ -21,7 +21,20 @@ class MainActivity : Activity() {
     internal val dialogs = mutableListOf<Dialog>()
     internal val main = Handler(Looper.getMainLooper())
     internal val io = Executors.newCachedThreadPool()
-    internal val root by lazy { FrameLayout(this) }
+    internal val root: FrameLayout by lazy {
+        object : FrameLayout(this@MainActivity) {
+            // A running desktop needs its attached Surface. Expose only the
+            // cover even to services requesting otherwise unimportant views.
+            override fun addChildrenForAccessibility(outChildren: ArrayList<View>) {
+                if (!locked) super.addChildrenForAccessibility(outChildren)
+                else if (lockCover.parent === this) outChildren.add(lockCover)
+            }
+
+            override fun onRequestSendAccessibilityEvent(
+                child: View, event: android.view.accessibility.AccessibilityEvent
+            ): Boolean = (!locked || child === lockCover) && super.onRequestSendAccessibilityEvent(child,event)
+        }
+    }
     internal var session: RemoteSession? = null
     internal var nearby: List<Nearby> = emptyList()
     internal var page = "home"
@@ -36,16 +49,19 @@ class MainActivity : Activity() {
         private set
     private var unlockSignal: CancellationSignal? = null
     private var locked = false
-    internal val canInteract get() = foreground && !locked && !isInPictureInPictureMode && !isFinishing && !isDestroyed
+    internal val canInteract get() = foreground && !locked && session?.miniRequested != true &&
+        !isInPictureInPictureMode && !isFinishing && !isDestroyed
     private var launchId: String? = null
+    private var pendingNotice: SessionNotice? = null
     private var picker: ((List<Uri>) -> Unit)? = null
+    private var picked: List<Uri>? = null
     internal val canAutoPip get() = prefs.flag("pip") && !lockedByDefault && !locked &&
         picker==null && dialogs.none { it.isShowing } && !isFinishing
     private val lockCover by lazy {
         FrameLayout(this).apply {
             setBackgroundColor(color("111622"))
             isClickable = true
-            isFocusable = true
+            isFocusableInTouchMode = true
             elevation = dp(100).toFloat()
         }
     }
@@ -82,15 +98,34 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        cancelRead()
         if (session == null) launchId = intent.getStringExtra("profile")
-        if (foreground && !locked) launchShortcut()
+        if (foreground && !locked) resumeForegroundActions()
     }
 
-    private fun launchShortcut() {
-        val id = launchId ?: return
-        launchId = null
+    internal fun sessionEnded(notice: SessionNotice) {
+        if (session != null || isFinishing || isDestroyed) return
+        pendingNotice = notice
+        resumeForegroundActions()
+    }
+
+    private fun resumeForegroundActions() {
+        if (!canInteract) return
+        deliverPicked()
         if (session != null) return
-        vault.profiles().firstOrNull { it.id == id }?.let { select(it) }
+        val id = launchId
+        launchId = null
+        if (id != null) {
+            vault.profiles().firstOrNull { it.id == id }?.let {
+                pendingNotice = null
+                select(it)
+                return
+            }
+        }
+        val notice = pendingNotice ?: return
+        val target = home ?: return
+        pendingNotice = null
+        target.sessionEnded(notice)
     }
 
     @Suppress("DEPRECATION")
@@ -133,17 +168,60 @@ class MainActivity : Activity() {
 
     internal fun home(target: String = page) {
         if (locked || session != null || isDestroyed) return
+        val position = if (target == page) home?.position() else null
+        if (target != page) cancelRead()
         page = target
         applyWindow(false)
         root.glass(dark,0,desktop=true)
         root.removeAllViews()
-        home = Home(this).also { root.addView(it.create(), MATCH,MATCH) }
+        home = Home(this).also { root.addView(it.create(position), MATCH,MATCH) }
         updateDiscovery()
     }
 
-    internal fun edit(p: Profile = Profile()) {
+    private var pendingRead: Runnable? = null
+    private var waitingForLogin: Dialog? = null
+
+    private fun cancelRead() {
+        pendingRead?.let { main.removeCallbacks(it) }
+        pendingRead = null
+        waitingForLogin?.dismiss()
+        waitingForLogin = null
+    }
+
+    // AndroidKeyStore calls may wait on a system service. A result belongs to
+    // the initiating tap only, even when the same Mac is selected again.
+    private fun readLogin(p: Profile, use: (Login) -> Unit) {
+        cancelRead()
+        if (!canInteract || session != null) return
+        if (!p.remember || p.auth != "account") return use(Login())
+        val request = Runnable {
+            if (canInteract && dialogs.none { it.isShowing }) {
+                val ui = Design(this)
+                waitingForLogin = ui.panel(t("正在读取登录信息")) {
+                    body.add(ui.text(p.title))
+                    done(t("取消")) { cancelRead() }
+                }.dialog
+            }
+        }
+        pendingRead = request
+        main.postDelayed(request, 300)
+        io.execute {
+            val login = runCatching { vault.load(p) }.getOrElse { Login() }
+            main.post {
+                if (pendingRead !== request) return@post login.erase()
+                val current = canInteract && session == null && waitingForLogin?.isShowing != false &&
+                    dialogs.none { it.isShowing && it !== waitingForLogin }
+                cancelRead()
+                if (current) use(login) else login.erase()
+            }
+        }
+    }
+
+    internal fun edit(p: Profile = Profile()) = readLogin(p) { showEditor(p,it) }
+
+    private fun showEditor(p: Profile, login: Login, forConnection: Boolean = false) {
         editor?.dispose()
-        editor = Editor(this,p)
+        editor = Editor(this,p,login,forConnection)
         home("edit")
     }
 
@@ -153,14 +231,15 @@ class MainActivity : Activity() {
         home("home")
     }
 
-    internal fun select(p: Profile) {
-        val login = runCatching { vault.load(p) }.getOrNull()
-        if (p.auth == "account" && (login == null || login.password.isEmpty())) edit(p)
-        else open(p,login ?: Login())
+    internal fun select(p: Profile, retry: RetryChoices? = null) = readLogin(p) { login ->
+        if (p.auth == "account" && login.password.isEmpty()) showEditor(p,login,forConnection=true)
+        else open(p,login,fromSaved = true,retry = retry)
     }
 
-    internal fun open(p: Profile, login: Login, testPage: String? = null) {
-        if (locked || session != null || !foreground) return
+    internal fun open(p: Profile, login: Login, testPage: String? = null,
+                      fromSaved: Boolean = false, retry: RetryChoices? = null) {
+        cancelRead()
+        if (locked || session != null || !foreground) { login.erase(); return }
         dialogs.toList().forEach { it.dismiss() }
         discovery?.close()
         discovery = null
@@ -168,8 +247,9 @@ class MainActivity : Activity() {
         editor = null
         page = "home"
         home = null
+        pendingNotice = null
         val resolved = if (discoveryEnabled) nearby.firstOrNull { it.service == p.service && it.port == p.port }?.ip else null
-        val remote = RemoteSession(this,p,login,resolved)
+        val remote = RemoteSession(this,p,login,resolved,fromSaved,retry)
         session = remote
         applyWindow(true)
         remote.start(if (BuildConfig.DEBUG) testPage else null)
@@ -210,6 +290,12 @@ class MainActivity : Activity() {
         } else if (!locked) session?.configuration()
     }
 
+    override fun onStart() {
+        super.onStart()
+        // A split-screen or PiP window may be visible without input focus.
+        if (!locked) session?.showOutput()
+    }
+
     override fun onResume() {
         super.onResume()
         foreground = true
@@ -222,19 +308,6 @@ class MainActivity : Activity() {
                     if (!foreground || locked || session!=null) return@post
                     when(mode) {
                         "lab" -> GestureLab(this).open(true)
-                        "hp" -> Class.forName("top.qyvega.hu.HpLoopback")
-                            .getMethod("start",MainActivity::class.java).invoke(null,this)
-                        "hp3" -> Class.forName("top.qyvega.hu.HpLoopback")
-                            .getMethod("startCycles",MainActivity::class.java,Int::class.javaPrimitiveType)
-                            .invoke(null,this,3)
-                        "bench","bench2728","bench3408" -> {
-                            val query = when(mode) {
-                                "bench2728" -> "?size=2728x1818"
-                                "bench3408" -> "?size=3408x2272"
-                                else -> ""
-                            }
-                            open(Profile(host="127.0.0.1",port=15900),Login(),"media-test.html"+query)
-                        }
                         "fixture" -> {
                             val previous=prefs.flag("sync",true)
                             prefs.set("sync",false)
@@ -244,6 +317,9 @@ class MainActivity : Activity() {
                                 prefs.set("sync",previous)
                             }
                         }
+                        else -> Class.forName("top.qyvega.hu.DebugViewer")
+                            .getMethod("run",MainActivity::class.java,String::class.java)
+                            .invoke(null,this,mode)
                     }
                 }
             }
@@ -252,12 +328,13 @@ class MainActivity : Activity() {
         else {
             session?.resume()
             updateDiscovery()
-            launchShortcut()
+            resumeForegroundActions()
         }
     }
 
     override fun onPause() {
         foreground = false
+        cancelRead()
         session?.pause()
         updateDiscovery()
         super.onPause()
@@ -288,9 +365,15 @@ class MainActivity : Activity() {
     @Deprecated("Also handles Android 11 and 12")
     override fun onBackPressed() = handleBack()
 
+    @Suppress("DEPRECATION")
     private fun handleBack() {
+        // Immediately after show(), Back can still be routed to the
+        // Activity. Let the dialog apply its own cancel policy first.
+        val modal = dialogs.lastOrNull { it.isShowing }
         when {
             locked -> finish()
+            pendingRead != null -> cancelRead()
+            session != null && modal != null -> modal.onBackPressed()
             session != null -> session?.back()
             page == "edit" -> exitEditor()
             page != "home" -> home("home")
@@ -298,9 +381,27 @@ class MainActivity : Activity() {
         }
     }
 
+    // The session frame stays below the lock. Its surface must not be
+    // destroyed by a screen lock or a cancelled authentication prompt.
+    private fun blockContent(block: Boolean) {
+        val content = root.getChildAt(0) as? ViewGroup ?: return
+        content.importantForAccessibility = if (block) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        content.descendantFocusability = if (block) ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            else ViewGroup.FOCUS_BEFORE_DESCENDANTS
+    }
+
     private fun cover() {
         if (locked) return
+        // Unlock rebuilds the form. Keep the draft strictly in the existing
+        // editor, just as on rotation. Never send field text to saved state.
+        editor?.snapshot()
         locked = true
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // A hidden editor is rebuilt on unlock anyway. Remove its fields
+        // from the window entirely, including the current IME connection.
+        if (session == null) root.removeAllViews() else blockContent(true)
         session?.web?.inputForeground = false
         dialogs.toList().forEach { it.dismiss() }
         lockCover.removeAllViews()
@@ -315,8 +416,12 @@ class MainActivity : Activity() {
         verify(t("解锁互")) {
             locked = false
             root.removeView(lockCover)
-            if (session == null) home() else session?.resume()
-            launchShortcut()
+            if (session == null) home() else {
+                blockContent(false)
+                applyWindow(true)
+                if (foreground) session?.resume()
+            }
+            resumeForegroundActions()
         }
     }
 
@@ -343,8 +448,10 @@ class MainActivity : Activity() {
     }
 
     internal fun pick(multiple: Boolean, call: (List<Uri>) -> Unit) {
-        if (picker != null) return
-        picker = call
+        if (picker != null || !canInteract) return
+        val owner = session
+        val draft = editor
+        picker = { uris -> if (session === owner && editor === draft) call(uris) }
         session?.updatePip()
         runCatching {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
@@ -355,15 +462,25 @@ class MainActivity : Activity() {
     @Deprecated("System document picker")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode,resultCode,data)
-        if (requestCode != 101) return
-        val call = picker
-        picker = null
-        session?.updatePip()
+        if (requestCode != 101 || picker == null || picked != null) return
         val clip = data?.clipData
         val uris = if (resultCode != RESULT_OK) emptyList()
             else if (clip == null) listOfNotNull(data?.data)
-            else (0 until minOf(clip.itemCount,32)).mapNotNull { clip.getItemAt(it).uri }
-        call?.invoke(uris.filter { it.scheme == "content" && it.authority != "$packageName.share" })
+            else (0 until minOf(clip.itemCount,MAX_PICKED_FILES)).mapNotNull { clip.getItemAt(it).uri }
+        picked = uris.filter { it.scheme == "content" && it.authority != "$packageName.share" }
+        deliverPicked()
+    }
+
+    // A document result can arrive while paused or behind the app lock.
+    // Keep just the selection until the user returns to the same context.
+    private fun deliverPicked() {
+        val uris = picked ?: return
+        if (!canInteract) return
+        val call = picker
+        picked = null
+        picker = null
+        session?.updatePip()
+        call?.invoke(uris)
     }
 
     internal fun notifyPermission() {
@@ -375,8 +492,11 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        cancelRead()
         unlockSignal?.cancel()
         unlockSignal = null
+        picker = null
+        picked = null
         discovery?.close()
         dialogs.toList().forEach { it.dismiss() }
         session?.end(false)

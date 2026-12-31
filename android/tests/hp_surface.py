@@ -1,6 +1,6 @@
 """Optional read-only SurfaceFlinger sampler for tablet.py's verified offline emulator.
 
-Collect only debug MainActivity/BLAST presentation times. Layer names, IDs and
+Collect only expected debug activity/BLAST presentation times. Layer names, IDs and
 absolute monotonic times stay in memory. The window is supplied by the app,
 never inferred from the host clock or the time needed to run ADB.
 """
@@ -14,16 +14,23 @@ else:
     from surface_rate import SECOND, parse_sample, summarize
 
 
-_ACTIVITY = re.escape("top.qyvega.hu.debug/top.qyvega.hu.MainActivity")
-_LAYER = re.compile(r"(?:^|\{)((?:(?:[0-9a-fA-F]{1,16} )?SurfaceView\[" + _ACTIVITY +
-                    r"\]\(BLAST\)|(?:VRI-)?" + _ACTIVITY +
-                    r")#\d+)(?=$|[} \t\r])", re.MULTILINE)
+def layer_pattern(component):
+    activity = re.escape(component)
+    return re.compile(
+        r"(?:^|\{)((?:(?:[0-9a-fA-F]{1,16} )?SurfaceView\[" + activity +
+        r"\]\(BLAST\)|(?:VRI-)?" + activity + r")#\d+)(?=$|[} \t\r])",
+        re.MULTILINE,
+    )
+
+
+_LAYER = layer_pattern("top.qyvega.hu.debug/top.qyvega.hu.MainActivity")
+_NATIVE_LAYER = layer_pattern("top.qyvega.hu.nativeqa.debug/top.qyvega.hu.MainActivity")
 _WINDOW = "main-window"
 _BLAST = "surfaceview-blast"
 
 
-def layers(output):
-    return _LAYER.findall(output)
+def layers(output, native=False):
+    return (_NATIVE_LAYER if native else _LAYER).findall(output)
 
 
 def invalid(reason):
@@ -67,8 +74,9 @@ def history_span(snapshots, start, end):
 
 class SurfaceSampler:
     """No standalone ADB entry point. The caller owns the checked tablet."""
-    def __init__(self, shell):
+    def __init__(self, shell, native=False):
         self.shell = shell
+        self.native = native
         self.stop = threading.Event()
         self.worker = threading.Thread(target=self._run, daemon=True)
         self.history = {}
@@ -81,10 +89,15 @@ class SurfaceSampler:
         self.stop.set()
         self.worker.join()
 
+    max_seconds = 6
+
+    def _layers(self, output):
+        return layers(output, self.native)
+
     def _run(self):
         while not self.stop.is_set():
             try:
-                names = layers(self.shell("dumpsys SurfaceFlinger --list"))
+                names = self._layers(self.shell("dumpsys SurfaceFlinger --list"))
             except Exception:
                 names = []
             for name in dict.fromkeys(names):
@@ -117,7 +130,7 @@ class SurfaceSampler:
         start, end = sample.get("sampleStartNs"), sample.get("sampleEndNs")
         ms = sample.get("sampleMs")
         if (not all(type(n) is int for n in (start, end, ms)) or start <= 0 or ms < 5000 or
-                not 4_750_000_000 <= end - start <= 6 * SECOND or
+                not 4_750_000_000 <= end - start <= self.max_seconds * SECOND or
                 abs(end - start - ms * 1_000_000) > SECOND // 4):
             return "invalid-window"
         candidates = []

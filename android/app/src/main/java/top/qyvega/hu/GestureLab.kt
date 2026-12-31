@@ -3,7 +3,7 @@ package top.qyvega.hu
 import android.graphics.Color
 import android.view.*
 import android.widget.*
-import top.qyvega.hu.input.RemoteWebView
+import top.qyvega.hu.input.RemoteInputView
 
 /** Device-local gesture check. This view loads no HTML and never connects to a host. */
 internal class GestureLab(a: MainActivity) : Design(a) {
@@ -22,9 +22,8 @@ internal class GestureLab(a: MainActivity) : Design(a) {
         "pad.fourLeft" to 2, "pad.fourRight" to 3)
 
     fun open(auto: Boolean = false) {
-        val web = RemoteWebView(a).apply {
-            settings.blockNetworkLoads=true
-            settings.javaScriptEnabled=false
+        val web = RemoteInputView(a).apply {
+            prepareDiagnostic()
             isFocusableInTouchMode=true
             setBackgroundColor(Color.TRANSPARENT)
             inputOptions=a.prefs.inputs()
@@ -73,7 +72,7 @@ internal class GestureLab(a: MainActivity) : Design(a) {
             a.dialogs.remove(lab.dialog)
             web.gestureTest=false
             (web.parent as? ViewGroup)?.removeView(web)
-            web.destroy()
+            web.disposeDiagnostic()
         }
         web.post {
             web.requestFocus()

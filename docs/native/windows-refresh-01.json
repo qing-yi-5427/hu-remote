@@ -1,0 +1,150 @@
+{
+  "coreCommit": "ae6d86e6782fc2720620f551119c9070f2b954e2",
+  "privateDesktop": true,
+  "raster": [
+    3840,
+    2160
+  ],
+  "stripes": 4,
+  "mac": {
+    "seconds": 32,
+    "localDropAfterUnits": 640,
+    "testOnly": true,
+    "sessions": [
+      {"exeSha256":"d54903cfd7323383968d65c9188776bcc645abb61b0128b4e5521e375cd08908","errors":[],"longestChangedMs":212.464,"before":[26253,26254,26255,26256],"after":[26289,26290,26291,26292],"audio":{"starts":1,"underflows":0,"lost":0,"interrupted_samples_after_start":0},"generation":1,"codec":"H264","backend":"nvdec-d3d11","commits":1603,"decoded":6412,"lostStripe":0,"lostDon":26256,"requestUs":92284,"completeUs":159863,"resumeUs":205489,"discardedBuffered":31},
+      {"exeSha256":"d54903cfd7323383968d65c9188776bcc645abb61b0128b4e5521e375cd08908","errors":[],"longestChangedMs":217.546,"before":[12002,12003,12004,12005],"after":[12028,12029,12030,12031],"audio":{"starts":1,"underflows":0,"lost":0,"interrupted_samples_after_start":0},"generation":1,"codec":"Hevc","backend":"nvdec-d3d11","commits":1721,"decoded":5487,"lostStripe":1,"lostDon":12006,"requestUs":86370,"completeUs":124188,"resumeUs":205730,"discardedBuffered":20}
+    ]
+  },
+  "synthetic": {
+    "secondsPerOffer": 8,
+    "sendHz": 60,
+    "firInMs": true,
+    "normalCriteriaApplied": true,
+    "h264": {
+      "mediaSha256": "296f9b1389a8adfc014e16b90b0712c728be269b190885ae800c995a48f7cffc",
+      "reference036": {"exeSha256":"fec4298246a6f5213b77147f50fe9cc1ba1a337f321850aa2e63ba958038b66d","errors":["missing or inconsistent source clocks","HP negotiation or geometry mismatch","invalid or incomplete HP feedback","incomplete or invalid media"],"longestChangedMs":492.957,"before":[617,618,619,620],"after":[1,2,3,4],"offers":2,"frames":656,"audioPackets":1092,"acks":2541,"rejectedFeedback":0,"fir":[],"dropped":22,"don":621,"refresh":null},
+      "candidate": {"exeSha256":"8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232","errors":["invalid or incomplete HP feedback"],"longestChangedMs":217.863,"before":[617,618,619,620],"after":[649,650,651,652],"audio":{"starts":1,"underflows":1,"lost":0,"interrupted_samples_after_start":18720,"underflowRelativeToLastInputUs":[85886]},"offers":1,"frames":480,"audioPackets":800,"acks":1893,"rejectedFeedback":0,"fir":[106.18],"dropped":22,"don":621,"refresh":115.91},
+      "control": {"exeSha256":"8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232","errors":[],"longestChangedMs":22.025,"before":[1905,1906,1907,1908],"after":[1909,1910,1911,1912],"audio":{"starts":1,"underflows":1,"lost":0,"interrupted_samples_after_start":20640,"underflowRelativeToLastInputUs":[80257]},"offers":1,"frames":480,"audioPackets":800,"acks":1920,"rejectedFeedback":0}
+    },
+    "hevc": {
+      "mediaSha256": "c277030c919397615ed6f877beeb404b83ead67fd44db3bfcb0b22d23b16ca7b",
+      "reference036": {"exeSha256":"fec4298246a6f5213b77147f50fe9cc1ba1a337f321850aa2e63ba958038b66d","errors":["missing or inconsistent source clocks","HP negotiation or geometry mismatch","invalid or incomplete HP feedback","incomplete or invalid media","no DXGI submission log"],"offers":3,"frames":656,"audioPackets":1093,"acks":2549,"rejectedFeedback":0,"fir":[],"dropped":39,"don":621,"refresh":null},
+      "candidate": {"exeSha256":"8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232","errors":["invalid or incomplete HP feedback"],"longestChangedMs":233.665,"before":[617,618,619,620],"after":[649,650,651,652],"audio":{"starts":1,"underflows":1,"lost":0,"interrupted_samples_after_start":9120,"underflowRelativeToLastInputUs":[85508]},"offers":1,"frames":480,"audioPackets":800,"acks":1893,"rejectedFeedback":0,"fir":[110.47],"dropped":39,"don":621,"refresh":110.56},
+      "control": {"exeSha256":"8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232","errors":[],"longestChangedMs":23.955,"before":[1361,1362,1363,1364],"after":[1365,1366,1367,1368],"audio":{"starts":1,"underflows":1,"lost":0,"interrupted_samples_after_start":10080,"underflowRelativeToLastInputUs":[87748]},"offers":1,"frames":480,"audioPackets":800,"acks":1920,"rejectedFeedback":0}
+    }
+  },
+  "coarseClock": {
+    "priorNative": {
+      "exeSha256": "bdbf3e94505f6e7c1ab058755d240e5b9b9cf8dc83e305796102f8c54df9a153",
+      "errors": ["missing or inconsistent source clocks","HP negotiation or geometry mismatch","invalid or incomplete HP feedback","incomplete or invalid media"],
+      "longestChangedMs": 433.636,
+      "before": [617,618,619,620],
+      "after": [1,2,3,4],
+      "audio": {"starts":2,"underflows":2,"lost":0,"interrupted_samples_after_start":4800,"underflowRelativeToLastInputUs":[-8021621,90497]},
+      "offers": 2,
+      "frames": 650,
+      "audioPackets": 1081,
+      "acks": 2541,
+      "rejectedFeedback": 0,
+      "fir": [],
+      "dropped": 22,
+      "don": 621,
+      "refresh": null
+    },
+    "firstRepairMixed": {
+      "exeSha256": "c485fdce44238a3b10400ecd6c47dcb1d54f33a466cef4fc584c252926d080cc",
+      "errors": ["missing or inconsistent source clocks","invalid or incomplete HP feedback"],
+      "longestChangedMs": 230.145,
+      "before": [617,618,619,620],
+      "after": [621,618,619,620],
+      "audio": {"starts":1,"underflows":1,"lost":0,"interrupted_samples_after_start":18720,"underflowRelativeToLastInputUs":[74442]},
+      "offers": 1,
+      "frames": 480,
+      "audioPackets": 799,
+      "acks": 1889,
+      "rejectedFeedback": 0,
+      "fir": [109.0],
+      "dropped": 22,
+      "don": 621,
+      "refresh": 125.0
+    },
+    "unanswered": {
+      "exeSha256": "8690aadac15e3c0519786993e7c5245462b9c941429ea0750f328a983da74232",
+      "errors": ["missing or inconsistent source clocks","HP negotiation or geometry mismatch","invalid or incomplete HP feedback","incomplete or invalid media"],
+      "longestChangedMs": 388.881,
+      "before": [617,618,619,620],
+      "after": [1,2,3,4],
+      "audio": {"starts":2,"underflows":2,"lost":0,"interrupted_samples_after_start":7200,"underflowRelativeToLastInputUs":[-8036254,79325]},
+      "offers": 2,
+      "frames": 649,
+      "audioPackets": 1080,
+      "acks": 2541,
+      "rejectedFeedback": 0,
+      "fir": [109.0],
+      "dropped": 22,
+      "don": 621,
+      "refresh": null
+    }
+  },
+  "unmodifiedMacTraffic": {
+    "codec": "h264",
+    "muted": true,
+    "resourceQuantiles": [
+      50,
+      95,
+      99
+    ],
+    "sessions": [
+      {"run":81,"exe":"944e3475a85417e87bf3aa8353803bb6a78f328d2144019c6af3d4f6bc52753e","seconds":1200,"errors":["audio continuity","media parser or assembler"],"firstSubmitMs":3124.06,"changedHz":56.162,"intervalMs":{"n":67239,"p50":17.7036,"p95":19.0884,"p99":83.9968,"max":573.8497},"lastVideo":{"backend":"nvdec-d3d11","gen":2,"catch_ups":0,"superseded":0,"mediaRecovery":{"attempts":1,"autoH264Trigger":null,"lastTrigger":"assembly-gap"}},"lastSkipped":0,"changes":[{"t_ms":1177019,"audio_lost":1},{"t_ms":1178372,"audio_lost":0}],"networkChanges":2,"audio":{"authorized_audio":119701,"starts":2,"lost":1,"underflows":1,"waits":454,"rescued":453,"expired":1,"empty":0,"over_budget":0,"max_wait_us":16777,"interrupted_samples_after_start":6720,"decoded":119701,"concealed":1,"pcm":{"cleared":0,"dropped":0,"played":57454560,"queued":2400,"underflows":1,"written":57456960},"senderClock":{"video_observations":63269,"valid_video_skews":63157,"skew_abs_us":[62100,79000,83000],"max_abs_skew_us":95928},"windows":[{"atUs":1177144549,"padding":96,"gapUs":229272,"before":1,"after":2,"phaseSpreadUs":18,"expiryUs":16778,"inputUs":144945}]},"resources":{"working_set_mib":[354.23,354.422,359.535],"cpu_cores":[0.121,0.243,0.303],"vram_mib":[782.918,782.918,822.309],"gpu_3D_pct":[9.234,12.798,13.979],"gpu_VideoDecode_pct":[14.043,14.996,15.405]},"jumps":[{"before":[298270,298271,298272,298273],"after":[61187,61188,61189,61190],"intervalMs":573.85}]},
+      {"run":84,"exe":"51a3492285c7e1e0c0e5636ff5274b8501d2f4a90d3e0f602a5b6ba36db6a74f","seconds":2700,"errors":["audio continuity","media parser or assembler","video queue"],"firstSubmitMs":3684.47,"changedHz":56.288,"intervalMs":{"n":151810,"p50":17.6763,"p95":19.1489,"p99":84.1394,"max":223.9863},"lastVideo":{"backend":"nvdec-d3d11","gen":1,"catch_ups":2,"superseded":4,"mediaRecovery":null},"lastSkipped":76,"changes":[{"t_ms":840025,"skipped":34},{"t_ms":2040754,"skipped":76,"audio_lost":1}],"networkChanges":2,"audio":{"authorized_audio":269701,"starts":1,"lost":1,"underflows":1,"waits":14,"rescued":13,"expired":1,"empty":0,"over_budget":0,"max_wait_us":16601,"interrupted_samples_after_start":1920,"decoded":269701,"concealed":1,"pcm":{"cleared":0,"dropped":0,"played":129449280,"queued":7680,"underflows":1,"written":129456960},"senderClock":{"video_observations":141997,"valid_video_skews":141936,"skew_abs_us":[118000,151000,157100],"max_abs_skew_us":170765},"windows":[{"atUs":10411667,"padding":96,"gapUs":82830,"before":1,"after":1,"phaseSpreadUs":18,"expiryUs":16601,"inputUs":16964}]},"resources":{"working_set_mib":[355.203,355.555,355.555],"cpu_cores":[0.121,0.243,0.333],"vram_mib":[822.297,822.297,822.297],"gpu_3D_pct":[8.617,12.513,13.341],"gpu_VideoDecode_pct":[13.984,15.247,15.841]},"jumps":[{"before":[242486,242487,242488,242489],"after":[242526,242527,242528,242529],"intervalMs":222.444},{"before":[512718,512719,512720,512721],"after":[512766,512767,512768,512769],"intervalMs":223.986}]},
+      {"run":85,"exe":"ee9c391e3bbe2d02938263140b64e69ff07553d584932dcbdffd42e1b36c8fbf","seconds":2700,"errors":["audio continuity","media parser or assembler","video queue"],"firstSubmitMs":4562.87,"changedHz":56.264,"intervalMs":{"n":151682,"p50":17.6676,"p95":19.307,"p99":84.1825,"max":676.764},"lastVideo":{"backend":"nvdec-d3d11","gen":2,"catch_ups":1,"superseded":2,"mediaRecovery":{"attempts":1,"autoH264Trigger":null,"lastTrigger":"assembly-gap"}},"lastSkipped":34,"changes":[{"t_ms":2375976,"skipped":34}],"networkChanges":1,"audio":{"authorized_audio":269561,"starts":2,"lost":0,"underflows":2,"waits":1144,"rescued":1142,"expired":2,"empty":0,"over_budget":0,"max_wait_us":17822,"interrupted_samples_after_start":11040,"decoded":269561,"concealed":0,"pcm":{"cleared":0,"dropped":0,"played":129383040,"queued":6240,"underflows":2,"written":129389280},"senderClock":{"video_observations":142305,"valid_video_skews":142190,"skew_abs_us":[75600,121700,127700],"max_abs_skew_us":145261},"windows":[{"atUs":1174444612,"padding":96,"gapUs":277598,"before":1,"after":2,"phaseSpreadUs":33,"expiryUs":17823,"inputUs":196906},{"atUs":1338947786,"padding":96,"gapUs":90074,"before":2,"after":2,"phaseSpreadUs":22,"expiryUs":17545,"inputUs":21223}]},"resources":{"working_set_mib":[360.547,366.277,366.297],"cpu_cores":[0.121,0.243,0.323],"vram_mib":[861.68,861.68,861.68],"gpu_3D_pct":[9.315,12.769,14.125],"gpu_VideoDecode_pct":[14.184,15.198,15.704]},"jumps":[{"before":[310004,310005,310006,310007],"after":[24989,24990,24991,24992],"intervalMs":676.764},{"before":[295153,295154,295155,295156],"after":[295193,295194,295195,295196],"intervalMs":222.287}]},
+      {"run":86,"exe":"9a433315f710dabba81c6ca3b3633050ebfad7fc92a8a9bd2e4434ac6466faad","seconds":5400,"errors":["audio continuity","media parser or assembler","video queue"],"firstSubmitMs":4332.79,"changedHz":55.752,"intervalMs":{"n":300860,"p50":17.7976,"p95":20.3257,"p99":84.5946,"max":600.1819},"lastVideo":{"backend":"nvdec-d3d11","gen":2,"catch_ups":2,"superseded":4,"mediaRecovery":{"attempts":1,"autoH264Trigger":null,"lastTrigger":"assembly-gap"}},"lastSkipped":60,"changes":[{"t_ms":1188455,"skipped":32,"audio_lost":6},{"t_ms":2389011,"skipped":0,"audio_lost":0},{"t_ms":3588383,"skipped":30},{"t_ms":4788646,"skipped":60,"audio_lost":3}],"networkChanges":4,"audio":{"authorized_audio":539610,"starts":2,"lost":10,"underflows":1,"waits":554,"rescued":553,"expired":1,"empty":0,"over_budget":0,"max_wait_us":17656,"interrupted_samples_after_start":5280,"decoded":539610,"concealed":10,"pcm":{"cleared":490,"dropped":0,"played":259010640,"queued":6470,"underflows":1,"written":259017600},"senderClock":{"video_observations":276590,"valid_video_skews":276478,"skew_abs_us":[89000,116900,125600],"max_abs_skew_us":141646},"windows":[{"atUs":2387292071,"padding":96,"gapUs":214588,"before":1,"after":2,"phaseSpreadUs":12,"expiryUs":17656,"inputUs":124765}],"trim":{"active_frames":77958720,"extra":1200,"integral":57654000000,"low_stops":0,"minimum":1977,"peak_millihz":1750,"phase":9600000,"rate_millihz":0,"relearns":2,"resets":23,"retired_phase":44400000,"stopped":false}},"resources":{"working_set_mib":[344.465,345.781,345.785],"cpu_cores":[0.121,0.243,0.303],"vram_mib":[782.934,782.934,782.934],"gpu_3D_pct":[8.134,12.455,14.288],"gpu_VideoDecode_pct":[12.655,14.84,15.363]}},
+      {"run":87,"exe":"6fed9a78a32d8f76c53bc7749dbfdf8759f056cbe7931adc03b56edfbf611cd6","seconds":2700,"errors":["audio continuity","player failure","media parser or assembler","video queue"],"firstSubmitMs":3221.83,"changedHz":53.27,"intervalMs":{"n":143674,"p50":17.9669,"p95":25.8077,"p99":31.8911,"max":1738.5814},"lastVideo":{"backend":"nvdec-d3d11","gen":3,"catch_ups":0,"superseded":0,"mediaRecovery":{"attempts":2,"autoH264Trigger":null,"lastTrigger":"decoder"}},"lastSkipped":0,"changes":[{"t_ms":1080401,"skipped":12,"audio_lost":1},{"t_ms":2279632,"skipped":30},{"t_ms":2699288,"skipped":0,"audio_lost":0}],"networkChanges":3,"audio":{"authorized_audio":269647,"starts":3,"lost":1,"underflows":0,"waits":1,"rescued":0,"expired":0,"empty":0,"over_budget":0,"max_wait_us":0,"interrupted_samples_after_start":0,"admission":{"accepted":269689,"cancelled":6,"generation":3,"pending":0,"queue_drops":36,"rejected":0,"revision":5},"decoded":269647,"concealed":1,"pcm":{"cleared":1824,"dropped":19200,"played":129404352,"queued":5664,"underflows":0,"written":129431040},"senderClock":{"video_observations":143603,"valid_video_skews":143510,"skew_abs_us":[105900,131300,136500],"max_abs_skew_us":550885},"windows":[]},"resources":{"working_set_mib":[355.27,355.648,355.648],"cpu_cores":[0.121,0.242,0.303],"vram_mib":[822.293,822.293,822.293],"gpu_3D_pct":[3.429,10.592,12.194],"gpu_VideoDecode_pct":[8.918,16.08,16.397]}},
+      {"run":88,"exe":"133eea64ad17edc2061d7b0a230abc3d065176cc5fd95d1f37c0b6f79a263fdc","seconds":2700,"errors":["media parser or assembler","video queue"],"firstSubmitMs":2874.31,"changedHz":53.141,"intervalMs":{"n":143352,"p50":17.9779,"p95":26.6215,"p99":32.3509,"max":225.1505},"lastVideo":{"backend":"nvdec-d3d11","gen":1,"catch_ups":1,"superseded":3,"mediaRecovery":null},"lastSkipped":21,"changes":[{"t_ms":1879905,"skipped":21}],"networkChanges":1,"audio":{"authorized_audio":269758,"starts":1,"lost":0,"underflows":0,"waits":10,"rescued":10,"expired":0,"empty":0,"over_budget":0,"max_wait_us":10734,"interrupted_samples_after_start":0,"admission":{"accepted":269758,"cancelled":0,"generation":1,"pending":0,"queue_drops":0,"rejected":0,"revision":1},"decoded":269758,"concealed":0,"pcm":{"cleared":0,"dropped":0,"played":129481920,"queued":1920,"underflows":0,"written":129483840},"senderClock":{"video_observations":143252,"valid_video_skews":143191,"skew_abs_us":[96100,121400,126200],"max_abs_skew_us":134243},"windows":[]},"resources":{"working_set_mib":[352.473,353.988,353.996],"cpu_cores":[0.121,0.242,0.303],"vram_mib":[822.293,822.293,822.293],"gpu_3D_pct":[3.214,9.157,11.642],"gpu_VideoDecode_pct":[8.479,15.215,16.041]}}
+    ]
+  },
+  "fragments": {
+    "rev": {
+      "57": "405eb01015205e12957b9825dd509f0f5123ae40",
+      "58": "1155f18c935df2e71200492733813579e84040c6",
+      "59": "5f3aaf4315041113c2eb3888a6eb34583545c6b7"
+    },
+    "exeSha256": {
+      "57": "6fed9a78a32d8f76c53bc7749dbfdf8759f056cbe7931adc03b56edfbf611cd6",
+      "58": "196c9f16f2804b4a9b2f36b97db6256e1a70d01842e6cc692ca210fb731debbc",
+      "59": "133eea64ad17edc2061d7b0a230abc3d065176cc5fd95d1f37c0b6f79a263fdc"
+    },
+    "mediaSha256": {
+      "h264": "296f9b1389a8adfc014e16b90b0712c728be269b190885ae800c995a48f7cffc",
+      "hevc": "c277030c919397615ed6f877beeb404b83ead67fd44db3bfcb0b22d23b16ca7b"
+    },
+    "don": 625,
+    "stripe": 1,
+    "restartDon": 640,
+    "latePacketDelayInPackets": 95,
+    "probeSha256": "f707de2effdd4849e6e0fcd102971823395b0d29b140ab5790d1cdc9e9fb043b",
+    "runs": [
+      {"name":"part-gap-57-h264-fir-2","errors":["invalid or incomplete HP feedback","incomplete or out-of-order stripe sets"],"side":"repair","afterFirMs":150.52,"queuedMs":132.989,"presentIntervalMs":218.104,"overallMaxMs":218.104,"before":620,"after":640,"ack":1905,"mixed":[],"fullSets":476,"nextCompleteMs":218.104,"audioStarts":1,"underflows":1,"afterAudioMs":[87.95],"firMs":59.14,"restartMs":65.64,"lateMs":null},
+      {"name":"part-gap-57-hevc-fir-1","errors":["invalid or incomplete HP feedback","incomplete or out-of-order stripe sets"],"side":"repair","afterFirMs":150.47,"queuedMs":131.619,"presentIntervalMs":220.063,"overallMaxMs":220.063,"before":620,"after":640,"ack":1905,"mixed":[],"fullSets":476,"nextCompleteMs":220.063,"audioStarts":1,"underflows":1,"afterAudioMs":[79.5],"firMs":59.31,"restartMs":65.85,"lateMs":null},
+      {"name":"part-gap-58-h264-fir-1","errors":["invalid or incomplete HP feedback","incomplete or out-of-order stripe sets"],"side":"repair","afterFirMs":49.82,"queuedMs":32.093,"presentIntervalMs":117.96,"overallMaxMs":117.96,"before":620,"after":640,"ack":1905,"mixed":[],"fullSets":476,"nextCompleteMs":117.96,"audioStarts":1,"underflows":1,"afterAudioMs":[81.44],"firMs":59.86,"restartMs":66.35,"lateMs":null},
+      {"name":"part-gap-58-h264-restore-1","errors":["incomplete or out-of-order stripe sets"],"side":"late","afterFirMs":33.45,"queuedMs":15.798,"presentIntervalMs":99.244,"overallMaxMs":219.01,"before":620,"after":624,"ack":1920,"mixed":[[624,625,622,623]],"fullSets":480,"nextCompleteMs":101.524,"audioStarts":1,"underflows":1,"afterAudioMs":[82.92],"firMs":59.62,"restartMs":66.08,"lateMs":83.37},
+      {"name":"part-gap-58-h264-restore-2","errors":["incomplete or out-of-order stripe sets"],"side":"late","afterFirMs":33.91,"queuedMs":15.862,"presentIntervalMs":99.489,"overallMaxMs":99.489,"before":620,"after":624,"ack":1920,"mixed":[[624,625,626,623]],"fullSets":480,"nextCompleteMs":101.405,"audioStarts":1,"underflows":1,"afterAudioMs":[84.62],"firMs":59.4,"restartMs":65.93,"lateMs":83.34},
+      {"name":"part-gap-58-hevc-fir-1","errors":["invalid or incomplete HP feedback","incomplete or out-of-order stripe sets"],"side":"repair","afterFirMs":18.8,"queuedMs":0.0,"presentIntervalMs":86.287,"overallMaxMs":86.287,"before":620,"after":640,"ack":1905,"mixed":[],"fullSets":476,"nextCompleteMs":86.287,"audioStarts":1,"underflows":1,"afterAudioMs":[81.66],"firMs":59.24,"restartMs":65.72,"lateMs":null},
+      {"name":"part-gap-59-h264-fir-1","errors":["invalid or incomplete HP feedback","incomplete or out-of-order stripe sets"],"side":"repair","afterFirMs":50.35,"queuedMs":32.983,"presentIntervalMs":117.585,"overallMaxMs":144.192,"before":620,"after":640,"ack":1905,"mixed":[],"fullSets":476,"nextCompleteMs":117.585,"audioStarts":1,"underflows":1,"afterAudioMs":[87.04],"firMs":59.6,"restartMs":66.09,"lateMs":null},
+      {"name":"part-gap-59-h264-restore-1","errors":[],"side":"late","afterFirMs":33.37,"queuedMs":15.771,"presentIntervalMs":100.977,"overallMaxMs":221.324,"before":620,"after":624,"ack":1920,"mixed":[],"fullSets":480,"nextCompleteMs":100.977,"audioStarts":1,"underflows":1,"afterAudioMs":[87.79],"firMs":59.69,"restartMs":66.1,"lateMs":83.22},
+      {"name":"part-gap-59-hevc-fir-1","errors":["invalid or incomplete HP feedback","incomplete or out-of-order stripe sets"],"side":"repair","afterFirMs":18.89,"queuedMs":0.0,"presentIntervalMs":85.885,"overallMaxMs":237.216,"before":620,"after":640,"ack":1905,"mixed":[],"fullSets":476,"nextCompleteMs":85.885,"audioStarts":1,"underflows":1,"afterAudioMs":[84.28],"firMs":59.28,"restartMs":66.28,"lateMs":null}
+    ]
+  },
+  "macGpuStall": {
+    "testOnly": true,
+    "codec": "h264",
+    "muted": true,
+    "pauseMs": 780,
+    "workerAfterSeconds": 9,
+    "harnessSha256": "8c50462a2f75c7a16dae066d7613a2005f25218a75cfbde44cfb9055b55293c5",
+    "sessions": [
+      {"run":89,"build":"a664b4161deebaa1b3ba1e472f7616b5c452a603","exeSha256":"29301aac6a77f6614fd328a817fa3d5c07a7182b00a60ae0a8675e6e8a1fe8fa","seconds":28,"gpuPauseUs":780067,"errors":["audio continuity"],"videoGeneration":2,"intervalMs":{"n":1375,"p50":17.7862,"p95":19.9683,"p99":26.752,"max":1039.8145},"before":[37260,37261,37262,37263],"after":[64242,64243,64244,64245],"mixed":0,"audio":{"starts":2,"decoded":2543,"underflows":1,"interrupted_samples_after_start":3840,"pcm":{"cleared":0,"dropped":0,"played":1218240,"queued":2400,"underflows":1,"written":1220640}}},
+      {"run":90,"build":"896cf273dc34ea52055cc9262ac6c19a29a01cc7","exeSha256":"368f7340cc0d10b48bc9d1b148d2331e1d0903da156aae8c75155ad99f2b1295","seconds":28,"gpuPauseUs":780478,"errors":["video queue"],"videoGeneration":1,"intervalMs":{"n":1410,"p50":17.7599,"p95":19.4709,"p99":24.3433,"max":783.2708},"before":[64999,65000,65001,65002],"after":[65143,65144,65145,65146],"mixed":0,"audio":{"starts":1,"decoded":2584,"underflows":0,"interrupted_samples_after_start":0,"pcm":{"cleared":0,"dropped":0,"played":1237440,"queued":2880,"underflows":0,"written":1240320}},"firDon":65131,"restartDon":65142,"requestToRestartUs":198366,"firstFragmentAgeUs":145397,"skippedFrames":35}
+    ]
+  }
+}

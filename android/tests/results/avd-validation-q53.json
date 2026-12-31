@@ -1,0 +1,211 @@
+{
+  "emulator": true,
+  "synthetic": true,
+  "passed": true,
+  "stage": "complete",
+  "apkAndSourceSha256": {
+    "app-preview.apk": "5f8e2190b8848b94c95c0326fe4f13f53d7261b739b455b43782edbb2cc6ecc2",
+    "hu-android-aac-source.zip": "ec38adeb86c92da1218b4be7912a480cb3bc85416c539d4a27066034ca283fac",
+    "app-debug.apk": "35c642f234398a1b55faaeecf2f365bf07554fbf9d8571d2787aa9011db4b600",
+    "app-debug-androidTest.apk": "81784b4a2dffda574cd61c3558c98169b0aa43b03627b1b79033d3e0f56b4642",
+    "hu-offline-probe-debug.apk": "a5770a0b678d73d347737225225041f69d2359fdc5d2af673c412a24cbfe8f4a",
+    "hu-lan-observer-debug.apk": "5d379a5cb97386fde304eeecfcb06c4eba1a718efc6749bbd1aaeb1cf3488665"
+  },
+  "kotlin": {
+    "tests": 289,
+    "errors": 0,
+    "failures": 0,
+    "skipped": 0
+  },
+  "device": {
+    "api": 35,
+    "abi": "x86_64",
+    "viewport": "2160x1440",
+    "density": 260
+  },
+  "unchanged": true,
+  "suite": {
+    "tests": 51,
+    "failures": 0,
+    "skipped": 0,
+    "seconds": 194.5,
+    "source": {
+      "peakFrameSendGapUs": 17586,
+      "peakAudioSendGapUs": 10504,
+      "requestedStripes": [
+        1
+      ]
+    },
+    "windows": [
+      {
+        "width": 1920,
+        "height": 1080,
+        "stripes": 1,
+        "sampleMs": 5318,
+        "commitsHz": 59.9,
+        "decodedHz": 60.1,
+        "updatesHz": 60.1,
+        "submittedDelta": 319,
+        "referenceOnlyDelta": 0,
+        "audioFramesHz": 100.2,
+        "audioQueueDrops": 0,
+        "audioUnderruns": 0,
+        "underrunsDelta": 0,
+        "packetToCommitP50Ms": 35.564,
+        "packetToCommitP95Ms": 58.647,
+        "packetToCommitP99Ms": 62.042,
+        "decoderErrors": 0,
+        "audioErrors": 0
+      }
+    ]
+  },
+  "fixtures": {
+    "guestCases": [
+      "observe",
+      "control",
+      "control-readonly",
+      "control-disconnect",
+      "observe-denied",
+      "control-unsupported",
+      "observe-cancel"
+    ],
+    "startupCases": [
+      "hevc-timeout",
+      "auto-pending",
+      "h264-denied",
+      "hevc-denied",
+      "auto-in-place",
+      "h264-reconnect"
+    ],
+    "displaySelections": [
+      31,
+      50,
+      150,
+      142,
+      231,
+      null
+    ],
+    "confirmedEdges": 112,
+    "resize": {
+      "authenticated": true,
+      "encrypted": true,
+      "virtualRequest": true,
+      "offers": 3,
+      "closed": true,
+      "workerStopped": true,
+      "workerStopTimeouts": 0,
+      "videoFeedback": 249,
+      "audioFeedback": 2,
+      "rejectedFeedback": 0,
+      "frames": 193,
+      "rejectedBeforeRestartMedia": 0,
+      "rejectedAudioFeedback": 0,
+      "rejectedVideoFeedback": 0,
+      "rejectedPriorFeedback": 0,
+      "rejectedPriorBeforeMedia": 0,
+      "drainBeforeAnswer": true,
+      "queuedAudioFeedback": 0,
+      "queuedVideoFeedback": 1,
+      "rejectedBeforeAnswer": 0,
+      "keyDown": 1,
+      "keyUp": 1,
+      "held": 0,
+      "otherKeys": 0,
+      "pendingPointers": 0,
+      "gestures": 0,
+      "outOfBounds": 0,
+      "dragDown": 1,
+      "dragUp": 1,
+      "heldMs": 733,
+      "clickDown": 1,
+      "clickUp": 1,
+      "buttons": 0,
+      "otherButtons": 0,
+      "requireDrag": true,
+      "requireClick": true,
+      "centerClick": true,
+      "requestCount": 2,
+      "f8WhilePending": true,
+      "retryAnswered": true,
+      "initialFrames": 72,
+      "unchangedFrames": 34,
+      "finalFrames": 87,
+      "clipboardToMac": 0,
+      "clipboardFromMac": 0,
+      "failed": false,
+      "viewportWidth": 2160,
+      "viewportHeight": 1440
+    },
+    "orderedUploads": {
+      "bytes": 131568,
+      "count": 32,
+      "batchUs": 490149
+    }
+  },
+  "priorWarmRun": {
+    "passed": false,
+    "stage": "instrumentation",
+    "timeoutSeconds": 240,
+    "media": {
+      "commitsHz": 33.7,
+      "decodedHz": 60.1,
+      "audioUnderruns": 4
+    },
+    "resize": {
+      "offers": 3,
+      "requestCount": 2,
+      "rejectedPriorBeforeMedia": 1,
+      "rejectedFeedback": 1
+    }
+  },
+  "delivery": {
+    "buildCommit": "d2d0eb865cc5ae2fe8d6037bff8d8e9f7d96bb75",
+    "coreCommit": "4bff6d8e2409d2c059ecad46b263731065ed9f07",
+    "sha256Sums": "9d6d1fc86ccd8f505b8d43718e9f479fe3ed9d57d22cf7653a8acba7cdd41abd",
+    "physicalDeviceAcceptance": false,
+    "performanceAcceptance": false,
+    "previous": "q51",
+    "upgradeRollbackUpgrade": [
+      {
+        "target": "q53",
+        "homeMs": 776
+      },
+      {
+        "target": "q51",
+        "homeMs": 627
+      },
+      {
+        "target": "q53",
+        "homeMs": 627
+      }
+    ]
+  },
+  "warmMedia": {
+    "passed": false,
+    "limits": {
+      "minCommitHz": 58.0,
+      "minSurfaceHz": 55.0,
+      "maxSurfaceOver50ms": 0,
+      "requireContinuity": true
+    },
+    "vmUdpRcvbufErrorsDelta": 0,
+    "windows": [
+      {
+        "commitsHz": 42.5,
+        "decodedHz": 60.1,
+        "surfaceHz": 27.37,
+        "surfaceOver50ms": 30,
+        "packetToCommitP99Ms": 236.85,
+        "audioUnderrunsCumulative": 1
+      },
+      {
+        "commitsHz": 34.8,
+        "decodedHz": 59.5,
+        "surfaceHz": 21.65,
+        "surfaceOver50ms": 37,
+        "packetToCommitP99Ms": 284.48,
+        "audioUnderrunsCumulative": 1
+      }
+    ]
+  }
+}

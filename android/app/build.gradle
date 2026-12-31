@@ -14,6 +14,22 @@ def parts = huVersion.tokenize('.').collect { it.toLong() }
 def huCode = parts[0] * 1000000L + parts[1] * 1000L + parts[2]
 if (huCode < 1 || huCode > 2100000000L) throw new GradleException('Android versionCode out of range')
 
+// A separate classpath and assets directory keep the comparison build from
+// leaking its browser, loopback viewer or generated scripts into the native APK.
+def nativeViewer = providers.gradleProperty('huNative').map { it.toBoolean() }.getOrElse(false)
+// Self-instrumenting, offline diagnostics APK. It uses the same compiled JNI
+// objects as the native preview but has no launcher or application permissions.
+def probe = providers.gradleProperty('huProbe').map { it.toBoolean() }.getOrElse(false)
+def observe = providers.gradleProperty('huObserve').map { it.toBoolean() }.getOrElse(false)
+if ((probe || observe) && !nativeViewer || probe && observe) {
+    throw new GradleException('Select at most one QA instrument with huNative')
+}
+def engine = nativeViewer ? 'native' : 'legacy'
+if (nativeViewer) {
+    def variant = probe ? 'probe' : observe ? 'observe' : 'native'
+    layout.buildDirectory.set(layout.projectDirectory.dir("build/$variant"))
+}
+
 def viewer = tasks.register('bundleViewer', Sync) {
     from('../../vendor/viewer') {
         exclude '**/sources/**', 'ard/tests/**', 'tools/**', 'noVNC/docs/**', 'start.html', 'studio.js', 'studio.css', 'licenses/**'
@@ -38,30 +54,75 @@ android {
     namespace 'top.qyvega.hu'
     compileSdk 35
     defaultConfig {
-        applicationId 'top.qyvega.hu'
+        applicationId (probe ? 'top.qyvega.hu.nativeqa.probe' : nativeViewer ? 'top.qyvega.hu.nativeqa' : 'top.qyvega.hu')
+        manifestPlaceholders.huDebugPackage = nativeViewer ? 'top.qyvega.hu.nativeqa.debug' : 'top.qyvega.hu.debug'
         minSdk 30
         targetSdk 35
         versionCode huCode.toInteger()
         versionName huVersion
-        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        buildConfigField 'boolean', 'NATIVE_PREVIEW', 'false'
+        if (observe) {
+            testApplicationId 'top.qyvega.hu.nativeqa.debug.observe'
+            testInstrumentationRunner 'top.qyvega.hu.LanObserve'
+        } else {
+            testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        }
     }
     buildFeatures { buildConfig true }
     sourceSets {
-        main.assets.srcDir layout.buildDirectory.dir('generated/viewer')
-        main.jniLibs.srcDir layout.buildDirectory.dir('generated/relayJni')
-        debug.assets.srcDir '../tests/media'
-        debug.assets.srcDir layout.buildDirectory.dir('generated/mediaFixtures')
+        main.java.srcDir "src/$engine/java"
+        debug.java.srcDir "src/${engine}Debug/java"
+        test.java.srcDir "src/${engine}Test/java"
+        androidTest.java.srcDir "src/${engine}AndroidTest/java"
+        if (nativeViewer) {
+            main.assets.setSrcDirs(['src/native/assets', layout.buildDirectory.dir('generated/common')])
+            main.jniLibs.srcDir layout.projectDirectory.dir('build/native/generated/nativeJni')
+            if (probe) {
+                main.manifest.srcFile 'src/probe/AndroidManifest.xml'
+                debug.manifest.srcFile 'src/probe/debug.xml'
+                debug.java.srcDir 'src/probe/java'
+                debug.assets.srcDir layout.buildDirectory.dir('generated/testMedia')
+            } else if (observe) {
+                androidTest.java.setSrcDirs(['src/observe/java'])
+                androidTest.manifest.srcFile 'src/observe/AndroidManifest.xml'
+            } else {
+                androidTest.assets.srcDir layout.buildDirectory.dir('generated/testMedia')
+                androidTest.java.srcDir '../tests/batch'
+            }
+        } else {
+            main.assets.srcDir layout.buildDirectory.dir('generated/viewer')
+            main.jniLibs.srcDir layout.buildDirectory.dir('generated/relayJni')
+            debug.assets.srcDir '../tests/media'
+            debug.assets.srcDir layout.buildDirectory.dir('generated/mediaFixtures')
+        }
     }
     buildTypes {
-        debug { applicationIdSuffix '.debug' }
+        debug {
+            applicationIdSuffix '.debug'
+            if (nativeViewer) {
+                testProguardFile 'native-tests.pro'
+                proguardFile 'native-debug.pro'
+                minifyEnabled true
+                proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'native.pro'
+            }
+        }
         preview {
             applicationIdSuffix '.preview'
             signingConfig signingConfigs.debug
             debuggable false
             matchingFallbacks = ['release']
+            if (nativeViewer) {
+                buildConfigField 'boolean', 'NATIVE_PREVIEW', 'true'
+                minifyEnabled true
+                proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'native.pro'
+            }
         }
         release {
-            if (System.getenv('HU_SIGN_FILE')) {
+            if (nativeViewer) {
+                minifyEnabled true
+                proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'native.pro'
+            }
+            if (!nativeViewer && System.getenv('HU_SIGN_FILE')) {
                 signingConfig signingConfigs.create('localRelease') {
                     storeFile file(System.getenv('HU_SIGN_FILE'))
                     storePassword System.getenv('HU_SIGN_PASSWORD')
@@ -71,6 +132,7 @@ android {
             }
         }
     }
+    if (nativeViewer) sourceSets.preview.res.srcDir 'src/nativePreview/res'
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
@@ -81,7 +143,27 @@ android {
     }
 }
 
-tasks.named('preBuild').configure { dependsOn viewer }
+def commonAssets = tasks.register('copyNativeStrings', Sync) {
+    from('src/main/assets') { include 'strings.tsv' }
+    into layout.buildDirectory.dir('generated/common')
+}
+if (nativeViewer && !observe) {
+    def testMedia = tasks.register('copyNativeTestMedia', Sync) {
+        from('build/generated/mediaFixtures') {
+            include 'media-full.bin', 'media-p3.bin', 'media-stripes.bin'
+            include 'media-hevc444-640x384.bin'
+            if (probe) {
+                include 'media-color-*.bin'
+                include 'media-hevc420-1920x1080.bin', 'media-hevc444-1920x1080.bin', 'media-hevc444-3840x2160.bin'
+                include 'media-full-3840x2160.bin', 'media-stripes-3840x2160.bin'
+                include 'media-full-3408x2272.bin', 'media-stripes-3408x2272.bin'
+            }
+        }
+        into layout.buildDirectory.dir('generated/testMedia')
+    }
+    tasks.matching { it.name == (probe ? 'mergeDebugAssets' : 'mergeDebugAndroidTestAssets') }.configureEach { dependsOn testMedia }
+}
+tasks.named('preBuild').configure { dependsOn(nativeViewer ? commonAssets : viewer) }
 tasks.register('noticeInputs') {
     doLast {
         def artifacts = configurations.releaseRuntimeClasspath.resolvedConfiguration.resolvedArtifacts
@@ -96,10 +178,14 @@ tasks.register('noticeInputs') {
 
 dependencies {
     implementation 'androidx.core:core:1.13.1'
-    implementation 'androidx.webkit:webkit:1.11.0'
+    if (!nativeViewer) {
+        implementation 'androidx.webkit:webkit:1.11.0'
+    }
     implementation 'com.github.mwiede:jsch:2.28.9'
     implementation 'org.bouncycastle:bcprov-jdk18on:1.84'
     testImplementation 'junit:junit:4.13.2'
-    androidTestImplementation 'androidx.test:runner:1.5.2'
-    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    if (!observe) {
+        androidTestImplementation 'androidx.test:runner:1.5.2'
+        androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    }
 }
