@@ -1,5 +1,18 @@
 # 互 · 原生化迁移记录
 
+## v0.4.0 正式版 · 2026-12-31
+
+Windows 和 Android 的发布包均使用原生会话。Windows 以 `./build.ps1 Windows -OutputDirectory dist/fresh` 生成含动态解码器的单文件更新和可解压的便携包。Android 用 `./build.ps1 Android -AndroidVariant Release` 生成沿用正式包名的签名 APK。开发预览独立安装。下文的版本号、测试结果和设备限制按各轮当时的构建保留。
+
+| 场景 | 结果与边界 |
+| --- | --- |
+| Windows 原屏剪贴板 [#8](https://github.com/qing-yi-5427/hu-remote/issues/8) | 修复前，加密回环的补发请求丢失，原屏只收到 Ctrl+V 松键时跳过本地同步。修复后两项通过。补发只允许同一份已发送文字，限定前台、两秒内一次。会话重建、失焦、换内容或关闭同步会取消。未用真实用户剪贴板覆盖写入。 |
+| 原生构建 | `cargo test --locked --workspace` 默认运行 590 项通过，34 项专用测试另计。Windows QA 功能构建 311 项通过。加密交换回环 281 条记录，覆盖文字、图片和文件。 |
+| Android 升级 | API 35 x86_64 隔离平板模拟器，签名正式 APK 3006 → 4000，保留应用 UID、首次安装时间、测试地址、名称、账号、原屏、只看和深色主题。连接加密模拟 Mac 后 960×600 四色画面采样吻合，F8 和触屏按下释放均到达，主动断开无卡键。三种 ABI、签名、16 KiB 对齐、DEX 和许可已核对。 |
+| 待复核 | Android 变更尺寸前有旧媒体反馈被拒，模拟器连续运行完整套件后有明显降帧。Windows 4K 长时间运行有帧间隔长尾。真机触屏、功耗、混合 DPI、多屏和音画同步等仍按原标准复核。 |
+
+[功能覆盖与待验收项](coverage.md) · [性能对照](performance.md) · [Windows](windows.md) · [Android](android.md)
+
 ## 复核基线
 
 2026-12-28，开发分支 `dev/native-hu` 从 `origin/main` 的 `0dfb1360cb3dd5ba250bfcfbf1b7697fd36c419d` 分出，和标签 `v0.3.5` 相同。原有本地 main 停留在 v0.3.4，有未提交修改，原样保留。使用 `git worktree add --detach .work/base v0.3.5` 获取单独的对照源码。正式客户端从 GitHub 发布页下载，按服务端资产摘要和随附清单核对。

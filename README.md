@@ -1,12 +1,12 @@
 # 互
 
-> 当前为 `dev/native-hu` 原生开发分支。下方下载链接指向正式版。原生预览的构建方式、验证结果和已知限制见[迁移记录](docs/native/README.md)与[实测范围](docs/native/coverage.md)。
-
 用 Windows 电脑、Android 平板或手机远程操作 Mac。Mac 端只需打开系统自带的「屏幕共享」。
 
-**[下载 Windows x64](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.6/hu-remote.exe)　·　[下载 Android 11+](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.6/hu-android-0.3.6.apk)**
+**[下载 Windows x64](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.4.0/hu-remote.exe)　·　[下载 Android 11+](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.4.0/hu-android-0.4.0.apk)**
 
-[v0.3.6 更新记录](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.3.6) · [SHA-256 校验值](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.6/SHA256SUMS.txt) · [官网与演示](https://huremote.qyvega.top/) · [English](https://huremote.qyvega.top/en/)
+[v0.4.0 更新记录](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.4.0) · [SHA-256 校验值](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.4.0/SHA256SUMS.txt) · [官网与演示](https://huremote.qyvega.top/) · [English](https://huremote.qyvega.top/en/)
+
+v0.4.0 的 Windows 和 Android 客户端共用 Rust 会话核心。两端均使用原生界面，运行时无需 WebView、JavaScript 或 noVNC。Windows 直接打开 EXE，Android 正式版可覆盖安装并保留设置。[升级与验证范围](docs/native/README.md) · [v0.3.6 历史版本](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.3.6)
 
 ## 第一次连接
 

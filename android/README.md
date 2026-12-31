@@ -2,9 +2,9 @@
 
 「互」支持外接键盘、鼠标和键盘盖触控板。首次使用建议先做[触控板自测](#键盘触控板和鼠标)，确认 Android 能传给应用的触点数。手机、折叠屏和分屏窗口会按实际可用宽度调整导航、设备列表、表单和会话工具栏。界面支持浅色、深色和跟随系统，提供八种语言。
 
-Android 和 Windows 本次版本均为 v0.3.6。需要 Android 11 或以上和支持受限来源消息的 Android System WebView。[实测表现与已知限制](tests/acceptance.md)
+v0.4.0 需要 Android 11 或以上，使用 Kotlin 原生界面和 Rust 会话核心，运行时无需 Android System WebView。[本版验证范围](../docs/native/README.md) · [历史实测](tests/acceptance.md)
 
-新安装选择 [hu-android-0.3.6.apk](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.3.6/hu-android-0.3.6.apk)。预览升级包仅供本地测试。已安装预览版的设备可用同一预览签名原位升级，保留已有配置。正式版可以与预览版并存，两者的包名、签名和应用数据独立。首次使用正式版时需要重新配置连接。
+下载 [hu-android-0.4.0.apk](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.4.0/hu-android-0.4.0.apk)。使用正式版时请直接覆盖安装，保留设备和设置。若系统提示签名冲突，请先核实原有渠道，避免卸载导致数据丢失。开发预览和正式版的包名、签名和应用数据独立。
 
 ## 第一次连接
 
@@ -81,17 +81,15 @@ Android 和 Windows 本次版本均为 v0.3.6。需要 Android 11 或以上和�
 
 ## 如何看会话诊断
 
-v0.3.0 正式包的「画面提交」和「视频输出回调」只统计高性能视频。原屏或标准虚拟屏显示 0 时，桌面仍可能正常刷新。[实测帧率](tests/acceptance.md#公开-apk-同机复测)由 Android 系统独立测得。
+标准模式显示「最近 1 秒的桌面更新」，每条完整处理的桌面更新计一次。没有变化时可以是 0，暂无有效样本时显示「—」。应用处理的更新次数和系统最终呈现的帧数可能不同。
 
-发布后的源码已将这两类统计分开。标准模式显示「最近 1 秒的桌面更新」，每条完整处理的桌面更新计一次。没有变化时可以是 0，暂无有效样本时显示「—」。应用处理的更新次数和系统最终呈现的帧数可能不同。
+在 Android 14 及以上默认打开「设置 → 连接与后台 → 标准桌面原生显示」。当加密的标准桌面完整放入窗口、像素总数不超过 2,097,000 且持续收到小块 RAW 更新时，互会用独立的 SurfaceView 显示桌面。光标、触控板和键盘仍使用原来的输入通道。移动窗口、局部放大、切换屏幕或收到混合更新时，互会用保留的画布接管显示，画面稳定后再尝试启用。遇到显示兼容问题可关闭此项后重连。高性能模式的 H.264 解码不受这个开关影响。
 
-性能预览版在 Android 14 及以上默认打开「设置 → 连接与后台 → 标准桌面原生显示」。当加密的标准桌面完整放入窗口、像素总数不超过 2,097,000 且持续收到小块 RAW 更新时，互会用独立的 SurfaceView 显示桌面。光标、触控板和键盘仍使用原来的输入通道。移动窗口、局部放大、切换屏幕或收到混合更新时，互会用保留的画布接管显示，画面稳定后再尝试启用。遇到显示兼容问题可关闭此项后重连。高性能模式的 H.264 解码不受这个开关影响。
+使用系统音轨播放 Mac 声音时，如果来电等短时打断了播放，焦点恢复后会自动继续。系统拒绝音频请求或将焦点长期交给其他应用时，会话工具栏会显示静音。需要继续播放时点一下「恢复声音」。
 
-性能预览版使用系统音轨播放 Mac 声音时，如果来电等短时打断了播放，焦点恢复后会自动继续。系统拒绝音频请求或将焦点长期交给其他应用时，会话工具栏会显示静音。需要继续播放时点一下「恢复声音」。
+可以在「会话诊断」里分别看网络丢包、媒体拒收和视频输出回调间隔。回调间隔按最近最多 120 个样本统计，例如 `2/120` 表示有 2 次超过 50 毫秒。桌面静止或回调合并也可能让间隔变长。核对实际呈现帧率请用[系统图层采样](tests/media.md)。
 
-当前性能预览版还可以在「会话诊断」里分别看网络丢包、媒体拒收和视频输出回调间隔。回调间隔按最近最多 120 个样本统计，例如 `2/120` 表示有 2 次超过 50 毫秒。桌面静止或回调合并也可能让间隔变长。核对实际呈现帧率请用[系统图层采样](tests/media.md)。
-
-新版性能预览在「设置 → 连接与后台」默认开启「低延迟 Wi-Fi」，保留已保存的开关选择。仅在已加密的高性能会话处于前台、有焦点且使用 Wi-Fi 时向系统提出请求。进入画中画、切到后台或断开后释放。实际效果因设备和网络而异，耗电量也可能增加。可关闭后重新连接，在相同网络和分辨率下比较。详见 [Android 低延迟模式说明](https://developer.android.com/reference/android/net/wifi/WifiManager#WIFI_MODE_FULL_LOW_LATENCY)。
+在「设置 → 连接与后台」默认开启「低延迟 Wi-Fi」，保留已保存的开关选择。仅在已加密的高性能会话处于前台、有焦点且使用 Wi-Fi 时向系统提出请求。进入画中画、切到后台或断开后释放。实际效果因设备和网络而异，耗电量也可能增加。可关闭后重新连接，在相同网络和分辨率下比较。详见 [Android 低延迟模式说明](https://developer.android.com/reference/android/net/wifi/WifiManager#WIFI_MODE_FULL_LOW_LATENCY)。
 
 ## 从仓库根目录构建
 
@@ -104,18 +102,18 @@ cargo install cargo-ndk --locked
 ./build.ps1 Both -Test
 ```
 
-首次构建会获取依赖。准备好缓存后，使用 `./build.ps1 Both -Offline -Test`。可加 `-Archives` 生成 Windows 和源码归档。仅运行 Windows 构建时用 `./build.ps1 Windows`。默认输出目录分别是 `dist/platforms/android` 和 `dist/platforms/windows-x64`。需要保留现有安装包时，可用 `-OutputDirectory` 指定单独的试验目录。
+首次构建会获取依赖，Windows 同时构建需要安装 pefile。可用 `-OutputDirectory` 指定新的目标目录。默认 APK 位于 `dist/platforms/android`，Windows 便携包位于 `dist/platforms/native-windows`。离线重建需要已缓存的依赖和 `-MakePackage`、`-NasmPackage` 指定的已校验工具包。已有相同 ABI 的音频解码库及源码包时可用 `-ReuseAac`。
 
 | 构建 | 应用 ID | 说明 |
 | --- | --- | --- |
-| 默认 Preview | `top.qyvega.hu.preview` | 不可调试，使用本机调试签名。输出 `android/hu-android-0.3.6-preview.apk` 和 SHA-256 文件。 |
-| `-AndroidVariant Debug -TabletMedia` | `top.qyvega.hu.debug` | 包含离线测试入口和本地生成的媒体样本，同时编译 AndroidTest。 |
-| `-AndroidVariant Release` | `top.qyvega.hu` | 使用独立正式密钥，输出 `android/hu-android-0.3.6.apk` 和 SHA-256 文件。 |
+| 默认 Preview | `top.qyvega.hu.nativeqa.preview` | 不可调试，使用本机调试签名。输出 `android/hu-android-0.4.0-preview.apk` 和 SHA-256 文件。 |
+| `-AndroidVariant Debug -TabletMedia` | `top.qyvega.hu.nativeqa.debug` | 包含离线测试入口和本地生成的媒体样本，同时编译 AndroidTest。 |
+| `-AndroidVariant Release` | `top.qyvega.hu` | 使用独立正式密钥，输出 `android/hu-android-0.4.0.apk` 和 SHA-256 文件。 |
 
-两端以根目录 `Cargo.toml` 的 `workspace.package.version` 为准。Android 的 `versionCode` 等于主版本号 × 1,000,000 ＋ 次版本号 × 1,000 ＋ 修订号，v0.3.6 对应 3006。次版本和修订号各占三位。应用只接受同一渠道中版本更高、摘要及签名均匹配的更新。
+两端以根目录 `Cargo.toml` 的 `workspace.package.version` 为准。Android 的 `versionCode` 等于主版本号 × 1,000,000 ＋ 次版本号 × 1,000 ＋ 修订号，v0.4.0 对应 4000。次版本和修订号各占三位。应用只接受同一渠道中版本更高、摘要及签名均匹配的更新。
 
-在已配置的 Windows 发布账户上执行 `./build.ps1 Both -Offline -Test -Archives -AndroidVariant Release`。脚本在仓库外读取本地密钥库，用当前 Windows 账户解开口令，并核对签名证书指纹。也可由发布环境提供 `HU_SIGN_FILE`（密钥库绝对路径）、`HU_SIGN_ALIAS`、`HU_SIGN_PASSWORD` 和可选的 `HU_KEY_PASSWORD`。未配置密钥时构建会停止。请勿将签名材料提交到仓库或附在安装包中。
+在已配置的 Windows 发布账户上执行 `./build.ps1 Both -Test -AndroidVariant Release -OutputDirectory dist/signed`。脚本在仓库外读取本地密钥库，用当前 Windows 账户解开口令，并核对签名证书指纹。也可由发布环境提供 `HU_SIGN_FILE`（密钥库绝对路径）、`HU_SIGN_ALIAS`、`HU_SIGN_PASSWORD` 和可选的 `HU_KEY_PASSWORD`。未配置密钥时构建会停止。请勿将签名材料提交到仓库或附在安装包中。
 
-应用共用 `vendor/viewer`、`ard-core` 和 `ard-resolve`。Android 的 Kotlin 界面、外设输入、原生音视频、平台适配和本机 Rust 中继分别位于 `app`、`viewer` 和 `relay`。Gradle 在构建目录组合查看器资源。两端只保留一份协议源码。
+客户端共用 `ard-core` 和 `ard-resolve`。Android 的 Kotlin 界面与平台能力位于 `app`，Rust 和 JNI 位于 `relay`。发布包检查三种 ABI、16 KiB 对齐、签名和开源许可，排除浏览器类和脚本资源。旧查看器仅用于对照测试。
 
-`-Test` 会运行共享查看器测试和所选平台的本机测试。Windows 测试包括桌面端的启动、输入和剪贴板回归用例。Android 测试包括本地回环和 Android Lint。生成 APK 时还会核对签名、16 KiB 对齐和授权说明。模拟器和设备测试另见 [回环验收](tests/LOOPBACK.md) 与 [媒体基准](tests/media.md)。
+加上 `-Test` 可运行 Android 单元测试和 Lint。模拟器及真机验证见[原生客户端验证记录](../docs/native/android.md)与[媒体基准](tests/media.md)。

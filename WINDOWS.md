@@ -15,7 +15,7 @@
 
 - **接着用 Mac 上的桌面。** 选「使用 Mac 原屏」，就能操作 Mac 显示器上已经打开的窗口。
 - **给远程工作单独开一块屏幕。** 选「随窗口创建虚拟屏」，Mac 会按 Windows 窗口大小创建桌面，支持 Retina 和 4K。选择「自定义画面尺寸」可以指定初始画面区，例如 `2560 × 1440`，标题栏另算。Mac 按系统设置熄屏并通知会话后，对应的 Windows 远程窗口会自动关闭。
-- **在两台电脑之间传内容。** 在虚拟屏里可以收发文件、同步文字和图片。要把 Windows 截图发到 Mac，请勾选「同步剪贴板」和「Windows → Mac」，再截图。使用 Mac 原屏时，剪贴板仅支持文字。Windows 的 Ctrl 快捷键默认对应 Mac 的 ⌘。
+- **在两台电脑之间传内容。** 在「高级设置 → 键鼠与剪贴板」开启同步和需要的方向。在 Windows 复制文字后，切回远程窗口按 Ctrl+V。原屏支持自动同步文字，图片可在工具面板手动传输。虚拟屏还支持自动同步图片。拖入文件后先核对文件列表和 Mac 目标目录，再点「发送」。
 - **随时切回 Windows。** 可以全屏操作 Mac，也可以缩成置顶小窗，一边处理 Windows 上的工作，一边看 Mac 上的任务进度。
 
 ## 第一次连接
@@ -50,28 +50,24 @@
 - 从 Mac 复制文字到 Windows 时，在「高级设置 → 键鼠与剪贴板」中启用「同步剪贴板」和「Mac → Windows」。选中文字后，按当前映射为 ⌘ 的键加 C（默认 Ctrl+C），就可以切回 Windows 粘贴。要手动取回 Mac 上的文字，虚拟屏点「剪贴板 → 接收至 Windows」，原屏点「剪贴板 → 接收 Mac 剪贴板」。
 - 在虚拟屏里，先点一下远程画面，再单按 Caps Lock，或点「工具 → 快捷键与输入法 → 切换 Mac 输入法」。这会向 Mac 发送 Control + 空格，切回上一个输入法，不受修饰键映射影响。Mac 需要已启用至少两种输入法和该快捷键。输入大写字母可按住 Shift。要让 Mac 自行处理 Caps Lock，可在「工具 → 输入与后台」里选择「将原始 Caps Lock 键发给 Mac」并保存。
 - 直连高性能虚拟屏时，可在「高级设置 → 显示与性能 → 视频格式」里选「自动」。通过本机原生 HEVC 解码和 4K 分区显示检测后，自动模式会优先尝试 HEVC。经常看彩色小字或细线时，也可指定「HEVC 4:4:4（实验）」。若设备不支持，可切回「自动」或「H.264」。
-- 在支持 NVDEC 和广色域显示的 Windows 电脑上，直连高性能虚拟屏时，互也会为 4K 四分区 H.264 尝试原生显示。此时「会话诊断」可见 `D3D11 NV12`。这种方式会多用一些显卡和本机内存，保留原始亮度分辨率，改善彩色边缘。设备不支持时会自动使用浏览器解码。H.264 的色度分辨率仍低于 HEVC 4:4:4。
+- 自动模式优先使用本机支持的硬件解码。H.264 在 NVDEC 不可用时可使用 Media Foundation。手动选用 HEVC 4:4:4 时也可以使用随程序提供的软件解码器。切换后若仍无法显示，请在「显示与音频设置」查看检测结果。使用耳机时可为单台 Mac 勾选「连接时静音」，会话中仍能恢复声音。
 - 画面卡顿时，原屏可在「窗口」菜单查看统计，虚拟屏可打开「工具 → 会话诊断」。其中 `pipeline` 显示最近一段时间的收包、组帧、解码和画面提交次数，`network` 按音视频流列出丢包和抖动。4K 画面可能分成四个区域传输，一次画面提交可以包含多个解码分区。 `inputWaits` 统计点击或按键后，因分区到达稳定而提前提交画面的次数。
 - 可一次选择多个文件依次发送。接收文件后，请先点「另存到 Windows」完成保存，再清除结果或关闭面板。
 
 <details>
 <summary>开发、回归与本地打包</summary>
 
-使用 Windows x64、Rust MSVC 工具链、Visual Studio C++ 构建工具、Windows SDK 和 WebView2。测试需要 Node.js 22 或更新版本，以及带 Python 3.11 或更新版本的 uv 环境。以下 PowerShell 命令从仓库根目录运行。测试使用本机合成数据，无需 Mac 账户。
+在 Windows x64 准备 PowerShell 7、Git for Windows、Rust MSVC、Visual Studio C++ 构建工具、Windows SDK、Python 3.12+ 和能读取 zstd 的 tar。日常使用只需下载 EXE，正式版首次需要音视频时会自动准备本地解码库。
 
 ```powershell
+python -m pip install pefile==2024.8.26
 cargo fetch --locked
-cargo test --workspace --all-features --locked -- --test-threads=1
-node --test --test-concurrency=4 (Get-ChildItem vendor/viewer/ard/tests/*.js).FullName
-cargo build --locked -p ard-desktop --features qa
-uv run --with pillow python -B qa/native_loopback.py
-uv run --with paramiko python -B qa/keep_awake_ssh_loopback.py
-python -B qa/update_loopback.py
-python -B qa/test_fullscreen_modes.py
-python -B tools/generate_license_catalog.py --check
-python -B tools/package.py
+cargo test --workspace --locked -- --test-threads=1
+python -B tools/native_licenses.py --check
+./build.ps1 Windows -OutputDirectory dist/local-build
+python -B tools/package_native.py --verify dist/local-build/native-windows
 ```
 
-回环渲染测试会启动临时窗口，覆盖 4K 缩放、原始尺寸、局部更新和分辨率变化。`./build.ps1 Windows`、`./build.ps1 Both` 和 `python -B tools/package.py` 默认都生成 `dist/platforms/windows-x64/hu-remote.exe`，同时生成版本清单与 SHA-256。任务栏快捷方式可固定到这个路径。试验构建请用 `-OutputDirectory` 或 `--output-dir` 指定其他目录。发布前请单独验收真实 Mac 上的音视频、文件保存、休眠与重连。
+为每次构建选择新目录。原生包的 `Windows-x64/hu-remote.exe` 支持单文件更新，同批生成 `update.json`、便携包、源码和校验清单。首次构建会下载并校验编译工具。离线重建和原生回环步骤见[验证记录](docs/native/windows.md)。旧版对照程序保留在 `-Legacy` 构建中。
 
 </details>
