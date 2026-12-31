@@ -685,8 +685,25 @@ fn encrypted_loopback() {
     exchange.finder = vec![exchange.path.clone(), other.clone()];
     exchange.download(&ctx, c);
     pump(&mut exchange);
-    // Escape asks before discarding. A second Escape keeps the receipt.
-    for expected in [true, false] {
+    let window_close_blocked = |exchange: &mut Exchange| {
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let output = ctx.run(input, |ctx| exchange.panel(ctx, c));
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    };
+    // Escape and a system close both ask. Escape in either prompt keeps the file.
+    for step in 0..3 {
+        if step == 2 {
+            assert!(window_close_blocked(&mut exchange));
+            assert!(exchange.discard.is_some());
+        }
         for pressed in [false, true] {
             let mut input = egui::RawInput::default();
             input.events.push(egui::Event::Key {
@@ -698,7 +715,7 @@ fn encrypted_loopback() {
             });
             let _ = ctx.run(input, |ctx| exchange.panel(ctx, c));
         }
-        assert_eq!(exchange.discard.is_some(), expected);
+        assert_eq!(exchange.discard.is_some(), step == 0);
     }
     exchange.finish_work(c, Kind::Save, Err(Failure::Cancelled));
     let conflict = tmp.path().join("replaced.dat");
@@ -722,7 +739,10 @@ fn encrypted_loopback() {
             r.bytes.clone(),
         ),
     );
+    assert!(window_close_blocked(&mut exchange));
+    assert!(exchange.discard.is_none());
     pump(&mut exchange);
+    assert!(!window_close_blocked(&mut exchange));
     assert!(std::fs::read(&saved).unwrap() == bytes);
     assert!(exchange.receipt.is_none());
     assert_eq!(exchange.finder, [other]);

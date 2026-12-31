@@ -45,6 +45,7 @@ enum Type {
 enum Discard {
     Clear,
     Close,
+    Window,
 }
 struct Receipt {
     name: String,

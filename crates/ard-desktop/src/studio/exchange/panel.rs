@@ -25,9 +25,18 @@ fn actions(ui: &mut Ui, buttons: impl FnOnce(&mut Ui)) {
     }
 }
 
-fn confirm_discard(ctx: &egui::Context, name: &str) -> egui::ModalResponse<[egui::Response; 2]> {
+fn confirm_discard(
+    ctx: &egui::Context,
+    name: &str,
+    action: Discard,
+) -> egui::ModalResponse<[egui::Response; 2]> {
+    let title = if matches!(action, Discard::Window) {
+        "放弃文件并关闭窗口？"
+    } else {
+        "放弃接收的文件？"
+    };
     egui::Modal::new(egui::Id::new("discard-download")).show(ctx, |ui| {
-        theme::modal_body(ui, 420., t("放弃接收的文件？"), |ui| {
+        theme::modal_body(ui, 420., t(title), |ui| {
             ui.strong(name);
             ui.label(t("文件尚未保存到 Windows。放弃后需要重新接收。"));
         });
@@ -124,14 +133,31 @@ impl Exchange {
             self.revoke(c);
             return;
         }
+        // A system close (including Alt+F4) bypasses the panel's own Close
+        // button. Keep the file and the current grant alive until confirmed.
+        if page == Page::Download
+            && self.receipt.is_some()
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.worker.is_some() {
+                self.status("正在保存文件。请在保存完成后关闭窗口。");
+            } else {
+                self.discard = Some(Discard::Window);
+            }
+        }
         if let (Some(action), Some(file)) = (self.discard, &self.receipt) {
-            let prompt = confirm_discard(ctx, &file.name);
+            let prompt = confirm_discard(ctx, &file.name, action);
             if prompt.inner[0].clicked() || prompt.should_close() {
                 self.discard = None;
             } else if prompt.inner[1].clicked() {
                 self.discard = None;
                 match action {
                     Discard::Close => self.close(c),
+                    Discard::Window => {
+                        self.close(c);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                     Discard::Clear => {
                         self.receipt = None;
                         self.message.clear();
@@ -479,7 +505,7 @@ fn modal_exchange_keeps_cancel_visible_for_long_names_and_clipboard_actions() {
     let mut exchange = Exchange::new(0);
     let name = "长文件名_archive_".repeat(16);
     theme::modal_tests::check([true, true], |ctx| {
-        let prompt = confirm_discard(ctx, &name);
+        let prompt = confirm_discard(ctx, &name, Discard::Window);
         (prompt.response.rect, prompt.inner)
     });
     for page in [Page::Upload, Page::Download, Page::Clipboard] {
