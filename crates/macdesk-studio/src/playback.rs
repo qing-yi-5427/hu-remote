@@ -526,7 +526,6 @@ impl Stream {
         if !batch.iter().all(|p| self.queue.retire(p.don)) {
             return Ok(false);
         }
-        control.video_interrupted(generation);
         self.cursor.reset();
         self.gpu.pointer(None)?;
         let now = Instant::now();
@@ -898,6 +897,9 @@ fn run(
             if !batch.is_empty()
                 && let Err(detail) = active.decode(&control, &batch)
             {
+                // The visible desktop is stale now. Revoke pending typing
+                // confirmations before potentially blocking driver teardown.
+                control.video_interrupted(generation);
                 if !active.repair_picture(&control, &batch)? {
                     return Err(detail);
                 }
