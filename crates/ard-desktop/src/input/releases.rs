@@ -83,6 +83,7 @@ struct Releases {
     movement: Option<LPARAM>,
     down: Option<(PointerButton, LPARAM)>,
     wheels_during_press: usize,
+    wheel_screen: Option<LPARAM>,
     ambiguous: bool,
 }
 
@@ -100,6 +101,11 @@ impl Releases {
                 return;
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                if self.wheels_during_press == 0 {
+                    self.wheel_screen = Some(point);
+                } else if self.wheel_screen != Some(point) {
+                    self.wheel_screen = None;
+                }
                 self.ambiguous |= self.down.is_none() || self.points.iter().any(Option::is_some);
                 self.wheels_during_press = self.wheels_during_press.saturating_add(1);
                 return;
@@ -124,6 +130,36 @@ impl Releases {
             self.counts[i] = self.counts[i].saturating_add(1);
             self.points[i] = Some(point);
             self.moved_after_up[i] = false;
+        }
+    }
+
+    // A wheel message has its own screen position even if winit has
+    // forgotten a stationary cursor after CursorLeft. Only recover a
+    // focused wheel-only batch with a single unambiguous position.
+    fn stationary_wheel(
+        &self,
+        ctx: &Context,
+        input: &mut RawInput,
+        client: impl FnOnce(LPARAM) -> Option<eframe::egui::Pos2>,
+    ) {
+        let Some(point) = self.wheel_screen else {
+            return;
+        };
+        if !input.focused
+            || self.down.is_some()
+            || self.points.iter().any(Option::is_some)
+            || input.events.len() != self.wheels_during_press
+            || !input
+                .events
+                .iter()
+                .all(|e| matches!(e, Event::MouseWheel { .. }))
+            || ctx.input(|i| i.pointer.any_down() || i.pointer.latest_pos().is_some())
+        {
+            return;
+        }
+        if let Some(pos) = client(point) {
+            input.events.insert(0, Event::PointerMoved(pos));
+            input.events.push(Event::PointerGone);
         }
     }
 
@@ -267,6 +303,25 @@ impl Observer {
             (slot.0 == self.0).then(|| std::mem::take(&mut slot.1))
         });
         if let Some(releases) = pending {
+            releases.stationary_wheel(ctx, input, |point| {
+                use windows_sys::Win32::{
+                    Foundation::{POINT, RECT},
+                    Graphics::Gdi::ScreenToClient,
+                    UI::WindowsAndMessaging::GetClientRect,
+                };
+                let mut pt = POINT {
+                    x: point as i16 as i32,
+                    y: (point >> 16) as i16 as i32,
+                };
+                let mut rect = RECT::default();
+                let hwnd = self.0 as HWND;
+                // SAFETY: UI thread owns the observed HWND and both output buffers.
+                let valid = unsafe {
+                    ScreenToClient(hwnd, &mut pt) != 0 && GetClientRect(hwnd, &mut rect) != 0
+                };
+                (valid && pt.x >= 0 && pt.x < rect.right && pt.y >= 0 && pt.y < rect.bottom)
+                    .then(|| pos2(pt.x as f32, pt.y as f32) / ctx.pixels_per_point())
+            });
             releases.finish(ctx, input);
         }
     }

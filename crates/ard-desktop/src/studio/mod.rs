@@ -97,6 +97,7 @@ struct Studio {
     codecs: codec::Capabilities,
     first_update: bool,
     last_ui_pass: Instant,
+    local_scroll_speed: Option<f32>,
     bar_pinned: bool,
     _appearance: Option<appearance::Watch>,
 }
@@ -230,6 +231,7 @@ impl Studio {
             codecs,
             first_update: true,
             last_ui_pass: Instant::now(),
+            local_scroll_speed: None,
             bar_pinned: false,
             _appearance: appearance,
         }
@@ -721,10 +723,34 @@ impl eframe::App for Studio {
         if let Some(viewer) = self.viewer.as_mut() {
             viewer.input.reconcile_buttons(ctx, input);
             viewer.input.mask_locked_pointer(input);
+            // The remote desktop consumes the original wheel event. Don't
+            // also animate egui's local scroll inertia over a 4K surface.
+            if input.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        ..
+                    }
+                )
+            }) && !viewer.exchanging()
+                && self.licenses.is_none()
+                && self.display.is_none()
+                && self.diagnostics.is_none()
+                && !self.controls.blocking()
+                && !egui::Popup::is_any_open(ctx)
+            {
+                self.local_scroll_speed = Some(
+                    ctx.options_mut(|o| std::mem::take(&mut o.input_options.line_scroll_speed)),
+                );
+            }
         }
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(speed) = self.local_scroll_speed.take() {
+            ctx.options_mut(|o| o.input_options.line_scroll_speed = speed);
+        }
         if self.first_update {
             self.first_update = false;
             if !self.config.autostart {

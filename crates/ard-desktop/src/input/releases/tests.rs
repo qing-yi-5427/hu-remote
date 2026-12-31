@@ -81,6 +81,36 @@ fn reentry_at_the_same_pixel_restores_one_real_click_only_once() {
 }
 
 #[test]
+fn stationary_wheel_only_recovers_one_known_client_location() {
+    let ctx = Context::default();
+    let wheel = Event::MouseWheel {
+        unit: eframe::egui::MouseWheelUnit::Line,
+        delta: eframe::egui::vec2(0., 1.),
+        modifiers: Modifiers::NONE,
+    };
+    let mut batch = Releases::default();
+    batch.note(WM_MOUSEWHEEL, 0, point(-180, 21));
+    let mut raw = input(vec![wheel.clone()]);
+    raw.focused = false;
+    batch.stationary_wheel(&ctx, &mut raw, |_| panic!("unfocused"));
+    raw.focused = true;
+    batch.stationary_wheel(&ctx, &mut raw, |_| None);
+    assert_eq!(raw.events, std::slice::from_ref(&wheel));
+    let pos = pos2(640., 11.);
+    batch.stationary_wheel(&ctx, &mut raw, |p| {
+        assert_eq!(p, point(-180, 21));
+        Some(pos)
+    });
+    assert_eq!(
+        raw.events,
+        [Event::PointerMoved(pos), wheel.clone(), Event::PointerGone]
+    );
+    batch.note(WM_MOUSEHWHEEL, 0, point(-170, 21));
+    raw.events = vec![wheel.clone(), wheel];
+    batch.stationary_wheel(&ctx, &mut raw, |_| panic!("two positions"));
+}
+
+#[test]
 fn pending_press_precedes_its_wheel_and_never_reorders_a_previous_wheel() {
     let ctx = Context::default();
     let wheel = Event::MouseWheel {
