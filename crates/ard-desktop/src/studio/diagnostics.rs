@@ -17,6 +17,28 @@ use egui::{ColorImage, Context, TextureHandle, Ui};
 use report::Report;
 use std::{io::Cursor, sync::Arc};
 
+// Keep driver codes and paths local. A prior failure is not a fault after recovery.
+pub(super) fn audio_issue(
+    audio: &crate::native_audio::AudioDiagnostics,
+) -> Option<(&'static str, &'static str)> {
+    use crate::native_audio::AudioError::*;
+    if audio.active || audio.muted {
+        return None;
+    }
+    Some(match audio.last_error? {
+        Library | Abi => (
+            "component",
+            "声音组件缺失或版本不匹配。请重新解压完整的 Windows 版本后再打开。",
+        ),
+        Device(_) | DeviceTimeout => (
+            "output",
+            "Windows 无法播放声音。请检查扬声器、耳机和默认输出设备。",
+        ),
+        Decoder => ("decoder", "音频解码器未能启动。请重新连接。"),
+        ShutdownTimeout | WorkerPanicked => ("worker", "本机音频播放已中断。请重新连接。"),
+    })
+}
+
 /// Only fixed reason codes and a connection-local retry count. Keep the
 /// more specific assembly failure separate from the public "stalled" error.
 pub(super) fn recovery_info(stats: ControlStats) -> Option<serde_json::Value> {
@@ -383,6 +405,9 @@ impl Panel {
             }
             if let Some(audio) = report.audio {
                 ui.separator();
+                if let Some((_, message)) = audio_issue(&audio) {
+                    theme::hint(ui, t(message));
+                }
                 ui.label(format!(
                     "AAC-ELD {} · {} {} · {} {}",
                     audio.decoded,

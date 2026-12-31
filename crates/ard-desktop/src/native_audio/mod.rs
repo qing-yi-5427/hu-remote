@@ -145,6 +145,9 @@ impl Shared {
         inbox.shown = None;
         inbox.warm_output = false;
         inbox.stats.active = false;
+        if !self.closing.load(Ordering::Acquire) {
+            inbox.stats.last_error = None;
+        }
         inbox.stats.av_skew_us = None;
         #[cfg(feature = "qa")]
         {
@@ -393,6 +396,7 @@ impl Playback {
         self.close_output();
         self.decoder = None;
         self.pcm.reset();
+        self.stats.last_error = None;
         self.retry = Instant::now();
     }
 

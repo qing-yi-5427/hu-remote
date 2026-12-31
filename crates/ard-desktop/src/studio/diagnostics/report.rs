@@ -117,6 +117,7 @@ fn hp(data: &mut Value, state: State, s: &Snapshot, audio: Option<AudioDiagnosti
         data["audio"] = json!({
             "decodedFrames": a.decoded, "concealedFrames": a.concealed,
             "playbackRunning": a.active, "decodeErrors": a.decode_errors,
+            "playbackErrors": a.errors, "issue": super::audio_issue(&a).map(|(code, _)| code),
             "playback": {
                 "receivedFrames": a.received, "queueDrops": a.queue_drops, "muted": a.muted,
                 "queuedSamples": a.queued_samples, "reserveSamples": a.reserve_samples,
@@ -306,8 +307,10 @@ mod tests {
             failed: None,
             intervals: None,
         };
-        let audio = AudioDiagnostics {
+        let mut audio = AudioDiagnostics {
             decoded: 123,
+            errors: 1,
+            last_error: Some(crate::native_audio::AudioError::Device(55577733)),
             #[cfg(feature = "qa")]
             estimated_video_skew_us: Some(888_444),
             ..Default::default()
@@ -325,6 +328,16 @@ mod tests {
         assert_eq!(data["network"]["video"][0]["index"], 2);
         assert_eq!(data["network"]["video"][0]["jitterMs"], 4.5);
         assert_eq!(data["audio"]["decodedFrames"], 123);
+        assert_eq!(data["audio"]["issue"], "output");
+        assert!(!data.to_string().contains("55577733"));
+        audio.muted = true;
+        assert!(super::super::audio_issue(&audio).is_none());
+        audio.muted = false;
+        audio.last_error = None;
+        audio.active = true;
+        hp(&mut data, State::Streaming, &s, Some(audio));
+        assert!(data["audio"]["issue"].is_null());
+        assert_eq!(data["audio"]["playbackErrors"], 1);
         assert!(data["audio"]["playback"]["skewMs"].is_null());
         assert!(data["commitIntervalP95Ms"].is_null());
         assert!(data["pipeline"].is_null());

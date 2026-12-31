@@ -188,6 +188,9 @@ impl Dialog {
             if volume {
                 p.audio.set_volume(self.volume);
             }
+            if let Some((_, message)) = super::diagnostics::audio_issue(&p.audio.stats()) {
+                theme::hint(ui, t(message));
+            }
             ui.checkbox(&mut self.local_cursor, t("本地光标"));
         }
         if !app.config.profile.ssh {

@@ -504,6 +504,10 @@ Mac 未批准这次屏幕共享请求。	The Mac did not approve the screen shar
 连接时静音	Mute on connect
 音量	Volume
 音频流	Audio stream
+声音组件缺失或版本不匹配。请重新解压完整的 Windows 版本后再打开。	An audio component is missing or incompatible. Extract the complete Windows package again and reopen the app.
+Windows 无法播放声音。请检查扬声器、耳机和默认输出设备。	Windows can't play audio. Check your speakers, headphones and default output device.
+音频解码器未能启动。请重新连接。	The audio decoder couldn't start. Reconnect to try again.
+本机音频播放已中断。请重新连接。	Local audio playback stopped. Reconnect to resume.
 验证已取消。	Verification cancelled.
 高性能虚拟屏幕与声音	High Performance virtual screen with sound
 上次会话的视频设备仍在关闭，请稍后重试。	The previous video session is still closing. Try again shortly.
