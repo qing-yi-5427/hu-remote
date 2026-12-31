@@ -181,6 +181,13 @@ impl App {
         };
     }
 
+    // Clicking the already selected draft is not a request to start over.
+    // Keep its endpoint and login together. New Connection still resets both.
+    fn resume_draft(&mut self) {
+        self.password_visible = false;
+        self.form_focus = self.next_login_field();
+    }
+
     fn next_login_field(&self) -> Option<LoginField> {
         if crate::connection::host(&self.profile.host).is_err() {
             Some(LoginField::Address)
@@ -489,17 +496,15 @@ impl App {
                             .discovered
                             .iter()
                             .any(|device| device.matches(&self.profile.host, &self.profile.port));
-                        if device_row(
-                            ui,
-                            "manual",
-                            t("手动连接"),
-                            "",
-                            self.profile.id.is_empty() && !known_device,
-                            !busy,
-                        )
-                        .clicked()
+                        let manual_selected = self.profile.id.is_empty() && !known_device;
+                        if device_row(ui, "manual", t("手动连接"), "", manual_selected, !busy)
+                            .clicked()
                         {
-                            self.choose_profile(Profile::default());
+                            if manual_selected {
+                                self.resume_draft();
+                            } else {
+                                self.choose_profile(Profile::default());
+                            }
                         }
                         ui.add_space(17.0);
                         if self.discovery_started || !self.discovered.is_empty() {

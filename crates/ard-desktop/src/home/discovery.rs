@@ -82,6 +82,12 @@ impl App {
                 return;
             }
             (Some(profile), None) => profile.clone(),
+            (None, None)
+                if self.profile.id.is_empty()
+                    && device.matches(&self.profile.host, &self.profile.port) =>
+            {
+                return self.resume_draft();
+            }
             (None, None) => new_connection(device),
         };
         self.choose_profile(profile);

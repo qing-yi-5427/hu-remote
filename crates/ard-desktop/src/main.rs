@@ -1802,6 +1802,38 @@ mod launcher_tests {
     }
 
     #[test]
+    fn reselecting_the_current_manual_or_lan_draft_keeps_the_login() {
+        let (mut app, ctx) = launcher(&[], Startup::default(), false);
+        app.profile.host = "Mini.local".into();
+        app.profile.username = "typed".into();
+        app.password.push_str("fixture");
+        app.password_visible = true;
+        click_label(&mut app, &ctx, super::t("手动连接"));
+        assert_eq!(app.profile.host, "Mini.local");
+        assert!(!app.password_visible);
+        assert_eq!(app.profile.username, "typed");
+        assert!(!app.password.is_empty());
+
+        app.discovered.push(Discovered {
+            name: "Nearby Mac".into(),
+            hostname: "Mini.local.".into(),
+            host: "192.0.2.14".into(),
+            port: 5900,
+        });
+        click_label(&mut app, &ctx, "Nearby Mac");
+        assert_eq!(app.profile.username, "typed");
+        assert!(!app.password.is_empty());
+        assert!(app.studio.is_none() && app.task.is_none());
+        app.discovered[0].port = 5901;
+        click_label(&mut app, &ctx, "Nearby Mac");
+        assert_eq!(app.profile.port, "5901");
+        assert!(app.profile.username.is_empty() && app.password.is_empty());
+        app.password.push_str("fixture");
+        click_label(&mut app, &ctx, super::t("新建"));
+        assert!(app.profile.host.is_empty() && app.password.is_empty());
+    }
+
+    #[test]
     fn manual_entry_after_an_empty_scan_separates_the_saved_mac_from_a_draft() {
         let saved = profile("home", "Home", "old.local");
         let (mut app, ctx) = launcher(std::slice::from_ref(&saved), Startup::default(), false);
