@@ -184,6 +184,7 @@ pub struct Viewer {
 }
 
 struct CursorImage {
+    source: Cursor,
     bitmap: Option<Arc<macdesk_studio::native_video::PointerImage>>,
     texture: Option<TextureHandle>,
     hotspot: Vec2,
@@ -1168,11 +1169,12 @@ impl Viewer {
                             .cursor_capture()
                             .hide_local(server_visible, detected)
                     });
-                    let shape = if let Some(cursor) = &self.cursor {
+                    let shape = if let Some(cursor) = &mut self.cursor {
                         Some((cursor, scale))
                     } else if synthetic.is_some() {
                         let cursor = self.system_shape.get(ctx, self.cursor_icon);
-                        Some((cursor, Vec2::splat(cursor.minimum_scale)))
+                        let scale = Vec2::splat(cursor.minimum_scale);
+                        Some((cursor, scale))
                     } else {
                         None
                     };
@@ -1180,12 +1182,23 @@ impl Viewer {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
                     } else if let Some((cursor, scale)) = shape {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
+                        cursor.prepare(ctx, scale, pixels_per_point);
                         if self.player.is_some() {
                             overlay = cursor.overlay(pos, scale, pixels_per_point);
                         } else if let (Some(texture), Some(bounds)) =
                             (cursor.texture.as_ref(), cursor.bounds(pos, scale))
                         {
-                            painter.image(texture.id(), bounds, uv, Color32::WHITE);
+                            let min = (bounds.min * pixels_per_point).round() / pixels_per_point;
+                            let size = (bounds.size() * pixels_per_point)
+                                .round()
+                                .max(Vec2::splat(1.))
+                                / pixels_per_point;
+                            painter.image(
+                                texture.id(),
+                                Rect::from_min_size(min, size),
+                                uv,
+                                Color32::WHITE,
+                            );
                         }
                     } else {
                         ctx.set_cursor_icon(self.cursor_icon);
@@ -1675,11 +1688,12 @@ fn cursor_texture(ctx: &egui::Context, cursor: Cursor, minimum_scale: f32) -> Cu
         bitmap: macdesk_studio::native_video::PointerImage::from_bgra(
             cursor.width,
             cursor.height,
-            cursor.bgra,
+            cursor.bgra.clone(),
         ),
         texture,
         hotspot: vec2(f32::from(cursor.hotspot_x), f32::from(cursor.hotspot_y)),
         minimum_scale,
+        source: cursor,
     }
 }
 

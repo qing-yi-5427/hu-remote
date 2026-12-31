@@ -7,14 +7,62 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 impl CursorImage {
+    // Rasterize once per physical size. Keep the original for zoom and DPI
+    // changes so neither renderer repeatedly interpolates the same outline.
+    pub(super) fn prepare(&mut self, ctx: &egui::Context, scale: Vec2, dpi: f32) {
+        let Some(rect) = self.bounds(Pos2::ZERO, scale) else {
+            return;
+        };
+        let size = (rect.size() * dpi)
+            .round()
+            .clamp(Vec2::splat(1.), Vec2::splat(256.));
+        let (w, h) = (size.x as u16, size.y as u16);
+        if self.texture.as_ref().is_some_and(|t| t.size_vec2() == size) {
+            return;
+        }
+        let mut raster = self.source.clone();
+        if (w, h) != (raster.width, raster.height) {
+            // Filter premultiplied channels to keep transparent padding
+            // from bleeding into light edges. BGRA order is preserved.
+            for [b, g, r, a] in raster.bgra.as_chunks_mut::<4>().0 {
+                for c in [b, g, r] {
+                    *c = ((u16::from(*c) * u16::from(*a) + 127) / 255) as u8;
+                }
+            }
+            let image =
+                image::RgbaImage::from_raw(raster.width.into(), raster.height.into(), raster.bgra)
+                    .unwrap();
+            raster.bgra = image::imageops::resize(
+                &image,
+                w.into(),
+                h.into(),
+                image::imageops::FilterType::Lanczos3,
+            )
+            .into_raw();
+            for [b, g, r, a] in raster.bgra.as_chunks_mut::<4>().0 {
+                if *a != 0 {
+                    let alpha = u16::from(*a);
+                    for c in [b, g, r] {
+                        *c = ((u16::from(*c) * 255 + alpha / 2) / alpha).min(255) as u8;
+                    }
+                }
+            }
+            raster.width = w;
+            raster.height = h;
+        }
+        let next = super::cursor_texture(ctx, raster, self.minimum_scale);
+        self.texture = next.texture;
+        self.bitmap = next.bitmap;
+    }
+
     pub(super) fn bounds(&self, point: Pos2, scale: Vec2) -> Option<Rect> {
-        let texture = self.texture.as_ref()?;
+        self.texture.as_ref()?;
         // A scaled desktop can be much smaller than its source. Keep the
         // pointer legible, using the same transform for its tip and image.
         let scale = scale.max(Vec2::splat(self.minimum_scale));
         Some(Rect::from_min_size(
             point - self.hotspot * scale,
-            texture.size_vec2() * scale,
+            Vec2::new(self.source.width.into(), self.source.height.into()) * scale,
         ))
     }
 
@@ -84,7 +132,7 @@ impl System {
         super::cursor_texture(ctx, cursor, minimum_scale)
     }
 
-    pub(super) fn get(&mut self, ctx: &egui::Context, icon: egui::CursorIcon) -> &CursorImage {
+    pub(super) fn get(&mut self, ctx: &egui::Context, icon: egui::CursorIcon) -> &mut CursorImage {
         let dpi = (96. * ctx.pixels_per_point()).round() as u32;
         if self
             .last
@@ -97,7 +145,7 @@ impl System {
             };
             self.last = Some((icon, dpi, super::cursor_texture(ctx, cursor, scale)));
         }
-        &self.last.as_ref().unwrap().2
+        &mut self.last.as_mut().unwrap().2
     }
 }
 
@@ -280,7 +328,7 @@ mod tests {
                 }
             }
             bgra[3] = 20; // faint shadow in the padding
-            let image = system.remote(
+            let mut image = system.remote(
                 &ctx,
                 Cursor {
                     width: side,
@@ -294,6 +342,18 @@ mod tests {
             for dpi in [1., 1.5, 2.] {
                 // A 4K desktop fitted into a 1920 x 1080 physical window.
                 let fit = Vec2::splat(0.5 / dpi);
+                image.prepare(&ctx, fit, dpi);
+                let expected_px = f32::from(side / density) * dpi;
+                assert_eq!(
+                    image.texture.as_ref().unwrap().size_vec2(),
+                    Vec2::splat(expected_px)
+                );
+                let cached = image.bitmap.clone().unwrap();
+                image.prepare(&ctx, fit, dpi);
+                assert!(std::sync::Arc::ptr_eq(
+                    &cached,
+                    image.bitmap.as_ref().unwrap()
+                ));
                 let bounds = image.bounds(point, fit).unwrap();
                 assert_eq!(bounds.min, egui::pos2(96., 74.));
                 let extent = f32::from(side / density);

@@ -283,6 +283,23 @@ fn wheel(unit: Unit, delta: Vec2) -> Event {
 }
 
 #[test]
+fn windows_detents_follow_system_lines_without_scaling_precise_scroll() {
+    let mut h = Harness::default();
+    h.input.wheel_lines = Some(vec2(2., 3.));
+    let detent = wheel(Unit::Line, vec2(0.5, -1.));
+    assert_eq!(
+        h.frame(0., &[detent.clone(), wheel(Unit::Point, vec2(0., -0.5))]),
+        [
+            Output::Pixels(50, 80, -45., 135.),
+            Output::Pixels(50, 80, 0., 0.5)
+        ]
+    );
+    h.options.reverse_scroll = true;
+    h.input.studio = None;
+    assert_eq!(h.frame(0.1, &[detent]), [Output::Scroll(50, 80, -1, 3)]);
+}
+
+#[test]
 fn fractional_wheel_units_keep_each_axis_order_and_natural_direction() {
     use Output::Pixels;
     let mut h = Harness::default();

@@ -113,6 +113,9 @@ pub struct RemoteInput {
     buttons: u8,
     position: Option<(u16, u16)>,
     scroll: Vec2,
+    // Win32 LineDelta counts wheel detents. Other sources (including the
+    // legacy replay adapter) already provide logical scrolling units.
+    wheel_lines: Option<Vec2>,
     captured: bool,
     composing: bool,
     shortcuts: clipboard_keys::Capture,
@@ -130,6 +133,7 @@ impl RemoteInput {
     pub fn new(hwnd: isize) -> Self {
         Self {
             hwnd,
+            wheel_lines: Some(windows_wheel_lines()),
             releases: releases::Observer::new(hwnd),
             ..Self::default()
         }
@@ -676,18 +680,27 @@ impl RemoteInput {
                     {
                         self.modifiers(send, mapped(*modifiers, win));
                         let (px, py) = screen.map(pos);
+                        let (unit, delta) = match (*unit, self.wheel_lines) {
+                            (egui::MouseWheelUnit::Line, Some(lines)) => {
+                                let steps =
+                                    (*delta * lines).clamp(Vec2::splat(-48.), Vec2::splat(48.));
+                                if self.studio.is_some() {
+                                    // ARD encodes a full line as 45 points.
+                                    (egui::MouseWheelUnit::Point, steps * 45.)
+                                } else {
+                                    (*unit, steps)
+                                }
+                            }
+                            _ => (*unit, *delta),
+                        };
                         if self.studio.is_some() {
-                            let p = studio::pixels(*unit, *delta, options.reverse_scroll);
+                            let p = studio::pixels(unit, delta, options.reverse_scroll);
                             if p != Vec2::ZERO {
                                 send(Output::Pixels(px, py, p.x, p.y));
                             }
                         } else {
-                            let (x, y) = wheel_steps(
-                                &mut self.scroll,
-                                *unit,
-                                *delta,
-                                options.reverse_scroll,
-                            );
+                            let (x, y) =
+                                wheel_steps(&mut self.scroll, unit, delta, options.reverse_scroll);
                             if x != 0 || y != 0 {
                                 send(Output::Scroll(px, py, x, y));
                             }
@@ -1027,6 +1040,27 @@ impl RemoteInput {
             send(Output::Pointer(position.0, position.1, self.buttons));
         }
     }
+}
+
+fn windows_wheel_lines() -> Vec2 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+    };
+    let amount = |setting| {
+        let mut count = 0u32;
+        // SAFETY: both read-only settings write a single UINT.
+        if unsafe { SystemParametersInfoW(setting, 0, (&raw mut count).cast(), 0) } == 0 {
+            3.
+        } else if count == u32::MAX {
+            6. // Same page convention as wheel_steps.
+        } else {
+            count.min(48) as f32
+        }
+    };
+    egui::vec2(
+        amount(SPI_GETWHEELSCROLLCHARS),
+        amount(SPI_GETWHEELSCROLLLINES),
+    )
 }
 
 fn wheel_steps(
