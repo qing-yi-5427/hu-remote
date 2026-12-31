@@ -333,6 +333,27 @@ impl Exchange {
         blocked: bool,
     ) {
         let now = Instant::now();
+        // Explorer can keep focus during a drop. Only stage names for review
+        // against the grant that owned the target before this tick. setup()
+        // revokes a stale selection, and the panel requires focus to send.
+        if !blocked
+            && !profile.read_only
+            && !self.blocking()
+            && !self.busy()
+            && self.writable_for(c)
+        {
+            let dropped: VecDeque<_> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect()
+            });
+            if !dropped.is_empty() {
+                self.open(Page::Upload, profile);
+                self.selected = dropped;
+            }
+        }
         self.setup(ctx, c, profile);
         let auto_allowed = self.focused
             && self.writable_for(c)
@@ -361,19 +382,6 @@ impl Exchange {
             self.read_until = None;
             self.finder_due = None;
             self.status("请先激活查看窗口。");
-        }
-        if self.focused && self.writable_for(c) && !blocked && !self.blocking() && !self.busy() {
-            let dropped: VecDeque<_> = ctx.input(|i| {
-                i.raw
-                    .dropped_files
-                    .iter()
-                    .filter_map(|f| f.path.clone())
-                    .collect()
-            });
-            if !dropped.is_empty() {
-                self.open(Page::Upload, profile);
-                self.selected = dropped;
-            }
         }
         if let Some(worker) = &self.worker
             && let Some(result) = worker.poll()

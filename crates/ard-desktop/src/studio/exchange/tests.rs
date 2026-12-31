@@ -664,12 +664,28 @@ fn encrypted_loopback() {
     let bytes: Vec<u8> = (0..2_097_153u32)
         .map(|n| (n.wrapping_mul(73) ^ (n >> 9)) as u8)
         .collect();
-    exchange.open(Page::Upload, &profile);
+    let mut drop = egui::RawInput {
+        focused: false, // Explorer can still own foreground at drop time.
+        ..Default::default()
+    };
     for (name, n) in [("0.txt", 0), ("界限.dat", 32769), (final_name, bytes.len())] {
         let path = tmp.path().join(name);
         std::fs::write(&path, &bytes[..n]).unwrap();
-        exchange.selected.push_back(path);
+        drop.dropped_files.push(egui::DroppedFile {
+            path: Some(path),
+            ..Default::default()
+        });
     }
+    // A newly granted session must not inherit another window's proposal.
+    exchange.revoke(c);
+    let _ = ctx.run(drop.clone(), |ctx| exchange.tick(ctx, c, &profile, false));
+    assert!(exchange.writable_for(c) && exchange.selected.is_empty());
+    let _ = ctx.run(drop.clone(), |ctx| exchange.tick(ctx, c, &profile, true));
+    assert!(!exchange.blocking() && exchange.selected.is_empty());
+    let _ = ctx.run(drop, |ctx| exchange.tick(ctx, c, &profile, false));
+    assert_eq!(exchange.page, Some(Page::Upload));
+    assert_eq!(exchange.selected.len(), 3);
+    assert!(!exchange.focused && !exchange.busy() && exchange.uploaded.is_empty());
     exchange.next_upload(&ctx, c);
     pump(&mut exchange);
     assert_eq!(

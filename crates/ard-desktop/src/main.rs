@@ -1527,7 +1527,7 @@ fn main() -> eframe::Result {
             .with_inner_size(initial_size)
             .with_min_inner_size(min_size)
             .with_decorations(false)
-            .with_drag_and_drop(false)
+            .with_drag_and_drop(!cfg!(feature = "legacy"))
             .with_icon(icon.clone()),
         centered: true,
         ..Default::default()

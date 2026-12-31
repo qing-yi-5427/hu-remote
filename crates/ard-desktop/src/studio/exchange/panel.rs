@@ -106,6 +106,13 @@ impl Exchange {
             });
             theme::modal_body(ui, 520., title, |ui| {
                 self.feedback(ui);
+                if page == Page::Upload
+                    && !self.focused
+                    && !self.busy()
+                    && !self.selected.is_empty()
+                {
+                    theme::hint(ui, t("请先激活查看窗口。"));
+                }
                 ui.add_enabled_ui(
                     !self.busy()
                         && self
