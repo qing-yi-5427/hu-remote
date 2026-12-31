@@ -201,6 +201,42 @@ fn protected_rtp_before_answer_and_epoch_rollover() {
 }
 
 #[test]
+fn geometry_request_buffers_only_feedback_and_yields_to_answer_or_timeout() {
+    let gate = FeedbackGate::default();
+    let (peer, session) = Peer::open();
+    let mut session = session.with_feedback_gate(&gate);
+    session.stage(1, &keys(1)).unwrap();
+    session.commit(config(1)).unwrap();
+
+    // Use a future start for the simulated handover, independent of OS scheduling.
+    gate.begin_resize(Instant::now() + TIMEOUT);
+    session.stage(2, &keys(2)).unwrap();
+    peer.send(1, "1-v65535");
+    let events = pump(&mut session, 1);
+    assert!(matches!(&events[..], [MediaEvent::Video(p)] if p.generation == 1));
+    peer.expect_empty(1);
+    let answer = gate.answer();
+    gate.end_resize();
+    session.poll(|_| {}).unwrap();
+    peer.expect_empty(1);
+    session.abort(2);
+    drop(answer);
+    session.poll(|_| {}).unwrap();
+    assert_eq!(peer.recv(1), vector("1-ack65535"));
+
+    // A missing answer cannot starve the original stream.
+    let start = Instant::now();
+    gate.begin_resize(start);
+    let until = gate.resize_until().unwrap();
+    assert!(until > start && until <= start + Duration::from_millis(100));
+    gate.begin_resize(start - Duration::from_millis(101));
+    session.stage(3, &keys(2)).unwrap();
+    peer.send(1, "1-v0");
+    pump(&mut session, 1);
+    assert_eq!(peer.recv(1), vector("1-ack0"));
+}
+
+#[test]
 fn unresolved_answers_defer_retries_and_rejection_preserves_old_feedback_order() {
     let gate = FeedbackGate::default();
     let (peer, session) = Peer::open();

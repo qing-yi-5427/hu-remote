@@ -16,7 +16,7 @@ use super::{
     rtp::Rtp, timing::Timeline, transport::Transport, video::VideoAssembler,
 };
 
-const RATE_INTERVAL: Duration = Duration::from_millis(50);
+pub(super) const RATE_INTERVAL: Duration = Duration::from_millis(50);
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 pub enum MediaEvent {

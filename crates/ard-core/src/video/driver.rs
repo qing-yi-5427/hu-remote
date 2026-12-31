@@ -128,6 +128,8 @@ impl<'a> Driver<'a> {
                 }
                 Action::Ports(ports) => self.worker()?.set_ports(ports)?,
                 Action::Activate(stream) => {
+                    // The reader's answer guard now follows the worker commit.
+                    self.route.feedback.end_resize();
                     if self.route.activated(stream, stats) {
                         publish_video(self.shared, stream);
                         self.worker()?.commit_answer(stream, pending.take())?;
@@ -140,6 +142,7 @@ impl<'a> Driver<'a> {
                 }
                 Action::RequestIntra { generation } => self.worker()?.full_intra(generation)?,
                 Action::Abandon { generation } => {
+                    self.route.feedback.end_resize();
                     self.route.abandoned(generation);
                     if let Some(worker) = &self.media {
                         let _ = worker.abort(generation);
@@ -384,6 +387,7 @@ impl<'a> Driver<'a> {
                     .is_some_and(|s| s.state() == State::Streaming && !s.reoffering())
                     && self.route.begin_resize(request, pointer.buttons_down())?
                 {
+                    self.route.feedback.begin_resize(Instant::now());
                     self.send(&virtual_display_message(Some(request))?)?;
                     self.feed(Input::Reoffer)?;
                 } else if !self.route.hp() && self.route.exchange() {

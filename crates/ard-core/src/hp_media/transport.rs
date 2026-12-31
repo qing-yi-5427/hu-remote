@@ -349,14 +349,24 @@ impl MediaSession {
 
     pub(super) fn wait_for(&self, now: Instant) -> Option<Duration> {
         if !self.ready.is_empty() {
-            Some(Duration::ZERO)
-        } else if !self.transport.outgoing.is_empty() {
-            Some(RETRY)
-        } else {
-            self.stream
-                .as_ref()
-                .map(|s| s.deadline().saturating_duration_since(now))
+            return Some(Duration::ZERO);
         }
+        let media = self.stream.as_ref().map(Stream::deadline);
+        let next = if self.transport.outgoing.is_empty() {
+            media?
+        } else {
+            // A geometry request is not a blocked socket. Commit and abort
+            // wake the worker; keep audio and reports on their own deadlines.
+            let retry = self
+                .transport
+                .feedback_gate
+                .as_ref()
+                .and_then(FeedbackGate::resize_until)
+                .filter(|&until| until > now)
+                .unwrap_or(now + RETRY);
+            media.map_or(retry, |at| at.min(retry))
+        };
+        Some(next.saturating_duration_since(now))
     }
 
     pub(super) fn pump(
