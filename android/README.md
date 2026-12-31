@@ -2,9 +2,9 @@
 
 「互」支持外接键盘、鼠标和键盘盖触控板。首次使用建议先做[触控板自测](#键盘触控板和鼠标)，确认 Android 能传给应用的触点数。手机、折叠屏和分屏窗口会按实际可用宽度调整导航、设备列表、表单和会话工具栏。界面支持浅色、深色和跟随系统，提供八种语言。
 
-v0.4.0 需要 Android 11 或以上，使用 Kotlin 原生界面和 Rust 会话核心，运行时无需 Android System WebView。[本版验证范围](../docs/native/README.md) · [历史实测](tests/acceptance.md)
+需要 Android 11 或以上，使用 Kotlin 原生界面和 Rust 会话核心，运行时无需 Android System WebView。[本版验证范围](../docs/native/README.md) · [历史实测](tests/acceptance.md)
 
-下载 [hu-android-0.4.0.apk](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.4.0/hu-android-0.4.0.apk)。使用正式版时请直接覆盖安装，保留设备和设置。若系统提示签名冲突，请先核实原有渠道，避免卸载导致数据丢失。开发预览和正式版的包名、签名和应用数据独立。
+从[最新正式版](https://github.com/qing-yi-5427/hu-remote/releases/latest)下载 `hu-android-版本号.apk`。使用正式版时请直接覆盖安装，保留设备和设置。若系统提示签名冲突，请先核实原有渠道，避免卸载导致数据丢失。开发预览和正式版的包名、签名和应用数据独立。
 
 ## 第一次连接
 
@@ -93,27 +93,33 @@ v0.4.0 需要 Android 11 或以上，使用 Kotlin 原生界面和 Rust 会话�
 
 ## 从仓库根目录构建
 
-Windows 上需要 PowerShell 7、JDK 17、Android SDK 35、Build Tools 35 或以上、NDK r28 或以上、Rust stable、cargo-ndk 和 Python 3.11 或以上。使用 `ANDROID_HOME` 指定 SDK，或使用默认的本地 Android SDK 目录。Windows 客户端另需 [Windows 构建环境](../WINDOWS.md)。运行完整测试还需要 Node 24、Python cryptography 和带 libx264 的 FFmpeg。
+Windows 上需要 PowerShell 7、JDK 17、Android SDK 35、Build Tools 35 或以上、NDK r28 或以上、Rust stable、cargo-ndk 和 Python 3.11 或以上。使用 `ANDROID_HOME` 指定 SDK，或使用默认的本地 Android SDK 目录。即使只构建 Android，编译本地解码器也需要 Git for Windows、Visual Studio 2022 C++ 生成工具、Windows SDK 和支持解压 `.tar.zst` 的 `tar.exe`。另见 [Windows 构建环境](../WINDOWS.md)。
+
+运行测试时，先安装共享 Python 依赖，准备支持 libx264、libx265 的 FFmpeg 和 ffprobe。旧版脚本对照还需要 Node 24。
 
 ```powershell
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 cargo install cargo-ndk --locked
 ./build.ps1 Android
-./build.ps1 Both -Test
+
+# 测试
+python -m pip install cryptography paramiko Pillow pywin32 pefile
+./build.ps1 Android -CheckOnly
+./build.ps1 Android -AndroidVariant Debug -Test
 ```
 
 首次构建会获取依赖，Windows 同时构建需要安装 pefile。可用 `-OutputDirectory` 指定新的目标目录。默认 APK 位于 `dist/platforms/android`，Windows 便携包位于 `dist/platforms/native-windows`。离线重建需要已缓存的依赖和 `-MakePackage`、`-NasmPackage` 指定的已校验工具包。已有相同 ABI 的音频解码库及源码包时可用 `-ReuseAac`。
 
 | 构建 | 应用 ID | 说明 |
 | --- | --- | --- |
-| 默认 Preview | `top.qyvega.hu.nativeqa.preview` | 不可调试，使用本机调试签名。输出 `android/hu-android-0.4.0-preview.apk` 和 SHA-256 文件。 |
-| `-AndroidVariant Debug -TabletMedia` | `top.qyvega.hu.nativeqa.debug` | 包含离线测试入口和本地生成的媒体样本，同时编译 AndroidTest。 |
-| `-AndroidVariant Release` | `top.qyvega.hu` | 使用独立正式密钥，输出 `android/hu-android-0.4.0.apk` 和 SHA-256 文件。 |
+| 默认 Preview | `top.qyvega.hu.nativeqa.preview` | 不可调试，使用本机调试签名。输出 `android/hu-android-版本号-preview.apk` 和 SHA-256 文件。 |
+| `-AndroidVariant Debug` | `top.qyvega.hu.nativeqa.debug` | 同时编译 AndroidTest。测试样本只进入测试包。 |
+| `-AndroidVariant Release` | `top.qyvega.hu` | 使用独立正式密钥，输出 `android/hu-android-版本号.apk` 和 SHA-256 文件。 |
 
-两端以根目录 `Cargo.toml` 的 `workspace.package.version` 为准。Android 的 `versionCode` 等于主版本号 × 1,000,000 ＋ 次版本号 × 1,000 ＋ 修订号，v0.4.0 对应 4000。次版本和修订号各占三位。应用只接受同一渠道中版本更高、摘要及签名均匹配的更新。
+两端以根目录 `Cargo.toml` 的 `workspace.package.version` 为准。Android 的 `versionCode` 等于主版本号 × 1,000,000 ＋ 次版本号 × 1,000 ＋ 修订号，v0.4.2 对应 4002。次版本和修订号各占三位。应用只接受同一渠道中版本更高、摘要及签名均匹配的更新。
 
 在已配置的 Windows 发布账户上执行 `./build.ps1 Both -Test -AndroidVariant Release -OutputDirectory dist/signed`。脚本在仓库外读取本地密钥库，用当前 Windows 账户解开口令，并核对签名证书指纹。也可由发布环境提供 `HU_SIGN_FILE`（密钥库绝对路径）、`HU_SIGN_ALIAS`、`HU_SIGN_PASSWORD` 和可选的 `HU_KEY_PASSWORD`。未配置密钥时构建会停止。请勿将签名材料提交到仓库或附在安装包中。
 
 客户端共用 `ard-core` 和 `ard-resolve`。Android 的 Kotlin 界面与平台能力位于 `app`，Rust 和 JNI 位于 `relay`。发布包检查三种 ABI、16 KiB 对齐、签名和开源许可，排除浏览器类和脚本资源。旧查看器仅用于对照测试。
 
-加上 `-Test` 可运行 Android 单元测试和 Lint。模拟器及真机验证见[原生客户端验证记录](../docs/native/android.md)与[媒体基准](tests/media.md)。
+加上 `-Test` 运行 Python、Rust、Kotlin 测试和 Lint。只运行 Python 快速检查可用 `-CheckOnly`。参见[原生回环验收](tests/LOOPBACK.md#原生版)、[客户端验证记录](../docs/native/android.md)和[旧版对照](tests/media.md)。

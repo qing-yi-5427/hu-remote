@@ -117,7 +117,7 @@ def runtime_crates(native=False):
         def cargo(command, *args):
             return subprocess.check_output(
                 ["cargo", command, "--locked", "--offline",
-                 *(["--no-default-features"] if native else []), *args], cwd=ANDROID / "relay")
+                 *(["--no-default-features"] if native else ["--features", "legacy"]), *args], cwd=ANDROID / "relay")
 
         # metadata includes build- and dev-only edges. Use the actual target
         # library graph to exclude tests, proc macros and host tools.

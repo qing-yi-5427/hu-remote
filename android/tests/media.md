@@ -1,4 +1,6 @@
-# Android 离线媒体基准
+# Android 旧版 WebView 离线媒体基准
+
+当前发布版请使用[原生回环验收](LOOPBACK.md#原生版)。以下套件保留用于新旧实现对照。
 
 该测试通过应用内 WebView 播放本地生成的 H.264 图案与静音 AAC-ELD 数据，运行实际的解码、分区调度、画面提交和音轨代码。测试页和码流只加入 debug 包。全链路传输另由 `HpLoopbackAndroidTest` 验证。
 
@@ -10,7 +12,7 @@
 node --test android/tests/media.test.mjs
 python -B android/tests/media-fixtures.py --tablet
 ./android/build-relay.ps1 -Offline
-./android/gradlew.bat --offline -p android :app:assembleDebug :app:assembleDebugAndroidTest
+./android/gradlew.bat --offline -p android -PhuNative=false :app:assembleDebug :app:assembleDebugAndroidTest
 ```
 
 省略 `--tablet` 时只生成 1920×1080。带该参数时同时生成 2728×1818 和 3408×2272。测试码流存放在 `android/app/build/generated/mediaFixtures`，可随构建目录一起清理。
@@ -220,7 +222,7 @@ python -B android/tests/mac_fixture.py --once --motion-fps 60 --motion-key-echo 
 Gradle 单测覆盖回执顺序、批量上限、并发和页面重载隔离。Node 媒体测试另覆盖旧版回执、跨端交错到达的跳帧通知和实际提交确认。
 
 ```powershell
-./android/gradlew.bat --offline -p android :app:testDebugUnitTest --tests 'top.qyvega.hu.media.*'
+./android/gradlew.bat --offline -p android -PhuNative=false :app:testDebugUnitTest --tests 'top.qyvega.hu.media.*'
 node --test android/tests/media.test.mjs
 ```
 
@@ -235,7 +237,7 @@ node --test android/tests/media.test.mjs
 接收线程在 WebSocket 写入受阻时继续暂存两个通道的数据。队列容量固定，满后等待可用空间，不覆盖旧包。持续过载仍可能耗尽系统的套接字缓冲区。用下面的测试检查停读恢复和直接取消两条路径。
 
 ```powershell
-cargo test --release --locked --offline --manifest-path android/relay/Cargo.toml media::schedule_tests
+cargo test --release --locked --offline --manifest-path android/relay/Cargo.toml --features legacy media::schedule_tests
 ```
 
 应用里的「媒体拒收」取自高性能会话报告的接收校验失败计数。原生批次只在附有有效载荷时更新这个值，尾部全被拒收时可能滞后。完整回环测试另外轮询本机中继并记录 `maxRejected`，同时校验反馈、重协商和组帧停顿。真机排查时建议一起记录输出回调、提交和 SurfaceFlinger 的呈现间隔，按相同刷新率和窗口时长对照。

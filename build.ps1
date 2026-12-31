@@ -175,7 +175,7 @@ try {
         if ($Test -and $Legacy) {
             $scripts = Get-ChildItem -Path 'android/tests/*.mjs' | Where-Object Name -ne 'hp-loopback.mjs'
             Invoke-HuTool node (@('--test')+$scripts.FullName)
-            Invoke-HuTool cargo @('test','--release','--manifest-path','android/relay/Cargo.toml','--locked','--','--include-ignored')
+            Invoke-HuTool cargo @('test','--release','--manifest-path','android/relay/Cargo.toml','--locked','--features','legacy','--','--include-ignored')
         } elseif ($Test) {
             Invoke-HuTool cargo @('test','--manifest-path','android/relay/Cargo.toml','--locked','--no-default-features')
         }

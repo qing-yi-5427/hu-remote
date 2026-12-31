@@ -33,6 +33,7 @@ try {
     foreach ($arch in $Abi) { $arguments += @('-t', $arch) }
     $arguments += @('build', '--release', '--locked')
     if ($Native) { $arguments += '--no-default-features' }
+    else { $arguments += @('--features', 'legacy') }
     if ($Offline) { $arguments += '--offline' }
     & python -B (Join-Path $PSScriptRoot '../tools/native_build.py') @arguments
     if ($LASTEXITCODE -ne 0) { throw 'Could not build Android relay.' }

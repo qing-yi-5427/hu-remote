@@ -2,14 +2,41 @@
 
 在仓库根目录用 PowerShell 执行。所有服务只绑定 127.0.0.1。标准会话和高性能会话都用临时 RSA 密钥和模拟账户，文件传输仅在内存中进行。测试无需 Mac，也不应填入任何真实账号。连接真实 Mac 前需另行征得用户同意。
 
-## Windows 主机
+## 原生版
+
+新检出先按[构建环境](../README.md#从仓库根目录构建)安装依赖。快速检查不连接设备，也不需要签名密钥。已下载依赖时可以给构建命令加 `-Offline`。
+
+```powershell
+./build.ps1 Android -CheckOnly
+cargo test --locked --manifest-path android/relay/Cargo.toml
+./build.ps1 Android -AndroidVariant Debug -Test
+```
+
+完整套件还会校验预览 APK、解码器源码和两个专用测试包。使用一次性、无个人数据的 Android 模拟器，关闭主机剪贴板共享，开启飞行模式、关闭 Wi-Fi 并解锁。测试会修改模拟器剪贴板和调试应用的偏好。以下示例使用同一构建生成的两个调试 APK，替换为自己的模拟器序列号。每轮使用新的报告文件名。
+
+```powershell
+./android/build-native.ps1 -IncludeTests -IncludeProbe -IncludeObserver
+$serial = 'emulator-5554'
+$apk = 'android/app/build/native/outputs/apk'
+adb -s $serial install -r -t "$apk/debug/app-debug.apk"
+adb -s $serial install -r -t "$apk/androidTest/debug/app-debug-androidTest.apk"
+python -B android/tests/native_validate.py --disposable-emulator $serial --report android/.qa/run.json --summary android/.qa/summary.json
+```
+
+建议使用 2160×1440、260 dpi 的 x86_64 平板模拟器。先核对自动化是否完整、安装包是否未变，再看性能数字。模拟器通过不能替代真机、真实 Mac 或无线网络验收。原始报告保留在本地，分享前请核查脱敏摘要。
+
+## 旧版 WebView 对照
+
+下列 Windows 主机、调试包和媒体回环步骤仅针对旧查看器。为旧版显式选择 `-Legacy`，它的目录和测试包名与上面的原生版不同。
+
+### Windows 主机
 
 准备 Node 24、Python 3.11+ 与 cryptography、支持 libx264 的 ffmpeg，以及已缓存 android/relay/Cargo.lock 依赖的 Rust 工具链。Python 解释器可通过 HU_PYTHON 指定。留出本机 UDP 5900 和 5901 给高性能测试，避免同时启动多个同类测试。
 
 ```
 python -B android/tests/media-fixtures.py --tablet
 node --test android/tests/mac-fixture.test.mjs
-cargo test --offline --locked --manifest-path android/relay/Cargo.toml --release -- --include-ignored --nocapture
+cargo test --offline --locked --manifest-path android/relay/Cargo.toml --features legacy --release -- --include-ignored --nocapture
 ```
 
 标准测试走共享和虚拟两种会话，校验四个色块、主机身份变更、错误密码、输入、文本和图片剪贴板、Finder 选取及文件往返。高性能测试由 Rust 启动私有中继和 Node 查看器，Python 响应加密登录与媒体协商。Node 使用实际共享查看器组帧，再用 FFmpeg 检查 H.264 可解码性和各分带色标，并用随包的 AAC-ELD 解码器检查立体声静音帧。此流程没有显示设备，不能度量屏幕刷新率。
@@ -18,9 +45,9 @@ cargo test --offline --locked --manifest-path android/relay/Cargo.toml --release
 
 ```
 $env:HU_HP_SIZE = '2728x1818'
-cargo test --offline --locked --manifest-path android/relay/Cargo.toml --release -- --ignored --exact tests::high_performance_loopback --nocapture
+cargo test --offline --locked --manifest-path android/relay/Cargo.toml --features legacy --release -- --ignored --exact tests::high_performance_loopback --nocapture
 $env:HU_HP_SIZE = '3408x2272'
-cargo test --offline --locked --manifest-path android/relay/Cargo.toml --release -- --ignored --exact tests::high_performance_loopback --nocapture
+cargo test --offline --locked --manifest-path android/relay/Cargo.toml --features legacy --release -- --ignored --exact tests::high_performance_loopback --nocapture
 Remove-Item Env:HU_HP_SIZE
 ```
 
@@ -30,7 +57,7 @@ Remove-Item Env:HU_HP_SIZE
 python -B android/tests/media-fixtures.py --uhd
 $env:HU_HP_SIZE = '3840x2160'
 try {
-    cargo test --offline --locked --manifest-path android/relay/Cargo.toml --release -- --ignored --exact tests::high_performance_loopback --nocapture
+    cargo test --offline --locked --manifest-path android/relay/Cargo.toml --features legacy --release -- --ignored --exact tests::high_performance_loopback --nocapture
 } finally {
     Remove-Item Env:HU_HP_SIZE
 }
@@ -135,7 +162,7 @@ adb -s $device shell am instrument -w -e huMacFixture true -e huSyntheticClipboa
 建议使用已启动的 2160×1440、260 dpi 一次性平板模拟器。开启飞行模式并单独关闭 Wi-Fi，保持模拟器屏幕已解锁。请勿在带有个人数据的模拟器上运行，测试会改写测试应用的偏好和模拟器剪贴板。请使用自己的模拟器序列号。
 
 ```powershell
-./build.ps1 Android -Offline -AndroidVariant Debug -TabletMedia
+./build.ps1 Android -Legacy -Offline -AndroidVariant Debug -TabletMedia
 adb -s emulator-5574 install -t -r android/app/build/outputs/apk/debug/app-debug.apk
 adb -s emulator-5574 install -t -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 python -B android/tests/tablet.py --disposable-emulator emulator-5574 --repeat-media
