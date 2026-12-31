@@ -596,8 +596,7 @@ fn pump(
             }
             Event::Clipboard(value) => notify(env, listener, 2, 0, Some(&value), None)?,
             Event::ClipboardChanged => notify(env, listener, 3, 0, None, None)?,
-            // Android publishes eagerly and has no foreground Windows copy ticket.
-            Event::ClipboardDataNeeded => continue,
+            Event::ClipboardDataNeeded => notify(env, listener, 20, 0, None, None)?,
             Event::ClipboardTooLarge => notify(env, listener, 14, 0, None, None)?,
             Event::ClipboardUnavailable => notify(env, listener, 4, 0, None, None)?,
             Event::Cursor(cursor) => {

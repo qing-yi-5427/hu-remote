@@ -229,7 +229,6 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
             if (data.itemCount == 0) return
             a.main.removeCallbacks(retryCopy)
             retries = 0
-            stamp = desc.timestamp
             val item = data.getItemAt(0)
             val msg = JSONObject().put("manual",force)
             if (desc.hasMimeType("image/*") && item.uri?.scheme=="content") {
@@ -242,10 +241,32 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
                 require(text.length<=262144 && '\u0000' !in text)
                 msg.put("text",text)
             }
+            stamp = desc.timestamp
             s.command("local",msg)
         }.onFailure {
             if (force) a.notice(t("剪贴板不可用"))
             else if (pendingCopy.active(SystemClock.elapsedRealtime())) retrySync()
+        }
+    }
+
+    // The caller already has the text it published. Keep only permission
+    // and identity here. A server request cannot select a new clipboard.
+    internal fun textRefillPermit(): ((String) -> Boolean)? {
+        if (!syncing || !focused() || stamp < 0) return null
+        val grant = access.snapshot() ?: return null
+        val focus = focusVersion
+        val sequence = clipSequence
+        val issued = stamp
+        val until = SystemClock.elapsedRealtime() + 2000
+        return { sent ->
+            syncing && !localCopyPending && focus == focusVersion && sequence == clipSequence &&
+                stamp == issued && focused() && access.valid(grant) && SystemClock.elapsedRealtime() < until &&
+                runCatching {
+                    if (dataClass?.timestamp != issued) return@runCatching false
+                    val data = clip.primaryClip ?: return@runCatching false
+                    data.description.timestamp == issued && data.description.label?.toString() != marker &&
+                        data.itemCount > 0 && data.getItemAt(0).text?.toString() == sent
+                }.getOrDefault(false)
         }
     }
 
@@ -270,17 +291,21 @@ internal class Exchange(a: MainActivity, private val s: RemoteSession) : Design(
         }.onFailure { a.notice(t("剪贴板不可用")) }
     }
 
+    internal fun setClipboardSync(enabled: Boolean) {
+        if (syncing == enabled) return
+        syncing = enabled
+        clipSequence++
+        queuedNativeCopy = 0L
+        pendingCopy.cancel()
+        a.prefs.set("sync", enabled)
+        s.command("sync")
+        s.afterFocus { start() }
+    }
+
     fun clipboard() {
         val grant=access.snapshot() ?: return
         panel(t("剪贴板")) {
-            body.add(switch("自动同步剪贴板",syncing) {
-                syncing=it
-                queuedNativeCopy=0L
-                pendingCopy.cancel()
-                a.prefs.set("sync",it)
-                s.command("sync")
-                s.afterFocus { start() }
-            })
+            body.add(switch("自动同步剪贴板", syncing, ::setClipboardSync))
             option("send",t("发送本机剪贴板")) { s.afterFocus { if (access.valid(grant)) syncLocal(true) } }
             option("down",t("读取 Mac 剪贴板")) { s.afterFocus { if (access.valid(grant)) s.command("remote") } }
             body.add(hint(t("同步会话中的文字、PNG 和 JPEG 图片，单张不超过 8 MiB。")).apply { pad(9) })

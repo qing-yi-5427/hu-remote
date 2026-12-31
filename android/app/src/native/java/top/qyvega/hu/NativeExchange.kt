@@ -38,6 +38,7 @@ internal class NativeExchange(
     )
     private var revision = 0L
     private var lastText: String? = null
+    private var refill: ((String) -> Boolean)? = null
     private var registration = 0L
     private var confirmAt = 0L
     private var copyExpires = 0L
@@ -105,6 +106,7 @@ internal class NativeExchange(
     private fun invalidate() {
         revision++
         cancelCopy()
+        refill = null
         lastText = null
         SessionNative.invalidate(handle, epoch, true)
         preparingImage = false
@@ -192,6 +194,7 @@ internal class NativeExchange(
             Purpose.MANUAL -> msg.put("manual", true)
             Purpose.FINDER -> return
         }
+        refill = null
         lastText = text
         fire("text", msg)
     }
@@ -203,7 +206,10 @@ internal class NativeExchange(
         if (data.has("text")) {
             val value = data.getString("text")
             sentClipboard = SessionNative.clipboard(handle, epoch, value, !manual)
-            if (sentClipboard) lastText = value
+            if (sentClipboard) {
+                lastText = value
+                refill = exchange.textRefillPermit()
+            }
             if (!sentClipboard) fire("clipError") else if (manual) fire("clipSent")
             return
         }
@@ -227,9 +233,28 @@ internal class NativeExchange(
         }
     }
 
+    fun supplyPrevious() {
+        val permitted = refill ?: return
+        refill = null
+        val sent = lastText ?: return
+        if (permitted(sent) && automatic) {
+            SessionNative.clipboard(handle, epoch, sent, false)
+        }
+    }
+
     fun beforePaste(resume: (Boolean) -> Unit) {
         if (!active) return resume(false)
-        if (!exchange.syncing || !preparingImage) return resume(!exchange.syncing || sentClipboard)
+        if (!exchange.syncing) return resume(true)
+        if (finder) return resume(false)
+        // ClipboardService can already hold a new copy while its listener
+        // is still queued behind V. Preserve the normal copy and image fences.
+        // With no new local clip, leave an in-flight Mac Cmd+C alone.
+        // Polling an empty clipboard here would schedule a retry and eat V.
+        if (!exchange.automaticWriteAllowed()) {
+            exchange.syncLocal(false)
+            if (!exchange.automaticWriteAllowed()) return resume(false)
+        }
+        if (!preparingImage) return resume(sentClipboard)
         paste = resume
         ui.postDelayed(pasteTimeout, 5000)
     }

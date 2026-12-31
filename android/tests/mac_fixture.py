@@ -35,6 +35,8 @@ BGRX = struct.pack(">BBBB3H3B3x", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
 TEXT = "Hu·回环 📋".encode()
 EXPECTED_TEXT = "Hu→Mac".encode()
 COPY_SEED = "Hu·copy-seed".encode()
+PASTE_SEED = "Hu·paste\n新副本 📋".encode()
+PASTE_ACK = "Hu·paste-ok".encode()
 FILE = b"Hu Android file round-trip\n"
 SELECTION = b"/Users/fixture/Downloads/hu-loopback.txt"
 MAX_FILE = 16 * 1024 * 1024
@@ -428,6 +430,11 @@ class Session:
                 self.stats["copyCommands"] += 1
                 self.text = f"Hu·copy-{self.stats['copyCommands']}".encode()
                 self.image = None
+            elif symbol == 118 and self.text == PASTE_SEED and self.held.intersection(modifiers["cmd"]):
+                # Only a V down *after* the upload can request a refill.
+                # Repeat the request to catch feedback loops.
+                self.stats["pasteRequests"] = 2
+                self.send(state(3) + state(3))
             elif (symbol == 99 and self.held.intersection(modifiers["cmd"]) and
                     self.held.intersection(modifiers["opt"])):
                 # Finder's Copy as Pathname. Never inspect the real clipboard.
@@ -584,9 +591,18 @@ class Session:
             if uti == TEXT_UTI:
                 self.image = None
                 self.stats["clipboardToMac"] += 1
+                check(value != "Hu·paste-private".encode(), "disabled-clipboard-write")
                 if value == EXPECTED_TEXT:
                     self.stats["matchingText"] += 1
                     self.text = EXPECTED_TEXT
+                elif value == PASTE_SEED:
+                    if self.stats.get("pasteRequests"):
+                        check("pasteRefilled" not in self.stats, "repeated-clipboard-refill")
+                        self.stats["pasteRefilled"] = True
+                        self.text = PASTE_ACK
+                        self.send(state(2))
+                    else:
+                        self.text = PASTE_SEED
                 elif value == COPY_SEED:
                     # Opt in per session. Re-sending the seed must not rewind
                     # the sequence and let a previous copy pass a later check.

@@ -66,6 +66,14 @@ class CopyFixture(unittest.TestCase):
         self.assertNotIn("copySeeds", self.session.stats)
         self.assertNotIn("copyCommands", self.session.stats)
 
+    def test_pending_paste_checks_order_and_accepts_only_one_refill(self):
+        text = upload(peer.PASTE_SEED)
+        self.assertEqual(self.dispatch(chord(CMD, ord("v")) + text), [])
+        self.assertEqual(self.dispatch(chord(CMD, ord("v"))), [peer.state(3) * 2])
+        self.assertEqual(self.dispatch(text + PULL), [peer.state(2), peer.pasteboard(peer.PASTE_ACK)])
+        with self.assertRaises(peer.ProtocolError):
+            self.dispatch(text)
+
     def test_no_copy_for_other_keys_and_finder_still_notifies(self):
         self.dispatch(SYNC + upload(SEED))
         for keys in [(C,), (CTRL, C), (CMD, SHIFT, C), (CMD, ord("v"))]:

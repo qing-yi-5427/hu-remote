@@ -22,7 +22,7 @@ CLOCK_TARGETS = {
     "baseline": "top.qyvega.hu.nativeqa.resizeclock.debug",
     "candidate": "top.qyvega.hu.nativeqa.resizeclock.candidate.debug",
 }
-NATIVE_TESTS = 51
+NATIVE_TESTS = 52
 RUNNER = DEBUG_PACKAGE + ".test/androidx.test.runner.AndroidJUnitRunner"
 SWITCHES = ("huMacFixture", "huSyntheticClipboard", "huSshFixture", "huUi", "huMedia",
             "huHpFixture", "huWindow", "huDiscoveryUi", "huPip")

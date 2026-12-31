@@ -326,6 +326,7 @@ internal class Viewer(
             }
             2 -> exchange?.reply(text)
             3 -> exchange?.changed()
+            20 -> exchange?.supplyPrevious()
             4 -> exchange?.reply(null)
             5 -> {
                 val w = (number ushr 48).toInt()
