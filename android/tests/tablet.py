@@ -642,10 +642,10 @@ class Tablet:
 
     def __init__(self, serial, native=False, *, resize_clock=False):
         self.native = native
-        if resize_clock and not native:
-            raise ValueError("Use the isolated native clock build")
+        slot = "baseline" if resize_clock is True else resize_clock
+        if slot is not False and (not native or slot not in CLOCK_TARGETS):
+            raise ValueError("Use an isolated native clock build")
         if native:
-            slot = "baseline" if resize_clock is True else resize_clock
             self.package = CLOCK_TARGETS[slot] if slot else NATIVE_PACKAGE
             self.runner = self.package + ".test/androidx.test.runner.AndroidJUnitRunner"
         if not re.fullmatch(r"emulator-\d{4,5}", serial):

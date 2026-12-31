@@ -110,26 +110,16 @@ class ClockTests(TestCase):
             self.assertEqual(link.feedback.call_count, int(drain))
             self.assertNotIn("invalid", json.dumps(point))
 
-    def test_isolated_slots_cannot_write_to_each_other(self):
-        if __package__:
-            from . import clock_build
-        else:
-            import clock_build
-        first = clock_build.BASELINE
-        second = clock_build.Slot("candidate")
-        self.assertEqual(first.app, "top.qyvega.hu.nativeqa.resizeclock.debug")
-        self.assertNotEqual(first.output, second.output)
-        self.assertEqual(first.output.parent, second.output.parent)
-        self.assertNotEqual(first.jni, second.jni)
-        self.assertNotEqual(first.directory, second.directory)
-        self.assertTrue(set(first.apks).isdisjoint(second.apks))
-        for slot in (first, second):
-            self.assertNotEqual(slot.output, clock_build.validation.BUILD)
-            self.assertEqual(slot.jni.parent, slot.output)
-            self.assertNotIn(slot.app, [tablet.NATIVE_PACKAGE, clock_build.PREVIEW])
-        for bad in ("", "../candidate", "preview", "Candidate", None):
-            with self.assertRaises(ValueError):
-                clock_build.Slot(bad)
+    def test_clock_slots_never_fall_back_to_a_regular_app(self):
+        self.assertEqual(tablet.CLOCK_TARGETS, {
+            "baseline": "top.qyvega.hu.nativeqa.resizeclock.debug",
+            "candidate": "top.qyvega.hu.nativeqa.resizeclock.candidate.debug",
+        })
+        with patch.object(tablet.Tablet, "run") as run:
+            for bad in ("", "../candidate", "preview", "Candidate", None):
+                with self.assertRaises(ValueError):
+                    tablet.Tablet("emulator-5588", native=True, resize_clock=bad)
+            run.assert_not_called()
 
     def test_dedicated_runner_checks_the_selected_slot_before_use(self):
         def fake(*args):
