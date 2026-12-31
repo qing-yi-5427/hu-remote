@@ -18,9 +18,9 @@ use windows_sys::Win32::UI::{
         GWL_STYLE, GetClientRect, GetWindowLongW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
         HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsZoomed,
         STYLESTRUCT, SW_RESTORE, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPOS, WM_NCDESTROY, WM_NCHITTEST,
-        WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_BORDER, WS_CHILD, WS_MAXIMIZE, WS_MINIMIZE,
-        WS_OVERLAPPEDWINDOW, WS_POPUP,
+        SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPOS, WM_CANCELMODE, WM_ENTERSIZEMOVE,
+        WM_EXITSIZEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_STYLECHANGING, WM_WINDOWPOSCHANGING,
+        WS_BORDER, WS_CHILD, WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
     },
 };
 
@@ -132,6 +132,11 @@ fn suppress_transitions(hwnd: isize, suppress: bool) -> bool {
 
 // Winit's undecorated window has no non-client border. Let Windows own
 // sizing and cursor selection so a resize never becomes a press on the Mac.
+thread_local! {
+    // A Win32 thread has only one interactive move/size loop at a time.
+    static SIZING: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn set_resize_border(hwnd: isize, enabled: bool) {
     if hwnd == 0 {
         return;
@@ -142,8 +147,20 @@ pub fn set_resize_border(hwnd: isize, enabled: bool) {
         if enabled {
             SetWindowSubclass(hwnd as _, Some(resize_proc), 1, 0);
         } else {
+            end_size_move(hwnd);
             RemoveWindowSubclass(hwnd as _, Some(resize_proc), 1);
         }
+    }
+}
+
+/// The native border and keyboard sizing loop bypass egui pointer events.
+pub fn in_size_move(hwnd: isize) -> bool {
+    hwnd != 0 && SIZING.get() == hwnd
+}
+
+fn end_size_move(hwnd: isize) {
+    if in_size_move(hwnd) {
+        SIZING.set(0);
     }
 }
 
@@ -157,8 +174,14 @@ unsafe extern "system" fn resize_proc(
 ) -> LRESULT {
     // SAFETY: the subclass runs synchronously for the registered HWND.
     unsafe {
-        if msg == WM_NCDESTROY {
-            RemoveWindowSubclass(hwnd, Some(resize_proc), id);
+        match msg {
+            WM_ENTERSIZEMOVE => SIZING.set(hwnd as isize),
+            WM_EXITSIZEMOVE | WM_CANCELMODE => end_size_move(hwnd as isize),
+            WM_NCDESTROY => {
+                end_size_move(hwnd as isize);
+                RemoveWindowSubclass(hwnd, Some(resize_proc), id);
+            }
+            _ => {}
         }
         let result = DefSubclassProc(hwnd, msg, wparam, lparam);
         if msg == WM_NCHITTEST && result == HTCLIENT as LRESULT && IsZoomed(hwnd) == 0 {
@@ -829,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_subclass_handles_real_style_messages_and_only_the_exact_os_border() {
+    fn window_subclasses_track_native_sizing_and_guard_fullscreen_borders() {
         use std::ptr::null_mut;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, GWL_EXSTYLE, SendMessageW, SetWindowLongW,
@@ -862,6 +885,15 @@ mod tests {
             let h = window.0;
             assert!(!h.is_null());
             guard_fullscreen(h as isize);
+            set_resize_border(h as isize, true);
+            for end in [WM_EXITSIZEMOVE, WM_CANCELMODE] {
+                assert!(!in_size_move(h as isize));
+                SendMessageW(h, WM_ENTERSIZEMOVE, 0, 0);
+                assert!(in_size_move(h as isize));
+                SendMessageW(h, end, 0, 0);
+                assert!(!in_size_move(h as isize));
+            }
+            set_resize_border(h as isize, false);
             let old = GetWindowLongW(h, GWL_STYLE);
             let bare = WS_CLIPSIBLINGS;
             SetWindowLongW(h, GWL_STYLE, bare as i32);

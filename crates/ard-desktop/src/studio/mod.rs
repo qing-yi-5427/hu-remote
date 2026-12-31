@@ -677,6 +677,11 @@ impl Studio {
         {
             follow::Step::Idle => (),
             follow::Step::Wait(delay) => ctx.request_repaint_after(delay),
+            follow::Step::Send(_) if window::in_size_move(self.hwnd) => {
+                // A pause on the native border is not a final size. Follow
+                // retains the pending target. Recheck even on a still screen.
+                ctx.request_repaint_after(follow::DEBOUNCE);
+            }
             follow::Step::Send(request) => {
                 if viewer.control.resize_display(request).is_ok() {
                     if hp {
