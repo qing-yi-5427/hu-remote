@@ -1355,6 +1355,31 @@ fn validate(options: &ConnectionOptions, display: DisplayMode) -> Result<(), Err
     Ok(())
 }
 
+// A quiet desktop can legitimately send no updates. Let TCP check the
+// connection, without waking a healthy mobile client more often or asking
+// for redundant full frames. Limit retries only after probes go unanswered.
+fn configure_liveness(stream: &TcpStream) {
+    let socket = SockRef::from(stream);
+    let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(30));
+    #[cfg(any(windows, target_os = "android"))]
+    let keepalive = keepalive
+        .with_interval(Duration::from_secs(3))
+        .with_retries(4);
+    let _ = socket.set_tcp_keepalive(&keepalive);
+
+    // Outstanding input suppresses idle probes. Keep a shorter OS policy
+    // if one is already set, and leave non-Android transports alone.
+    #[cfg(target_os = "android")]
+    {
+        let limit = Duration::from_secs(42);
+        if let Ok(timeout) = socket.tcp_user_timeout()
+            && timeout.is_none_or(|value| value > limit)
+        {
+            let _ = socket.set_tcp_user_timeout(Some(limit));
+        }
+    }
+}
+
 fn open_session(
     options: ConnectionOptions,
     cancellation: &ConnectCancellation,
@@ -1370,8 +1395,7 @@ fn open_session(
     let registration = cancellation.attach(socket.try_clone()?)?;
     let quality = quality(socket.peer_addr()?.ip());
     socket.set_nodelay(true)?;
-    let _ = SockRef::from(&socket)
-        .set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(30)));
+    configure_liveness(&socket);
     socket.set_read_timeout(Some(Duration::from_millis(250)))?;
     socket.set_write_timeout(Some(SOCKET_TIMEOUT))?;
     let received_bytes = Arc::new(AtomicU64::new(0));
@@ -1571,6 +1595,32 @@ mod tests {
 
     use super::*;
     use crate::wire::Tunnel;
+
+    #[cfg(any(windows, target_os = "android"))]
+    #[test]
+    fn quiet_desktop_uses_transport_probes_without_a_read_deadline() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _peer = listener.accept().unwrap();
+        configure_liveness(&stream);
+        let socket = SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), 4);
+        assert_eq!(stream.read_timeout().unwrap(), None);
+        #[cfg(target_os = "android")]
+        {
+            assert_eq!(
+                socket.tcp_keepalive_time().unwrap(),
+                Duration::from_secs(30)
+            );
+            assert_eq!(
+                socket.tcp_keepalive_interval().unwrap(),
+                Duration::from_secs(3)
+            );
+            let limit = socket.tcp_user_timeout().unwrap().unwrap();
+            assert!(limit <= Duration::from_secs(42));
+        }
+    }
 
     struct MemoryRfb {
         protocol: Protocol,
