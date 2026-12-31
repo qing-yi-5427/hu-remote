@@ -7,8 +7,8 @@ use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand, pos2, vec2};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows_sys::Win32::UI::{
     HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
@@ -24,6 +24,85 @@ use windows_sys::Win32::UI::{
 };
 
 const SETTLE: Duration = Duration::from_millis(225);
+const FULLSCREEN_STYLE_MASK: u32 = WS_OVERLAPPEDWINDOW | WS_CHILD | WS_POPUP | WS_MAXIMIZE | WS_MINIMIZE;
+
+// Borderless fullscreen keeps WS_BORDER; winit drops the other frame styles.
+fn borderless_fullscreen(hwnd: HWND) -> bool {
+    // SAFETY: read-only query of our own window's style.
+    unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 & FULLSCREEN_STYLE_MASK == WS_BORDER }
+}
+
+// Enlarge by one pixel past a monitor edge no other display covers, so the
+// OpenGL driver keeps presenting through DWM instead of a direct flip.
+fn composited_rect(monitor: RECT, others: &[RECT]) -> RECT {
+    let candidates = [
+        RECT { bottom: monitor.bottom + 1, ..monitor },
+        RECT { top: monitor.top - 1, ..monitor },
+        RECT { right: monitor.right + 1, ..monitor },
+        RECT { left: monitor.left - 1, ..monitor },
+    ];
+    candidates
+        .into_iter()
+        .find(|candidate| !others.iter().any(|other| overlaps(candidate, other)))
+        .unwrap_or(monitor)
+}
+
+fn overlaps(a: &RECT, b: &RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+struct MonitorList {
+    skip: RECT,
+    others: Vec<RECT>,
+}
+
+unsafe extern "system" fn collect_monitor(
+    _: HMONITOR,
+    _: HDC,
+    rect: *mut RECT,
+    lparam: LPARAM,
+) -> windows_sys::core::BOOL {
+    // SAFETY: lparam is our stack MonitorList for the duration of the enumeration.
+    unsafe {
+        let list = &mut *(lparam as *mut MonitorList);
+        let rect = *rect;
+        if rect_xywh(rect) != rect_xywh(list.skip) {
+            list.others.push(rect);
+        }
+    }
+    1
+}
+
+fn composited_fullscreen_border(hwnd: HWND, pos: &mut WINDOWPOS) {
+    if pos.flags & (SWP_NOMOVE | SWP_NOSIZE) != 0 || !borderless_fullscreen(hwnd) {
+        return;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: read-only monitor queries and a stack callback list.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+            return;
+        }
+        if [pos.x, pos.y, pos.cx, pos.cy] != rect_xywh(info.rcMonitor) {
+            return;
+        }
+        let mut list = MonitorList {
+            skip: info.rcMonitor,
+            others: Vec::new(),
+        };
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(collect_monitor),
+            (&raw mut list) as LPARAM,
+        );
+        [pos.x, pos.y, pos.cx, pos.cy] = rect_xywh(composited_rect(info.rcMonitor, &list.others));
+    }
+}
 
 // A screen-sized, unframed WGL surface can get special presentation treatment
 // even without a request for exclusive fullscreen. Keep the windowed border
@@ -59,8 +138,7 @@ fn fit_fullscreen_border(hwnd: HWND, pos: &mut WINDOWPOS) {
     };
     // SAFETY: read-only queries of our own root HWND and local buffers.
     unsafe {
-        let mask = WS_OVERLAPPEDWINDOW | WS_CHILD | WS_POPUP | WS_MAXIMIZE | WS_MINIMIZE;
-        if GetWindowLongW(hwnd, GWL_STYLE) as u32 & mask != WS_BORDER {
+        if !borderless_fullscreen(hwnd) {
             return;
         }
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
@@ -105,7 +183,9 @@ unsafe extern "system" fn fullscreen_proc(
             let style = &mut *(lparam as *mut STYLESTRUCT);
             style.styleNew = fullscreen_style(style.styleOld, style.styleNew);
         } else if msg == WM_WINDOWPOSCHANGING && lparam != 0 {
-            fit_fullscreen_border(hwnd, &mut *(lparam as *mut WINDOWPOS));
+            let pos = &mut *(lparam as *mut WINDOWPOS);
+            fit_fullscreen_border(hwnd, pos);
+            composited_fullscreen_border(hwnd, pos);
         }
         result
     }
@@ -773,6 +853,85 @@ mod tests {
     }
 
     #[test]
+    fn composited_fullscreen_extends_one_free_edge_and_skips_covered_ones() {
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(
+            rect_xywh(composited_rect(monitor, &[])),
+            [0, 0, 1920, 1081]
+        );
+        let below = RECT {
+            left: 0,
+            top: 1080,
+            right: 1920,
+            bottom: 2160,
+        };
+        assert_eq!(
+            rect_xywh(composited_rect(monitor, &[below])),
+            [0, -1, 1920, 1081]
+        );
+        let above = RECT {
+            left: 0,
+            top: -1080,
+            right: 1920,
+            bottom: 0,
+        };
+        assert_eq!(
+            rect_xywh(composited_rect(monitor, &[below, above])),
+            [0, 0, 1921, 1080]
+        );
+        let right = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        assert_eq!(
+            rect_xywh(composited_rect(monitor, &[below, above, right])),
+            [-1, 0, 1921, 1080]
+        );
+        let left = RECT {
+            left: -1280,
+            top: 0,
+            right: 0,
+            bottom: 1024,
+        };
+        assert_eq!(
+            rect_xywh(composited_rect(monitor, &[below, above, right, left])),
+            rect_xywh(monitor)
+        );
+        // Neighbours touching only part of an edge still block it.
+        let partial_bottom = RECT {
+            left: 1000,
+            top: 1080,
+            right: 2000,
+            bottom: 2000,
+        };
+        assert_eq!(
+            rect_xywh(composited_rect(monitor, &[partial_bottom])),
+            [0, -1, 1920, 1081]
+        );
+        let partial_right = RECT {
+            left: 1920,
+            top: 1000,
+            right: 3840,
+            bottom: 1900,
+        };
+        assert_eq!(
+            rect_xywh(composited_rect(monitor, &[partial_right])),
+            [0, 0, 1920, 1081]
+        );
+        assert_eq!(
+            rect_xywh(composited_rect(monitor, &[partial_right, below])),
+            [0, -1, 1920, 1081]
+        );
+    }
+
+    #[test]
     fn fullscreen_subclass_handles_real_style_messages_and_only_the_exact_os_border() {
         use std::ptr::null_mut;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -837,7 +996,18 @@ mod tests {
                 [pos.x, pos.y, pos.cx, pos.cy]
             };
             assert_ne!(rect_xywh(frame), rect_xywh(info.rcMonitor));
-            assert_eq!(apply(requested), rect_xywh(info.rcMonitor));
+            let mut list = MonitorList {
+                skip: info.rcMonitor,
+                others: Vec::new(),
+            };
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(collect_monitor),
+                (&raw mut list) as LPARAM,
+            );
+            let expected = rect_xywh(composited_rect(info.rcMonitor, &list.others));
+            assert_eq!(apply(requested), expected);
             for flags in [SWP_NOSIZE, SWP_NOMOVE] {
                 assert_eq!(apply(WINDOWPOS { flags, ..requested }), rect_xywh(frame));
             }
