@@ -25,6 +25,25 @@ use windows_sys::Win32::UI::{
     },
 };
 
+/// Wait only for the unused part of the UI budget. Include posted events
+/// (e.g. IME and window commands) and leave dispatch entirely to winit.
+pub(crate) fn wait_for_input(remaining: Duration) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_INPUT, QS_POSTMESSAGE,
+    };
+    // SAFETY: no handles are supplied. Round down to avoid adding a full
+    // millisecond to short waits. Timeout and wake both resume the UI.
+    unsafe {
+        MsgWaitForMultipleObjectsEx(
+            0,
+            std::ptr::null(),
+            remaining.as_millis() as u32,
+            QS_INPUT | QS_POSTMESSAGE,
+            MWMO_INPUTAVAILABLE,
+        );
+    }
+}
+
 const SETTLE: Duration = Duration::from_millis(225);
 pub const FULLSCREEN_PREF: &str = "windowed-fullscreen.json";
 

@@ -739,7 +739,13 @@ impl eframe::App for Studio {
         // mice without scheduling new frames or pacing the video worker.
         const UI_INTERVAL: Duration = Duration::from_micros(1_000_000 / 240);
         if let Some(remaining) = UI_INTERVAL.checked_sub(self.last_ui_pass.elapsed()) {
-            std::thread::sleep(remaining);
+            if ctx.input(|i| i.raw.events.is_empty()) {
+                // egui often runs a settling pass immediately after input.
+                // Let the next mouse packet interrupt this second wait.
+                window::wait_for_input(remaining);
+            } else {
+                std::thread::sleep(remaining);
+            }
         }
         self.last_ui_pass = Instant::now();
         #[cfg(feature = "qa")]
