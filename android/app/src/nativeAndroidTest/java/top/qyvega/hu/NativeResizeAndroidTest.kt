@@ -19,8 +19,9 @@ import kotlin.concurrent.thread
 /** Real UI, scheduling, media decoder, UDP and encrypted wire. Only the
  * peer, picture content and key/pointer actions are synthetic. */
 class NativeResizeAndroidTest {
+    private val recovery = InstrumentationRegistry.getArguments().getString("huRecoverPlayback") == "true"
     private val profile = Profile(host = "127.0.0.1", port = 15934, user = "fixture",
-        mode = "highperf", resolution = "window", codec = "h264")
+        mode = "highperf", resolution = if (recovery) "1920x1080@1" else "window", codec = "h264")
 
     // Optional UI milestones on the Android monotonic clock. No network or
     // status writes until after the interaction, including on partial failure.
@@ -160,9 +161,9 @@ class NativeResizeAndroidTest {
         }
     }
 
-    private fun runSession(scenario: ActivityScenario<MainActivity>, link: HpLoopback.Link) {
+    private fun ActivityScenario<MainActivity>.withMedia(link: HpLoopback.Link, last: Boolean, run: () -> Unit) {
         lateinit var activity: MainActivity
-        scenario.onActivity { activity = it }
+        onActivity { activity = it }
         link.connect(15935)
         val failed = AtomicBoolean()
         val pump = thread(name = "hu-resize-test") {
@@ -172,15 +173,44 @@ class NativeResizeAndroidTest {
             } catch (_: Exception) { failed.set(true) }
         }
         try {
-            scenario.onActivity { it.open(profile, Login("fixture-pass")) }
-            scenario.exercise()
+            run()
         } finally {
             try {
-                scenario.onActivity { it.session?.end() }
+                if (last) onActivity { it.session?.end() }
             } finally {
                 link.close()
                 pump.join(2500)
                 assertFalse(pump.isAlive || failed.get())
+            }
+        }
+    }
+
+    private fun runSession(scenario: ActivityScenario<MainActivity>, link: HpLoopback.Link) {
+        scenario.withMedia(link, last = !recovery) {
+            scenario.onActivity { it.open(profile, Login("fixture-pass")) }
+            if (!recovery) {
+                scenario.exercise()
+                return@withMedia
+            }
+            scenario.picture(1920, 1080, 0)
+            val deadline = SystemClock.elapsedRealtime() + 7500
+            var interrupted = false
+            while (!interrupted && SystemClock.elapsedRealtime() < deadline) {
+                scenario.onActivity { interrupted = !checkNotNull(it.session).ready }
+                if (!interrupted) SystemClock.sleep(30)
+            }
+            assertTrue(interrupted)
+        }
+        // The first UDP destination disappears on disconnect. Use a fresh
+        // bridge for the new login, with independent feedback and ports.
+        if (recovery) HpLoopback.Link().use { next ->
+            scenario.withMedia(next, last = true) {
+                scenario.picture(1920, 1080, 0)
+                scenario.until("restarted audio") { _, state ->
+                    state.optLong("hpGeneration") == 2L && state.optBoolean("audioRunning") &&
+                        state.optString("audioOutput") == "AudioTrack" &&
+                        state.optLong("commits") >= 60 && state.optInt("audioErrors", -1) == 0
+                }
             }
         }
     }
@@ -207,7 +237,7 @@ class NativeResizeAndroidTest {
         try {
             prefs.set("sync", false)
             prefs.set("discover", false)
-            prefs.set("reconnect", false)
+            prefs.set("reconnect", recovery)
             Relay.forget(context, profile.host, profile.port)
             HpLoopback.Link().use { link ->
                 ActivityScenario.launch(MainActivity::class.java).use { runSession(it, link) }
