@@ -115,7 +115,7 @@ struct Overflow {
 struct Pending {
     stop: bool,
     dirty: bool,
-    input: Option<Instant>,
+    input: Option<(Instant, bool)>,
     pointer: Option<(u16, u16, bool)>,
     overlay: Option<LocalPointer>,
     moved: bool,
@@ -394,9 +394,9 @@ impl Playback {
         }
     }
 
-    pub fn note_input(&self) {
+    pub fn note_input(&self, dragging: bool) {
         let mut state = self.input.0.pending.lock().unwrap();
-        state.input = Some(Instant::now());
+        state.input = Some((Instant::now(), dragging));
     }
 
     /// A gate change can release an already decoded, static first picture.
@@ -887,8 +887,8 @@ fn run(
                 // revocation. Do not submit another access unit or frame.
                 return active.publish(&control, position.as_ref(), dirty, &observe);
             }
-            if let Some(input) = input {
-                active.queue.note_input(input);
+            if let Some((at, dragging)) = input {
+                active.queue.note_desktop_input(at, dragging);
             }
             if !batch.is_empty()
                 && let Err(detail) = active.decode(&control, &batch)

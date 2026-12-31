@@ -175,6 +175,7 @@ struct Timing {
     last_mask: u8,
     mask_run: u8,
     smooth_transitions: bool,
+    dragging: bool,
     stable: u8,
     spread_ms: f64,
     repeated: Option<Run>,
@@ -185,6 +186,7 @@ impl Timing {
     fn invalidate(&mut self) {
         self.last_mask = 0;
         self.mask_run = 0;
+        self.dragging = false;
         self.stable = 0;
     }
 
@@ -265,7 +267,13 @@ impl Timing {
         // A full picture or a newer capture can still release it immediately.
         let input = if self.smooth_transitions && self.last_mask.count_ones() > 1 {
             let steady = self.mask_run.saturating_sub(4);
-            input.max(16u64.saturating_sub(u64::from(steady)))
+            // While dragging, leave at most a 2 ms step back up to the
+            // ordinary 16 ms wait at the next boundary. Wheel and keyboard
+            // input can still reach the shortest trained deadline.
+            let floor = if self.dragging { 14 } else { 0 };
+            input
+                .max(floor)
+                .max(16u64.saturating_sub(u64::from(steady)))
         } else {
             input
         };
@@ -370,6 +378,7 @@ impl<T> CaptureQueue<T> {
                 last_mask: 0,
                 mask_run: 0,
                 smooth_transitions: false,
+                dragging: false,
                 stable: 0,
                 spread_ms: 0.0,
                 repeated: None,
@@ -497,6 +506,11 @@ impl<T> CaptureQueue<T> {
         self.groups.clear();
         self.acks.clear();
         self.decoded_count = 0;
+    }
+
+    pub fn note_desktop_input(&mut self, now: Instant, dragging: bool) {
+        self.timing.dragging = dragging;
+        self.note_input(now);
     }
 
     pub fn note_input(&self, now: Instant) {

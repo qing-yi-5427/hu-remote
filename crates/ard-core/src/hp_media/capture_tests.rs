@@ -466,7 +466,7 @@ fn desktop_sparse_deadlines_ease_in_and_reset_on_a_row_change() {
     f.full(0, 0);
     for n in 1..=20u16 {
         f.now += Duration::from_millis(2);
-        f.queue.note_input(f.now);
+        f.queue.note_desktop_input(f.now, (10..=13).contains(&n));
         for i in 0..2 {
             let don = 2 + 2 * u64::from(n) + i;
             f.submit(don, n, i as u8 + if n >= 19 { 2 } else { 1 });
@@ -475,7 +475,8 @@ fn desktop_sparse_deadlines_ease_in_and_reset_on_a_row_change() {
         let at = f.queue.deadline(f.now).unwrap();
         if n >= 7 {
             let expected = match n {
-                7..=17 => 21 - n,
+                10..=13 => 14, // active drag
+                7..=9 | 14..=17 => 21 - n,
                 18 | 19 => 4,
                 _ => 16,
             };

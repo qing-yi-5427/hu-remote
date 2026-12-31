@@ -1128,7 +1128,9 @@ impl Viewer {
                         return;
                     }
                     if !blocked && !self.profile.read_only && ctx.input(|i| !i.events.is_empty()) {
-                        player.playback.note_input();
+                        player
+                            .playback
+                            .note_input(ctx.input(|i| i.pointer.any_down()));
                     }
                 } else if let Some(texture) = &self.texture
                     && self.control.rfb_active()
