@@ -1178,6 +1178,16 @@ impl App {
                         ui.checkbox(&mut self.profile.clipboard_to_mac, "Windows → Mac");
                         ui.checkbox(&mut self.profile.clipboard_to_windows, "Mac → Windows");
                     });
+                    if self.profile.clipboard && !self.profile.read_only {
+                        if self.profile.clipboard_to_mac {
+                            ui.weak(t(
+                                "切到其他应用或最小化后，新复制的内容仍只发给最近操作的 Mac。",
+                            ));
+                        }
+                        if self.profile.clipboard_to_windows {
+                            ui.weak(t("只有前台远程窗口可以更新 Windows 剪贴板。"));
+                        }
+                    }
                     modifier_choice(ui, &mut self.profile.key_layout);
                 });
             });

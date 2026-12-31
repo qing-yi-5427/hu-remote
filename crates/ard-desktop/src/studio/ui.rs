@@ -43,7 +43,7 @@ impl Studio {
                 self.placement
                     .exit_fullscreen(ctx, self.hwnd, saved, self.minimum(ctx));
             } else {
-                self.placement.leave_fullscreen(ctx);
+                self.placement.leave_fullscreen(ctx, self.hwnd);
             }
             if self.mini.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));

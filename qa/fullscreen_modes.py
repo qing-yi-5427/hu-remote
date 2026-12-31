@@ -444,7 +444,17 @@ def _window_recorded(sample):
             and all(type(window.get(k)) is bool for k in ("maximized", "minimized")))
 
 
-def verdict(samples, *, cycles=1, max_gap_ms=None, native_border=False, windowed=False):
+def windowed_frame(full, others):
+    """Only the outer frame may extend one pixel, on the first clear edge."""
+    l, t, r, b = full
+    for frame in ([l, t, r, b + 1], [l, t - 1, r, b], [l, t, r + 1, b], [l - 1, t, r, b]):
+        if not any(frame[0] < x1 and x0 < frame[2] and frame[1] < y1 and y0 < frame[3]
+                   for x0, y0, x1, y1 in others):
+            return frame
+    return full
+
+
+def verdict(samples, *, cycles=1, max_gap_ms=None, native_border=False, windowed=False, margin=False):
     """Require a distinct fullscreen entry and full restoration for each requested cycle."""
     failures = display_verdict(samples, max_gap_ms=max_gap_ms)
     if not samples or not all(_window_recorded(s) for s in samples):
@@ -474,6 +484,13 @@ def verdict(samples, *, cycles=1, max_gap_ms=None, native_border=False, windowed
         if r + dx <= full[0] or b + dy <= full[1] or x + dx >= full[2] or y + dy >= full[3]:
             failures.append("inconclusive: saved normal bounds on another screen, unmaximize to check monitor and size")
     size = [full[2] - full[0], full[3] - full[1]]
+    outer = full
+    if margin:
+        windowed = True
+        others = [v.get("bounds") for k, v in samples[0]["displays"].items() if k != display]
+        if not all(_rect(rect) for rect in others):
+            return failures + ["inconclusive: missing neighbouring display bounds"]
+        outer = windowed_frame(full, others)
     completed = 0
     start = None
     guarded = False
@@ -504,7 +521,7 @@ def verdict(samples, *, cycles=1, max_gap_ms=None, native_border=False, windowed
 
     for index, sample in enumerate(samples):
         current = sample["window"]
-        if (current != window and current["display"] == display and current["bounds"] == full and
+        if (current != window and current["display"] == display and current["bounds"] == outer and
                 current["dpi"] == monitor.get("dpi") and current["client"] == size and
                 (window["bounds"] != full or not current["maximized"])):
             if start is not None and start < index:
@@ -560,6 +577,8 @@ def main():
                        help="also verify the default fullscreen style and client origin")
     style.add_argument("--windowed", action="store_true",
                        help="verify Windowed full screen keeps the normal window style and aligned origin")
+    style.add_argument("--windowed-margin", action="store_true",
+                       help="also require the offscreen frame pixel and exact monitor-sized client")
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--hwnd", type=lambda value: int(value, 0), help="pin a Windows HWND, decimal or hex")
     target.add_argument("--displays-only", action="store_true", help="skip the Windows window check")
@@ -575,7 +594,7 @@ def main():
         parser.error("--hwnd and --displays-only are for Windows")
     if args.cycles != 1 and (not windows or args.displays_only):
         parser.error("--cycles requires a Windows window")
-    if (args.native_border or args.windowed) and (not windows or args.displays_only):
+    if (args.native_border or args.windowed or args.windowed_margin) and (not windows or args.displays_only):
         parser.error("fullscreen style checks require a Windows window")
     samples = []
     if args.replay is not None:
@@ -603,7 +622,7 @@ def main():
     if windows:
         failures = (display_verdict(samples, max_gap_ms=gap) if args.displays_only else
                     verdict(samples, cycles=args.cycles, max_gap_ms=gap,
-                            native_border=args.native_border, windowed=args.windowed))
+                            native_border=args.native_border, windowed=args.windowed, margin=args.windowed_margin))
         if failures:
             sys.exit("\n".join(failures))
         scope = "outputs only" if args.displays_only else "outputs and window restore"

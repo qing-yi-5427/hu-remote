@@ -52,6 +52,18 @@ def secondary_trace():
 
 
 class FullscreenModes(unittest.TestCase):
+    def test_frame_pixel_must_be_outside_the_client_on_a_free_edge(self):
+        rows = secondary_trace()
+        for i in (1, 4):
+            rows[i].update(windowStyle=0x16cf0000, clientOrigin=[-1920, 0])
+            rows[i]["window"]["bounds"] = [-1920, 0, 0, 1081]
+        self.assertFalse(verdict(rows, cycles=2, margin=True))
+        self.assertTrue(verdict(rows, cycles=2, windowed=True))
+        for key, value in [("client", [1920, 1081]), ("bounds", [-1920, 0, 1, 1080])]:
+            bad = copy.deepcopy(rows)
+            bad[4]["window"][key] = value
+            self.assertTrue(verdict(bad, cycles=2, margin=True))
+
     def test_windowed_fullscreen_is_a_normal_window_on_every_cycle(self):
         rows = secondary_trace()
         for i in (1, 4):

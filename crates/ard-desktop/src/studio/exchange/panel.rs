@@ -304,6 +304,12 @@ impl Exchange {
     }
 
     fn clipboard_ui(&mut self, ui: &mut Ui, c: &SessionControl) {
+        if !self.to_mac && !self.to_windows {
+            ui.label(t(
+                "剪贴板已暂停。请在会话的「剪贴板」菜单开启同步，并在高级设置中选择同步方向。",
+            ));
+            return;
+        }
         ui.label(t("图片剪贴板"));
         actions(ui, |ui| {
             if ui

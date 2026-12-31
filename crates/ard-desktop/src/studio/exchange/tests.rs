@@ -212,6 +212,8 @@ fn manual_read_is_serialized_and_rejected_enqueue_releases_its_slot() {
     assert!(x.allows_automatic());
     x.request(Read::Copy, 33, now);
     x.pause();
+    assert!(x.text(text("late copy")).is_none());
+    x.request(Read::Copy, 33, now);
     assert!(matches!(
         x.text(text("foreground copy")),
         Some(ClipboardReply::Text(_))
@@ -279,7 +281,6 @@ fn ambiguous_reply_only_rechecks_a_live_read_and_consumes_the_duplicate() {
             x.request(initial, 41, now);
             x.reserve_copy();
             x.request(Read::Copy, 41, now);
-            x.pause(); // A deliberate text copy can finish after blur.
             let retry = |at| {
                 let mut sent = 0;
                 let delay = x.retry_text(at, |kind, seq| {
@@ -435,8 +436,16 @@ fn js_v035() {
             }
         }
         assert_eq!(r["reads"], reads, "{line}");
-        assert_eq!(r["uploads"], uploads, "{line}");
-        assert_eq!(flag("sent"), uploads != 0, "{line}");
+        if reads > 0 && r["change"] == "focus" && !flag("explicit") {
+            // v0.4.2 allows the selected viewer's automatic publication
+            // to finish in the background. Explicit pastes still cancel.
+            assert_eq!(r["uploads"], 0);
+            assert!(!flag("sent"));
+            assert_eq!(uploads, 1, "{line}");
+        } else {
+            assert_eq!(r["uploads"], uploads, "{line}");
+            assert_eq!(flag("sent"), uploads != 0, "{line}");
+        }
         assert_eq!(r["writes"], writes, "{line}");
         count += 1;
     }
@@ -451,6 +460,7 @@ fn copy_vectors() {
     let fixture = std::fs::read_to_string(std::env::var_os("HU_COPY_VECTORS").unwrap()).unwrap();
     let cases: Vec<serde_json::Value> = serde_json::from_str(&fixture).unwrap();
     assert_eq!(cases.len(), 224);
+    let mut legacy_background = (0, 0);
     for r in &cases {
         let now = Instant::now();
         let x = ImageSync::default();
@@ -468,7 +478,9 @@ fn copy_vectors() {
         x.reserve_copy();
         x.request(Read::Copy, 41, now);
         pulls += 1;
-        if r["blur"].as_bool().unwrap() {
+        let before_blur = pulls;
+        let blur = r["blur"].as_bool().unwrap();
+        if blur {
             x.pause();
         }
         match r["payload"].as_str().unwrap() {
@@ -494,9 +506,19 @@ fn copy_vectors() {
             assert!(x.text_at(text("late duplicate"), deadline).is_none());
         }
         recheck(deadline + COPY_DELAY + Duration::from_millis(1), &mut pulls);
-        assert_eq!(r["pulls"], pulls, "{r}");
-        assert_eq!(r["writes"], serde_json::json!(writes), "{r}");
+        if blur {
+            // A late Mac reply used to be allowed to replace local text.
+            // Require zero further requests and writes after losing focus.
+            legacy_background.0 += i32::from(r["pulls"].as_i64().unwrap() > 2);
+            legacy_background.1 += r["writes"].as_array().unwrap().len();
+            assert_eq!(pulls, before_blur, "{r}");
+            assert!(writes.is_empty(), "{r}");
+        } else {
+            assert_eq!(r["pulls"], pulls, "{r}");
+            assert_eq!(r["writes"], serde_json::json!(writes), "{r}");
+        }
     }
+    assert_eq!(legacy_background, (72, 98));
     println!(
         "v0.3.5 copy recheck differential: {} scenarios",
         cases.len()
@@ -546,6 +568,20 @@ fn encrypted_loopback() {
         username: "fixture".to_owned(),
         ..Profile::default()
     };
+    for (enabled, send, receive) in [
+        (false, true, true),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mut options = profile.clone();
+        options.clipboard = enabled;
+        options.clipboard_to_mac = send;
+        options.clipboard_to_windows = receive;
+        exchange.setup(&ctx, c, &options);
+        assert!(exchange.writable_for(c)); // files still available
+        assert_eq!(exchange.to_mac, enabled && send);
+        assert_eq!(exchange.to_windows, enabled && receive);
+    }
     exchange.setup(&ctx, c, &profile);
     assert!(exchange.writable_for(c));
     let deadline = Instant::now() + Duration::from_secs(30);

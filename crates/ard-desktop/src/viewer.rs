@@ -1180,14 +1180,14 @@ impl Viewer {
 
     pub(crate) fn clipboard_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, label: &str) {
         theme::command_menu(ui, Glyph::Clipboard, label, |ui| {
-            if theme::menu_check(ui, &mut self.profile.clipboard, t("同步文本")).changed() {
+            if theme::menu_check(ui, &mut self.profile.clipboard, t("同步剪贴板")).changed() {
                 self.update_clipboard_focus(ctx);
                 self.notice(
                     ctx,
                     if self.profile.clipboard {
-                        t("文本剪贴板同步已开启")
+                        t("剪贴板同步已开启")
                     } else {
-                        t("文本剪贴板同步已暂停")
+                        t("剪贴板同步已暂停")
                     },
                 );
             }

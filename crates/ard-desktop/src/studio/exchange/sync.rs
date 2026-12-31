@@ -179,23 +179,7 @@ impl Flow {
     }
     pub fn invalidate(&mut self, manual: bool) {
         self.revision.fetch_add(1, Ordering::Release);
-        // A text-only Copy that was requested while foreground may finish
-        // after Alt+Tab. Its original deadline/sequence remain authoritative
-        // in Clipboard. Image writes still require active focus.
-        if manual {
-            self.retire(false);
-        } else {
-            for item in self
-                .reads
-                .iter_mut()
-                .filter(|t| !t.kind.panel() && t.kind != Read::Copy)
-            {
-                item.stale = true;
-            }
-            if self.reply.as_ref().is_some_and(|(t, _)| !t.kind.panel()) {
-                self.reply = None;
-            }
-        }
+        self.retire(false);
         self.ready_paste = None;
         if manual
             || !matches!(
@@ -394,7 +378,6 @@ impl ImageSync {
     pub(crate) fn reserve_copy(&self) {
         let mut f = self.0.borrow_mut();
         f.invalidate(false);
-        f.retire(false);
         f.automatic_completed = false;
     }
 
@@ -430,7 +413,14 @@ impl ImageSync {
         f.notice = None;
     }
     pub(crate) fn pause(&self) {
-        self.0.borrow_mut().invalidate(false);
+        let mut f = self.0.borrow_mut();
+        // Only automatic Windows publications may outlive foreground focus.
+        if f.publishing.is_some_and(|p| p.kind == Send::Auto) {
+            f.retire(false);
+            f.ready_paste = None;
+        } else {
+            f.invalidate(false);
+        }
     }
     pub(crate) fn new_text(&self) {
         let mut f = self.0.borrow_mut();

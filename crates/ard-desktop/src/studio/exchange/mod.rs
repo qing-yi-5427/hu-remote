@@ -310,11 +310,18 @@ impl Exchange {
     }
 
     fn setup(&mut self, ctx: &egui::Context, c: &SessionControl, profile: &Profile) {
-        self.to_mac = profile.clipboard_to_mac;
-        self.to_windows = profile.clipboard_to_windows;
+        // The panel must respect the same master switch as the viewer.
+        // File transfers have their own permit and do not need sync.
+        let enabled = profile.clipboard && !profile.read_only;
+        self.to_mac = enabled && profile.clipboard_to_mac;
+        self.to_windows = enabled && profile.clipboard_to_windows;
         let focused = ctx.input(|i| i.focused) && worker::focused(self.hwnd);
         if self.focused && !focused {
-            self.images.0.borrow_mut().invalidate(self.blocking());
+            if self.blocking() {
+                self.images.0.borrow_mut().invalidate(true);
+            } else {
+                self.images.pause();
+            }
         }
         self.focused = focused;
         if self.permit.is_some() && (profile.read_only || !self.writable_for(c)) {
@@ -355,11 +362,10 @@ impl Exchange {
             }
         }
         self.setup(ctx, c, profile);
-        let auto_allowed = self.focused
+        let auto_allowed = (self.to_mac || self.focused && self.to_windows)
             && self.writable_for(c)
             && !blocked
-            && !self.blocking()
-            && profile.clipboard;
+            && !self.blocking();
         {
             let mut f = self.images.0.borrow_mut();
             if f.blocked == auto_allowed {
@@ -369,7 +375,9 @@ impl Exchange {
                 }
             }
             if (!self.focused || !self.writable_for(c))
-                && (f.waiting.is_some() || f.publishing.is_some() || f.ready_paste.is_some())
+                && (f.waiting.is_some()
+                    || f.publishing.is_some_and(|job| job.kind != Purpose::Auto)
+                    || f.ready_paste.is_some())
             {
                 f.invalidate(true);
             }
@@ -391,7 +399,11 @@ impl Exchange {
             self.images.0.borrow_mut().applying = false;
             self.finish_work(c, kind, result);
         }
-        if !self.focused || !self.writable_for(c) {
+        if !self.writable_for(c) {
+            return;
+        }
+        if !self.focused {
+            self.publish_local(ctx, c, now, auto_allowed);
             return;
         }
         let received = self.images.0.borrow_mut().reply.take();
@@ -436,6 +448,16 @@ impl Exchange {
             }
         }
 
+        self.publish_local(ctx, c, now, auto_allowed);
+    }
+
+    fn publish_local(
+        &mut self,
+        ctx: &egui::Context,
+        c: &SessionControl,
+        now: Instant,
+        auto_allowed: bool,
+    ) {
         let job = self.images.0.borrow().publishing;
         if let Some(job) = job
             && !self.busy()
@@ -444,6 +466,7 @@ impl Exchange {
             if !self.to_mac
                 || (!manual && !auto_allowed)
                 || raw::seq_num().map(|n| n.get()) != Some(job.sequence)
+                || !self.can_publish(Some(job))
             {
                 self.images.0.borrow_mut().invalidate(true);
                 if manual {
@@ -457,6 +480,17 @@ impl Exchange {
             } else {
                 self.start_work(ctx, c, Op::LocalImage(job.sequence));
             }
+        }
+    }
+
+    fn can_publish(&self, job: Option<sync::Publish>) -> bool {
+        match job {
+            Some(sync::Publish {
+                sequence,
+                kind: Purpose::Auto,
+                ..
+            }) => crate::clipboard::route::automatic(self.hwnd, sequence),
+            _ => self.focused && worker::focused(self.hwnd),
         }
     }
 
@@ -588,12 +622,7 @@ impl Exchange {
                     }
                     _ => false,
                 };
-                if !valid
-                    || !self.focused
-                    || !self.writable_for(c)
-                    || !self.to_mac
-                    || !worker::focused(self.hwnd)
-                {
+                if !valid || !self.writable_for(c) || !self.to_mac || !self.can_publish(request) {
                     self.failure(kind, Failure::Cancelled);
                     return;
                 }

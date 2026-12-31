@@ -36,6 +36,9 @@ fn next(s: &Session) -> Event {
             }
             Event::Disconnected(e) => panic!("unexpected disconnect {e}"),
             Event::RemoteEnded => panic!("peer ended"),
+            // The initial display list is independent of the transfer
+            // channel and may precede the synthetic pasteboard barrier.
+            Event::Studio(StudioEvent::Displays { .. }) => (),
             x @ (Event::Studio(_) | Event::Clipboard(_)) => return x,
             _ => (),
         }

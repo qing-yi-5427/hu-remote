@@ -735,7 +735,12 @@ impl Shared {
         }
     }
 
-    pub(crate) fn complete_read(&self, tracked: bool, result: Option<(u32, Event, WriteGrant)>) {
+    /// True only if the original grant and reply survived through admission.
+    pub(crate) fn complete_read(
+        &self,
+        tracked: bool,
+        result: Option<(u32, Event, WriteGrant)>,
+    ) -> bool {
         let mut reads = self.advanced.reads.lock().unwrap();
         if tracked && reads.reply().is_none() {
             // Timeout or revocation already emitted its terminal event.
@@ -753,19 +758,21 @@ impl Shared {
                 drop(reads);
                 self.finish_event(admission);
             }
-            return;
+            return false;
         }
-        let event = match result {
+        let (event, valid) = match result {
             Some((id, event, grant)) if grant.valid(self) => {
                 self.clipboard_id.store(id, Ordering::Release);
-                event
+                (event, true)
             }
-            _ if tracked => Event::ClipboardUnavailable,
-            _ => return,
+            _ if tracked => (Event::ClipboardUnavailable, false),
+            _ => return false,
         };
         let admission = self.events.push(event);
         drop(reads);
+        let accepted = valid && admission == Admission::Accepted;
         self.finish_event(admission);
+        accepted
     }
 
     pub(crate) fn dimensions(&self) -> (u16, u16) {
@@ -2471,6 +2478,102 @@ mod tests {
             rfb.events.try_recv(),
             Ok(Event::Studio(crate::StudioEvent::TransferError(_)))
         ));
+    }
+
+    #[test]
+    fn clipboard_promise_only_hints_after_an_authorized_text_fetch() {
+        let (mut rfb, c) = advanced_rfb(false);
+        c.set_clipboard_notifications(true).unwrap();
+        rfb.write_input(rfb.next_transfer());
+        let promise = [31, 0, 0, 0, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
+        for case in ["unsolicited", "image", "empty", "text", "revoked"] {
+            match case {
+                "unsolicited" => (),
+                "image" => c.request_image().unwrap(),
+                _ => c.request_clipboard().unwrap(),
+            }
+            if case != "unsolicited" {
+                rfb.write_input(rfb.next_transfer());
+            }
+            if case == "revoked" {
+                c.set_view_only(true).unwrap();
+            }
+            let queued = rfb.outbound.lock().unwrap().inner.len();
+            if case == "empty" {
+                let mut empty = promise;
+                empty[15] = 0;
+                rfb.receive_encrypted(&empty[..16]).unwrap();
+            } else {
+                rfb.receive_encrypted(&promise).unwrap();
+            }
+            assert!(matches!(
+                rfb.events.try_recv(),
+                Ok(Event::ClipboardUnavailable)
+            ));
+            if case == "text" {
+                assert!(matches!(
+                    rfb.events.try_recv(),
+                    Ok(Event::ClipboardDataNeeded)
+                ));
+            }
+            assert!(rfb.events.try_recv().is_err(), "{case}");
+            // A hint never sends cached text from the protocol thread.
+            assert_eq!(rfb.outbound.lock().unwrap().inner.len(), queued);
+        }
+    }
+
+    #[test]
+    fn clipboard_text_flavors_respect_encoding_and_prefer_explicit_utf8() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+
+        let (mut rfb, c) = advanced_rfb(false);
+        let mut read = |formats: &[(&str, &[u8])]| {
+            let mut board = (formats.len() as u32).to_be_bytes().to_vec();
+            for (name, data) in formats {
+                board.extend_from_slice(&(name.len() as u32).to_be_bytes());
+                board.extend_from_slice(name.as_bytes());
+                board.extend_from_slice(&[0; 8]);
+                board.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                board.extend_from_slice(data);
+            }
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&board).unwrap();
+            let packed = encoder.finish().unwrap();
+            let mut packet = vec![0x1f, 0, 0, 0, 0, 0, 0, 17];
+            packet.extend_from_slice(&(board.len() as u32).to_be_bytes());
+            packet.extend_from_slice(&(packed.len() as u32).to_be_bytes());
+            packet.extend_from_slice(&packed);
+            c.request_clipboard().unwrap();
+            rfb.write_input(rfb.next_transfer());
+            rfb.receive_encrypted(&packet).unwrap();
+            match rfb.events.try_recv().unwrap() {
+                Event::Clipboard(text) => Some(text),
+                Event::ClipboardUnavailable => None,
+                _ => panic!("unexpected pasteboard reply"),
+            }
+        };
+        let text = "中文🌙";
+        let le: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let be: Vec<_> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let native = "public.utf16-plain-text";
+        let external = "public.utf16-external-plain-text";
+        let plain = "public.plain-text";
+        for (name, data) in [
+            (native, le.as_slice()),
+            (external, be.as_slice()),
+            (native, &[&[0xfe, 0xff][..], &be].concat()[..]),
+            (external, &[&[0xff, 0xfe][..], &le].concat()[..]),
+            (plain, text.as_bytes()),
+            ("NSStringPboardType", text.as_bytes()),
+        ] {
+            assert_eq!(read(&[(name, data)]).as_deref(), Some(text), "{name}");
+        }
+        let best = ("public.utf8-plain-text", text.as_bytes());
+        assert_eq!(read(&[(plain, b"other"), best]).as_deref(), Some(text));
+        assert_eq!(read(&[(native, &[1])]), None);
+        assert_eq!(read(&[(external, &[0xd8, 0])]), None);
+        assert_eq!(read(&[(plain, b"\xff")]), None);
     }
 
     #[test]

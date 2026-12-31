@@ -78,6 +78,8 @@ HEVC 4:4:4（实验）	HEVC 4:4:4 (experimental)
 端口	Port
 可选	Optional
 同步剪贴板	Sync clipboard
+切到其他应用或最小化后，新复制的内容仍只发给最近操作的 Mac。	When you switch apps or minimize the window, new copies still go only to the last Mac you used.
+只有前台远程窗口可以更新 Windows 剪贴板。	Only the foreground viewer can update the Windows clipboard.
 自动重连	Auto-reconnect
 修饰键映射	Modifier key mapping
 复制 {}+C，粘贴 {}+V。	Copy with {}+C, paste with {}+V.
@@ -140,9 +142,9 @@ Mac 发出提示音	Mac played an alert sound
 正在等待虚拟屏画面…	Waiting for the virtual display…
 取消连接	Cancel connection
 正在等待 Mac 画面…	Waiting for the Mac display…
-同步文本	Sync text
-文本剪贴板同步已开启	Text clipboard sync enabled
-文本剪贴板同步已暂停	Text clipboard sync paused
+剪贴板同步已开启	Clipboard sync enabled
+剪贴板同步已暂停	Clipboard sync paused
+剪贴板已暂停。请在会话的「剪贴板」菜单开启同步，并在高级设置中选择同步方向。	Clipboard paused. Enable sync in the session's Clipboard menu and choose a direction in Advanced settings.
 发送 Windows 剪贴板	Send Windows clipboard
 已发送剪贴板文本	Clipboard text sent
 接收 Mac 剪贴板	Get Mac clipboard

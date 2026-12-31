@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 
 use crate::StudioEvent;
 use crate::display::{DisplayInfo, select_message};
-use crate::exchange::{PASTEBOARD_TEXT, text_message};
+use crate::exchange::{find_text, text_message};
 use crate::frame::{Codecs, Inflate, Pixels};
 use crate::gestures;
 use crate::session::{Shared, TypingGrant, WriteGrant};
@@ -706,34 +706,6 @@ fn clipboard_sync(enabled: bool) -> [u8; 8] {
     [0x15, 0, 0, u8::from(enabled), 0, 0, 0, 0]
 }
 
-fn parse_pasteboard(mut value: &[u8]) -> io::Result<Option<String>> {
-    let types = value.u32()?;
-    for _ in 0..types {
-        let name_len = value.u32()? as usize;
-        let name = value
-            .get(..name_len)
-            .ok_or_else(|| invalid("Mac 剪贴板格式无效。"))?;
-        value = &value[name_len..];
-        value.skip(4)?;
-        let properties = value.u32()?;
-        for _ in 0..properties {
-            let key = value.u32()? as usize;
-            value.skip(key)?;
-            let data = value.u32()? as usize;
-            value.skip(data)?;
-        }
-        let length = value.u32()? as usize;
-        if name == PASTEBOARD_TEXT {
-            let text = value
-                .get(..length)
-                .ok_or_else(|| invalid("Mac 剪贴板格式无效。"))?;
-            return Ok(Some(String::from_utf8_lossy(text).into_owned()));
-        }
-        value.skip(length)?;
-    }
-    Ok(None)
-}
-
 pub(crate) struct Protocol {
     pixels: Pixels,
     codecs: Codecs,
@@ -1235,6 +1207,9 @@ impl Protocol {
             Event::ClipboardTooLarge
         } else if size == 0 {
             Event::ClipboardUnavailable
+        } else if plain == 0 {
+            reader.skip(size)?;
+            Event::ClipboardUnavailable
         } else {
             let payload = Zeroizing::new(reader.read_bytes(size, packed_limit)?);
             let mut inflater = Inflate::new();
@@ -1244,7 +1219,7 @@ impl Protocol {
             // the independent framebuffer decoder or the next message.
             if !decoded || output.len() != plain {
                 Event::ClipboardUnavailable
-            } else if !image && let Ok(Some(text)) = parse_pasteboard(&output) {
+            } else if !image && let Ok(Some(text)) = find_text(&output) {
                 if text.len() > MAX_TEXT && advanced {
                     Event::ClipboardTooLarge
                 } else {
@@ -1257,7 +1232,21 @@ impl Protocol {
             }
         };
         if advanced {
-            shared.complete_read(tracked, Some((id, reply, grant)));
+            let accepted = shared.complete_read(tracked, Some((id, reply, grant)));
+            // Some Mac versions answer a fetch with only a list of promises.
+            // Let the publisher check the exact copy, destination and expiry,
+            // using the same one-shot allowance as a MiscStatus 3 request.
+            if accepted
+                && tracked
+                && !image
+                && plain == 0
+                && (1..=packed_limit).contains(&size)
+                && shared.clipboard_sync.load(Ordering::Acquire)
+                && shared.clipboard_caller_requests.load(Ordering::Acquire)
+                && grant.valid(shared)
+            {
+                shared.send_event(Event::ClipboardDataNeeded);
+            }
         } else {
             shared.clipboard_id.store(id, Ordering::Release);
             if matches!(reply, Event::Clipboard(_))

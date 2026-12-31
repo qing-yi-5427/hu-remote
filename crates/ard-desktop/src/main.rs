@@ -893,7 +893,7 @@ impl App {
             .leave_original(self.hwnd, self.mode.mini || self.mode.fullscreen);
         let leaving_fullscreen = self.mode.fullscreen;
         if leaving_fullscreen && fullscreen {
-            self.placement.leave_fullscreen(ctx);
+            self.placement.leave_fullscreen(ctx, self.hwnd);
         }
         if self.mini_restore.is_some() {
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(HOME_MIN));
@@ -977,7 +977,7 @@ impl App {
                 let min = if self.mode.mini { MINI_MIN } else { HOME_MIN };
                 self.placement.exit_fullscreen(ctx, self.hwnd, restore, min);
             } else {
-                self.placement.leave_fullscreen(ctx);
+                self.placement.leave_fullscreen(ctx, self.hwnd);
             }
             if self.mini_restore.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));

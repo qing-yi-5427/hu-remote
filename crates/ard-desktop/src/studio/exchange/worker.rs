@@ -109,10 +109,13 @@ struct Permission {
     hwnd: isize,
 }
 impl Permission {
-    fn valid(&self) -> bool {
+    fn valid(&self, automatic: Option<u32>) -> bool {
         self.live.load(Ordering::Acquire)
             && self.revision.load(Ordering::Acquire) == self.version
-            && focused(self.hwnd)
+            && automatic.map_or_else(
+                || focused(self.hwnd),
+                |seq| crate::clipboard::route::automatic(self.hwnd, seq),
+            )
     }
 }
 
@@ -148,9 +151,13 @@ impl Worker {
         };
         let (tx, result) = mpsc::sync_channel(1);
         let live = Arc::new(AtomicBool::new(true));
-        let (revision, local, remote) = {
+        let (revision, local, remote, automatic) = {
             let f = sync.0.borrow();
-            (f.revision.clone(), f.local_hash, f.remote_hash)
+            let automatic = f
+                .publishing
+                .filter(|p| p.kind == super::Purpose::Auto && kind == Kind::LocalImage(p.sequence))
+                .map(|p| p.sequence);
+            (f.revision.clone(), f.local_hash, f.remote_hash, automatic)
         };
         let version = revision.load(Ordering::Acquire);
         let gate = Permission {
@@ -164,7 +171,7 @@ impl Worker {
             .name("hu-exchange".into())
             .spawn(move || {
                 let live = || gate.live.load(Ordering::Acquire) && permission.valid();
-                let allowed = || gate.valid() && permission.valid();
+                let allowed = || gate.valid(automatic) && permission.valid();
                 let perform = || -> Result<Done> {
                     if !live() {
                         return Err(Failure::Cancelled);

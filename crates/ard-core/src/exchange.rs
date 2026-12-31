@@ -126,7 +126,7 @@ impl Reads {
 }
 
 const MIB: usize = 1 << 20;
-pub(crate) const PASTEBOARD_TEXT: &[u8] = b"public.utf8-plain-text";
+const PASTEBOARD_TEXT: &[u8] = b"public.utf8-plain-text";
 pub(crate) const MAX_FILE: usize = 128 * MIB;
 pub(crate) const MAX_PACKED: usize = 16 * MIB;
 pub(crate) const MAX_PLAIN: usize = 32 * MIB;
@@ -145,6 +145,60 @@ fn field<'a>(data: &mut &'a [u8], max: usize) -> io::Result<&'a [u8]> {
     let (value, rest) = data.split_at(len);
     *data = rest;
     Ok(value)
+}
+
+fn utf16_text(bytes: &[u8], external: bool) -> Option<String> {
+    // Intel and Apple silicon Macs use little-endian native UTF-16. External
+    // UTF-16 defaults to big-endian. Never guess from zero bytes in CJK text.
+    let (data, big) = match bytes {
+        [0xfe, 0xff, rest @ ..] => (rest, true),
+        [0xff, 0xfe, rest @ ..] => (rest, false),
+        _ => (bytes, external),
+    };
+    let (units, tail) = data.as_chunks::<2>();
+    if !tail.is_empty() {
+        return None;
+    }
+    let unit = if big {
+        u16::from_be_bytes
+    } else {
+        u16::from_le_bytes
+    };
+    char::decode_utf16(units.iter().copied().map(unit))
+        .collect::<Result<String, _>>()
+        .ok()
+}
+
+/// Select a representation of the first item. Keep alternatives borrowed
+/// until we know the sender didn't also include its explicit UTF-8 text.
+pub(crate) fn find_text(mut data: &[u8]) -> io::Result<Option<String>> {
+    let mut wide = None;
+    let mut plain = None;
+    for _ in 0..data.u32()? {
+        let name = field(&mut data, MAX_PLAIN)?;
+        data.skip(4)?;
+        for _ in 0..data.u32()? {
+            field(&mut data, MAX_PLAIN)?;
+            field(&mut data, MAX_PLAIN)?;
+        }
+        let value = field(&mut data, MAX_PLAIN)?;
+        match name {
+            PASTEBOARD_TEXT => return Ok(Some(String::from_utf8_lossy(value).into_owned())),
+            b"public.utf16-plain-text" => wide = Some((value, false)),
+            b"public.utf16-external-plain-text" => wide = Some((value, true)),
+            b"public.plain-text" | b"NSStringPboardType" => plain = Some(value),
+            _ => (),
+        }
+    }
+    Ok(wide
+        .and_then(|(bytes, external)| utf16_text(bytes, external))
+        .or_else(|| {
+            let bytes = plain?;
+            match bytes {
+                [0xfe, 0xff, ..] | [0xff, 0xfe, ..] => utf16_text(bytes, false),
+                _ => std::str::from_utf8(bytes).ok().map(str::to_owned),
+            }
+        }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -273,7 +327,13 @@ fn pasteboard_message(
     encoder.write_all(&[0; 8])?;
     encoder.write_all(&(data.len() as u32).to_be_bytes())?;
     encoder.write_all(data)?;
-    encoder.finish()?;
+    // Native text records end on a sync-flush boundary, as in the original
+    // viewer. Images keep their independent, terminated zlib stream.
+    if label == PASTEBOARD_TEXT {
+        encoder.flush_finish()?;
+    } else {
+        encoder.finish()?;
+    }
     let size = bytes.len() - 16;
     bytes[0] = 31;
     bytes[4..8].copy_from_slice(&id.to_be_bytes());
@@ -816,6 +876,7 @@ mod tests {
         assert_eq!(full.len(), MAX_TEXT);
         for text in ["", "a\0b\r\n中🌙", full.as_str()] {
             let bytes = text_message(ID, text).unwrap();
+            assert!(bytes.ends_with(&[0, 0, 0xff, 0xff]));
             assert_eq!(&bytes[..4], &[31, 0, 0, 0]);
             assert_eq!(&bytes[4..8], &ID.to_be_bytes());
             let size = 20 + PASTEBOARD_TEXT.len() + text.len();

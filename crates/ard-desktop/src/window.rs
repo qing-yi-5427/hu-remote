@@ -8,8 +8,8 @@ use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand, pos2, vec2};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow,
+    ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
 };
 use windows_sys::Win32::UI::{
     HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
@@ -19,8 +19,9 @@ use windows_sys::Win32::UI::{
         HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsZoomed,
         STYLESTRUCT, SW_RESTORE, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPOS, WM_CANCELMODE, WM_ENTERSIZEMOVE,
-        WM_EXITSIZEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_STYLECHANGING, WM_WINDOWPOSCHANGING,
-        WS_BORDER, WS_CHILD, WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        WM_EXITSIZEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_STYLECHANGING,
+        WM_WINDOWPOSCHANGING, WS_BORDER, WS_CHILD, WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW,
+        WS_POPUP,
     },
 };
 
@@ -47,12 +48,15 @@ fn fullscreen_style(old: u32, new: u32) -> u32 {
 }
 
 pub fn guard_fullscreen(hwnd: isize) {
-    if hwnd != 0 {
-        // SAFETY: installed from the root HWND's UI thread, with no borrowed data.
-        if unsafe { SetWindowSubclass(hwnd as HWND, Some(fullscreen_proc), 2, 0) } == 0 {
-            eprintln!("Could not install the native fullscreen guard");
-        }
+    if hwnd != 0 && !set_guard_monitor(hwnd, std::ptr::null_mut()) {
+        eprintln!("Could not install the native fullscreen guard");
     }
+}
+
+fn set_guard_monitor(hwnd: isize, monitor: HMONITOR) -> bool {
+    // SAFETY: same root HWND and UI thread. Reuse the subclass ID to update
+    // the optional monitor handle without retaining any borrowed data.
+    unsafe { SetWindowSubclass(hwnd as HWND, Some(fullscreen_proc), 2, monitor as usize) != 0 }
 }
 
 // After monitor re-enumeration Windows may propose rcMonitor plus a standard
@@ -95,29 +99,68 @@ fn rect_xywh(rect: RECT) -> [i32; 4] {
     ]
 }
 
-fn monitor_bounds(hwnd: isize) -> Option<Geometry> {
+fn monitor_rect(monitor: HMONITOR) -> Option<RECT> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: query our own window before restoring a maximized window,
-    // whose normal placement can still point to a different monitor.
-    unsafe {
-        if hwnd == 0
-            || GetMonitorInfoW(
-                MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONEAREST),
-                &mut info,
-            ) == 0
-        {
-            return None;
+    // SAFETY: the handle can become invalid on undock. Never use a stale rect.
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info.rcMonitor)
+}
+
+// PR #9: avoid an outer window that exactly matches a display on affected
+// drivers. Check the entire one-pixel strip, including partial neighbours.
+fn windowed_frame(m: RECT, mut occupied: impl FnMut(RECT) -> bool) -> RECT {
+    for (dx, dy) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
+        let outer = RECT {
+            left: m.left + dx.min(0),
+            top: m.top + dy.min(0),
+            right: m.right + dx.max(0),
+            bottom: m.bottom + dy.max(0),
+        };
+        let strip = RECT {
+            left: if dx > 0 { m.right } else { outer.left },
+            top: if dy > 0 { m.bottom } else { outer.top },
+            right: if dx < 0 { m.left } else { outer.right },
+            bottom: if dy < 0 { m.top } else { outer.bottom },
+        };
+        if !occupied(strip) {
+            return outer;
         }
     }
-    let [x, y, w, h] = rect_xywh(info.rcMonitor);
-    (w > 0 && h > 0).then_some(Geometry {
+    m
+}
+
+fn outer_frame(m: RECT) -> RECT {
+    // SAFETY: only query the proposed strip in desktop coordinates.
+    windowed_frame(m, |strip| unsafe {
+        !MonitorFromRect(&strip, MONITOR_DEFAULTTONULL).is_null()
+    })
+}
+
+fn fill_monitor(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: capture the target before unmaximizing onto another monitor.
+    let monitor = unsafe { MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONEAREST) };
+    let Some(m) = monitor_rect(monitor) else {
+        return false;
+    };
+    let [x, y, w, h] = rect_xywh(m);
+    let bounds = Geometry {
         position: Some([x, y]),
         client: [w as u32, h as u32],
         maximized: false,
-    })
+    };
+    let outer = rect_xywh(outer_frame(m));
+    if outer != rect_xywh(m) && set_guard_monitor(hwnd, monitor) {
+        if apply_frame(hwnd, bounds, outer) {
+            return true;
+        }
+        guard_fullscreen(hwnd);
+    }
+    apply_windowed_bounds(hwnd, bounds)
 }
 
 unsafe extern "system" fn fullscreen_proc(
@@ -126,9 +169,9 @@ unsafe extern "system" fn fullscreen_proc(
     wparam: WPARAM,
     lparam: LPARAM,
     id: usize,
-    _: usize,
+    monitor: usize,
 ) -> LRESULT {
-    // SAFETY: both messages supply a writable structure until the handler
+    // SAFETY: the handled change messages supply writable data until the handler
     // returns. Let winit select its target monitor first.
     unsafe {
         if msg == WM_NCDESTROY {
@@ -140,6 +183,19 @@ unsafe extern "system" fn fullscreen_proc(
             style.styleNew = fullscreen_style(style.styleOld, style.styleNew);
         } else if msg == WM_WINDOWPOSCHANGING && lparam != 0 {
             fit_fullscreen_border(hwnd, &mut *(lparam as *mut WINDOWPOS));
+        } else if msg == WM_NCCALCSIZE
+            && monitor != 0
+            && lparam != 0
+            && let Some(m) = monitor_rect(monitor as HMONITOR)
+        {
+            // Both RECT and NCCALCSIZE_PARAMS begin with the proposed rect.
+            // Only the extra offscreen pixel is non-client. The video and
+            // pointer coordinate space stay exactly the size of the screen.
+            let client = &mut *(lparam as *mut RECT);
+            if rect_xywh(*client) == rect_xywh(outer_frame(m)) {
+                *client = m;
+                return 0;
+            }
         }
         result
     }
@@ -365,7 +421,13 @@ fn apply_windowed_bounds(hwnd: isize, geometry: Geometry) -> bool {
     let Some([x, y]) = geometry.position else {
         return false;
     };
+    let [w, h] = geometry.client.map(|d| d as i32);
+    apply_frame(hwnd, geometry, [x, y, w, h])
+}
+
+fn apply_frame(hwnd: isize, geometry: Geometry, frame: [i32; 4]) -> bool {
     let handle = hwnd as HWND;
+    let [x, y, width, height] = frame;
     let [w, h] = geometry.client.map(|d| d as i32);
     // SAFETY: the handle belongs to this UI thread, all coordinates come
     // from validated monitor geometry and rect is a local output buffer.
@@ -380,12 +442,15 @@ fn apply_windowed_bounds(hwnd: isize, geometry: Geometry) -> bool {
             || {
                 let mut r = RECT::default();
                 let mut client = RECT::default();
+                let mut origin = POINT::default();
                 IsZoomed(handle) == 0
                     && IsIconic(handle) == 0
                     && GetWindowRect(handle, &mut r) != 0
-                    && [r.left, r.top, r.right, r.bottom] == [x, y, x + w, y + h]
+                    && rect_xywh(r) == frame
                     && GetClientRect(handle, &mut client) != 0
                     && [client.right, client.bottom] == [w, h]
+                    && ClientToScreen(handle, &mut origin) != 0
+                    && geometry.position == Some([origin.x, origin.y])
             },
             || {
                 SetWindowPos(
@@ -393,8 +458,8 @@ fn apply_windowed_bounds(hwnd: isize, geometry: Geometry) -> bool {
                     std::ptr::null_mut(),
                     x,
                     y,
-                    w,
-                    h,
+                    width,
+                    height,
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 ) != 0
             },
@@ -485,9 +550,7 @@ impl Placement {
             // Keep the frameless HWND's normal styles and z-order. In
             // particular, never ask winit to mark it fullscreen. If there
             // is no restorable placement, maximize as an ordinary window.
-            if snapshot.saved.is_none()
-                || !monitor_bounds(hwnd).is_some_and(|bounds| apply_windowed_bounds(hwnd, bounds))
-            {
+            if snapshot.saved.is_none() || !fill_monitor(hwnd) {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
             }
             return;
@@ -501,8 +564,10 @@ impl Placement {
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
     }
 
-    pub fn leave_fullscreen(&mut self, ctx: &egui::Context) {
-        if !std::mem::take(&mut self.windowed_entry) {
+    pub fn leave_fullscreen(&mut self, ctx: &egui::Context, hwnd: isize) {
+        if std::mem::take(&mut self.windowed_entry) {
+            guard_fullscreen(hwnd);
+        } else {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         }
     }
@@ -683,7 +748,7 @@ impl Placement {
         min: Vec2,
     ) {
         let windowed = self.windowed_entry;
-        self.leave_fullscreen(ctx);
+        self.leave_fullscreen(ctx, hwnd);
         if windowed {
             // No queued winit transition to wait for. Restore the normal
             // rectangle *before* maximizing, so Restore Down still works.
@@ -915,6 +980,39 @@ mod tests {
         assert_eq!(fullscreen_style(bare, bare), bare);
         for flag in [WS_CHILD, WS_POPUP, WS_OVERLAPPEDWINDOW] {
             assert_eq!(fullscreen_style(ordinary, bare | flag), bare | flag);
+        }
+    }
+
+    #[test]
+    fn windowed_frame_skips_partial_neighbours_and_stays_put_when_surrounded() {
+        let m = RECT {
+            left: -1920,
+            top: -100,
+            right: 0,
+            bottom: 980,
+        };
+        let neighbours = [
+            [-80, 980, 0, 1080],
+            [-1920, -200, -1900, -100],
+            [0, 0, 3840, 2160],
+            [-3000, 0, -1920, 1080],
+        ];
+        for (count, expected) in [
+            [-1920, -100, 1920, 1081],
+            [-1920, -101, 1920, 1081],
+            [-1920, -100, 1921, 1080],
+            [-1921, -100, 1921, 1080],
+            rect_xywh(m),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let outer = windowed_frame(m, |s| {
+                neighbours[..count]
+                    .iter()
+                    .any(|&[l, t, r, b]| s.left < r && s.right > l && s.top < b && s.bottom > t)
+            });
+            assert_eq!(rect_xywh(outer), expected);
         }
     }
 
