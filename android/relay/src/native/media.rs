@@ -881,7 +881,7 @@ impl Stream {
             .flatten()
             .map(|s| s.lost)
             .sum::<u64>();
-        let mut report = [0; 36 + clock::WORDS];
+        let mut report = [0; 36 + clock::WORDS + 1];
         report[..36].copy_from_slice(&[
             count(network.packets[1]),
             count(lost),
@@ -926,12 +926,18 @@ impl Stream {
             count(network.correlated_units[0]),
             count(network.correlated_units[1]),
         ]);
-        let words = if let Some(trace) = &self.trace {
-            report[36..].copy_from_slice(&trace.report());
-            &report[..]
+        // Append a relative lifetime after the optional QA clocks. Keep the
+        // original indices stable and never send a platform timestamp.
+        let end = if let Some(trace) = &self.trace {
+            report[36..36 + clock::WORDS].copy_from_slice(&trace.report());
+            36 + clock::WORDS
         } else {
-            &report[..36]
+            36
         };
+        report[end] = network.receive_pauses_until.map_or(0, |until| {
+            until.saturating_duration_since(now).as_millis() as jint
+        });
+        let words = &report[..=end];
         output.call(
             self.config.generation,
             7,

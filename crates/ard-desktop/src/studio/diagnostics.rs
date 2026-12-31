@@ -222,6 +222,17 @@ impl Panel {
             "共享控制"
         };
         ui.label(format!("{} · {}", t(session), t(mode)));
+        if matches!(app.state, State::Streaming)
+            && report
+                .video
+                .as_ref()
+                .and_then(|s| s.network.as_ref()?.receive_pauses_until)
+                .is_some_and(|until| report.at < until)
+        {
+            ui.label(t(
+                "最近多次超过 50 毫秒没收到音视频数据。若画面卡顿，可让 Mac 接网线试试。",
+            ));
+        }
         let quality = info.quality.map(|q| crate::quality::label(Some(q)));
         let tunnel = if info.encrypted {
             "ARD · AES-128-CBC"

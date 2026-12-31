@@ -63,6 +63,9 @@ pub struct MediaStats {
     pub video_network: [Option<NetworkStats>; 4],
     pub last_media_at: Option<Instant>,
     pub last_picture_at: Option<Instant>,
+    /// Three recent gaps in otherwise active A/V reception. These timestamps
+    /// include receiver scheduling, so they do not establish loss or its cause.
+    pub receive_pauses_until: Option<Instant>,
     pub feedback_sent: u64,
     pub rejected: [u64; 2],
     pub rejected_port: [u64; 2],
@@ -87,6 +90,8 @@ pub(super) struct Stream {
     next_rate: Instant,
     next_report: Instant,
     stats: MediaStats,
+    last_audio_at: Option<Instant>,
+    pauses: [Option<Instant>; 3],
 }
 
 impl Stream {
@@ -115,6 +120,8 @@ impl Stream {
             origin: now,
             next_rate: now + RATE_INTERVAL,
             next_report: now + REPORT_INTERVAL,
+            last_audio_at: None,
+            pauses: [None; 3],
             stats: MediaStats {
                 generation: config.generation,
                 ..Default::default()
@@ -190,6 +197,29 @@ impl Stream {
         }
     }
 
+    fn received(&mut self, channel: usize, now: Instant) {
+        if let Some(last) = self.stats.last_media_at.replace(now)
+            && now.saturating_duration_since(last) > Duration::from_millis(50)
+        {
+            // An idle desktop or an audio-only stream is not enough. Require
+            // both a picture and sound shortly before each short interruption.
+            let active =
+                |at: Instant| last.saturating_duration_since(at) <= Duration::from_millis(30);
+            if now - last <= Duration::from_millis(250)
+                && self.last_audio_at.is_some_and(active)
+                && self.stats.last_picture_at.is_some_and(active)
+            {
+                self.pauses.rotate_left(1);
+                self.pauses[2] = Some(now);
+                self.stats.receive_pauses_until =
+                    self.pauses[0].map(|at| at + Duration::from_secs(5));
+            }
+        }
+        if channel == 0 {
+            self.last_audio_at = Some(now);
+        }
+    }
+
     pub fn accept(
         &mut self,
         tr: &mut Transport,
@@ -222,7 +252,7 @@ impl Stream {
         }
         self.stats.packets[channel] += 1;
         self.stats.bytes[channel] += rtp.payload.len() as u64;
-        self.stats.last_media_at = Some(now);
+        self.received(channel, now);
         let ms = self.ms(now);
         let stamp = self.timeline.stamp(source, rtp.timestamp, now);
         if source == 0 {
@@ -368,6 +398,28 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pauses_require_repeated_joint_silence_and_expire() {
+        let start = Instant::now();
+        let t = |ms| start + Duration::from_millis(ms);
+        let mut stream = Stream::new(StreamConfig::default(), start);
+        for at in [0, 70, 140, 210] {
+            stream.received(0, t(at));
+        }
+        assert_eq!(stream.stats.receive_pauses_until, None);
+        for (at, gap) in [(260, 50), (400, 300), (800, 80), (950, 70)] {
+            stream.received(0, t(at));
+            stream.received(1, t(at));
+            stream.stats.last_picture_at = Some(t(at));
+            stream.received(1, t(at + gap));
+            assert_eq!(stream.stats.receive_pauses_until, None);
+        }
+        stream.received(0, t(1021));
+        stream.stats.last_picture_at = Some(t(1022));
+        stream.received(0, t(1100));
+        assert_eq!(stream.stats.receive_pauses_until, Some(t(5880)));
+    }
 
     #[test]
     fn report_coverage_requires_an_accepted_mapping_per_source() {

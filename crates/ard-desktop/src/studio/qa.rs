@@ -251,6 +251,7 @@ impl Probe {
                     if let Some(n) = s.network.as_ref() {
                         sample["network"] = json!({"packets":n.packets,"rejected":n.rejected,"malformed":n.malformed,
                             "skipped":n.assembly.skipped,"bytes":n.bytes,
+                            "receive_pauses":n.receive_pauses_until.is_some_and(|until| now < until),
                             "discarded":n.assembly.discarded,"pictures":n.assembly.pictures,
                             "assembly_malformed":n.assembly.malformed,"duplicates":n.assembly.duplicates,
                             "audio_late":n.audio.late,"audio_lost":n.audio.lost,

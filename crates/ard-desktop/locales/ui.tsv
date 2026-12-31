@@ -336,6 +336,7 @@ SSH 标准虚拟会话	Standard session over SSH
 更多操作	More actions
 锁定	Lock
 原屏	Original display
+最近多次超过 50 毫秒没收到音视频数据。若画面卡顿，可让 Mac 接网线试试。	Audio and video data repeatedly paused for over 50 ms. If the picture stutters, try connecting the Mac via Ethernet.
 等待更多画面更新以统计间隔	Waiting for more frames to measure intervals
 10 秒更新间隔	Update interval (10 s)
 次更新	updates

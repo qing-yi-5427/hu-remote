@@ -9,6 +9,14 @@ class SessionStatsTest {
     private fun sample(vararg fields: Pair<String, Any?>) = SessionStats(mapOf(*fields)::get)
     private fun SessionStats.text() = describe { it }
 
+    @Test fun receivePauseHintIsLocalAndOnlyForHighPerformanceVideo() {
+        val hp = sample("codec" to "hevc", "receivePauses" to true)
+        assertTrue("网线" in hp.text())
+        assertEquals(mapOf("codec" to "hevc"), hp.report)
+        assertFalse("网线" in sample("codec" to "standard", "receivePauses" to true).text())
+        assertFalse("网线" in sample("codec" to "h264", "receivePauses" to false).text())
+    }
+
     @Test fun longCallbackWindowsAndMediaRejectionStaySeparateFromNetworkLoss() {
         val hp = sample("codec" to "h264", "mediaRejected" to 0, "lost" to 7,
             "surfaceIntervals" to 120, "surfaceLong" to 3)

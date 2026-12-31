@@ -9,6 +9,7 @@ internal class SessionStats(read: (String) -> Any?) {
         ?: if (updates != null) "standard" else "unknown"
     private val hardware = read("hardware") as? Boolean
     private val skippedInputs = count(read("skippedBeforeDecode"))
+    private val receivePauses = read("receivePauses") == true && (codec == "h264" || codec == "hevc")
     private val slowAudio = read("audioSlowFallback") == true
     private val attempts = count(read("recoveryAttempts"))?.takeIf { it > 0 && (codec == "h264" || codec == "hevc") }
     private val lastTrigger = attempts?.let { reason(read("lastTrigger")) }
@@ -79,6 +80,7 @@ internal class SessionStats(read: (String) -> Any?) {
             fun metric(key: String) = report[key]?.let {
                 if (it is Double) "%.1f".format(Locale.ROOT, it) else it.toString()
             }
+            if (receivePauses) add(t("最近多次超过 50 毫秒没收到音视频数据。若画面卡顿，可让 Mac 接网线试试。"))
             if (decoder.isNotEmpty()) {
                 val kind = hardware?.let { t(if (it) "硬件解码" else "软件解码") }
                 add(listOfNotNull(kind, decoder).joinToString("   ·   "))

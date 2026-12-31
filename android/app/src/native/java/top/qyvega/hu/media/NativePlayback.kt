@@ -81,6 +81,7 @@ internal class NativePlayback(
         private val started = SystemClock.elapsedRealtime()
         private var sample = 0L
         private var reported = 0L
+        private var receivePausesUntil = 0L
         private var viewVisible = false
         private var hidden = false
         private var disposed = false
@@ -257,6 +258,8 @@ internal class NativePlayback(
                 sample++
                 reported = at
                 outputClocks(values)
+                // 36 counters, optional 13 clock readings, then the hint lifetime.
+                receivePausesUntil = if (values.size == 37 || values.size == 50) at + values.last() else 0L
                 stats.put("fps",fps / 1000.0).put("backlog",backlog)
                     .put("packets",values[0]).put("videoPackets",values[0]).put("lost",values[1])
                     .put("mediaRejected",values[2]).put("rejected",values[2]).put("drops",values[3])
@@ -306,6 +309,7 @@ internal class NativePlayback(
                 .put("audioSlowFallback",playback?.slowFallback == true && playback.backend == "FFmpeg")
                 .put("decoderErrors",decoderErrors).put("generationAgeMs",now-started)
                 .put("activeCadence",cadence)
+                .put("receivePauses",running && foreground && now < receivePausesUntil)
             outputTiming?.rates?.let { rates ->
                 record.put("panelVote",rates.panelVote).put("surfaceVoteMilliHz",rates.requested)
                     .put("surfaceVoteCount",rates.voteCount).put("surfaceVoteErrors",rates.voteErrors)
