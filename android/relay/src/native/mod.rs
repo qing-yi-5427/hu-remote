@@ -25,7 +25,7 @@ use ard_core::{
 use jni::{
     JNIEnv,
     objects::{JByteArray, JObject, JString, JValue},
-    sys::{jboolean, jint, jlong},
+    sys::{jboolean, jint, jintArray, jlong},
 };
 use serde::Deserialize;
 use std::{
@@ -292,6 +292,45 @@ fn failure(error: Error) -> jint {
         Error::Address(_) => NETWORK,
         _ => REFUSED,
     }
+}
+
+// Stateless. Only the current Activity callback may consume a retry.
+// Keep both durations on Android's elapsedRealtime clock (including sleep).
+#[unsafe(no_mangle)]
+extern "system" fn Java_top_qyvega_hu_SessionNative_reconnectPlan(
+    env: JNIEnv,
+    _: JObject,
+    virtual_display: jboolean,
+    dial_failed: jboolean,
+    first_picture: jboolean,
+    attempts: jint,
+    since_previous: jlong,
+    displayed: jlong,
+) -> jintArray {
+    use ard_core::reconnect::{Decision, Reason, schedule};
+    jni_result(env, "Invalid reconnect timing", |env| {
+        let reason = if dial_failed != 0 {
+            Reason::DialFailed
+        } else if first_picture != 0 {
+            Reason::FirstPicture
+        } else {
+            Reason::Interrupted
+        };
+        let elapsed = |ms| u64::try_from(ms).ok().map(std::time::Duration::from_millis);
+        let Decision::Retry { attempt, delay } = schedule(
+            reason,
+            virtual_display != 0,
+            attempts.try_into().map_err(|_| ())?,
+            elapsed(since_previous),
+            elapsed(displayed),
+        ) else {
+            return Ok(std::ptr::null_mut());
+        };
+        let result = env.new_int_array(2).map_err(|_| ())?;
+        env.set_int_array_region(&result, 0, &[attempt as jint, delay.as_millis() as jint])
+            .map_err(|_| ())?;
+        Ok(result.into_raw())
+    })
 }
 
 // Event 18 mirrors HpEnd in Kotlin. Route selection belongs to the core.

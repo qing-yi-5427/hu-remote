@@ -13,6 +13,9 @@ internal object SessionNative {
     init { System.loadLibrary("hurelay") }
 
     external fun run(handle: Long, epoch: Int, settings: String, secret: ByteArray, events: NativeEvents): Int
+    /** Null stops. Otherwise [next attempt, delay in ms]. Absent times are -1. */
+    external fun reconnectPlan(virtual: Boolean, dialFailed: Boolean, firstPicture: Boolean,
+                               attempts: Int, sincePreviousMs: Long, displayedMs: Long): IntArray?
     external fun displaySize(resolution: String, width: Int, height: Int, density: Double,
                              screenWidth: Int, screenHeight: Int, level: Int, previous: Long): Long
     external fun adaptiveLevel(handle: Long, epoch: Int, generation: Long, original: Long): Int

@@ -502,7 +502,7 @@ impl Studio {
                     ui,
                     tf(
                         "{} 秒后重连（{}/{}）",
-                        &[&seconds, &self.failures, &super::recovery::MAX_RETRIES],
+                        &[&seconds, &self.failures, &ard_core::reconnect::MAX_RETRIES],
                     ),
                 );
                 // Keep the original deadline even when a repaint was delayed.
@@ -695,7 +695,7 @@ impl Studio {
             }
             Action::Answer => {
                 if let Err(error) = self.answer(ctx) {
-                    self.end(ctx, error, false, false);
+                    self.end(ctx, error, None);
                 }
             }
         }

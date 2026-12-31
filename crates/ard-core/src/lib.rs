@@ -16,6 +16,7 @@ pub mod hp_cursor;
 pub mod hp_media;
 pub mod identity;
 mod protocol;
+pub mod reconnect;
 mod session;
 #[cfg(test)]
 mod tests;

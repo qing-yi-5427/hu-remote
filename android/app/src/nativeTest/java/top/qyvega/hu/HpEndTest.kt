@@ -4,17 +4,10 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HpEndTest {
-    @Test fun startupAndPlaybackUseTheExistingVirtualRetryBudget() {
-        val startup = HpEnd.fromWire(1)
-        assertEquals(HpEnd.STARTUP, startup)
-        assertFalse(startup.hpConnected)
+    @Test fun startupAndPlaybackRemainDistinctBeforeTheFirstPicture() {
+        assertEquals(HpEnd.STARTUP, HpEnd.fromWire(1))
         assertEquals(HpEnd.TIMED_OUT, HpEnd.fromWire(4))
-        val policy = ReconnectPolicy(true)
-        assertEquals(6000L, policy.next(1_000, 0, false, true))
-        assertNull(policy.next(16_000, 0, false, true))
-        for (end in listOf(HpEnd.fromWire(2), HpEnd.fromWire(3))) {
-            assertEquals(6000L, policy.next(20_000L + end.ordinal * 8_000L, 0, false, false, end.hpConnected))
-        }
+        assertEquals(listOf(HpEnd.RETRY_HP, HpEnd.RETRY_STANDARD), HpEnd.entries.filter { it.hpConnected })
     }
 
     @Test fun onlyAnExplicitStandardResultCanSelectTheSilentDesktop() {

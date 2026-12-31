@@ -31,6 +31,7 @@ use crate::{
 use ard_core::{
     AdvancedOptions, Event, MonitorChoice, StudioEvent,
     hp_control::{DisplayRequest, State},
+    reconnect,
 };
 use ard_links::appearance;
 use config::{Config, Login};
@@ -395,38 +396,39 @@ impl Studio {
         self.retry_at = None;
     }
 
-    fn end(&mut self, ctx: &egui::Context, message: String, established: bool, retryable: bool) {
-        let stable = self
+    fn end(&mut self, ctx: &egui::Context, message: String, reason: Option<reconnect::Reason>) {
+        let now = Instant::now();
+        let displayed_for = self
             .viewer
             .as_ref()
             .and_then(|v| v.clock.ready_since)
-            .is_some_and(|start| start.elapsed() >= recovery::STABLE);
-        if stable {
-            self.failures = 0;
-        }
-        let looped = established
-            && self.failures > 0
-            && self
-                .last_disconnect
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-        self.last_disconnect = Some(Instant::now());
+            .map(|start| now.saturating_duration_since(start));
+        let decision = match reason {
+            Some(reason)
+                if self.config.profile.reconnect && self.config.login == Login::Account =>
+            {
+                reconnect::schedule(
+                    reason,
+                    self.config.is_virtual(),
+                    self.failures,
+                    self.last_disconnect
+                        .map(|at| now.saturating_duration_since(at)),
+                    displayed_for,
+                )
+            }
+            _ => reconnect::Decision::Manual,
+        };
         let background = std::mem::take(&mut self.background);
         self.detach();
         self.message = message;
-        if self.config.profile.reconnect
-            && self.config.login == Login::Account
-            && retryable
-            && !looped
-            && self.failures < recovery::MAX_RETRIES
-            && (established || self.failures > 0)
-        {
+        if let reconnect::Decision::Retry { attempt, delay } = decision {
             self.background = background;
-            let delay = reconnect_delay(self.failures, self.config.is_virtual());
-            self.failures += 1;
+            self.failures = attempt;
+            self.last_disconnect = Some(now);
             self.retry_at = Some(Instant::now() + delay);
             ctx.request_repaint_after(delay);
         } else {
-            if retryable && (looped || self.failures >= recovery::MAX_RETRIES) {
+            if decision == reconnect::Decision::Exhausted {
                 self.message = t("未能恢复与 Mac 的连接。请点“连接”重试。").into();
             }
             self.config.signal("MANUAL");
@@ -487,7 +489,7 @@ impl Studio {
         if self.config.autostart || self.retry_at.is_some_and(|at| Instant::now() >= at) {
             self.config.autostart = false;
             if let Err(error) = self.start(ctx) {
-                self.end(ctx, error, false, false);
+                self.end(ctx, error, None);
             }
         }
         for count in 1..=connection::UPDATE_CAPACITY {
@@ -545,7 +547,7 @@ impl Studio {
                             Ok(player) => viewer.player = Some(player),
                             Err(error) => {
                                 let _ = viewer.stop();
-                                self.end(ctx, error, false, false);
+                                self.end(ctx, error, None);
                                 return;
                             }
                         }
@@ -575,7 +577,16 @@ impl Studio {
                     if end == connection::End::Interrupted {
                         self.interrupted(ctx, reason);
                     } else {
-                        self.end(ctx, reason, end.established(), end.retryable(self.failures));
+                        let retry = match end {
+                            connection::End::BeforeLogin { retryable: true } => {
+                                Some(reconnect::Reason::DialFailed)
+                            }
+                            connection::End::FirstPictureTimeout => {
+                                Some(reconnect::Reason::FirstPicture)
+                            }
+                            _ => None,
+                        };
+                        self.end(ctx, reason, retry);
                     }
                     return;
                 }
@@ -695,22 +706,6 @@ impl Studio {
             }
         }
     }
-}
-
-fn reconnect_delay(failures: usize, virtual_display: bool) -> Duration {
-    let ms = [500, 1000, 2000, 5000, 10000][failures.min(4)];
-    Duration::from_millis(if virtual_display { ms.max(6000) } else { ms })
-}
-
-#[test]
-fn virtual_retries_leave_time_for_window_server_to_retire_the_display() {
-    for i in 0..recovery::MAX_RETRIES {
-        assert_eq!(
-            reconnect_delay(i, true).as_millis(),
-            if i < 4 { 6000 } else { 10000 }
-        );
-    }
-    assert_eq!(reconnect_delay(0, false), Duration::from_millis(500));
 }
 
 impl eframe::App for Studio {

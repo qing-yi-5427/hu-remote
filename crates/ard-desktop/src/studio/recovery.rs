@@ -5,11 +5,7 @@
 //! guest mode and the global retry budget are handled by the window owner.
 use super::{Duration, State, Studio, egui, profiles::VideoCodec, t};
 use crate::i18n::tf;
-use ard_core::{VideoOutcome, hp_control::Failure};
-
-pub(super) const MAX_RETRIES: usize = 10;
-pub(super) use ard_core::STABLE_PLAYBACK as STABLE;
-use ard_core::VideoRecovery as Next;
+use ard_core::{VideoOutcome, VideoRecovery as Next, hp_control::Failure, reconnect::Reason};
 
 fn explanation(outcome: Option<VideoOutcome>) -> &'static str {
     match outcome {
@@ -44,7 +40,7 @@ impl Studio {
 
     pub(super) fn interrupted(&mut self, ctx: &egui::Context, reason: String) {
         let Some(v) = self.viewer.as_ref().filter(|_| self.using_hp()) else {
-            self.end(ctx, reason, true, true);
+            self.end(ctx, reason, Some(Reason::Interrupted));
             return;
         };
         let (outcome, action) = v.control.video_recovery(
@@ -70,12 +66,12 @@ impl Studio {
             }
             _ => reason,
         };
-        self.end(
-            ctx,
-            message,
-            true,
-            matches!(action, Next::Same | Next::Standard),
-        );
+        let retry = match action {
+            Next::Same if timeout => Some(Reason::FirstPicture),
+            Next::Same | Next::Standard => Some(Reason::Interrupted),
+            _ => None,
+        };
+        self.end(ctx, message, retry);
         if self.retry_at.is_some() {
             if action == Next::Standard {
                 // Scope the change to this reconnect chain only. The user's
