@@ -2,11 +2,11 @@
 
 用 Windows 电脑、Android 平板或手机远程操作 Mac。Mac 端只需打开系统自带的「屏幕共享」。
 
-**[下载 Windows x64](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.4.1/hu-remote.exe)　·　[下载 Android 11+](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.4.1/hu-android-0.4.1.apk)**
+**[下载 Windows x64](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.4.2/hu-remote.exe)　·　[下载 Android 11+](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.4.2/hu-android-0.4.2.apk)**
 
-[v0.4.1 更新记录](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.4.1) · [SHA-256 校验值](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.4.1/SHA256SUMS.txt) · [官网与演示](https://huremote.qyvega.top/) · [English](https://huremote.qyvega.top/en/)
+[v0.4.2 更新记录](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.4.2) · [SHA-256 校验值](https://github.com/qing-yi-5427/hu-remote/releases/download/v0.4.2/SHA256SUMS.txt) · [官网与演示](https://huremote.qyvega.top/) · [English](https://huremote.qyvega.top/en/)
 
-v0.4.1 的 Windows 和 Android 客户端共用 Rust 会话核心。两端均使用原生界面，运行时无需 WebView、JavaScript 或 noVNC。Windows 直接打开 EXE，Android 正式版可覆盖安装并保留设置。[升级与验证范围](docs/native/README.md) · [v0.3.6 历史版本](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.3.6)
+Windows 和 Android 共用 Rust 会话核心。两端均使用原生界面，运行时无需 WebView、JavaScript 或 noVNC。Windows 直接打开 EXE，Android 正式版可覆盖安装并保留设置。[升级与验证范围](docs/native/README.md) · [v0.3.6 历史版本](https://github.com/qing-yi-5427/hu-remote/releases/tag/v0.3.6)
 
 ## 第一次连接
 
@@ -15,6 +15,13 @@ v0.4.1 的 Windows 和 Android 客户端共用 Rust 会话核心。两端均使�
 3. 输入 Mac 用户名和密码，选择接着用原屏，或新建一块适合当前窗口的虚拟屏。
 
 高性能虚拟屏支持 Mac 声音和最高 60 帧/秒，需要 Apple 芯片 Mac 和 macOS 14 或更新版本。同一账户连接时，Mac 本机可能熄屏。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="crates/ard-desktop/assets/connection-window-dark.png">
+  <img alt="Windows 连接首页，可查找局域网内的 Mac，选择虚拟屏或原屏" src="crates/ard-desktop/assets/connection-window.png">
+</picture>
+
+**Windows 剪贴板**　打开「高级设置 → 键鼠与剪贴板 → Windows → Mac」后，即使窗口最小化，新复制的内容仍会发送到最近操作的那台 Mac。复制敏感内容前可暂停同步。只有前台远程窗口能更新 Windows 剪贴板。[多窗口和双向同步说明](WINDOWS.md#常用操作)
 
 ## 键盘和触控板
 
@@ -41,3 +48,12 @@ v0.4.1 的 Windows 和 Android 客户端共用 Rust 会话核心。两端均使�
 ## 从源码构建
 
 在 Windows 的 PowerShell 7 中运行 `./build.ps1 Both`，生成 Windows EXE 和 Android 预览 APK。也可以单独指定 `Windows` 或 `Android`。两端共用根目录 `Cargo.toml` 的版本号。[构建环境与签名](android/README.md#从仓库根目录构建) · [离线测试](android/tests/LOOPBACK.md)
+
+首次贡献可先在 Windows 上用 PowerShell 7 和 Python 3.12+ 运行本机检查，无需连接 Mac、安装 Android SDK 或配置签名。
+
+```powershell
+python -m pip install cryptography paramiko Pillow pywin32 pefile
+./build.ps1 -CheckOnly
+```
+
+完整构建加 `-Test`。旧版 JS 和 WebView 实现供 `-Legacy` 构建与对照测试使用。许可证请按各目录、文件头和第三方声明核对，详见 [Windows 依赖](crates/ard-desktop/licenses/overview.json)、[Android 依赖](android/app/src/native/assets/notices.txt)和[旧版查看器许可](vendor/viewer/LICENSE)。
