@@ -49,9 +49,9 @@
 | 平台 | 交付与回滚 | 验证 |
 |---|---|---|
 | Windows x64 | `dist/native/preview-x64-12` 中的便携包和配套源码。建议解压到独立目录，保留相邻解码库及原正式版。两版共用设置，切回正式版不会撤回已保存的修改。 | [包内程序 36/36](windows-preview-12.json)，[解码路径和本地升级](windows.md#第十二次-x64-原生预览回归) |
-| Android 11+ | `dist/native/android-q51` 含三 ABI 预览和校验工具，版本码 3006。直接回退使用 q50。 | [AVD 51/51、双向覆盖与热机性能失败记录](../../android/tests/results/avd-validation-q51.json)，真机验收仍开放 |
+| Android 11+ | `dist/native/android-q53` 含三 ABI 预览和校验工具，版本码 3006。直接回退使用 q51。 | [AVD 51/51、双向覆盖与热机性能失败记录](../../android/tests/results/avd-validation-q53.json)，真机验收仍开放 |
 
-以上预览均未发布。[q51](android.md#q51-的播放恢复与热机表现) 和 Windows 新版共用播放中断后的恢复规则。Android 持续性能、间歇中断和重配旧反馈仍开放。实际构建提交及摘要以交付记录为准。
+以上预览均未发布。[q53](android.md#q53-解码表面交接) 和 Windows 新版共用首次重拨及播放中断后的恢复规则。Android 持续性能、间歇中断和重配旧反馈仍开放。实际构建提交及摘要以交付记录为准。
 
 ### 当前验证边界
 
