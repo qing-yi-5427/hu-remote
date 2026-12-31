@@ -188,6 +188,7 @@ impl Pending {
         let ctx = ctx.clone();
         let events = self.status.clone();
         let output = self.audio.clone();
+        let session = control.clone();
         let observer = Arc::new(move |event| {
             let mut state = events.lock().unwrap();
             match event {
@@ -199,7 +200,13 @@ impl Pending {
                     let fresh = state
                         .last
                         .is_none_or(|last| last.stream.generation != shown.stream.generation);
-                    output.shown(shown.stream.generation, shown.stamp, shown.shown_at);
+                    let generation = shown.stream.generation;
+                    output.shown(
+                        generation,
+                        shown.stamp,
+                        shown.shown_at,
+                        fresh && session.had_audio_before_reveal(generation),
+                    );
                     if fresh {
                         state.cursor_hidden = false;
                         state.times.clear();

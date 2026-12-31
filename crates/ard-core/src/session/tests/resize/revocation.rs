@@ -56,6 +56,40 @@ fn classic_confirmation_survives_neither_resize_roundtrip_nor_display_change() {
 }
 
 #[test]
+fn audio_before_reveal_is_discarded_and_hints_only_the_authorized_generation() {
+    use crate::hp_media::{AudioFrame, MediaEvent, MediaStamp};
+    let (rfb, c) = activated(true);
+    let route = rfb.shared.advanced.route.as_ref().unwrap();
+    let deliver = route
+        .progress
+        .callback(Arc::new(|_| panic!("audio crossed the gate")));
+    let now = Instant::now();
+    let packet = |generation| {
+        MediaEvent::Audio(AudioFrame {
+            generation,
+            seq: 0,
+            timestamp: 0,
+            data: vec![0],
+            first_at: now,
+            lost: 0,
+            stamp: MediaStamp::arrival(now),
+            arrivals: Default::default(),
+        })
+    };
+    deliver(packet(1));
+    assert!(!c.had_audio_before_reveal(1));
+    assert!(c.before_present(1) && c.presented(1));
+    assert!(c.had_audio_before_reveal(1));
+    let mut next = c.video_config().unwrap();
+    next.generation = 2;
+    route.offered(2);
+    assert!(route.activated(next, Default::default()));
+    deliver(packet(1));
+    assert!(c.before_present(2) && c.presented(2));
+    assert!(!c.had_audio_before_reveal(1) && !c.had_audio_before_reveal(2));
+}
+
+#[test]
 fn same_generation_repair_never_revives_confirmation_or_queued_confirmed_text() {
     let (rfb, c) = writable();
     let permit = c.typing_permit().unwrap();

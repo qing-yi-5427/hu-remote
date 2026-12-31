@@ -30,7 +30,7 @@ use std::{
 use ard_core::hp_media::{AUDIO_SAMPLES, AudioFrame, ControlTiming, MediaStamp};
 
 use decoder::Decoder;
-use device::{Apartment, Device, Signal, Wake};
+use device::{Apartment, Device, Signal, Standby, Wake};
 use playout::{Playout, gain};
 
 type Stereo = [f32; 2];
@@ -92,6 +92,7 @@ struct Inbox {
     generation: Option<u64>,
     input: VecDeque<AudioFrame>,
     shown: Option<(MediaStamp, Instant)>,
+    warm_output: bool,
     received: u64,
     rejected: u64,
     dropped: u64,
@@ -106,6 +107,7 @@ impl Default for Inbox {
             generation: None,
             input: VecDeque::with_capacity(MAX_FRAMES),
             shown: None,
+            warm_output: false,
             received: 0,
             rejected: 0,
             dropped: 0,
@@ -139,6 +141,7 @@ impl Shared {
         inbox.generation = generation;
         inbox.input.clear();
         inbox.shown = None;
+        inbox.warm_output = false;
         inbox.stats.active = false;
         inbox.stats.av_skew_us = None;
         #[cfg(feature = "qa")]
@@ -168,7 +171,7 @@ pub struct WindowsAudio {
 }
 
 impl WindowsAudio {
-    /// Loading and endpoint activation are deferred until the first media unit.
+    /// Decoder and mixer start only on authorized audio, never on a setting change.
     pub fn new(muted: bool, volume: f32) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             control_timing: (cfg!(feature = "qa")
@@ -231,7 +234,7 @@ impl WindowsAudio {
         true
     }
 
-    pub fn shown(&self, generation: u64, stamp: MediaStamp, at: Instant) {
+    pub fn shown(&self, generation: u64, stamp: MediaStamp, at: Instant, early_audio: bool) {
         let mut inbox = self.shared.inbox.lock().unwrap();
         if self.shared.closing.load(Ordering::Acquire)
             || generation == 0
@@ -241,6 +244,7 @@ impl WindowsAudio {
         }
         if inbox.generation != Some(generation) {
             self.shared.change(&mut inbox, Some(generation));
+            inbox.warm_output = early_audio;
             self.shared.wake.set();
         }
         inbox.shown = Some((stamp, at));
@@ -336,6 +340,7 @@ impl Drop for WindowsAudio {
 struct Playback {
     decoder: Option<Decoder>,
     device: Option<Device>,
+    standby: Option<Standby>,
     pcm: Playout,
     stats: AudioDiagnostics,
     retry: Instant,
@@ -345,6 +350,7 @@ struct Playback {
 impl Playback {
     fn close_output(&mut self) {
         self.device = None;
+        self.standby = None;
         self.stats.active = false;
         self.stats.device_buffer_samples = 0;
         self.stats.device_padding_samples = 0;
@@ -378,7 +384,7 @@ impl Playback {
         if self.decoder.is_none() {
             #[cfg(feature = "qa")]
             let decoder_open = {
-                if self.stats.device_starts != 0 {
+                if self.stats.device_starts != 0 && self.standby.is_none() {
                     self.stats.startup = preparation::Startup::default();
                 }
                 Instant::now()
@@ -421,6 +427,7 @@ impl Playback {
 
     fn open_device(&mut self) {
         match Device::open(
+            self.standby.take(),
             #[cfg(feature = "qa")]
             &mut self.stats.startup,
         ) {
@@ -460,6 +467,7 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
     let mut playback = Playback {
         decoder: None,
         device: None,
+        standby: None,
         pcm: Playout::default(),
         stats: AudioDiagnostics::default(),
         retry: Instant::now(),
@@ -483,9 +491,15 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
     };
     let mut batch = VecDeque::with_capacity(MAX_FRAMES);
     let mut revision = 0;
+    let mut awaiting_audio = false;
     while !shared.closing.load(Ordering::Acquire) {
-        let timeout = if playback.device.is_some() {
+        let timeout = if awaiting_audio {
+            // One AAC interval. The normal first packet wakes us immediately.
+            10
+        } else if playback.device.is_some() {
             500
+        } else if playback.standby.is_some() {
+            250
         } else {
             u32::MAX
         };
@@ -493,7 +507,7 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
         if shared.closing.load(Ordering::Acquire) {
             break;
         }
-        let (next, shown) = {
+        let (next, shown, warm_output) = {
             let mut inbox = shared.inbox.lock().unwrap();
             let next = shared.revision.load(Ordering::Acquire);
             #[cfg(feature = "qa")]
@@ -509,11 +523,35 @@ fn run(shared: &Shared) -> Result<(), AudioError> {
                 }
             }
             std::mem::swap(&mut batch, &mut inbox.input);
-            (next, inbox.shown.take())
+            (
+                next,
+                inbox.shown.take(),
+                std::mem::take(&mut inbox.warm_output),
+            )
         };
         if next != revision {
             revision = next;
             playback.reset();
+            awaiting_audio = warm_output && batch.is_empty();
+        } else if std::mem::take(&mut awaiting_audio)
+            && matches!(wake, Wake::Timeout)
+            && batch.is_empty()
+            && shared.current(revision)
+        {
+            // The stream carried audio before reveal, but a first burst
+            // is late. Overlap shared-mode initialization with the gap.
+            // Start only after actual authorized input, never on a timer.
+            #[cfg(feature = "qa")]
+            if playback.stats.device_starts != 0 {
+                playback.stats.startup = preparation::Startup::default();
+            }
+            playback.standby = Standby::prepare(
+                #[cfg(feature = "qa")]
+                &mut playback.stats.startup,
+            )
+            .ok();
+        } else if batch.is_empty() {
+            playback.standby = None;
         }
         #[cfg(feature = "qa")]
         if let Some(trial) = &mut playback.pcm.trial

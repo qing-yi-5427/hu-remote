@@ -368,6 +368,7 @@ mod tests {
         let mut playback = Playback {
             decoder: None,
             device: None,
+            standby: None,
             pcm: Playout::default(),
             stats: AudioDiagnostics {
                 device_starts: 1,

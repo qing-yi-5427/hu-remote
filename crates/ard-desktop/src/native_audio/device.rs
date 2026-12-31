@@ -175,8 +175,24 @@ fn wave_format() -> WAVEFORMATEX {
     }
 }
 
-impl Device {
-    pub fn open(#[cfg(feature = "qa")] startup: &mut super::preparation::Startup) -> Result<Self> {
+/// Initialized but unstarted shared-mode output. Kept on the audio thread
+/// only while waiting for the first authorized audio unit.
+pub(super) struct Standby {
+    pub(super) output: Option<DefaultOutput>,
+    client: IAudioClient,
+    // The event must outlive the client, including a cancelled standby.
+    ready: Signal,
+    size: u32,
+}
+
+impl Standby {
+    pub(super) fn current(&self) -> bool {
+        self.output.as_ref().is_some_and(|watch| !watch.changed())
+    }
+
+    pub(super) fn prepare(
+        #[cfg(feature = "qa")] startup: &mut super::preparation::Startup,
+    ) -> Result<Self> {
         #[cfg(feature = "qa")]
         let activation = Instant::now();
         let format = wave_format();
@@ -194,6 +210,7 @@ impl Device {
             // Endpoint error recovery also works without notifications.
             let output = DefaultOutput::watch(&enumerator).ok();
             let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let ready = Signal::new()?;
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             #[cfg(feature = "qa")]
             let initialization = {
@@ -201,30 +218,41 @@ impl Device {
                 Instant::now()
             };
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &format, None)?;
+            // WASAPI needs the event even to tear down an unstarted stream.
+            client.SetEventHandle(ready.handle())?;
             let size = client.GetBufferSize()?;
-            Self::start(
+            #[cfg(feature = "qa")]
+            {
+                startup.initialize_us = initialization.elapsed().as_micros() as u64;
+            }
+            Ok(Self {
                 output,
                 client,
+                ready,
                 size,
-                #[cfg(feature = "qa")]
-                startup,
-                #[cfg(feature = "qa")]
-                initialization,
-            )
+            })
         }
     }
+}
 
-    fn start(
-        output: Option<DefaultOutput>,
-        client: IAudioClient,
-        size: u32,
+impl Device {
+    pub fn open(
+        standby: Option<Standby>,
         #[cfg(feature = "qa")] startup: &mut super::preparation::Startup,
-        #[cfg(feature = "qa")] initialization: Instant,
     ) -> Result<Self> {
-        let ready = Signal::new()?;
+        let prepared = match standby.filter(Standby::current) {
+            Some(verified) => verified,
+            None => Standby::prepare(
+                #[cfg(feature = "qa")]
+                startup,
+            )?,
+        };
+        #[cfg(feature = "qa")]
+        let setup = Instant::now();
+        let client = &prepared.client;
+        let size = prepared.size;
         // SAFETY: Only the owner starts this initialized, unstarted client.
         unsafe {
-            client.SetEventHandle(ready.handle())?;
             let render: IAudioRenderClient = client.GetService()?;
             let clock: IAudioClock = client.GetService()?;
             let frequency = clock.GetFrequency()?;
@@ -235,7 +263,7 @@ impl Device {
             }
             #[cfg(feature = "qa")]
             let starting = {
-                startup.initialize_us = initialization.elapsed().as_micros() as u64;
+                startup.initialize_us += setup.elapsed().as_micros() as u64;
                 Instant::now()
             };
             let registration = super::preparation::AudioThread::register();
@@ -250,13 +278,13 @@ impl Device {
                 startup.mmcss = registration.is_some();
             }
             Ok(Self {
-                output,
+                output: prepared.output,
                 _audio_thread: registration,
-                deferral: super::deferral::Deferral::open(&client, size),
+                deferral: super::deferral::Deferral::open(client, size),
                 render,
                 clock,
-                client,
-                ready,
+                client: prepared.client,
+                ready: prepared.ready,
                 size,
                 frequency,
                 cursor: StreamCursor::new(size),

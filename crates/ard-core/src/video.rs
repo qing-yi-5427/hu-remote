@@ -113,6 +113,7 @@ pub(crate) struct Progress {
     pub unsupported: AtomicBool,
     pub closed: AtomicBool,
     pub audible: AtomicBool,
+    early_audio: AtomicU64,
 }
 
 impl Progress {
@@ -124,8 +125,13 @@ impl Progress {
                 MediaEvent::Video(p) if p.generation == active => {
                     counters.pictures.fetch_add(1, Ordering::Relaxed);
                 }
-                MediaEvent::Audio(a)
-                    if a.generation == active && counters.audible.load(Ordering::Acquire) => {}
+                MediaEvent::Audio(a) if a.generation == active => {
+                    if !counters.audible.load(Ordering::Acquire) {
+                        // Only the generation number survives the gate.
+                        counters.early_audio.store(active, Ordering::Release);
+                        return;
+                    }
+                }
                 MediaEvent::Stalled { generation, .. } if *generation == active => {
                     counters.stalled.store(true, Ordering::Release)
                 }
@@ -703,6 +709,18 @@ impl SessionControl {
         drop(state);
         route.cursor_event(&self.shared, None);
         self.shared.signal(Signal::Presented(generation)).is_ok()
+    }
+
+    /// Hint for output preparation after a successful presentation. Never
+    /// grants access to media received before the display was authorized.
+    pub fn had_audio_before_reveal(&self, generation: u64) -> bool {
+        self.shared.advanced.route.as_ref().is_some_and(|route| {
+            let p = &route.progress;
+            generation != 0
+                && p.generation.load(Ordering::Acquire) == generation
+                && p.audible.load(Ordering::Acquire)
+                && p.early_audio.load(Ordering::Acquire) == generation
+        })
     }
 
     pub fn video_visible(&self, visible: bool) -> Result<(), Error> {

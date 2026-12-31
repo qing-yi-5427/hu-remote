@@ -103,7 +103,7 @@ fn settings_and_generation_changes_do_not_open_an_idle_device() {
     let audio = WindowsAudio::new(true, 0.4).unwrap();
     fn shareable<T: Send + Sync>(_: &T) {}
     shareable(&audio);
-    audio.shown(17, stamp(now, 3), now);
+    audio.shown(17, stamp(now, 3), now, false);
     assert!(!audio.submit(silent(now, 16, 2)));
     assert_eq!(audio.stats().rejected, 1);
     audio.set_volume(0.3);
@@ -123,7 +123,7 @@ fn settings_and_generation_changes_do_not_open_an_idle_device() {
 fn concurrent_shutdown_does_not_reopen_a_retained_session() {
     let now = Instant::now();
     let audio = Arc::new(WindowsAudio::new(true, 1.0).unwrap());
-    audio.shown(15, stamp(now, 1), now);
+    audio.shown(15, stamp(now, 1), now, false);
     let held = audio.clone();
     thread::scope(|scope| {
         for _ in 0..4 {
@@ -131,7 +131,7 @@ fn concurrent_shutdown_does_not_reopen_a_retained_session() {
         }
     });
     drop(audio);
-    held.shown(16, stamp(now, 2), now);
+    held.shown(16, stamp(now, 2), now, false);
     assert!(!held.submit(silent(now, 16, 1)));
     assert!(held.join.lock().unwrap().is_none());
     assert!(held.stats().generation.is_none());
@@ -216,6 +216,12 @@ fn native_decoder_recovers_and_matches_legacy_silence() {
 #[ignore = "requires Windows render endpoint, uses silent media with mute enabled"]
 fn muted_wasapi_output_reset_and_clock() {
     let audio = WindowsAudio::new(true, 1.0).unwrap();
+    let reveal = Instant::now();
+    audio.shown(30, stamp(reveal, 0), reveal, true);
+    thread::sleep(Duration::from_millis(75));
+    let idle = audio.stats();
+    assert!(!idle.active);
+    assert_eq!(idle.device_starts, 0);
     let time = Instant::now();
     for i in 0..150 {
         let mut frame = silent(time, 30, i);
@@ -224,7 +230,7 @@ fn muted_wasapi_output_reset_and_clock() {
         }
         assert!(audio.submit(frame));
         if i % 2 == 0 {
-            audio.shown(30, stamp(time, i), Instant::now());
+            audio.shown(30, stamp(time, i), Instant::now(), false);
         }
         if i == 100 {
             audio.set_volume(0.25);
@@ -261,6 +267,11 @@ fn muted_wasapi_output_reset_and_clock() {
     audio.reset();
     assert!(!audio.stats().active);
     assert_eq!(audio.stats().queued_samples, 0);
+    // Close an initialized standby even when no new audio follows.
+    let reveal = Instant::now();
+    audio.shown(32, stamp(reveal, 0), reveal, true);
+    thread::sleep(Duration::from_millis(75));
+    assert_eq!(audio.stats().device_starts, second.device_starts);
     let stop = Instant::now();
     audio.shutdown();
     audio.shutdown();
@@ -280,12 +291,24 @@ fn muted_wasapi_device_invalidation_and_reopen() {
     let mut playback = Playback {
         decoder: None,
         device: None,
+        standby: None,
         pcm: Playout::default(),
         stats: AudioDiagnostics::default(),
         retry: time,
         last_input: time,
     };
+    let standby = Standby::prepare(
+        #[cfg(feature = "qa")]
+        &mut playback.stats.startup,
+    )
+    .unwrap();
+    assert!(standby.current());
+    standby.output.as_ref().unwrap().notify(eRender, eConsole);
+    assert!(!standby.current());
+    assert_eq!(playback.stats.device_starts, 0);
+    playback.standby = Some(standby);
     playback.input(silent(time, 1, 0));
+    assert!(playback.standby.is_none());
     assert!(playback.stats.active && playback.device.is_some());
     // Exercise the same failure path as a failed WASAPI write. Do not
     // unplug, disable or change anything on the user's output endpoint.
@@ -445,7 +468,7 @@ fn muted_rate_ledger() {
             next += 1;
         }
         if n.is_multiple_of(50) {
-            audio.shown(1, stamp(start, next - 1), Instant::now());
+            audio.shown(1, stamp(start, next - 1), Instant::now(), false);
         }
         if n.is_multiple_of(100) && n > 0 {
             let stats = audio.stats();
