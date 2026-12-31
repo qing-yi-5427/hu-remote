@@ -7,20 +7,19 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 if __package__:
-    from . import native_validate as validation, test_native_guest, test_native_startup, test_tablet
+    from . import native_validate as validation, test_native_guest, test_native_startup, media_cases
 else:
     import native_validate as validation
     import test_native_guest
     import test_native_startup
-    import test_tablet
+    import media_cases
 
 ERROR = validation.probe.ProbeError
 
 
 def measurements():
-    example = test_tablet.MediaWindowsTest()
-    source = dict(example.peer(), requestedStripes=[1], peakFrameSendGapUs=16000, peakAudioSendGapUs=10000)
-    app, = validation.tablet.android_samples(json.dumps(example.report(1)), 2, 1, windows=1)
+    source = dict(media_cases.peer_record(), requestedStripes=[1], peakFrameSendGapUs=16000, peakAudioSendGapUs=10000)
+    app, = validation.tablet.android_samples(json.dumps(media_cases.window_record(1)), 2, 1, windows=1)
     point = app["windows"][0]
     for key in validation.WINDOW:
         point.setdefault(key, 0)

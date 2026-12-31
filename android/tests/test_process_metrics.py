@@ -6,11 +6,11 @@ from unittest import TestCase
 from unittest.mock import patch
 
 if __package__:
-    from . import hp_compare, process_metrics as metrics, test_hp_compare
+    from . import hp_compare, process_metrics as metrics, media_cases
 else:
     import hp_compare
     import process_metrics as metrics
-    import test_hp_compare
+    import media_cases
 
 
 class ApplicationSampler(TestCase):
@@ -104,7 +104,7 @@ class ApplicationSampler(TestCase):
         self.assertEqual(report["readFailures"], {"pid": 2, "stat": 1, "ticks": 1, "memory": 2})
         self.assertEqual((report["firstFailedAttempt"], report["lastFailedAttempt"]), (2, 7))
         self.assertNotIn("private-command", json.dumps(report))
-        trial = test_hp_compare.trial()
+        trial = media_cases.trial()
         report["measures"] = trial["resourceRuns"][0]["measures"]
         trial["resourceRuns"] = [report]
         self.assertIn("resources", hp_compare.assess(trial, "3840x2160", 2, 120))

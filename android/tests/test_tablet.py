@@ -12,8 +12,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 if __package__:
-    from . import tablet
+    from . import media_cases, tablet
 else:
+    import media_cases
     import tablet
 
 Tablet = tablet.Tablet
@@ -59,26 +60,10 @@ class KeyboardFixtureTest(unittest.TestCase):
 
 
 class MediaWindowsTest(unittest.TestCase):
-    def report(self, count=6):
-        windows = [dict(tablet.MINIMUM, window=i+1, failed=[], streaming=True, sampleVisible=True,
-                        sampleValid=True, reoffering=False, decoder="MediaCodec", audioOutput="AudioTrack",
-                        encrypted=True, virtual=True, nativeSrtp=True, audioRunning=True, rejected=0,
-                        relayErrors=0, audioErrors=0, audioRejected=0, videoRejected=0, commitsHz=59,
-                        videoBatches=120, singleVideoBatches=0, relayCommits=1, videoBatchesDelta=30,
-                        sampleStartNs=1000+i, host="private") for i in range(count)]
-        resources = dict(avcStarts=1, avcEnds=1, audioStarts=1, audioEnds=1, mediaThreads=0,
-                         linkWorkers=0, portsFree=True, releaseErrors=0, finalUnderruns=0, names="private")
-        return dict(windows[-1], runNumber=2, cycle=1, pid=100, released=True, windows=windows,
-                    maxRejected=0, maxRelayErrors=0, maxAudioErrors=0, settledMs=2200, resources=resources)
-
-    def peer(self, session=1):
-        return dict(session=session, offers=1, workerStopped=True, workerStopTimeouts=0, rejectedFeedback=0,
-                    videoFeedback=1, audioFeedback=1)
-
     def test_six_windows_validate_each_delta_release_and_fixture(self):
-        raw = self.report()
+        raw = media_cases.window_record()
         sample, = tablet.android_samples(json.dumps(raw), 2, 1, windows=6)
-        self.assertEqual(tablet.audit_failures(sample, self.peer(), 6), [])
+        self.assertEqual(tablet.audit_failures(sample, media_cases.peer_record(), 6), [])
         self.assertEqual(sample["windows"][0]["videoBatchesDelta"], 30)
         self.assertEqual(sample["windows"][0]["singleVideoBatches"], 0)
         self.assertEqual(sample["resources"]["finalUnderruns"], 0)
@@ -86,29 +71,29 @@ class MediaWindowsTest(unittest.TestCase):
             self.assertNotIn(private, json.dumps(sample))
         for key, limit in tablet.MINIMUM.items():
             sample["windows"][4][key] = limit - 1
-            self.assertEqual(tablet.audit_failures(sample, self.peer(), 6), ["window 5: " + key])
+            self.assertEqual(tablet.audit_failures(sample, media_cases.peer_record(), 6), ["window 5: " + key])
             sample["windows"][4][key] = limit
         for key in ("audioErrors", "rejected", "relayErrors", "videoRejected"):
             sample["windows"][4][key] = 1
-            self.assertEqual(tablet.audit_failures(sample, self.peer(), 6), ["window 5: " + key])
+            self.assertEqual(tablet.audit_failures(sample, media_cases.peer_record(), 6), ["window 5: " + key])
             sample["windows"][4][key] = 0
         sample["resources"].update(avcEnds=0, linkWorkers=1, portsFree=False)
-        self.assertCountEqual(tablet.audit_failures(sample, dict(self.peer(), rejectedFeedback=1), 6),
+        self.assertCountEqual(tablet.audit_failures(sample, dict(media_cases.peer_record(), rejectedFeedback=1), 6),
                               ["teardown", "avc", "fixture"])
 
     def test_early_reverse_reject_is_diagnostic_and_still_fails_recovery(self):
-        counts = tablet.fixture_counts(dict(self.peer(), rejectedFeedback=1,
+        counts = tablet.fixture_counts(dict(media_cases.peer_record(), rejectedFeedback=1,
                                             rejectedBeforeRestartMedia=1, rejectedVideoFeedback=1,
                                             rejectedAudioFeedback=0, packetData="never export"))
         self.assertEqual(counts["rejectedBeforeRestartMedia"], 1)
         self.assertEqual(counts["rejectedVideoFeedback"], 1)
         self.assertEqual(counts["rejectedAudioFeedback"], 0)
         self.assertNotIn("packetData", counts)
-        sample, = tablet.android_samples(json.dumps(self.report()), 2, 1, windows=6)
+        sample, = tablet.android_samples(json.dumps(media_cases.window_record()), 2, 1, windows=6)
         self.assertEqual(tablet.audit_failures(sample, counts, 6), ["fixture"])
 
     def test_order_count_stale_process_and_missing_window(self):
-        report = self.report()
+        report = media_cases.window_record()
         seen = set()
         self.assertFalse(tablet.android_samples(json.dumps(report), 3, 1, windows=6, processes=seen))
         self.assertFalse(seen)
@@ -117,32 +102,32 @@ class MediaWindowsTest(unittest.TestCase):
         self.assertFalse(tablet.android_samples(json.dumps(report), 2, 1, windows=5))
         report["windows"].pop()
         sample, = tablet.android_samples(json.dumps(report), 2, 1, windows=6)
-        self.assertEqual(tablet.audit_failures(sample, self.peer(), 6), ["window-count"])
+        self.assertEqual(tablet.audit_failures(sample, media_cases.peer_record(), 6), ["window-count"])
         report["windows"].reverse()
         self.assertFalse(tablet.android_samples(json.dumps(report), 2, 1, windows=6))
 
     def test_trailing_stats_must_follow_the_frozen_last_window(self):
-        report = self.report(2)
+        report = media_cases.window_record(2)
         for row in (report, report["windows"][-1]):
             row.update(relaySample=30, finalRelaySample=31, finalRelayAfterMs=0, relayRequestedAt=9999999)
         sample, = tablet.android_samples(json.dumps(report), 2, 1, windows=2)
         self.assertNotIn("relayRequestedAt", json.dumps(sample))
-        self.assertEqual(tablet.audit_failures(sample, self.peer(), 2), [])
+        self.assertEqual(tablet.audit_failures(sample, media_cases.peer_record(), 2), [])
         for key, value in (("finalRelayAfterMs", -1), ("finalRelaySample", 30), ("finalRelaySample", None)):
             raw = json.loads(json.dumps(report))
             for row in (raw, raw["windows"][-1]):
                 row[key] = value
             invalid, = tablet.android_samples(json.dumps(raw), 2, 1, windows=2)
-            self.assertEqual(tablet.audit_failures(invalid, self.peer(), 2), ["final-media-stats"])
+            self.assertEqual(tablet.audit_failures(invalid, media_cases.peer_record(), 2), ["final-media-stats"])
 
     def test_failed_long_run_keeps_only_the_matching_completed_prefix(self):
-        row = json.dumps(dict(runNumber=2, sample=self.report()))
-        old = json.dumps(dict(runNumber=1, sample=self.report()))
+        row = json.dumps(dict(runNumber=2, sample=media_cases.window_record()))
+        old = json.dumps(dict(runNumber=1, sample=media_cases.window_record()))
         self.assertEqual(json.loads(tablet.partial_report(old, 2, 20))["cycles"], [])
         partial = row + '\n{"runNumber":2,"sample":'
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()):
             log = tablet.MediaLog(Path(folder) / "failed.json", windows=6)
-            log.observe(json.dumps(self.peer()))
+            log.observe(json.dumps(media_cases.peer_record()))
             app = object.__new__(Tablet)
             app.run = Mock(side_effect=["", partial])
             app.test = Mock(side_effect=TimeoutError("stalled"))
@@ -158,14 +143,14 @@ class MediaWindowsTest(unittest.TestCase):
         self.assertNotIn("private", json.dumps(result))
 
     def test_middle_window_checks_real_surface_and_commit_rates(self):
-        report = self.report()
+        report = media_cases.window_record()
         report["windows"][2]["commitsHz"] = 30
         surface = Mock()
         surface.result.side_effect = lambda w, previous=None: dict(valid=True, fps=31 if w["window"] == 2 else 60)
         samples = tablet.android_samples(json.dumps(report), 2, 1, surface, 6)
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()):
             log = tablet.MediaLog(Path(folder)/"report.json", windows=6, limits=dict(minCommitHz=55, minSurfaceHz=54))
-            log.observe(json.dumps(self.peer()))
+            log.observe(json.dumps(media_cases.peer_record()))
             with self.assertRaisesRegex(RuntimeError, "window 2 fps"):
                 log.record(samples, 1, False)
             result = json.loads(log.path.read_text(encoding="utf-8"))
@@ -175,12 +160,12 @@ class MediaWindowsTest(unittest.TestCase):
                          ["cycle 1 window 2 fps", "cycle 1 window 3 commitsHz"])
 
     def test_fresh_process_prefix_cannot_pass_and_udp_counts_are_not_overwritten(self):
-        report = self.report(1)
+        report = media_cases.window_record(1)
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()):
             log = tablet.MediaLog(Path(folder)/"report.json", fresh_cycles=2)
             for i in (1, 2):
                 report["pid"] += 1
-                log.observe(json.dumps(self.peer(i)))
+                log.observe(json.dumps(media_cases.peer_record(i)))
                 samples = tablet.android_samples(json.dumps(report), 2, 1, processes=log.processes)
                 log.record(samples, 1, False, i)
                 result = json.loads(log.path.read_text(encoding="utf-8"))

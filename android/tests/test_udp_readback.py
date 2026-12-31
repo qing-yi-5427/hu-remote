@@ -5,10 +5,10 @@ from unittest import TestCase
 from unittest.mock import Mock, call
 
 if __package__:
-    from . import hp_summary, test_hp_summary, udp_readback as udp
+    from . import hp_summary, media_cases, udp_readback as udp
 else:
     import hp_summary
-    import test_hp_summary
+    import media_cases
     import udp_readback as udp
 
 PACKAGE = "com.test.app"
@@ -83,20 +83,20 @@ class Counters(TestCase):
             self.assertEqual(udp.issues(bad), ["udp-readback"])
 
     def test_annotated_diagnostic_records_do_not_escape_into_normal_pairs(self):
-        report = test_hp_summary.sample()
+        report = media_cases.sample()
         report.update(scope=hp_summary.hp.LEGACY_NATIVE, sourceHz=60, socketReadback=True)
         for row in report["rows"]:
             if row["variant"] == "B":
-                row["report"] = test_hp_summary.test_hp_compare.rated_trial(False)
+                row["report"] = media_cases.rated_trial(False)
             _, record = probe(rows(), rows())
             row["report"]["resourceRuns"][0]["socketCounters"] = dict(record, private="private")
-        records = test_hp_summary.read(report)
+        records = media_cases.read(report)
         self.assertTrue(all(row["socketReadback"] == 1 and row["socket_videoPeakRx"] == 1536 for row in records))
         self.assertNotIn("private", str(records))
         for value in (False, "yes", None):
             with self.assertRaises(hp_summary.schema.probe.ProbeError):
-                test_hp_summary.read(dict(report, socketReadback=value))
+                media_cases.read(dict(report, socketReadback=value))
         sample = report["rows"][0]["report"]["resourceRuns"][0]["socketCounters"]
         sample["videoDrops"] = 5
         with self.assertRaises(hp_summary.schema.probe.ProbeError):
-            test_hp_summary.read(report)
+            media_cases.read(report)
